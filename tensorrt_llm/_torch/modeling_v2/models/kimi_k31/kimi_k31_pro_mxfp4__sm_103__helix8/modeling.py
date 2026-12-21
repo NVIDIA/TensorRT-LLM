@@ -63,11 +63,13 @@ the result. The KDA and shared-expert heads are split over the eight ranks as un
 * DFlash2: the drafter (`DraftModel`), its context latents page-sharded over the CP ranks in the KV cache manager's
   unified draft cache, and the worker that manages them (`K31HelixDFlashWorker` over `K31DFlashWorker`).
 
+**On this target:** the packed MLA input projection (`weights.py` packs each MLA layer's projections into one GEMM
+weight at load) and the MLA `o_proj` push chain (`ops/comm/oproj_allreduce_push`) where it serves.
+
 **Not on this target** (parts of the attention-TP perf target that belong to its MLA attention, its drafter or its
-cache manager): the packed MLA input projection, the token-sharded sparse MLA prefill, the query chain beside the
-indexer, the GVR decode Top-K's early release, the MLA `o_proj` push chain, the drafter and worker kernels of that
-target (the vocab-parallel logits gather among them), standalone DSpark and sharded cold pages. Sequence-parallel
-prefill is kept in the code and switched off.
+cache manager): the token-sharded sparse MLA prefill, the query chain beside the indexer, the GVR decode Top-K's
+early release, the drafter and worker kernels of that target (the vocab-parallel logits gather among them),
+standalone DSpark and sharded cold pages. Sequence-parallel prefill is kept in the code and switched off.
 
 **Shared with the family.** The family's top level holds routing (`routing.py`), the config and the engine hooks
 (`config.py`), the input processor (`input_processor.py`), and the ops and kernels the targets call
@@ -185,6 +187,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_graph_ops
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_packed_proj import (
     PACKED_GATE_OUT,
+    PACKED_HIDDEN_WEIGHT,
     packed_output_gate,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_params import (
@@ -396,12 +399,16 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.vision.moonvit_rope_2d 
     moonvit_rope_angles,
     moonvit_rope_table,
 )
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import K31_RUNTIME_HOOKS
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+    K31_RUNTIME_HOOKS,
+    K31ExecutorEvents,
+)
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     find_input_mm_embeds,
     get_multimodal_embeddings,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
@@ -884,7 +891,7 @@ class K31KDALinearAttention(nn.Module):
 
     def _sync_kda_replay_conv_window(self, layer_cache, slot_indices, conv_pool) -> None:
         """Seed the fused verify's replay convolution windows from the live pool after it advanced."""
-        if getattr(layer_cache, "has_kda_replay_caches", False):
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             copy_kda_replay_conv_window(
                 conv_pool,
                 layer_cache.kda_conv_q,
@@ -1048,9 +1055,9 @@ class K31KDALinearAttention(nn.Module):
 
     def _verify_rows(self, x2d: torch.Tensor, num_steps: int, layer_cache):
         """``(requests, [requests, steps, hidden] view, total rows)`` of a verify, after checking its preconditions."""
-        assert getattr(layer_cache, "has_kda_replay_caches", False), (
-            "Kimi K3.1 KDA verify needs the cache manager's replay caches"
-        )
+        assert (
+            layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+        ), "Kimi K3.1 KDA verify needs the cache manager's replay caches"
         assert self._qkvg_proj_weight is not None, "KDA forward before finalize_decode_weights"
         num_generations = x2d.shape[0] // num_steps
         return (
@@ -3754,11 +3761,12 @@ class K31MoE(nn.Module):
         # Shared experts depend only on the block input, so overlap their GEMMs
         # with the routed dispatch/expert/combine chain. Multi-stream engages
         # only under CUDA graphs; otherwise both branches run in order on the
-        # default stream. The shared all-reduce is not issued on the auxiliary
-        # stream: there it races the routed experts' first GEMM for the SMs, so
+        # default stream. This fork does not issue the shared all-reduce on the
+        # auxiliary stream: there it races the routed experts' first GEMM for the SMs, so
         # the ranks push at different times. A rank that pushes early spins in
         # the collective beside its own expert GEMM until the last rank pushes,
         # falls behind, and every rank then waits for it at the routed all-reduce.
+        # The code below issues it after the routed all-reduce, beside the up projection.
         routed_out, shared_out = maybe_execute_in_parallel(
             _routed_output,
             _shared_output,
@@ -4023,13 +4031,14 @@ class _SeqParallelRows:
 # ---------------------------------------------------------------------------
 
 
-#: Opt-out environment toggle for sharding the dense layer-0 MLP across the full MNNVL TP8/TP16/TP32
-#: group instead of clamping to a single tray (default enabled).
+#: Environment toggle for sharding the dense layer-0 MLP across the full TP 8 group (default on: 1).
+#: Set it to 0 to keep the dense layer-0 MLP on one tray of four GPUs, which is the layout to compare against
+#: when you debug a difference in that layer's step time.
 _ENV_DENSE_MLP_FULL_TP = "TRTLLM_K31_DENSE_MLP_FULL_TP"
 
 
 def dense_mlp_full_tp_enabled() -> bool:
-    """Whether dense layer-0 MLP shards across full MNNVL TP8/TP16/TP32 groups."""
+    """Whether the dense layer-0 MLP shards across the full TP 8 group."""
     return os.environ.get(_ENV_DENSE_MLP_FULL_TP, "1").strip().lower() not in (
         "0",
         "false",
@@ -4538,9 +4547,12 @@ class K31TextModel(DecoderModel):
         mixer = getattr(layer, "self_attn", None)
         if mixer is None:
             return None
-        # The MLA projections sit on the runtime wrapper's ``mixer``; this target packs no input projection.
+        # The MLA projections sit on the runtime wrapper's ``mixer``; the packed input projection is its first weight.
         mixer = getattr(mixer, "mixer", mixer)
-        return getattr(getattr(mixer, "kv_a_proj_with_mqa", None), "weight", None)
+        weight = getattr(mixer, PACKED_HIDDEN_WEIGHT, None)
+        if weight is None:
+            weight = getattr(getattr(mixer, "kv_a_proj_with_mqa", None), "weight", None)
+        return weight
 
     def cache_derived_state(self) -> None:
         """Wire each MoE layer to the next layer's first cold attention projection weight for
@@ -4696,7 +4708,8 @@ class K31TextModel(DecoderModel):
 
 class K31ForCausalLM(DecoderModelForCausalLM[K31TextModel, Any]):
     """The Kimi K3.1 text model (KDA + MLA + MoE) with its LM head: the text backbone (``llm``) of the
-    vision-language wrapper :class:`K31VLWrapper` (below), the class routing sends the checkpoint's architecture to.
+    wrapper :class:`ModelingV2KimiK31ProMxfp4Sm103Helix8` (below), the class routing sends the checkpoint's
+    architecture to.
 
     Under one-engine DFlash it also holds the DFlash2 drafter (:class:`DraftModel`) and the DFlash worker that
     verifies the drafted block and drafts the next one after the target forward."""
@@ -7230,16 +7243,6 @@ class K31HelixDFlashWorker(K31DFlashWorker):
 # counted. The tower's checkpoint key prefixes are ``weights.py``'s.
 
 
-def multimodal_disaggregated() -> bool:
-    """Whether the deployment sets encoder / prefill disaggregation (``TLLM_MULTIMODAL_DISAGGREGATED``): the
-    prefill server then runs no local vision tower.
-
-    The switch exists because the engine sets ``model_config.disable_mm_encoder`` from it on every worker but the
-    encoder worker, and this ModelCore also reads it directly. It defaults to off (``0``); set it to ``1`` only for a
-    multimodal deployment that runs its vision encoder on a separate worker, and leave it unset otherwise."""
-    return os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"
-
-
 #: The vision config fields this tower builds, at the only value it builds them with.
 _SUPPORTED_VARIANT = (
     ("norm_type", "rmsnorm"),
@@ -8254,7 +8257,13 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
     mamba_metadata_cls = K31ForCausalLM.mamba_metadata_cls
     # The family's hybrid KDA + MLA + DSA cache manager, and the engine attention backend class that declares the
     # Helix DSA metadata.
-    runtime_hooks = replace(K31_RUNTIME_HOOKS, attention_backend_cls=K31HelixDSABackend)
+    # The SM103 perf targets prewarm the TVM-FFI step-copy kernels after warmup (K31ExecutorEvents); the other hooks of
+    # K31_SM103_PERF_RUNTIME_HOOKS serve the DSpark and ADP paths this target does not run.
+    runtime_hooks = replace(
+        K31_RUNTIME_HOOKS,
+        attention_backend_cls=K31HelixDSABackend,
+        executor_events=K31ExecutorEvents(),
+    )
 
     def __init__(
         self,
@@ -8281,10 +8290,10 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
         self.model_config = model_config
         self._vlm_pretrained_config = config
 
-        # The weight loader builds MoonViT for local image prefill. A disaggregated
-        # generation worker consumes the image KV from its context worker.
+        # This target serves a disaggregated generation server: its ranks never prefill, and a request that carries
+        # an image brings the image KV from its context worker. The weight loader builds no MoonViT.
         self.mm_encoder: Optional[K31VisionTower] = None
-        self._skip_mm_encoder = multimodal_disaggregated() or model_config.disable_mm_encoder
+        self._skip_mm_encoder = True
 
         text_model_config = copy.copy(model_config)
         if not hasattr(config, "text_config"):
@@ -8326,6 +8335,8 @@ class ModelingV2KimiK31ProMxfp4Sm103Helix8(PreTrainedModel):
         model_config._frozen = True
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        model_config.disable_mm_encoder = True
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> Literal["V2"]:

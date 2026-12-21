@@ -22,7 +22,6 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul  # noqa
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__helix8.ops.moe.moe_front import (  # noqa: E402, E501
     HIDDEN,
     NUM_EXPERTS,
-    SHARED_INTERMEDIATE,
     moe_front,
 )
 
@@ -71,14 +70,3 @@ def test_reference_matches_the_native_route_and_quant(rows: int) -> None:
     # The quantization: the same scales and bytes.
     assert torch.equal(x_sf, n_sf), "E8M0 scales differ"
     assert torch.equal(x_fp8.view(torch.uint8), n_fp8.view(torch.uint8)), "MXFP8 bytes differ"
-
-
-def test_reference_shared_expert_columns() -> None:
-    """With the shared gate_up shard the reference also returns the SiTU of its product (BF16 [M, I])."""
-    rows, inter = 8, SHARED_INTERMEDIATE // 4
-    x, down, router, bias = _operands(rows, seed=7)
-    gen = torch.Generator(device="cuda").manual_seed(8)
-    shard = (torch.randn(2 * inter, HIDDEN, device="cuda", generator=gen) * 0.02).to(torch.bfloat16)
-    *_, shared = moe_front.reference(x, down, router, bias, SCALE, shard, 4.0, 25.0)
-    assert shared.dtype == torch.bfloat16 and tuple(shared.shape) == (rows, inter)
-    assert torch.isfinite(shared.float()).all()

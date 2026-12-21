@@ -22,7 +22,7 @@ of the mapped file and the loaders read only this rank's part of it.
 This target runs Helix context parallelism: every rank loads every head of the MLA Q-B and K-B / V-B projections, the
 V absorption weight keeps this rank's 1 / CP of the heads, the MLA output projection is sharded over the TP x CP
 group, and the other tensor-parallel shards take the rank of the repurposed mapping (CP ranks become TP ranks). The
-target adds no step after the load.
+target adds one step after the load: it packs each MLA layer's input projections into one GEMM weight.
 
 The checkpoint helpers:
 

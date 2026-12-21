@@ -40,8 +40,9 @@ TP8 x EP1, TP4 x EP2, TP2 x EP4), DFlash2 and FP8 index keys, on a disaggregated
 transceiver, no block reuse) whose GPUs have MNNVL multicast memory (the MoE front and tail allocate multicast
 workspaces at load): the ``tep`` target's layers on the repurposed TP x CP group with the general target's Helix MLA
 attention and drafter. Every other admitted MXFP4 deployment (Helix with the EP-only MoE split, without DFlash2 or
-with FP4 index keys, an aggregated Helix server, or one on GPUs without multicast memory included; Helix with
-block reuse has no target at all, the general one refuses it too), every sm_107
+with FP4 index keys, or one on GPUs without multicast memory included; the engine refuses an aggregated Helix
+server with sparse attention, and Helix with block reuse has no target at all, the general one refuses it too),
+every sm_107
 MXFP4 one and every one with BF16 latents runs the general target (which also supports DSpark via
 ``K31DSparkDraftModel``).
 
@@ -85,6 +86,7 @@ import os
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -1417,6 +1419,29 @@ def _helix8_mismatch(llm_args: TorchLlmArgs) -> Optional[str]:
     return None
 
 
+def _helix8_perf_mismatch(
+    mapping, layout, spec_config, index_k, llm_args: TorchLlmArgs
+) -> Optional[str]:
+    """Why a deployment does not take the Helix perf target, or None when it does.
+
+    The deployment is Helix CP 8 (over TP 1 without attention DP) with a MoE TP split, DFlash2 and FP8 index
+    keys, served as a disaggregated generation server on GPUs with multicast memory.
+    """
+    if not mapping.has_cp_helix():
+        return "the mapping does not use Helix"
+    if (mapping.cp_size, *layout[2:]) not in _SM103_HELIX8_LAYOUTS:
+        return "the Helix and MoE parallel split is not one of the helix8 layouts"
+    if spec_config is None or not spec_config.spec_dec_mode.is_dflash():
+        return "helix8 serves speculative decoding with DFlash2"
+    if index_k != "fp8":
+        return "helix8 serves FP8 index keys"
+    if (mismatch := _helix8_mismatch(llm_args)) is not None:
+        return mismatch
+    if _mnnvl_missing():
+        return "the GPUs have no multicast memory"
+    return None
+
+
 def _specialized_layout(mapping) -> Optional[str]:
     """``dep16``, ``helix8`` or ``tep8``, or None."""
     if mapping.pp_size != 1:
@@ -2052,15 +2077,16 @@ def route(
     # shape) with a MoE TP split, DFlash2 and FP8 index keys, as a disaggregated generation server without block
     # reuse (the deployment its accuracy waiver names: the NVFP4 helix8 target's rule) on GPUs with multicast
     # memory. Any other Helix deployment keeps the general target.
-    helix8_perf = (
-        model_config.mapping.has_cp_helix()
-        and (model_config.mapping.cp_size, *layout[2:]) in _SM103_HELIX8_LAYOUTS
-        and spec_config is not None
-        and spec_config.spec_dec_mode.is_dflash()
-        and index_k == "fp8"
-        and _helix8_mismatch(llm_args) is None
-        and not _mnnvl_missing()
+    helix8_mismatch = _helix8_perf_mismatch(
+        model_config.mapping, layout, spec_config, index_k, llm_args
     )
+    helix8_perf = helix8_mismatch is None
+    if (
+        model_config.mapping.has_cp_helix()
+        and model_config.mapping.cp_size == 8
+        and helix8_mismatch is not None
+    ):
+        logger.info(f"Kimi K3.1 Helix keeps the general target: {helix8_mismatch}")
     # One line per import on purpose: the claims suite reads the routed targets off
     # `from .<target>.modeling import <Class>` lines.
     # fmt: off

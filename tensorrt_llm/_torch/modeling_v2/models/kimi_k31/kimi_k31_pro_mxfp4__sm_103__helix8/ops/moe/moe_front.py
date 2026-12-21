@@ -78,7 +78,8 @@ def _quantize_mxfp8(latent: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     # ceil(log2(wanted)) without a log: wanted = mantissa * 2^exponent with mantissa in [0.5, 1).
     mantissa, exponent = torch.frexp(wanted)
     ceil_log2 = torch.where(mantissa == 0.5, exponent - 1, exponent)
-    biased = (ceil_log2 + 127).clamp(0, 254)
+    # An all-zero group has scale byte 0, as the kernel writes it (frexp(0) gives exponent 0).
+    biased = torch.where(wanted == 0, torch.zeros_like(ceil_log2), (ceil_log2 + 127).clamp(0, 254))
     scale = torch.exp2((biased - 127).float())
     quantized = (groups / scale.unsqueeze(-1)).clamp(-_E4M3_MAX, _E4M3_MAX)
     return quantized.to(torch.float8_e4m3fn).reshape(rows, cols), biased.to(torch.uint8)
@@ -134,8 +135,8 @@ class MoeFront(OpWrapper):
     trigger the dependent grid (the routed experts' FC1) early.
 
     Rows: 1..32 (one launch per 32 rows, 8 or 16 MMA token slots, up to two token halves), shared
-    columns up to 16 rows, TP worlds 4 / 8 / 16 / 32 (``supported``). The TEP target runs it at attention
-    TP 8 / 16 / 32, the shared part at TP 32 (``_K31_FRONT_SHARED_TP``).
+    columns up to 16 rows, TP worlds 4 / 8 / 16 / 32 (``supported``). The helix8 target runs it at TP 8 with no
+    shared columns (the TEP target also runs it at TP 16 / 32, with the shared part at TP 32).
     Shared columns must be a multiple of 64 (6144 / W: 1536 at W = 4, 384 at 16, 192 at 32).
     """
 

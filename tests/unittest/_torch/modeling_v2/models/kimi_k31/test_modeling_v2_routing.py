@@ -37,7 +37,6 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ModelingV2Mode,
-    NoTarget,
     engine_kv_cache_quant_algo,
     modeling_v2_resolve,
     moe_eplb_mode,
@@ -1220,7 +1219,7 @@ def test_k31_helix8_picks_the_target(monkeypatch, case):
 # The Helix perf target is validated for a disaggregated generation server without block reuse on GPUs with
 # multicast memory (its accuracy waiver names that deployment): any other Helix deployment of the same shape keeps
 # the general target, which also serves an aggregated server and one that cannot allocate multicast workspaces
-# (Helix with block reuse has no target at all: see the next test).
+# (Helix with block reuse has no target at all: ``_NEAR_MISSES["helix8-block-reuse"]`` covers it.)
 _HELIX8_FALLBACKS = {
     "aggregated": (dict(kv=dict(enable_block_reuse=False)), False),
     "no-multicast": (
@@ -1237,23 +1236,6 @@ def test_k31_helix8_keeps_the_general_target_where_it_is_not_validated(monkeypat
     for mode in ("auto", "require"):
         args = _llm_args(mode, indexer_k_dtype="fp8", **args_kwargs)
         assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
-
-
-def test_k31_helix_with_block_reuse_has_no_target(monkeypatch):
-    """The general target refuses Helix with block reuse, so the perf target's own gate leaves no fallback."""
-    config = _helix8_deployment(monkeypatch, mnnvl_missing=False)
-    for mode in ("auto", "require"):
-        args = _llm_args(
-            mode,
-            indexer_k_dtype="fp8",
-            kv=dict(enable_block_reuse=True),
-            cache_transceiver_config=_DISAGG,
-        )
-        # "auto" has no built-in fallback for this architecture (NoTarget); "require" reports it as a ValueError.
-        with pytest.raises(
-            ValueError if mode == "require" else NoTarget, match="block reuse disabled"
-        ):
-            modeling_v2_resolve(config, args)
 
 
 def test_mnnvl_missing_is_false_without_a_cuda_device(monkeypatch):
