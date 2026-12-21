@@ -148,6 +148,25 @@ def test_fused_add_rms_norm_quant_basic(m, n, dtype):
 
 
 @skip_unsupported
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_add_rms_norm_quant_zero_block(dtype):
+    """All-zero inputs must produce zero FP4 payloads and zero scales instead of 0 * rcp(0) = NaN."""
+    device = torch.device("cuda")
+    m, n = 128, 2048
+    hidden_states = torch.zeros(m, n, dtype=dtype, device=device)
+    residual = torch.zeros(m, n, dtype=dtype, device=device)
+    gamma = torch.ones(n, dtype=dtype, device=device)
+    sf_scale = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    normed_fp4, residual_out, sf_out, _ = torch.ops.trtllm.fused_add_rms_norm_quant(
+        hidden_states, residual, gamma, sf_scale, True, eps=1e-6
+    )
+    assert torch.equal(normed_fp4.view(torch.uint8) & 0x77, torch.zeros_like(normed_fp4.view(torch.uint8)))
+    assert torch.equal(residual_out, torch.zeros_like(residual_out))
+    assert torch.equal(sf_out, torch.zeros_like(sf_out))
+
+
+@skip_unsupported
 @pytest.mark.parametrize("m", [1, 16, 64, 128])
 @pytest.mark.parametrize("n", [2048, 4096])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
