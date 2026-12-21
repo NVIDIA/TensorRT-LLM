@@ -274,15 +274,33 @@ class TestConfigDatabaseSync(unittest.TestCase):
             self.assertNotIn(entry.config_path, commands)
             self.assertEqual(entry.recipe_page, guide.as_posix())
             self.assertIn(f"](../../../{entry.config_path})", content)
+        # The installed database module and the checkout supplying the lookup can differ.
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            lookup = checkout / "examples/configs/curated/lookup.yaml"
+            lookup.parent.mkdir(parents=True)
+            lookup.write_text(yaml.safe_dump([beam[0].model_dump()]))
+            files = [checkout / guide, checkout / beam[0].config_path]
+            for path in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            self.assertEqual(list(_module.CuratedRecipeList.from_yaml(lookup)), [beam[0]])
+            for path in files:
+                path.unlink()
+                with self.assertRaises(ValueError) as raised:
+                    _module.CuratedRecipeList.from_yaml(lookup)
+                self.assertIn(
+                    f"Missing recipe file: {path.relative_to(checkout)}", str(raised.exception)
+                )
+                path.touch()
+
         for key, value in (
-            ("config_path", "examples/configs/curated/missing.yaml"),
-            ("recipe_page", "docs/source/missing.md"),
             ("recipe_page", "docs/source/../../outside.md"),
             ("config_path", "/abs/example.yaml"),
             ("recipe_page", "docs/source/../../README.md"),
             ("config_path", str(REPO_ROOT / beam[0].config_path)),
         ):
-            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "Invalid"):
                 _module.CuratedRecipeList.model_validate([{**beam[0].model_dump(), key: value}])
 
     def test_config_database_tests_sync(self):
