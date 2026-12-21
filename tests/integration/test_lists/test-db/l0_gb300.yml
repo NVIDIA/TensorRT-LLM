@@ -18,8 +18,9 @@ l0_gb300:
       stage: pre_merge
       backend: pytorch
   tests:
-  # Exercise the sparse index and quantized weights on the target GPU.
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut
+  # Exercise the sparse index and quantized weights on the target GPU; multi-rank
+  # DEP Lamport tests (gpu2 / gpu4) run post-merge on l0_gb300_multi_gpus.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut -m "not gpu2 and not gpu4"
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
   # MiniMax-M3.1-Flash sm_103 DEP4 context target: single-GPU kernel checks (LM head row rule, k2q, prefill scorer,

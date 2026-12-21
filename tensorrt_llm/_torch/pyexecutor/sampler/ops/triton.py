@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton kernels for finish reasons, compact stop words, embedding bias, beam history gather, and selected logprobs."""
+"""Triton kernels for finish reasons, stop words, embedding bias, beam gather, and logprobs."""
 
 import functools
 from typing import Optional
@@ -17,6 +17,7 @@ __all__ = [
     "sparse_embedding_bias_add",
     "gather_beam_histories",
     "selected_raw_logprobs",
+    "streaming_prompt_logprobs",
     "store_selected_logprobs",
 ]
 
@@ -1090,3 +1091,127 @@ def gather_beam_histories(
         BLOCK=block,
     )
     return out_tokens, out_log_probs
+
+
+@triton.jit(do_not_specialize=("row_stride", "vocab_size"))
+def _streaming_prompt_logprobs_kernel(
+    logits_ptr,
+    targets_ptr,
+    out_target_lp_ptr,
+    out_target_rank_ptr,
+    out_max_ptr,
+    out_log_sum_ptr,
+    row_stride,
+    vocab_size,
+    HAS_TARGETS: tl.constexpr,
+    NORMALIZED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    row_ptr = logits_ptr + row.to(tl.int64) * row_stride
+
+    if HAS_TARGETS:
+        tgt = tl.load(targets_ptr + row).to(tl.int64)
+        in_vocab = (tgt >= 0) & (tgt < vocab_size)
+        safe_tgt = tl.where(in_vocab, tgt, 0)
+        tgt_val = tl.where(in_vocab, tl.load(row_ptr + safe_tgt).to(tl.float32), -float("inf"))
+        gt_count = tl.full((), 0, tl.int32)
+
+    if NORMALIZED:
+        m = tl.full((), 0.0, tl.float32)
+        log_sum = tl.full((), 0.0, tl.float32)
+        if HAS_TARGETS:
+            for start in range(0, vocab_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < vocab_size
+                vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                gt_count += tl.sum((mask & (vals > tgt_val)).to(tl.int32), 0)
+    else:
+        m = tl.full((), -float("inf"), tl.float32)
+        s = tl.full((), 0.0, tl.float32)
+        for start in range(0, vocab_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            mask = cols < vocab_size
+            vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+            tile_max = tl.max(vals, 0)
+            new_m = tl.maximum(m, tile_max)
+            scale_old = tl.where(m == -float("inf"), 0.0, tl.exp(m - new_m))
+            tile_exp = tl.where(new_m == -float("inf"), 0.0, tl.exp(vals - new_m))
+            s = s * scale_old + tl.sum(tl.where(mask, tile_exp, 0.0), 0)
+            m = new_m
+        log_sum = tl.log(s)
+        if HAS_TARGETS:
+            # Compare normalized FP32 logprobs using this kernel's row stats so
+            # FP32 normalization ties share a rank (last bits may differ from F.log_softmax).
+            target_lp = tl.where(in_vocab, (tgt_val - m) - log_sum, -float("inf"))
+            for start in range(0, vocab_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < vocab_size
+                vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                norm_vals = (vals - m) - log_sum
+                gt_count += tl.sum((mask & (norm_vals > target_lp)).to(tl.int32), 0)
+
+    tl.store(out_max_ptr + row, m)
+    tl.store(out_log_sum_ptr + row, log_sum)
+    if HAS_TARGETS:
+        lp = tgt_val if NORMALIZED else (tgt_val - m) - log_sum
+        tl.store(out_target_lp_ptr + row, tl.where(in_vocab, lp, -float("inf")))
+        tl.store(out_target_rank_ptr + row, gt_count + 1)
+
+
+def streaming_prompt_logprobs(
+    logits: torch.Tensor,
+    targets: torch.Tensor | None,
+    *,
+    normalized: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Compute per-row log-softmax normalization stats, target logprob, and 1-based rank.
+
+    Streams over the vocabulary without materializing a ``[rows, vocab]`` FP32
+    log-softmax buffer. For raw logits with targets, pass 1 accumulates online
+    log-sum-exp stats and pass 2 counts strictly greater normalized logprobs.
+
+    Args:
+        logits: CUDA floating-point tensor of shape ``[rows, vocab]`` with unit last stride.
+        targets: Optional contiguous CUDA int64/int32 tensor of shape ``[rows]`` containing
+            target token IDs; out-of-vocabulary IDs report logprob ``-inf``.
+        normalized: Whether ``logits`` already hold log probabilities.
+
+    Returns:
+        ``(target_logprobs, target_ranks, row_max, row_log_sum)`` on ``logits.device``.
+        ``target_logprobs`` (float32) and ``target_ranks`` (int32, 1-based) are None
+        when ``targets`` is None. ``row_max`` and ``row_log_sum`` (float32, ``[rows]``)
+        satisfy ``log_softmax(x) = (x - row_max) - row_log_sum`` (and are 0 when
+        ``normalized=True``).
+    """
+    rows, vocab = logits.shape
+    device = logits.device
+    has_targets = targets is not None
+    out_lp = torch.empty((rows,), dtype=torch.float32, device=device) if has_targets else None
+    out_rank = torch.empty((rows,), dtype=torch.int32, device=device) if has_targets else None
+    out_max = torch.empty((rows,), dtype=torch.float32, device=device)
+    out_log_sum = torch.empty((rows,), dtype=torch.float32, device=device)
+    if rows == 0 or vocab == 0:
+        return out_lp, out_rank, out_max, out_log_sum
+    assert logits.is_cuda, "streaming_prompt_logprobs requires a CUDA tensor"
+    assert logits.stride(1) == 1, "logits must have unit last stride"
+    if targets is not None:
+        assert targets.is_contiguous() and targets.numel() == rows
+    targets_arg = out_max if targets is None else targets
+    target_lp_arg = out_max if out_lp is None else out_lp
+    target_rank_arg = out_max if out_rank is None else out_rank
+    _streaming_prompt_logprobs_kernel[(rows,)](
+        logits,
+        targets_arg,
+        target_lp_arg,
+        target_rank_arg,
+        out_max,
+        out_log_sum,
+        logits.stride(0),
+        vocab,
+        HAS_TARGETS=has_targets,
+        NORMALIZED=normalized,
+        BLOCK=4096,
+        num_warps=8,
+    )
+    return out_lp, out_rank, out_max, out_log_sum

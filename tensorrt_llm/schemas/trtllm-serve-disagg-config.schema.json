@@ -6208,6 +6208,39 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "mamba_state_config": {
+                "properties": {
+                  "kda_2fp4_replay": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "kda_2fp4_replay"
+                ]
+              }
+            },
+            "required": [
+              "mamba_state_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "enable_kv_pool_rebalance": {
+                "not": {
+                  "const": true
+                }
+              },
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
         }
       ],
       "description": "Configuration for the KV cache.",
@@ -7440,6 +7473,14 @@
             "exclude": true
           },
           "title": "Enable Branch Snapshot",
+          "type": "boolean"
+        },
+        "kda_2fp4_replay": {
+          "default": false,
+          "description": "Enable native NVFP4 KDA replay for one-token decode or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 values with E4M3 block scales. Prefill reads and writes the packed checkpoint; decode uses native NVFP4 checkpoint projections and BF16 K/U plus FP32 cumulative-G history of length 16. Requires Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), SM100/SM103, and KV cache manager V2. Disabled by default.",
+          "status": "prototype",
+          "telemetry": {},
+          "title": "Kda 2Fp4 Replay",
           "type": "boolean"
         },
         "periodic_snapshot_interval": {
@@ -11980,7 +12021,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc8/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc9/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -14263,6 +14304,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc8 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc9 trtllm-serve disaggregated --config",
   "type": "object"
 }
