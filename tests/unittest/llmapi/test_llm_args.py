@@ -8472,6 +8472,8 @@ class TestDwdpLaunch:
               tensor_parallel_size=2,
               cp_config=CpConfig(cp_type=CpType.ULYSSES)),
          "requires tensor_parallel_size=1 with Ulysses context parallelism"),
+        (_DWDP_STANDALONE, dict(**_ATTENTION_DP, context_parallel_size=0),
+         "requires context_parallel_size >= 1, but context_parallel_size=0"),
     ],
                              ids=[
                                  "attached-tensor_parallel",
@@ -8486,7 +8488,7 @@ class TestDwdpLaunch:
                                  "enable_locality_domains", "pipeline_parallel",
                                  "ulysses-with-attention_dp",
                                  "cp-without-cp_config", "non-ulysses-cp",
-                                 "ulysses-with-tp"
+                                 "ulysses-with-tp", "nonpositive-cp"
                              ])
     def test_dense_dwdp_requirements(self, dwdp: dict, fields: dict,
                                      error: str) -> None:

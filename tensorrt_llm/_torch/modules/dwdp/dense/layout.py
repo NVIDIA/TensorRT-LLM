@@ -115,6 +115,7 @@ def collect_dense_layout(
     device: torch.device,
     attr_allow: frozenset[str],
     exclude: frozenset[str],
+    owner: nn.Module | None = None,
 ) -> DenseLayout:
     """Collect the anchors and bindings of every covered layer and lay them out (P1, no copies).
 
@@ -147,7 +148,8 @@ def collect_dense_layout(
 
     Left in place with a warning (``config.strict``: :class:`~.types.DenseLayoutError`): a storage
     referenced, through any reference, from more than one ``(layer, segment)``; a storage also
-    referenced by a registered parameter or buffer omitted from a ``(path, module, names)`` root;
+    referenced by an unselected registered parameter or buffer (omitted from a
+    ``(path, module, names)`` root or registered on another module of ``owner``);
     a pooled storage, whose ``nbytes`` exceeds the union of its references' byte ranges by more
     than ``POOLED_SLACK_BYTES``.
 
@@ -174,6 +176,8 @@ def collect_dense_layout(
         attr_allow: Plain attribute names that may anchor a storage
             (the model's ``DWDP_DENSE_ATTR_ALLOW``).
         exclude: Names that never anchor a storage (the model's ``DWDP_DENSE_EXCLUDE``).
+        owner: Optional owning model whose unselected modules are also scanned for registered
+            parameters or buffers sharing storage with selected dense roots.
 
     Returns:
         The layout with anchors, bindings, ``warnings`` and ``digest``; checksums unset.
@@ -199,7 +203,7 @@ def collect_dense_layout(
                 exclude=exclude,
             )
 
-    omitted_holders = _omitted_registered_holders(covered, kinds, device=device)
+    omitted_holders = _omitted_registered_holders(covered, kinds, device=device, owner=owner)
     selected, warnings = _select_anchors(
         walks,
         min_bytes=config.min_bytes,
@@ -573,8 +577,9 @@ def _omitted_registered_holders(
     kinds: Sequence[SegmentKind],
     *,
     device: torch.device,
+    owner: nn.Module | None = None,
 ) -> dict[int, list[str]]:
-    """Storages referenced by registered params/buffers omitted from ``(path, module, names)`` roots."""
+    """Storages referenced by registered params/buffers outside the selected dense roots."""
     modules: dict[int, tuple[str, nn.Module]] = {}
     selected: dict[int, set[str] | None] = {}
     for _layer, roots in covered:
@@ -585,17 +590,24 @@ def _omitted_registered_holders(
                         selected[id(sub)] = None
                 else:
                     mid = id(root)
-                    modules.setdefault(mid, (root_path, root))
+                    for sub_path, sub in root.named_modules(prefix=root_path):
+                        modules.setdefault(id(sub), (sub_path, sub))
                     if mid not in selected:
                         selected[mid] = set(names)
                     elif selected[mid] is not None:
                         selected[mid].update(names)
+    if owner is not None:
+        for mod_path, mod in owner.named_modules():
+            modules.setdefault(id(mod), (mod_path, mod))
 
     omitted: dict[int, list[str]] = {}
     for mid, (root_path, module) in modules.items():
-        chosen = selected.get(mid)
-        if chosen is None:
-            continue
+        if mid in selected:
+            chosen = selected[mid]
+            if chosen is None:
+                continue
+        else:
+            chosen = set()
         for table in (module._parameters, module._buffers):
             for name, tensor in table.items():
                 if tensor is None or name in chosen:

@@ -8765,6 +8765,8 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
         if tp_size != 1:
             reject("tensor_parallel_size=1 with Ulysses context parallelism",
                    f"tensor_parallel_size={tp_size}")
+    elif cp_size != 1:
+        reject("context_parallel_size >= 1", f"context_parallel_size={cp_size}")
     else:
         if not args.enable_attention_dp:
             reject_mode("no expert DWDP and enable_attention_dp=False")

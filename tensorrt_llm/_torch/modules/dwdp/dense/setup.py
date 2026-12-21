@@ -638,6 +638,7 @@ class _DenseSetup:
                 device=self._device,
                 attr_allow=attr_allow,
                 exclude=exclude,
+                owner=self._model,
             )
             if self._moe_layers is not None:
                 _check_coverage(layout, self._moe_layers)

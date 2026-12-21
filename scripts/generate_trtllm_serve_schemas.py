@@ -192,6 +192,7 @@ def _dwdp_launch_rules() -> list[dict]:
             speculative_config=_nullable(dspark_context_kv_only),
             enable_locality_domains={"const": False},
             pipeline_parallel_size={"const": 1},
+            context_parallel_size={"minimum": 1},
         ),
         # Attached to expert DWDP: tensor parallel size 1, the overlap scheduler off.
         when(
@@ -211,11 +212,30 @@ def _dwdp_launch_rules() -> list[dict]:
             enable_attention_dp={"const": False},
             tensor_parallel_size={"const": 1},
         ),
-        # Standalone on an attention-DP instance (context_parallel_size unset or 1).
+        # Standalone with context_parallel_size explicitly 1: attention-DP instance.
         when(
             standalone_dwdp,
             if_props={"context_parallel_size": {"const": 1}},
+            if_required=("context_parallel_size",),
             tensor_parallel_size={"minimum": 2},
+            enable_attention_dp={"const": True},
+        ),
+        # Standalone with attention DP enabled (including when context_parallel_size is omitted
+        # or inherited in a disaggregated worker): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"enable_attention_dp": {"const": True}},
+            if_required=("enable_attention_dp",),
+            context_parallel_size={"const": 1},
+            tensor_parallel_size={"minimum": 2},
+        ),
+        # Standalone with tensor_parallel_size > 1 (including when context_parallel_size is
+        # omitted or inherited): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"tensor_parallel_size": {"minimum": 2}},
+            if_required=("tensor_parallel_size",),
+            context_parallel_size={"const": 1},
             enable_attention_dp={"const": True},
         ),
     ]

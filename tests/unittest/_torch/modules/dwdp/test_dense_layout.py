@@ -554,3 +554,57 @@ def test_named_root_triple_keeps_tied_registered_parameters_replicated() -> None
         ["table.l0_untied"],
         ["table.l0_tied", "table.tied_omitted"],
     ]
+
+
+def test_cross_module_tied_parameter_stays_replicated() -> None:
+    """A tied Parameter registered on an unselected sibling or child module stays replicated."""
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.table = nn.Module()
+            self.table.register_parameter(
+                "l0_untied", nn.Parameter(torch.arange(4096, dtype=torch.float32))
+            )
+            self.table.register_parameter(
+                "l0_sibling_tied", nn.Parameter(torch.arange(4096, dtype=torch.float32))
+            )
+            self.table.register_parameter(
+                "l0_child_tied", nn.Parameter(torch.arange(4096, dtype=torch.float32))
+            )
+            self.table.child = nn.Module()
+            self.table.child.register_parameter("weight", self.table.l0_child_tied)
+            self.head = nn.Module()
+            self.head.register_parameter("weight", self.table.l0_sibling_tied)
+
+    model = _Model()
+
+    class _Layer:
+        def dense_dwdp_roots(self, segment: str) -> list[tuple]:
+            if segment != "attn":
+                return []
+            return [("table", model.table, ("l0_untied", "l0_sibling_tied", "l0_child_tied"))]
+
+    layout = collect_dense_layout(
+        [(0, _Layer())],
+        make_config(segments=("attn",)),
+        num_ranks=2,
+        device=torch.device("cpu"),
+        attr_allow=frozenset(),
+        exclude=frozenset(),
+        owner=model,
+    )
+    assert anchor_paths(layout, 0, ATTN) == [["table.l0_untied"]]
+    assert any("head.weight" in w for w in layout.warnings)
+    assert any("table.child.weight" in w for w in layout.warnings)
+
+    with pytest.raises(DenseLayoutError, match="head.weight"):
+        collect_dense_layout(
+            [(0, _Layer())],
+            make_config(segments=("attn",), strict=True),
+            num_ranks=2,
+            device=torch.device("cpu"),
+            attr_allow=frozenset(),
+            exclude=frozenset(),
+            owner=model,
+        )
