@@ -1588,25 +1588,34 @@ def test_beam_search_cba_insert_and_slots() -> None:
     # diversity_rate, and length_penalty.
     if torch.cuda.is_available():
         K_cu, vocab_cu, end_cu = 4, 4103, 7
-        prompt_cu, gen_cu = 6, 4
-        seq_cu = prompt_cu + gen_cu
+        # Use distinct per-slot prompt lengths with seq_slots=[2, 0] so any
+        # batch-vs-slot indexing bug on prompt_lens diverges from reference.
+        slot_prompt_lens = {2: 6, 0: 3}
+        slot_seq_lens = {2: 10, 0: 8}
         m_ref = _make_cba_metadata(max_batch=3,
                                    K=K_cu,
                                    attn_len=32,
                                    snap_len=16,
-                                   seq_len=seq_cu,
-                                   prompt_len=prompt_cu,
+                                   seq_len=10,
+                                   prompt_len=6,
                                    end_id=end_cu,
                                    batch=2)
         m_ref.seq_slots = torch.tensor([2, 0], dtype=torch.int64)
+        m_ref.seq_lens = torch.tensor([slot_seq_lens[2], slot_seq_lens[0]],
+                                      dtype=torch.int32)
+        for slot, p_len in slot_prompt_lens.items():
+            m_ref.cba.prompt_lens[slot] = p_len
         for s_idx, slot in enumerate((2, 0)):
+            p_len = slot_prompt_lens[slot]
+            s_len = slot_seq_lens[slot]
+            g_len = s_len - p_len
             for b in range(K_cu):
                 m_ref.cache_indirection[slot, b, :] = (b + s_idx) % K_cu
-                m_ref.cba.original_tokens[slot, b, prompt_cu:seq_cu] = (
+                m_ref.cba.original_tokens[slot, b, p_len:s_len] = (
                     100 * (slot + 1) + 10 * b +
-                    torch.arange(gen_cu, dtype=torch.int32))
-                m_ref.cba.original_log_probs[slot, b, prompt_cu:seq_cu] = (
-                    -0.1 * (b + 1) - 0.01 * torch.arange(gen_cu))
+                    torch.arange(g_len, dtype=torch.int32))
+                m_ref.cba.original_log_probs[slot, b, p_len:s_len] = (
+                    -0.1 * (b + 1) - 0.01 * torch.arange(g_len))
             m_ref.cum_log_probs[slot] = torch.tensor([-0.5, -1.0, -1.5, -2.0])
         m_ref.pending_harvest[0, 1] = True  # exercise harvest path on slot 0
 
@@ -1725,6 +1734,33 @@ def test_beam_search_cba_insert_and_slots() -> None:
                                    atol=1e-5)
         torch.testing.assert_close(m_gpu.cba.cba_log_probs.cpu()[valid_cba],
                                    m_ref.cba.cba_log_probs[valid_cba],
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+        # Verify large common logit offset (1e9) preserves normalization precision in fused stage-1.
+        from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import \
+            fused_beam_log_softmax_topk
+
+        offset_logits = torch.full((1, 1024),
+                                   1.0e9,
+                                   dtype=torch.float32,
+                                   device="cuda")
+        fused_vals, _ = fused_beam_log_softmax_topk(
+            offset_logits,
+            beam_width_in=1,
+            row_stride=1,
+            top_k=2,
+            slots=torch.zeros((1, ), dtype=torch.int64, device="cuda"),
+            cum_log_probs=torch.zeros((1, 1),
+                                      dtype=torch.float32,
+                                      device="cuda"),
+            pending_harvest=torch.zeros((1, 1), dtype=torch.bool,
+                                        device="cuda"),
+        )
+        ref_val = torch.log_softmax(offset_logits.cpu(),
+                                    dim=-1)[:, :2].unsqueeze(1)
+        torch.testing.assert_close(fused_vals.cpu(),
+                                   ref_val,
                                    rtol=1e-5,
                                    atol=1e-5)
 

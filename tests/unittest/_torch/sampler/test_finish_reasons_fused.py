@@ -67,8 +67,10 @@ def test_fused_matches_tensor_ops(max_tokens: int, max_beam_width: int) -> None:
             dtype=torch.int32,
             device="cuda",
         )
-        # Pre-seed slot 3 beam 0 with STOP_WORDS to verify existing reasons are preserved.
+        # Pre-seed slot 3 (not finishing) and slot 0 (finishing on LENGTH this step)
+        # with STOP_WORDS to verify existing first_finish_reasons survive and do not re-latch harvest.
         first_fused[3, 0] = FinishReason.STOP_WORDS.value
+        first_fused[0, 0] = FinishReason.STOP_WORDS.value
         harvest_fused = torch.zeros(
             (max_num_sequences, max_beam_width), dtype=torch.bool, device="cuda"
         )
@@ -106,6 +108,8 @@ def test_fused_matches_tensor_ops(max_tokens: int, max_beam_width: int) -> None:
         torch.testing.assert_close(harvest_fused, harvest_ref, rtol=0, atol=0)
         assert first_fused[3, 0].item() == FinishReason.STOP_WORDS.value
         assert harvest_fused[4, 0].item() is True
+        assert first_fused[0, 0].item() == FinishReason.STOP_WORDS.value
+        assert harvest_fused[0, 0].item() is False
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

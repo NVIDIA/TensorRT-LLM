@@ -1353,7 +1353,7 @@ def _beam_log_softmax_topk_finish_kernel(
     ls = tl.load(partial_sum_ptr + row * tiles + t_offs, mask=t_mask, other=0.0)
     m = tl.max(lm, 0)
     s = tl.sum(tl.where(t_mask & (lm != -float("inf")), ls * tl.exp(lm - m), 0.0), 0)
-    lse = m + tl.log(s)
+    log_s = tl.log(s)
 
     harvested = tl.load(harvest_mask_ptr + slot * hm_slot_stride + beam) != 0
     cum_val = tl.load(cum_ptr + slot * cum_slot_stride + beam).to(tl.float32)
@@ -1368,7 +1368,7 @@ def _beam_log_softmax_topk_finish_kernel(
         v = tl.max(tl.where(avail, c_vals, -float("inf")), 0)
         idx = tl.min(tl.where(avail & ((c_vals == v) | (v != v)), c_offs, 2147483647), 0)
         tok = tl.load(cand_ids_ptr + c_base + idx)
-        lp = tl.where(harvested, -float("inf"), (v - lse) + cum_val)
+        lp = tl.where(harvested, -float("inf"), ((v - m) - log_s) + cum_val)
         tl.store(out_vals_ptr + row * TOP_K + k, lp)
         tl.store(out_ids_ptr + row * TOP_K + k, tok)
         avail = avail & (c_offs != idx)
@@ -1730,7 +1730,7 @@ def _cba_update_paths_kernel(
     tile = tl.program_id(1)
     slot = tl.load(slots_ptr + b).to(tl.int64)
     seq_len = tl.load(seq_lens_ptr + b).to(tl.int32)
-    prompt_len = tl.load(prompt_lens_ptr + b).to(tl.int32)
+    prompt_len = tl.load(prompt_lens_ptr + slot).to(tl.int32)
     gen_len = seq_len - prompt_len
     cols = tile * BLOCK + tl.arange(0, BLOCK)
 
