@@ -16,7 +16,7 @@
 import functools
 import os
 import weakref
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from einops import rearrange, repeat
@@ -51,6 +51,9 @@ from .selective_state_update import \
 from .selective_state_update import (selective_state_update_fi,
                                      verify_selective_state_update)
 from .ssd_combined import mamba_chunk_scan_combined, resolve_flashinfer_ssd_env
+
+if TYPE_CHECKING:
+    from .replay_metadata import ReplayMamba2Metadata
 
 
 def _extract_mamba2_extra_attrs(layer_idx: str):
@@ -616,6 +619,11 @@ class Mamba2Mixer(nn.Module):
                             "Dynamic-tree Mamba verify is not supported with "
                             "the replay SSM-cache path (TRTLLM_USE_MAMBA_REPLAY)."
                         )
+                    if self._stochastic_rounding_for_flashinfer:
+                        raise NotImplementedError(
+                            "Dynamic-tree Mamba verify does not support "
+                            "stochastic rounding because the native Triton "
+                            "kernel lacks Philox seed support.")
                     retrieve_next_token = spec_metadata.retrieve_next_token
                     retrieve_next_sibling = spec_metadata.retrieve_next_sibling
                     assert (retrieve_next_token is not None
@@ -728,7 +736,8 @@ class Mamba2Mixer(nn.Module):
                 use_stochastic_rounding = (
                     self._stochastic_rounding_for_replay
                     if use_replay else self._stochastic_rounding_for_flashinfer)
-                replay_meta: Any = mamba_metadata
+                replay_meta = (cast("ReplayMamba2Metadata", mamba_metadata)
+                               if use_replay else None)
                 verify_selective_state_update(
                     verify_mode,
                     ssm_states,
@@ -759,12 +768,12 @@ class Mamba2Mixer(nn.Module):
                         replay_meta.
                         replay_state_indices[num_prefills:num_prefills +
                                              num_decodes]
-                        if use_replay else None),
+                        if replay_meta is not None else None),
                     replay_n_writes=(replay_meta.replay_n_writes
-                                     if use_replay else None),
+                                     if replay_meta is not None else None),
                     replay_work_items=(
                         replay_meta.replay_work_items[:num_decodes]
-                        if use_replay else None),
+                        if replay_meta is not None else None),
                 )
             else:
                 # Non-MTP single-token decode
@@ -774,9 +783,17 @@ class Mamba2Mixer(nn.Module):
                 is_compiling = torch.compiler.is_compiling()
                 if not (self._use_flashinfer and not is_compiling
                         and _flashinfer_row_views_ok(x_d, B_d, C_d)):
-                    x_d = x_d.contiguous()
-                    B_d = B_d.contiguous()
-                    C_d = C_d.contiguous()
+                    if self._use_flashinfer and not is_compiling:
+                        # Force fresh aligned storage: a singleton [1, H, D]
+                        # slice is already contiguous, so .contiguous() would
+                        # keep a misaligned base address.
+                        x_d = x_d.clone(memory_format=torch.contiguous_format)
+                        B_d = B_d.clone(memory_format=torch.contiguous_format)
+                        C_d = C_d.clone(memory_format=torch.contiguous_format)
+                    else:
+                        x_d = x_d.contiguous()
+                        B_d = B_d.contiguous()
+                        C_d = C_d.contiguous()
                 use_stochastic_rounding = self._stochastic_rounding_for_flashinfer
                 kv_cache_manager: Any = attn_metadata.kv_cache_manager
                 rand_seed = (kv_cache_manager.get_mamba_ssm_rand_seed()

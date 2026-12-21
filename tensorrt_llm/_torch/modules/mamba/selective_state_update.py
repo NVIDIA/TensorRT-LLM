@@ -813,10 +813,21 @@ def verify_selective_state_update(
         replay_work_items: Packed replay work-item table required in ``REPLAY`` mode.
 
     Raises:
-        ValueError: If ``verify_mode`` is unsupported.
-        NotImplementedError: If ``is_dyn_tree`` and ``use_stochastic_rounding`` are both enabled.
+        ValueError: If ``verify_mode`` is unsupported or required mode buffers are missing.
+        NotImplementedError: If dynamic-tree verification is combined with replay or
+            stochastic rounding.
     """
+    if is_dyn_tree and use_stochastic_rounding:
+        raise NotImplementedError(
+            "Dynamic-tree Mamba verify does not support stochastic "
+            "rounding because the native Triton kernel lacks Philox "
+            "seed support.")
+
     if verify_mode is Mamba2VerifyMode.REPLAY:
+        if is_dyn_tree or retrieve_parent_token is not None:
+            raise NotImplementedError(
+                "Dynamic-tree Mamba verify is not supported with "
+                "the replay SSM-cache path.")
         if use_stochastic_rounding:
             seed_view = _advance_philox_seed(rand_seed)
             replay_selective_state_update(
@@ -873,6 +884,13 @@ def verify_selective_state_update(
     if verify_mode is not Mamba2VerifyMode.INTERMEDIATE:
         raise ValueError(f"Unsupported Mamba2VerifyMode: {verify_mode!r}")
 
+    if intermediate_states_buffer is None:
+        raise ValueError(
+            "Mamba2VerifyMode.INTERMEDIATE requires intermediate_states_buffer")
+    if is_dyn_tree and retrieve_parent_token is None:
+        raise ValueError(
+            "Dynamic-tree Mamba verify requires retrieve_parent_token")
+
     # CUDA custom op, Triton kernel, and flashinfer need contiguous inputs.
     x = x.contiguous()
     B = B.contiguous()
@@ -901,11 +919,6 @@ def verify_selective_state_update(
         return
 
     if is_dyn_tree:
-        if use_stochastic_rounding:
-            raise NotImplementedError(
-                "Dynamic-tree Mamba verify does not support stochastic "
-                "rounding because the native Triton kernel lacks Philox "
-                "seed support.")
         # FlashInfer SSU cannot restore tree-parent states; route to native Triton.
         selective_state_update(
             state,

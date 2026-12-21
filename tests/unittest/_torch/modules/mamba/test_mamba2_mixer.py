@@ -90,7 +90,11 @@ def _column_ptrs(zxbcdt: torch.Tensor) -> list[int]:
 
 
 def _run_decode(
-    mixer: Mamba2Mixer, monkeypatch: pytest.MonkeyPatch, layout: str, entry: str = "forward_core"
+    mixer: Mamba2Mixer,
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str,
+    entry: str = "forward_core",
+    batch: int = _BATCH,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...]]:
     """Run one decode step on fresh inputs (same values for every layout).
 
@@ -99,18 +103,18 @@ def _run_decode(
     """
     width, first = _LAYOUTS[layout]
     gen = torch.Generator(device="cuda").manual_seed(1)
-    values = torch.randn(_BATCH, _D_IN_PROJ, generator=gen, device="cuda")
+    values = torch.randn(batch, _D_IN_PROJ, generator=gen, device="cuda")
     conv_state = torch.randn(_SLOTS, _CONV_DIM, _D_CONV - 1, generator=gen, device="cuda")
     ssm_state = torch.randn(_SLOTS, _HEADS, _HEAD_DIM, _D_STATE, generator=gen, device="cuda")
-    slots = torch.randperm(_SLOTS, generator=gen, device="cuda")[:_BATCH].int()
-    zxbcdt = torch.zeros(_BATCH, width, dtype=torch.bfloat16, device="cuda")
+    slots = torch.randperm(_SLOTS, generator=gen, device="cuda")[:batch].int()
+    zxbcdt = torch.zeros(batch, width, dtype=torch.bfloat16, device="cuda")
     zxbcdt = zxbcdt[:, first : first + _D_IN_PROJ]
     zxbcdt.copy_(values)
     conv_state = conv_state.to(torch.bfloat16)
     ssm_state = ssm_state.to(torch.bfloat16)
-    out = torch.zeros(_BATCH, _D_INNER, dtype=torch.bfloat16, device="cuda")
+    out = torch.zeros(batch, _D_INNER, dtype=torch.bfloat16, device="cuda")
 
-    from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2VerifyMode
+    from tensorrt_llm._torch.modules.mamba.replay_metadata import Mamba2VerifyMode
 
     layer_cache = SimpleNamespace(
         conv=conv_state,
@@ -119,9 +123,9 @@ def _run_decode(
     )
     metadata = SimpleNamespace(
         num_contexts=0,
-        seq_lens=torch.ones(_BATCH, dtype=torch.int32),
+        seq_lens=torch.ones(batch, dtype=torch.int32),
         num_ctx_tokens=0,
-        num_tokens=_BATCH,
+        num_tokens=batch,
         kv_cache_manager=SimpleNamespace(
             mamba_layer_cache=lambda layer_idx: layer_cache,
             is_speculative=lambda: False,
@@ -163,12 +167,12 @@ def _run_decode(
 
 
 def _run_decode_with_copies(
-    mixer: Mamba2Mixer, monkeypatch: pytest.MonkeyPatch
+    mixer: Mamba2Mixer, monkeypatch: pytest.MonkeyPatch, batch: int = _BATCH
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reference: the aligned layout with the x/B/C copies forced."""
     with monkeypatch.context() as m:
         m.setattr(mamba2_mixer_mod, "_flashinfer_row_views_ok", lambda *tensors: False)
-        out, ssm_state, _, xbc = _run_decode(mixer, monkeypatch, "aligned")
+        out, ssm_state, _, xbc = _run_decode(mixer, monkeypatch, "aligned", batch=batch)
     assert all(t.is_contiguous() for t in xbc)
     return out, ssm_state
 
@@ -190,17 +194,25 @@ def test_mamba2_decode_passes_aligned_strided_views(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("layout", ["misaligned_pointer", "misaligned_stride"])
+@pytest.mark.parametrize(
+    "layout,batch",
+    [
+        ("misaligned_pointer", _BATCH),
+        ("misaligned_stride", _BATCH),
+        ("misaligned_pointer", 1),
+    ],
+)
 def test_mamba2_decode_copies_misaligned_views(
-    layout: str, monkeypatch: pytest.MonkeyPatch
+    layout: str, batch: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mixer = _make_decode_mixer()
-    out, ssm_state, zxbcdt, xbc = _run_decode(mixer, monkeypatch, layout)
-    # The state update gets contiguous copies, not the views.
+    out, ssm_state, zxbcdt, xbc = _run_decode(mixer, monkeypatch, layout, batch=batch)
+    # The state update gets fresh aligned contiguous copies, even for singleton batch=1.
     assert all(t.is_contiguous() for t in xbc)
+    assert all(t.data_ptr() % 16 == 0 for t in xbc)
     assert not {t.data_ptr() for t in xbc} & set(_column_ptrs(zxbcdt))
 
-    ref_out, ref_ssm_state = _run_decode_with_copies(mixer, monkeypatch)
+    ref_out, ref_ssm_state = _run_decode_with_copies(mixer, monkeypatch, batch=batch)
     assert torch.equal(out, ref_out)
     assert torch.equal(ssm_state, ref_ssm_state)
 
@@ -235,11 +247,18 @@ def test_mamba2_mixer_preresolves_flashinfer_ssd_behind_sm100(
     non_sm100_mixer = _build_mixer()
     assert non_sm100_mixer._use_flashinfer_ssd is False
 
-    # SM100 resolves the env switch once at init and passes it to prefill SSD.
+    # SM100 uses the real resolver and honors both TRTLLM_USE_MAMBA_FI_SSD=0 and =1.
+    from tensorrt_llm._torch.modules.mamba.ssd_combined import resolve_flashinfer_ssd_env
+
     monkeypatch.setattr(mamba2_mixer_mod, "is_sm_100f", lambda: True)
-    monkeypatch.setattr(mamba2_mixer_mod, "resolve_flashinfer_ssd_env", lambda: True)
-    sm100_mixer = _build_mixer()
-    assert sm100_mixer._use_flashinfer_ssd is True
+    monkeypatch.setattr(mamba2_mixer_mod, "resolve_flashinfer_ssd_env", resolve_flashinfer_ssd_env)
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_FI_SSD", "0")
+    sm100_off_mixer = _build_mixer()
+    assert sm100_off_mixer._use_flashinfer_ssd is False
+
+    monkeypatch.setenv("TRTLLM_USE_MAMBA_FI_SSD", "1")
+    sm100_on_mixer = _build_mixer()
+    assert sm100_on_mixer._use_flashinfer_ssd is True
 
     captured: list[bool | None] = []
     monkeypatch.setattr(mamba2_mixer_mod, "resolve_flashinfer_ssd_env", _fail_env)
@@ -253,7 +272,7 @@ def test_mamba2_mixer_preresolves_flashinfer_ssd_behind_sm100(
         )[1],
     )
 
-    conv_states = torch.zeros(2, sm100_mixer.tp_conv_dim, 3, dtype=torch.bfloat16)
+    conv_states = torch.zeros(2, sm100_on_mixer.tp_conv_dim, 3, dtype=torch.bfloat16)
     ssm_states = torch.zeros(2, 4, 16, 16, dtype=torch.float32)
     layer_cache = SimpleNamespace(conv=conv_states, temporal=ssm_states)
     kv_mgr = SimpleNamespace(mamba_layer_cache=lambda _idx: layer_cache)
@@ -273,12 +292,140 @@ def test_mamba2_mixer_preresolves_flashinfer_ssd_behind_sm100(
         num_tokens=2,
         kv_cache_manager=kv_mgr,
     )
-    d_in_proj = sm100_mixer.tp_d_inner + sm100_mixer.tp_conv_dim + sm100_mixer.tp_nheads
+    d_in_proj = sm100_on_mixer.tp_d_inner + sm100_on_mixer.tp_conv_dim + sm100_on_mixer.tp_nheads
     zxbcdt = torch.zeros(2, d_in_proj, dtype=torch.bfloat16)
-    out = torch.empty(2, sm100_mixer.tp_d_inner, dtype=torch.bfloat16)
+    out = torch.empty(2, sm100_on_mixer.tp_d_inner, dtype=torch.bfloat16)
 
-    sm100_mixer.forward_core(zxbcdt, attn_meta, mamba_meta, None, out)
-    assert captured == [True]
+    sm100_off_mixer.forward_core(zxbcdt, attn_meta, mamba_meta, None, out)
+    sm100_on_mixer.forward_core(zxbcdt, attn_meta, mamba_meta, None, out)
+    assert captured == [False, True]
+
+
+@pytest.mark.cpu_only
+def test_ssd_combined_selector_honors_explicit_use_flashinfer_ssd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.modules.mamba import ssd_combined as ssd_mod
+
+    routes: list[str] = []
+
+    def _fail() -> bool:
+        raise AssertionError("hardware/env resolver must not run when use_flashinfer_ssd is set")
+
+    monkeypatch.setattr(ssd_mod, "is_sm_100f", _fail)
+    monkeypatch.setattr(ssd_mod, "resolve_flashinfer_ssd_env", _fail)
+    monkeypatch.setattr(
+        ssd_mod,
+        "_mamba_chunk_scan_flashinfer_fwd",
+        lambda *a, **kw: (routes.append("flashinfer"), torch.zeros(1))[1],
+    )
+    monkeypatch.setattr(
+        ssd_mod,
+        "_mamba_chunk_scan_combined_fwd",
+        lambda *a, **kw: (routes.append("triton"), (torch.zeros(1),) * 5)[1],
+    )
+
+    # Supported tile shape: chunk_size=128, dstate=128, headdim=64.
+    x_ok = torch.zeros(1, 16, 4, 64, dtype=torch.bfloat16)
+    dt = torch.zeros(1, 16, 4, dtype=torch.float32)
+    A = torch.zeros(4, dtype=torch.float32)
+    B_ok = torch.zeros(1, 16, 1, 128, dtype=torch.bfloat16)
+    C_ok = torch.zeros(1, 16, 1, 128, dtype=torch.bfloat16)
+
+    ssd_mod.mamba_chunk_scan_combined(x_ok, dt, A, B_ok, C_ok, 128, use_flashinfer_ssd=False)
+    ssd_mod.mamba_chunk_scan_combined(x_ok, dt, A, B_ok, C_ok, 128, use_flashinfer_ssd=True)
+    ssd_mod.mamba_chunk_scan_combined(x_ok, dt, A, B_ok, C_ok, 128, z=x_ok, use_flashinfer_ssd=True)
+    # Unsupported shape (headdim=32) falls back to Triton even when use_flashinfer_ssd=True.
+    x_bad = torch.zeros(1, 16, 4, 32, dtype=torch.bfloat16)
+    ssd_mod.mamba_chunk_scan_combined(x_bad, dt, A, B_ok, C_ok, 128, use_flashinfer_ssd=True)
+
+    assert routes == ["triton", "flashinfer", "triton", "triton"]
+
+
+@pytest.mark.cpu_only
+def test_mamba2_mixer_verify_forwards_delta_softplus_and_rejects_tree_rounding_before_conv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.modules.mamba.replay_metadata import Mamba2VerifyMode
+
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    monkeypatch.setenv("TRTLLM_MAMBA_TOKEN_MAJOR_CONV", "1")
+    monkeypatch.setattr(mamba2_mixer_mod, "is_sm_100f", lambda: False)
+
+    mixer = Mamba2Mixer(
+        d_model=64,
+        d_state=16,
+        d_conv=4,
+        nheads=4,
+        n_groups=1,
+        head_dim=16,
+        chunk_size=16,
+        delta_softplus=False,
+        layer_idx=0,
+        dtype=torch.bfloat16,
+    )
+    mixer.post_load_weights()
+
+    captured_verify: list[dict[str, object]] = []
+    conv_calls: list[int] = []
+    monkeypatch.setattr(
+        mamba2_mixer_mod,
+        "causal_conv1d_update_triton",
+        lambda x, *a, **kw: (conv_calls.append(1), x)[1],
+    )
+    monkeypatch.setattr(
+        mamba2_mixer_mod,
+        "verify_selective_state_update",
+        lambda *a, **kw: captured_verify.append(kw),
+    )
+
+    conv_states = torch.zeros(2, mixer.tp_conv_dim, 3, dtype=torch.bfloat16)
+    ssm_states = torch.zeros(2, 4, 16, 16, dtype=torch.float32)
+    inter_conv = torch.zeros(2, 2, mixer.tp_conv_dim, 3, dtype=torch.bfloat16)
+    inter_ssm = torch.zeros(2, 2, 4, 16, 16, dtype=torch.float32)
+    layer_cache = SimpleNamespace(
+        conv=conv_states,
+        temporal=ssm_states,
+        intermediate_conv_window=inter_conv,
+        intermediate_ssm=inter_ssm,
+        mamba2_verify_mode=Mamba2VerifyMode.INTERMEDIATE,
+        mamba_ssm_rand_seed=torch.tensor([5, 20], dtype=torch.int64),
+    )
+    kv_mgr = SimpleNamespace(
+        mamba_layer_cache=lambda _idx: layer_cache,
+        is_speculative=lambda: True,
+        intermediate_state_indices=torch.tensor([0, 1], dtype=torch.int32),
+    )
+    mamba_meta = SimpleNamespace(state_indices=torch.tensor([0], dtype=torch.int32))
+    attn_meta = SimpleNamespace(
+        num_contexts=0,
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        num_ctx_tokens=0,
+        num_tokens=2,
+        kv_cache_manager=kv_mgr,
+    )
+    spec_meta = SimpleNamespace(runtime_draft_len=1, is_spec_dec_dynamic_tree=False)
+    d_in_proj = mixer.tp_d_inner + mixer.tp_conv_dim + mixer.tp_nheads
+    zxbcdt = torch.zeros(2, d_in_proj, dtype=torch.bfloat16)
+    out = torch.empty(2, mixer.tp_d_inner, dtype=torch.bfloat16)
+
+    # 1. Mixer forwards delta_softplus=False through verify_selective_state_update.
+    mixer.forward_core(zxbcdt, attn_meta, mamba_meta, spec_meta, out)
+    assert len(captured_verify) == 1
+    assert captured_verify[0]["dt_softplus"] is False
+
+    # 2. Dynamic-tree + stochastic rounding fails before conv1d mutates conv_states.
+    conv_calls.clear()
+    mixer._stochastic_rounding_for_flashinfer = True
+    tree_spec = SimpleNamespace(
+        runtime_draft_len=1,
+        is_spec_dec_dynamic_tree=True,
+        retrieve_next_token=torch.zeros(1, 2, dtype=torch.int32),
+        retrieve_next_sibling=torch.zeros(1, 2, dtype=torch.int32),
+    )
+    with pytest.raises(NotImplementedError, match="stochastic rounding"):
+        mixer.forward_core(zxbcdt, attn_meta, mamba_meta, tree_spec, out)
+    assert conv_calls == []
 
 
 @pytest.mark.cpu_only
@@ -305,7 +452,7 @@ def test_verify_selective_state_update_routes_verify_modes(
         lambda *a, **kw: calls.append(("native", kw)),
     )
 
-    def fake_default_ssu(*args, **kwargs):
+    def fake_default_ssu(*args: object, **kwargs: object) -> None:
         calls.append(("default", kwargs))
 
     t = torch.zeros(1)
@@ -328,8 +475,8 @@ def test_verify_selective_state_update_routes_verify_modes(
         intermediate_state_indices=t,
     )
 
-    # 1. REPLAY mode uses replay kernel with PDL and increments Philox seed.
-    seed = torch.tensor([5], dtype=torch.int32)
+    # 1. REPLAY mode uses replay kernel and increments persistent int64 Philox seed buffer.
+    seed = torch.tensor([5, 20], dtype=torch.int64)
     ssu_mod.verify_selective_state_update(
         Mamba2VerifyMode.REPLAY,
         t,
@@ -348,10 +495,12 @@ def test_verify_selective_state_update_routes_verify_modes(
         replay_work_items=t,
         **base_kwargs,
     )
-    assert seed.item() == 6
+    assert seed.tolist() == [6, 21]
     assert calls[-1][0] == "replay"
-    assert calls[-1][1]["launch_with_pdl"] is True
-    assert calls[-1][1]["rand_seed"].item() == 6
+    replay_seed = calls[-1][1]["rand_seed"]
+    assert isinstance(replay_seed, torch.Tensor)
+    assert replay_seed.shape == (1,) and replay_seed.dtype == torch.int64
+    assert replay_seed.data_ptr() == seed.data_ptr() and replay_seed.item() == 6
 
     # 2. INTERMEDIATE with MTP custom op (no stochastic rounding).
     ssu_mod.verify_selective_state_update(
@@ -367,6 +516,7 @@ def test_verify_selective_state_update_routes_verify_modes(
         **base_kwargs,
     )
     assert calls[-1][0] == "mtp_custom_op"
+    assert calls[-1][1]["disable_state_update"] is True
 
     # 3. INTERMEDIATE dynamic tree routes to native Triton with retrieve_parent_token.
     parent_tok = torch.tensor([[0, 0, 1]], dtype=torch.int32)
@@ -386,8 +536,9 @@ def test_verify_selective_state_update_routes_verify_modes(
     assert calls[-1][0] == "native"
     assert calls[-1][1]["retrieve_parent_token"] is parent_tok
     assert calls[-1][1]["dt_softplus"] is False
+    assert calls[-1][1]["disable_state_update"] is True
 
-    # Dynamic tree rejects stochastic rounding explicitly instead of dropping it.
+    # Invalid mode/flag combinations fail before advancing the Philox seed.
     with pytest.raises(NotImplementedError, match="stochastic rounding"):
         ssu_mod.verify_selective_state_update(
             Mamba2VerifyMode.INTERMEDIATE,
@@ -404,8 +555,58 @@ def test_verify_selective_state_update_routes_verify_modes(
             retrieve_parent_token=parent_tok,
             **base_kwargs,
         )
+    with pytest.raises(NotImplementedError, match="replay"):
+        ssu_mod.verify_selective_state_update(
+            Mamba2VerifyMode.REPLAY,
+            t,
+            t,
+            t,
+            t,
+            t,
+            t,
+            t,
+            is_dyn_tree=True,
+            retrieve_parent_token=parent_tok,
+            layer_cache=layer_cache,
+            replay_batch_indices=t,
+            replay_n_writes=t,
+            replay_work_items=t,
+            **base_kwargs,
+        )
+    with pytest.raises(ValueError, match="intermediate_states_buffer"):
+        ssu_mod.verify_selective_state_update(
+            Mamba2VerifyMode.INTERMEDIATE,
+            t,
+            t,
+            t,
+            t,
+            t,
+            t,
+            t,
+            use_stochastic_rounding=True,
+            rand_seed=seed,
+            **{**base_kwargs, "intermediate_states_buffer": None},
+        )
+    assert seed.tolist() == [6, 21]
 
-    # 4. INTERMEDIATE linear default uses selective_state_update_func (including with rounding).
+    # 4. INTERMEDIATE linear default uses selective_state_update_func with rounding off and on.
+    ssu_mod.verify_selective_state_update(
+        Mamba2VerifyMode.INTERMEDIATE,
+        t,
+        t,
+        t,
+        t,
+        t,
+        t,
+        t,
+        use_mtp_custom_op=False,
+        use_stochastic_rounding=False,
+        **base_kwargs,
+    )
+    assert calls[-1][0] == "default"
+    assert calls[-1][1]["disable_state_update"] is True
+    assert "rand_seed" not in calls[-1][1]
+
     ssu_mod.verify_selective_state_update(
         Mamba2VerifyMode.INTERMEDIATE,
         t,
@@ -420,7 +621,8 @@ def test_verify_selective_state_update_routes_verify_modes(
         rand_seed=seed,
         **{**base_kwargs, "dt_softplus": False},
     )
-    assert seed.item() == 7
+    assert seed.tolist() == [7, 22]
     assert calls[-1][0] == "default"
+    assert calls[-1][1]["disable_state_update"] is True
     assert calls[-1][1]["rand_seed"].item() == 7
     assert calls[-1][1]["dt_softplus"] is False

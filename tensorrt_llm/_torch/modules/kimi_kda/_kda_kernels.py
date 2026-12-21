@@ -594,6 +594,7 @@ def kda_mtp_replay_num_spec(
 _FLA_KDA_MOD: Optional[ModuleType] = None
 _FLA_KDA_RECURRENT_MOD: Optional[ModuleType] = None
 _MTP_REPLAY_MOD: Optional[ModuleType] = None
+_FlaRecurrentKdaFn = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 
 def _get_fla_kda_mod() -> ModuleType:
@@ -609,13 +610,10 @@ def _get_fla_chunk_kda() -> Callable[..., tuple[torch.Tensor, Optional[torch.Ten
     return _get_fla_kda_mod().chunk_kda
 
 
-def _get_fla_recurrent_kda() -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+def _get_fla_recurrent_kda() -> _FlaRecurrentKdaFn:
     """Return ``fla.ops.kda.fused_recurrent_kda`` from the cached module."""
     # FLA's input_guard annotation also includes its one-argument decorator factory.
-    return cast(
-        Callable[..., tuple[torch.Tensor, torch.Tensor]],
-        _get_fla_kda_mod().fused_recurrent_kda,
-    )
+    return cast(_FlaRecurrentKdaFn, _get_fla_kda_mod().fused_recurrent_kda)
 
 
 def _get_fla_recurrent_kda_fwd() -> Callable[..., tuple[torch.Tensor, Optional[torch.Tensor]]]:
@@ -716,8 +714,8 @@ class KDAKernelDispatch:
         )
         return cls(
             use_optimized_prefill=opt_prefill_enabled and kernel_shape_ok and valid_bound,
-            use_optimized_decode=kernel_shape_ok,
-            use_optimized_verify=kernel_shape_ok,
+            use_optimized_decode=kernel_shape_ok and valid_bound,
+            use_optimized_verify=kernel_shape_ok and valid_bound,
         )
 
     @property
@@ -747,9 +745,16 @@ class KDAKernelDispatch:
         max_seqlen: int,
         fuse_prefill_conv: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run prefill short convolution and update ``conv_pool`` in place."""
+        """Run prefill short convolution and update ``conv_pool`` in place.
+
+        When ``uses_optimized_prefill`` and ``fuse_prefill_conv`` are both true,
+        expects token-major ``packed_conv`` of shape ``[T, 3D]`` or ``[T, 4D]``
+        and returns ``(q, k, v)``. Otherwise expects channel-major ``[3D, T]``
+        and returns the single convolved ``[3D, T]`` tensor.
+        """
         if self.uses_optimized_prefill and fuse_prefill_conv:
-            _load_prefill_module()
+            if _PREFILL_MODULE is None:
+                _load_prefill_module()
             return torch.ops.trtllm.kda_prefill_conv(
                 packed_conv,
                 conv_weight,

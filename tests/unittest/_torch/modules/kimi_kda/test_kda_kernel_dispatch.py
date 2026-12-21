@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """CPU unit tests for KDAKernelDispatch routing and mixer weight finalization."""
 
 from __future__ import annotations
@@ -41,11 +53,21 @@ def test_for_layer_resolves_env_switches_and_shape_gates(monkeypatch: pytest.Mon
 
     monkeypatch.setenv("TLLM_KDA_ENABLE_OPT_PREFILL", "1")
     monkeypatch.setenv("TLLM_KDA_ENABLE_INDEXED_STATE_POOL", "1")
+    all_opt = KDAKernelDispatch.for_layer(
+        head_k_dim=128, head_dim=128, conv_kernel=4, gate_lower_bound=-5.0
+    )
+    assert all_opt.uses_optimized_prefill
+    assert all_opt.uses_optimized_decode
+    assert all_opt.uses_optimized_verify
+    assert all_opt.use_indexed_ssm_pool
+
+    # Missing gate_lower_bound must reject optimized decode/verify too (kdaDecodeOp requires a bound).
     bad_bound = KDAKernelDispatch.for_layer(
         head_k_dim=128, head_dim=128, conv_kernel=4, gate_lower_bound=None
     )
     assert not bad_bound.uses_optimized_prefill
-    assert bad_bound.uses_optimized_decode
+    assert not bad_bound.uses_optimized_decode
+    assert not bad_bound.uses_optimized_verify
     assert bad_bound.use_indexed_ssm_pool
 
     bad_shape = KDAKernelDispatch.for_layer(

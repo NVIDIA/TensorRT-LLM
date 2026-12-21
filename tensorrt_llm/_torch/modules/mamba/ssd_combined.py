@@ -18,6 +18,7 @@
 
 import functools
 import os
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -441,7 +442,7 @@ def mamba_chunk_scan_combined(
     return_final_states=False,
     return_varlen_states=False,
     state_dtype=None,
-    use_flashinfer_ssd=None,
+    use_flashinfer_ssd: Optional[bool] = None,
 ):
     """
     Argument:
