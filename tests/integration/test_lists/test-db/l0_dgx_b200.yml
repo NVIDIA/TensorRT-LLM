@@ -192,7 +192,6 @@ l0_dgx_b200:
       backend: pytorch
       orchestrator: mpi
   tests:
-  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp4_gentp4
   - disaggregated/test_disaggregated.py::test_disaggregated_overlap_gen_first[ctx_pp4]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_auto_dtype_with_helix[fifo_v2-cudagraph:with_padding-pp1dp2cp2-overlap_on] TIMEOUT (60)
   # DeepSeek-V4.1-Flash 1P1D: attention DP4/EP4 context and generation workers, DSpark on
@@ -346,6 +345,7 @@ l0_dgx_b200:
       orchestrator: mpi
   tests:
   - accuracy/test_disaggregated_serving.py::TestQwen3NextInstruct::test_auto_dtype[use_py_transceiver=True] TIMEOUT (60)
+  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp4_gentp4
   - unittest/_torch/visual_gen/multi_gpu/test_flux2_transformer_parallel.py
   # MiniMax-H3 peer-write Ulysses on eight ranks, where a rank owns 7 heads: the QKV GEMM that
   # stores into the head owners, the store kernels and the copy-engine return.

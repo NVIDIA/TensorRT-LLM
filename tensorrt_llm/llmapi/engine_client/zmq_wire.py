@@ -35,7 +35,12 @@ from tensorrt_llm.executor.request import (
     StartProfileRequest,
     StopProfileRequest,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError, ResponseWrapper
+from tensorrt_llm.executor.utils import (
+    EngineDeadError,
+    ErrorResponse,
+    RequestRejectedError,
+    ResponseWrapper,
+)
 from tensorrt_llm.executor.zmq_wire.codec import (
     DENSE_BIAS_SIZE_SUB_TAG,
     ZmqFinishReason,
@@ -63,6 +68,7 @@ from tensorrt_llm.executor.zmq_wire.tensor_handles import (
     request_tensor_handles,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
+    ENGINE_DEAD_SENTINEL_SUB_TAG,
     ChannelTag,
     FrameAuthError,
     FrameFormatError,
@@ -595,6 +601,8 @@ def proxy_send_request(
     session_key: object = None,
     peer_protocol_minor: int | None = None,
     original_request: GenerationRequest | None = None,
+    shm_token: str | None = None,
+    pre_send_check: Callable[[], None] | None = None,
 ) -> bool:
     """Send ``request`` as a serve_engine.v1 frame.
 
@@ -775,7 +783,7 @@ def proxy_send_request(
             ):
                 raise StrictProtoWireError("Dense embedding_bias requires protocol v1.2")
             sub_tag = frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
-            with capture_encode_rollback() as rb_journal:
+            with wc.use_shm_token(shm_token), capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
                     [request],
                     consumed_frame_seq=consumed_seq,
@@ -867,6 +875,8 @@ def proxy_send_request(
                         f"(engine supports v1.{peer_protocol_minor})"
                     )
                 wire_request.accepts_external_tensor_results = not legacy_multimodal
+                if pre_send_check is not None:
+                    pre_send_check()
                 if req_handle is not None:
                     # Register before sending so a fast worker response or concurrent on_drop
                     # cannot race ahead of tracking and leave a stale entry behind.
@@ -1252,6 +1262,19 @@ def proxy_decode_raw_frame(
     tag, _sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
     _bump_stat("proto_frames_recv")
     if tag == ChannelTag.SHUTDOWN_SENTINEL:
+        if _sub_tag == ENGINE_DEAD_SENTINEL_SUB_TAG:
+            raw_reason = payload.decode("utf-8", errors="replace").strip()
+            if raw_reason.startswith("unavailable:"):
+                leader_dead = False
+                reason = raw_reason[len("unavailable:") :].strip()
+            elif raw_reason.startswith("leader_dead:"):
+                leader_dead = True
+                reason = raw_reason[len("leader_dead:") :].strip()
+            else:
+                return None
+            err = EngineDeadError(RuntimeError(reason or "Supervised engine worker died"))
+            err._leader_confirmed_dead = leader_dead  # type: ignore[attr-defined]
+            raise err
         return None
     if tag != ChannelTag.SERVER_MESSAGE:
         raise StrictProtoWireError(f"Proxy expected SERVER_MESSAGE frame, got {tag!r}")

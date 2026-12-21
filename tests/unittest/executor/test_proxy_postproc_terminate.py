@@ -117,6 +117,23 @@ def test_error_response_is_delivered_and_popped_without_reading_result():
     assert 7 not in proxy._results
 
 
+@pytest.mark.cpu_only
+def test_late_error_response_is_dropped_without_reading_result():
+    """A late or lost-race errored response is dropped cleanly without reading ``.result``."""
+    proxy = _make_proxy()
+    queue = _RecordingQueue()
+    already_notified = SimpleNamespace(queue=queue, _proxy_terminal_error_notified=True)
+    proxy._results = {8: already_notified}
+
+    late_unmapped = _ErrorLlmResponse(client_id=7)
+    lost_race = _ErrorLlmResponse(client_id=8)
+    proxy.result_queue = _FakeResultQueue([[late_unmapped, lost_race]])
+
+    assert proxy.dispatch_result_task() is True
+    assert queue.delivered == []
+    assert 8 not in proxy._results
+
+
 def test_packed_responses_are_delivered_like_individual_ones():
     """A rank's packed batch reaches the same queues as responses sent one by one."""
     proxy = _make_proxy()

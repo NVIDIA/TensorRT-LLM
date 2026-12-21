@@ -2066,17 +2066,16 @@ def test_shutdown_and_death_sweeps_preserve_claimed_unavailable_error(
             proxy._close_frontend_services()
         else:
             detached = False
+            orig_fail_results_once = proxy._fail_results_once
 
-            class _DetachPoolAfterSnapshot(dict):
-                def values(self) -> Any:
-                    nonlocal detached
-                    snapshot = list(super().values())
-                    if not detached:
-                        detached = True
-                        proxy._close_frontend_services()
-                    return snapshot
+            def _detach_pool_after_snapshot(*args: Any, **kwargs: Any) -> int:
+                nonlocal detached
+                if not detached:
+                    detached = True
+                    proxy._close_frontend_services()
+                return orig_fail_results_once(*args, **kwargs)
 
-            proxy._results = _DetachPoolAfterSnapshot(proxy._results)
+            monkeypatch.setattr(proxy, "_fail_results_once", _detach_pool_after_snapshot)
             proxy._mark_engine_dead(RuntimeError("worker death"))
             assert detached
             assert proxy._frontend_postproc_pool is None

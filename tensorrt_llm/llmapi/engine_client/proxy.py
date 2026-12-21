@@ -27,6 +27,7 @@ import time
 import weakref
 from copy import copy
 from dataclasses import replace
+from pathlib import Path
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Optional,
                     Tuple, Union)
@@ -63,7 +64,8 @@ from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
                                get_spawn_proxy_process_env, is_llm_response,
                                multi_frontend_request_addr,
                                multi_frontend_result_addr, namespace_client_id,
-                               print_alive_threads)
+                               print_alive_threads, supervised_dead_marker_name,
+                               supervised_request_shm_token)
 # yapf: enable
 from ...executor.worker import GenerationExecutorWorker, worker_main
 from ...executor.worker_process_monitor import (WorkerProcessIdentity,
@@ -89,6 +91,10 @@ __all__ = [
     "GenerationExecutorProxy",
     "GenerationExecutorFrontendProxy",
 ]
+
+
+class _RequestSendTimeoutError(TimeoutError):
+    """Raised when a bounded request-queue send times out under backpressure."""
 
 
 class _RequestSender:
@@ -124,16 +130,31 @@ class _RequestSender:
                  error_queue: Queue,
                  serve_engine_wire_mode: str = "off",
                  *,
-                 batch_requests: bool = True):
+                 batch_requests: bool = True,
+                 max_pending: Optional[int] = None,
+                 send_timeout_ms: Optional[int] = None,
+                 on_send_timeout: Optional[Callable[[BaseException],
+                                                    None]] = None):
         self._batch_limit = self.MAX_BATCH_SIZE if batch_requests else 1
         self._request_queue = request_queue
         self._error_queue = error_queue
         self._serve_engine_wire_mode = serve_engine_wire_mode
-        self._pending: collections.deque[
-            Tuple[Union[bytes, RawServeEngineFrame],
-                  Optional[Callable[[], None]]]] = (collections.deque())
+        self._max_pending = max_pending
+        # Reserve an equal band of slots above ``max_pending`` for control/cancel
+        # frames while still bounding total backlog under backpressure.
+        self._max_total_pending: Optional[int] = (max_pending * 2 if max_pending
+                                                  is not None else None)
+        self._send_timeout_ms = send_timeout_ms
+        self._on_send_timeout = on_send_timeout
+        self._pending: collections.deque[Tuple[Union[bytes,
+                                                     RawServeEngineFrame],
+                                               Optional[Callable[[], None]],
+                                               Optional[object]]] = (
+                                                   collections.deque())
+        self._pending_keys: set[object] = set()
         self._cond = threading.Condition()
         self._closed = False
+        self._submissions_closed = False
         self._send_sentinel = False
         # Set by the thread once it has drained the queue and will stop.
         self._stopping = False
@@ -141,6 +162,11 @@ class _RequestSender:
         # Bound here because ``close`` can run from a finalizer during
         # interpreter teardown, when module globals may already be None.
         self._is_finalizing = sys.is_finalizing
+
+    def close_submissions(self) -> None:
+        """Stop accepting new generation submissions while keeping cancels open."""
+        with self._cond:
+            self._submissions_closed = True
 
     @staticmethod
     def _invoke_on_drop(on_drop: Optional[Callable[[], None]]) -> None:
@@ -157,6 +183,8 @@ class _RequestSender:
         payload: Union[bytes, RawServeEngineFrame],
         *,
         on_drop: Optional[Callable[[], None]] = None,
+        is_submission: bool = False,
+        dedup_key: Optional[object] = None,
     ) -> bool:
         """Queue a pickled request or a serve_engine.v1 frame for the worker.
 
@@ -169,17 +197,32 @@ class _RequestSender:
             already closed.
         """
         with self._cond:
-            if self._closed:
+            if (dedup_key is not None and dedup_key in self._pending_keys
+                    and not self._closed):
+                duplicate = True
+                dropped = False
+            elif (self._closed or (is_submission and self._submissions_closed)
+                  or (is_submission and self._max_pending is not None
+                      and len(self._pending) >= self._max_pending)
+                  or (not is_submission and self._max_total_pending is not None
+                      and len(self._pending) >= self._max_total_pending)):
+                duplicate = False
                 dropped = True
             else:
+                duplicate = False
                 dropped = False
                 if self._thread is None:
                     self._thread = threading.Thread(target=self._run,
                                                     daemon=True,
                                                     name="proxy_request_sender")
                     self._thread.start()
-                self._pending.append((payload, on_drop))
+                self._pending.append((payload, on_drop, dedup_key))
+                if dedup_key is not None:
+                    self._pending_keys.add(dedup_key)
                 self._cond.notify()
+        if duplicate:
+            self._invoke_on_drop(on_drop)
+            return True
         if dropped:
             self._invoke_on_drop(on_drop)
             return False
@@ -226,6 +269,38 @@ class _RequestSender:
             thread = self._thread
         return thread is not None and thread.is_alive()
 
+    def _send_raw_bytes(self, data: bytes) -> None:
+        if self._send_timeout_ms is None:
+            self._request_queue.send_raw(data)
+            return
+        if not self._request_queue.send_raw_noblock(
+                data, timeout_ms=self._send_timeout_ms):
+            raise _RequestSendTimeoutError(
+                f"Request send timed out after {self._send_timeout_ms} ms")
+
+    def _abort_on_send_failure(
+        self,
+        exc: BaseException,
+        failed_on_drops: List[Optional[Callable[[], None]]],
+    ) -> None:
+        for cb in failed_on_drops:
+            self._invoke_on_drop(cb)
+        with self._cond:
+            self._closed = True
+            self._stopping = True
+            leftover = list(self._pending)
+            self._pending.clear()
+            self._pending_keys.clear()
+        for _, cb, _ in leftover:
+            self._invoke_on_drop(cb)
+        self._error_queue.put_nowait(exc)
+        if self._on_send_timeout is not None:
+            try:
+                self._on_send_timeout(exc)
+            except Exception as cb_exc:
+                logger.warning(
+                    f"_RequestSender send-failure callback failed: {cb_exc}")
+
     def _run(self) -> None:
         while True:
             with self._cond:
@@ -243,14 +318,20 @@ class _RequestSender:
                     while (self._pending and len(raw_frames) < self._batch_limit
                            and isinstance(self._pending[0][0],
                                           RawServeEngineFrame)):
-                        item_frame, item_on_drop = self._pending.popleft()
+                        item_frame, item_on_drop, item_key = (
+                            self._pending.popleft())
+                        if item_key is not None:
+                            self._pending_keys.discard(item_key)
                         raw_frames.append(item_frame)
                         raw_on_drops.append(item_on_drop)
                 else:
                     while (self._pending and len(batch) < self._batch_limit
                            and not isinstance(self._pending[0][0],
                                               RawServeEngineFrame)):
-                        item_payload, item_on_drop = self._pending.popleft()
+                        item_payload, item_on_drop, item_key = (
+                            self._pending.popleft())
+                        if item_key is not None:
+                            self._pending_keys.discard(item_key)
                         batch.append(item_payload)
                         if item_on_drop is not None:
                             batch_on_drops.append(item_on_drop)
@@ -272,22 +353,38 @@ class _RequestSender:
                             merged_data = None
                 if merged_data is not None:
                     try:
-                        self._request_queue.send_raw(merged_data)
+                        self._send_raw_bytes(merged_data)
+                    except TimeoutError as e:
+                        self._abort_on_send_failure(e, raw_on_drops)
+                        return
                     except Exception as e:
+                        if self._on_send_timeout is not None:
+                            self._abort_on_send_failure(e, raw_on_drops)
+                            return
                         for cb in raw_on_drops:
                             self._invoke_on_drop(cb)
                         self._error_queue.put_nowait(e)
                 else:
                     for idx, frame in enumerate(raw_frames):
                         try:
-                            self._request_queue.send_raw(frame.data)
+                            self._send_raw_bytes(frame.data)
+                        except TimeoutError as e:
+                            self._abort_on_send_failure(e, raw_on_drops[idx:])
+                            return
                         except Exception as e:
+                            if self._on_send_timeout is not None:
+                                self._abort_on_send_failure(
+                                    e, raw_on_drops[idx:])
+                                return
                             self._invoke_on_drop(raw_on_drops[idx])
                             self._error_queue.put_nowait(e)
             else:
                 try:
                     self._request_queue.put(batch)
                 except Exception as e:
+                    if self._on_send_timeout is not None:
+                        self._abort_on_send_failure(e, batch_on_drops)
+                        return
                     for cb in batch_on_drops:
                         self._invoke_on_drop(cb)
                     # The payloads are already serialized, so this is a transport
@@ -323,11 +420,15 @@ def _send_shutdown_sentinel(request_queue: IpcQueue,
 
 
 def _create_request_sender(
-        request_queue: IpcQueue,
-        error_queue: Queue,
-        serve_engine_wire_mode: str = "off",
-        *,
-        frontend_postproc: bool = False) -> Optional[_RequestSender]:
+    request_queue: IpcQueue,
+    error_queue: Queue,
+    serve_engine_wire_mode: str = "off",
+    *,
+    frontend_postproc: bool = False,
+    max_pending: Optional[int] = None,
+    send_timeout_ms: Optional[int] = None,
+    on_send_timeout: Optional[Callable[[BaseException], None]] = None
+) -> Optional[_RequestSender]:
     """Use one writer for batching, frontend postprocessing, and strict-mode continuations."""
     batch_requests = os.getenv("TRTLLM_PROXY_BATCH_REQUESTS", "0") == "1"
     if not (batch_requests or frontend_postproc
@@ -336,7 +437,10 @@ def _create_request_sender(
     return _RequestSender(request_queue,
                           error_queue,
                           serve_engine_wire_mode,
-                          batch_requests=batch_requests)
+                          batch_requests=batch_requests,
+                          max_pending=max_pending,
+                          send_timeout_ms=send_timeout_ms,
+                          on_send_timeout=on_send_timeout)
 
 
 def _serve_engine_postproc_config(
@@ -513,6 +617,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         # new requests fail fast with EngineDeadError instead of blocking on a
         # response queue whose producer is gone.
         self._engine_dead = False
+        self._worker_confirmed_dead = False
 
         self.model_world_size = model_world_size
 
@@ -708,8 +813,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._results.clear()
                 if hasattr(self, "_thinking_requests"):
                     self._thinking_requests.clear()
-            for result in pending:
-                pool.fail(result, error, self._retire_postprocessed_result)
+            self._fail_results_once(pending,
+                                    error,
+                                    use_postproc_pool=True,
+                                    postproc_pool=pool)
             self._frontend_postproc_pool = None
         if self._proto_admin_client is not None:
             self._proto_admin_client.close()
@@ -723,7 +830,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         lock = getattr(self, "_thinking_lock", None)
         if lock is not None:
             with lock:
-                thinking = self._thinking_requests.pop(client_id, None)
+                thinking_requests = getattr(self, "_thinking_requests", None)
+                thinking = (thinking_requests.pop(client_id, None)
+                            if thinking_requests is not None else None)
                 active_ids = thinking if thinking is not None else (client_id, )
                 for active_id in active_ids:
                     if self._results.get(active_id) is result:
@@ -827,7 +936,20 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         return self._engine_dead or self._fatal_error is not None
 
-    def _set_fatal_error(self, error: BaseException) -> None:
+    def _handle_send_timeout(self, error: BaseException) -> None:
+        """Fail pending requests on bounded send timeout without unlinking live SHM.
+
+        Unsent frames have already had their ``on_drop`` callbacks invoked by
+        ``_RequestSender``. Earlier frames already accepted by ZMQ may still be
+        read by a backpressured worker, so pending SHM cleanup waits until the
+        worker is actually confirmed dead.
+        """
+        self._set_fatal_error(error, unlink_pending_shm=False)
+
+    def _set_fatal_error(self,
+                         error: BaseException,
+                         *,
+                         unlink_pending_shm: Optional[bool] = None) -> None:
         """Record the fatal error, then unblock every pending request.
 
         Extends the base behavior so that the instant a worker death is
@@ -835,62 +957,99 @@ class GenerationExecutorProxy(GenerationExecutor):
         all pending GenerationResults fail fast with EngineDeadError rather than
         blocking forever on a response queue whose producer is gone.
         """
+        if unlink_pending_shm is None:
+            unlink_pending_shm = (
+                not getattr(self, "_is_supervised", False)
+                and not isinstance(error, _RequestSendTimeoutError))
         super()._set_fatal_error(error)
-        self._mark_engine_dead(error)
+        self._mark_engine_dead(error, unlink_pending_shm=unlink_pending_shm)
 
-    def _mark_engine_dead(self, error: Optional[BaseException] = None) -> None:
-        """Set the sticky flag and push EngineDeadError onto pending results."""
+    def _fail_results_once(self,
+                           results: list,
+                           error: object,
+                           *,
+                           use_postproc_pool: bool = True,
+                           postproc_pool: Optional[object] = None,
+                           retire_on_direct: bool = False) -> int:
+        """Deliver a terminal message to each result at most once across completion, death, and shutdown."""
+        to_notify = []
+        batch_seen: set[int] = set()
         with self._get_admission_lock():
-            if self._engine_dead:
-                return
-            self._engine_dead = True
-            # Capture the postproc pool BEFORE snapshotting _results;
-            # _close_frontend_services() clears _results before detaching
-            # _frontend_postproc_pool, so any result seen here when pool is
-            # None cannot have been owned by a detached pool.
-            pool = self._frontend_postproc_pool
-            if pool is not None:
-                pending_results = _unique_results(self._results.values())
-                pending_items = None
-            else:
-                pending_results = None
-                pending_items = _unique_result_items(self._results)
-        dead_error = EngineDeadError(error)
-        # Snapshot to avoid mutation-during-iteration; best-effort per result.
+            pool = postproc_pool if postproc_pool is not None else (
+                self._frontend_postproc_pool if use_postproc_pool else None)
+            for result in results:
+                result_key = id(result)
+                if result_key in batch_seen or getattr(
+                        result, "_proxy_terminal_error_notified", False):
+                    continue
+                batch_seen.add(result_key)
+                try:
+                    setattr(result, "_proxy_terminal_error_notified", True)
+                except (AttributeError, TypeError):
+                    pass
+                to_notify.append(result)
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
-        if pool is not None and pending_results is not None:
-            for result in pending_results:
-                try:
-                    pool.fail(result, dead_error,
-                              self._retire_postprocessed_result)
-                except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
-                    pass
-        else:
-            for client_id, result in pending_items or ():
-                try:
-                    try:
-                        result.queue.put(dead_error)
-                    finally:
-                        self._retire_postprocessed_result(client_id, result)
-                        _signal_terminal_published(result)
-                except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
-                    pass
-        # Release the session's exit joins here, not at teardown: interpreter
-        # exit joins non-daemon threads before any teardown code runs, so a
-        # wedged pool manager thread must be deregistered while user code is
-        # still alive. Non-destructive, hence safe for unowned sessions.
-        release = getattr(getattr(self, 'mpi_session', None),
-                          'release_exit_joins', None)
-        if release is not None:
+        for result in to_notify:
             try:
-                release()
-            except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                if pool is not None:
+                    pool.fail(result, error, self._retire_postprocessed_result)
+                else:
+                    try:
+                        result.queue.put(error)
+                    finally:
+                        if retire_on_direct:
+                            req_id = getattr(result, "request_id", None)
+                            if req_id is not None:
+                                self._retire_postprocessed_result(
+                                    req_id, result)
+                        _signal_terminal_published(result)
+            except AsyncQueue.EventLoopShutdownError:
                 logger.debug(
-                    f"MPI session exit-join release failed (ignored): {e!r}")
-        # Unlink any outstanding request-side SHM segments whose worker died
-        # before reading the queued frame.
-        self._cleanup_proxy_pending_shm()
+                    f"Event loop closed for request {result.request_id}")
+            except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                pass
+        return len(to_notify)
+
+    def _mark_engine_dead(self,
+                          error: Optional[BaseException] = None,
+                          *,
+                          unlink_pending_shm: bool = True) -> None:
+        """Set the sticky flag and push EngineDeadError onto pending results."""
+        with self._get_admission_lock():
+            already_dead = self._engine_dead
+            self._engine_dead = True
+            if unlink_pending_shm:
+                self._worker_confirmed_dead = True
+            pool = getattr(self, "_frontend_postproc_pool", None)
+            pending_results = [] if already_dead else _unique_results(
+                self._results.values())
+        if not already_dead:
+            dead_error = EngineDeadError(error)
+            # Snapshot to avoid mutation-during-iteration; deduplicate across
+            # both concurrent mapping transitions and subsequent shutdown().
+            self._fail_results_once(pending_results,
+                                    dead_error,
+                                    use_postproc_pool=True,
+                                    postproc_pool=pool,
+                                    retire_on_direct=True)
+            # Release the session's exit joins here, not at teardown: interpreter
+            # exit joins non-daemon threads before any teardown code runs, so a
+            # wedged pool manager thread must be deregistered while user code is
+            # still alive. Non-destructive, hence safe for unowned sessions.
+            release = getattr(getattr(self, 'mpi_session', None),
+                              'release_exit_joins', None)
+            if release is not None:
+                try:
+                    release()
+                except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug(
+                        f"MPI session exit-join release failed (ignored): {e!r}"
+                    )
+        # Unlink any outstanding request-side SHM segments only when the worker
+        # is confirmed dead, never on transient transport send timeouts.
+        if unlink_pending_shm:
+            self._cleanup_proxy_pending_shm()
 
     def _handle_worker_death(self, error: BaseException) -> None:
         """Event-driven worker-death handler.
@@ -1105,21 +1264,34 @@ class GenerationExecutorProxy(GenerationExecutor):
     def resource_governor_queue(self):
         return self._resource_governor_queue
 
-    def _cancel_thinking_candidate(self, request_id: int) -> None:
+    def _cancel_thinking_candidate(self, request_id: int) -> bool:
         try:
-            self._send_request(CancellingRequest(request_id))
+            return self._send_request(
+                CancellingRequest(request_id)) is not False
         except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
             logger.debug(
                 f"Unable to cancel thinking-budget candidate {request_id}: {exc}"
             )
+            return True
 
-    def _abort_thinking_candidates(
-            self, thinking: dict[int, "ProxyThinkingBudget"]) -> None:
+    def _abort_thinking_candidates(self,
+                                   thinking: dict[int, "ProxyThinkingBudget"],
+                                   *,
+                                   mark_on_reject: bool = True) -> bool:
+        all_sent = True
         for active_id, budget in thinking.items():
             if not budget.aborted:
-                budget.aborted = True
                 if budget.submitted:
-                    self._cancel_thinking_candidate(active_id)
+                    sent = self._cancel_thinking_candidate(active_id)
+                    if sent:
+                        budget.aborted = True
+                    else:
+                        all_sent = False
+                        if mark_on_reject:
+                            budget.aborted = True
+                else:
+                    budget.aborted = True
+        return all_sent
 
     def abort_request(self, request_id: int) -> None:
         """Abort a request by sending a cancelling request to the request queue.
@@ -1131,14 +1303,28 @@ class GenerationExecutorProxy(GenerationExecutor):
         # may take a while for the request to be cancelled in the worker and
         # send back a finished result.
         if not getattr(self, "_thinking_requests", None):
-            self._send_request(CancellingRequest(request_id))
-            return
-        with self._thinking_lock:
-            thinking = self._thinking_requests.get(request_id)
-            if thinking is None:
-                self._send_request(CancellingRequest(request_id))
-                return
-            self._abort_thinking_candidates(thinking)
+            sent = self._send_request(CancellingRequest(request_id))
+        else:
+            with self._thinking_lock:
+                thinking = self._thinking_requests.get(request_id)
+                if thinking is None:
+                    sent = self._send_request(CancellingRequest(request_id))
+                else:
+                    sent = self._abort_thinking_candidates(thinking,
+                                                           mark_on_reject=False)
+        if sent is False:
+            sender = getattr(self, "_request_sender", None)
+            if (sender is not None and not getattr(sender, "_closed", False)
+                    and not getattr(self, "_engine_dead", False)
+                    and getattr(self, "_fatal_error", None) is None):
+                if getattr(self, "doing_shutdown", False):
+                    logger.warning(
+                        f"Failed to queue cancellation for request {request_id} "
+                        "during shutdown: request queue is saturated")
+                else:
+                    raise RuntimeError(
+                        f"Failed to queue cancellation for request {request_id}: "
+                        "request queue is saturated")
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
     # path can take up to PROFILE_STOP_TIMEOUT_S while PyExecutor.stop_profile
@@ -1246,7 +1432,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         ``_request_sender`` instead.
         """
         request.ack_addr = self._ensure_profile_ack_queue()
-        self._send_request(request)
+        if self._send_request(request) is False:
+            raise RuntimeError(f"Failed to queue profile {kind} request: "
+                               "request queue is closed or saturated")
         self._wait_profile_ack(kind, request.request_id, timeout)
 
     def _submit_profile_control(self, kind: str, request,
@@ -1415,12 +1603,77 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._submit_profile_control("stop", StopProfileRequest(),
                                      self._STOP_PROFILE_ACK_TIMEOUT_S)
 
+    def _check_supervised_engine_dead_marker(self) -> Optional[BaseException]:
+        marker = getattr(self, "_engine_dead_marker", None)
+        if marker is None:
+            return None
+        raw_detail: Optional[str] = None
+        try:
+            if marker.exists():
+                raw_detail = marker.read_text(encoding="utf-8",
+                                              errors="replace").strip()
+        except FileNotFoundError:
+            raw_detail = None
+        except OSError:
+            return None
+        if raw_detail is None:
+            try:
+                parent_exists = marker.parent.exists()
+            except OSError:
+                return None
+            if parent_exists:
+                return None
+            # The controller deletes ipc_dir after teardown, which can also
+            # happen after abandon() while rank 0 is still running. Wake
+            # pending requests and stop polling, but do not mark rank 0 dead or
+            # unlink queued request SHM; the controller sweeps request SHM once
+            # rank 0 actually exits.
+            self._ipc_dir_removed = True
+            target_level = 1
+            if getattr(self, "_supervised_dead_marker_level",
+                       0) >= target_level:
+                return None
+            self._supervised_dead_marker_level = target_level
+            err = RuntimeError(
+                "Supervised engine IPC directory removed after shutdown")
+            self._set_fatal_error(err, unlink_pending_shm=False)
+            return err
+        if not raw_detail:
+            return None
+        if raw_detail.startswith("unavailable:"):
+            leader_dead = False
+            target_level = 1
+            detail = raw_detail[len("unavailable:"):].strip()
+        elif raw_detail.startswith("leader_dead:"):
+            leader_dead = True
+            target_level = 2
+            detail = raw_detail[len("leader_dead:"):].strip()
+        else:
+            leader_dead = False
+            target_level = 1
+            detail = raw_detail
+        current_level = getattr(self, "_supervised_dead_marker_level", 0)
+        if current_level >= target_level:
+            return None
+        self._supervised_dead_marker_level = target_level
+        err = RuntimeError(detail or "Supervised engine worker died")
+        self._set_fatal_error(err, unlink_pending_shm=leader_dead)
+        return err
+
     def dispatch_result_task(self) -> bool:
         # TODO[chunweiy]: convert the dispatch_result_task to async, that should
         # benefit from zmq.asyncio.Context
         try:
-            res = self.result_queue.get()
+            if getattr(self, "_is_supervised", False):
+                res = self.result_queue.get(timeout=0.1)
+            else:
+                res = self.result_queue.get()
         except Empty:
+            if getattr(self, "_is_supervised", False):
+                self._check_supervised_engine_dead_marker()
+                if (getattr(self, "_worker_confirmed_dead", False)
+                        or getattr(self, "_ipc_dir_removed", False)):
+                    return False
             return True
         if res is None:
             return False  # shutdown the thread
@@ -1428,14 +1681,22 @@ class GenerationExecutorProxy(GenerationExecutor):
         if from_proto_frame:
             row_errors: list[tuple[int, Exception]] = []
             from .zmq_wire import proxy_decode_raw_frame
-            res = proxy_decode_raw_frame(res.data,
-                                         self.result_queue.queue.hmac_key,
-                                         frontend_id=self._frontend_id,
-                                         results_map=self._results,
-                                         session_key=getattr(
-                                             self, "_wire_session_key", None),
-                                         verify_hmac=False,
-                                         failed_handles_out=row_errors)
+            try:
+                res = proxy_decode_raw_frame(res.data,
+                                             self.result_queue.queue.hmac_key,
+                                             frontend_id=self._frontend_id,
+                                             results_map=self._results,
+                                             session_key=getattr(
+                                                 self, "_wire_session_key",
+                                                 None),
+                                             verify_hmac=False,
+                                             failed_handles_out=row_errors)
+            except EngineDeadError as dead_exc:
+                cause = dead_exc.root_cause or dead_exc
+                leader_dead = bool(
+                    getattr(dead_exc, "_leader_confirmed_dead", False))
+                self._set_fatal_error(cause, unlink_pending_shm=leader_dead)
+                return not leader_dead
             if row_errors:
                 logged_handles = self._wire_decode_logged_handles
                 if logged_handles is None:
@@ -1459,7 +1720,15 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 f"Failed to abort request {bad_handle} after "
                                 f"decode error (ignored): {abort_exc}")
             if res is None:
+                if (getattr(self, "_is_supervised", False)
+                        and not getattr(self, "doing_shutdown", False)):
+                    self._set_fatal_error(
+                        RuntimeError(
+                            "Supervised engine closed result lane unexpectedly")
+                    )
                 return False  # shutdown sentinel
+            if getattr(self, "_engine_dead", False):
+                return True
 
         clear_pending_shm = None
         if not from_proto_frame and self._serve_engine_wire_mode != "off":
@@ -1492,6 +1761,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             thinking = thinking_requests.get(
                 result.request_id) if thinking_requests else None
             if thinking is not None:
+                dead_continuation_error: Optional[EngineDeadError] = None
                 with self._thinking_lock:
                     budget = thinking.get(client_id)
                     if budget is None or self._results.get(
@@ -1503,8 +1773,33 @@ class GenerationExecutorProxy(GenerationExecutor):
                             self._abort_thinking_candidates(thinking)
                         res, cancel, continuation = budget.consume(res)
                         if cancel:
-                            self._send_request(CancellingRequest(client_id))
-                        if continuation is not None:
+                            cancel_sent = False
+                            cancel_error: Optional[str] = None
+                            try:
+                                cancel_sent = self._send_request(
+                                    CancellingRequest(client_id)) is not False
+                            except EngineDeadError as dead_exc:
+                                dead_continuation_error = dead_exc
+                            except (OSError, StrictProtoWireError,
+                                    zmq.ZMQError) as exc:
+                                cancel_error = str(exc)
+                            if (dead_continuation_error is None
+                                    and not cancel_sent):
+                                if (getattr(self, "doing_shutdown", False) or
+                                        getattr(self, "_engine_dead", False)):
+                                    release_undelivered_response(res)
+                                    return
+                                release_undelivered_response(res)
+                                res = ErrorResponse(
+                                    client_id,
+                                    cancel_error or
+                                    f"Failed to queue thinking-budget cancellation "
+                                    f"for request {client_id}: request queue is saturated",
+                                    result.request_id,
+                                )
+                                continuation = None
+                        if (dead_continuation_error is None
+                                and continuation is not None):
                             next_id = self._get_next_client_id()
                             continuation.set_id(next_id)
                             # Publish the mapping before sending: dispatch can see
@@ -1516,51 +1811,83 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     raise StrictProtoWireError(
                                         "Proxy request sender rejected continuation during shutdown"
                                     )
+                            except EngineDeadError as dead_exc:
+                                self._results.pop(next_id, None)
+                                thinking.pop(next_id, None)
+                                dead_continuation_error = dead_exc
                             except (OSError, StrictProtoWireError,
                                     zmq.ZMQError):
                                 self._results.pop(next_id, None)
                                 thinking.pop(next_id, None)
                                 raise
-                            self._results.pop(client_id, None)
-                            thinking.pop(client_id)
-                            if self._wire_decode_logged_handles is not None:
-                                self._wire_decode_logged_handles.discard(
-                                    client_id)
+                            else:
+                                self._results.pop(client_id, None)
+                                thinking.pop(client_id)
+                                if self._wire_decode_logged_handles is not None:
+                                    self._wire_decode_logged_handles.discard(
+                                        client_id)
                     except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
                         release_undelivered_response(res)
                         res = ErrorResponse(client_id, str(exc),
                                             result.request_id)
-                    if res is None:
-                        return
-                    has_error = isinstance(res,
-                                           ErrorResponse) or res.has_error()
-                    if has_error:
-                        for sibling_id in tuple(thinking):
-                            if sibling_id != client_id:
-                                if thinking[sibling_id].submitted:
-                                    self._cancel_thinking_candidate(sibling_id)
-                                self._results.pop(sibling_id, None)
+                    if dead_continuation_error is None:
+                        if res is None:
+                            return
+                        has_error = isinstance(
+                            res, ErrorResponse) or res.has_error()
+                        if has_error:
+                            for sibling_id in tuple(thinking):
+                                if sibling_id != client_id:
+                                    if thinking[sibling_id].submitted:
+                                        self._cancel_thinking_candidate(
+                                            sibling_id)
+                                    self._results.pop(sibling_id, None)
+                                    if self._wire_decode_logged_handles is not None:
+                                        self._wire_decode_logged_handles.discard(
+                                            sibling_id)
+                                    thinking.pop(sibling_id)
+                        else:
+                            if result.sampling_params.logprobs is None:
+                                res.result.log_probs = None
+                            res.result.sequence_index = budget.sequence_index
+                            if res.result.is_final and len(thinking) > 1:
+                                thinking.pop(client_id)
+                                self._results.pop(client_id, None)
                                 if self._wire_decode_logged_handles is not None:
                                     self._wire_decode_logged_handles.discard(
-                                        sibling_id)
-                                thinking.pop(sibling_id)
-                    else:
-                        if result.sampling_params.logprobs is None:
-                            res.result.log_probs = None
-                        res.result.sequence_index = budget.sequence_index
-                        if res.result.is_final and len(thinking) > 1:
-                            thinking.pop(client_id)
-                            self._results.pop(client_id, None)
-                            if self._wire_decode_logged_handles is not None:
-                                self._wire_decode_logged_handles.discard(
-                                    client_id)
-                            res.result.is_final = res.result.is_request_done = False
-                    if frontend_postproc is None and (has_error
-                                                      or res.result.is_final):
-                        self._thinking_requests.pop(result.request_id, None)
+                                        client_id)
+                                res.result.is_final = res.result.is_request_done = False
+                        if frontend_postproc is None and (has_error or
+                                                          res.result.is_final):
+                            self._thinking_requests.pop(result.request_id, None)
+                if dead_continuation_error is not None:
+                    release_undelivered_response(res)
+                    # Publish fatal state AFTER releasing _thinking_lock so lock
+                    # acquisition order stays strictly _admission_lock -> _thinking_lock.
+                    if (self._check_supervised_engine_dead_marker() is None
+                            and not self._engine_dead):
+                        self._set_fatal_error(
+                            dead_continuation_error.root_cause
+                            or dead_continuation_error,
+                            unlink_pending_shm=False,
+                        )
+                    return
             if frontend_postproc is not None:
                 frontend_postproc.submit(res, result,
                                          self._retire_postprocessed_result)
+                return
+            is_terminal = (isinstance(res, ErrorResponse)
+                           or (is_llm_response(res) and
+                               (res.has_error() or res.result.is_final))
+                           or (isinstance(res, PostprocWorker.Output)
+                               and res.is_final))
+            if is_terminal:
+                self._results.pop(client_id, None)
+                if self._wire_decode_logged_handles is not None:
+                    self._wire_decode_logged_handles.discard(client_id)
+                if not self._fail_results_once(
+                    [result], res, use_postproc_pool=False):
+                    release_undelivered_response(res)
                 return
             queue = result.queue
             if isinstance(queue, _SyncQueue):
@@ -1570,18 +1897,6 @@ class GenerationExecutorProxy(GenerationExecutor):
                 event_loop = event_loop or queue.loop
             else:
                 queue.put(res)
-
-            # FIXME: Add type annotations and make 'res' type more homogeneous (e.g.
-            #        include PostprocWorker.Output in is_llm_response and unify is_final APIs).
-            if (is_llm_response(res) and
-                (res.has_error() or res.result.is_final)) or isinstance(
-                    res,
-                    ErrorResponse) or (isinstance(res, PostprocWorker.Output)
-                                       and res.is_final):
-                self._results.pop(client_id, None)
-                if self._wire_decode_logged_handles is not None:
-                    self._wire_decode_logged_handles.discard(client_id)
-                _signal_terminal_published(result)
 
         res = res if isinstance(res, list) else [res]
 
@@ -1640,6 +1955,26 @@ class GenerationExecutorProxy(GenerationExecutor):
         if lock is None:
             lock = self.__dict__.setdefault("_admission_lock", threading.Lock())
         return lock
+
+    def _get_admission_cond(self) -> threading.Condition:
+        cond = getattr(self, "_admission_cond", None)
+        if cond is None:
+            cond = self.__dict__.setdefault(
+                "_admission_cond",
+                threading.Condition(self._get_admission_lock()))
+        return cond
+
+    def _wait_inflight_submits(self, timeout: float = 1.0) -> None:
+        get_cond = getattr(self, "_get_admission_cond", None)
+        cond = (get_cond() if get_cond is not None else
+                GenerationExecutorProxy._get_admission_cond(self))
+        deadline = time.monotonic() + timeout
+        with cond:
+            while getattr(self, "_inflight_submits", 0) > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                cond.wait(timeout=remaining)
 
     def _on_dispatch_thread_exit(self) -> None:
         thread = getattr(self, "dispatch_result_thread", None)
@@ -1713,28 +2048,17 @@ class GenerationExecutorProxy(GenerationExecutor):
         if pool is not None:
             shutdown_err = EngineDeadError(
                 RuntimeError("Executor proxy shut down"))
-            for client_id, result in pending_items:
-                try:
-                    pool.fail(result, shutdown_err,
-                              self._retire_postprocessed_result)
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to deliver shutdown error to request "
-                        f"{client_id}: {e}")
+            self._fail_results_once([result for _, result in pending_items],
+                                    shutdown_err,
+                                    use_postproc_pool=True,
+                                    postproc_pool=pool)
             return
         for client_id, result in pending_items:
-            try:
-                result.queue.put(
-                    ErrorResponse(client_id, 'Executor proxy shut down',
-                                  client_id))
-            except AsyncQueue.EventLoopShutdownError:
-                continue
-            except Exception as e:
-                logger.warning(
-                    f"Failed to deliver shutdown error to request {client_id}: {e}"
-                )
-            finally:
-                _signal_terminal_published(result)
+            self._fail_results_once(
+                [result],
+                ErrorResponse(client_id, 'Executor proxy shut down', client_id),
+                use_postproc_pool=False,
+            )
 
     def _stop_dispatch_thread(self, *, drain: bool) -> bool:
         """Join the result dispatcher before its socket is closed.
@@ -1743,11 +2067,13 @@ class GenerationExecutorProxy(GenerationExecutor):
         False if it is still alive so the caller skips closing the ZMQ socket
         from another thread.
         """
-        thread = self.dispatch_result_thread
+        thread = getattr(self, "dispatch_result_thread", None)
         if thread is None or not thread.is_alive():
             return True
         if thread is threading.current_thread():
-            thread.stop()
+            stop_fn = getattr(thread, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
             logger.warning(
                 "Result dispatcher cannot join itself during shutdown")
             return False
@@ -2003,6 +2329,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         if hasattr(self, '_shutdown_event'):
             self._shutdown_event.set()
 
+        self._wait_inflight_submits()
+        with self._get_admission_lock():
+            self._shutdown_aborts_started = True
+        sender = getattr(self, "_request_sender", None)
+        if sender is not None and hasattr(sender, "close_submissions"):
+            sender.close_submissions()
         self._abort_all_requests()
 
         # Notify surviving workers to quit.  Send the sentinel when:
@@ -2034,6 +2366,36 @@ class GenerationExecutorProxy(GenerationExecutor):
             logger.error(
                 f"Failed to send shutdown sentinel during pre_shutdown: {exc}")
 
+    def _check_supervised_send_allowed(self) -> None:
+        """Lock-free pre-send check so callers holding _thinking_lock never invert lock order."""
+        if not getattr(self, "_is_supervised", False):
+            return
+        if (self._engine_dead or self._fatal_error is not None
+                or getattr(self, "_ipc_dir_removed", False)):
+            raise EngineDeadError(self._fatal_error)
+        marker = getattr(self, "_engine_dead_marker", None)
+        if marker is None:
+            return
+        try:
+            if marker.exists():
+                raw_detail = marker.read_text(encoding="utf-8",
+                                              errors="replace").strip()
+                if raw_detail:
+                    for prefix in ("leader_dead:", "unavailable:"):
+                        if raw_detail.startswith(prefix):
+                            raw_detail = raw_detail[len(prefix):].strip()
+                            break
+                    raise EngineDeadError(
+                        RuntimeError(raw_detail
+                                     or "Supervised engine worker died"))
+            if not marker.parent.exists():
+                raise EngineDeadError(
+                    RuntimeError(
+                        "Supervised engine IPC directory removed after shutdown"
+                    ))
+        except OSError:
+            return
+
     def _send_request(self, request: object) -> bool:
         """Send a request to the rank-0 worker.
 
@@ -2051,33 +2413,59 @@ class GenerationExecutorProxy(GenerationExecutor):
             True if the request was sent or queued for delivery, False if it was
             dropped by a closed ``_request_sender`` during shutdown.
         """
+        is_submission = isinstance(request, GenerationRequest)
+        dedup_key: Optional[tuple[str,
+                                  int]] = (("cancel", request.id) if isinstance(
+                                      request, CancellingRequest) else None)
+        sender_for_wire: object = self._request_sender
+        if ((is_submission or dedup_key is not None)
+                and self._request_sender is not None
+                and hasattr(self._request_sender, "close_submissions")):
+            parent_sender = self._request_sender
+
+            class _SenderPolicyView:
+
+                def send(self, payload, *, on_drop=None):
+                    return parent_sender.send(payload,
+                                              on_drop=on_drop,
+                                              is_submission=is_submission,
+                                              dedup_key=dedup_key)
+
+            sender_for_wire = _SenderPolicyView()
         wire_mode = self._serve_engine_wire_mode
         if wire_mode != "off":
             original_request = None
-            if (self._frontend_postproc_pool is not None
-                    and isinstance(request, GenerationRequest)
+            if (self._frontend_postproc_pool is not None and is_submission
                     and request.postproc_params is not None):
                 original_request = request
                 request = copy(request)
                 request.postproc_params = None
             from .zmq_wire import proxy_send_request
+            pre_send_check = (self._check_supervised_send_allowed if
+                              (is_submission and getattr(
+                                  self, "_is_supervised", False)) else None)
             if proxy_send_request(self.request_queue,
                                   request,
                                   mode=wire_mode,
                                   frontend_id=getattr(self, "_frontend_id", 0),
-                                  request_sender=self._request_sender,
+                                  request_sender=sender_for_wire,
                                   session_key=getattr(self, "_wire_session_key",
                                                       None),
                                   peer_protocol_minor=self.peer_protocol_minor,
-                                  original_request=original_request):
+                                  original_request=original_request,
+                                  shm_token=getattr(self, "_request_shm_token",
+                                                    None),
+                                  pre_send_check=pre_send_check):
                 return True
             # In strict mode a False return only occurs when a closed
             # _RequestSender dropped the frame during shutdown; never fall back
             # to pickle.
-            if self._serve_engine_wire_mode == "strict":
+            if wire_mode == "strict":
                 return False
-            if self._request_sender is not None and getattr(
-                    self._request_sender, "_closed", False):
+            if self._request_sender is not None and (
+                    getattr(self._request_sender, "_closed", False) or
+                (is_submission and getattr(self._request_sender,
+                                           "_submissions_closed", False))):
                 return False
         if (isinstance(request, GenerationRequest)
                 and request.sampling_params._begin_suppress_token_ids):
@@ -2099,8 +2487,14 @@ class GenerationExecutorProxy(GenerationExecutor):
         if self._request_sender is None:
             self.request_queue.put(request)
             return True
-        accepted = self._request_sender.send(
-            pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
+        if hasattr(self._request_sender, "close_submissions"):
+            accepted = self._request_sender.send(pickle.dumps(
+                request, pickle.HIGHEST_PROTOCOL),
+                                                 is_submission=is_submission,
+                                                 dedup_key=dedup_key)
+        else:
+            accepted = self._request_sender.send(
+                pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
         return accepted is not False
 
     def _close_request_sender(self, send_sentinel: bool = False) -> None:
@@ -2429,6 +2823,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         result = None
         submitted = False
+        admitted = False
         send_rejected = False
         shutdown_rejected = False
         frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
@@ -2460,6 +2855,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                             RuntimeError("Frontend is shutting down"))
                     for candidate in wire_requests:
                         self._results[candidate.id] = result
+                self._inflight_submits = getattr(self, "_inflight_submits",
+                                                 0) + 1
+                admitted = True
 
             # Close the submit-vs-death race: _mark_engine_dead() runs on the
             # error-monitor thread and its one-shot sweep snapshots _results, so a
@@ -2476,6 +2874,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                     candidate._prompt_tail_tokens = tail
 
             finalize_unavailable = None
+            with self._get_admission_lock():
+                if getattr(self, "_shutdown_aborts_started", False):
+                    raise EngineDeadError(
+                        RuntimeError("Frontend is shutting down"))
             with nvtx_range_debug("request_queue.put"):
                 for candidate in wire_requests:
                     if thinking is None:
@@ -2541,6 +2943,26 @@ class GenerationExecutorProxy(GenerationExecutor):
             if finalize_unavailable is not None:
                 finalize_unavailable()
         finally:
+            if admitted:
+                late_abort = False
+                get_cond = getattr(self, "_get_admission_cond", None)
+                cond = (get_cond() if get_cond is not None else
+                        GenerationExecutorProxy._get_admission_cond(self))
+                with cond:
+                    if submitted and getattr(self, "_shutdown_aborts_started",
+                                             False):
+                        late_abort = True
+                if late_abort:
+                    try:
+                        self.abort_request(request.id)
+                    except Exception:  # noqa: BLE001 - best-effort late cancel
+                        pass
+                with cond:
+                    self._inflight_submits = max(
+                        0,
+                        getattr(self, "_inflight_submits", 1) - 1)
+                    if self._inflight_submits == 0:
+                        cond.notify_all()
             # A failed send can leave an earlier candidate or continuation active.
             if not submitted:
                 already_finished = False
@@ -2572,6 +2994,13 @@ class GenerationExecutorProxy(GenerationExecutor):
                 raise EngineDeadError(
                     self._fatal_error or
                     "Proxy request sender rejected submission during shutdown")
+            sender = getattr(self, "_request_sender", None)
+            if (sender is not None and not getattr(sender, "_closed", False)
+                    and not getattr(sender, "_submissions_closed", False)
+                    and not getattr(self, "doing_shutdown", False)):
+                raise RuntimeError(
+                    "Proxy request sender rejected submission: request queue is full"
+                )
             raise RuntimeError(
                 "Proxy request sender rejected submission during shutdown")
 
@@ -3088,15 +3517,10 @@ class GenerationExecutorProxy(GenerationExecutor):
 
 
 class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
-    """An attached serving frontend for the classic IPC executor path.
+    """Connect a frontend to an engine through fixed PUSH and PULL lanes.
 
-    Used for multi-frontend serving (num_serve_frontends > 1).
-    PUSH-connects to the request ingress bound by the rank0 worker and binds
-    its own per-frontend result lane (PULL); the worker routes responses to
-    this lane by the frontend id embedded in the top bits of client_id (see
-    utils.namespace_client_id). It never owns the engine: no MPI
-    session, no worker launch, and shutdown never emits the worker's None
-    shutdown sentinel -- that right is the launcher frontend's alone.
+    A classic launcher reserves lane zero. A supervised controller owns no result lane.
+    Attached frontends never send an engine shutdown sentinel.
     """
 
     def __init__(
@@ -3111,23 +3535,78 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # when __init__ raises early (e.g. strict mode with postproc workers).
         self.workers_started = False
         self.doing_shutdown = False
+        self._fatal_error: Optional[BaseException] = None
+        self._engine_dead = False
+        self._worker_confirmed_dead = False
         self._results: Dict[int, GenerationResult] = {}
         self._request_sender = None
         self.rpc_client: Optional[RPCClient] = None
         self._worker_process_monitor: Optional[WorkerProcessMonitor] = None
+        self.dispatch_result_thread: Optional[ManagedThread] = None
+        self.result_queue = None
+        self.request_queue = None
+        self._dispatcher_exited = False
+        self._result_queue_close_deferred = False
         self._frontend_id = frontend_id
         self._serve_engine_wire_mode = "off"
         self._wire_session_key: object = None
         self._worker_response_shm_token: Optional[str] = None
         self._wire_decode_logged_handles: set[int] = set()
         num_lanes = len(attach_info["result_addrs"])
-        if not 0 < frontend_id < num_lanes:
+        supervised = attach_info.get("mode") == "supervised"
+        self._is_supervised = supervised
+        self._engine_dead_marker: Optional[Path] = None
+        self._supervised_dead_marker_level = 0
+        self._ipc_dir_removed = False
+        self._request_shm_token: Optional[str] = None
+        rcvhwm: Optional[int] = None
+        sndhwm: Optional[int] = None
+        bounded_send_timeout_ms: Optional[int] = None
+        if supervised:
+            if not 0 <= frontend_id < num_lanes or frontend_id != attach_info[
+                    "lane_id"]:
+                raise ValueError("Invalid supervised frontend_id")
+            rcvhwm = attach_info["rcvhwm"]
+            if type(rcvhwm) is not int or not 0 < rcvhwm < 2**31:
+                raise ValueError("Invalid supervised RCVHWM")
+            sndhwm = attach_info["sndhwm"]
+            if type(sndhwm) is not int or not 0 < sndhwm < 2**31:
+                raise ValueError("Invalid supervised SNDHWM")
+            bounded_send_timeout_ms = attach_info["bounded_send_timeout_ms"]
+            if (type(bounded_send_timeout_ms) is not int
+                    or not 0 < bounded_send_timeout_ms < 2**31):
+                raise ValueError("Invalid supervised bounded_send_timeout_ms")
+            req_addr = attach_info["request_addr"]
+            epoch = attach_info.get("engine_epoch")
+            if isinstance(epoch, str) and epoch:
+                self._request_shm_token = supervised_request_shm_token(epoch)
+            dead_marker_path = attach_info.get("dead_marker_path")
+            marker_path: Optional[Path] = None
+            if dead_marker_path is not None:
+                if not isinstance(dead_marker_path,
+                                  str) or not dead_marker_path:
+                    raise ValueError("Invalid supervised dead_marker_path")
+                marker_path = Path(dead_marker_path)
+            elif (isinstance(epoch, str) and epoch
+                  and isinstance(req_addr, str)
+                  and req_addr.startswith("ipc://")):
+                marker_path = (Path(req_addr[len("ipc://"):]).parent /
+                               supervised_dead_marker_name(epoch))
+            if marker_path is not None and not marker_path.is_absolute():
+                raise ValueError("Invalid supervised dead_marker_path")
+            if postproc_worker_config and postproc_worker_config.enabled:
+                raise StrictProtoWireError(
+                    "Supervised frontends cannot use postprocess workers")
+            if marker_path is not None:
+                self._engine_dead_marker = marker_path
+        elif not 0 < frontend_id < num_lanes:
             raise ValueError(
                 f"frontend_id {frontend_id} out of range: attached frontends "
                 f"use ids 1..{num_lanes - 1} (id 0 is the launcher)")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
-        self._serve_engine_wire_mode = get_zmq_wire_mode()
+        self._serve_engine_wire_mode = "strict" if supervised else get_zmq_wire_mode(
+        )
         self._wire_session_key = object()
         if self._serve_engine_wire_mode != "off":
             from .zmq_wire import reset_proxy_wire_state
@@ -3158,6 +3637,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # stays empty and worker death reaches this frontend through its
         # result lane / error queue instead.
         self._engine_dead = False
+        self._worker_confirmed_dead = False
         self.model_world_size = attach_info.get("model_world_size", 1)
         self._worker_process_monitor = WorkerProcessMonitor()
 
@@ -3170,7 +3650,6 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self._thinking_requests: dict[int, dict[int, ProxyThinkingBudget]] = {}
         self._thinking_lock = threading.Lock()
         self.garbage_collection_gen0_threshold = None
-        self.dispatch_result_thread: Optional[ManagedThread] = None
         # Must be None: OpenAIServer reads the resource_governor_queue
         # property at init; the governor lives with the launcher only.
         self._resource_governor_queue = None
@@ -3186,18 +3665,35 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 is_server=False,
                 socket_type=zmq.PUSH,
                 name=f"frontend_{frontend_id}_request_queue",
+                socket_options={zmq.SNDHWM: sndhwm}
+                if sndhwm is not None else None,
                 **self._serve_engine_queue_kwargs())
+            send_timeout_cb: Optional[Callable[[BaseException], None]] = None
+            if supervised:
+                proxy_ref = weakref.ref(self)
+
+                def _on_send_timeout(exc: BaseException, ref=proxy_ref) -> None:
+                    proxy = ref()
+                    if proxy is not None:
+                        proxy._handle_send_timeout(exc)
+
+                send_timeout_cb = _on_send_timeout
             self._request_sender = _create_request_sender(
                 self.request_queue,
                 self._error_queue,
                 self._serve_engine_wire_mode,
-                frontend_postproc=self._frontend_postproc_pool is not None)
+                frontend_postproc=self._frontend_postproc_pool is not None,
+                max_pending=sndhwm,
+                send_timeout_ms=bounded_send_timeout_ms,
+                on_send_timeout=send_timeout_cb)
             self.result_queue = FusedIpcQueue(
                 (attach_info["result_addrs"][frontend_id], hmac_key),
                 is_server=True,
                 fuse_message=False,
                 socket_type=zmq.PULL,
                 name=f"frontend_{frontend_id}_result_queue",
+                socket_options={zmq.RCVHWM: rcvhwm}
+                if rcvhwm is not None else None,
                 **self._serve_engine_queue_kwargs())
 
             # Stats / KV events / disagg params share the rank0 worker's stats
@@ -3210,7 +3706,10 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 _validate_serve_engine_prompt_tail(prompt_tail,
                                                    self._serve_engine_wire_mode,
                                                    self.peer_protocol_minor)
-            if attach_info.get("rpc_addr"):
+            if supervised and self._proto_control_client is None:
+                raise StrictProtoWireError(
+                    "Supervised control handshake failed")
+            if not supervised and attach_info.get("rpc_addr"):
                 self.rpc_client = RPCClient(attach_info["rpc_addr"],
                                             hmac_key=bytes.fromhex(
                                                 attach_info["rpc_hmac_key"]))
@@ -3235,6 +3734,32 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         return namespace_client_id(self._frontend_id,
                                    super()._get_next_client_id())
 
+    def get_openengine_discovery(self) -> dict:
+        if getattr(self, "_is_supervised", False):
+            raise NotImplementedError(
+                "get_openengine_discovery is not supported on supervised frontends"
+            )
+        return super().get_openengine_discovery()
+
+    def get_disaggregated_params(self) -> dict:
+        if getattr(self, "_is_supervised", False):
+            raise NotImplementedError(
+                "get_disaggregated_params is not supported on supervised frontends"
+            )
+        return super().get_disaggregated_params()
+
+    def get_startup_metrics(self) -> dict | None:
+        if getattr(self, "_is_supervised", False):
+            raise NotImplementedError(
+                "get_startup_metrics is not supported on supervised frontends")
+        return super().get_startup_metrics()
+
+    def get_engine_config(self) -> dict:
+        if getattr(self, "_is_supervised", False):
+            raise NotImplementedError(
+                "get_engine_config is not supported on supervised frontends")
+        return super().get_engine_config()
+
     def check_health(self) -> bool:
         """Health contract of an attached frontend.
 
@@ -3244,6 +3769,10 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         reaches it through the per-lane result socket / dispatch-thread
         error path, which records the fatal error checked here.
         """
+        if getattr(self, "_is_supervised", False) and not getattr(
+                self, "_worker_confirmed_dead", False):
+            self._check_supervised_engine_dead_marker()
+
         if self.doing_shutdown or self._fatal_error is not None:
             return False
 
@@ -3254,14 +3783,22 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
 
     def pre_shutdown(self):
         thinking_lock = getattr(self, "_thinking_lock", None)
-        if thinking_lock is None:
-            # A partially initialized frontend cannot have submitted requests.
-            self.doing_shutdown = True
-            return
-        with thinking_lock:
-            if self.doing_shutdown:
-                return
-            self.doing_shutdown = True
+        with self._get_admission_lock():
+            if thinking_lock is not None:
+                with thinking_lock:
+                    if self.doing_shutdown:
+                        return
+                    self.doing_shutdown = True
+            else:
+                if self.doing_shutdown:
+                    return
+                self.doing_shutdown = True
+        self._wait_inflight_submits()
+        with self._get_admission_lock():
+            self._shutdown_aborts_started = True
+        sender = getattr(self, "_request_sender", None)
+        if sender is not None and hasattr(sender, "close_submissions"):
+            sender.close_submissions()
         # Abort this frontend's in-flight requests so the engine frees their
         # slots. Never send the None engine-shutdown sentinel: the launcher
         # frontend owns the engine lifecycle (see the class docstring).
@@ -3272,55 +3809,69 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         try:
             self.pre_shutdown()
         finally:
+            if getattr(self, "_is_supervised", False):
+                stopped = self._stop_dispatch_thread(drain=False)
+                close_result_queue = False
+                with self._get_admission_lock():
+                    if stopped or getattr(self, "_dispatcher_exited", False):
+                        close_result_queue = True
+                    else:
+                        self._result_queue_close_deferred = True
+                result_queue = getattr(self, "result_queue", None)
+                if result_queue is not None:
+                    if close_result_queue:
+                        result_queue.close()
+                    else:
+                        abandon = getattr(result_queue, "abandon_on_del", None)
+                        if callable(abandon):
+                            abandon()
             # Drain submitted postprocessing tasks, then fail requests whose
             # terminal reply did not arrive before the pool closed.
             error = EngineDeadError(RuntimeError("Attached frontend shut down"))
-            pool = self._frontend_postproc_pool
             self._close_frontend_services(error)
             if hasattr(self, "_thinking_lock"):
                 with self._thinking_lock:
                     pending = _unique_results(self._results.values())
                     self._results.clear()
-                    self._thinking_requests.clear()
-                for result in pending:
-                    if pool is not None:
-                        pool.fail(result, error,
-                                  self._retire_postprocessed_result)
-                        continue
-                    try:
-                        result.queue.put(error)
-                    except AsyncQueue.EventLoopShutdownError:
-                        logger.debug(
-                            f"Event loop closed for request {result.request_id}"
-                        )
-                    finally:
-                        _signal_terminal_published(result)
+                    thinking_requests = getattr(self, "_thinking_requests",
+                                                None)
+                    if thinking_requests is not None:
+                        thinking_requests.clear()
+                self._fail_results_once(pending, error, use_postproc_pool=False)
         # Send the cancels queued by pre_shutdown before the lane goes idle.
         close_err: Optional[BaseException] = None
         try:
             self._close_request_sender()
         except Exception as exc:
             close_err = exc
-        self._abandon_request_queue_if_sender_alive()
-        if self.rpc_client is not None:
+        sender_alive = self._abandon_request_queue_if_sender_alive()
+        if (getattr(self, "_is_supervised", False) and not sender_alive
+                and getattr(self, "request_queue", None) is not None):
+            self.request_queue.close()
+        if getattr(self, "rpc_client", None) is not None:
             self.rpc_client.close()
             self.rpc_client = None
-        if self._worker_process_monitor is not None:
+        if getattr(self, "_worker_process_monitor", None) is not None:
             self._worker_process_monitor.close()
         # Drain any queued background errors before checking engine liveness so
         # callers shutting down without an intervening check_health() still
         # reclaim orphaned request SHM when the worker has died.
         if getattr(self, "_error_queue", None) is not None:
             self._drain_error_queue()
-        # Keep queued request SHM segments readable while the worker process is
-        # still alive; only unlink orphaned segments when the engine is known dead.
-        engine_dead = bool(
-            getattr(self, "_engine_dead", False)
-            or getattr(self, "_fatal_error", None) is not None)
-        self._reset_proxy_wire_state(unlink_pending_shm=engine_dead)
+        # Keep queued request SHM segments readable while rank 0 may still be
+        # alive; only unlink orphaned segments when rank 0 is confirmed dead.
+        if (not getattr(self, "_worker_confirmed_dead", False)
+                and getattr(self, "_is_supervised", False)):
+            self._check_supervised_engine_dead_marker()
+        worker_confirmed_dead = bool(
+            getattr(self, "_worker_confirmed_dead", False) or
+            (not getattr(self, "_is_supervised", False)
+             and getattr(self, "_fatal_error", None) is not None
+             and not isinstance(self._fatal_error, _RequestSendTimeoutError)))
+        self._reset_proxy_wire_state(unlink_pending_shm=worker_confirmed_dead)
         if close_err is not None:
             raise close_err
-        # The dispatch thread blocks on result_queue.get(); it is a daemon
+        # The classic dispatch thread blocks on result_queue.get(). It is a daemon
         # ManagedThread that exits with the process or on the worker's
         # per-lane None sentinel at engine teardown. Closing its socket from
         # another thread is not ZMQ-safe, so leave the queues to process
