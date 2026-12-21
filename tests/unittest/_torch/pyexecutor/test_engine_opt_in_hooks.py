@@ -68,6 +68,19 @@ def test_the_resize_guard_clamps_or_skips_an_update_that_does_not_fit(
     ) == counts
 
 
+@pytest.mark.parametrize("guarded", [False, True])
+def test_growth_blocks_are_kept_only_without_the_resize_guard(guarded):
+    manager = object.__new__(KVCacheManagerV2)
+    manager.is_draft = False
+    manager._has_cp_helix = False
+    manager.mapping = SimpleNamespace(enable_attention_dp=False)
+    if guarded:
+        manager.enable_generation_resize_guard()
+    manager.keep_growth_blocks()
+
+    assert manager._keep_growth_block is not guarded
+
+
 class _Cache:
     def __init__(self, capacity, history_length):
         self.is_active = True

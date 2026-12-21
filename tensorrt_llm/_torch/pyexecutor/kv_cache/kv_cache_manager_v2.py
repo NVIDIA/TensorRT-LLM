@@ -14982,12 +14982,14 @@ class KVCacheManagerV2(BaseResourceManager):
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),
         except in a draft pool, under helix, under attention DP or under GUARANTEED_NO_EVICT, whose
-        completion bounds do not count the kept slack. Call before any request runs."""
+        completion bounds do not count the kept slack, and with the generation resize guard, which can
+        clamp or skip an update after its kept slack is recorded. Call before any request runs."""
         self._keep_growth_block = (
             not self.is_draft
             and not self._has_cp_helix
             and not self.mapping.enable_attention_dp
             and not self._reserves_completion
+            and self._resize_guard_counts is None
         )
 
     def _kept_generation_update(
