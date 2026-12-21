@@ -1650,8 +1650,15 @@ def _register_fake():
             num_non_exiting_tiles = torch.empty((1, ),
                                                 dtype=torch.int32,
                                                 device=device)
+            from ..moe.fused_moe.routing import RoutingMethodType
+
+            # MiniMax2 routing writes bf16 weights whatever the bias dtype.
+            if routing_method_type == int(RoutingMethodType.MiniMax2):
+                token_final_scales_dtype = torch.bfloat16
+            else:
+                token_final_scales_dtype = routing_bias_dtype
             new_token_final_scales = torch.empty((num_tokens, top_k),
-                                                 dtype=routing_bias_dtype,
+                                                 dtype=token_final_scales_dtype,
                                                  device=device)
             return [
                 tile_idx_to_expert_idx, tile_idx_to_mn_limit,

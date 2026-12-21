@@ -565,12 +565,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         return self._helix_spec_tokens_valid
 
     @property
-    def uses_trtllm_gen_only_page_size(self) -> bool:
-        """Whether the KV page size is one only the trtllm-gen kernels outside the native op read."""
-        return self.tokens_per_block in getattr(
-            self.kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
-
-    @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
         """Attention-kernel workspace, switching to ``cuda_graph_workspace`` on CUDA-graph metadata (where ``workspace`` is ``None``)."""
         return self.cuda_graph_workspace if self.is_cuda_graph else self.workspace
@@ -4043,8 +4037,8 @@ def _prepare_locality_domain_mla_gen_state_from_full(
             'cu_q_seqlens': cu_q_seqlens_locality_domain,
             'cu_kv_seqlens': cu_kv_seqlens_locality_domain,
             'fmha_scheduler_counter': counter,
-            'mla_bmm1_scale': mla_bmm1_scale,
-            'mla_bmm2_scale': mla_bmm2_scale,
+            'bmm1_scale': mla_bmm1_scale,
+            'bmm2_scale': mla_bmm2_scale,
         }
 
 
@@ -4053,11 +4047,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     Metadata = TrtllmAttentionMetadata
     # FMHA library classes this instance tries before the registry's libraries.
     prepended_fmha_lib_classes: tuple = ()
-    # Head dimension per K/V stage of FlashInferTrtllmGenFmha's FP8 paged causal context attention, run through
-    # trtllm::fmha_paged_context_fp8; 0 keeps FlashInfer's kernel.
+    # Head dimension per K/V stage of the trtllm-gen kernel for the layer's FP8 paged causal context
+    # attention with a BF16 output, taken when that kernel is precompiled; 0 keeps the kernel's own staging.
     context_fmha_head_dim_per_stage_kv: int = 0
-    # In a context-only step, FlashInferTrtllmGenFmha computes only each request's last output row (the others are
-    # zero); every row's K / V is still written.
+    # In a context-only step with paged context FMHA, attention computes only each request's last output row
+    # (the others are zero); every row's K / V is still written.
     context_last_rows_only: bool = False
 
     # Layer state the native attention op reads through FmhaParams.attn. The
@@ -4901,8 +4895,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # buffers (cumulative q/kv seqlens + the FMHA scheduler counter). When the
         # harness sets ``skip_mla_rope_generation`` it feeds a pre-RoPE'd fused_q,
         # so we skip only the RoPE and do the append + scheduler init here: the
-        # generation FMHA only reads the cache, and the fallback path needs the
-        # scheduler buffers (the flashinfer trtllm-gen decode kernel ignores them).
+        # generation FMHA only reads the cache, and the native generation path
+        # needs the scheduler buffers.
         if (self.is_mla_enable and forward_args.skip_mla_rope_generation
                 and not getattr(self, "use_fp8_ds_mla", False)
                 and forward_args.attention_input_type
@@ -5154,15 +5148,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                 "SageAttention V smoothing needs the PrimTS FMHA library "
                                 "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
                                 "enabled or does not support this request.")
-                        if (metadata.num_contexts > 0
-                                and metadata.use_paged_context_fmha
-                                and metadata.uses_trtllm_gen_only_page_size):
-                            raise RuntimeError(
-                                "No TRT-LLM attention FMHA library serves paged prefill "
-                                f"with {metadata.tokens_per_block}-token KV pages. Enable "
-                                "flashinfer_trtllm_gen in TLLM_FMHA_LIBS, use a supported "
-                                "TRTLLM-Gen configuration or disable chunked prefill, KV "
-                                "reuse and speculative decoding.")
                         if (metadata.num_contexts > 0
                                 and metadata.use_paged_context_fmha
                                 and metadata.kv_cache_manager is not None and

@@ -329,14 +329,14 @@ def test_prompt_tail_omitted_tokens_compatibility() -> None:
     h.apply_generation_request_disagg(req_ok, _gen_dp(raw_plain), prompt_tail_omitted_tokens=12)
     assert req_ok.disagg.prompt_tail_omitted_tokens == 12
 
-    incompatible_handoffs = (
-        _signed(tail=32, key=None)[0],
-        _signed(schedule_style=2, key=None)[0],
-        _signed(request_digest=b"\xaa" * 32, digest_version=0)[0],
-        _signed(request_digest=b"", digest_version=1)[0],
+    incompatible_handoffs: tuple[tuple[bytes, DisaggScheduleStyle | None], ...] = (
+        (_signed(tail=32, key=None)[0], None),
+        (_signed(schedule_style=2, key=None)[0], DisaggScheduleStyle.GENERATION_FIRST),
+        (_signed(request_digest=b"\xaa" * 32, digest_version=0)[0], None),
+        (_signed(request_digest=b"", digest_version=1)[0], None),
     )
-    for raw_incompat in incompatible_handoffs:
-        dp_incompat = _gen_dp(raw_incompat)
+    for raw_incompat, style in incompatible_handoffs:
+        dp_incompat = _gen_dp(raw_incompat, schedule_style=style)
         # Forwarded verbatim when prompt_tail_omitted_tokens == 0.
         req_zero = _req()
         h.apply_generation_request_disagg(req_zero, dp_incompat, prompt_tail_omitted_tokens=0)
@@ -489,7 +489,144 @@ def test_generation_first_context_done_signed_and_remote_tail() -> None:
         _req(),
         dataclasses.replace(ctx_gf_unsigned.disaggregated_params, request_type="generation_only"),
     )
-    assert meta_gf.schedule_style == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+    assert meta_gf.schedule_style is gf
+
+    # Omitted outer schedule_style must never accept a GENERATION_FIRST envelope.
+    with pytest.raises(EngineValidationError) as exc_sec:
+        h.apply_generation_request_disagg(_req(), _gen_dp(raw_gf_unsigned, schedule_style=None))
+    assert exc_sec.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert exc_sec.value.field == "disagg.schedule_style"
+
+
+def test_generation_first_rendezvous_builder_and_template_stamping() -> None:
+    ticket = disagg_pb2.RendezvousTicket(
+        ctx_instance_id="ctx-host-01",
+        transfer_backend="nixl",
+        attention_dp_rank=0,
+        endpoint="10.0.0.1:9001",
+        issued_at_unix_ms=1700000000000,
+        ttl_ms=30_000,
+        key_id="k1",
+        mac=b"\x07" * 32,
+    )
+    signed = h.build_generation_first_handoff(ticket, 777)
+    assert not signed.mac and not signed.key_id
+    kv = disagg_pb2.KvHandoff.FromString(signed.handoff_bytes)
+    assert kv.disagg_request_id == 777
+    assert kv.ctx_instance_id == "ctx-host-01"
+    assert kv.ctx_endpoint == "10.0.0.1:9001"
+    assert kv.transfer_backend == "nixl"
+    assert kv.HasField("ctx_dp_rank") and kv.ctx_dp_rank == 0
+    assert kv.schedule_style == common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+    assert kv.rendezvous_ticket == ticket
+
+    # Broadcast ticket preferred over rank-specific ticket in /server_info synthesis.
+    bcast = disagg_pb2.RendezvousTicket(
+        ctx_instance_id="ctx-host-01",
+        transfer_backend="nixl",
+        endpoint="10.0.0.1:9000",
+        key_id="k1",
+        mac=b"\x08" * 32,
+    )
+    info = h.build_generation_first_server_info_params([ticket, bcast])
+    assert info["ctx_dp_rank"] is None
+    assert info["ctx_info_endpoint"] == ["10.0.0.1:9000"]
+    encoded = info["encoded_opaque_state"]
+    assert isinstance(encoded, str)
+    opaque_bytes = base64.b64decode(encoded)
+
+    # Generation frontend stamps the real disagg_request_id onto the template while preserving ticket.
+    req = _req(max_t=64)
+    gen_dp = DisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=9001,
+        ctx_request_id=9001,
+        ctx_info_endpoint="10.0.0.1:9000",
+        schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+        opaque_state=opaque_bytes,
+    )
+    meta = h.apply_generation_request_disagg(req, gen_dp)
+    assert meta.disagg_request_id == 9001
+    assert meta.schedule_style is DisaggScheduleStyle.GENERATION_FIRST
+    assert req.disagg.request_id == 9001
+    assert req.disagg.schedule_style == common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+    assert meta.kv_handoff.rendezvous_ticket == bcast
+    assert not req.disagg.handoff.mac and not req.disagg.handoff.key_id
+
+    # Conflicting endpoint or dp_rank on template stamping is rejected.
+    for bad_dp in (
+        dataclasses.replace(gen_dp, ctx_info_endpoint="10.0.0.2:9000"),
+        dataclasses.replace(gen_dp, ctx_dp_rank=1),
+    ):
+        with pytest.raises(EngineValidationError) as exc:
+            h.apply_generation_request_disagg(_req(), bad_dp)
+        assert exc.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
+
+    # Unstamped /server_info template with missing or zero disagg_request_id is rejected.
+    for missing_id in (None, 0):
+        with pytest.raises(EngineValidationError) as exc_zero:
+            h.apply_generation_request_disagg(
+                _req(), dataclasses.replace(gen_dp, disagg_request_id=missing_id)
+            )
+        assert exc_zero.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
+        assert exc_zero.value.field == "disagg.request_id"
+
+    # Pre-stamped GENERATION_FIRST handoffs still verify ctx_info_endpoint and ctx_dp_rank mirrors.
+    prestamped_opaque = h.wrap_signed_handoff_as_opaque_state(signed.SerializeToString())
+    prestamped_dp = DisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=777,
+        ctx_request_id=777,
+        ctx_info_endpoint="10.0.0.1:9001",
+        ctx_dp_rank=0,
+        schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+        opaque_state=prestamped_opaque,
+    )
+    assert h.apply_generation_request_disagg(_req(), prestamped_dp).disagg_request_id == 777
+    for bad_pre in (
+        dataclasses.replace(prestamped_dp, ctx_info_endpoint="10.0.0.9:9001"),
+        dataclasses.replace(prestamped_dp, ctx_dp_rank=2),
+    ):
+        with pytest.raises(EngineValidationError) as exc_pre:
+            h.apply_generation_request_disagg(_req(), bad_pre)
+        assert exc_pre.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
+
+    # /server_info synthesis filters mismatched identity/integrity, DP topology, and oversized tickets.
+    # Broadcast works even when attention_dp_size is unknown (None).
+    assert (
+        h.build_generation_first_server_info_params([bcast], attention_dp_size=None)["ctx_dp_rank"]
+        is None
+    )
+    # Single-rank host may fall back to rank-0 targeted ticket; multi-rank / unknown / rank-1 return {}.
+    assert (
+        h.build_generation_first_server_info_params([ticket], attention_dp_size=1)["ctx_dp_rank"]
+        == 0
+    )
+    ticket_rank1 = disagg_pb2.RendezvousTicket()
+    ticket_rank1.CopyFrom(ticket)
+    ticket_rank1.attention_dp_rank = 1
+    assert h.build_generation_first_server_info_params([ticket], attention_dp_size=2) == {}
+    assert h.build_generation_first_server_info_params([ticket_rank1], attention_dp_size=1) == {}
+    assert h.build_generation_first_server_info_params([ticket], attention_dp_size=None) == {}
+    assert (
+        h.build_generation_first_server_info_params(
+            [bcast], attention_dp_size=1, expected_instance_id="other-ctx"
+        )
+        == {}
+    )
+    assert (
+        h.build_generation_first_server_info_params(
+            [bcast], attention_dp_size=1, require_mac=True, valid_key_ids=frozenset({"k2"})
+        )
+        == {}
+    )
+    assert (
+        h.build_generation_first_server_info_params(
+            [bcast], attention_dp_size=1, max_handoff_bytes=8
+        )
+        == {}
+    )
+    assert h.build_generation_first_server_info_params([], attention_dp_size=1) == {}
 
 
 def test_max_handoff_bytes_and_validate_before_mutate() -> None:
