@@ -1033,6 +1033,41 @@ a warning. The startup node memory check counts it per rank and direction, next 
 `segment_size`. A server whose pages go through a cold-page codec pins its encoded arenas from the
 same budget instead (see [Compressed pages](#compressed-pages)).
 
+### EGM over NVLink
+
+On systems whose GPUs reach host memory over NVLink (EGM), the store can keep its segments in that
+memory and move pages with NVLink copies instead of RDMA. Set `TLLM_MOONCAKE_STORE_EGM=1` on every
+rank of every server that shares the pool. It needs:
+
+- `store_host_donor`, which provides every EGM segment, including this server's own `segment_size`;
+- a Mooncake wheel whose `setup` can allocate the EGM store pool, and whose
+  `batch_get_into_multi_buffers` takes the argument that groups copies by segment;
+- the same setting on every rank: the ranks compare it at startup and refuse to start otherwise.
+
+Under EGM the connector copies pages straight between the store and the KV pools, without
+registering or staging the KV pools; a `host_tier_chain` ring is still registered. It overrides the
+pool's protocol (`nvlink`), `segment_size` (the donor provides the segment), `stage_through_host`
+and the RDMA devices. It refuses `tenant_id` and a cold-page codec. Saves keep the store's
+placement. Loads group their copies by source segment, and asynchronous loads of 64 pages or more
+are split over two copy streams. The executor runs its loop on a private CUDA stream, so a copy
+does not wait for the forward pass in flight.
+
+The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses to start
+when `TLLM_MOONCAKE_STORE_EGM=1` is set. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
+`MC_*` variables EGM needs for the whole process before its first client. A late share that does not
+fit in one piece is lent as smaller segments, also on the node's other NUMA nodes, and what is
+still short is retried in the background. A segment the job's memory cgroup does not account for
+stops further lending on that rank, and so does a failed setup whose memory the cgroup did not see
+or could not measure. The server keeps the capacity it already lent. The node's other ranks pick up
+the stop after startup and around a synchronous late registration (`late_delay_seconds: 0`); a
+delayed late registration and background retries see only their own rank's stop.
+
+`store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
+binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned
+`mooncake-transfer-engine-cuda13` release does not have, so startup refuses the setting with that
+release. The KV cache does not plan for the lend: lower `kv_cache_config.free_gpu_memory_fraction`
+to leave it free.
+
 ### Asynchronous loads
 
 By default a prefix the pool serves is loaded inside the executor iteration that schedules the

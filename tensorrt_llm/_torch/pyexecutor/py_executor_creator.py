@@ -92,9 +92,10 @@ from .py_executor import PyExecutor
 from .runtime_hooks import runtime_hooks_of
 from .scheduled_encoder_executor import ScheduledEncoderExecutor
 from .scheduler import gen_preemption
-from .store_host_donor import (DISABLE_ENV, StoreHostDonor, active_donor,
-                               close_active_donor, cpu_numa_nodes,
-                               node_numa_disagreement, start_store_host_donor)
+from .store_host_donor import (DISABLE_ENV, STORE_EGM_ENV, StoreHostDonor,
+                               active_donor, close_active_donor, cpu_numa_nodes,
+                               node_numa_disagreement, start_store_host_donor,
+                               store_egm_enabled)
 
 _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120, 121)
 _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120)
@@ -1666,6 +1667,8 @@ def _create_py_executor(
         # donation is still taking.
         with _startup_timer.phase("store_host_donor_startup"):
             _fleet_vote(dist, store_host_donor.wait_startup)
+            # Before the connector adopts its segment from the donor.
+            _share_egm_stop(store_host_donor, dist)
 
     if kv_connector_config is not None:
         logger.info(
@@ -2063,6 +2066,16 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
+    if store_host_donor is not None and store_host_donor.hbm_lend is not None:
+        # Before PyTorch's memory cap is set, so the cap counts the lent buffer.
+        try:
+            with _startup_timer.phase("store_hbm_lend"):
+                _fleet_vote(dist, store_host_donor.lend_hbm)
+        except BaseException:
+            # The final executor already runs its connector; stop it.
+            py_executor.shutdown()
+            raise
+
     torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
     if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
@@ -2146,6 +2159,11 @@ def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
     if config is None:
         return None
     disabled = os.environ.get(DISABLE_ENV, "0") == "1"
+    egm, egm_error = False, None
+    try:
+        egm = store_egm_enabled()
+    except ValueError as exc:
+        egm_error = exc
     numa_nodes, detect_error = None, None
     node_rank, node_size, node_error = 0, 1, None
     if not mpi_disabled():
@@ -2162,12 +2180,19 @@ def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
             numa_nodes = cpu_numa_nodes()
         except Exception as exc:  # noqa: BLE001 - raised inside the vote
             detect_error = exc
-    # Every rank gathers, before anything that can fail: the kill switch and
-    # the detected socket lists must agree, or ranks would take different
-    # collective paths.
-    peers = dist.allgather((platform.node(), numa_nodes, disabled))
+    # Every rank gathers, before anything that can fail: the kill switch, the
+    # store transport and the detected socket lists must agree, or ranks would
+    # take different collective paths.
+    peers = dist.allgather((platform.node(), numa_nodes, disabled, egm))
     switch = {peer[2] for peer in peers}
+    transports = {bool(peer[3]) for peer in peers}
     if switch == {True}:
+        if True in transports:
+            # Over EGM the KV connectors lend nothing themselves, so the
+            # store would have no capacity at all.
+            raise ValueError(
+                f"store_host_donor: {DISABLE_ENV}=1 with {STORE_EGM_ENV}=1 leaves "
+                "the store without memory; turn one of them off")
         logger.warning(
             f"{DISABLE_ENV}=1 on every rank: store_host_donor is off")
         return None
@@ -2178,6 +2203,12 @@ def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
             raise ValueError(
                 f"store_host_donor: {DISABLE_ENV} differs across ranks; set it "
                 "on all ranks or none")
+        if len(transports) > 1:
+            raise ValueError(
+                f"store_host_donor: {STORE_EGM_ENV} differs across ranks; set it "
+                "on all ranks or none")
+        if egm_error is not None:
+            raise egm_error
         if detect_error is not None:
             raise detect_error
         if node_error is not None:
@@ -2231,12 +2262,30 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     a no-op whose vote holds every rank until all have finished warmup. Then
     (with no late delay) the late ones run, each step followed by a vote so
     that one rank's failure fails all ranks instead of leaving them in a
-    collective.
+    collective. The GPU memory lend runs earlier, before PyTorch's memory cap.
     """
     py_executor.store_host_donor = donor
     _fleet_vote(dist, donor.wait_startup)
+    _share_egm_stop(donor, dist)
     if donor.late_delay_seconds == 0:
         _fleet_vote(dist, donor.register_late)
+        # Also stops the background retries a late share left behind.
+        _share_egm_stop(donor, dist)
+
+
+def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
+    """Stop EGM lending on every rank of a node where any rank stopped it.
+
+    Ranks on one node lend from one memory budget, so a segment the job
+    cgroup missed on any of them makes the accounting of all of them unsafe.
+    A collective: every rank calls it, and it is a no-op off EGM.
+    """
+    if not getattr(donor, "egm", False):
+        return
+    stops = dist.allgather((platform.node(), donor.egm_stop))
+    if any(host == platform.node() and stop == "egm_uncharged"
+           for host, stop in stops):
+        donor.stop_lending("egm_uncharged")
 
 
 def _start_worker(py_executor: PyExecutor, donor: Optional[StoreHostDonor],
