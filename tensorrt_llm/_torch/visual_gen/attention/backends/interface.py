@@ -20,7 +20,7 @@ Defines shared types, enums, and the abstract base class for attention backends.
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -145,6 +145,12 @@ class AttentionBackend(ABC):
     @property
     @abstractmethod
     def preferred_layout(self) -> AttentionTensorLayout: ...
+
+    def forward_head_group(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        """Run dense attention on a subset of local heads in this backend's preferred layout."""
+        return self.forward(q=q, k=k, v=v, **kwargs)
 
     def forward_with_lse(
         self,

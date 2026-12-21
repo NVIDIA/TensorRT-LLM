@@ -35,7 +35,12 @@ from tensorrt_llm.executor.request import (
     StartProfileRequest,
     StopProfileRequest,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
+from tensorrt_llm.executor.utils import (
+    EngineDeadError,
+    ErrorResponse,
+    RequestRejectedError,
+    ResponseWrapper,
+)
 from tensorrt_llm.executor.zmq_wire.codec import (
     DENSE_BIAS_SIZE_SUB_TAG,
     ZmqFinishReason,
@@ -63,6 +68,7 @@ from tensorrt_llm.executor.zmq_wire.tensor_handles import (
     request_tensor_handles,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
+    ENGINE_DEAD_SENTINEL_SUB_TAG,
     ChannelTag,
     FrameAuthError,
     FrameFormatError,
@@ -573,6 +579,8 @@ def proxy_send_request(
     session_key: object = None,
     peer_protocol_minor: int | None = None,
     original_request: GenerationRequest | None = None,
+    shm_token: str | None = None,
+    pre_send_check: Callable[[], None] | None = None,
 ) -> bool:
     """Send ``request`` as a serve_engine.v1 frame.
 
@@ -753,7 +761,7 @@ def proxy_send_request(
             ):
                 raise StrictProtoWireError("Dense embedding_bias requires protocol v1.2")
             sub_tag = frontend_id if dense_size is None else DENSE_BIAS_SIZE_SUB_TAG | dense_size
-            with capture_encode_rollback() as rb_journal:
+            with wc.use_shm_token(shm_token), capture_encode_rollback() as rb_journal:
                 cmsg = encode_generation_requests(
                     [request],
                     consumed_frame_seq=consumed_seq,
@@ -833,6 +841,8 @@ def proxy_send_request(
                         f"(engine supports v1.{peer_protocol_minor})"
                     )
                 wire_request.accepts_external_tensor_results = not legacy_multimodal
+                if pre_send_check is not None:
+                    pre_send_check()
                 if req_handle is not None:
                     # Register before sending so a fast worker response or concurrent on_drop
                     # cannot race ahead of tracking and leave a stale entry behind.
@@ -1218,6 +1228,19 @@ def proxy_decode_raw_frame(
     tag, _sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
     _bump_stat("proto_frames_recv")
     if tag == ChannelTag.SHUTDOWN_SENTINEL:
+        if _sub_tag == ENGINE_DEAD_SENTINEL_SUB_TAG:
+            raw_reason = payload.decode("utf-8", errors="replace").strip()
+            if raw_reason.startswith("unavailable:"):
+                leader_dead = False
+                reason = raw_reason[len("unavailable:") :].strip()
+            elif raw_reason.startswith("leader_dead:"):
+                leader_dead = True
+                reason = raw_reason[len("leader_dead:") :].strip()
+            else:
+                return None
+            err = EngineDeadError(RuntimeError(reason or "Supervised engine worker died"))
+            err._leader_confirmed_dead = leader_dead  # type: ignore[attr-defined]
+            raise err
         return None
     if tag != ChannelTag.SERVER_MESSAGE:
         raise StrictProtoWireError(f"Proxy expected SERVER_MESSAGE frame, got {tag!r}")
@@ -1276,7 +1299,35 @@ def proxy_decode_raw_frame(
             return pre_out
         return step_rsps
 
-    return finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+    # The native decoder leaves a frame with error rows to this path. Keyed by
+    # message too, so a local decode failure of the same request stays one.
+    rejected = {(sr.client_id, sr.error_msg) for sr in step_rsps if _is_rejection(sr)}
+    out = finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+    if not rejected:
+        return out
+    return [
+        _rejection(rsp)
+        if isinstance(rsp, ErrorResponse) and (rsp.client_id, rsp.error_msg) in rejected
+        else rsp
+        for rsp in out
+    ]
+
+
+def _is_rejection(rsp: ZmqStepResponse) -> bool:
+    """Whether the worker refused the request, which it sends as INVALID_ARGUMENT."""
+    return (
+        rsp.has_error()
+        and (rsp.error_info or {}).get("code") == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
+
+
+def _rejection(rsp: ZmqStepResponse | ErrorResponse) -> ErrorResponse:
+    """The refusal as a RequestRejectedError, as the pickled path delivers it.
+
+    Only the ZeroMQ proxy rebuilds it: the gRPC proxy turns the error row into
+    its own structured error.
+    """
+    return ErrorResponse(rsp.client_id, RequestRejectedError(str(rsp.error_msg)), rsp.request_id)
 
 
 def finalize_step_responses(

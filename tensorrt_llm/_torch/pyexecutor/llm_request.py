@@ -1083,8 +1083,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
         self.py_logits_post_processors = kwargs.pop("py_logits_post_processors",
                                                     None)
-        # Owned entirely on the Python side: the TorchSampler is the only
-        # consumer, so the C++ request no longer carries a copy.
+        # Owned entirely on the Python side: the TorchSampler and the one-model
+        # speculative logit edits consume it, so the C++ request carries no copy.
         self.py_embedding_bias = embedding_bias
         self.py_position_ids: list[int] | np.ndarray | None = kwargs.pop(
             "position_ids", None)

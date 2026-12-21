@@ -172,7 +172,9 @@ class RequestStream:
         self._max_queued_rows = max(1, int(max_queued_rows))
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
         self._accepted_future: asyncio.Future[None] | None = None
+        self.sent = False
         self.accepted = False
+        self.rejection_code: int | None = None
         self.done = False
         self._exhausted = False
         self.cancelled_by_client = False
@@ -212,6 +214,7 @@ class RequestStream:
         if self.done:
             return
         self.done = True
+        self.rejection_code = int(exc.code)
         self._terminal_error = exc
         if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
@@ -1159,6 +1162,9 @@ class SessionClient:
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
+                    for batch_handle in batch_handles:
+                        if (batch_stream := self._inflight.get(batch_handle)) is not None:
+                            batch_stream.sent = True
                     self._pending_batches.append((batch_seq, batch_handles))
                     await self._call.write(final_msg)
                     wrote_any = True

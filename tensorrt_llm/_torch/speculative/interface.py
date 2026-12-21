@@ -63,7 +63,8 @@ from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import (GREEDY_TEMPERATURE_THRESHOLD,
                                               greedy_search_sampling_batch)
-from ..pyexecutor.sampler.sampler_common import request_random_seed
+from ..pyexecutor.sampler.sampler_common import (request_random_seed,
+                                                 slot_owner_ref)
 from ..pyexecutor.sampler.seed_manager import \
     DEFAULT_SAMPLING_SEED as DEFAULT_SAMPLING_SEED
 from ..pyexecutor.sampler.seed_manager import _SeedManager
@@ -972,6 +973,12 @@ class SpecMetadata:
     host_position_ids: Optional[torch.Tensor] = None
     # The gather ids for logits.
     gather_ids: Optional[torch.Tensor] = None
+    # Prompt-embedding rows of the step-0 draft input: (dst [K] int64 rows of
+    # the context draft input, rows [K, hidden]). Row r of the context draft
+    # input reads the prompt token at r's position + 1. Set by each full input
+    # preparation (fast paths carry no context rows). The worker takes it off
+    # at the start of each forward and hands it to draft step 0.
+    prompt_embeds_draft_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # The number of tokens for speculative model/layer
     num_tokens: int = 0
     # The number of tokens for speculative model/layer of different rank
@@ -1599,19 +1606,16 @@ class SpecMetadata:
                             non_blocking=True)
 
     @staticmethod
-    def _request_prompt_tokens(request):
-        """The request's prompt token ids, or None when they are unavailable.
+    def _request_tokens(request):
+        """The token ids the request holds, or None when they are unavailable.
 
-        Sliced to ``py_orig_prompt_len`` so only the prompt is taken, never tokens
-        the model has already generated -- those belong to the output counts.
+        Its prompt, followed by every token it generated before it took its slot:
+        on a disaggregated context worker, or before a pause it replays.
         """
         get_tokens = getattr(request, "get_tokens", None)
         if get_tokens is None:
             return None
-        prompt_len = getattr(request, "py_orig_prompt_len", None)
         tokens = get_tokens(0)
-        if prompt_len is not None:
-            tokens = tokens[:prompt_len]
         if not len(tokens):
             return None
         return torch.tensor(tokens,
@@ -1675,17 +1679,24 @@ class SpecMetadata:
             presence.append(pre)
             frequency.append(freq)
             active.append(rep != 1.0 or pre != 0.0 or freq != 0.0)
-            # A context request is starting its sequence: drop whatever the slot's
-            # previous occupant accumulated, then seed the prompt this one starts
-            # from. Only penalized requests are seeded -- reading the prompt costs a
-            # host-side copy that an unpenalized request would never consult.
+            # A request is starting its sequence in this slot: drop whatever the
+            # slot's previous occupant accumulated, then seed the tokens this one
+            # starts from. Only penalized requests are seeded -- reading the tokens
+            # costs a host-side copy that an unpenalized request would never consult.
             #
-            # Gated on the LAST context chunk rather than merely on the context
-            # state: under chunked prefill ``is_context_init_state`` stays true for
-            # every chunk, so resetting on each one would repeatedly wipe the state
-            # the earlier chunks built and re-seed the prompt several times.
-            if getattr(request, "is_context_init_state", False) and getattr(
-                    request, "is_last_context_chunk", True):
+            # A context request starts at its LAST chunk, not merely in the context
+            # state. Under chunked prefill ``is_context_init_state`` stays true for
+            # every chunk. Resetting on each one would wipe the state the earlier
+            # chunks built and re-seed the prompt several times.
+            # A disaggregated generation request reaches the slot without a context
+            # step. It starts when it first holds the slot.
+            owner = state.slot_owner[slot]
+            if getattr(request, "is_context_init_state", False):
+                starts = getattr(request, "is_last_context_chunk", True)
+            else:
+                starts = owner is None or owner() is not request
+            if starts:
+                state.slot_owner[slot] = slot_owner_ref(request)
                 reset_slots.append(slot)
                 if active[-1]:
                     seed_requests.append((slot, request, ignore_len))
@@ -1725,9 +1736,25 @@ class SpecMetadata:
 
         # Seeded after the reset above, or the clear would wipe what we just wrote.
         for slot, request, ignore_len in seed_requests:
-            prompt = self._request_prompt_tokens(request)
-            if prompt is not None:
-                penalty_ops.seed_prompt(self, slot, prompt, ignore_len)
+            tokens = self._request_tokens(request)
+            # The ignored prefix stays within the prompt as submitted, never the
+            # tokens generated after it (a paused request's prompt grows to hold them).
+            prompt_len = getattr(request, "orig_prompt_len", None)
+            if prompt_len is not None:
+                ignore_len = min(ignore_len, prompt_len)
+            # Under disaggregated Helix each CP rank holds only its slice of the
+            # prompt (merge_helix_requests, which also sets py_helix_prompt_tail).
+            # The ranks sample the same logits and must stay in step, so only the
+            # tokens generated after the prompt, the same on every rank, are seeded.
+            if tokens is not None and getattr(request, "py_helix_prompt_tail",
+                                              None) is not None:
+                if prompt_len is not None and len(tokens) > prompt_len:
+                    tokens = tokens[prompt_len:]
+                    ignore_len = 0
+                else:
+                    tokens = None
+            if tokens is not None:
+                penalty_ops.seed_prompt(self, slot, tokens, ignore_len)
 
     def write_padding_onehot_draft_probs(self, padding_slot_ids, draft_len):
         """Write a one-hot draft-prob row (prob 1.0 at draft-vocab token id 0,
@@ -3567,6 +3594,20 @@ class SpecWorkerBase(nn.Module, ABC):
         if edit_state is not None:
             logit_edits.apply_bad_words(edited, edit_state, row_slots,
                                         intra_tokens, intra_valid)
+        # The samplers divide by the temperature before normalizing. Below 1, that
+        # overflows a logit near float32 max to inf, and the softmax turns NaN. So rows
+        # sampled below 1, greedy ones included, are shifted by their maximum. The shift
+        # changes no argmax and leaves every logit at or below zero. It changes no
+        # softmax either. A logit more than float32 max below the maximum becomes -inf,
+        # but its probability at such a temperature is already zero. Dividing a finite
+        # float32 by 1 or more cannot overflow, so those rows stay as they are. A row
+        # with no finite maximum (every token banned) is left as it is. Without the edit
+        # tables (no vocabulary size), every other row is shifted.
+        row_max = edited.amax(dim=-1, keepdim=True)
+        shift = torch.isfinite(row_max)
+        if edit_state is not None:
+            shift &= edit_state.shift_rows[row_slots]
+        edited -= torch.where(shift, row_max, 0.0)
         return edited
 
     def _accept_draft_tokens(self, logits, draft_tokens, num_contexts,
