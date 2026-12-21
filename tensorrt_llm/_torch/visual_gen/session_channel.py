@@ -7,8 +7,10 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import Future, InvalidStateError
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -19,6 +21,54 @@ from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionError
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.pipeline import SessionCapabilities
+    from tensorrt_llm.visual_gen.session import SessionResult
+
+
+@dataclass
+class _HostReaders:
+    count: int = 0
+    return_slot: Optional[Callable[[], None]] = None
+
+
+@contextmanager
+def hold_host_outputs(result: SessionResult) -> Iterator[Dict[str, torch.Tensor]]:
+    """Hold a host result for a bounded read, such as a socket write.
+
+    Enter before requesting the next result. Finish all reads, including reads
+    through derived views, before leaving this scope. Treat each view as read-only.
+    The worker can close the session during the read. Each session has its own
+    pool, so the views keep the host storage valid after the channel drops its mapping.
+    This does not extend the lifetime of the public result.
+    """
+    hold = result._slot_hold
+    if hold is None:
+        raise SessionError("a host read requires a result that holds a delivery slot")
+    channel = hold.channel
+    with channel._lock:
+        caps = channel.capabilities
+        if (
+            hold.device is not None
+            or caps is None
+            or any(stream.placement != "host" for stream in caps.streams)
+        ):
+            raise SessionError("a host read requires host streams only")
+        # Read the views before the channel can unmap the pool or return this slot.
+        outputs = result.outputs
+        readers = channel._host_readers.setdefault(hold.slot_id, _HostReaders())
+        readers.count += 1
+    try:
+        yield outputs
+    finally:
+        outputs.clear()
+        with channel._lock:
+            readers.count -= 1
+            send = None
+            if readers.count == 0:
+                del channel._host_readers[hold.slot_id]
+                if channel._closed is None:
+                    send = readers.return_slot
+        if send is not None:
+            send()
 
 
 class PendingSubmit(NamedTuple):
@@ -46,7 +96,7 @@ def _lost_results_error(error: Optional[str], reason: str, dropped: int) -> str:
 class SessionChannel:
     """Coordinator side of one session: the hand-off point between the main
     thread (the public ``VisualGenSession`` calls) and the client's background
-    thread (which dispatches the worker's replies here). Eleven members, one per
+    thread (which dispatches the worker's replies here). Twelve members, one per
     fact, each described at its field below.
     """
 
@@ -58,8 +108,10 @@ class SessionChannel:
         # Guards every member below: which operations exist and that they agree.
         self._lock = threading.Lock()
         # The client's mapping of the delivery slots, slots[slot_id][stream], from a
-        # successful open until the session ends; dropping it unmaps the storage.
+        # successful open until the session ends. Scoped host reads keep their views.
         self._slots: Optional[List[Dict[str, torch.Tensor]]] = None
+        # Each slot can have active readers after the caller requests the next result.
+        self._host_readers: Dict[int, _HostReaders] = {}
         # One CUDA event per slot, for exactly as long as the mapping, when a
         # stream lives in device memory: recorded on the caller's stream as a
         # slot is returned, so the worker's next write waits for the caller's reads.
@@ -103,6 +155,15 @@ class SessionChannel:
         if slots is None:
             raise RuntimeError(f"session {self.session_id} is not open")
         return slots
+
+    def return_slot(self, slot_id: int, send: Callable[[], None]) -> None:
+        """Send the slot return after the last host reader finishes."""
+        with self._lock:
+            readers = self._host_readers.get(slot_id)
+            if readers is not None:
+                readers.return_slot = send
+                return
+        send()
 
     def record_return(self, slot_id: int, stream: torch.cuda.Stream) -> None:
         """Record slot ``slot_id``'s return event on ``stream``, behind the device

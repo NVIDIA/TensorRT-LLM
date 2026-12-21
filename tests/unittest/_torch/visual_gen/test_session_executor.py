@@ -60,7 +60,7 @@ from tensorrt_llm._torch.visual_gen.pipeline import (
     SessionInputSpec,
     SessionStreamSpec,
 )
-from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
+from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel, hold_host_outputs
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     ControlType,
     ResultType,
@@ -1324,6 +1324,69 @@ def test_expired_result_does_not_keep_the_slot_storage(harness):
     assert "(1, 4, 2, 3, 3)" in repr(first)
     with pytest.raises(SessionLeaseExpired):
         first.outputs
+
+
+def test_host_read_defers_one_slot_return_until_the_last_reader_exits(harness, monkeypatch):
+    pipe = CountingPipeline(initial=False)
+    with harness(pipe, SimpleNamespace(delivery_slots=1, idle_timeout=5)) as h:
+        with h.open() as session, session.results() as results:
+            sent = []
+            enqueue = h.client._enqueue_control
+
+            def record(command):
+                if command.type == ControlType.SLOT_RETURN:
+                    sent.append(command.slot_id)
+                enqueue(command)
+
+            monkeypatch.setattr(h.client, "_enqueue_control", record)
+            session.submit(_in(session, "controls", 7))
+            session.submit(_in(session, "controls", 9))
+            first = next(results)
+            address = first.outputs["video"].data_ptr()
+            with pytest.raises(asyncio.CancelledError):
+                with hold_host_outputs(first) as outer:
+                    with hold_host_outputs(first) as inner:
+                        assert outer["video"].data_ptr() == inner["video"].data_ptr() == address
+                        results.close()
+                        with pytest.raises(SessionLeaseExpired):
+                            first.outputs
+                    assert sent == []
+                    assert tuple(outer["video"][0, 0, 0, 0].tolist()) == (0, 7, 0)
+                    raise asyncio.CancelledError
+            assert sent == [0]
+            assert not outer and not inner
+            with pytest.raises(SessionLeaseExpired), hold_host_outputs(first):
+                pytest.fail("the slot was already returned")
+            with session.results() as more:
+                second = next(more)
+                assert second.outputs["video"].data_ptr() == address
+                assert _pixels(second) == (1, 9, 0)
+
+
+def test_host_read_keeps_storage_through_close_only_within_its_scope(harness):
+    with harness(CountingPipeline(initial=False)) as h:
+        with h.open() as session:
+            result = session.advance(_in(session, "controls", 5))
+            with hold_host_outputs(result) as outputs:
+                storage = StorageWeakRef(outputs["video"].untyped_storage())
+                session.close()
+                with h.open() as following:
+                    assert _pixels(following.advance(_in(following, "controls", 8))) == (0, 8, 0)
+                    assert tuple(outputs["video"][0, 0, 0, 0].tolist()) == (0, 5, 0)
+                    with pytest.raises(SessionLeaseExpired):
+                        result.outputs
+    del h
+    gc.collect()
+    assert storage.expired()
+
+
+def test_host_read_rejects_device_slots_before_access():
+    channel = SessionChannel(1)
+    channel.open_succeeded(CountingPipeline().session_capabilities(None).public(), [])
+    hold = session_module._SlotHold(channel, 0, device=torch.device("cuda", 0))
+    result = session_module.SessionResult(1, 0, None, {}, {}, False, None, slot_hold=hold)
+    with pytest.raises(SessionError, match="host streams"), hold_host_outputs(result):
+        pytest.fail("the slot has a device stream")
 
 
 def test_a_result_offers_no_public_way_to_drop_its_slot(harness):
@@ -2743,10 +2806,12 @@ def test_idle_timeout_expires_held_and_unread_media_and_keeps_its_terminal_once(
         s.submit(_in(s, "controls", 1))  # one media result nobody reads
         channel = s._channel
         _wait_until(channel.unread_media, what="the unread result")
-        _wait_until(lambda: _closed(channel), what="the idle close")
-        assert s.closed
-        with pytest.raises(SessionLeaseExpired, match="closed"):
-            held.outputs
+        with hold_host_outputs(held) as outputs:
+            _wait_until(lambda: _closed(channel), what="the idle close")
+            assert s.closed
+            with pytest.raises(SessionLeaseExpired, match="closed"):
+                held.outputs
+            assert torch.all(outputs["video"] == 255)
         assert not channel.unread_media()  # dropped with its mapping
         terminal = next(results)  # the timeout terminal survives the close
         assert terminal.done and "idle timeout" in terminal.error
@@ -4375,7 +4440,7 @@ def test_explicit_close_discards_a_queued_terminal(harness):
         assert channel.lockstep_due() == 0
 
 
-def test_channel_members_are_the_eleven_and_the_session_the_three(harness):
+def test_channel_members_are_the_twelve_and_the_session_the_three(harness):
     """The state model: one authoritative member per fact, nothing duplicated."""
     with harness(CountingPipeline(initial=False)) as h:
         with h.open() as s:
@@ -4386,6 +4451,7 @@ def test_channel_members_are_the_eleven_and_the_session_the_three(harness):
                 "_closed",
                 "_lock",
                 "_slots",
+                "_host_readers",
                 "_return_events",
                 "_copy_events",
                 "_submit",
