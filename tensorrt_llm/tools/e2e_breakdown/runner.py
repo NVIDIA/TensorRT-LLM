@@ -820,7 +820,14 @@ class _Compaction:
         for attempt in range(1 + _COMPACTION_RETRIES):
             self._wait()
             if not self.enabled:
-                return best[1] if best is not None else timing(True)[0]
+                if best is None:
+                    return timing(True)[0]
+                logger.warning(
+                    f"E2E breakdown: {what}: the tool keeps the timing with {best[0]} pages"
+                )
+                return best[1]
+            if attempt:
+                self.timed_again += 1
             result, start = timing(attempt == 0)
             end = self.read()
             risen = end - start if end is not None and start is not None else 0
@@ -830,7 +837,6 @@ class _Compaction:
             if most == 0:
                 return result
             if attempt < _COMPACTION_RETRIES:
-                self.timed_again += 1
                 logger.info(
                     f"E2E breakdown: {what}: memory compaction isolated {most} pages of a host "
                     "during the timed forwards; timing them again"
