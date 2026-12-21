@@ -467,6 +467,14 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_cache.py
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_modeling.py
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_weights.py
+  # Ergo: routing, the attention layout ErgoConfig derives, the weight table's per-rank shares at every
+  # layout, and the ModelCore's row bookkeeping for a step.
+  # Its op tests need a GPU and run in l0_b300, except the multi-node NVLink sum's reference and guard.
+  - unittest/_torch/modeling_v2/models/ergo/test_modeling_v2_ergo_routing.py
+  - unittest/_torch/modeling_v2/models/ergo/test_modeling_v2_ergo_config.py
+  - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_weight_table.py
+  - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_steps.py
+  - unittest/_torch/modeling_v2/models/ergo/ops/comm/test_modeling_v2_ergo_mnnvl_sum.py
   # The Kimi K3 SM107 targets' cpu_only cases: CuTe DSL hint tables, the FP4 MLA
   # decode plan geometry, each target's constants and model defaults, the routing
   # of the recipes' mappings, the context MLA split-K dispatch gates, the

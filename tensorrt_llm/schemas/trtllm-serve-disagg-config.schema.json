@@ -3975,7 +3975,8 @@
               "mistral_large_4",
               "musespark",
               "nemotron-v3",
-              "qwen4"
+              "qwen4",
+              "ergo"
             ]
           },
           "title": "Reasoning Parser"
@@ -13821,7 +13822,8 @@
           "mistral_large_4",
           "musespark",
           "nemotron-v3",
-          "qwen4"
+          "qwen4",
+          "ergo"
         ]
       },
       "title": "Reasoning Parser"

@@ -4910,14 +4910,14 @@ def test_dsml_open_block_without_a_complete_invoke_has_no_call(
     _assert_both_views(parser_cls, text, sample_tools, ("Checking.", []))
 
 
-def test_only_the_dsml_parsers_declare_single_call_stops():
+def test_only_the_dsml_and_ergo_parsers_declare_single_call_stops():
     """Other formats have no stop, so their requests keep every call."""
     declaring = {
         name
         for name, parser_cls in ToolParserFactory.parsers.items()
         if parser_cls().single_call_stops
     }
-    assert declaring == {"deepseek_v32", "deepseek_v4", "deepseek_v41"}
+    assert declaring == {"deepseek_v32", "deepseek_v4", "deepseek_v41", "ergo"}
 
 
 # ============================================================================

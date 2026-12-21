@@ -614,5 +614,10 @@
 /tests/unittest/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 
+# Ergo: routing, targets, ops, and tests
+/tensorrt_llm/_torch/modeling_v2/models/ergo @erictsai-nv
+/tests/unittest/_torch/modeling_v2/models/ergo @erictsai-nv
+/tests/integration/defs/accuracy/modeling_v2/ergo @erictsai-nv
+
 # Uncomment only on release branches (e.g. release/0.19):
 # * @NVIDIA/trt-llm-release-branch-approval
