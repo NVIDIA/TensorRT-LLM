@@ -25,6 +25,7 @@ from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
 )
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.mapping import Mapping
 
 from .conftest import (
@@ -123,6 +124,9 @@ def test_direct_positions_compact_two_rounds() -> None:
 
 @pytest.mark.parametrize("device_staging", [False, True])
 def test_direct_positions_use_prompt_page_snapshot(device_staging) -> None:
+    if not device_staging and not prefer_pinned():
+        pytest.skip("host source tensors are not GPU-addressable")
+
     (pool,) = make_ramp_pools(1, pages=2, device="cuda")
     cache = SimpleNamespace(
         is_active=True, capacity=7, history_length=0, resize=mock.Mock(return_value=True)
