@@ -67,6 +67,7 @@ constexpr TorchRegistration kRegistrations[]
         {"trtllm::deepseek_v4_compute_sliding_block_tables", c10::DispatchKey::CUDA, true},
         {"trtllm::deepseek_v4_compute_sliding_block_tables_with_scratch", c10::DispatchKey::CUDA, true},
         {"trtllm::fmha_paged_context_fp8", c10::DispatchKey::CUDA, true},
+        {"trtllm::fmha_paged_fp8_k_nvfp4_v", c10::DispatchKey::CUDA, true},
         {"trtllm::fused_inv_rope_fp8_quant_vllm_port", c10::DispatchKey::CUDA, true},
         {"trtllm::fused_qk_norm_rope", c10::DispatchKey::CUDA, true},
         {"trtllm::fused_qk_norm_rope_to_fp8", c10::DispatchKey::CUDA, true},

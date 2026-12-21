@@ -2879,6 +2879,7 @@ class _BlockOffsetPatch:
 
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
+    is_fp8_k_nvfp4_v: bool = False
     # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
     enable_kv_pool_rebalance: bool = False
     # The model's generation-init completion reservation opt-in
@@ -3656,6 +3657,9 @@ class KVCacheManagerV2(BaseResourceManager):
             self.pp_layers,
         )
         assert len(self.max_attention_window_vec) == self.num_local_layers
+        # A model can supply windows after argument validation. The reader needs every past page.
+        if self.is_fp8_k_nvfp4_v and any(w is not None for w in self.max_attention_window_vec):
+            raise ValueError("fp8_k_nvfp4_v does not support sliding-window attention")
         if self.layer_specs is not None:
             self.max_attention_window_vec = [
                 None
@@ -7583,6 +7587,8 @@ class KVCacheManagerV2(BaseResourceManager):
         with some fields replaced (``dataclasses.replace``); a role that moves and that its spec
         does not lay out makes ``get_page_table`` fail rather than guess. Under mixed-precision
         KV it names the layers (``_mixed_precision_layer_ids``)."""
+        if self.is_fp8_k_nvfp4_v:
+            raise ValueError("KV sharing cannot describe packed fp8_k_nvfp4_v pages")
         if self.dkv is not None:
             raise ValueError("KV sharing cannot describe DKV page ownership")
         if self.independent_draft_layer_ids:

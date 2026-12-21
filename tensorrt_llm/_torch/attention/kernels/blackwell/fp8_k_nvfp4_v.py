@@ -24,6 +24,8 @@ from ....kernels.nvfp4_quant import _e2m1x2
 
 @triton.jit
 def _append(
+    q,
+    query,
     k,
     v,
     key,
@@ -32,15 +34,25 @@ def _append(
     table,
     rows,
     positions,
+    q_stride,
+    query_stride,
     k_stride,
     v_stride,
     page_stride,
     table_stride,
+    KV_HEADS: tl.constexpr,
     D: tl.constexpr,
     PAGE: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
+    col = tl.arange(0, D)
+    # Use the same saturating E4M3 conversion for Q and K, including outliers.
+    if head >= KV_HEADS:
+        offset = (head - KV_HEADS) * D + col
+        queries = tl.load(q + token * q_stride + offset)
+        tl.store(query + token * query_stride + offset, queries.to(tl.float32))
+        return
     row = tl.load(rows + token)
     pos = tl.load(positions + token)
     if (row < 0) | (pos < 0):
@@ -51,7 +63,6 @@ def _append(
     base = page.to(tl.int64) * page_stride
     t = pos % PAGE
     lane = head * PAGE + t
-    col = tl.arange(0, D)
     keys = tl.load(k + token * k_stride + head * D + col)
     tl.store(key + base + lane * D + col, keys.to(tl.float32))
 
@@ -87,14 +98,22 @@ def append_and_attend(
     qk_scale: float,
     workspace: torch.Tensor,
 ) -> None:
-    """Use unit global scales and a shared table for the three page planes."""
-    tokens, _, dim = q.shape
+    """Append K/V and run paged attention with unit global scales.
+
+    Q/K/V are [tokens, heads, dim] with query or KV head counts. Inputs are
+    BF16 or FP8 and output is BF16 with the Q shape. The E4M3 cache has
+    shape [pages, 1, KV heads, 32, packed width]. The int32 table maps
+    [batch, logical page] to physical pages. Rows and positions are int32
+    per token. seq_lens gives KV lengths per sequence. The two int32
+    prefix sums have batch + 1 entries. Decode needs 16-byte aligned uint8 scratch.
+    """
+    tokens, query_heads, dim = q.shape
     key, value, scales = split_kv_pages(cache, dim)
     _, heads, page, _ = key.shape
     if (
         k.shape != (tokens, heads, dim)
         or v.shape != k.shape
-        or any(x.stride(-1) != 1 or x.stride(-2) != dim for x in (k, v))
+        or any(x.stride(-1) != 1 or x.stride(-2) != dim for x in (q, k, v))
         or rows.numel() != tokens
         or positions.numel() != tokens
         or not rows.is_contiguous()
@@ -107,7 +126,10 @@ def append_and_attend(
     if not tokens:
         return
     with torch.cuda.device(q.device):
-        _append[(tokens, heads)](
+        query = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
+        _append[(tokens, heads + query_heads)](
+            q,
+            query,
             k,
             v,
             key,
@@ -116,16 +138,19 @@ def append_and_attend(
             table,
             rows,
             positions,
+            q.stride(0),
+            query.stride(0),
             k.stride(0),
             v.stride(0),
             key.stride(0),
             table.stride(0),
+            KV_HEADS=heads,
             D=dim,
             PAGE=page,
             num_warps=1,
         )
         torch.ops.trtllm.fmha_paged_fp8_k_nvfp4_v(
-            q.to(torch.float8_e4m3fn, memory_format=torch.contiguous_format),
+            query,
             cache[:, 0],
             table,
             seq_lens,

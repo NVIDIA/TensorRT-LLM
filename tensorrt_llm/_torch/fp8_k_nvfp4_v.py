@@ -18,7 +18,7 @@ import torch
 
 
 def packed_kv_width(key_elements: int) -> int:
-    """Account for one FP8 K, half a byte per V, and one E4M3 scale per 16 V."""
+    """Return bytes for FP8 K, packed V and one E4M3 scale per 16 V elements."""
     if key_elements % 16:
         raise ValueError("NVFP4 values require complete groups of 16 elements")
     return key_elements + key_elements // 2 + key_elements // 16
@@ -27,7 +27,11 @@ def packed_kv_width(key_elements: int) -> int:
 def split_kv_pages(
     cache: torch.Tensor, head_dim: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """View each physical page as three HND planes. Preserve the pool's page stride."""
+    """Split E4M3 [pages, 1, heads, 32, packed width] without changing the page stride.
+
+    K, V and scales have shape [pages, heads, 32, width]. Their widths are
+    head_dim, head_dim / 2 and head_dim / 16. V uses uint8; K and scales use E4M3.
+    """
     pages, planes, heads, tokens, width = cache.shape
     fp8 = torch.float8_e4m3fn
     if (

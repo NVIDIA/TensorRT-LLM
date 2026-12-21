@@ -217,7 +217,7 @@ figures exclude allocator overhead and other state such as recurrent caches.
 
 Use the PyTorch backend with FlashInfer for request metadata and page tables.
 Prefill and decode use the precompiled TRTLLM-Gen mixed attention kernels
-bundled with TensorRT-LLM. Set the following LLM options:
+bundled with TensorRT LLM. Set the following LLM options:
 
 ```yaml
 attn_backend: FLASHINFER
@@ -227,10 +227,16 @@ kv_cache_config:
   tokens_per_block: 32
 ```
 
-This path targets SM100 and SM103 with BF16 output, head size 128 or 256,
-and unit global scales. It requires local, single-beam attention. Sliding
-windows, speculative decoding, cache connectors, disaggregated serving,
-and context parallelism are not supported.
+This path requires SM100 or SM103, BF16 output, head size 128 or 256, and
+dense single-beam self-attention. It does not support sliding windows,
+speculative decoding, context parallelism, disaggregation, connectors, remote
+caches, DKV, cache compression, pool rebalancing, or sleep.
+
+The operator uses unit global scales and ignores checkpoint K and V scales.
+For each group of 16 values, it rounds the maximum absolute value divided by
+six to E4M3. A maximum below approximately 0.088 gives a subnormal scale
+with reduced precision or zero. At or below approximately 0.00586, the
+scale rounds to zero and the whole group becomes zero.
 
 ### Mixed-Precision KV Cache (Prototype)
 
