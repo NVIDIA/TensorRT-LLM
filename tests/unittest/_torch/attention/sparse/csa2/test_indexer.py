@@ -598,10 +598,12 @@ class _StridedOwner:
 
 
 class _FullPrefillOwner(_StridedOwner):
-    def __init__(self, width):
+    def __init__(self, rows, width):
         keys = pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
         super().__init__(CSA2Layout((2,), (0,), (0,)), keys)
         self.max_seq_len = width * 2 + 1
+        self.max_num_tokens = rows
+        self.indexer_logits_budget = 128 * width
         self.throwaway_topk = None
         self.table = torch.arange(width // 64, dtype=torch.int32).view(1, -1)
 
@@ -617,7 +619,7 @@ class _FullPrefillOwner(_StridedOwner):
 
 
 def _full_prefill_case(rows, width):
-    manager = _FullPrefillOwner(width)
+    manager = _FullPrefillOwner(rows, width)
     prefix = width * 2 - rows + 1
     metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=rows)
     metadata.kv_cache_manager = manager
@@ -659,7 +661,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     rows, width = 257, 32768
     indexer, state, manager = _full_prefill_case(rows, width)
     metadata = state.metadata
-    metadata.indexer_max_chunk_size = 128
+    metadata.indexer_max_chunk_size = rows
     _plan_indexer(metadata)
     assert len(metadata.csa2_indexer_groups[0]) == 3
     expected = indexer(state, 0, rows)
@@ -668,6 +670,9 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK")
     with monkeypatch.context() as context:
         context.setattr(manager, "get_max_resource_count", lambda: 1024)
+        assert prewarm_full_prefill_topk(manager) is None
+    with monkeypatch.context() as context:
+        context.setattr(torch.cuda, "mem_get_info", lambda: (0, 1 << 30))
         assert prewarm_full_prefill_topk(manager) is None
     runner = prewarm_full_prefill_topk(manager)
     assert runner is not None and runner.num_keys == width
@@ -691,6 +696,42 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     assert calls == [2 * width - rows + 1]
     assert torch.equal(actual, expected)
 
+    # A TP shard starts at a local offset, while the gathered K starts at zero.
+    with monkeypatch.context() as context:
+        context.setattr(metadata, "mapping", Mapping(world_size=2, tp_size=2, rank=1))
+        context.setattr(metadata, "indexer_q_split_threshold", 1)
+        _plan_indexer(metadata)
+        (shard,) = metadata.csa2_indexer_groups[0]
+        assert shard.sizes == [128, 129]
+        assert shard.throwaway_prefix == group.throwaway_prefix + 128
+
+        def gather_shard(tensors, mapping, dim, sizes):
+            (local,) = tensors
+            assert torch.equal(local, expected[128:])
+            return [torch.cat((expected[:128], local))]
+
+        context.setattr(
+            "tensorrt_llm._torch.attention.backends.sparse.csa2.indexer.allgather", gather_shard
+        )
+        assert torch.equal(indexer(state, 0, rows), expected)
+        assert calls == [group.throwaway_prefix, shard.throwaway_prefix]
+    _plan_indexer(metadata)
+
+    # A rejected first tile must survive the next plan's status reset.
+    tiny_weights = state.index_weights.float().clone()
+    tiny_weights[0, 0] = 2**-126
+    tiny = dataclasses.replace(state, index_weights=tiny_weights)
+    with monkeypatch.context() as context:
+        context.setattr(metadata, "indexer_max_chunk_size", 128)
+        _plan_indexer(metadata)
+        calls.clear()
+        retried = indexer(tiny, 0, rows)
+        assert calls == [group.throwaway_prefix + offset for offset in (0, 128, 256)]
+        context.setattr(manager, "throwaway_topk", None)
+        _plan_indexer(metadata)
+        assert torch.equal(retried, indexer(tiny, 0, rows))
+    _plan_indexer(metadata)
+
     # Four heads cancel at the selection boundary. Left-to-right addition loses
     # one epsilon and ranks key 512 above key 511. DeepGEMM adds even heads first.
     query = torch.eye(32, 128, device="cuda", dtype=torch.bfloat16)
@@ -708,6 +749,14 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
     selected = indexer(boundary, 0, rows)
     assert torch.equal(selected, torch.arange(512, device="cuda").expand_as(selected))
+    # The live endpoint can shrink after planning. A now-invisible winner
+    # must not displace the last visible key from the selection.
+    with monkeypatch.context() as context:
+        context.setitem(metadata.csa2_visible_lengths, 0, metadata.csa2_visible_lengths[0] - 1)
+        keys[-1, 0] = 2
+        manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
+        assert torch.equal(indexer(boundary, 0, rows), selected)
+        keys[-1, 0] = 0
     # At a tie either of the two equal boundary scores is valid.
     keys[512] = keys[511]
     manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
@@ -729,15 +778,6 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         _plan_indexer(metadata)
         assert all(g.throwaway_prefix is None for g in metadata.csa2_indexer_groups[0])
 
-    # A TP shard starts at a local offset, while the gathered K starts at zero.
-    with monkeypatch.context() as context:
-        context.setattr(metadata, "mapping", Mapping(world_size=2, tp_size=2, rank=1))
-        context.setattr(metadata, "indexer_q_split_threshold", 1)
-        _plan_indexer(metadata)
-        (shard,) = metadata.csa2_indexer_groups[0]
-        assert shard.sizes == [128, 129]
-        assert shard.throwaway_prefix == group.throwaway_prefix + 128
-
     # A hole scores zero before masking. All valid keys here have nonpositive scores.
     manager.table[0, 1] = -1
     metadata.csa2_global_page_tables[0].copy_(manager.table)
@@ -751,6 +791,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
 
     # A short neighbor on either side can share the tile. Neither request owns the stage.
     manager.throwaway_topk = runner
+    manager.indexer_logits_budget = 272 * width
     metadata.indexer_max_chunk_size = rows
     metadata.csa2_num_context_requests = 2
     for split in (1, rows - 1):

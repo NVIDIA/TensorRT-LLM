@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, maybe_pin_memory
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import ceil_div
 
 try:
     from tensorrt_llm.deep_gemm import (
@@ -123,7 +124,19 @@ def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK
             logits_dtype=torch.float32,
             qkv_dtype="mxfp4",
         )
-        return runner if runner.warmup() else None
+        if not runner.warmup():
+            return None
+        # A declined run needs a fresh prefix and a bounded FP32 logits tile.
+        # Check after pool creation, before TP ranks agree on workspace availability.
+        ratio = min(layout.compress_ratios[i] for i in layout.kv_source_layer_ids)
+        columns = ceil_div(manager.max_seq_len // ratio, 256) * 256
+        rows = ceil_div(manager.max_num_tokens or manager.max_seq_len, 16) * 16
+        elements = min(rows * columns, max(manager.indexer_logits_budget, 16 * columns))
+        fallback_bytes = 4 * elements + columns * (INDEX_DATA_BYTES + INDEX_SCALE_BYTES + 1)
+        if torch.cuda.mem_get_info()[0] < fallback_bytes:
+            logger.warning("Skipping CSA2 fused prefill Top-K to preserve fallback memory.")
+            return None
+        return runner
     except (ImportError, ValueError, RuntimeError) as error:
         logger.warning(f"CSA2 fused prefill Top-K prewarm skipped. {error}")
         return None
@@ -575,9 +588,29 @@ class CSA2Indexer(Indexer):
             data_out=runner._k_stage[: group.keys].view(torch.int8),
             scales_out=runner._k_scale_stage[: group.keys].view(torch.int32).flatten(),
         )
-        if not runner.run_chunk(
-            q, weights, keys, scales, output, kv_prefix_len=prefix, plan_cache={}, q_scale=q_scale
-        ):
+        # Device-side acceptance can shorten the host prefix. Filtering the result
+        # after selection would lose valid keys at the cutoff.
+        ends = torch.arange(prefix + 1, prefix + 1 + len(q), dtype=torch.int32, device=q.device)
+        invalid = (bounds[2] != ends.div_(2, rounding_mode="floor")).any().reshape(1).int()
+        # A new plan clears repair_error. Accumulate each tile before replanning
+        # and read the combined status once for the entire eager group.
+        step = min(metadata.indexer_max_chunk_size, runner.max_chunk_size)
+        for start in range(0, len(q), step):
+            tile = slice(start, start + step)
+            if not runner.run_chunk(
+                q[tile],
+                weights[tile],
+                keys,
+                scales,
+                output[tile],
+                kv_prefix_len=prefix + start,
+                plan_cache={},
+                q_scale=q_scale[tile],
+            ):
+                return False
+            invalid.bitwise_or_(runner._wrapper.repair_error)
+        if invalid.item():
+            runner._planned_key = None
             return False
         finalize_selection_(
             output, group.width, valid=valid, row_starts=bounds[0], row_lengths=bounds[2]

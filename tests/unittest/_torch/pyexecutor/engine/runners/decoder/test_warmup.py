@@ -1311,6 +1311,35 @@ def test_mamba_hybrid_warmup_returns_early_without_recurrent_state() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("peer_ready", [False, True])
+def test_csa2_prefill_workspace_requires_tp_agreement(peer_ready: bool, monkeypatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    owner = _indexer_q_prewarm_owner([], tp_size=2)
+    owner.model.model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(index_n_heads=32, index_head_dim=128)
+    )
+    owner._config = SimpleNamespace(max_num_tokens=4096)
+    owner.dist.tp_allgather.return_value = [True, peer_ready]
+    manager = Mock(
+        spec=CSA2CacheManager, throwaway_topk=None, layout=SimpleNamespace(compress_ratios=[])
+    )
+    runner = object()
+    with (
+        patch.object(indexer, "prewarm_sparse_candidate_kernels", return_value=False),
+        patch.object(indexer, "prewarm_prefill_topk", return_value=[]),
+        patch.object(indexer, "prewarm_full_prefill_topk", return_value=runner),
+        patch.object(torch.cuda, "synchronize"),
+    ):
+        DecoderWarmup._prewarm_csa2_sparse_indexer(owner, manager)
+
+    owner.dist.tp_allgather.assert_called_once_with(True)
+    assert manager.throwaway_topk is (runner if peer_ready else None)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_indexer_q_prewarm_runs_every_fallback_tactic(tp_size: int) -> None:
     indexer = _deepseek_v4_indexer(q_lora_rank=256)
