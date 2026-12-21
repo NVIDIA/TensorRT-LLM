@@ -127,6 +127,43 @@ def check_threads(shared: bool) -> None:
     print("Concurrent launch passed, shared execution stream", shared)
 
 
+def check_finite_scores() -> None:
+    """Keep the strict Top-512 set when doubling a finite dot product would overflow."""
+    clear_cache()
+    keys = 65533
+    generator = torch.Generator(device="cuda").manual_seed(321)
+    for qs_byte, ks_byte in (
+        (127, 127),
+        (247, 127),
+        (127, 247),
+        (187, 187),
+        (143, 143),
+        (127, 127),
+    ):
+        # The best keys contain E2M1 1.5. Other nonzero keys contain E2M1 1.
+        # The largest dot product is 1.5 * 2**127. Both weighted scores are finite.
+        ids = torch.randperm(keys, device="cuda", generator=generator)
+        q = torch.full((16, 32, 64), 0x22, device="cuda", dtype=torch.int8)
+        k = torch.zeros((keys, 64), device="cuda", dtype=torch.int8)
+        k[ids[:512]] = 0x33
+        k[ids[512:1024]] = 0x22
+        qs = torch.full((16, 32), 0x7F7F7F7F, device="cuda", dtype=torch.int32)
+        qs.view(torch.uint8)[:, :4].fill_(qs_byte)
+        ks = torch.empty(keys, device="cuda", dtype=torch.int32)
+        ks.view(torch.uint8).fill_(ks_byte)
+        w = torch.zeros((16, 32), device="cuda", dtype=torch.float32)
+        w[:, 0] = 2.0**-12
+        if qs_byte == 143:
+            # Halving this subnormal weight would round it to zero.
+            w[5, 0] = 2.0**-149
+        ends = torch.full((16,), keys, device="cuda", dtype=torch.int32)
+        got = prefill_topk(q, qs, w, k, ks, ends)
+        expected = ids[:512].int().sort().values.expand(16, -1)
+        assert torch.equal(got.sort(1).values, expected), (qs_byte, ks_byte)
+    print("Finite high scores and replacement inputs passed")
+    clear_cache()
+
+
 def check_minimum() -> None:
     data = inputs(8, 8192, seed=37)
     args = tuple(x if i in (3, 4) else x[-1:] for i, x in enumerate(data))
@@ -139,6 +176,7 @@ def check_minimum() -> None:
 
 if __name__ == "__main__":
     check_minimum()
+    check_finite_scores()
     check_forced(65536)
     check_forced(524288)
     check_lifetime()

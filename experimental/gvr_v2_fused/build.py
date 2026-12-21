@@ -34,7 +34,14 @@ def build(output: Path, source_root: Path = _ROOT.parents[1]) -> None:
     with TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
         prepare(source_root / _SOURCE, stage / "_kernels")
-        for name in ("NOTICE", "prefill.py", "compact.py", "filter.py", "filter_kernel.py"):
+        for name in (
+            "NOTICE",
+            "prefill.py",
+            "compact.py",
+            "guard.py",
+            "filter.py",
+            "filter_kernel.py",
+        ):
             shutil.copyfile(_ROOT / name, stage / name)
         shutil.copyfile(source_root / "LICENSE", stage / "LICENSE")
         (stage / "__init__.py").write_text(

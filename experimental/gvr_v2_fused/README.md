@@ -119,6 +119,13 @@ even and odd FP32 head contributions separately before combining them. The short
 the in-tree MXFP4 filter with this reduction. For long prefixes, each query tile shares
 key loads across four queries and skips tiles beyond the causal bound.
 
+The long filter doubles positive dot products and halves the weights for the first 24 heads.
+Device checks run on every invocation. The checks also run when a graph replays with new data.
+A scale byte above 159 can trigger recovery. A finite nonzero weight smaller than 2⁻¹²⁵ in magnitude also triggers recovery.
+A key scale can affect every row. A query scale or weight affects only its row.
+Recovery applies the strict ReLU with the original weights.
+Supply valid MXFP4 data with finite scales, weights, dot products and accumulated scores.
+
 The filter writes scores and positions into bounded banks. The compaction kernel forms
 a smaller FP32 matrix for the GVR selector. If a bank overflows or a row has too few
 candidates, dense recovery reprocesses the affected rows in groups of four. Its temporary

@@ -30,6 +30,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 from ._kernels.api import ThrowawayTopK
 from .compact import compile_compaction
 from .filter import make as make_filter
+from .guard import compile_guards
 
 _TOP_K = 512
 _HEADS = 32
@@ -77,6 +78,7 @@ class _Workspace:
             empty(capacity),
         )
         self.starts = torch.zeros(capacity, device=device, dtype=torch.int32)
+        self.bad_key = empty(1)
         columns = _WIDE_CAPACITY if wide else _DEFAULT_CAPACITY
         self.scores = empty(capacity * columns, dtype=torch.float32)
         self.positions = empty(capacity * columns)
@@ -112,10 +114,31 @@ class _Workspace:
         return buf[:size].view(shape)
 
 
+class _Staging:
+    """Keep only workspace views for the most recent unpadded shape."""
+
+    def __init__(self, inputs: tuple[torch.Tensor, ...], ids: torch.Tensor, rows: int, keys: int):
+        self.shape = (rows, keys)
+        limits = (rows, rows, rows, keys, keys, rows)
+        self.main = tuple(buf[:n] for buf, n in zip(inputs, limits))
+        self.tails = tuple(
+            (i, buf[n:]) for i, (buf, n) in enumerate(zip(inputs, limits)) if len(buf) > n
+        )
+        self.ids = ids[:rows]
+
+    def copy(self, inputs: tuple[torch.Tensor, ...]) -> None:
+        for dst, src in zip(self.main, inputs):
+            dst.copy_(src, non_blocking=True)
+        # Broadcast the last valid row over the padding, including padded keys.
+        for i, dst in self.tails:
+            dst.copy_(inputs[i][-1:], non_blocking=True)
+
+
 class _Pipeline:
     """Bind the sample, filter, select and recovery stages to one padded shape."""
 
     def __init__(self, pool: _Workspace, rows: int, keys: int, gvr_scratch: torch.Tensor) -> None:
+        self.staging: _Staging | None = None
         self.gvr_scratch = gvr_scratch
         self.graph: torch.cuda.CUDAGraph | None = None
         self.warm = False
@@ -177,6 +200,9 @@ class _Pipeline:
                 engine=engine,
             )
             bank_count = self.filter.banks_per_row
+            self.check_keys, self.check_rows = compile_guards(torch.cuda.current_device())
+            self.bad_key = pool.bad_key
+            self.weight_bits = weights.view(torch.int32)
 
         self.pack, self.remap = compile_compaction(bank_count, torch.cuda.current_device())
         width = self.banks.shape[1] - _HEADER
@@ -190,6 +216,11 @@ class _Pipeline:
     def run(self) -> None:
         self.sample()
         self.filter()
+        if self.route != "short":
+            # Validate the staged inputs on every replay, including external graphs.
+            self.bad_key.zero_()
+            self.check_keys(self.inputs[4], self.bad_key)
+            self.check_rows(self.inputs[1], self.weight_bits, self.bad_key, self.counts)
         self.pack(
             self.banks,
             self.ends,
@@ -366,14 +397,13 @@ class _Invocation:
         cache = _cache(stream)
         self.execution = cache.execution
         self.pipeline = plan = cache.plan(padded_rows, padded_keys)
-        self.copies: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for dst, src in zip(plan.inputs, tensors):
-            self.copies.append((dst[: len(src)], src))
-            if len(dst) > len(src):
-                # Replicate the last valid row. The causal upper bound excludes padded keys.
-                tail = dst[len(src) :]
-                self.copies.append((tail, src[-1:].expand_as(tail)))
-        self.ids = plan.ids[:rows]
+        staging = plan.staging
+        if staging is None or staging.shape != (rows, keys):
+            # A retained make() handle must keep its own unpadded binding.
+            with torch.inference_mode(False):
+                plan.staging = staging = _Staging(plan.inputs, plan.ids, rows, keys)
+        self.staging = staging
+        self.ids = staging.ids
         self.route = plan.route
         self.recovery_queue = plan.queue
 
@@ -389,8 +419,10 @@ class _Invocation:
         capturing = torch.cuda.is_current_stream_capturing()
         if capturing and not self.pipeline.warm:
             raise RuntimeError("Warm up the plan before capturing it")
-        for dst, src in self.copies:
-            dst.copy_(src, non_blocking=True)
+        return self._launch(capturing)
+
+    def _launch(self, capturing: bool) -> torch.Tensor:
+        self.staging.copy(self.inputs)
         self.last_mode = self.execution.launch(self.pipeline, capturing)
         return self.ids
 
@@ -465,4 +497,5 @@ def prefill_topk(
         k_scale: Four key scale exponents per int32, [N].
         ends: Nondecreasing int32 exclusive bounds [M]. The caller guarantees values in [0, N].
     """
-    return make(q, q_scale, weights, k, k_scale, ends)()
+    # make() already checked this thread's stream and rejected external capture.
+    return make(q, q_scale, weights, k, k_scale, ends)._launch(False)
