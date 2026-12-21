@@ -3,8 +3,10 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_kv_cache_quant
@@ -113,6 +115,7 @@ def test_fp8_keys_nvfp4_values_override_checkpoint(
     assert packed_kv_args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
 
     model = ModelConfig(
+        pretrained_config=SimpleNamespace(torch_dtype=torch.bfloat16),
         quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
         quant_config_dict={
             f"model.layers.{i}.attention": QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
@@ -123,6 +126,13 @@ def test_fp8_keys_nvfp4_values_override_checkpoint(
     assert model.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
     for layer in model.quant_config_dict.values():
         assert layer.kv_cache_quant_algo == QuantAlgo.FP8
+
+
+def test_packed_kv_rejects_resolved_fp16(packed_kv_args: TorchLlmArgs) -> None:
+    assert packed_kv_args.dtype == "auto"
+    model = ModelConfig(pretrained_config=SimpleNamespace(torch_dtype=torch.float16))
+    with pytest.raises(ValueError, match="requires BF16 output"):
+        validate_and_set_kv_cache_quant(model, packed_kv_args.kv_cache_config.dtype)
 
 
 @pytest.mark.parametrize(
