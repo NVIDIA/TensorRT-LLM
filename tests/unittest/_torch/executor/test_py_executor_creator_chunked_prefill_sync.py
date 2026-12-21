@@ -261,8 +261,7 @@ def test_rpc_proxy_propagates_engine_config() -> None:
 def test_rpc_proxy_engine_config_lookup_is_bounded() -> None:
     """The RPC proxy bounds the metadata RPC with an explicit timeout."""
     recorded: dict = {}
-    proxy = _make_proxy(GenerationExecutorRpcProxy,
-                        _make_rpc_client({"dtype": None}, recorded))
+    proxy = _make_proxy(GenerationExecutorRpcProxy, _make_rpc_client({"dtype": None}, recorded))
 
     assert proxy.get_engine_config() == {"dtype": None}
     assert recorded.get("timeout") == ENGINE_CONFIG_RPC_TIMEOUT_S
@@ -285,9 +284,9 @@ def test_rpc_proxy_returns_empty_config_on_non_dict_response() -> None:
 _CONTROL_PB2_STUB = SimpleNamespace(RUNTIME_METADATA_KIND_ENGINE_CONFIG=5)
 
 
-def _make_ipc_proxy(monkeypatch: pytest.MonkeyPatch,
-                    metadata_result: Any,
-                    recorded: Optional[dict] = None) -> GenerationExecutorProxy:
+def _make_ipc_proxy(
+    monkeypatch: pytest.MonkeyPatch, metadata_result: Any, recorded: Optional[dict] = None
+) -> GenerationExecutorProxy:
     """Create an IPC proxy whose runtime metadata lookup is stubbed.
 
     The generated contract protobufs may be absent from a source checkout,
@@ -300,10 +299,9 @@ def _make_ipc_proxy(monkeypatch: pytest.MonkeyPatch,
     )
     proxy = object.__new__(GenerationExecutorProxy)
 
-    def _get_runtime_metadata(kind: int,
-                              legacy_method: str,
-                              *,
-                              timeout: Optional[float] = None) -> Any:
+    def _get_runtime_metadata(
+        kind: int, legacy_method: str, *, timeout: Optional[float] = None
+    ) -> Any:
         if recorded is not None:
             recorded.update(kind=kind, legacy_method=legacy_method, timeout=timeout)
         return metadata_result
@@ -312,8 +310,7 @@ def _make_ipc_proxy(monkeypatch: pytest.MonkeyPatch,
     return proxy
 
 
-def test_ipc_proxy_propagates_engine_config(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ipc_proxy_propagates_engine_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """The IPC proxy returns the rank-0 engine config from runtime metadata."""
     config = {"enable_chunked_prefill": False, "dtype": None}
     proxy = _make_ipc_proxy(monkeypatch, config)
@@ -321,8 +318,7 @@ def test_ipc_proxy_propagates_engine_config(
     assert proxy.get_engine_config() == config
 
 
-def test_ipc_proxy_engine_config_lookup_is_bounded(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ipc_proxy_engine_config_lookup_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """The IPC proxy bounds the metadata lookup with an explicit timeout."""
     recorded: dict = {}
     proxy = _make_ipc_proxy(monkeypatch, {"dtype": None}, recorded)
@@ -333,11 +329,72 @@ def test_ipc_proxy_engine_config_lookup_is_bounded(
 
 
 def test_ipc_proxy_returns_empty_config_when_metadata_missing(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The IPC proxy returns an empty dict when metadata is unavailable."""
     proxy = _make_ipc_proxy(monkeypatch, None)
 
     assert proxy.get_engine_config() == {}
+
+
+def test_runtime_metadata_shares_deadline_across_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The legacy fallback gets only the time the control attempt left.
+
+    Auto mode can try the control client and then the legacy RPC. Both
+    attempts share one 30-second deadline.
+    """
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+
+    clock = [1000.0]
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.proxy.time.monotonic",
+        lambda: clock[0],
+    )
+
+    control_pb2 = SimpleNamespace(
+        GetRuntimeMetadataRequest=lambda kind: SimpleNamespace(kind=kind),
+        GetRuntimeMetadataResponse=type("_Response", (), {}),
+        RUNTIME_METADATA_KIND_ENGINE_CONFIG=5,
+    )
+    common_pb2 = SimpleNamespace(ERROR_CODE_UNSUPPORTED=1)
+
+    def _control_call(method: Any, request: Any, timeout: Any = None) -> Any:
+        clock[0] += 20.0
+        raise TimeoutError("control lookup timed out")
+
+    recorded: dict = {}
+
+    def _remote(timeout: Any = None) -> dict:
+        recorded["timeout"] = timeout
+        return {"enable_chunked_prefill": False}
+
+    proxy = object.__new__(GenerationExecutorProxy)
+    proxy._proto_control_client = SimpleNamespace(call=_control_call)
+    proxy._serve_engine_wire_mode = "auto"
+    proxy.rpc_client = SimpleNamespace(get_engine_config=lambda: SimpleNamespace(remote=_remote))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm.contracts.engine.v1.bindings",
+        SimpleNamespace(common_pb2=common_pb2, control_pb2=control_pb2),
+    )
+    zmq_control = SimpleNamespace(
+        ControlMethod=SimpleNamespace(GET_RUNTIME_METADATA=1),
+        ZmqControlError=type("_ZmqControlError", (Exception,), {}),
+        decode_runtime_metadata=lambda data: {},
+    )
+    zmq_transport = SimpleNamespace(FrameFormatError=type("_FrameFormatError", (Exception,), {}))
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.zmq_wire.control", zmq_control)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.zmq_wire.transport", zmq_transport)
+
+    result = proxy._get_runtime_metadata(
+        5, "get_engine_config", timeout=ENGINE_CONFIG_RPC_TIMEOUT_S
+    )
+
+    assert result == {"enable_chunked_prefill": False}
+    assert recorded["timeout"] == ENGINE_CONFIG_RPC_TIMEOUT_S - 20.0
 
 
 def _make_ray_executor(

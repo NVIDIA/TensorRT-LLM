@@ -3291,6 +3291,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         from ...executor.zmq_wire import control as _zmq_control
         from ...executor.zmq_wire.transport import FrameFormatError
 
+        # One deadline covers both the control client and the legacy RPC
+        # fallback, so auto mode cannot wait twice for the same budget.
+        deadline = None if timeout is None else time.monotonic() + timeout
         client = self._proto_control_client
         if client is not None:
             try:
@@ -3333,8 +3336,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         rpc_client = self.rpc_client
         if rpc_client is None:
             return None
+        remaining = (None if deadline is None else max(
+            0.0, deadline - time.monotonic()))
         try:
-            row = getattr(rpc_client, legacy_method)().remote(timeout=timeout)
+            row = getattr(rpc_client, legacy_method)().remote(timeout=remaining)
             if isinstance(row, str):
                 row = json.loads(row)
             return row if isinstance(row, dict) else None
