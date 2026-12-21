@@ -2397,7 +2397,7 @@
           "then": {
             "properties": {
               "context_parallel_size": {
-                "const": 1
+                "minimum": 1
               },
               "cuda_graph_config": {
                 "type": "null"
@@ -2418,7 +2418,26 @@
                 "type": "null"
               },
               "speculative_config": {
-                "type": "null"
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_kv_only": {
+                        "const": true
+                      },
+                      "decoding_type": {
+                        "const": "DSpark"
+                      }
+                    },
+                    "required": [
+                      "decoding_type",
+                      "context_kv_only"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "torch_compile_config": {
                 "type": "null"
@@ -2462,6 +2481,9 @@
         {
           "if": {
             "properties": {
+              "context_parallel_size": {
+                "minimum": 2
+              },
               "dwdp_config": {
                 "properties": {
                   "enable_experts": {
@@ -2475,7 +2497,50 @@
               }
             },
             "required": [
-              "dwdp_config"
+              "dwdp_config",
+              "context_parallel_size"
+            ]
+          },
+          "then": {
+            "properties": {
+              "cp_config": {
+                "properties": {
+                  "cp_type": {
+                    "const": "ULYSSES"
+                  }
+                },
+                "type": "object"
+              },
+              "enable_attention_dp": {
+                "const": false
+              },
+              "tensor_parallel_size": {
+                "const": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "dwdp_config": {
+                "properties": {
+                  "enable_experts": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_experts"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "dwdp_config",
+              "context_parallel_size"
             ]
           },
           "then": {
@@ -2485,6 +2550,74 @@
               },
               "tensor_parallel_size": {
                 "minimum": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "dwdp_config": {
+                "properties": {
+                  "enable_experts": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_experts"
+                ],
+                "type": "object"
+              },
+              "enable_attention_dp": {
+                "const": true
+              }
+            },
+            "required": [
+              "dwdp_config",
+              "enable_attention_dp"
+            ]
+          },
+          "then": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "tensor_parallel_size": {
+                "minimum": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "dwdp_config": {
+                "properties": {
+                  "enable_experts": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "enable_experts"
+                ],
+                "type": "object"
+              },
+              "tensor_parallel_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "dwdp_config",
+              "tensor_parallel_size"
+            ]
+          },
+          "then": {
+            "properties": {
+              "context_parallel_size": {
+                "const": 1
+              },
+              "enable_attention_dp": {
+                "const": true
               }
             }
           }
@@ -3975,7 +4108,8 @@
               "mistral_large_4",
               "musespark",
               "nemotron-v3",
-              "qwen4"
+              "qwen4",
+              "ergo"
             ]
           },
           "title": "Reasoning Parser"
@@ -4944,7 +5078,7 @@
           ]
         }
       ],
-      "description": "Configuration for Distributed Weight Data Parallelism (DWDP).\n\nDWDP accelerates the context (prefill) phase of disaggregated MoE serving\nby combining data parallelism with NVLink-based expert weight sharing.\nEach worker holds a subset of experts locally and asynchronously prefetches\nthe remaining experts from peer workers via CUDA VMM + MNNVL fabric\nhandles (composite virtual-address layout with zero-copy local mapping and\nP2P remote prefetch slots), enabling fully asynchronous execution\nacross ranks without synchronization barriers.\n\nCurrently supported with the CuteDSL MoE backend and NVFP4 quantization\non MNNVL-connected multi-GPU systems (e.g., GB200).\n\nDense DWDP (enable_dense) also shards the replicated dense weights of the\nMoE decoder layers, over the DWDP group or, without expert DWDP\n(enable_experts=False), over the attention-DP ranks of one instance.",
+      "description": "Configuration for Distributed Weight Data Parallelism (DWDP).\n\nDWDP accelerates the context (prefill) phase of disaggregated MoE serving\nby combining data parallelism with NVLink-based expert weight sharing.\nEach worker holds a subset of experts locally and asynchronously prefetches\nthe remaining experts from peer workers via CUDA VMM + MNNVL fabric\nhandles (composite virtual-address layout with zero-copy local mapping and\nP2P remote prefetch slots), enabling fully asynchronous execution\nacross ranks without synchronization barriers.\n\nCurrently supported with the CuteDSL MoE backend and NVFP4 quantization\non MNNVL-connected multi-GPU systems (e.g., GB200).\n\nDense DWDP (enable_dense) also shards the replicated dense weights of the\nMoE decoder layers, over the DWDP group or, without expert DWDP\n(enable_experts=False), over the attention-DP or Ulysses context-parallel ranks of one instance.",
       "properties": {
         "contention_opt": {
           "default": false,
@@ -4979,14 +5113,14 @@
         },
         "enable_dense": {
           "default": false,
-          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Only for models whose decoder layers provide dense DWDP roots (Kimi-K3), on context servers: trtllm-serve refuses it on a generation server (--server_role GENERATION, TRTLLM_DISAGG_ROLE=generation, or a generation server of a disaggregated MPI launch) and warns on any other server without the context role, so launch context servers with --server_role CONTEXT (gRPC servers: TRTLLM_DISAGG_ROLE=context). Every server of the DWDP group must set the same value. It needs eager execution (no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA or speculative config, locality domains off, pipeline and context parallel size 1 and FABRIC peer handles; with expert DWDP also tensor parallel size 1 and disable_overlap_scheduler=True, without it enable_attention_dp with tensor_parallel_size > 1.",
+          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP or Ulysses context-parallel ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Only for models whose decoder provides dense DWDP roots (Kimi-K3), on context servers (trtllm-serve refuses it on generation servers and warns without --server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of the group must set the same value. Requires eager execution (no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep or LoRA, no speculative config except DSpark with context_kv_only=True, locality domains off, pipeline_parallel_size=1 and FABRIC peer handles.",
           "status": "prototype",
           "title": "Enable Dense",
           "type": "boolean"
         },
         "enable_experts": {
           "default": true,
-          "description": "Expert DWDP: each worker of the DWDP group stores a range of the routed experts and prefetches the others from its peers. Set it to False, with enable_dense, for dense DWDP alone on one attention-DP instance (enable_attention_dp with tensor_parallel_size > 1), whose dense weights are then sharded over the instance's attention-DP ranks; the expert DWDP fields (dwdp_size, num_groups, num_experts_per_worker, num_prefetch_experts, contention_opt, num_prefetch_slots) must then keep their defaults.",
+          "description": "Expert DWDP: each worker of the DWDP group stores a range of the routed experts and prefetches the others from its peers. Set it to False, with enable_dense, for dense DWDP alone on one attention-DP instance (enable_attention_dp with tensor_parallel_size > 1) or one Ulysses context-parallel instance (context_parallel_size > 1 at tensor_parallel_size 1), whose dense weights are then sharded over those ranks; the expert DWDP fields (dwdp_size, num_groups, num_experts_per_worker, num_prefetch_experts, contention_opt, num_prefetch_slots) must then keep their defaults.",
           "status": "prototype",
           "title": "Enable Experts",
           "type": "boolean"
@@ -6204,6 +6338,39 @@
               "enable_kv_pool_rebalance": {
                 "not": {
                   "const": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mamba_state_config": {
+                "properties": {
+                  "kda_2fp4_replay": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "kda_2fp4_replay"
+                ]
+              }
+            },
+            "required": [
+              "mamba_state_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "enable_kv_pool_rebalance": {
+                "not": {
+                  "const": true
+                }
+              },
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
                 }
               }
             }
@@ -7440,6 +7607,14 @@
             "exclude": true
           },
           "title": "Enable Branch Snapshot",
+          "type": "boolean"
+        },
+        "kda_2fp4_replay": {
+          "default": false,
+          "description": "Enable native NVFP4 KDA replay for one-token decode or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 values with E4M3 block scales. Prefill reads and writes the packed checkpoint; decode uses native NVFP4 checkpoint projections and BF16 K/U plus FP32 cumulative-G history of length 16. Requires Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), SM100/SM103, and KV cache manager V2. Disabled by default.",
+          "status": "prototype",
+          "telemetry": {},
+          "title": "Kda 2Fp4 Replay",
           "type": "boolean"
         },
         "periodic_snapshot_interval": {
@@ -11980,7 +12155,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc8/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc9/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -12044,7 +12219,7 @@
       "then": {
         "properties": {
           "context_parallel_size": {
-            "const": 1
+            "minimum": 1
           },
           "cuda_graph_config": {
             "type": "null"
@@ -12065,7 +12240,26 @@
             "type": "null"
           },
           "speculative_config": {
-            "type": "null"
+            "anyOf": [
+              {
+                "properties": {
+                  "context_kv_only": {
+                    "const": true
+                  },
+                  "decoding_type": {
+                    "const": "DSpark"
+                  }
+                },
+                "required": [
+                  "decoding_type",
+                  "context_kv_only"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "torch_compile_config": {
             "type": "null"
@@ -12109,6 +12303,9 @@
     {
       "if": {
         "properties": {
+          "context_parallel_size": {
+            "minimum": 2
+          },
           "dwdp_config": {
             "properties": {
               "enable_experts": {
@@ -12122,7 +12319,50 @@
           }
         },
         "required": [
-          "dwdp_config"
+          "dwdp_config",
+          "context_parallel_size"
+        ]
+      },
+      "then": {
+        "properties": {
+          "cp_config": {
+            "properties": {
+              "cp_type": {
+                "const": "ULYSSES"
+              }
+            },
+            "type": "object"
+          },
+          "enable_attention_dp": {
+            "const": false
+          },
+          "tensor_parallel_size": {
+            "const": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "dwdp_config": {
+            "properties": {
+              "enable_experts": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_experts"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "dwdp_config",
+          "context_parallel_size"
         ]
       },
       "then": {
@@ -12132,6 +12372,74 @@
           },
           "tensor_parallel_size": {
             "minimum": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "dwdp_config": {
+            "properties": {
+              "enable_experts": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_experts"
+            ],
+            "type": "object"
+          },
+          "enable_attention_dp": {
+            "const": true
+          }
+        },
+        "required": [
+          "dwdp_config",
+          "enable_attention_dp"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "tensor_parallel_size": {
+            "minimum": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "dwdp_config": {
+            "properties": {
+              "enable_experts": {
+                "const": false
+              }
+            },
+            "required": [
+              "enable_experts"
+            ],
+            "type": "object"
+          },
+          "tensor_parallel_size": {
+            "minimum": 2
+          }
+        },
+        "required": [
+          "dwdp_config",
+          "tensor_parallel_size"
+        ]
+      },
+      "then": {
+        "properties": {
+          "context_parallel_size": {
+            "const": 1
+          },
+          "enable_attention_dp": {
+            "const": true
           }
         }
       }
@@ -13780,7 +14088,8 @@
           "mistral_large_4",
           "musespark",
           "nemotron-v3",
-          "qwen4"
+          "qwen4",
+          "ergo"
         ]
       },
       "title": "Reasoning Parser"
@@ -14263,6 +14572,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc8 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc9 trtllm-serve disaggregated --config",
   "type": "object"
 }

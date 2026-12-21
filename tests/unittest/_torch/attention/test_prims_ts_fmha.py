@@ -255,8 +255,8 @@ def _support_result(
         forward_args.kv_scale_quant_orig = _TensorSpec((1,), torch.float32)
     if is_mla and quant_mode.has_fp8_kv_cache():
         forward_args.quant_q_buffer = _TensorSpec(q.shape, torch.uint8)
-        forward_args.mla_bmm1_scale = _TensorSpec((2,), torch.float32)
-        forward_args.mla_bmm2_scale = _TensorSpec((1,), torch.float32)
+        forward_args.bmm1_scale = _TensorSpec((2,), torch.float32)
+        forward_args.bmm2_scale = _TensorSpec((1,), torch.float32)
     if mla_fp8_inputs is not None:
         forward_args = replace(forward_args, **mla_fp8_inputs)
     if helix:
@@ -806,12 +806,12 @@ def test_fp8_mla_unsupported(overrides: dict, expected_reason: str) -> None:
         ("quant_q_buffer", _TensorSpec((1,), torch.uint8)),
         ("quant_q_buffer", _TensorSpec((4, 8 * 576), torch.uint8, device="cpu")),
         ("quant_q_buffer", _TensorSpec((4, 8 * 576), torch.uint8, contiguous=False)),
-        ("mla_bmm1_scale", None),
-        ("mla_bmm1_scale", _TensorSpec((2,), torch.float16)),
-        ("mla_bmm1_scale", _TensorSpec((2,), torch.float32, device="cpu")),
-        ("mla_bmm1_scale", _TensorSpec((2,), torch.float32, contiguous=False)),
-        ("mla_bmm2_scale", None),
-        ("mla_bmm2_scale", _TensorSpec((0,), torch.float32)),
+        ("bmm1_scale", None),
+        ("bmm1_scale", _TensorSpec((2,), torch.float16)),
+        ("bmm1_scale", _TensorSpec((2,), torch.float32, device="cpu")),
+        ("bmm1_scale", _TensorSpec((2,), torch.float32, contiguous=False)),
+        ("bmm2_scale", None),
+        ("bmm2_scale", _TensorSpec((0,), torch.float32)),
     ],
 )
 def test_fp8_mla_requires_preprocessed_buffers(name: str, buffer: _TensorSpec | None) -> None:
@@ -2541,8 +2541,8 @@ def test_mla_eager_wrapper_plans_once_and_reads_live_fixed_metadata(
         quant_q_buffer=torch.zeros(num_tokens * attn.num_heads * 576 + 16, dtype=torch.uint8)
         if fp8
         else None,
-        mla_bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]) if fp8 else None,
-        mla_bmm2_scale=torch.tensor([2.0]) if fp8 else None,
+        bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]) if fp8 else None,
+        bmm2_scale=torch.tensor([2.0]) if fp8 else None,
         softmax_stats_tensor=stats,
     )
     all_sequence_lengths = torch.tensor(
@@ -2672,8 +2672,8 @@ def test_mla_fp8_inputs_reuse_scales_without_device_reads(
     quant_q = torch.arange(q.numel() + 16, dtype=torch.int32).to(torch.uint8).view(buffer_dtype)
     fwd = AttentionForwardArgs(
         quant_q_buffer=quant_q,
-        mla_bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]),
-        mla_bmm2_scale=torch.tensor([2.0]),
+        bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]),
+        bmm2_scale=torch.tensor([2.0]),
     )
     query, bmm1, bmm2 = fmha._get_mla_fp8_inputs(q, fwd)
     assert query.dtype == torch.float8_e4m3fn
@@ -2687,8 +2687,8 @@ def test_mla_fp8_inputs_reuse_scales_without_device_reads(
     fwd = replace(
         fwd,
         quant_q_buffer=quant_q.clone(),
-        mla_bmm1_scale=fwd.mla_bmm1_scale.clone(),
-        mla_bmm2_scale=fwd.mla_bmm2_scale.clone(),
+        bmm1_scale=fwd.bmm1_scale.clone(),
+        bmm2_scale=fwd.bmm2_scale.clone(),
     )
     device_read = Mock(side_effect=AssertionError("unexpected device scalar read"))
     monkeypatch.setattr(torch.Tensor, "item", device_read)
@@ -2705,7 +2705,7 @@ def test_mla_fp8_inputs_reuse_scales_without_device_reads(
     device_read.assert_not_called()
 
 
-@pytest.mark.parametrize("scale_name", ["mla_bmm1_scale", "mla_bmm2_scale"])
+@pytest.mark.parametrize("scale_name", ["bmm1_scale", "bmm2_scale"])
 @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
 def test_mla_fp8_rejects_invalid_scales(
     monkeypatch: pytest.MonkeyPatch, scale_name: str, value: float
@@ -2715,8 +2715,8 @@ def test_mla_fp8_rejects_invalid_scales(
     q = torch.empty((1, 8 * 576), dtype=torch.bfloat16)
     fwd = AttentionForwardArgs(
         quant_q_buffer=torch.empty(q.shape, dtype=torch.uint8),
-        mla_bmm1_scale=torch.ones(2),
-        mla_bmm2_scale=torch.ones(1),
+        bmm1_scale=torch.ones(2),
+        bmm2_scale=torch.ones(1),
     )
     fwd = replace(fwd, **{scale_name: torch.tensor([value])})
     with pytest.raises(RuntimeError, match="scales must be finite and positive"):
