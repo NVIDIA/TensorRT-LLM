@@ -1208,13 +1208,14 @@ class TestBuildManagersBudgetGates:
     @pytest.mark.parametrize("estimating", [True, False])
     def test_layerwise_kv_disables_automatic_host_tier(self, estimating: bool) -> None:
         creator = self._make_build_creator(0, total_gpu=10 * GB)
-        creator._should_create_separate_draft_kv_cache.return_value = False
+        creator._should_create_separate_draft_kv_cache = Mock(return_value=False)
         creator._kv_cache_config = KvCacheConfig(max_gpu_total_bytes=10 * GB)
         creator._layerwise_kv_specs = (Mock(),)
 
         creator.build_managers({}, estimating_kv_cache=estimating)
 
-        target = creator._create_kv_cache_manager.call_args.kwargs["kv_cache_config_override"]
+        create_target = cast(Mock, creator._create_kv_cache_manager)
+        target = create_target.call_args.kwargs["kv_cache_config_override"]
         assert target.host_cache_size == 0
         assert creator._kv_cache_config.host_cache_size is None
 

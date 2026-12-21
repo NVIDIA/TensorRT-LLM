@@ -2504,7 +2504,8 @@ class ModelConfig(Generic[TConfig]):
                 source_file="hf_quant_config.json",
             )
             # A sidecar can supply just the weights or just the KV recipe.
-            if is_modelopt_quant_config(hf_quant_config):
+            if hf_quant_config is not None and is_modelopt_quant_config(
+                    hf_quant_config):
                 if ("kv_cache_quantized_layers" not in normalized
                         and normalized.get("kv_cache_quant_algo") is None):
                     inline = hf_quant_config.get("quantization",

@@ -3558,8 +3558,9 @@ def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix() -> Non
         assert mgr.get_layer_dtype(1) == DataType.FP8
         assert mgr.get_layer_dtype(3) == DataType.NVFP4
         assert mgr.get_buffers(0) is None
-        assert mgr.get_buffers(1).shape[-1] == 128
-        assert mgr.get_buffers(3).shape[-1] == 64
+        fp8, nvfp4 = mgr.get_buffers(1), mgr.get_buffers(3)
+        assert fp8 is not None and fp8.shape[-1] == 128
+        assert nvfp4 is not None and nvfp4.shape[-1] == 64
         assert mgr.get_layer_buffer_roles(3) == specs[1].buffer_roles
 
         _run_v2_hybrid_context(mgr, request, state_value=7)
