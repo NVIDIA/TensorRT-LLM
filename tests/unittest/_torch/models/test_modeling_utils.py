@@ -216,12 +216,21 @@ def test_qwen3vl_layerwise_kv_uses_checkpoint_names(
     )
     model = model_cls(config, disable_fuse_rope=True)
     assert f"{prefix}.0.self_attn" in config.layerwise_kv_cache_quant_algos
+    for i, algo in enumerate((QuantAlgo.FP8, QuantAlgo.NVFP4)):
+        attn = model.llm.model.layers[i].self_attn
+        assert attn.quant_config.kv_cache_quant_algo == algo
+        assert attn.qkv_proj.quant_config.kv_cache_quant_algo == algo
     scales = {
         "model.layers.0.self_attn.k_proj.k_scale": torch.tensor(1.0),
         "model.layers.1.self_attn.v_proj.v_scale": torch.tensor(0.5),
     }
-    modeling_utils._validate_layerwise_fp8_kv_scales(model.llm, scales)
+    mapper = HfWeightMapper()
+    mapper.init_model_and_config(model.llm, config)
+    modeling_utils._validate_layerwise_fp8_kv_scales(model.llm, scales, mapper.should_skip_module)
     side = "v" if moe else "k"
+    scales[f"model.layers.0.self_attn.{side}_proj.{side}_scale"] = torch.tensor(2.0)
+    mapper.add_skip_modules(["model.layers.0.self_attn.qkv_proj"])
+    modeling_utils._validate_layerwise_fp8_kv_scales(model.llm, scales, mapper.should_skip_module)
     with pytest.raises(ValueError, match=f"unit scales.*{side}_scale"):
         model.load_weights(
             {f"{prefix}.0.self_attn.{side}_proj.{side}_scale": torch.tensor(2.0)}, HfWeightMapper()
