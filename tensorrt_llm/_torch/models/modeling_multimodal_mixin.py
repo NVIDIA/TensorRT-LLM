@@ -1705,8 +1705,8 @@ class MultimodalModelMixin:
         """Return model-specific arguments for the inner language-model forward.
 
         `get_language_model_forward_kwargs` already passes the common, speculative-decoding and
-        LoRA arguments; an entry returned here replaces the one it built. The attention metadata
-        identifies context and generation requests in this batch.
+        LoRA arguments. An entry returned here replaces the entry that it built. The attention
+        metadata identifies the context and generation requests in this batch.
         """
         return {}
 
@@ -1724,11 +1724,17 @@ class MultimodalModelMixin:
     ) -> dict[str, Any]:
         """Build common and model-specific inner language-model forward arguments.
 
-        Besides the inputs, the language model gets what speculative decoding and LoRA need:
-        `spec_metadata`; `resource_manager`, through which a one-engine drafter finds the KV cache
-        manager it shares with the target; `orig_input_ids`, the prompt's token IDs, which the
-        drafter reads when fused `inputs_embeds` replace `input_ids` on a step with media; and
-        `lora_params`, which the engine passes only while LoRA is active.
+        The language model also gets the arguments that speculative decoding and LoRA need:
+
+        - `spec_metadata`, as the engine passed it.
+        - `resource_manager`. A one-engine drafter uses it to find the KV cache manager that it
+          shares with the target.
+        - `orig_input_ids`, the token IDs of the step, media placeholder IDs included. On a step
+          with media, fused `inputs_embeds` replace `input_ids`. The drafter and token-dependent
+          decoder paths then read these IDs, for example the DeepSeek-V4 Engram and the
+          Qwen4-exp PLE.
+        - `lora_params`, only when the engine passed them. The engine passes them only while
+          LoRA is active.
         """
         llm_kwargs = {
             "attn_metadata": attn_metadata,
