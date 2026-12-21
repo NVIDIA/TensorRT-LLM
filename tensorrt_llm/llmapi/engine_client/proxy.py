@@ -1862,6 +1862,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                         if frontend_postproc is None and (has_error or
                                                           res.result.is_final):
                             self._thinking_requests.pop(result.request_id, None)
+                            self._results.pop(client_id, None)
+                            if self._wire_decode_logged_handles is not None:
+                                self._wire_decode_logged_handles.discard(
+                                    client_id)
                 if dead_continuation_error is not None:
                     release_undelivered_response(res)
                     # Publish fatal state AFTER releasing _thinking_lock so lock
@@ -2305,7 +2309,31 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _abort_all_requests(self):
         # The results can be finished during this loop, so self._results may be changed.
-        for result in _unique_results(self._results.values()):
+        thinking_lock = getattr(self, "_thinking_lock", None)
+        with (thinking_lock
+              if thinking_lock is not None else contextlib.nullcontext()):
+            snapshot = list(self._results.items())
+        seen: set[int] = set()
+        for key, result in snapshot:
+            if id(result) in seen:
+                continue
+            with (thinking_lock
+                  if thinking_lock is not None else contextlib.nullcontext()):
+                if self._results.get(key) is not result:
+                    continue
+                seen.add(id(result))
+                thinking_requests = getattr(self, "_thinking_requests", None)
+                req_id = getattr(result, "request_id", None)
+                thinking = (thinking_requests.get(req_id) if thinking_requests
+                            and req_id is not None else None)
+                if thinking is not None:
+                    self._abort_thinking_candidates(thinking,
+                                                    mark_on_reject=False)
+                    try:
+                        result._aborted = True
+                    except AttributeError:
+                        pass
+                    continue
             result.abort()
 
     def pre_shutdown(self):
@@ -2948,46 +2976,60 @@ class GenerationExecutorProxy(GenerationExecutor):
             if finalize_unavailable is not None:
                 finalize_unavailable()
         finally:
-            if admitted:
-                late_abort = False
-                get_cond = getattr(self, "_get_admission_cond", None)
-                cond = (get_cond() if get_cond is not None else
-                        GenerationExecutorProxy._get_admission_cond(self))
-                with cond:
-                    if submitted and getattr(self, "_shutdown_aborts_started",
-                                             False):
-                        late_abort = True
-                if late_abort:
-                    try:
-                        self.abort_request(request.id)
-                    except Exception:  # noqa: BLE001 - best-effort late cancel
-                        pass
-                with cond:
-                    self._inflight_submits = max(
-                        0,
-                        getattr(self, "_inflight_submits", 1) - 1)
-                    if self._inflight_submits == 0:
-                        cond.notify_all()
-            # A failed send can leave an earlier candidate or continuation active.
-            if not submitted:
-                already_finished = False
-                if thinking is not None:
-                    with self._thinking_lock:
-                        self._abort_thinking_candidates(thinking)
-                if result is not None:
-                    if frontend_postproc is not None:
-                        already_finished = not frontend_postproc.discard(
-                            result, self._retire_postprocessed_result)
-                    else:
-                        self._retire_postprocessed_result(request.id, result)
-                        _signal_terminal_published(result)
-                if already_finished and (send_rejected or shutdown_rejected):
-                    # Postprocessing already delivered a terminal result while
-                    # this send failed or shutdown started; preserve it instead
-                    # of raising.
-                    submitted = True
-                elif hasattr(request, "_wire_generated_only"):
-                    request._wire_generated_only = prev_wire_generated_only
+            already_finished = False
+            try:
+                # A failed send can leave an earlier candidate or continuation active.
+                if not submitted:
+                    if thinking is not None:
+                        with self._thinking_lock:
+                            self._abort_thinking_candidates(thinking)
+                    if result is not None:
+                        if frontend_postproc is not None:
+                            already_finished = not frontend_postproc.discard(
+                                result, self._retire_postprocessed_result)
+                        else:
+                            self._retire_postprocessed_result(
+                                request.id, result)
+                            _signal_terminal_published(result)
+                    if already_finished and (send_rejected
+                                             or shutdown_rejected):
+                        # Postprocessing already delivered a terminal result while
+                        # this send failed or shutdown started; preserve it instead
+                        # of raising.
+                        submitted = True
+                    elif hasattr(request, "_wire_generated_only"):
+                        request._wire_generated_only = prev_wire_generated_only
+            finally:
+                if admitted:
+                    late_abort = False
+                    get_cond = getattr(self, "_get_admission_cond", None)
+                    cond = (get_cond() if get_cond is not None else
+                            GenerationExecutorProxy._get_admission_cond(self))
+                    with cond:
+                        if (submitted and not already_finished and getattr(
+                                self, "_shutdown_aborts_started", False)):
+                            late_abort = True
+                    if late_abort:
+                        try:
+                            if thinking is not None:
+                                thinking_lock = getattr(self, "_thinking_lock",
+                                                        None)
+                                with (thinking_lock if thinking_lock is not None
+                                      else contextlib.nullcontext()):
+                                    if (self._thinking_requests.get(request.id)
+                                            is thinking):
+                                        self._abort_thinking_candidates(
+                                            thinking, mark_on_reject=False)
+                            else:
+                                self.abort_request(request.id)
+                        except Exception:  # noqa: BLE001 - best-effort late cancel
+                            pass
+                    with cond:
+                        self._inflight_submits = max(
+                            0,
+                            getattr(self, "_inflight_submits", 1) - 1)
+                        if self._inflight_submits == 0:
+                            cond.notify_all()
 
         if not submitted and shutdown_rejected:
             raise EngineDeadError(RuntimeError("Frontend is shutting down"))

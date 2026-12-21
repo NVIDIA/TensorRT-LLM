@@ -884,17 +884,24 @@ def test_attached_pre_shutdown_interrupts_thinking_fanout(
     resume = threading.Event()
     lock = threading.Lock()
 
-    class PauseAfterSend:
+    class PauseBeforeSend:
         def __enter__(self) -> None:
+            if not reached.is_set() and proxy._results and len(frames.frames) == sent_candidates:
+                reached.set()
+                assert resume.wait(timeout=5)
             lock.acquire()
 
         def __exit__(self, *exc: object) -> None:
             lock.release()
-            if not reached.is_set() and proxy._results and len(frames.frames) == sent_candidates:
-                reached.set()
-                assert resume.wait(timeout=5)
 
-    monkeypatch.setattr(proxy, "_thinking_lock", PauseAfterSend())
+    orig_wait = proxy._wait_inflight_submits
+
+    def wait_and_resume() -> None:
+        resume.set()
+        orig_wait()
+
+    monkeypatch.setattr(proxy, "_thinking_lock", PauseBeforeSend())
+    monkeypatch.setattr(proxy, "_wait_inflight_submits", wait_and_resume)
     with ThreadPoolExecutor(max_workers=1) as executor:
         future = executor.submit(proxy.submit, request)
         try:
@@ -915,6 +922,61 @@ def test_attached_pre_shutdown_interrupts_thinking_fanout(
     else:
         assert not messages
     assert not proxy._results and not proxy._thinking_requests
+
+
+def test_terminal_thinking_dispatch_retires_atomically_before_pre_shutdown(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = GenerationRequest(
+        [1, 28],
+        SamplingParams(
+            end_id=2,
+            n=2,
+            top_k=8,
+            logits_processor=ThinkingBudgetLogitsProcessor(1, [28], [30, 31]),
+        ),
+    )
+    proxy.submit(request)
+    frames = _frames(proxy)
+    first, second = [
+        worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames
+    ]
+    assert isinstance(first, GenerationRequest) and isinstance(second, GenerationRequest)
+    _step(proxy, first.id, [2], FinishReason.END_ID)
+
+    lock = threading.Lock()
+    paused = threading.Event()
+    resume = threading.Event()
+
+    class PauseAfterTerminalUnlock:
+        def __enter__(self) -> None:
+            lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            should_pause = not paused.is_set() and not proxy._thinking_requests
+            lock.release()
+            if should_pause:
+                paused.set()
+                assert resume.wait(timeout=5)
+
+    monkeypatch.setattr(proxy, "_thinking_lock", PauseAfterTerminalUnlock())
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(_step, proxy, second.id, [2], FinishReason.END_ID)
+        try:
+            assert paused.wait(timeout=5)
+            # Both _thinking_requests and _results must already be cleared before
+            # _thinking_lock is released, so pre_shutdown() sends no cancel.
+            assert not proxy._results and not proxy._thinking_requests
+            GenerationExecutorFrontendProxy.pre_shutdown(proxy)
+        finally:
+            resume.set()
+        future.result(timeout=5)
+
+    messages = [
+        worker_decode_raw_frame(raw, frames.hmac_key, strict=True)[0] for raw in frames.frames
+    ]
+    assert [type(msg) for msg in messages] == [GenerationRequest, GenerationRequest]
 
 
 def test_rejected_thinking_budget_candidate_cancels_submitted_sibling(
@@ -1540,13 +1602,24 @@ def test_submit_engine_death_after_registration_preserves_engine_dead_error(
     try:
         request = GenerationRequest([1, 2], SamplingParams(end_id=2), streaming=True)
         orig_lock = proxy._get_admission_lock()
+        died = False
 
         class _DieOnAdmissionExit:
+            def acquire(self, *args: object, **kwargs: object) -> bool:
+                return orig_lock.acquire(*args, **kwargs)
+
+            def release(self) -> None:
+                orig_lock.release()
+
             def __enter__(self) -> None:
                 orig_lock.acquire()
 
             def __exit__(self, *exc: object) -> None:
+                nonlocal died
                 orig_lock.release()
+                if died or request.id not in proxy._results:
+                    return
+                died = True
                 # Simulate engine death immediately after _results registration
                 # while pool.fail() has already claimed the terminal state.
                 result_obj = proxy._results[request.id]
@@ -1555,7 +1628,8 @@ def test_submit_engine_death_after_registration_preserves_engine_dead_error(
                 proxy._engine_dead = True
                 pool.fail(result_obj, err, proxy._retire_postprocessed_result)
 
-        monkeypatch.setattr(proxy, "_get_admission_lock", lambda: _DieOnAdmissionExit())
+        die_lock = _DieOnAdmissionExit()
+        monkeypatch.setattr(proxy, "_get_admission_lock", lambda: die_lock)
         with pytest.raises(EngineDeadError, match="worker crashed after registration"):
             proxy.submit(request)
         assert not proxy._results
