@@ -460,7 +460,8 @@ def _lm_head_nvfp4_enabled(model_config: ModelConfig) -> bool:
     - ADP builds a TP-less LMHead (or slices the raw weight for the
       spec-decoding head), assuming bf16;
     - COLUMN TP pads the vocab shard when it doesn't divide evenly, which the
-      quantized path does not support (vocab 248320 divides all common tp).
+      quantized path does not support (vocab 248320 divides all common tp);
+    - An explicit ``lm_head_output_dtype`` requires an unquantized LM head.
 
     Must be evaluated BEFORE _normalize_qwen35_quant_config_dict runs (it
     promotes the entry to NVFP4 or drops it).
@@ -478,6 +479,7 @@ def _lm_head_nvfp4_enabled(model_config: ModelConfig) -> bool:
         and not getattr(pretrained, "tie_word_embeddings", False)
         and not mapping.enable_attention_dp
         and getattr(pretrained, "vocab_size", 0) % mapping.tp_size == 0
+        and model_config.lm_head_output_dtype is None
     )
 
 
@@ -624,8 +626,9 @@ def _normalize_qwen35_quant_config_dict(
                 logger.info(
                     f"lm_head quant entry ({cfg.quant_algo}) dropped: "
                     "unsupported configuration for quantized LMHead "
-                    "(requires SM100/103/SM120, untied embeddings, no attention-DP, "
-                    "vocab divisible by tp_size); lm_head runs bf16"
+                    "(requires an SM100-family or SM120-family GPU, 16-element scale blocks, "
+                    "untied embeddings, no attention-DP, vocab divisible by tp_size, "
+                    "and lm_head_output_dtype=auto). LM head weights use BF16."
                 )
             continue
         from_mtp = name.startswith("mtp.")

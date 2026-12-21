@@ -547,6 +547,7 @@ def test_qwen35_dense_vl_keeps_w4a16_nvfp4_for_32_element_blocks(sm_version: int
             "model.language_model.layers.0.mlp.gate_proj": cfg,
             "lm_head": cfg,
         },
+        lm_head_output_dtype=None,
     )
 
     with patch(
@@ -574,6 +575,7 @@ def test_qwen35_lm_head_requires_native_nvfp4_blocks(sm_version: int, group_size
         quant_config_dict={
             "lm_head": QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4, group_size=group_size),
         },
+        lm_head_output_dtype=None,
     )
     with patch(
         "tensorrt_llm._torch.models.modeling_qwen3_5.get_sm_version", return_value=sm_version
@@ -582,6 +584,32 @@ def test_qwen35_lm_head_requires_native_nvfp4_blocks(sm_version: int, group_size
         assert keep is (group_size == 16)
         _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep)
     assert ("lm_head" in model_config.quant_config_dict) is keep
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("quant_algo", "output_dtype"),
+    [
+        (QuantAlgo.NVFP4, None),
+        (QuantAlgo.NVFP4, torch.float32),
+        (QuantAlgo.W4A16_NVFP4, torch.float32),
+    ],
+    ids=["nvfp4-auto", "nvfp4-fp32", "w4a16-nvfp4-fp32"],
+)
+def test_qwen35_lm_head_quant_respects_output_dtype(
+    quant_algo: QuantAlgo, output_dtype: torch.dtype | None
+) -> None:
+    model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(vocab_size=248320),
+        mapping=Mapping(),
+        quant_config_dict={"lm_head": QuantConfig(quant_algo=quant_algo, group_size=16)},
+        lm_head_output_dtype=output_dtype,
+    )
+    with patch("tensorrt_llm._torch.models.modeling_qwen3_5.get_sm_version", return_value=100):
+        keep = _lm_head_nvfp4_enabled(model_config)
+        assert keep is (output_dtype is None)
+        _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep)
+    assert ("lm_head" in model_config.quant_config_dict) is (output_dtype is None)
 
 
 @pytest.mark.cpu_only
