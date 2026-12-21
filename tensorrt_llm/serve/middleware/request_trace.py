@@ -63,7 +63,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._base.sharded_jsonl_writer import ShardedJsonlRecordWriter
-from tensorrt_llm.serve.conversation_id import extract_conversation_id_from_headers
+from tensorrt_llm.serve.conversation_id import (
+    extract_conversation_id_from_headers,
+    normalize_conversation_id,
+)
 
 __all__ = [
     "INTERNAL_DISAGG_HOP_HEADER",
@@ -400,8 +403,8 @@ def resolve_session(headers: Mapping[str, str], body: Any) -> str:
     if isinstance(body, dict):
         params = body.get("conversation_params")
         if isinstance(params, dict):
-            conversation_id = params.get("conversation_id")
-    if not conversation_id:
+            conversation_id = normalize_conversation_id(params.get("conversation_id"))
+    if conversation_id is None:
         conversation_id = extract_conversation_id_from_headers(headers)
     return sanitize_session_key(conversation_id)
 

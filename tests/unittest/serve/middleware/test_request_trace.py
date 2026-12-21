@@ -624,8 +624,24 @@ def test_session_extraction_precedence_and_sanitization(tmp_path):
             json={"conversation_params": {"conversation_id": "body-3"}},
             headers={"x-session-id": "hdr-3"},
         )
+        client.post(
+            CHAT,
+            json={"conversation_params": {"conversation_id": 0}},
+            headers={"x-session-id": "header-session"},
+        )
+        client.post(CHAT, json={"conversation_params": {"conversation_id": 123}})
+        client.post(
+            CHAT,
+            json={"conversation_params": {"conversation_id": "   "}},
+            headers={"x-session-id": "hdr-blank"},
+        )
+        client.post(
+            CHAT,
+            json={"conversation_params": {"conversation_id": ".."}},
+            headers={"x-session-id": "hdr-dot"},
+        )
         client.post(CHAT, json={})
-    expected = ["body_1", "hdr_2", "body-3", "_no_session"]
+    expected = ["body_1", "hdr_2", "body-3", "0", "123", "hdr-blank", "_no_session", "_no_session"]
     assert [line["session"] for line in lines(tmp_path, "requests")] == expected
     assert [line["session"] for line in lines(tmp_path, "responses")] == expected
 

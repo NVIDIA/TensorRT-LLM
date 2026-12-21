@@ -27,6 +27,7 @@ from typing_extensions import TypeAlias
 from tensorrt_llm.kv_hints import KvHintsEnvelope
 from tensorrt_llm.kv_hints.protocol import admit_kv_hints
 from tensorrt_llm.llmapi import DisaggScheduleStyle
+from tensorrt_llm.serve.conversation_id import normalize_conversation_id
 
 # Beam-search stopping mode as exposed over HTTP, mirroring the HuggingFace
 # Transformers interface. The engine encodes it as an integer, but that encoding
@@ -240,10 +241,8 @@ class ConversationParams(OpenAIBaseModel):
     @field_validator("conversation_id", mode="before")
     @classmethod
     def validate_conversation_id(cls, value: Any) -> str:
-        if value is None:
-            raise ValueError("conversation_id must be non-empty")
-        conversation_id = str(value).strip()
-        if not conversation_id:
+        conversation_id = normalize_conversation_id(value)
+        if conversation_id is None:
             raise ValueError("conversation_id must be non-empty")
         return conversation_id
 
