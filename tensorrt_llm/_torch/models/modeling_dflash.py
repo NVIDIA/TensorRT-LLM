@@ -657,11 +657,11 @@ class DFlashForCausalLM(nn.Module):
         The TRTLLM block decode takes only the page sizes its trtllm-gen
         kernels support; at any other size the drafter keeps its own pool.
         """
-        from ..attention.backends.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
+        from ..speculative.dflash_attention import _TRTLLM_GEN_TOKENS_PER_BLOCK
 
         return (
             self.dflash_attention_backend == "TRTLLM"
-            and tokens_per_block in FlashInferTrtllmGenFmha.SUPPORTED_TOKENS_PER_BLOCK
+            and tokens_per_block in _TRTLLM_GEN_TOKENS_PER_BLOCK
         )
 
     @property
@@ -732,10 +732,8 @@ class DFlashForCausalLM(nn.Module):
     def _attention_backend_unavailability_reason(cls, backend: str) -> Optional[str]:
         """Why this build cannot run ``backend``, or None. Overridden per family.
 
-        The same backend NAME resolves to different kernels per drafter family
-        -- GQA TRTLLM is the trtllm-gen FMHA op set, MLA TRTLLM is flashinfer's
-        absorbed-MLA paged decode -- so the probe belongs to the class rather
-        than to the resolver, which only knows the name.
+        The GQA and absorbed-MLA drafters use different kernels for the same
+        backend name, so each family checks its own dependencies.
         """
         if backend == "TRTLLM":
             return dflash_trtllm_gen_unavailability_reason()
