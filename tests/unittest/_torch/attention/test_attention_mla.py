@@ -545,6 +545,57 @@ def test_mla_helix_fp4_rejected_before_context_dispatch(cached_tokens) -> None:
     backend.append_fp4_mla_context_cache.assert_not_called()
 
 
+# Pre-merge cells cover both KV cache managers, both KV cache dtypes, single
+# and multi-layer caches, standard and MTP decode (q=1, 4), and short/long/
+# large-batch/random prompt shapes while marking the remaining cross-product
+# post_merge.
+def _is_mla_pre_merge_cell(params: dict) -> bool:
+    sc = params["scenario"]
+    lens = params["context_sequence_lengths"]
+    q_len = params["generation_seq_len_q"]
+    v2 = params["v2_kv_cache"]
+    is_bf16 = sc.kv_cache_dtype == torch.bfloat16
+    if is_bf16 and sc.num_layers == 1 and q_len == 1 and lens == [10, 12, 5]:
+        return True
+    if is_bf16 and sc.num_layers == 2 and q_len == 4 and lens == [
+            100, 300, 20, 10
+    ]:
+        return True
+    if is_bf16 and sc.num_layers == 1 and q_len == 1 and v2 and lens == [10
+                                                                         ] * 64:
+        return True
+    if is_bf16 and sc.num_layers == 1 and q_len == 4 and v2 and lens == [
+            253, 253, 253, 253
+    ]:
+        return True
+    if is_bf16 and sc.num_layers == 2 and q_len == 1 and not v2 and lens == [
+            100, 1110, 1000, 1000
+    ]:
+        return True
+    if is_bf16 and sc.num_layers == 1 and q_len == 1 and v2 and lens == random_context_sequence_lengths:
+        return True
+    if not is_bf16 and sc.num_layers == 1 and q_len == 1 and lens == [
+            10, 12, 5
+    ]:
+        return True
+    if not is_bf16 and sc.num_layers == 2 and q_len == 4 and v2 and lens == [
+            100, 1110, 1000, 1000
+    ]:
+        return True
+    if not is_bf16 and sc.num_layers == 1 and q_len == 4 and not v2 and lens == [
+            100, 300, 20, 10
+    ]:
+        return True
+    if not is_bf16 and sc.num_layers == 2 and q_len == 1 and v2 and lens == random_context_sequence_lengths:
+        return True
+    return False
+
+
+PRE_MERGE_CELLS = {
+    "test_attention_mla": _is_mla_pre_merge_cell,
+}
+
+
 # Convert parameterized tests to pytest parametrize
 @pytest.mark.parametrize("scenario", scenarios, ids=lambda x: f"scenario: {x}")
 @pytest.mark.parametrize("context_sequence_lengths",
