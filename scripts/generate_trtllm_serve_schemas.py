@@ -295,6 +295,16 @@ def _cross_field_rules(definitions: dict) -> None:
                     }
                 },
             ),
+            # validate_mamba_snapshot_offsets(): KDA 2FP4 replay.
+            when(
+                _is_set_to("mamba_state_config", _is_set_to("kda_2fp4_replay", {"const": True})),
+                {
+                    "properties": {
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
+                        "enable_kv_pool_rebalance": {"not": {"const": True}},
+                    }
+                },
+            ),
         ]
     )
     # BlockReuseConfig.validate_drop_extended_turns_policy().
@@ -973,6 +983,32 @@ def generate_visual_gen_schema() -> dict:
                 }
             },
         }
+    )
+    # Mirror ParallelConfig's Ulysses mode validation for YAML editor feedback.
+    schema["$defs"]["ParallelConfig"].setdefault("allOf", []).extend(
+        [
+            {
+                "if": _is_set_to("ulysses_head_plan", {"type": "string"}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "async_ulysses": {"const": False},
+                    },
+                },
+            },
+            {
+                "if": _is_set_to("async_ulysses", {"const": True}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "ulysses_head_plan": {"type": "null"},
+                        "ring_size": {"const": 1},
+                    },
+                },
+            },
+        ]
     )
     return schema
 
