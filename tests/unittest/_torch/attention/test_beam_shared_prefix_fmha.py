@@ -87,6 +87,7 @@ def _reference_prefix_state(
     return out.view(rows, num_heads, head_dim), lse2.view(rows, num_heads)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("tail_len, with_mask, group", [(4, True, 2), (1, False, 4), (3, False, 1)])
 def test_merge_prefix_and_tail_matches_dense_attention(tail_len, with_mask, group):
     """Merge prefix and tail matches dense attention."""
@@ -305,6 +306,7 @@ def test_fused_tail_and_merge_matches_unfused_reference(
     torch.testing.assert_close(pool[write_page, 1, :, write_slot, :], v, atol=0, rtol=0)
 
 
+@pytest.mark.cpu_only
 @needs_flashinfer
 def test_only_kv_manager_v2_with_one_table_per_pool_is_eligible():
     """The library reads the V2 block table: a V1 manager (no index mapper) and a V2 manager with
@@ -320,6 +322,7 @@ def test_only_kv_manager_v2_with_one_table_per_pool_is_eligible():
     assert not metadata_eligible(_beam_meta(_ManagerV2({}, max_attention_window_vec=[128, 512])))
 
 
+@pytest.mark.cpu_only
 def test_tail_exceeding_the_graph_is_detected_before_the_graph_is_chosen(monkeypatch):
     """A beam that has generated more positions than ``MAX_TAIL`` covers sends the step to eager
     execution; single-beam requests and shorter tails do not."""
@@ -337,6 +340,7 @@ def test_tail_exceeding_the_graph_is_detected_before_the_graph_is_chosen(monkeyp
     assert not tail_exceeds_cuda_graph([request(30, beam_width=1)])
 
 
+@pytest.mark.cpu_only
 @needs_flashinfer
 def test_plan_step_reads_beam0_prompt_pages_from_kv_manager_v2(monkeypatch):
     """The prefix page table holds beam 0's prompt pages of every request (from the V2 manager, in
@@ -360,6 +364,7 @@ def test_plan_step_reads_beam0_prompt_pages_from_kv_manager_v2(monkeypatch):
     assert off.fmha_plan_caches == {}
 
 
+@pytest.mark.cpu_only
 @needs_flashinfer
 def test_plan_step_with_prompts_that_fill_their_last_page_exactly(monkeypatch):
     """A prompt that is a multiple of the block size has a full last page, not an empty one."""
@@ -372,6 +377,7 @@ def test_plan_step_with_prompts_that_fill_their_last_page_exactly(monkeypatch):
     assert plan.paged_kv_last_page_len.tolist() == [4, 4]
 
 
+@pytest.mark.cpu_only
 @needs_flashinfer
 def test_plan_step_under_cuda_graphs_fixes_the_tail_and_rejects_a_longer_one(monkeypatch):
     """Under CUDA graphs the tail length is fixed at ``MAX_TAIL`` when the graph is captured, so a
@@ -447,6 +453,7 @@ def test_step_indices_gather_the_tail_through_cache_indirection():
                 assert got.tail_slot[row, i] == position % tokens_per_block
 
 
+@pytest.mark.cpu_only
 @needs_flashinfer
 def test_plan_step_drops_the_previous_plan_when_a_step_is_not_planned(monkeypatch):
     """A step that declines planning must not leave the last step's page table to be reused."""
@@ -469,6 +476,7 @@ def test_plan_step_drops_the_previous_plan_when_a_step_is_not_planned(monkeypatc
     assert state.plan is None
 
 
+@pytest.mark.cpu_only
 def test_library_selection_does_not_depend_on_per_step_state():
     """The manager caches a selection by batch shape, so beam width and the step plan must not
     change the answer."""
@@ -512,6 +520,7 @@ def test_library_selection_does_not_depend_on_per_step_state():
     assert lib._is_supported(q, None, None, mixed, forward_args, phase=FmhaPhase.GENERATION)
 
 
+@pytest.mark.cpu_only
 def test_prefix_request_tables_chunk_skip_empty_groups_and_size_the_last_page():
     """Prefix request tables chunk skip empty groups and size the last page."""
     i32 = lambda *v: np.array(v, dtype=np.int32)  # noqa: E731
@@ -535,6 +544,7 @@ def test_prefix_request_tables_chunk_skip_empty_groups_and_size_the_last_page():
         prefix_request_tables(groups, 32, 128, num_requests=2, max_pages=4)
 
 
+@pytest.mark.cpu_only
 def test_float_workspace_is_owned_per_kv_cache_manager_and_released_with_it():
     """Float workspace is owned per kv cache manager and released with it."""
 
@@ -604,6 +614,7 @@ def test_replanning_a_cuda_graph_wrapper_does_not_wait_for_the_gpu():
     assert returned_while_busy, "re-planning waited for the GPU stream"
 
 
+@pytest.mark.cpu_only
 def test_run_generation_without_a_step_plan_runs_the_regular_kernel():
     """The manager caches a selection by batch shape, so an unplanned batch can reach the
     library: it must fall back instead of failing the step."""
@@ -617,6 +628,7 @@ def test_run_generation_without_a_step_plan_runs_the_regular_kernel():
     assert calls == [params]
 
 
+@pytest.mark.cpu_only
 @needs_flashinfer
 def test_plan_step_rejects_an_invalid_prompt_page_index(monkeypatch):
     """Plan step rejects an invalid prompt page index."""
@@ -626,6 +638,7 @@ def test_plan_step_rejects_an_invalid_prompt_page_index(monkeypatch):
         plan_step(_beam_meta(manager))
 
 
+@pytest.mark.cpu_only
 @needs_flashinfer
 @pytest.mark.parametrize(
     "position_embedding_type, available",
