@@ -42,25 +42,29 @@ JOB_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]")
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 
 TOP_LEVEL_KEYS = frozenset({"root_subdir", "apps"})
-REQUIRED_APP_KEYS = frozenset({
-    "name",
-    "owner",
-    "version",
-    "mount_path",
-    "host_mode",
-    "pre_merge_mode",
-    "post_merge_mode",
-    "enabled_clusters",
-    "quota_gb",
-    "max_files",
-    "max_ttl_days",
-    "gc",
-})
-OPTIONAL_APP_KEYS = frozenset({
-    "local_dir",
-    "load_timeout_s",
-    "store_timeout_s",
-})
+REQUIRED_APP_KEYS = frozenset(
+    {
+        "name",
+        "owner",
+        "version",
+        "mount_path",
+        "host_mode",
+        "pre_merge_mode",
+        "post_merge_mode",
+        "enabled_clusters",
+        "quota_gb",
+        "max_files",
+        "max_ttl_days",
+        "gc",
+    }
+)
+OPTIONAL_APP_KEYS = frozenset(
+    {
+        "local_dir",
+        "load_timeout_s",
+        "store_timeout_s",
+    }
+)
 ALL_APP_KEYS = REQUIRED_APP_KEYS | OPTIONAL_APP_KEYS
 
 
@@ -148,9 +152,7 @@ def _validate_app(app, index, seen_names, seen_mounts):
 
     max_ttl_days = app["max_ttl_days"]
     if not _is_positive_int(max_ttl_days) or max_ttl_days > MAX_TTL_DAYS_CAP:
-        raise ValueError(
-            f"{where}.max_ttl_days: must be an integer in 1..{MAX_TTL_DAYS_CAP}"
-        )
+        raise ValueError(f"{where}.max_ttl_days: must be an integer in 1..{MAX_TTL_DAYS_CAP}")
 
     load_timeout_s = app.get("load_timeout_s", 900)
     store_timeout_s = app.get("store_timeout_s", 1500)
@@ -200,8 +202,7 @@ def load_and_validate_registry(registry_file=DEFAULT_REGISTRY_FILE):
     seen_names = set()
     seen_mounts = set()
     validated_apps = [
-        _validate_app(app, idx, seen_names, seen_mounts)
-        for idx, app in enumerate(apps)
+        _validate_app(app, idx, seen_names, seen_mounts) for idx, app in enumerate(apps)
     ]
     return {"root_subdir": root_subdir, "apps": validated_apps}
 
@@ -236,9 +237,7 @@ def resolve_stage_caches(
         raise ValueError(f"unsafe scratch_path: {scratch_path!r}")
 
     registry = load_and_validate_registry(registry_file)
-    disabled_set = {
-        item.strip() for item in str(disabled_apps or "").split(",") if item.strip()
-    }
+    disabled_set = {item.strip() for item in str(disabled_apps or "").split(",") if item.strip()}
 
     build_num = str(post_merge_build_number or "").strip()
     is_post_merge = bool(re.fullmatch(r"\d+", build_num))
@@ -270,15 +269,17 @@ def resolve_stage_caches(
             f"{app['load_timeout_s']}:{app['store_timeout_s']}"
         )
         app_specs.append(spec)
-        resolved_apps.append({
-            "name": name,
-            "host_dir": host_dir,
-            "mount_path": mount_path,
-            "local_dir": local_dir,
-            "mode": mode,
-            "load_timeout_s": app["load_timeout_s"],
-            "store_timeout_s": app["store_timeout_s"],
-        })
+        resolved_apps.append(
+            {
+                "name": name,
+                "host_dir": host_dir,
+                "mount_path": mount_path,
+                "local_dir": local_dir,
+                "mode": mode,
+                "load_timeout_s": app["load_timeout_s"],
+                "store_timeout_s": app["store_timeout_s"],
+            }
+        )
 
     if not mounts:
         return empty

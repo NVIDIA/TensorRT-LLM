@@ -240,20 +240,22 @@ def _run_hook_lifecycle(
     mock_mod = _make_mock_kernel_cache_module(tmp_path)
 
     env = os.environ.copy()
-    env.update({
-        "jobWorkspace": str(workspace),
-        "SLURM_JOB_ID": "999",
-        "SLURM_NODEID": "0",
-        "SLURM_LOCALID": "0",
-        "SLURM_PROCID": "0",
-        "SLURM_JOB_NUM_NODES": "1",
-        "TRTLLM_SHARED_CACHE_ROLE": role,
-        "TRTLLM_SHARED_CACHE_SCOPE": "GB300-PyTorch-1",
-        "TRTLLM_SHARED_CACHE_APPS": f"kernel_cache:{store_dir}:{local_dir}:{mode}:60:60",
-        "TRTLLM_SHARED_CACHE_KERNEL_MODULE": str(mock_mod),
-        "TRTLLM_SHARED_CACHE_VERDICT_WAIT_S": "5",
-        "MOCK_KC_LOG": str(log_path),
-    })
+    env.update(
+        {
+            "jobWorkspace": str(workspace),
+            "SLURM_JOB_ID": "999",
+            "SLURM_NODEID": "0",
+            "SLURM_LOCALID": "0",
+            "SLURM_PROCID": "0",
+            "SLURM_JOB_NUM_NODES": "1",
+            "TRTLLM_SHARED_CACHE_ROLE": role,
+            "TRTLLM_SHARED_CACHE_SCOPE": "GB300-PyTorch-1",
+            "TRTLLM_SHARED_CACHE_APPS": f"kernel_cache:{store_dir}:{local_dir}:{mode}:60:60",
+            "TRTLLM_SHARED_CACHE_KERNEL_MODULE": str(mock_mod),
+            "TRTLLM_SHARED_CACHE_VERDICT_WAIT_S": "5",
+            "MOCK_KC_LOG": str(log_path),
+        }
+    )
     if role == "post_merge":
         env["TRTLLM_SHARED_CACHE_RUN_NAME"] = "1234-L0_PostMerge"
     if disable:
@@ -267,7 +269,9 @@ def _run_hook_lifecycle(
         shared_cache_export
         shared_cache_finish {exit_code}
     """)
-    proc = subprocess.run(["bash", "-c", script], env=env, check=True, capture_output=True, text=True)
+    proc = subprocess.run(
+        ["bash", "-c", script], env=env, check=True, capture_output=True, text=True
+    )
 
     calls = (
         [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
