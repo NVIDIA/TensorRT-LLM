@@ -589,7 +589,6 @@ constructing fresh library instances and starting with an empty selection cache.
 the manager selects.
 
 Decoder startup no longer calls `Fmha.can_prewarm()` or `Fmha.prewarm()`.
-Existing libraries can still import `FmhaPrewarmConfig` from `fmha.interface`.
 For model-specific decode kernels, implement
 `prewarm_decode_kernels(max_num_tokens: int, verify_batches: bool) -> int`
 on the model module. Return the number of kernels that the module compiled.
