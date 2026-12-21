@@ -40,6 +40,7 @@ from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 
+from . import archs
 from .attention_metadata import attention_step_args
 from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .gdp_replay import prepare_replay_weights
@@ -910,11 +911,7 @@ class ShortcutDecoder(DecoderModel):
         dev = next(iter(self.w.values())).device
         if self.index is not None:
             self.index.bind(md, dev)
-        sm100_103 = (
-            not isinstance(self, Sm90ShortcutDecoder)
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability(dev) in ((10, 0), (10, 3))
-        )
+        sm100_103 = not isinstance(self, Sm90ShortcutDecoder) and archs.is_sm100_or_sm103(dev)
         if sm100_103 and self.attn_dp and not self.batch_invariant and self._dep_lam is None:
             self._dep_lam = build_dep_lamport(
                 self._mapping, self.latent, self.topk, max_rows=640, device=dev
@@ -2403,19 +2400,15 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
-        sm100_103 = (
-            not isinstance(self, ShortcutSm90ForCausalLM)
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
-        )
+        sm100_103 = not isinstance(self, ShortcutSm90ForCausalLM) and archs.is_sm100_or_sm103()
         if (
             sm100_103
-            and self.model.is_last_pp
+            and getattr(self.model, "is_last_pp", False)
             and self.lm_head is not None
             and getattr(self.lm_head, "weight", None) is not None
-            and self.model.attn_dp
-            and not self.model.batch_invariant
-            and self.model.dp_size > 1
+            and getattr(self.model, "attn_dp", False)
+            and not getattr(self.model, "batch_invariant", False)
+            and getattr(self.model, "dp_size", 1) > 1
             and cfg.vocab_size % self.model.dp_size == 0
             and self.lm_head.weight.dtype == torch.float8_e4m3fn
         ):

@@ -34,7 +34,12 @@ from .gdp_replay_state import TRACKER_BYTES, TRACKER_ROLE, GdpReplayState, gdp_r
 
 
 def _is_sm100_or_sm103() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+    except (AttributeError, RuntimeError):
+        return False
 
 
 def nvfp4_index_key_enabled() -> bool:

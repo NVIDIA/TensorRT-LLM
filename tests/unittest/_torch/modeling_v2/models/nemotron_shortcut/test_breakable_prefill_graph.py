@@ -1169,12 +1169,12 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
         bcg_out = captured_out[: len(live_ids)].clone()
         bcg_caches = cache.snapshot()
 
-        # Eager invokes _apply_candidate_rows on the NVFP4 KV + MTP mixed step.
+        # Non-BI eager skips _apply_candidate_rows so wide_residual_reads stays active.
         cache.restore(base_snapshot)
         with torch.inference_mode():
             eager_out = core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)]).clone()
         eager_caches = cache.snapshot()
-        assert candidate_calls > 0
+        assert candidate_calls == 0
 
         # Context rows and MTP candidate rows both stay within BF16 rounding tolerance.
         torch.testing.assert_close(bcg_out[:3], eager_out[:3], rtol=3e-2, atol=3e-2)
@@ -1190,6 +1190,16 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
             num_contexts=1,
             verify_width=2,
         )
+
+        # BI eager invokes _apply_candidate_rows on the NVFP4 KV + MTP mixed step.
+        cache.restore(base_snapshot)
+        core.batch_invariant = True
+        try:
+            with torch.inference_mode():
+                core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)])
+        finally:
+            core.batch_invariant = False
+        assert candidate_calls > 0
     finally:
         stream.synchronize()
         graph.reset()

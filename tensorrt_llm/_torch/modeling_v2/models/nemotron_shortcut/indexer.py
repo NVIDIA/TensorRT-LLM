@@ -17,6 +17,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import tho
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.logger import logger
 
+from . import archs
 from .attention_metadata import generation_width
 from .ops.attention import sparse_context_attention as _context_kernel
 from .ops.attention.index_key_store import index_key_store
@@ -897,14 +898,10 @@ class IndexState:
         self.bf16_triton_kv = bf16_triton_kv and not nvfp4_kv
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
-        is_sm100_103 = torch.cuda.is_available() and torch.cuda.get_device_capability() in (
-            (10, 0),
-            (10, 3),
-        )
         self.union = (
             nvfp4_kv
             and not batch_invariant
-            and is_sm100_103
+            and archs.is_sm100_or_sm103()
             and nvfp4_sparse_gqa is qsa_paged_sparse_gqa_nvfp4
         )
         self.context_rows = rows_per_tile(heads_per_kv)
@@ -1329,10 +1326,10 @@ class IndexState:
         buffers = self._buffers
         passes: list[_Pass] = []
         w = width_per_request
-        tile_row0, tile_rows = self._decode_tiles[w]
         causal_tiles = None
         decode_split = None
         if buffers is not None:
+            tile_row0, tile_rows = self._decode_tiles[w]
             group_size, width = buffers.logits.shape
             group_size = max(w, group_size // w * w)
             for start in range(0, n_rows, group_size):

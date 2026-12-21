@@ -143,7 +143,11 @@ def gdp_mixer(
     if projection is None:
         if x.shape[0] == 0:
             return x.new_empty((0, core.gdp_v))
-        projection = core.mm(x, layer["gdp_in"], quantized=x_q)
+        projection = (
+            core.mm(x, layer["gdp_in"], quantized=x_q)
+            if x_q is not None
+            else core.mm(x, layer["gdp_in"])
+        )
     elif projection.shape[0] == 0:
         return out_buf if out_buf is not None else projection.new_empty((0, core.gdp_v))
     cache = md.kv_cache_manager.mamba_layer_cache(layer_idx)
