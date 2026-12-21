@@ -12,12 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import (RopeParams,
                                                               RotaryScalingType)
+from tensorrt_llm._torch.attention.qk_norm_attention import compute_yarn_parameters
 from tensorrt_llm._torch.attention.rotary_embedding import (MRotaryEmbedding,
                                                             RotaryEmbedding)
 from tensorrt_llm.functional import RopeEmbeddingUtils
@@ -229,6 +233,29 @@ class TestDuplicateData:
         _, cos_sin = rp.create_rope_const_params(interleave=True)
         floats_per_pos = cos_sin.numel() // rp.max_positions
         assert floats_per_pos == rp.dim
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("scaling, expected_factor, expected_attention", [
+    (dict(factor=4.0), 4.0, 1.0 + 0.1 * math.log(4.0)),
+    (dict(factor=None), 2.0, 1.0 + 0.1 * math.log(2.0)),
+    (dict(factor=1.0, attention_factor=1.1), 1.0, 1.1),
+])
+def test_yarn_factor_precedence(scaling, expected_factor, expected_attention):
+    config = SimpleNamespace(rope_theta=10000.0,
+                             hidden_size=4096,
+                             num_attention_heads=32,
+                             max_position_embeddings=65536,
+                             rope_scaling={
+                                 "rope_type": "yarn",
+                                 "original_max_position_embeddings": 32768,
+                                 **scaling,
+                             })
+
+    factor, _, _, attention_factor = compute_yarn_parameters(config)
+
+    assert factor == expected_factor
+    assert attention_factor == pytest.approx(expected_attention)
 
 
 @pytest.mark.cpu_only

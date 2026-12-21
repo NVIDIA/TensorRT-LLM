@@ -49,7 +49,9 @@ def compute_yarn_parameters(
     [original paper](https://huggingface.co/papers/2309.00071)
     Args:
         config ([`~transformers.PretrainedConfig`]):
-            The model configuration.
+            The original context length comes from
+            ``rope_scaling["original_max_position_embeddings"]`` and defaults
+            to ``config.max_position_embeddings`` when that key is absent.
     Returns:
         factor: float, the scaling factor for the RoPE embeddings
         low: float, the lower bound of the dimension range
