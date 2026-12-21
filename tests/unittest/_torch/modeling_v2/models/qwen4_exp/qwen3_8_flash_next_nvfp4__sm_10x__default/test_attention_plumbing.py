@@ -716,8 +716,8 @@ def _dsp_core(one_rank: bool):
     return core, kv
 
 
-def _selection_stubs(monkeypatch, rows: int) -> None:
-    """The index side of a step: no stores, zero scores, the selection left as allocated."""
+def _selection_stubs(monkeypatch, rows: int) -> torch.Tensor:
+    """Stub the index kernels and return the step's [rows, block_topk] selection buffer."""
     _stub(
         monkeypatch,
         _index_query=lambda core, scratch: scratch,
@@ -732,6 +732,7 @@ def _selection_stubs(monkeypatch, rows: int) -> None:
         _selection=lambda *a, **k: None,
         _live_score_columns=lambda core, md, batch: 0,
     )
+    return torch.zeros(rows, K, dtype=torch.int32)
 
 
 _LAYER = SimpleNamespace(
@@ -749,7 +750,7 @@ def _decode_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     core, _ = _dsp_core(one_rank)
     rows = requests * rpr
     proj = _ids(rows, core.attn_in_width)
-    _selection_stubs(monkeypatch, rows)
+    topk = _selection_stubs(monkeypatch, rows)
     _stub(
         monkeypatch,
         _dense_mm=lambda x, w, w8, mm, kind, *a, **k: proj if kind == "in" else x,
@@ -760,7 +761,7 @@ def _decode_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     z = torch.zeros(rows, dtype=torch.int32)
     table = torch.zeros(64, 8, dtype=torch.int32)
     req = torch.arange(rows, dtype=torch.int32)
-    qsa = (req, z.long(), z, z, z, z, table, _TPB, None, None, None, True)
+    qsa = (req, z.long(), z, z, topk, z, table, _TPB, None, None, None, True)
     target = SimpleNamespace(core=core, _kv_probe=None, _attention_prologue=lambda *a, **k: None)
     target._attention_one_rank = lambda *a, **k: M.DecodeTarget._attention_one_rank(target, *a, **k)
     bf16 = torch.bfloat16
@@ -779,11 +780,11 @@ def _mixed_step(monkeypatch, one_rank: bool, requests: int, rpr: int):
     core, _ = _dsp_core(one_rank)
     num_ctx = 5
     rows = num_ctx + requests * rpr
-    _selection_stubs(monkeypatch, rows)
+    topk = _selection_stubs(monkeypatch, rows)
     z = torch.zeros(rows, dtype=torch.int32)
     table = torch.zeros(64, 8, dtype=torch.int32)
     step = SimpleNamespace(
-        qsa=(torch.arange(rows, dtype=torch.int32), z.long(), z, z, z, z, table, _TPB, None, True),
+        qsa=(torch.arange(rows, dtype=torch.int32), z.long(), z, z, topk, z, table, _TPB, None, True),
         num_tokens=rows, stage=False, nvfp4_context=None, fp8_pages=None, live_cols=None,
         attn={"num_ctx_tokens": num_ctx, "predicted_tokens_per_seq": rpr},
     )  # fmt: skip
@@ -801,7 +802,7 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
     """The draft layer's step around its attention: projections, index branch and tail stubbed
     (packed q, k, v rows and the interleaved gate, as `_mtp_qkv` returns them). Returns the
     step's metadata (`contexts`: the context requests' row counts) and the draft binding."""
-    _selection_stubs(monkeypatch, rows)
+    topk = _selection_stubs(monkeypatch, rows)
     proj = _ids(rows, core.attn_in_width)
     qkv = _ids(rows, core.qkv_width)
     qg = _ids(rows, core.heads_q * 2 * _D).view(rows, core.heads_q, 2 * _D)
@@ -828,7 +829,7 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
         qsa_in_mtp_draft_loop=False, qsa_indexer_skip_topk=False,
         qsa_req_idx_per_token=torch.arange(rows, dtype=torch.int32),
         qsa_logical_positions=z.long(), qsa_block_table=torch.zeros(64, 8, dtype=torch.int32),
-        tokens_per_block=_TPB, qsa_topk_indices=z, qsa_visible_blocks=z, qsa_sequence_lengths=z,
+        tokens_per_block=_TPB, qsa_topk_indices=topk, qsa_visible_blocks=z, qsa_sequence_lengths=z,
         qsa_topk_row_starts=z,
     )  # fmt: skip
     draft = SimpleNamespace(kv=core._bound.pools.kv[0], index_cache=None, position_cache=None)
