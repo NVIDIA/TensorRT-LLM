@@ -573,10 +573,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         assert self.max_num_sequences is not None
         return manager._csa2_block_offsets_view(self.max_num_sequences)
 
-    def _decode_capacity(self) -> int:
+    def _graph_requests(self) -> int:
+        """Limit shared arenas to the largest configured decode graph."""
+        limit = getattr(self.kv_cache_manager, "max_cuda_graph_batch_size", None)
+        if limit is None or limit <= 0:
+            return self.max_num_requests
+        return min(self.max_num_requests, limit)
+
+    def _decode_capacity(self, *, graph_arena: bool = False) -> int:
         manager = getattr(self, "kv_cache_manager", None)
         width = 1 + (getattr(manager, "max_total_draft_tokens", 0) or 0)
-        return decode_capacity(self.max_num_requests, width, self.max_num_tokens)
+        requests = self._graph_requests() if graph_arena else self.max_num_requests
+        return decode_capacity(requests, width, self.max_num_tokens)
 
     def _graph_arena(self, name: str) -> dict | None:
         if self._csa2_share_graph and not self.num_contexts:
@@ -1228,7 +1236,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     shared_rows=shared_rows,
                     kv_input_mode=kv_input_mode,
                     arena=None if arena is None else arena.setdefault((key[1], key[3]), {}),
-                    max_rows=self._decode_capacity() if arena is not None else 0,
+                    max_rows=self._decode_capacity(graph_arena=True) if arena is not None else 0,
                 )
                 if workspace is None:
                     workspace = self._csa2_family_workspaces.pop(
@@ -1374,7 +1382,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 shape = (capacity, *dims)
                 if arena is None:
                     return torch.empty(shape, dtype=dtype, device=device)
-                size = source._decode_capacity() * math.prod(dims)
+                size = source._decode_capacity(graph_arena=True) * math.prod(dims)
                 return _arena_view(arena, (group, width, name), shape, size, dtype, device)
 
             entry = groups[key] = {
@@ -2036,11 +2044,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             return None
         name, _, owner = key.partition("/")
         if name in _GRAPH_PAGE_TABLES and owner.isdecimal():
-            capacity = self.max_num_requests * shape[1]
+            capacity = self._graph_requests() * shape[1]
         elif key in ("swa_reads", "swa_writes", "visible"):
-            capacity = shape[0] * self._decode_capacity() * math.prod(shape[2:])
+            capacity = shape[0] * self._decode_capacity(graph_arena=True) * math.prod(shape[2:])
         elif key in _GRAPH_VECTORS or (name in _GRAPH_OWNER_VECTORS and owner.isdecimal()):
-            capacity = self._decode_capacity() + 1
+            capacity = self._decode_capacity(graph_arena=True) + 1
         else:
             return None
         return _arena_view(arena, (key,), shape, capacity, dtype, self.kv_lens_cuda.device)

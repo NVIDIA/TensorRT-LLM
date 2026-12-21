@@ -526,9 +526,10 @@ tiles; eager shape eviction must preserve every graph-owned allocation.
 With block reuse off and `max_num_tokens <= 4096`, CSA2 eager and graph
 metadata can use the manager's SWA tables as `kv_cache_block_offsets` of
 shape `[local_layers, sequences, 1, blocks]` if all layers and rows fit.
-Decode buckets share page tables up to the request limit and token buffers,
-staging pools and scratch up to `_decode_capacity()` (the smaller of the
-token budget and the request limit times the verification width).
+The largest configured decode graph bounds shared page tables, up to the
+request limit. Without a graph limit, the request limit applies.
+Shared token buffers, staging pools and scratch use this bound times the
+verification width, capped by the token budget. Larger shapes use separate storage.
 Serialize access to the manager and prepare each bucket immediately before its own replay.
 
 Context workers seed the draft pages from captured target hidden states, and

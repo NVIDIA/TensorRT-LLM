@@ -62,7 +62,16 @@ requires_sm103 = pytest.mark.skipif(
 )
 
 
-def _manager(attention_dp, disaggregated, scratch, block=BLOCK, *, draft_stages=0, swa_limit=None):
+def _manager(
+    attention_dp,
+    disaggregated,
+    scratch,
+    block=BLOCK,
+    *,
+    draft_stages=0,
+    swa_limit=None,
+    max_cuda_graph_batch_size=None,
+):
     spec_config = DSparkDecodingConfig(max_draft_len=DRAFT_LEN)
     if draft_stages:
         spec_config.__dict__["draft_is_embedded_in_target"] = True
@@ -77,6 +86,7 @@ def _manager(attention_dp, disaggregated, scratch, block=BLOCK, *, draft_stages=
         CacheType.SELFKONLY,
         num_layers=4,
         context_swa_layer_limit=swa_limit,
+        max_cuda_graph_batch_size=max_cuda_graph_batch_size,
         tokens_per_block=block,
         max_seq_len=4096,
         max_batch_size=MAX_BATCH,
@@ -858,12 +868,14 @@ def test_decode_buckets_share_arenas_and_replay_exactly() -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import _GRAPH_BUF_ARENA
     from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 
-    manager = _manager(False, False, False)
+    manager = _manager(False, False, False, max_cuda_graph_batch_size=2)
     try:
         short = _admit(manager, 1, BLOCK + 8)
         long = _admit(manager, 2, 7 * BLOCK + 8)
         _generation_batch(manager, [short, long])
         base = _metadata(manager)
+        assert base._decode_capacity() == MAX_BATCH * (DRAFT_LEN + 1)
+        assert _metadata(manager, 32)._decode_capacity() == 32
         graphs = {n: _Graph(base, n) for n in (1, 2)}
         reference = _metadata(manager, 4097)
         assert reference.kv_cache_block_offsets.shape[2] == 2
@@ -884,7 +896,13 @@ def test_decode_buckets_share_arenas_and_replay_exactly() -> None:
             tile = meta.get_query_tile_metadata(q[: n * (DRAFT_LEN + 1)], 128)
             scratch, compact = tile._stage_scratch(meta, (1, 1, 0), tile.num_tokens)
             assert compact and not tile._stage_scratch(meta, (1, 1, 0), tile.num_tokens)[1]
-            capacity = MAX_BATCH * (DRAFT_LEN + 1)
+            capacity = 2 * (DRAFT_LEN + 1)
+            pages = meta.csa2_global_page_tables[1]
+            assert pages.untyped_storage().nbytes() == 2 * pages.shape[1] * pages.element_size()
+            reads = meta.csa2_swa_indices[0]
+            assert reads.untyped_storage().nbytes() == 4 * capacity * 128 * reads.element_size()
+            positions = meta.csa2_positions
+            assert positions.untyped_storage().nbytes() <= (capacity + 1) * positions.element_size()
             assert tile.swa_pool.untyped_storage().nbytes() <= capacity * 128 * 512 * 2
             assert scratch["tags"].untyped_storage().nbytes() <= capacity * tile.num_sparse_topk * 4
             other, _ = tile._stage_scratch(meta, (3, 3, 0), tile.num_tokens)
@@ -1019,27 +1037,32 @@ def test_decode_replays_staged_main_rows(layout: str) -> None:
             parts.append((tile, args))
         assert len({tile.swa_pool.data_ptr() for tile, _ in parts}) == (2 if split else 1)
 
-        def stage(tiles: list[tuple[CSA2TrtllmMetadata, CSA2BackendForwardArgs]]) -> torch.Tensor:
+        def stage(
+            tiles: list[tuple[CSA2TrtllmMetadata, CSA2BackendForwardArgs]],
+        ) -> list[torch.Tensor]:
             for tile, args in tiles:
                 tile.stage_selected(args, bank=bank)
             # Stage the first tile again as a REUSE layer.
             tile, args = tiles[0]
             tile.stage_selected(args, bank=bank)
-            return tile.extra_pool[:, 0].float()
+            return [part.extra_pool[:, 0].float() for part, _ in tiles]
 
         captures = []
         for i, tiles in enumerate([parts] if split else [[part] for part in parts]):
             expected = stage(tiles)
-            assert torch.equal(expected, rows[i].expand_as(expected))
+            for j, staged in enumerate(expected):
+                assert torch.equal(staged, rows[i + j].expand_as(staged))
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 output = stage(tiles)
-            captures.append((graph, output, expected, tiles[0][0].extra_pool))
-        for graph, output, expected, pool in captures * 2:
-            # The smaller FP8 tile does not overwrite the larger tile's MAIN rows.
-            pool[:, 0].view(torch.uint8).zero_()
+            captures.append((graph, output, expected, tiles))
+        for graph, output, expected, tiles in captures * 2:
+            # Clear every destination so warmup cannot mask a missing write.
+            for tile, _ in tiles:
+                tile.extra_pool[:, 0].view(torch.uint8).zero_()
             graph.replay()
-            assert torch.equal(output, expected)
+            for actual, reference in zip(output, expected, strict=True):
+                assert torch.equal(actual, reference)
     finally:
         manager.shutdown()
 
