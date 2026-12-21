@@ -2071,7 +2071,11 @@ class BaseLLM:
                 sampling_params = copy.copy(sampling_params)
                 sampling_params.logits_processor = None
                 candidates = sampling_params.best_of or 1
-                if candidates > sampling_params.n and sampling_params.logprobs is None:
+                budget_limit = budget.thinking_token_budget
+                if (isinstance(budget_limit, int)
+                        and not isinstance(budget_limit, bool)
+                        and budget_limit >= 0 and candidates > sampling_params.n
+                        and sampling_params.logprobs is None):
                     sampling_params.logprobs = 0
                     sampling_params.logprobs_simple_format = True
 

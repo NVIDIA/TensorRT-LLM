@@ -802,21 +802,21 @@ class GenerationExecutorProxy(GenerationExecutor):
             # still-running dispatch thread (such as an attached frontend)
             # cannot observe _frontend_postproc_pool is None while a request
             # remains mapped and bypass pool terminal ownership.
-            thinking_lock = getattr(self, "_thinking_lock", None)
-            if thinking_lock is not None:
-                with thinking_lock:
-                    pending = _unique_results(self._results.values())
-                    self._results.clear()
-                    self._thinking_requests.clear()
-            else:
-                pending = _unique_results(self._results.values())
-                self._results.clear()
-                if hasattr(self, "_thinking_requests"):
-                    self._thinking_requests.clear()
-            self._fail_results_once(pending,
-                                    error,
-                                    use_postproc_pool=True,
-                                    postproc_pool=pool)
+            results_map = getattr(self, "_results", None)
+            if results_map is not None:
+                thinking_lock = getattr(self, "_thinking_lock", None)
+                with (thinking_lock if thinking_lock is not None else
+                      contextlib.nullcontext()):
+                    pending = _unique_results(results_map.values())
+                    results_map.clear()
+                    thinking_requests = getattr(self, "_thinking_requests",
+                                                None)
+                    if thinking_requests is not None:
+                        thinking_requests.clear()
+                self._fail_results_once(pending,
+                                        error,
+                                        use_postproc_pool=True,
+                                        postproc_pool=pool)
             self._frontend_postproc_pool = None
         if self._proto_admin_client is not None:
             self._proto_admin_client.close()
@@ -1305,7 +1305,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         if not getattr(self, "_thinking_requests", None):
             sent = self._send_request(CancellingRequest(request_id))
         else:
-            with self._thinking_lock:
+            thinking_lock = getattr(self, "_thinking_lock", None)
+            with (thinking_lock
+                  if thinking_lock is not None else contextlib.nullcontext()):
                 thinking = self._thinking_requests.get(request_id)
                 if thinking is None:
                     sent = self._send_request(CancellingRequest(request_id))
@@ -2772,7 +2774,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                 wire_sp = wire_request.sampling_params = copy(sp)
                 wire_sp.logits_processor = remaining_processors or None
                 wire_requests = [wire_request]
-                if processor.thinking_token_budget >= 0:
+                budget_limit = processor.thinking_token_budget
+                if (isinstance(budget_limit, int)
+                        and not isinstance(budget_limit, bool)
+                        and budget_limit >= 0):
                     from .zmq_wire import ProxyThinkingBudget
                     ProxyThinkingBudget.validate_request(request)
                     effective_max_tokens = sp.max_tokens
@@ -3829,15 +3834,21 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             # terminal reply did not arrive before the pool closed.
             error = EngineDeadError(RuntimeError("Attached frontend shut down"))
             self._close_frontend_services(error)
-            if hasattr(self, "_thinking_lock"):
-                with self._thinking_lock:
-                    pending = _unique_results(self._results.values())
-                    self._results.clear()
+            results_map = getattr(self, "_results", None)
+            if results_map is not None:
+                thinking_lock = getattr(self, "_thinking_lock", None)
+                with (thinking_lock if thinking_lock is not None else
+                      contextlib.nullcontext()):
+                    pending = _unique_results(results_map.values())
+                    results_map.clear()
                     thinking_requests = getattr(self, "_thinking_requests",
                                                 None)
                     if thinking_requests is not None:
                         thinking_requests.clear()
-                self._fail_results_once(pending, error, use_postproc_pool=False)
+                if pending:
+                    self._fail_results_once(pending,
+                                            error,
+                                            use_postproc_pool=False)
         # Send the cancels queued by pre_shutdown before the lane goes idle.
         close_err: Optional[BaseException] = None
         try:

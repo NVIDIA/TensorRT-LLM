@@ -101,7 +101,9 @@ def _encode_metadata_value(value: object) -> object:
 
 
 def _decode_metadata_object(row: dict) -> object:
-    kind = row.get(_METADATA_TYPE)
+    if _METADATA_TYPE not in row:
+        return row
+    kind = row[_METADATA_TYPE]
     if kind == "bytes":
         value = row.get("value")
         if not isinstance(value, str):
@@ -149,7 +151,7 @@ def _decode_metadata_object(row: dict) -> object:
             if member is not None and member.value == ref.value:
                 return member
         return ref
-    return row
+    raise ValueError(f"Unknown tagged metadata type: {kind!r}")
 
 
 def decode_runtime_metadata(payload: bytes) -> dict | None:

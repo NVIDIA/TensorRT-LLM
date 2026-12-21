@@ -488,6 +488,15 @@ def test_one_model_speculation_accepts_client_budget_but_rejects_whisper_callbac
     with pytest.raises(RequestError, match="logprobs"):
         BaseLLM._check_one_model_speculative_sampling(unsupported_llm, best_of_sampling)
 
+    for disabled_budget in (-1, None, True):
+        non_active_budget = ThinkingBudgetLogitsProcessor(1, [28], [30, 31])
+        non_active_budget.thinking_token_budget = cast(Any, disabled_budget)
+        non_active_best_of = SamplingParams(
+            n=1, best_of=3, top_k=8, logits_processor=non_active_budget
+        )
+        BaseLLM._check_one_model_speculative_sampling(unsupported_llm, non_active_best_of)
+        assert non_active_best_of.logprobs is None and not non_active_best_of.logprobs_simple_format
+
     sampling._begin_suppress_token_ids = (7,)
     with pytest.raises(RequestError, match="logits_processor"):
         BaseLLM._check_one_model_speculative_sampling(llm, sampling)
@@ -1085,6 +1094,8 @@ def test_whisper_processor_bounds_tracked_request_ids() -> None:
         b'{"bad": {"$trtllm_type": "mapping", "value": [[[], 1]]}}',
         b'{"bad": {"$trtllm_type": "tuple", "value": 123}}',
         b'{"bad": {"$trtllm_type": "enum", "module": "m", "qualname": "Q"}}',
+        b'{"bad": {"$trtllm_type": "unknown_future_tag", "value": 1}}',
+        b'{"bad": {"$trtllm_type": null, "value": 1}}',
     ],
 )
 def test_malformed_runtime_metadata_raises_value_error_and_returns_none(
@@ -2338,3 +2349,51 @@ def test_finish_pending_requests_fails_direct_fanout_once(
     assert isinstance(err2, ErrorResponse)
     assert err2.client_id == req2.id and err2.request_id == req2.id
     assert res2.queue.empty()
+
+
+def test_attached_shutdown_drains_results_without_thinking_lock(
+    proxy: GenerationExecutorProxy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert proxy._frontend_postproc_pool is None
+    proxy.rpc_client = None
+    proxy._worker_process_monitor = None
+    monkeypatch.setattr(proxy, "_close_request_sender", lambda: None)
+    monkeypatch.setattr(proxy, "_abandon_request_queue_if_sender_alive", lambda: False)
+    monkeypatch.setattr(proxy, "_reset_proxy_wire_state", lambda **kw: None)
+    monkeypatch.setattr(
+        proxy,
+        "pre_shutdown",
+        lambda: GenerationExecutorFrontendProxy.pre_shutdown(cast(Any, proxy)),
+    )
+
+    request = GenerationRequest(
+        [1, 28],
+        SamplingParams(
+            end_id=2,
+            n=2,
+            top_k=8,
+            logits_processor=ThinkingBudgetLogitsProcessor(2, [28], [30, 31]),
+        ),
+        streaming=False,
+    )
+    result = proxy.submit(request)
+    assert request.id is not None
+    candidate_ids = list(proxy._thinking_requests[request.id])
+    assert len(candidate_ids) == 2 and len(proxy._results) == 2
+    frames = _frames(proxy)
+    before_cancel_count = len(frames.frames)
+
+    del proxy._thinking_lock
+    assert not hasattr(proxy, "_thinking_lock")
+
+    GenerationExecutorFrontendProxy.shutdown(cast(Any, proxy))
+
+    assert proxy.doing_shutdown
+    cancels = _decode_cancels(frames, start=before_cancel_count)
+    assert sorted(cancel.id for cancel in cancels) == sorted(candidate_ids)
+    assert not proxy._results and not proxy._thinking_requests
+    err = result.queue.get_nowait()
+    assert isinstance(err, EngineDeadError)
+    assert "Attached frontend shut down" in str(err)
+    assert result.queue.empty()
