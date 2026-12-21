@@ -21,7 +21,6 @@ module-scope import here would close a cycle.
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
@@ -34,9 +33,6 @@ from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
-    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (
-        DenseDecodeWorkspaceLayout,
-    )
     from tensorrt_llm._torch.attention.backends.trtllm import (
         TrtllmAttention,
         TrtllmAttentionMetadata,
@@ -68,9 +64,6 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
-        # Where this layer's trtllm-gen scratch sits inside the shared
-        # attention workspace, settled by prepare_workspace each step.
-        self._dense_layout: Optional[DenseDecodeWorkspaceLayout] = None
         # An optional stand-in for minimax_m3_sparse_attn_decode on a sparse
         # layer, set by a model that carries its own build of that kernel. It
         # takes the same arguments, must write the same output, and returns
@@ -99,62 +92,6 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
         # phase-less query asks for the whole step, which neither can serve
         # alone: a mixed step belongs to the two together through CombinedFmha.
         return phase is FmhaPhase.GENERATION
-
-    def prepare_workspace(
-        self,
-        q: torch.Tensor,
-        k: Optional[torch.Tensor],
-        v: Optional[torch.Tensor],
-        metadata: "TrtllmAttentionMetadata",
-        forward_args: "AttentionForwardArgs",
-        workspace: torch.Tensor,
-    ) -> None:
-        if forward_args.sparse_runtime_params.sparse_attn_indices is not None:
-            # A sparse layer; the Triton kernel takes its split-K scratch from
-            # the arena itself, sized by the grid it just chose.
-            return
-        self._reserve_dense_workspace(q, metadata, workspace)
-
-    def _reserve_dense_workspace(
-        self,
-        q: torch.Tensor,
-        metadata: "TrtllmAttentionMetadata",
-        workspace: torch.Tensor,
-    ) -> None:
-        """Size the shared attention workspace for this layer's trtllm-gen scratch.
-
-        Taking the scratch from the workspace every FMHA library shares is what
-        puts it in a captured graph's memory pool. Growing that workspace
-        mid-capture would allocate behind the recorded kernels, so it is
-        refused.
-        """
-        from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (
-            dense_decode_workspace_layout,
-        )
-
-        # The manager has the pool: _validate_decode_kernel_support refused the
-        # run without it, so no phase would have reached here.
-        kv_pool, _ = metadata.kv_cache_manager.get_kv_subpage_pool(self.attn.layer_idx, "HND")
-        q_dtype = torch.float8_e4m3fn if kv_pool.dtype == torch.float8_e4m3fn else q.dtype
-        layout = dense_decode_workspace_layout(
-            q_dtype=q_dtype,
-            num_heads=self.attn.num_heads,
-            head_dim=self.attn.head_dim,
-            num_kv_heads=int(kv_pool.shape[1]),
-            max_num_requests=int(metadata.max_num_requests),
-            device=q.device,
-        )
-        current_bytes = workspace.numel() * workspace.element_size()
-        if current_bytes < layout.total_bytes:
-            if metadata.is_cuda_graph and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "The attention CUDA graph workspace holds "
-                    f"{current_bytes} bytes, fewer than the {layout.total_bytes} "
-                    "MiniMax-M3 dense decode needs. The scratch is sized by the "
-                    "head geometry alone, so this should not move."
-                )
-            workspace.resize_((math.ceil(layout.total_bytes / workspace.element_size()),))
-        self._dense_layout = layout
 
     def run_generation(self, params: FmhaParams) -> None:
         from .kernels.msa_utils import write_msa_phase_kv
@@ -273,15 +210,14 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
         block_table: torch.Tensor,
         seq_lens: torch.Tensor,
     ) -> None:
-        """Attend the full page table on trtllm-gen, for a dense M3 layer.
+        """Attend the full page table on the native trtllm-gen library, for a dense M3 layer.
 
-        This is the kernel FlashInferTrtllmGenFmha runs, called directly rather
-        than through that library, which cannot address M3's pool. See the
-        trtllm_gen_dense_decode module docstring for why.
+        A prepared-query call on the step's metadata over M3's own sub-page
+        table, because the layer's pool mapping cannot address M3's pool. See
+        the trtllm_gen_dense_decode module docstring for why.
         """
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.trtllm_gen_dense_decode import (
             minimax_m3_trtllm_gen_dense_decode,
-            split_dense_decode_workspace,
         )
 
         attn = params.attn
@@ -289,20 +225,14 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
         head_dim = attn.head_dim
         num_tokens = params.num_tokens
         row_first = params.seq_offset
-        # The sub-page block table prepare() staged, if it could; the kernel
+        # The sub-page block table prepare() staged, if it could; the call
         # expands its own when the factor does not match this layer's.
         staged_table, staged_factor = metadata.msa_subpage_rows(
             row_first, row_first + metadata.num_generations
         )
-        if self._dense_layout is None:
-            raise RuntimeError(
-                "MiniMax-M3 dense decode ran before prepare_workspace sized its "
-                "scratch out of the shared attention workspace."
-            )
-        workspace, counters = split_dense_decode_workspace(params.workspace, self._dense_layout)
         minimax_m3_trtllm_gen_dense_decode(
             params.query_input.view(num_tokens, attn.num_heads, head_dim),
-            metadata.kv_cache_manager,
+            metadata,
             attn.layer_idx,
             block_table,
             seq_lens,
@@ -312,11 +242,11 @@ class M31MsaDecodeFmha(_StockMsaDecodeFmha):
             max_seq_len=dense_decode_max_seq_len(
                 attn, int(metadata.msa_max_kv_len), int(seq_lens.shape[0])
             ),
-            max_num_requests=int(metadata.max_num_requests),
+            # The attention workspace every FMHA library shares, which puts the
+            # native op's scratch in a captured graph's memory pool.
+            workspace=params.workspace,
             staged_subpage_table=staged_table,
             staged_subpages_per_slot=staged_factor,
-            workspace=workspace,
-            counters=counters,
         )
 
 

@@ -100,9 +100,19 @@ def _hd_fragment(hdt, stage_row, j, s, t):
     )
 
 
-def _stage_rotation(hdt, had_p, c, j0, row0, fac):
+def _stage_rotation(hdt, had_p, c, j0, row0, fac, in_place=False):
     """Store Hd[c][j0 .. j0 + 7] * fac in the Hd^T stage (row j - row0 holds output channel j). Because Hd entries
-    are exact +-1.0 in BF16 and fac is a positive BF16 bit pattern in the low 16 bits, combining sign bits is exact."""
+    are exact +-1.0 in BF16 and fac is a positive BF16 bit pattern in the low 16 bits, combining sign bits is exact.
+
+    * in_place: the stage holds these entries already (only their magnitudes differ). The sign bits come from the
+      stage, not from had_p.
+    """
+    if in_place:
+        for e in range(8):
+            slot = _hd_slot(hdt, j0 + e - row0, c, j0 + e)
+            hv = Uint32(cute.arch.load(slot, Uint16))
+            cute.arch.store(slot, ((hv & Uint32(0x8000)) | fac).to(Uint16))
+        return
     w = load_invariant(Uint32, had_p + Int64(c * 128 + j0) * 2, 4)
     fac_pair = fac | (fac << Uint32(16))
     for i in range(4):
@@ -246,6 +256,25 @@ def _rows_base(qk, pitches, head_groups, side, bb, hh, rg, S, t):
     )
 
 
+def _side_len(lens, b, side, seqs):
+    """Return the valid tokens of q (side 0) or k (side 1) of batch element b; seqs: (SQ, SK)."""
+    if cutlass.const_expr(lens is None):
+        return of_side(Int32, seqs, side)
+    if cutlass.const_expr(lens.seq is not None):
+        return valid_len(lens.seq, b, of_side(Int32, seqs, side))
+    return Int32(
+        cutlass.select_(
+            side != 0, valid_len(lens.keys, b, seqs[1]), valid_len(lens.queries, b, seqs[0])
+        )
+    )
+
+
+def _item_len(item, T, TK, BH, H, B, lens, seqs):
+    """Return the valid tokens of the side and batch element of an item; past the last item, of batch element B - 1."""
+    _, _, side, _, bb, _ = _item_coords(item, T, TK, BH, H)
+    return _side_len(lens, cutlass.min(bb, B - 1), side, seqs)
+
+
 def _load_rows(afn, base, rstride, rg, nv, live=None):
     """A fragments of rows rg, rg + 8 into afn[4a + 0/1], afn[4a + 2/3] (channels 16a + 4t + 0..3); zero from row nv."""
 
@@ -351,7 +380,7 @@ def qk_kernel(
     TK: Int32,
     nitems: Int32,
     ncta: Int32,
-    lens_p,
+    lens,
     *,
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
@@ -367,6 +396,7 @@ def qk_kernel(
     * head_groups: the Q heads per head of k (chain.make_host): the k tile of head h reads head h // head_groups.
     * hot_score: None, or the addresses of the hot tile's Q mean rows and key scores. The pass then writes the key
       scores in place of k_score_kernel.
+    * lens: None, or the valid lengths (constants.Lens).
     """
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
@@ -434,11 +464,17 @@ def qk_kernel(
     afn = cute.make_rmem_tensor((32,), Uint32)
     if cutlass.const_expr(qk_smoothing):
         fac = Uint32(0x3F80)
+    # with lengths: the valid tokens of the item (held) and of the next item (nlen), loaded one item ahead
+    held = Int32(0)
+    nlen = Int32(0)
 
     if item_lo < item_hi:
         _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, TK, BH, H)
         rg0 = tile0 * 128 + warp * 16 + g
-        nv0 = valid_len(lens_p, bb0, of_side(Int32, seqs, side0))
+        nv0 = _side_len(lens, bb0, side0, seqs)
+        if cutlass.const_expr(lens is not None):
+            held = nv0
+            nlen = _item_len(item_lo + 1, T, TK, BH, H, B, lens, seqs)
         _load_rows(
             afn,
             _rows_base(
@@ -466,7 +502,11 @@ def qk_kernel(
         _, ntile, nside, _, nbb, nhh = _item_coords(nitem, T, TK, BH, H)
         nrg = ntile * 128 + warp * 16 + g
         nok = Int32(nitem < item_hi)
-        nvn = valid_len(lens_p, cutlass.min(nbb, B - 1), of_side(Int32, seqs, nside))
+        if cutlass.const_expr(lens is None):
+            nvn = of_side(Int32, seqs, nside)
+        else:
+            nvn = nlen
+            nlen = _item_len(item + 2, T, TK, BH, H, B, lens, seqs)
         _load_rows(
             afn,
             _rows_base(
@@ -497,7 +537,7 @@ def qk_kernel(
                 if (t < 2) & (key < SK):
                     row = Int64(bb * (H // head_groups) + hh // head_groups) * Int64(SK)
                     cute.arch.store(gptr(Float32, hot_score[1] + (row + Int64(key)) * 4), best)
-        live = cutlass.const_expr(lens_p is None) or tile * 128 < valid_len(lens_p, bb, seq)
+        live = cutlass.const_expr(lens is None) or tile * 128 < held
         if live:
             if bhs != cur:
                 cute.arch.sync_threads()
@@ -537,7 +577,7 @@ def qk_kernel(
                             idx = it * QK_THREADS + tid
                             c = idx >> 4
                             fc = Uint32(load_invariant(Uint16, factors + Int64(c) * 2))
-                            _stage_rotation(hdt, had_p, c, (idx & 15) * 8, 0, fc)
+                            _stage_rotation(hdt, had_p, c, (idx & 15) * 8, 0, fc, in_place=True)
                     if tid < 128:
                         cv = load_invariant(Float32, rec + Int64(TRANSFORM_CENTER + tid * 4))
                         cute.arch.store(
@@ -551,8 +591,8 @@ def qk_kernel(
             pre = Float32(cutlass.select_(side != 0, Float32(1.0), Float32(QPRE)))
             tok0 = tile * 128 + warp * 16
             if cutlass.const_expr(qk_smoothing):
-                held = valid_len(lens_p, bb, seq)
-                on_row = [tok0 + g + 8 * hh < held for hh in range(2)]
+                valid = seq if cutlass.const_expr(lens is None) else held
+                on_row = [tok0 + g + 8 * hh < valid for hh in range(2)]
             # the projections (module docstring), 4 accumulators per 8 directions: the body and the residual on the
             # directions both terms have, and the wider term's further directions, from their rows of the stage
             pb = cute.make_rmem_tensor((COMP_CHANNELS // 2,), Float32)
@@ -692,6 +732,8 @@ def qk_kernel(
                     gptr(Uint32, pbase + Int64(tid) * 16, 16),
                     (Uint32(0), Uint32(0), Uint32(0), Uint32(0)),
                 )
+        if cutlass.const_expr(lens is not None):
+            held = nvn
     for i in cutlass.range_constexpr(6):
         mv = warp_max(gm[i])
         if lane == 0:

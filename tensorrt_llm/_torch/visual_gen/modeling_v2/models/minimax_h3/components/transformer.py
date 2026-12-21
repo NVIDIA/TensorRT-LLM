@@ -17,6 +17,7 @@
 
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Optional
@@ -1230,11 +1231,17 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
+        stack_cache: Callable[[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]], torch.Tensor]
+        | None = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Predict packed velocities using native conditioning and normalized attention time.
 
         ``conditioning_timesteps`` is the unique H3 time table for AdaLN;
         ``timestep`` is descending noise in [0, 1] for attention/graph scheduling.
+        ``stack_cache`` takes the local padded ``[batch, sequence, hidden]`` rows
+        and the callable for the block stack before final normalization. It
+        returns rows of the same shape and dtype. The stack callable preserves
+        its input so SeaCache can compute the residual against it.
         """
         del attention_kwargs
         if position_ids is None:
@@ -1412,63 +1419,97 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
         if self._takes_token_tags:
             attention_inputs["token_tags"] = padded_token_tags
-        can_defer = (
-            packed_hidden_states.dtype == torch.bfloat16
-            and packed_hidden_states.is_cuda
-            and len(self.transformer_blocks) >= 2
-            and all(_supports_xblk_adaln(block) for block in self.transformer_blocks)
-        )
-        pending_ff: Optional[torch.Tensor] = None
-        pending_gate: Optional[torch.Tensor] = None
-        block_mods: tuple[Optional[torch.Tensor], ...] = (
-            precomputed_adaln.block_mods
-            if precomputed_adaln is not None
-            else (None,) * len(self.transformer_blocks)
-        )
-        for block, block_mod in zip(self.transformer_blocks, block_mods, strict=True):
-            block_kwargs = dict(valid_seq_len=valid_seq_len, **attention_inputs)
-            if block_mod is not None:
-                block_kwargs["precomputed_mod"] = block_mod
-            if can_defer:
-                packed_hidden_states, pending_ff, pending_gate = block(
-                    packed_hidden_states,
+
+        computed_output: torch.Tensor | None = None
+        norm_out_mod = precomputed_adaln.norm_out_mod if precomputed_adaln is not None else None
+
+        def run_stack(stack_rows: torch.Tensor) -> torch.Tensor:
+            nonlocal computed_output
+            can_defer = (
+                stack_rows.dtype == torch.bfloat16
+                and stack_rows.is_cuda
+                and len(self.transformer_blocks) >= 2
+                and all(_supports_xblk_adaln(block) for block in self.transformer_blocks)
+            )
+            pending_ff: Optional[torch.Tensor] = None
+            pending_gate: Optional[torch.Tensor] = None
+            block_mods: tuple[Optional[torch.Tensor], ...] = (
+                precomputed_adaln.block_mods
+                if precomputed_adaln is not None
+                else (None,) * len(self.transformer_blocks)
+            )
+            for block, block_mod in zip(self.transformer_blocks, block_mods, strict=True):
+                block_kwargs = dict(valid_seq_len=valid_seq_len, **attention_inputs)
+                if block_mod is not None:
+                    block_kwargs["precomputed_mod"] = block_mod
+                if can_defer:
+                    stack_rows, pending_ff, pending_gate = block(
+                        stack_rows,
+                        temb,
+                        adaln_indices,
+                        rotary_emb,
+                        key_padding_mask,
+                        timestep,
+                        prev_ff_output=pending_ff,
+                        prev_gate_mlp=pending_gate,
+                        defer_mlp_residual=True,
+                        **block_kwargs,
+                    )
+                else:
+                    stack_rows = block(
+                        stack_rows,
+                        temb,
+                        adaln_indices,
+                        rotary_emb,
+                        key_padding_mask,
+                        timestep,
+                        **block_kwargs,
+                    )
+
+            if pending_ff is not None:
+                output = self.norm_out(
+                    stack_rows,
                     temb,
-                    adaln_indices,
-                    rotary_emb,
-                    key_padding_mask,
-                    timestep,
-                    prev_ff_output=pending_ff,
-                    prev_gate_mlp=pending_gate,
-                    defer_mlp_residual=True,
-                    **block_kwargs,
+                    timestep_indices_for_norm,
+                    precomputed_mod=norm_out_mod,
+                    prev_residual_add=(pending_ff, pending_gate, adaln_indices),
                 )
             else:
-                packed_hidden_states = block(
+                output = self.norm_out(
+                    stack_rows,
+                    temb,
+                    timestep_indices_for_norm,
+                    precomputed_mod=norm_out_mod,
+                )
+            if stack_cache is None:
+                return output
+            # Keep the fused result on computed steps. Cache the rows before normalization.
+            computed_output = output
+            if pending_ff is not None:
+                assert pending_gate is not None
+                return torch.addcmul(
+                    stack_rows, pending_gate.index_select(0, adaln_indices), pending_ff
+                )
+            return stack_rows
+
+        if stack_cache is None:
+            # Transfer ownership so the caller does not retain the packed input
+            # (or its full backing storage on a shard) beyond the first block.
+            stack_input = [packed_hidden_states]
+            del packed_hidden_states
+            packed_hidden_states = run_stack(stack_input.pop())
+        else:
+            packed_hidden_states = stack_cache(packed_hidden_states, run_stack)
+            if computed_output is not None:
+                packed_hidden_states = computed_output
+                del computed_output
+            else:
+                packed_hidden_states = self.norm_out(
                     packed_hidden_states,
                     temb,
-                    adaln_indices,
-                    rotary_emb,
-                    key_padding_mask,
-                    timestep,
-                    **block_kwargs,
+                    timestep_indices_for_norm,
+                    precomputed_mod=norm_out_mod,
                 )
-
-        norm_out_mod = precomputed_adaln.norm_out_mod if precomputed_adaln is not None else None
-        if pending_ff is not None:
-            packed_hidden_states = self.norm_out(
-                packed_hidden_states,
-                temb,
-                timestep_indices_for_norm,
-                precomputed_mod=norm_out_mod,
-                prev_residual_add=(pending_ff, pending_gate, adaln_indices),
-            )
-        else:
-            packed_hidden_states = self.norm_out(
-                packed_hidden_states,
-                temb,
-                timestep_indices_for_norm,
-                precomputed_mod=norm_out_mod,
-            )
         unembed_local = rank_local and can_unembed_local_rows(self)
         if not unembed_local:
             packed_hidden_states = self.sharder.gather(

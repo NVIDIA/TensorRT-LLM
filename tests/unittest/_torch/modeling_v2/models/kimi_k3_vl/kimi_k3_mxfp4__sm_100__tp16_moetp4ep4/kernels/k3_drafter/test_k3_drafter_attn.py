@@ -19,7 +19,7 @@ HND pages of 64.
 The splits R x T (R T <= 8, and R x 8 and R x 7 for R <= 8) with mixed per-request context lengths (blocks crossing a
 page, a 128-row tile and the cluster's 16-tile round, no context, several tiles per CTA), page tables as strided row
 views and as dense rows, against an fp32 reference and the model's production path (flashinfer append_paged_kv_cache
-+ trtllm-gen batch_context_with_kv_cache, non-causal), plus: no NaN (the pool's unused rows are NaN), the pool left
++ non-causal trtllm-gen folded decode), plus: no NaN (the pool's unused rows are NaN), the pool left
 untouched, reruns bit-identical, requests isolated (a change in one request's context or block changes only its
 rows), CUDA-graph replays with rewritten inputs.
 
@@ -139,22 +139,34 @@ class Case:
 
 
 def production(case: Case) -> torch.Tensor:
-    """The model's DFlash TRTLLM path for a non-causal layer (modeling_dflash): append the blocks' K / V into the pool
-    (a copy, NaN rows zeroed: the context kernel reads the last page's rows past L), then the batched context kernel."""
-    from tensorrt_llm._torch.speculative.dflash_attention import get_dflash_trtllm_gen_ops
+    """Append the block's K/V to a copy of the pool and run DFlash non-causal folded decode."""
+    from tensorrt_llm._torch.speculative.dflash_attention import (
+        get_dflash_folded_decode_chunk_size,
+        get_dflash_trtllm_gen_ops,
+    )
 
     ops = get_dflash_trtllm_gen_ops()
     h, kv, b, t = case.heads, case.kv, case.r, case.t
     pool = torch.nan_to_num(case.pool.clone(), nan=0.0)
     table = case.table.contiguous()
     seq_after = case.ctx_len + t
-    ws = ops.get_workspace_size(dtype=torch.bfloat16, num_tokens=b * t, num_gen_tokens=b * t, num_heads=h,
-                                num_kv_heads=kv, head_size=D, max_num_requests=b, rotary_embedding_dim=0,
-                                fp8_context_fmha=False)  # fmt: skip
+    # Each launch folds a chunk of query tokens into the heads of one query per request.
+    folded_heads = h * get_dflash_folded_decode_chunk_size(t, h, kv)
+    ws = ops.get_workspace_size(
+        dtype=torch.bfloat16,
+        num_tokens=b,
+        num_gen_tokens=b,
+        num_heads=folded_heads,
+        num_kv_heads=kv,
+        head_size=D,
+        max_num_requests=b,
+        rotary_embedding_dim=0,
+        fp8_context_fmha=False,
+    )
     workspace = torch.empty(ws, dtype=torch.uint8, device="cuda")
-    sm = torch.cuda.get_device_properties(0).multi_processor_count
+    sm = torch.cuda.get_device_properties(case.qkv.device).multi_processor_count
     counters = torch.zeros(
-        ops.get_multi_ctas_kv_counter_size(h, b, sm), dtype=torch.uint8, device="cuda"
+        ops.get_multi_ctas_kv_counter_size(folded_heads, b, sm), dtype=torch.uint8, device="cuda"
     )
     qkv = case.qkv
     ops.append_paged_kv_cache(

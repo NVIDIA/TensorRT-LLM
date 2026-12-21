@@ -61,7 +61,7 @@ from ...common.dsl import BarrierRedux, barrier_cta_red, barrier_cta_sync
 from ...common.mem import load_invariant, mbar_wait, sptr
 from ...common.state import State
 from ..ptx.fp8pv import atom_add_shared_u32_lane0, lane_zero, packed_pv_needed, stage_next
-from ..valid_len import valid_len
+from ..valid_len import live_rows, query_len, valid_len
 from .epilogue import inv_row_sums, store_partials, store_rows, store_zero_rows
 from .layout import (
     BAR_OFF,
@@ -545,10 +545,10 @@ def run_phases(st, ops, rng, SQ, SK, H):
 
 @cute.jit
 def run_unit(
-    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, with_lens: cutlass.Constexpr
+    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, rows_bounded: cutlass.Constexpr
 ):
-    """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (those from the
-    length on as zeros) or the FP32 partials of piece `slot` for the merge."""
+    """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (with
+    rows_bounded, those from the length on as zeros) or the FP32 partials of piece `slot` for the merge."""
     anc0, anc1, l0, l1, _ = run_phases(st, ops, rng, SQ, SK, H)
     if whole:
         # row sums over the quad; o = O * v8_scale / l, staged through stages 0 and 1 as bf16 rows
@@ -570,7 +570,7 @@ def run_unit(
             st.hh,
             SQ,
             H,
-            valid_keys(st) if with_lens else None,
+            valid_keys(st) if rows_bounded else None,
         )
     else:
         store_partials(part_ptr, slot, st.tidx, st.O, anc0, anc1, l0, l1)
@@ -587,8 +587,10 @@ def unit_body(
     * With lengths the key tiles of the batch element end with the one that holds its last valid key: a piece
       without a tile among them leaves an anchor of -inf and zeros; without a valid query row a whole unit stores
       zeros without the phases and a piece returns (the merge stores zeros).
+    * With seq lengths the valid keys also bound the query rows; otherwise query_len and live_rows give them.
     """
     with_lens = lens_ptr is not None
+    rows_bounded = with_lens and lens_ptr.queries is not None
     nQ = (SQ + QT - 1) // QT
     nT = (SK + KT - 1) // KT
     tidx = Int32(cute.arch.thread_idx()[0])
@@ -598,10 +600,13 @@ def unit_body(
     # a whole unit counts as the only piece of one
     piece = Int32(cutlass.select_(whole, Int32(0), (bid - n_full) % split))
     parts = Int32(cutlass.select_(whole, Int32(1), split))
-    nv = valid_len(lens_ptr.toint() if with_lens else None, st.bb, SK)
-    if cutlass.const_expr(with_lens):
+    # nv: the valid keys; nq: the valid query rows
+    lens = lens_ptr.map(lambda p: p.toint()) if with_lens else None
+    nv = valid_len(lens.keys if with_lens else None, st.bb, SK)
+    nq = live_rows(lens, query_len(lens, st.bb, SQ, nv), nv) if with_lens else nv
+    if cutlass.const_expr(rows_bounded):
         if st.tidx == 0:
-            cute.arch.store(sptr(Int32, st.smem + LEN_OFF), nv)
+            cute.arch.store(sptr(Int32, st.smem + LEN_OFF), nq)
     # the range: the tiles of this CTA up to the last valid one
     r0 = piece * nT // parts
     kv = (nv + KT - 1) // KT
@@ -612,9 +617,11 @@ def unit_body(
     if cutlass.const_expr(not with_lens):
         run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, False)
     else:
-        if st.qt * QT < nv:
+        if st.qt * QT < nq:
             if r0 < kv:
-                run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, True)
+                run_unit(
+                    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, rows_bounded
+                )
             else:
                 zero = cute.make_rmem_tensor(cute.make_layout(64), Float32)
                 zero.fill(0.0)
@@ -659,7 +666,7 @@ def attn_kernel(
     * SQ, SK, H: the sequence lengths of q and of k and v and the heads of the call; the pieces: split per unit, of
       the units from n_full on (launch.split_plan); part_ptr: their partials.
     * ss_ptr, vs_ptr: the score scale and v8_scale; flags_ptr: the per-tile flags of the V pass.
-    * lens_ptr: None, or the valid prefix lengths, which the body then reads.
+    * lens_ptr: None, or the valid lengths (constants.Lens), which the body then reads.
     * rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel
       is traced otherwise).
     """

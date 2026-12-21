@@ -68,6 +68,7 @@ from ...constants import (
     HEAD_DIM,
     KEY_TILE,
     TRANSFORM_BYTES,
+    Lens,
     key_tiles,
     qk_channels,
     qk_row_bytes,
@@ -103,7 +104,7 @@ def _launch_chain(
     pitches: tuple,
     grids: tuple,
     gram_weight: Float32,
-    lens: Int64,
+    lens,
     records: Int64,
     k_mean: Int64,
     rotation_t: Int64,
@@ -325,7 +326,7 @@ def _make_host(config: tuple) -> Callable:
         gram_weight: Float32,
         rows_k: Int64,
         ut_k: Int64,
-        lens: Int64,
+        lens,
         records: Int64,
         k_mean: Int64,
         rotation_t: Int64,
@@ -420,7 +421,7 @@ def run(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
 ) -> None:
@@ -429,7 +430,7 @@ def run(
     * q is [B, SQ, H, 128]; k and v are [B, SK, H / head_groups, 128] (head_groups: _make_host).
     * Operands: see layout. score_scale is the multiplier of the raw scores in log2 units, a power of two of at
       least 2^MIN_SCORE_LOG2 (softmax.py); v8 and v_mean (row j: the mean of block j) are over v8_scale (v_pass.py).
-    * lens: None, or the int32 valid prefix lengths [B] on the device, which the kernels read in place.
+    * lens: None, or the valid lengths (constants.Lens) on the device, which the kernels read in place.
     * comp: the compensation of the call (inputs.Compensation). The eigensolver reads supplied grams or samples
       rows. With a caller's basis it is not launched; with rank (0, 0) it runs only when qk_smoothing is enabled.
     * With a hot tile (hot_call) the key scores take the default draw of sample_rows over SQ.
@@ -466,8 +467,11 @@ def run(
         rows_q = rows_k = gmax
     elif grams is not None:
         rows_q = rows_k = grams
-    # one row tensor on sequences of two lengths is read once per operand: each clamps a row to its own sequence
-    two_row_sets = rows_k is not rows_q or (eig and grams is None and SK != SQ)
+    # one row tensor on sequences of two lengths, or with lengths other than seq, is read once per operand: each
+    # clamps or maps a row to its own sequence
+    two_row_sets = rows_k is not rows_q or (
+        eig and grams is None and (SK != SQ or (lens is not None and lens.seq is None))
+    )
     nk, rows_k_addr = (rows_k.shape[-1], rows_k.data_ptr()) if two_row_sets else (0, 0)
     rows_mode = None if lens is None else (eig and rows_q.dim() == 2, eig and map_rows)
     # The V scan runs beside the eigensolver CTAs, V_CTAS_PER_SM per SM. A pass of at most V_SMALL_PASS_BYTES per
@@ -506,7 +510,7 @@ def run(
         spans,
         span,
     )
-    lens_addr = 0 if lens is None else lens.data_ptr()
+    lens_addrs = 0 if lens is None else lens.map(torch.Tensor.data_ptr)
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
     k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
     rot_t_addr = hadamard_t(dev).data_ptr() if qk_smoothing else 0
@@ -524,15 +528,27 @@ def run(
         H // k.shape[2],
         hot,
     )
-    values = (gram_weight, rows_k_addr, ut_k_addr, lens_addr, records_addr, k_mean_addr, rot_t_addr)
+    values = (
+        gram_weight,
+        rows_k_addr,
+        ut_k_addr,
+        lens_addrs,
+        records_addr,
+        k_mean_addr,
+        rot_t_addr,
+    )
     values += (score_rows_addr,)
 
     # the chain compiles per device and configuration (_make_host)
     def make():
         cargs = [_ffi_tensor(t) for t in tensors] + [Int32(x) for x in sizes]
-        cargs += [Float32(values[0]), *(Int64(x) for x in values[1:])]
+        cargs += [
+            Float32(values[0]),
+            *(x.map(Int64) if isinstance(x, Lens) else Int64(x) for x in values[1:]),
+        ]
         cargs.append(cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True))
         return _make_host(config), *cargs
 
-    fn = compiled(_hosts, (dev.index, *config), make, options="--enable-tvm-ffi")
+    key = (dev.index, *config, lens and lens.map(lambda t: True))
+    fn = compiled(_hosts, key, make, options="--enable-tvm-ffi")
     fn(*tensors, *sizes, *values)

@@ -26,6 +26,8 @@ Uses the grouped-GEMM NVFP4 weight layout (``NVFP4CuteDslFusedMoEMethod``),
 locality-domain (uGPU) support.
 """
 
+from functools import partial
+
 import torch
 
 from tensorrt_llm.models.modeling_utils import QuantAlgo
@@ -33,6 +35,9 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 from .....autotuner import AutoTuner
 from .....model_config import ModelConfig
 from .....utils import ActivationType, AuxStreamType, EventType
+from ....core.cutedsl.autotune.runners.nvfp4 import CuteDslFc12FusedMoENvfp4Runner
+from ....core.cutedsl.experts.fused_fc12.nvfp4 import FC12_MMA_TILE_K, fused_fc12_nvfp4_experts
+from ....core.cutedsl.routing import moe_sort
 from ...activation import (
     DEFAULT_MOE_ACTIVATION,
     ActivationParamShape,
@@ -49,6 +54,7 @@ from ...impl_contract import (
     MoERunContext,
     MoESortTables,
     MoEStaticCapability,
+    check_intermediate_shard_alignment,
     require_comm_plan,
 )
 from ...impl_environment import MoEDep
@@ -59,28 +65,11 @@ from ...routing import BaseMoeRoutingMethod, DeepSeekV4MoeRoutingMethod
 from ..identity import KERNEL_FUSED_FC12, PROVIDER_TRTLLM, TECHNIQUE_CUTEDSL
 from ..kernel_inputs import (
     NvFp4WeightView,
+    build_local_nvfp4_weight_view,
     finalize_routing_scales,
     prequantized_nvfp4_input_scale,
     quantize_input_nvfp4,
 )
-from ..runners import CuteDslFusedMoENvfp4Runner
-
-
-class CuteDslFc12FusedMoENvfp4Runner(CuteDslFusedMoENvfp4Runner):
-    """Outer autotune runner for the fused FC12 backend.
-
-    Identical to the parent except the routing-tile candidate set: the fused
-    kernel supports the 128-wide tile (1-CTA) and the 256-wide tile (2-CTA,
-    cluster (2,1)), so restrict ``_tile_sizes`` to ``[128, 256]`` (the parent
-    also offers 512, which the fused v1 kernel does not support). The inner
-    fused runner derives mma_tiler_m == tile_size and cluster M == tile_size //
-    128 from the selected tile, mirroring the CuteDSL grouped-GEMM runners.
-    """
-
-    @staticmethod
-    def _tile_sizes() -> list[int]:
-        return [128, 256]
-
 
 # The most SMs the fused FC12 grid keeps free beside it (the measured R200
 # split); the model's per-forward ``reserve_sms_for_concurrent_kernels``
@@ -182,7 +171,15 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
                 "CuteDslFc12FusedMoE (SM107 NVFP4) requires CuTe DSL Rubin support",
             )
 
-        return MoEEligibility.ok()
+        # Both GEMMs need whole K tiles. The V1 loader cannot pad each gate/up half separately.
+        if p.hidden_size is not None and (p.hidden_size <= 0 or p.hidden_size % FC12_MMA_TILE_K):
+            return _reject(
+                MoERejectReason.SHAPE_UNALIGNED,
+                f"CuteDslFc12FusedMoE requires hidden_size ({p.hidden_size}) "
+                f"to be a positive multiple of {FC12_MMA_TILE_K}",
+            )
+        rejection = check_intermediate_shard_alignment(cls, p, d, weight_alignment=FC12_MMA_TILE_K)
+        return rejection if rejection is not None else MoEEligibility.ok()
 
     # ------------------------------------------------------------------
     # Construction and weights.
@@ -282,18 +279,7 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
         the tuned tile; not with a slot remap."""
         return self.num_slots == self.num_experts
 
-    def _build_local_weight_view(self) -> NvFp4WeightView:
-        """Build the weight view from this backend's per-layer weights."""
-        return NvFp4WeightView(
-            w3_w1_weight=self.w3_w1_weight,
-            fc1_weight_scale=self.quant_scales.fc1_weight_block,
-            fc1_global_scale=self.quant_scales.fc1_global,
-            w2_weight=self.w2_weight,
-            fc2_weight_scale=self.quant_scales.fc2_weight_block,
-            fc2_global_scale=self.quant_scales.fc2_global,
-            expert_size_per_partition=self.expert_size_per_partition,
-            slot_start=self.slot_start,
-        )
+    _build_local_weight_view = build_local_nvfp4_weight_view
 
     # ------------------------------------------------------------------
     # Input quantization and dispatch (NVFP4 only)
@@ -433,7 +419,7 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
             assert sort_tables.tile_size == tile_size
             sort_outputs = sort_tables.outputs
         else:
-            sort_outputs = torch.ops.trtllm.moe_sort(
+            sort_outputs = moe_sort(
                 token_selected_experts=token_selected_experts,
                 token_final_scales=token_final_scales,
                 num_experts=self.num_slots,
@@ -442,54 +428,26 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
                 local_num_experts=esp,
                 tile_tokens_dim=tile_size,
             )
-        (
-            tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx,
-            total_num_padded_tokens,
-            num_non_exiting_tiles,
-        ) = sort_outputs
-
-        # One fused op: gather + FC1 GEMM + gated act (SwiGLU or SiTU) + requant
-        # + FC2 GEMM + finalize (scatter-add into moe_output = a2a combine
-        # workspace).
-        # fc1_alpha/fc2_alpha map 1:1 to the two-op path's per-expert global
-        # scales (the kernel takes split alphas). The three atomic counters are
-        # allocated + memset inside the op runner. The moe_output zeroing memset
-        # is issued inside the op too (right before the fused kernel, so it is
-        # the kernel's immediate stream predecessor and the PDL prologue can
-        # overlap it); expanded_idx_to_permuted_idx / ep_size / enable_alltoall
-        # are passed through for that memset.
-        torch.ops.trtllm.cute_dsl_nvfp4_fc12_fused_rubin(
-            input=x.view(torch.float4_e2m1fn_x2),
-            fc1_weight=weight_view.w3_w1_weight.view(torch.float4_e2m1fn_x2),
-            input_scale=x_sf.view(torch.uint8),
-            fc1_weight_scale=weight_view.fc1_weight_scale.view(torch.uint8),
-            fc1_alpha=weight_view.fc1_global_scale,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            global_sf=self.fc2_input_scale,
-            fc2_weight=weight_view.w2_weight.view(torch.float4_e2m1fn_x2),
-            fc2_weight_scale=weight_view.fc2_weight_scale.view(torch.uint8),
-            fc2_alpha=weight_view.fc2_global_scale,
-            output=moe_output,
-            token_final_scales=token_final_scales,
-            expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
+        return fused_fc12_nvfp4_experts(
+            x,
+            x_sf,
+            weight_view,
+            self.fc2_input_scale,
+            sort_outputs,
+            token_final_scales,
+            moe_output,
             num_experts=self.num_slots,
             top_k=effective_top_k,
-            num_local_experts=esp,
-            local_expert_offset=slot_start,
             tile_size=tile_size,
-            swiglu_limit=self.act_clamp,
             ep_size=self.mapping.moe_ep_size,
-            enable_alltoall=enable_alltoall,
-            scaling_vector_size=16,
-            activation_type=int(self.activation_type),
-            situ_beta=situ_beta,
-            situ_linear_beta=situ_linear_beta,
-            reserved_sms=self._concurrent_sm_reserve,
+            launch=partial(
+                torch.ops.trtllm.cute_dsl_nvfp4_fc12_fused_rubin,
+                swiglu_limit=self.act_clamp,
+                enable_alltoall=enable_alltoall,
+                scaling_vector_size=16,
+                activation_type=int(self.activation_type),
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                reserved_sms=self._concurrent_sm_reserve,
+            ),
         )
-        return moe_output
