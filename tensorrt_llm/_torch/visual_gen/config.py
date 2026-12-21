@@ -442,8 +442,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         """
         reject_activation_4over6(quant_config_dict)
         # The checkpoint settings apply only when the user dictionary inherits
-        # the checkpoint algorithm.
-        if checkpoint_quant_config_dict is not None and "quant_algo" not in quant_config_dict:
+        # the checkpoint algorithm, that is, when its quant_algo is absent or None.
+        if checkpoint_quant_config_dict is not None and quant_config_dict.get("quant_algo") is None:
             reject_activation_4over6(checkpoint_quant_config_dict)
         has_shorthand = "dynamic" in quant_config_dict
         has_groups = "config_groups" in quant_config_dict

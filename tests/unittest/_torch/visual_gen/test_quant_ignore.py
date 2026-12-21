@@ -245,8 +245,9 @@ def test_vae_checkpoint_activation_4over6_applies_only_when_inherited() -> None:
         {"quant_algo": "NVFP4", "dynamic": True}, checkpoint
     )
     assert config.activation_4over6 is None
-    with pytest.raises(ValueError, match="activation_4over6"):
-        DiffusionPipelineConfig.load_vae_conv_quant_config({"dynamic": True}, checkpoint)
+    for inherits in ({"dynamic": True}, {"quant_algo": None, "dynamic": True}):
+        with pytest.raises(ValueError, match="activation_4over6"):
+            DiffusionPipelineConfig.load_vae_conv_quant_config(inherits, checkpoint)
 
 
 @pytest.mark.cpu_only
