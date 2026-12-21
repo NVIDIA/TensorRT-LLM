@@ -2249,6 +2249,17 @@ class DeepseekV41Model(DeepseekV4Model):
                     pool=pool,
                 )
 
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        """Release model-owned encoder/decoder pass CUDA graphs on executor teardown.
+
+        Args:
+            release_nccl_window_owners: Whether to release shared NCCL window
+                graph ownership when the last holder resets the pool.
+        """
+        for pass_graph in (self._encoder_pass_graph, self._decoder_pass_graph):
+            if pass_graph is not None:
+                pass_graph.reset(release_nccl_window_owners=release_nccl_window_owners)
+
     def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
         """Compile the mHC boundary kernels eager forwards choose by their row count, which a
         request would otherwise build at the first size that reaches one. ``verify_batches``
@@ -4528,6 +4539,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     model: DeepseekV41Model
     model_cls = DeepseekV41Model
     weight_loader_cls = DeepseekV41WeightLoader
+    # Not validated with prompt_embeds, with or without Engram.
+    supports_prompt_embeds = False
     target_only_extra_attrs = (*DeepseekV4ForCausalLM.target_only_extra_attrs, MOE_DECODE_OPTIONS)
 
     @property

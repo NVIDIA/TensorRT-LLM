@@ -171,7 +171,9 @@ def _eplb_worker_impl(backend_name: str) -> dict:
             impl = fused_moe.backend
             impl.run_moe = recorded("run_moe", impl.run_moe)
             if backend_name == "MEGAMOE_DEEPGEMM":
-                impl._launch_kernel = recorded("launch", impl._launch_kernel)
+                patch.object(
+                    impl._dg, "fp8_fp4_mega_moe", recorded("launch", impl._dg.fp8_fp4_mega_moe)
+                ).start()
             else:
                 patch.object(
                     op,

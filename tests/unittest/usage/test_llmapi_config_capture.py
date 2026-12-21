@@ -682,7 +682,7 @@ def _builtin_reasoning_parser_names() -> set[str]:
 
 def test_reasoning_parser_telemetry_allowlist_matches_builtins():
     """Require built-ins to register, but ignore extra registrations from plugins and tests."""
-    from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+    from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
     from tensorrt_llm.usage.llmapi_config import build_capture_manifest
 
     builtins = _builtin_reasoning_parser_names()
@@ -757,7 +757,7 @@ def test_collect_llm_api_config_captures_gms_load_format():
 
 
 def test_collect_llm_api_config_captures_checkpoint_io_policy() -> None:
-    for policy in ("auto", "rank_striped_read_ahead"):
+    for policy in ("auto", "native", "rank_striped_read_ahead", "model_streamer"):
         args = TorchLlmArgs(
             model="/customer/private/Llama",
             skip_tokenizer_init=True,

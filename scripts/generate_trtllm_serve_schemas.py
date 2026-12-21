@@ -140,11 +140,17 @@ def _dwdp_launch_rules() -> list[dict]:
     to runtime validation, so no rule requires a field.
     """
 
-    def when(dwdp: dict, **then: dict) -> dict:
+    def when(
+        dwdp: dict,
+        *,
+        if_props: dict[str, dict] | None = None,
+        if_required: tuple[str, ...] = (),
+        **then: dict,
+    ) -> dict:
         return {
             "if": {
-                "properties": {"dwdp_config": {"type": "object", **dwdp}},
-                "required": ["dwdp_config"],
+                "properties": {"dwdp_config": {"type": "object", **dwdp}, **(if_props or {})},
+                "required": ["dwdp_config", *if_required],
             },
             "then": {"properties": then},
         }
@@ -156,6 +162,15 @@ def _dwdp_launch_rules() -> list[dict]:
         }
 
     unset = {"type": "null"}
+    standalone_dwdp = dwdp_fields(("enable_experts",), enable_experts=False)
+    dspark_context_kv_only = {
+        "type": "object",
+        "properties": {
+            "decoding_type": {"const": "DSpark"},
+            "context_kv_only": {"const": True},
+        },
+        "required": ["decoding_type", "context_kv_only"],
+    }
     return [
         # Expert DWDP (enable_experts, True by default): a DWDP group of complete model replicas,
         # no CUDA graphs.
@@ -174,10 +189,10 @@ def _dwdp_launch_rules() -> list[dict]:
             prefill_cuda_graph_backend={"const": "disabled"},
             sleep_config=unset,
             lora_config=unset,
-            speculative_config=unset,
+            speculative_config=_nullable(dspark_context_kv_only),
             enable_locality_domains={"const": False},
             pipeline_parallel_size={"const": 1},
-            context_parallel_size={"const": 1},
+            context_parallel_size={"minimum": 1},
         ),
         # Attached to expert DWDP: tensor parallel size 1, the overlap scheduler off.
         when(
@@ -185,10 +200,42 @@ def _dwdp_launch_rules() -> list[dict]:
             tensor_parallel_size={"const": 1},
             disable_overlap_scheduler={"const": True},
         ),
-        # Standalone on an attention-DP instance.
+        # Standalone on a Ulysses context-parallel instance (context_parallel_size > 1).
         when(
-            dwdp_fields(("enable_experts",), enable_experts=False),
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"minimum": 2}},
+            if_required=("context_parallel_size",),
+            cp_config={
+                "type": "object",
+                "properties": {"cp_type": {"const": "ULYSSES"}},
+            },
+            enable_attention_dp={"const": False},
+            tensor_parallel_size={"const": 1},
+        ),
+        # Standalone with context_parallel_size explicitly 1: attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"const": 1}},
+            if_required=("context_parallel_size",),
             tensor_parallel_size={"minimum": 2},
+            enable_attention_dp={"const": True},
+        ),
+        # Standalone with attention DP enabled (including when context_parallel_size is omitted
+        # or inherited in a disaggregated worker): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"enable_attention_dp": {"const": True}},
+            if_required=("enable_attention_dp",),
+            context_parallel_size={"const": 1},
+            tensor_parallel_size={"minimum": 2},
+        ),
+        # Standalone with tensor_parallel_size > 1 (including when context_parallel_size is
+        # omitted or inherited): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"tensor_parallel_size": {"minimum": 2}},
+            if_required=("tensor_parallel_size",),
+            context_parallel_size={"const": 1},
             enable_attention_dp={"const": True},
         ),
     ]
@@ -291,6 +338,16 @@ def _cross_field_rules(definitions: dict) -> None:
                 {
                     "properties": {
                         "disk_cache_size": {"enum": [0, None]},
+                        "enable_kv_pool_rebalance": {"not": {"const": True}},
+                    }
+                },
+            ),
+            # validate_mamba_snapshot_offsets(): KDA 2FP4 replay.
+            when(
+                _is_set_to("mamba_state_config", _is_set_to("kda_2fp4_replay", {"const": True})),
+                {
+                    "properties": {
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
                         "enable_kv_pool_rebalance": {"not": {"const": True}},
                     }
                 },
@@ -973,6 +1030,32 @@ def generate_visual_gen_schema() -> dict:
                 }
             },
         }
+    )
+    # Mirror ParallelConfig's Ulysses mode validation for YAML editor feedback.
+    schema["$defs"]["ParallelConfig"].setdefault("allOf", []).extend(
+        [
+            {
+                "if": _is_set_to("ulysses_head_plan", {"type": "string"}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "async_ulysses": {"const": False},
+                    },
+                },
+            },
+            {
+                "if": _is_set_to("async_ulysses", {"const": True}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "ulysses_head_plan": {"type": "null"},
+                        "ring_size": {"const": 1},
+                    },
+                },
+            },
+        ]
     )
     return schema
 

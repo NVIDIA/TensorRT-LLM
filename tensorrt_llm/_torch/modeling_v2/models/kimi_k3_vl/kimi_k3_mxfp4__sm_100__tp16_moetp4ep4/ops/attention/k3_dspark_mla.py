@@ -14,7 +14,6 @@ import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
-from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl import drafter_config as _drafter_config
 from tensorrt_llm._utils import get_sm_version, is_sm_100f
 
 if IS_CUTLASS_DSL_AVAILABLE:
@@ -413,20 +412,8 @@ class K3DSparkMlaDecode(OpWrapper):
         )
 
 
-def mla_paged_decode_kernel():
-    """flashinfer's absorbed-MLA paged decode (``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla``), or None
-    where it is not importable (``drafter_config.mla_paged_decode_kernel``, which ``route`` probes too)."""
-    return _drafter_config.mla_paged_decode_kernel()
-
-
-def mla_paged_decode_unavailability_reason() -> Optional[str]:
-    """Why this build cannot run `k3_dspark_mla_paged_decode`, or None
-    (``drafter_config.mla_paged_decode_unavailability_reason``)."""
-    return _drafter_config.mla_paged_decode_unavailability_reason()
-
-
 class K3DSparkMlaPagedDecode(OpWrapper):
-    """flashinfer TRTLLM-Gen absorbed-MLA attention of ``query`` [B, T, H, L + R] over the paged latent context
+    """Native TrtllmGenFmha<MLA> absorbed-MLA attention of ``query`` [B, T, H, L + R] over the paged latent context
     ``kv_cache`` [P, 1, page, L + R] (pages ``page_tables[b]``, int32), causal within the query block: request b's
     row t attends to its first ``seq_lens[b] - T + t + 1`` rows (the block's latents already in the pages). Writes
     the latent-space output ``out`` [B, T, H, L] and ``lse`` [B T, H] fp32, the log-sum-exp of the scaled scores in
@@ -444,13 +431,11 @@ class K3DSparkMlaPagedDecode(OpWrapper):
 
     note = """
     The call the built-in MLA DSpark drafter makes on its TRTLLM backend
-    (``_mla_paged_attention``), with its positional arguments: backend
-    "trtllm-gen", variable sequence lengths, shared paged KV index, LSE
-    returned. The kernel is causal across the query block; the drafter then
-    attends each row to the block keys after it (the strict upper triangle)
-    eagerly and merges the two by LSE. The LSE is base 2 (the drafter
-    multiplies it by ln 2). The workspace is a 256 MiB zeroed buffer.
-    Needs flashinfer's MLA module (`mla_paged_decode_unavailability_reason`).
+    (``_mla_paged_attention``), routed through native ``TrtllmGenFmha<MLA>``
+    with LSE returned. The kernel is causal across the query block; the
+    drafter then attends each row to the block keys after it (the strict
+    upper triangle) eagerly and merges the two by LSE. The LSE is base 2 (the
+    drafter multiplies it by ln 2). The workspace is a 256 MiB zeroed buffer.
     The reference accumulates in fp32; the kernel rounds P to bf16.
     """
 
@@ -469,26 +454,22 @@ class K3DSparkMlaPagedDecode(OpWrapper):
         out: torch.Tensor,
         lse: torch.Tensor,
     ) -> None:
-        mla_paged_decode_kernel()(
-            query,
-            kv_cache,
-            workspace,
-            nope_dim,
-            latent,
-            rope_dim,
-            page_tables,
-            seq_lens,
-            max_kv_len,
-            0,
-            out,
-            softmax_scale,
-            1.0,
-            None,
-            None,
-            None,
-            backend="trtllm-gen",
-            is_var_seq=True,
-            uses_shared_paged_kv_idx=True,
+        from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+            trtllm_gen_mla_decode,
+        )
+
+        trtllm_gen_mla_decode(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=nope_dim,
+            kv_lora_rank=latent,
+            qk_rope_head_dim=rope_dim,
+            block_tables=page_tables,
+            seq_lens=seq_lens,
+            max_seq_len=max_kv_len,
+            bmm1_scale=softmax_scale,
+            out=out,
             lse=lse,
             return_lse=True,
         )
@@ -538,7 +519,6 @@ class K3DSparkMlaPagedDecode(OpWrapper):
         out: torch.Tensor,
         lse: torch.Tensor,
     ) -> None:
-        assert mla_paged_decode_unavailability_reason() is None
         assert query.dtype == kv_cache.dtype == out.dtype == torch.bfloat16, "bf16 only"
         assert (
             kv_cache.dim() == 4

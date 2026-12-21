@@ -41,6 +41,7 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.inputs import load_video
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
@@ -50,10 +51,11 @@ from ...accuracy_core import GSM8K, assert_acceptance_length, compute_acceptance
 from .._env import scoped_env_overrides
 
 # References are keyed by this name plus the quantization the engine resolves: FP8_BLOCK_SCALES
-# for the FP8 checkpoint, none for the BF16 one.
+# for the FP8 checkpoint, MIXED_PRECISION for the NVFP4 one, none for the BF16 one.
 MODEL_NAME = "Qwen/Qwen4-35B-A3B"
 FP8_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
 BF16_PATH = f"{llm_models_root()}/Qwen4-35B-A3B"
+NVFP4_PATH = f"{llm_models_root()}/nvidia-Qwen4-35B-A3B-NVFP4"
 
 GSM8K_MAX_OUTPUT_LEN = 512
 GSM8K_EVALUATOR_KWARGS = dict(
@@ -70,6 +72,10 @@ GSM8K_EVALUATOR_KWARGS = dict(
 _GPU = divmod(get_sm_version(), 10) if torch.cuda.is_available() else None
 skip_unless_sm_103 = pytest.mark.skipif(
     _GPU != archs.SM_103, reason="Modeling V2 serves Qwen4-35B-A3B on sm_103 only"
+)
+skip_unless_sm_10x = pytest.mark.skipif(
+    _GPU not in archs.SERVED,
+    reason=f"Modeling V2 serves Qwen4-35B-A3B NVFP4 on {archs.served_names()} only",
 )
 
 # Check the step contract on the first forward; the flag has to reach every rank.
@@ -289,3 +295,19 @@ def passkeys(check: Check, llm: LLM, label: str, acceptance_key: str) -> None:
     value = check(f"{label} pass keys", _passkey_acceptance, llm, prompts, f"{label} pass keys")
     if value is not None:
         acceptance_length(check, acceptance_key, value, f"{label} pass keys")
+
+
+def assert_resend_reuses_conversation(llm: LLM, conversation_id: str) -> None:
+    """Send a ~6k-token pass-key prompt twice in one conversation and verify block reuse."""
+    max_tokens = passkey_max_tokens()
+    prompt, key = passkey_prompts(llm.tokenizer, (6000,))[1]
+    params = SamplingParams(max_tokens=max_tokens, temperature=0, return_perf_metrics=True)
+    conversation = ConversationParams(conversation_id=conversation_id)
+    turns = [
+        llm.generate([prompt], params, conversation_params=conversation, use_tqdm=False)[0]
+        for _ in range(2)
+    ]
+    texts = [turn.outputs[0].text for turn in turns]
+    assert all(key in text[:max_tokens] for text in texts), (key, texts)
+    reused = turns[1].outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks
+    assert reused > 0, "the second turn reused no KV block of the first"

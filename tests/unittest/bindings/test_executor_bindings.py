@@ -303,6 +303,9 @@ def test_request():
     with pytest.raises(TypeError, match="incompatible function arguments"):
         # pyrefly: ignore [unexpected-keyword]
         trtllm.Request(**kwargs, prompt_tuning_config=None)
+    # A dense embedding bias is one-dimensional.
+    with pytest.raises(RuntimeError):
+        trtllm.Request(**{**kwargs, "embedding_bias": torch.ones(1, 3)})
 
 
 def test_result():

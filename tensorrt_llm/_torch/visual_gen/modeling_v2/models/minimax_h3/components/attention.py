@@ -203,6 +203,7 @@ class MiniMaxH3Attention(nn.Module):
             runtime=runtime,
             fused_qkv_epilogue=self.fuse_qkv_qk_epilogue,
             peer_write=model_config.extra_attrs.get("ulysses_peer_write", True),
+            config=model_config,
         )
         # Whether the fused QKV kernel of this layer stores into the Ulysses head owners.
         self._peer_push = isinstance(self.attn, H3UlyssesPeerWriteAttention) and self.attn.peer_push

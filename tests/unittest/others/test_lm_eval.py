@@ -380,9 +380,16 @@ def test_special_token_reasoning_delimiters_stay_in_the_text():
     wrapper = _make_reasoning_wrapper("mistral_large_4")
     out = wrapper._get_sampling_params({"max_gen_toks": 512, "until": ["</s>"]})
     assert out.skip_special_tokens is False
+    assert out._omit_chat_eos is False
+
+    gemma_out = _make_reasoning_wrapper("gemma4")._get_sampling_params({"max_gen_toks": 512})
+    assert gemma_out.skip_special_tokens is False
+    assert gemma_out._omit_chat_eos is True
+
     for reasoning_parser in (None, "deepseek-r1"):
         out = _make_reasoning_wrapper(reasoning_parser)._get_sampling_params({"max_gen_toks": 512})
         assert out.skip_special_tokens is True
+        assert out._omit_chat_eos is False
 
 
 @pytest.mark.parametrize(

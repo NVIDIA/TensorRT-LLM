@@ -877,6 +877,21 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
         get_required = getattr(model_cls, 'requires_kv_cache_manager_v2', None)
         if get_required is not None:
             requires_v2 = bool(get_required(pretrained_config))
+    if not requires_v2 and pretrained_config is not None:
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.models.modeling_utils import (
+            resolve_model_class, resolve_requires_kv_cache_manager_v2)
+
+        registered_cls = resolve_model_class(pretrained_config)
+        if registered_cls is None or (model_cls is not None
+                                      and model_cls is not registered_cls):
+            target = model_cls if model_cls is not registered_cls else None
+            requires_v2, declaring_cls = resolve_requires_kv_cache_manager_v2(
+                SimpleNamespace(pretrained_config=pretrained_config,
+                                modeling_v2_target=target))
+            if requires_v2 and declaring_cls is not None:
+                model_name = declaring_cls.__name__
 
     setting = llm_args.kv_cache_config.use_kv_cache_manager_v2
     if setting != "auto":
