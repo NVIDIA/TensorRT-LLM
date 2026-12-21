@@ -50,7 +50,6 @@ struct GpuCacheTierConfig
     //! Exponent of the largest physical piece the GPU tier maps (2 MiB << exponent); the piece grows with the
     //! quota up to it (tierAllocationGranularity). Read from the first (hot) GPU tier only, since every GPU tier of
     //! a StorageManager shares its allocator.
-
     int maxPhysPieceExponent = kDefaultGpuPhysPieceMaxExponent;
 
     [[nodiscard]] CacheTier tier() const noexcept

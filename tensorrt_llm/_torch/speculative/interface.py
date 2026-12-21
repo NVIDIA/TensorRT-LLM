@@ -1338,9 +1338,9 @@ class SpecMetadata:
     def _upload_batch_slot_ids(self, per_request_slot_ids) -> None:
         """Copy the batch's slot ids into `batch_slot_ids`.
 
-        With `slot_ids_changed_only` the copy is skipped when the same ids were
-        last copied into this same buffer (nothing else writes it, so it already
-        holds them); otherwise this is the plain copy and no record is kept.
+        With `slot_ids_changed_only`, skip the copy when the same ids were last
+        copied into this buffer (see `_batch_slot_ids_last`); otherwise copy and
+        keep no record.
         """
         if getattr(self, "slot_ids_changed_only", False):
             key = tuple(per_request_slot_ids)
@@ -2574,11 +2574,9 @@ def _force_accept_params(
 class SpecTail(Protocol):
     """A model's replacement of a one-model speculative step's tail (verify, KV rewind, next inputs).
 
-    Installed on the worker with `SpecWorkerBase.enable_spec_tail`; owned by
-    the model, which the worker only calls. Each method either does the stock
-    method's work, leaving every tensor and attribute the stock method writes
-    exactly as it would, and returns its result, or declines (None / False,
-    having written nothing), and the stock method runs.
+    Installed with `SpecWorkerBase.enable_spec_tail`. Each method does the
+    stock method's work or declines; see the hook contract on
+    `SpecWorkerBase._spec_tail`.
     """
 
     def sample_and_accept_draft_tokens(self, worker: "SpecWorkerBase",
@@ -2605,7 +2603,17 @@ class SpecWorkerBase(nn.Module, ABC):
     Provides common functionality for sampling and token handling.
     """
 
-    # A model's step tail (enable_spec_tail); None keeps the stock methods.
+    # Hook contract of the enable_* installers that take a target's callable
+    # (here and in subclasses): None, the default, keeps the stock site, and
+    # the installer returns whether a hook is installed. A hook either does the
+    # stock site's work, leaving every tensor and attribute the stock lines
+    # write exactly as they would, and returns its result, or declines (None /
+    # False) having written nothing, and the stock lines run. A hook that runs
+    # in a captured step decides from shapes, dtypes and layouts only, so every
+    # rank and every replay agree. Hooks are set with object.__setattr__ so
+    # that an nn.Module hook stays out of the submodules: the model owns it,
+    # and a registered one would be shadowed by the class default.
+    # enable_spec_tail's hook.
     _spec_tail: Optional[SpecTail] = None
 
     # Declared by the model: a temperature verify step on the key exchange's
@@ -2620,8 +2628,7 @@ class SpecWorkerBase(nn.Module, ABC):
     # Per-worker target-installed collective; None retains the stock gather.
     _draft_logits_gather_op: Optional[Callable[[torch.Tensor],
                                                Optional[torch.Tensor]]] = None
-    # A target's block verification (enable_block_verify_override); None keeps
-    # block_verify.
+    # enable_block_verify_override's hook.
     _block_verify_override: Optional[Callable[..., Optional[tuple[
         torch.Tensor, torch.Tensor]]]] = None
     # Keep a block sampler's int32 tokens as int32 when no d2t map applies
@@ -3336,28 +3343,22 @@ class SpecWorkerBase(nn.Module, ABC):
             counter = torch.zeros(1, dtype=torch.int64, device=device)
         self._force_accept_rng_pool, self._force_accept_rng_counter = pool, counter
 
-    # A target's forced-acceptance override (enable_force_accept_override); None
-    # keeps the stock lines.
+    # enable_force_accept_override's hook.
     _force_accept_override: Optional[Callable[...,
                                               Optional[torch.Tensor]]] = None
 
     def enable_force_accept_override(self, override) -> bool:
-        """Install a target's forced-acceptance override (None, the default,
-        keeps the stock lines of `_apply_force_accepted_tokens`).
+        """Install a target's override of `_apply_force_accepted_tokens`.
 
-        `override(worker, num_accepted_tokens, num_contexts,
-        runtime_draft_len)` is called only when forced acceptance is on
-        (`force_num_accepted_tokens` non-zero) and the step is not an eager
-        CUDA-graph warmup. It forces every generation row: it must leave the
-        accepted counts and the forced-acceptance RNG counter exactly as the
-        stock lines would with no row mask (`_real_draft_rows` None) and
-        return the accepted counts, or return None having written nothing, and
-        the stock lines run. Where the stock lines force only some rows
-        (`spec_metadata.real_draft_rows` or `tree_valid`), the worker puts
-        the natural counts back on the other rows of the returned counts; the
-        RNG counter and the draws do not depend on the mask.
+        Hook contract: see SpecWorkerBase._spec_tail. `override(worker,
+        num_accepted_tokens, num_contexts, runtime_draft_len)` runs only when
+        forced acceptance is on (`force_num_accepted_tokens` non-zero), outside
+        an eager CUDA-graph warmup. It forces every generation row as the stock
+        lines would with no row mask and returns the accepted counts. Where the
+        stock lines force only some rows (`spec_metadata.real_draft_rows` or
+        `tree_valid`), the worker restores the natural counts on the other rows;
+        the RNG counter and the draws do not depend on the mask.
         """
-        # Not registered as a submodule (see enable_spec_tail).
         object.__setattr__(self, "_force_accept_override", override)
         return override is not None
 
@@ -4680,21 +4681,17 @@ class SpecWorkerBase(nn.Module, ABC):
         return True
 
     def enable_block_verify_override(self, verify) -> bool:
-        """Install a target's block verification (None, the default, keeps
-        `block_verify`).
+        """Install a target's block verification in place of `block_verify`.
 
-        `verify(draft, slot_ids, draft_tokens, target_probs, seed, offset,
-        sample_emitted)` must return `block_verify`'s (accepted tokens,
-        accepted counts) for the step bit for bit, or None (nothing written),
-        and the stock verification runs. `draft` is either the sampler's
-        per-slot draft-prob store with `slot_ids` the generation rows' slots
-        (read in place), or the gathered [rows, drafts, vocab] probabilities
-        with `slot_ids` None. `sample_emitted(weights)` draws the emitted
-        token from unnormalized residual weights as the stock path does. The
-        decision must depend on shapes, dtypes and layouts only, so a graph
-        capture and its replays take the same branch.
+        Hook contract: see SpecWorkerBase._spec_tail. `verify(draft, slot_ids,
+        draft_tokens, target_probs, seed, offset, sample_emitted)` returns
+        `block_verify`'s (accepted tokens, accepted counts) bit for bit. `draft`
+        is either the sampler's per-slot draft-prob store with `slot_ids` the
+        generation rows' slots (read in place), or the gathered [rows, drafts,
+        vocab] probabilities with `slot_ids` None. `sample_emitted(weights)`
+        draws the emitted token from unnormalized residual weights as the stock
+        path does.
         """
-        # Not registered as a submodule (see enable_spec_tail).
         object.__setattr__(self, "_block_verify_override", verify)
         return verify is not None
 
@@ -5266,11 +5263,9 @@ class SpecWorkerBase(nn.Module, ABC):
             self.guided_decoder.rollback_rejected_batch(num_accepted_tokens)
 
     def enable_spec_tail(self, tail: Optional[SpecTail]) -> bool:
-        """Install a model's step tail (None, the default, keeps the stock
+        """Install a model's `SpecTail` in place of the stock
         sample_and_accept_draft_tokens, _apply_kv_rewind_after_draft and
-        _prepare_next_new_tokens); see `SpecTail`."""
-        # Kept out of the submodules even when it is an nn.Module: the model
-        # owns it, and a registered one would be shadowed by the class default.
+        _prepare_next_new_tokens."""
         object.__setattr__(self, "_spec_tail", tail)
         return tail is not None
 

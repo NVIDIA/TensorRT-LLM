@@ -1009,8 +1009,7 @@ class DFlashForCausalLM(nn.Module):
         self._validate_gqa_shape()
         self._warn_inferred_attention_windows()
 
-    # A target's clone of the first layer's residual inside a captured step (DFlashWorker.enable_residual_clone);
-    # None keeps `hidden_states.clone()`.
+    # DFlashWorker.enable_residual_clone's hook.
     _dflash_residual_clone = None
 
     def _validate_gqa_shape(self):
@@ -1066,7 +1065,7 @@ class DFlashForCausalLM(nn.Module):
             )
         return None
 
-    # A target's forward of each layer's MLP (DFlashWorker.enable_drafter_mlp); None keeps `layer.mlp`.
+    # DFlashWorker.enable_drafter_mlp's hook.
     _dflash_mlp = None
 
     def _validate_uniform_rope(self):
@@ -1721,9 +1720,7 @@ class DFlashForCausalLM(nn.Module):
         self._fused_rope_inplace(k.view(N * L, nkv * hd), positions, N, L)
         return k, v
 
-    # A target's block attention on the TRTLLM backend (DFlashWorker.enable_block_attention), and its decode +
-    # later-key merge for the non-causal windowed layers (DFlashWorker.enable_decode_merge); None keeps the
-    # trtllm-gen decode and the later-key merge.
+    # DFlashWorker.enable_block_attention's and DFlashWorker.enable_decode_merge's hooks.
     _dflash_block_attention = None
     _dflash_decode_merge = None
 
@@ -1739,13 +1736,11 @@ class DFlashForCausalLM(nn.Module):
         capped = -(-(window_left + 1 + 64) // page_size) * page_size
         return min(capacity, capped)
 
-    # The draft KV pool dtype this drafter declares (None: its activation dtype). The KV cache creator funds and
-    # allocates the draft pool in it; only torch.float8_e4m3fn on the TRTLLM backend's K/V pool is supported, whose
-    # block K/V are converted (saturating, unit scale) on append. Set by a model before the KV cache is created.
+    # Draft KV pool dtype (None: the activation dtype), set by a model before the KV cache creator allocates the
+    # pool. Only torch.float8_e4m3fn on the TRTLLM backend's K/V pool is supported; the block's K/V are converted on
+    # append (dflash_kv_for_pool).
     draft_kv_dtype: Optional[torch.dtype] = None
-    # Whether the installed fused q / k norm + RoPE + append, and the installed fused q | k | v projection + norm +
-    # RoPE + append, write such a pool's dtype themselves (DFlashWorker.enable_pool_dtype_writers); otherwise each
-    # stands down on such a pool.
+    # Set by DFlashWorker.enable_pool_dtype_writers.
     _dflash_qk_append_writes_pool_dtype = False
     _dflash_qkv_append_writes_pool_dtype = False
 
@@ -1766,8 +1761,7 @@ class DFlashForCausalLM(nn.Module):
         )
         return self._cos_sin_cache_fp32
 
-    # A target's q | k | v projection + q / k norm + RoPE + K / V append on the TRTLLM backend
-    # (DFlashWorker.enable_fused_qkv_norm_rope_append); None keeps the stock lines.
+    # DFlashWorker.enable_fused_qkv_norm_rope_append's hook.
     _dflash_fused_qkv_norm_rope_append = None
 
     def _fused_rope_inplace(
@@ -1926,8 +1920,7 @@ class DFlashForCausalLM(nn.Module):
             f"(fused_kv_weight shape={tuple(self._fused_kv_weight.shape)})"
         )
 
-    # A target's add + RMSNorm that also writes the next projection's MXFP8 input
-    # (DFlashWorker.enable_fused_norm_mxfp8); None keeps the stock norm.
+    # DFlashWorker.enable_fused_norm_mxfp8's hook.
     _dflash_norm_mxfp8 = None
 
     def _get_rope_cos_sin(self, positions, dtype=None):
@@ -2206,12 +2199,10 @@ class DFlashForCausalLM(nn.Module):
             block_placement: where the block's own positions sit in the
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
-            enable_pdl: launch this call's TRTLLM-backend block attention with
-                programmatic dependent launch (True) or without it (False); None
-                keeps the drafter's setting (`enable_attention_pdl`). It applies to
-                the stock launchers: an installed block attention or decode merge
-                hook (`enable_block_attention`, `enable_decode_merge`) that takes a
-                layer launches its own kernels with its own settings
+            enable_pdl: whether this call's stock TRTLLM-backend block attention
+                launchers use programmatic dependent launch; None keeps the
+                drafter's setting (`enable_attention_pdl`). Installed block
+                attention and decode merge hooks launch with their own settings
         Returns:
             [B * block_size, hidden_size] when the folded LM head exists, else
             [B * block_size, target_hidden_size]
@@ -2229,8 +2220,7 @@ class DFlashForCausalLM(nn.Module):
                     f"DFlash {self.dflash_attention_backend} requires a paged "
                     "context cache and page table."
                 )
-            # A pool in another dtype is the one the drafter declared (draft_kv_dtype): FP8 E4M3 K/V at unit
-            # scale, read by the trtllm-gen decode; the block's K/V are converted on append.
+            # A pool in another dtype must be the declared draft_kv_dtype.
             pool_dtype = ctx_kv_cache[0].dtype
             kv_converts = pool_dtype != noise_embedding.dtype
             if any(cache.dtype != pool_dtype for cache in ctx_kv_cache) or (
@@ -2433,8 +2423,8 @@ class DFlashForCausalLM(nn.Module):
                     hs_normed_flat, block_size
                 )
 
-            # QKV projection on normed query tokens (2D). A target's projection that also does the q / k norm +
-            # RoPE and the K / V append (enable_fused_qkv_norm_rope_append) takes the flashinfer-RoPE TRTLLM branch.
+            # QKV projection on normed query tokens (2D). On the flashinfer-RoPE TRTLLM branch, an installed
+            # enable_fused_qkv_norm_rope_append hook also does the q / k norm + RoPE and the K / V append.
             fused_qkv = None
             if (
                 self._dflash_fused_qkv_norm_rope_append is not None
@@ -2469,8 +2459,7 @@ class DFlashForCausalLM(nn.Module):
             # Whether the fused q / k norm + RoPE also wrote this layer's K / V pages (see below).
             kv_appended = False
             if fused_qkv is not None:
-                # The target's projection normed, rotated and appended this layer's q / k / v (flashinfer-RoPE
-                # branch on the TRTLLM backend).
+                # The fused hook already normed, rotated and appended q / k / v.
                 _, q, k = fused_qkv
                 kv_appended = True
                 Q_bshd = q.view(B, block_size, num_heads_per_rank, head_dim)

@@ -418,7 +418,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self.max_num_tokens = max_num_tokens
         self._stalled_schedules = 0
         # RuntimeHooks.no_mix_steps and no_mix_decode_interval (see _no_mix_pre_phase2 and _no_mix_split).
-
         self._no_mix = no_mix
         self._no_mix_decode_interval = max(0, no_mix_decode_interval) if no_mix else 0
         self._no_mix_interval_remaining = 0
@@ -758,7 +757,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # aged request goes ahead of the shortest-first order, so a long cold prompt cannot be
         # crowded out indefinitely, and the rest follow it in arrival order. Aging also keeps
         # unstarted requests from preempting started ones (see preempt_for_pages).
-        # srpt_max_wait_passes (RuntimeHooks.ctx_srpt_max_wait_passes) replaces the 600 passes.
+        # srpt_max_wait_passes (RuntimeHooks.ctx_srpt_max_wait_passes) sets the default, 600 when None.
         max_wait_passes = os.environ.get("TLLM_CTX_SRPT_MAX_WAIT_PASSES", "").strip()
         default_wait_passes = 600 if srpt_max_wait_passes is None else srpt_max_wait_passes
         self._ctx_srpt_max_wait_passes = (

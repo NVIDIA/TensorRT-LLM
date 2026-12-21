@@ -14672,8 +14672,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return req.total_input_len_cp if self._has_cp_helix else req.prompt_len
 
     def enable_generation_resize_guard(self) -> None:
-        """Let a generation update that no longer fits its cache be clamped or skipped instead of raising
-        (a model opt-in, RuntimeHooks.adp_resize_guard; see `_guard_generation_resize`)."""
+        """Clamp or skip a generation update that does not fit its cache instead of raising
+        (RuntimeHooks.adp_resize_guard; see `_guard_generation_resize`)."""
         if self._resize_guard_counts is None:
             self._resize_guard_counts = {"clamped": 0, "skipped": 0, "dummy": 0}
 

@@ -4089,8 +4089,7 @@ def test_a_payload_planner_is_refused_where_the_gather_misses_peers(has_cp_helix
         def plan(self, *args, **kwargs):
             return []
 
-    # A planner without per-rank state, and a payload planner with KV-balanced admission off, keep
-    # working there.
+    # A planner without per-rank state, and a payload planner with KV-balanced admission off, are accepted.
     DefaultADPRouter(
         dist=dist, kv_balanced_admission=True, kv_balanced_admission_planner=PlainPlanner()
     )

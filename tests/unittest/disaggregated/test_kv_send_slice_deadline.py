@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The native KV sender's per-slice deadline (RuntimeHooks.kv_send_slice_deadline_s).
 
-Off unless a model sets it; a KV slice or AUX write still in flight past it is parked with its in-flight reservation
+Off unless a model sets it. A KV slice or AUX write still in flight past it is parked with its in-flight reservation
 held, settles through the normal delivery once it ends, and releases the items of its stream queued behind it in
-order.
-Device-free: the Sender is built without its constructor and given only the state the code under test reads.
+order. Device-free: the Sender is built without its constructor and given only the state the code under test reads.
 """
 
 import queue
@@ -161,7 +160,7 @@ def test_a_kv_slice_past_the_deadline_is_parked_at_submission():
 
 
 def test_a_slice_that_may_not_park_waits_without_the_deadline():
-    """A caller that does not opt in (the fabric retry) keeps the stock wait and result."""
+    """A caller that may not park (the fabric retry) keeps the stock wait and result."""
     status = _RecordingStatus()
     sender = _submitting_sender(status)
     task = _unowned_task()
@@ -571,9 +570,9 @@ def _aux_sender(monkeypatch, sender, statuses):
 
 @pytest.mark.timeout(60)
 def test_a_stalled_aux_write_parks_so_an_aux_held_behind_a_parked_slice_goes_out(monkeypatch):
-    """An AUX held behind a parked KV slice goes out once the slice ends, not after another AUX's stall.
+    """An AUX write held behind a parked KV slice goes out once the slice ends.
 
-    Another request's AUX write stalls; it parks past the deadline, so the worker releases this request's held AUX.
+    Another request's AUX write stalls and parks past the deadline, so it does not delay the held one.
     """
     stall_s, deadline_ms = 1.0, 20
     sender = _worker_sender(monkeypatch)

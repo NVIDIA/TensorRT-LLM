@@ -1613,8 +1613,10 @@ class TestWarmupCleanup(unittest.TestCase):
 
     @pytest.mark.cpu_only
     def test_allreduce_size_heuristic_routes_auto_to_the_native_selector(self) -> None:
-        """With the size heuristic (RuntimeHooks.allreduce_size_heuristic) AUTO takes the regular op, except where
-        NCCL_SYMMETRIC is excluded: the Python selection that honours the exclusion keeps it."""
+        """With RuntimeHooks.allreduce_size_heuristic, AUTO takes the regular op.
+
+        Where NCCL_SYMMETRIC is excluded, the tunable op that honours the exclusion is kept.
+        """
         layer = object.__new__(distributed_ops.AllReduce)
         torch.nn.Module.__init__(layer)
         layer.mapping = SimpleNamespace(tp_size=2, tp_group=[0, 1])

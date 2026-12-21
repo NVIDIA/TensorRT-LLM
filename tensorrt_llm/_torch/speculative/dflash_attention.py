@@ -62,10 +62,10 @@ def get_dflash_flash_attention() -> Callable[..., torch.Tensor]:
 
 
 def dflash_kv_for_pool(x: torch.Tensor, pool_dtype: torch.dtype) -> torch.Tensor:
-    """`x` (K or V in the drafter's activation dtype) as a draft KV pool of `pool_dtype` stores it.
+    """Return `x` (K or V in the drafter's activation dtype) as a draft KV pool of `pool_dtype` stores it.
 
-    The same tensor when the dtypes match. For an FP8 E4M3 pool, the values at unit scale (the scale the trtllm-gen
-    decode is given), saturated to the format's finite range instead of cast to NaN.
+    `x` itself when the dtypes match. An FP8 E4M3 pool stores the values at unit scale (the scale the trtllm-gen
+    decode is given), saturated to the format's finite range.
     """
     if x.dtype == pool_dtype:
         return x

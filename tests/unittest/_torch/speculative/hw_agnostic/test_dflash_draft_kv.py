@@ -577,9 +577,10 @@ def test_dflash_unreachable_reused_prefix_raises_under_helix(
 
 
 def test_dflash_batched_slot_writes_match_the_default_writes(monkeypatch) -> None:
-    """With enable_batch_slot_writes, one upload per call leaves the device buffers and the host mirrors exactly as
-    the default per-buffer uploads do after every call: two different length and base maps, a base-only update, and
-    a zero-length reset that wins over a conflicting base for the same slot."""
+    """enable_batch_slot_writes leaves the device buffers and host mirrors as the default writes do after every call.
+
+    The calls cover a base-only update and a zero-length reset that wins over a conflicting base for the same slot.
+    """
     import torch
 
     from tensorrt_llm._torch.speculative import dflash as dflash_module
@@ -619,8 +620,7 @@ def test_dflash_batched_slot_writes_match_the_default_writes(monkeypatch) -> Non
 
 
 def test_dflash_failed_forward_rolls_the_context_back_when_the_model_rewind_raises() -> None:
-    """A model's kv_lens rewind (SpecTail) that raises during a failed forward's cleanup still lets the worker roll
-    its context lengths back to the pre-forward snapshot."""
+    """A SpecTail kv_lens rewind that raises in a failed forward's cleanup still lets the context lengths roll back."""
     import torch
 
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
@@ -649,8 +649,7 @@ def test_dflash_failed_forward_rolls_the_context_back_when_the_model_rewind_rais
 
 
 def test_dflash_stock_context_store_appends_saturated_fp8_k_and_v() -> None:
-    """On an FP8 E4M3 draft pool the worker's stock context store hands each layer's K and V to that layer's paged
-    append converted to the pool dtype, saturated at its finite range."""
+    """On an FP8 E4M3 draft pool, the stock context store appends each layer's K and V saturated to the pool dtype."""
     import torch
 
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker

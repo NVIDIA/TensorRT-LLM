@@ -310,9 +310,11 @@ def test_merged_host_copy_converts_dtype_on_the_host(copier):
 
 
 def test_lean_host_staging_writes_the_same_bytes():
-    """CopyPlan.lean_host_staging snapshots same-dtype numpy-viewable host sources with a numpy byte copy; other
-    sources (a dtype change, bfloat16) keep the torch path. The device ends with the same values either way, and a
-    source overwritten after its copy is staged still lands with the values it had then."""
+    """CopyPlan.lean_host_staging lands the same values as the torch path.
+
+    Covers numpy-staged sources, sources that keep the torch path (a dtype change, bfloat16), and a source
+    overwritten after staging, which lands with its staged values.
+    """
     active = _new_copier(CopyPlan(merge={_Site.H2D, _Site.D2D, _Site.SKIP}, lean_host_staging=True))
     assert active._pack.host_np is not None
     ints, table, halves, widened, snapshot = (

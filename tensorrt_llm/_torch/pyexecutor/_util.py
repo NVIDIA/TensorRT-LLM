@@ -4986,11 +4986,8 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
-        # The estimation probes hold only dummy requests; with no explicit
-        # budget they auto-size a host tier whose host memory stays resident
-        # after the probe. A model with kv_estimation_without_host_tier gives
-        # them none.
-
+        # RuntimeHooks.kv_estimation_without_host_tier: the probes get no host
+        # tier.
         if estimating_kv_cache and self._kv_estimation_without_host_tier:
             self_kv_cache_config = self_kv_cache_config.model_copy(
                 update={"host_cache_size": 0})
@@ -5209,9 +5206,9 @@ class KvCacheCreator:
         if self._kv_estimation_without_host_tier and (
                 final_cfg.host_cache_size is None
                 or final_cfg.host_cache_size < 0):
-            # The probe was built without the automatic host tier the final
-            # manager gets (None or a negative size), and an in-place resize
-            # cannot add a tier.
+            # The probe has no host tier and the final manager gets the
+            # automatic one (None or a negative size), which an in-place resize
+            # cannot add.
             return False
         model_config = self._model_engine.model.model_config
         if _derive_v2_layer_type_attention_windows(

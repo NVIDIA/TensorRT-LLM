@@ -246,13 +246,12 @@ class KvBalancedAdmissionPlanner(Protocol):
     with the same all-gathered inputs, so it must be deterministic.
 
     Optional per-rank state: a planner that also defines
-    `rank_payload(active_requests) -> list[int]` gets, on every rank, the ints
-    each rank's call returned for its own active requests (those its rank state
-    counts), gathered with the rank states, as `plan(..., rank_payloads=...)`
-    (indexed by rank). It is called only while KV-balanced admission is on. Every
-    call on every rank must return the same number of ints. Such a planner is
-    refused with Helix context parallelism or pipeline parallelism, whose peers
-    the gather does not span.
+    `rank_payload(active_requests) -> list[int]` receives every rank's ints,
+    gathered with the rank states, as `plan(..., rank_payloads=...)` (indexed by
+    rank). Each rank passes the active requests its rank state counts. Every
+    call must return the same number of ints. Such a planner is refused with
+    Helix context parallelism or pipeline parallelism, which the gather does not
+    span.
     """
 
     def window(self, max_new_requests: int, free_slots: int) -> int:
@@ -449,9 +448,9 @@ class RuntimeHooks:
     # TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE stays.
     dspark_ancestral_override: bool = False
     # Under attention DP the ranks agree on whether a one-model speculative step samples greedily (the group AND of
-    # the all-greedy flags, before the CUDA graph key is built), as under LM-head TP: the model's sampled draft path
-    # runs a collective across the ranks, so every rank must take the same path. Refused under attention DP with
-    # speculative_config.max_concurrency, which lets each rank turn speculation on or off on its own.
+    # the all-greedy flags, before the CUDA graph key is built), as under LM-head TP, because the model's sampled
+    # draft path runs a collective across the ranks. Refused with speculative_config.max_concurrency (see
+    # check_adp_group_sampling_agreement).
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_group_sampling_agreement: the decoder runner exchanges the
     # all-greedy flags before the graph key; the key is the engine's.
     adp_group_sampling_agreement: bool = False
@@ -554,7 +553,7 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging: shortest-uncached-first aging and started-request
     # protection; context ordering is the scheduler's.
     ctx_srpt_aging: bool = False
-    # With ctx_srpt_aging: the scheduling passes a waiting context request ages after (None: 600).
+    # With ctx_srpt_aging: the scheduling passes after which a waiting context request ages (None: 600).
     # TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides it.
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_max_wait_passes: the aging threshold of shortest-uncached-
     # first ordering; context ordering is the scheduler's.
@@ -607,16 +606,15 @@ class RuntimeHooks:
     # execution stream / copy engine / default priority; applied before the transfer agent is created.
     bounce_scatter_on_order_stream: bool = False
     # Under attention DP, run the next iteration's request fetch right after the forward launch, overlapping the GPU
-    # step; the next schedule takes its requests (see PyExecutor._adp_early_fetch_armed for the
-    # configurations that refuse it). Read by this model's executor at construction.
+    # step (see PyExecutor._adp_fetch_after_launch, and _adp_early_fetch_armed for the configurations that refuse
+    # it). Read by this model's executor at construction.
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_fetch_after_launch: the fetch moves after the launch; the
     # loop is the executor's.
     adp_fetch_after_launch: bool = False
     # Per-slice wait deadline, in seconds, of the native KV sender's unowned KV and AUX writes; a write in flight past
-    # it is parked so the worker serves the items queued behind it (see native/transfer.py). None waits for every
-    # write. Remaining limit: a grouped, fabric or owned write, or a backpressured result socket, can still delay the
-    # items held behind a parked write, including a request's own AUX write. Applied before the KV cache transceiver
-    # is created (transfer.set_model_send_slice_deadline).
+    # it is parked so the worker serves the items queued behind it (see native/transfer.py for which writes can be
+    # parked). None waits for every write. Applied before the KV cache transceiver is created
+    # (transfer.set_model_send_slice_deadline).
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_send_slice_deadline_s: the sender's per-slice wait; applied
     # before the transceiver is created.
     kv_send_slice_deadline_s: Optional[float] = None
@@ -627,18 +625,18 @@ class RuntimeHooks:
     # cache is clamped or skipped; the resize is the manager's.
     adp_resize_guard: bool = False
     # A disaggregated worker counts its in-flight KV sends and buffered transfer-failure responses as live work in
-    # the idle vote, and reaps finished sends before the transfer timeout check. Read by this model's executor at
-    # construction.
+    # the idle vote (see py_executor._num_inflight_kv_sends), and reaps finished sends before the transfer timeout
+    # check. Read by this model's executor at construction.
     # MV2-EXCEPTION(modelcore): engine executor loop - kv_send_reap: in-flight KV sends count as live work in the idle
     # vote and are reaped before the timeout check; both are the executor's.
     kv_send_reap: bool = False
-    # The one-model speculative metadata re-uploads its per-request slot-id table (batch_slot_ids, read by rejection
-    # sampling and the penalties) only when the batch's slot ids change, instead of copying it every step.
+    # The one-model speculative metadata uploads its per-request slot-id table (batch_slot_ids, read by rejection
+    # sampling and the penalties) only when the batch's slot ids change, instead of every step.
     # MV2-EXCEPTION(modelcore): engine speculative metadata - spec_slot_ids_changed_only: the shared SpecMetadata skips
     # an unchanged slot-id upload; the upload is the metadata's.
     spec_slot_ids_changed_only: bool = False
     # The KV cache estimation pass builds its probe managers (target and draft) with no host tier (host_cache_size
-    # 0) instead of the automatic one, whose host memory stays resident after the probe; the final managers keep
+    # 0) instead of the automatic one, whose host memory stays resident after the probe. The final managers keep
     # the configured tiers. Passed to the KV cache creator by the executor creator.
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_estimation_without_host_tier: the estimation probes' tier
     # layout; the probes are built by the KV cache creator before the model serves.
@@ -667,7 +665,6 @@ class RuntimeHooks:
     no_mix_steps: bool = False
     # With no_mix_steps: the scheduling passes, with or without generation rows, that hold context back after each
     # context step (0: none).
-
     # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_decode_interval: decode-only steps after a context step;
     # step composition is the scheduler's.
     no_mix_decode_interval: int = 0

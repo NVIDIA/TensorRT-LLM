@@ -899,16 +899,15 @@ def _ctx_batch_wait_skip_enabled(hooks: RuntimeHooks) -> bool:
 
 
 def _num_inflight_kv_sends(executor: "PyExecutor") -> int:
-    """KV-transfer work `executor`'s rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
+    """Count the KV-transfer work `executor`'s rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
 
-    Context requests whose KV send is in flight, plus responses buffered for
-    the next synced flush: under attention DP a failed request (a KV
-    transfer error or timeout) leaves `active_requests` at once while its
-    error response waits in `_pending_transfer_responses` (or, for a
-    timeout, in the coordinator's `_pending_timed_out_requests`) for the
-    flush later in the iteration. Counting them keeps the fetch from
-    blocking on the request queue before that flush runs, and keeps a
-    worker with sends outstanding polling them.
+    That is the context requests whose KV send is in flight, plus responses
+    buffered for the next synced flush: under attention DP a failed request
+    (a KV transfer error or timeout) leaves `active_requests` at once while
+    its error response waits in `_pending_transfer_responses` (or, for a
+    timeout, in the coordinator's `_pending_timed_out_requests`). Counting
+    them keeps the fetch from blocking on the request queue before that
+    flush runs, and keeps a worker with sends outstanding polling them.
     """
     if (not getattr(executor, "_kv_send_reap", False)
             or executor.kv_cache_transceiver is None):
@@ -935,8 +934,7 @@ def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
         # Imported on use: only an opted-in model needs the table.
         from tensorrt_llm._torch.custom_ops import mxfp8_cute_pinned_tactics
         mxfp8_cute_pinned_tactics.arm()
-    # Process-wide, so set from every executor's hooks: a later executor whose
-    # model does not opt in turns it back off (_disarm_allreduce_size_heuristic).
+    # Process-wide; see distributed.ops.set_allreduce_size_heuristic.
     from tensorrt_llm._torch.distributed import ops as distributed_ops
     distributed_ops.set_allreduce_size_heuristic(hooks.allreduce_size_heuristic)
     return hooks.late_compile_detect
@@ -1106,8 +1104,8 @@ class PyExecutor:
     # RuntimeHooks.kv_send_reap; read once at construction.
     _kv_send_reap = False
     # RuntimeHooks.adp_fetch_after_launch (see _adp_fetch_after_launch).
-    # Opted in at construction; armed (None until the overlap loop first asks)
-    # when the configuration allows it. The requests an early fetch activated
+    # Opted in at construction; armed when the configuration allows it (None
+    # until the overlap loop first asks). The requests an early fetch activated
     # and its fetch counters wait for the next _prepare_and_schedule_batch.
     _adp_fetch_after_launch_opted_in = False
     _adp_early_fetch: Optional[bool] = None
@@ -1117,7 +1115,6 @@ class PyExecutor:
     # True while _adp_fetch_after_launch runs its fetch.
     _adp_fetching_after_launch = False
     # RuntimeHooks.lean_request_admission; read once at construction.
-
     _lean_request_admission = False
     # Post-launch admission on an attention-DP disaggregated generation
     # server; see _init_postlaunch_admit. ``_postlaunch_build`` stages the
@@ -4927,8 +4924,7 @@ class PyExecutor:
         if (self.active_requests
                 and self.active_requests[-1].is_attention_dp_dummy):
             pad_dummy = self.active_requests.pop()
-        # Keeps this fetch off the idle wait (see _fetch_and_enqueue_requests):
-        # the errors a failed step buffered go out in this pass's flush.
+        # Keeps this fetch off the idle wait (see _fetch_and_enqueue_requests).
         self._adp_fetching_after_launch = True
         try:
             new_requests = self._fetch_and_activate_new_requests()
@@ -4946,7 +4942,7 @@ class PyExecutor:
         self._adp_fetched_early = True
 
     def _take_adp_early_fetch(self) -> List[LlmRequest]:
-        """The requests the early fetch activated that are still active, with its fetch counters applied."""
+        """Return the early-fetched requests that are still active, and apply the early fetch's counters."""
         self._adp_fetched_early = False
         fetched_all, fetched_cur_rank = self._adp_early_fetch_counts
         self._adp_early_fetch_counts = (0, 0)
@@ -4962,7 +4958,7 @@ class PyExecutor:
         return [req for req in new_requests if id(req) in active]
 
     def _early_fetched_ids(self) -> Set[int]:
-        """Object ids of the requests the early fetch activated that wait for the next schedule."""
+        """Return the object ids of the early-fetched requests waiting for the next schedule."""
         return {id(req) for req in self._adp_early_requests}
 
     def _has_pending_connector_transfers(self) -> bool:
@@ -11777,8 +11773,8 @@ class PyExecutor:
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
         # The attention-DP early fetch runs on every rank right after a launch,
-        # before that pass flushes its responses and buffered errors, so it
-        # never takes the idle wait.
+        # before the pass flushes its responses and buffered errors, so it never
+        # takes the idle wait.
         idle = (not control_pending and total_num_live_requests == 0
                 and len(waiting_queue) == 0 and not pending_cancel_holds_vote
                 and not self.is_shutdown

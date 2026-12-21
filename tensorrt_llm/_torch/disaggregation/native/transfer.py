@@ -137,18 +137,13 @@ LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
 # Number of worker threads for KV transfer queues (default: 1)
 KV_TRANSFER_NUM_THREADS = int(os.environ.get("TRTLLM_KV_TRANSFER_NUM_THREADS", "1"))
 
-# Per-slice wait deadline of KV and AUX sends without physical ownership (RuntimeHooks.kv_send_slice_deadline_s);
-# None waits for every write. A (request, peer) stream is pinned to one sender worker, so one transfer that does not
-# complete holds every item queued behind it, and their KV pages. A KV slice or AUX write in flight past the
-# deadline is parked: its task stays TRANSFERRING, its in-flight reservation and peer lease stay held (cancellation
-# keeps refusing), the worker serves the items queued behind it, and the parked write completes or fails through
-# the normal delivery once the transfer agent reports a terminal state. Items of the same stream wait behind a
-# parked write and are released in order once it settles, so result order is kept. Only a single unowned write
-# through the agent's fallback path, whose status reports in_progress, can be parked; every other write (direct
-# writes under agent recovery, owned, fabric and grouped writes, and statuses without in_progress) keeps its own
-# wait. An unparked fallback write whose status reports in_progress is waited for in poll steps while its worker
-# holds parked writes, which settle between the steps; the items held behind them still wait for that write.
-# Remaining limit: an unparkable write (grouped, fabric or owned) or a backpressured result socket still delays
+# Per-slice wait deadline of KV and AUX writes without physical ownership (RuntimeHooks.kv_send_slice_deadline_s);
+# None waits for every write. A (request, peer) stream is pinned to one sender worker, so a stalled write holds every
+# item queued behind it. A write in flight past the deadline is parked: its task stays TRANSFERRING, its in-flight
+# reservation and peer lease stay held, and the worker serves the other items. The parked write settles through the
+# normal delivery once the agent reports a terminal state; items of its stream wait behind it, so result order is
+# kept. Only a single unowned write through the agent's fallback path, whose status reports in_progress, can be
+# parked. An unparkable write (direct, owned, fabric or grouped) or a backpressured result socket can still delay
 # the items held behind a parked write on its worker, including a request's own AUX write.
 
 _model_send_slice_deadline_s: Optional[float] = None
@@ -1037,7 +1032,7 @@ _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 
 
 class Sender(SenderBase):
-    # Per-slice send deadline in ms (set_model_send_slice_deadline); None: every slice is waited for.
+    # Per-slice send deadline in ms (see set_model_send_slice_deadline); None: no deadline.
     _slice_deadline_ms: Optional[int] = None
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
@@ -2339,8 +2334,8 @@ class Sender(SenderBase):
         held = self._parked_blocked[thread_idx] if parking else {}
         if parking:
             self._thread_local.worker_idx = thread_idx
-        # Set by the stop sentinel while slices are still parked: the worker settles them (and delivers the items
-        # held behind them) before it exits, as a worker waiting for a slice would.
+        # Set by the stop sentinel while writes are parked: the worker settles them and delivers the items held
+        # behind them before it exits.
         stopping = False
         try:
             while True:
@@ -2360,7 +2355,7 @@ class Sender(SenderBase):
                     time.sleep(_SEND_PARK_POLL_S)
                     continue
                 if len(parked) >= _SEND_PARK_MAX:
-                    # No room to park another slice: settle parked ones before taking more work.
+                    # No room to park another write: settle parked ones before taking more work.
                     time.sleep(_SEND_PARK_POLL_S)
                     continue
                 if self._pending_settlements[thread_idx]:
@@ -2381,7 +2376,7 @@ class Sender(SenderBase):
                 if isinstance(write_meta, _SessionQuiescence):
                     key = (write_meta.unique_rid, write_meta.peer_rank)
                     if key in held:
-                        # Its stream has a parked write: the acknowledgment goes out after that write's result.
+                        # Its stream has a parked write: acknowledge after that write's result.
                         held[key].append(write_meta)
                         continue
                     if not self._send_session_quiesced(write_meta):
@@ -2390,7 +2385,7 @@ class Sender(SenderBase):
                     continue
                 if isinstance(write_meta, tuple):
                     if held and len(write_meta) == 3 and write_meta[2] in held:
-                        # A rejection of a stream with a parked write: it must not overtake that write's report.
+                        # Its stream has a parked write: the rejection must not overtake that write's report.
                         held[write_meta[2]].append(write_meta)
                         continue
                     self._send_rejection(write_meta)
@@ -2402,7 +2397,7 @@ class Sender(SenderBase):
                 if held:
                     key = (write_meta.unique_rid, write_meta.peer_rank)
                     if key in held:
-                        # Same (request, peer) stream as a parked write: keep its order.
+                        # Its stream has a parked write: keep the order.
                         held[key].append(write_meta)
                         continue
                 try:
@@ -2438,7 +2433,7 @@ class Sender(SenderBase):
                 dealers.clear()
 
     def _can_park(self) -> bool:
-        """Whether this send worker may park a slice past the deadline (see set_model_send_slice_deadline)."""
+        """Whether this send worker may park a write past the deadline (see _SEND_PARK_MAX)."""
         if self._slice_deadline_ms is None:
             return False
         idx = getattr(self._thread_local, "worker_idx", None)
@@ -2855,7 +2850,7 @@ class Sender(SenderBase):
             )
             return
 
-        # [whether the backend took the write]; a list so a parked slice's settlement reads what its callback set.
+        # Whether the backend took the write; a list so a parked slice's settlement reads what its callback set.
         submitted = [False]
         submission_callback: Optional[Callable[[], None]] = None
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -2914,8 +2909,8 @@ class Sender(SenderBase):
             except (_DestinationDrainUnproven, _TransferNotSubmittedError) as error:
                 transfer_result = error
             except _TransferDeadlineExpired as expired:
-                # The record outlives this frame: drop the traceback, which would keep the frame (and the
-                # statuses it references) alive until the slice settles.
+                # The record outlives this frame: drop the traceback, which would keep the frame and its statuses
+                # alive until the slice settles.
                 expired.with_traceback(None)
                 self._park_send(
                     _ParkedKvSend(
@@ -4003,7 +3998,7 @@ class Sender(SenderBase):
             return False
         if self._slice_deadline_ms is not None and self._stream_has_parked_send(thread_idx, key):
             # A parked write of this stream may still access the destination. The worker holds the marker behind
-            # that write, so this does not happen on its path.
+            # that write, so its own path does not reach this.
             return False
         try:
             self._get_or_connect_thread_dealer(marker.endpoint).send(

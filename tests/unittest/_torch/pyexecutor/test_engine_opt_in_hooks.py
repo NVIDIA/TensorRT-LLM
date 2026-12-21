@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Engine behaviour a model opts into through RuntimeHooks: each one is off for a model that declares
-nothing, and does what its field says when declared. Device-free: the engine objects are built without
-their constructors and given only the state the code under test reads."""
+"""Engine behaviour a model opts into through RuntimeHooks.
+
+Each item is off for a model that declares nothing and does what its field says when declared. Device-free: the
+engine objects are built without their constructors and given only the state the code under test reads.
+"""
 
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
@@ -291,8 +293,10 @@ def test_dflash_module_and_plain_hooks_are_installed_and_cleared_without_registr
 
 
 def test_the_dspark_next_input_override_gets_the_rows_or_declines():
-    """DSv4DSparkWorker hands the step tail its next-input arguments and returns its rows; when the tail declines,
-    the stock path builds them (each row's last accepted token, then its drafts)."""
+    """The step tail gets the next-input arguments and its rows are returned.
+
+    When the tail declines, the stock path builds the rows: each row's last accepted token, then its drafts.
+    """
     from tensorrt_llm._torch.speculative import dspark as dspark_module
 
     # Wider than one warp, so the stock path is the base class's device-free one.
@@ -338,7 +342,7 @@ def test_the_allreduce_heuristic_is_armed_only_by_the_opt_in(monkeypatch):
     # A later executor whose model does not opt in turns it back off.
     _arm_runtime_opt_ins(RuntimeHooks())
     assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
-    # The executor path for a model that opts into none of the armed features.
+    # An executor whose model arms none of the runtime opt-ins disarms it too.
     _arm_runtime_opt_ins(RuntimeHooks(allreduce_size_heuristic=True))
     _disarm_allreduce_size_heuristic()
     assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
