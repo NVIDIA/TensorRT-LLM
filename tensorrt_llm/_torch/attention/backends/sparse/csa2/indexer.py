@@ -4,13 +4,17 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+import os
+from typing import TYPE_CHECKING, Callable, Optional, cast
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_indexer_supported
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import (
+    is_sm103_device,
+    sm103_indexer_supported,
+)
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
 if IS_CUTLASS_DSL_AVAILABLE:
@@ -21,6 +25,7 @@ from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, maybe_pin_memory
+from tensorrt_llm.logger import logger
 
 try:
     from tensorrt_llm.deep_gemm import (
@@ -42,6 +47,7 @@ from ..dsa.indexer import (
     _split_prefill_queries,
 )
 from ..dsa.params import DSAParams
+from ..dsa.throwaway_topk import THROWAWAY_TOPK_ENV, ThrowawayPrefillTopK
 from ..params import use_self_sampling_gvr
 from .block_select import PUBLISH_BLOCK, block_select_
 from .decode_select import (
@@ -65,7 +71,13 @@ from .kernel import (
     paged_finalize_sorts,
     prefetch_candidate_blocks_,
 )
-from .metadata import CSA2IndexerGroup, CSA2TrtllmMetadata, block_select_batch, csa2_side_stream
+from .metadata import (
+    FULL_PREFILL_MIN_KEYS,
+    CSA2IndexerGroup,
+    CSA2TrtllmMetadata,
+    block_select_batch,
+    csa2_side_stream,
+)
 from .params import CSA2ForwardState, CSA2Layout, CSA2Mode, CSA2Params
 from .quantization import (
     INDEX_DATA_BYTES,
@@ -73,6 +85,49 @@ from .quantization import (
     INDEX_SCALE_BYTES,
     pack_index_queries_split,
 )
+
+if TYPE_CHECKING:
+    from .cache_manager import CSA2CacheManager
+
+
+def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK | None:
+    """Build one MXFP4 workspace after KV allocation, before collective-bearing forwards."""
+    layout = manager.layout
+    if (
+        not IS_CUTLASS_DSL_AVAILABLE
+        or (layout.index_heads, layout.index_head_dim, layout.index_topk) != (32, 128, 512)
+        or os.environ.get(THROWAWAY_TOPK_ENV, "1") != "1"
+        or not any(
+            layout.compress_ratios[i] == 2 and i != layout.candidate_source_layer_id
+            for i in layout.kv_source_layer_ids
+        )
+        or not is_sm103_device()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    # GLOBAL records alone give an upper bound on the length that the KV quota admits.
+    capacity = manager.get_max_resource_count() // manager.get_cache_bytes_per_token()
+    max_keys = min(manager.max_seq_len // 2, capacity // 2, 1 << 19)
+    # Keep the wrapper context bound valid for every width accepted by can_run.
+    max_keys -= max_keys % 256
+    if max_keys < FULL_PREFILL_MIN_KEYS:
+        return None
+    try:
+        runner = ThrowawayPrefillTopK(
+            n_heads=32,
+            index_topk=512,
+            compress_ratio=2,
+            # An odd context has one more token at the same compressed width.
+            max_context_length=2 * max_keys + 1,
+            device=torch.device("cuda", torch.cuda.current_device()),
+            logits_dtype=torch.float32,
+            qkv_dtype="mxfp4",
+        )
+        return runner if runner.warmup() else None
+    except (ImportError, ValueError, RuntimeError) as error:
+        logger.warning(f"CSA2 fused prefill Top-K prewarm skipped. {error}")
+        return None
+
 
 # Prefill scores narrower than this keep the exact radix TopK.
 _SELF_SAMPLING_PREFILL_MIN_COLUMNS = 8192
@@ -445,6 +500,9 @@ class CSA2Indexer(Indexer):
         keys: int,
         rows: int,
         visible: torch.Tensor,
+        *,
+        data_out: torch.Tensor | None = None,
+        scales_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Concatenate the prepared pieces' compressed prefixes in one launch.
 
@@ -452,8 +510,16 @@ class CSA2Indexer(Indexer):
         ``[5, rows]`` row bounds of ``gather_prefix_keys_``.
         """
         device = visible.device
-        data = torch.empty((keys, INDEX_DATA_BYTES), dtype=torch.int8, device=device)
-        scales = torch.empty(keys, dtype=torch.int32, device=device)
+        data = (
+            data_out
+            if data_out is not None
+            else torch.empty((keys, INDEX_DATA_BYTES), dtype=torch.int8, device=device)
+        )
+        scales = (
+            scales_out
+            if scales_out is not None
+            else torch.empty(keys, dtype=torch.int32, device=device)
+        )
         valid = torch.empty(keys, dtype=torch.bool, device=device)
         bounds = torch.empty((5, rows), dtype=torch.int32, device=device)
         gather_prefix_keys_(
@@ -469,6 +535,54 @@ class CSA2Indexer(Indexer):
             bounds,
         )
         return data, scales, valid, bounds
+
+    def _try_run_throwaway(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        kv_source: int,
+        group: CSA2IndexerGroup,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        q_scale: torch.Tensor,
+        visible: torch.Tensor,
+        output: torch.Tensor,
+    ) -> bool:
+        """Gather one dense prefix at offset zero. Never lend staging to a packed batch."""
+        runner = cast("CSA2CacheManager", metadata.kv_cache_manager).throwaway_topk
+        if (
+            group.throwaway_prefix is None
+            or runner is None
+            or not group.is_prefill
+            or group.descriptors.shape[0] != 1
+            or self.head_dim != 128
+            or q.shape[1] != 32
+            or self.top_k.gvr_deterministic
+            or metadata.is_cuda_graph
+            or torch.cuda.is_current_stream_capturing()
+            or not is_sm103_device(q.device)
+            or runner._failed
+            or not runner.can_run(group.keys)
+        ):
+            return False
+        prefix = group.throwaway_prefix
+        keys, scales, valid, bounds = self._gather_prefix(
+            metadata,
+            kv_source,
+            group.descriptors,
+            group.keys,
+            q.shape[0],
+            visible,
+            data_out=runner._k_stage[: group.keys].view(torch.int8),
+            scales_out=runner._k_scale_stage[: group.keys].view(torch.int32).flatten(),
+        )
+        if not runner.run_chunk(
+            q, weights, keys, scales, output, kv_prefix_len=prefix, plan_cache={}, q_scale=q_scale
+        ):
+            return False
+        finalize_selection_(
+            output, group.width, valid=valid, row_starts=bounds[0], row_lengths=bounds[2]
+        )
+        return True
 
     def _packed_group_schedule(
         self,
@@ -539,56 +653,80 @@ class CSA2Indexer(Indexer):
         if group.width <= 0 and group.sizes is None:
             output[first:last].fill_(-1)
             return
-        if group.keys > 0:
-            keys, scales, valid, rows = self._gather_prefix(
+        fused = (
+            group.keys > 0
+            and group.throwaway_prefix is not None
+            and publish is None
+            and self._try_run_throwaway(
+                metadata,
+                kv_source,
+                group,
+                q_data[lo:hi],
+                weights[lo:hi],
+                q_scale[lo:hi],
+                visible,
+                output[lo:hi],
+            )
+        )
+        if group.keys > 0 and not fused:
+            # A declined whole request needs fresh storage and the original logits budget.
+            keys, scales, valid, bounds = self._gather_prefix(
                 metadata, kv_source, group.descriptors, group.keys, hi - lo, visible
             )
-            row_starts, row_ends, row_lengths, row_widths, zeros = rows.unbind(0)
-            logits = self._call_mqa_logits(
-                q_data[lo:hi],
-                keys,
-                scales,
-                weights[lo:hi],
-                row_starts,
-                row_ends,
-                q_scale[lo:hi],
-                clean_logits=False,
-                max_seqlen_k=-(-group.width // 8) * 8,
-                schedule_meta=self._packed_group_schedule(
-                    metadata, kv_source, group, visible, row_starts, row_ends, q_data.shape[1]
-                ),
-            )
-            mask_packed_logits_(logits, valid, row_starts, row_lengths)
-            if publish is not None:
-                publish(logits, valid, 0, lo, row_starts, row_ends, row_widths)
-            if group.is_prefill:
-                self.select_prepared_scores(logits, output[lo:hi], zeros, row_lengths)
-            else:
-                local_prior = (
-                    prior[lo - prior_start : hi - prior_start] if prior is not None else None
+            step = group.fallback_rows or hi - lo
+            for start in range(lo, hi, step):
+                stop = min(start + step, hi)
+                row_starts, row_ends, row_lengths, row_widths, zeros = bounds[
+                    :, start - lo : stop - lo
+                ].unbind(0)
+                logits = self._call_mqa_logits(
+                    q_data[start:stop],
+                    keys,
+                    scales,
+                    weights[start:stop],
+                    row_starts,
+                    row_ends,
+                    q_scale[start:stop],
+                    clean_logits=False,
+                    max_seqlen_k=-(-group.width // 8) * 8,
+                    schedule_meta=self._packed_group_schedule(
+                        metadata, kv_source, group, visible, row_starts, row_ends, q_data.shape[1]
+                    ),
                 )
-                if local_prior is not None:
-                    safe = local_prior.long().clamp(0, logits.shape[1] - 1)
-                    backed = (local_prior >= 0) & (local_prior < row_lengths[:, None])
-                    backed &= logits.gather(1, safe) > -torch.inf
-                    local_prior = torch.where(backed, local_prior, -1)
-                self.select_prepared_scores(
-                    logits,
-                    output[lo:hi],
-                    None,
-                    row_lengths,
-                    is_prefill=False,
-                    radix_aux_indices=radix[0][lo:hi],
-                    radix_aux_logits=radix[1][lo:hi],
-                    gvr_prior_indices=local_prior,
+                mask_packed_logits_(logits, valid, row_starts, row_lengths)
+                if publish is not None:
+                    publish(logits, valid, 0, start, row_starts, row_ends, row_widths)
+                if group.is_prefill:
+                    self.select_prepared_scores(logits, output[start:stop], zeros, row_lengths)
+                else:
+                    local_prior = (
+                        prior[start - prior_start : stop - prior_start]
+                        if prior is not None
+                        else None
+                    )
+                    if local_prior is not None:
+                        safe = local_prior.long().clamp(0, logits.shape[1] - 1)
+                        backed = (local_prior >= 0) & (local_prior < row_lengths[:, None])
+                        backed &= logits.gather(1, safe) > -torch.inf
+                        local_prior = torch.where(backed, local_prior, -1)
+                    self.select_prepared_scores(
+                        logits,
+                        output[start:stop],
+                        None,
+                        row_lengths,
+                        is_prefill=False,
+                        radix_aux_indices=radix[0][start:stop],
+                        radix_aux_logits=radix[1][start:stop],
+                        gvr_prior_indices=local_prior,
+                    )
+                finalize_selection_(
+                    output[start:stop],
+                    logits.shape[1],
+                    valid=valid,
+                    row_starts=row_starts,
+                    row_lengths=row_lengths,
                 )
-            finalize_selection_(
-                output[lo:hi],
-                logits.shape[1],
-                valid=valid,
-                row_starts=row_starts,
-                row_lengths=row_lengths,
-            )
+                del logits
         if group.sizes is not None:
             tensors = (output, *sharded)
             gathered = allgather(

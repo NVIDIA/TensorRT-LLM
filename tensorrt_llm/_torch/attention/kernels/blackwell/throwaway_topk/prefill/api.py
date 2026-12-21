@@ -695,6 +695,18 @@ class ThrowawayTopK:
         )
         self.shared_fp8_queries = shared_fp8_queries
         # Validated ends fit N; aligned N contains every complete 128-key tile.
+        # The sampler estimates a threshold. Both stages that rank keys must use
+        # DeepGEMM's FP32 head reduction for the CSA2 interleaved filter.
+        csa2_reduction = (
+            compression_ratio == 2
+            and heads == 32
+            and top_k == 512
+            and self.qkv_dtype == "mxfp4"
+            and logits_dtype == torch.float32
+            and safe
+            and n >= 64 * top_k
+            and torch.cuda.get_device_capability(q.device) == (10, 3)
+        )
         filt = compile_filter(
             self.qkv_dtype,
             top_k,
@@ -710,6 +722,7 @@ class ThrowawayTopK:
             safe,
             8,
             q8192_glm_dual_kv=q8192_glm_dual_kv,
+            csa2_reduction=csa2_reduction,
             q8192_pair_queries=(
                 m >= 8192
                 and heads == 32
@@ -913,6 +926,8 @@ class ThrowawayTopK:
             tuning.update(max_w_in_reg=heads, num_epi_subtiles=1)
         if self.qkv_dtype == "fp8":
             tuning["max_umma_pipeline"] = True
+        if csa2_reduction:
+            tuning["csa2_reduction"] = True
         recovery_splits = 16 if self.qkv_dtype == "fp8" else 8
         recovery = _compile_gemm(
             self.qkv_dtype,

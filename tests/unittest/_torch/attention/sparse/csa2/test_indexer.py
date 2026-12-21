@@ -13,6 +13,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.compressor import CSA2Co
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
     _HAS_SPARSE_MQA_LOGITS,
     CSA2Indexer,
+    prewarm_full_prefill_topk,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
@@ -594,6 +595,159 @@ class _StridedOwner:
 
     def index_pages_per_global_page(self, layer):
         return (self.tokens_per_block // self.layout.compress_ratios[layer]) // 64
+
+
+class _FullPrefillOwner(_StridedOwner):
+    def __init__(self, width):
+        keys = pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
+        super().__init__(CSA2Layout((2,), (0,), (0,)), keys)
+        self.max_seq_len = width * 2 + 1
+        self.throwaway_topk = None
+        self.table = torch.arange(width // 64, dtype=torch.int32).view(1, -1)
+
+    def get_max_resource_count(self):
+        return self.max_seq_len * self.get_cache_bytes_per_token()
+
+    def get_cache_bytes_per_token(self):
+        return 178
+
+    def batch_intervals_mapped(self, specs, begin, counts, width, rows):
+        assert begin.tolist() == [0] and rows.tolist() == [0]
+        return bool((self.table[0, : counts[0]] >= 0).all())
+
+
+def _full_prefill_case(rows, width):
+    manager = _FullPrefillOwner(width)
+    prefix = width * 2 - rows + 1
+    metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=rows)
+    metadata.kv_cache_manager = manager
+    metadata.mapping = Mapping()
+    metadata.csa2_kv_sources = {0: 0}
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_query_ranges = [(0, rows)]
+    metadata.csa2_request_start_positions = [prefix]
+    metadata.csa2_token_requests = torch.zeros(rows, device="cuda", dtype=torch.int64)
+    metadata.csa2_request_lengths = [rows]
+    metadata.csa2_global_max_positions = {0: width}
+    metadata.csa2_global_page_sizes = {0: 64}
+    metadata.csa2_global_page_tables = {0: manager.table.cuda()}
+    metadata.csa2_visible_lengths = {0: (torch.arange(rows, device="cuda") + prefix + 1) // 2}
+    metadata.csa2_indices = {}
+    metadata.indexer_q_split_threshold = -1
+    q, _, weights = _projected(rows)
+    state = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(rows, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q,
+        index_weights=-weights,
+    )
+    return CSA2Indexer(manager.layout, 0, 32, 128), state, manager
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_sm103_full_prefill_throwaway(monkeypatch):
+    """Compare fused, declined and unmapped prefixes against the bounded FP32 path."""
+    if get_sm_version() != 103:
+        pytest.skip("SM103 only")
+    monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
+    # Use a small tail tile with the production key width and kernel specialization.
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.attention.backends.sparse.csa2.metadata.FULL_PREFILL_MIN_ROWS", 256
+    )
+    torch.manual_seed(3801)
+    rows, width = 257, 32768
+    indexer, state, manager = _full_prefill_case(rows, width)
+    metadata = state.metadata
+    metadata.indexer_max_chunk_size = 128
+    _plan_indexer(metadata)
+    assert len(metadata.csa2_indexer_groups[0]) == 3
+    expected = indexer(state, 0, rows)
+    monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK", "0")
+    assert prewarm_full_prefill_topk(manager) is None
+    monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK")
+    with monkeypatch.context() as context:
+        context.setattr(manager, "get_max_resource_count", lambda: 1024)
+        assert prewarm_full_prefill_topk(manager) is None
+    runner = prewarm_full_prefill_topk(manager)
+    assert runner is not None and runner.num_keys == width
+    assert runner.logits_dtype == torch.float32
+    manager.throwaway_topk = runner
+    _plan_indexer(metadata)
+    (group,) = metadata.csa2_indexer_groups[0]
+    assert group.throwaway_prefix == 2 * width - rows + 1
+    assert group.fallback_rows == 128
+    calls = []
+    run_chunk = runner.run_chunk
+
+    def check_stage(q, weights, keys, scales, out, **kwargs):
+        assert keys.data_ptr() == runner._k_stage.data_ptr()
+        assert scales.data_ptr() == runner._k_scale_stage.data_ptr()
+        calls.append(kwargs["kv_prefix_len"])
+        return run_chunk(q, weights, keys, scales, out, **kwargs)
+
+    monkeypatch.setattr(runner, "run_chunk", check_stage)
+    actual = indexer(state, 0, rows)
+    assert calls == [2 * width - rows + 1]
+    assert torch.equal(actual, expected)
+
+    # Four heads cancel at the selection boundary. Left-to-right addition loses
+    # one epsilon and ranks key 512 above key 511. DeepGEMM adds even heads first.
+    query = torch.eye(32, 128, device="cuda", dtype=torch.bfloat16)
+    keys = torch.zeros(width, 128, device="cuda", dtype=torch.bfloat16)
+    keys[:511, 0] = 1
+    keys[511, :4] = 1
+    keys[512, 4] = 1
+    eps = 2.0**-25
+    head_weights = torch.zeros(rows, 32, device="cuda")
+    head_weights[:, :5] = torch.tensor([1, eps, -1, eps, 1.5 * eps], device="cuda")
+    boundary = dataclasses.replace(
+        state, index_q=query.expand(rows, -1, -1).contiguous(), index_weights=head_weights
+    )
+    original = manager.index_pages
+    manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
+    selected = indexer(boundary, 0, rows)
+    assert torch.equal(selected, torch.arange(512, device="cuda").expand_as(selected))
+    # At a tie either of the two equal boundary scores is valid.
+    keys[512] = keys[511]
+    manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
+    tied = indexer(boundary, 0, rows)
+    assert torch.equal(tied[:, :511], selected[:, :511])
+    assert ((tied[:, 511] == 511) | (tied[:, 511] == 512)).all()
+    manager.index_pages = original
+
+    def decline(q, weights, keys, scales, out, **kwargs):
+        keys.zero_()
+        scales.zero_()
+        out.fill_(-1)
+        return False
+
+    monkeypatch.setattr(runner, "run_chunk", decline)
+    assert torch.equal(indexer(state, 0, rows), expected)
+    with monkeypatch.context() as context:
+        context.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        _plan_indexer(metadata)
+        assert all(g.throwaway_prefix is None for g in metadata.csa2_indexer_groups[0])
+
+    # A TP shard starts at a local offset, while the gathered K starts at zero.
+    with monkeypatch.context() as context:
+        context.setattr(metadata, "mapping", Mapping(world_size=2, tp_size=2, rank=1))
+        context.setattr(metadata, "indexer_q_split_threshold", 1)
+        _plan_indexer(metadata)
+        (shard,) = metadata.csa2_indexer_groups[0]
+        assert shard.sizes == [128, 129]
+        assert shard.throwaway_prefix == group.throwaway_prefix + 128
+
+    # A hole scores zero before masking. All valid keys here have nonpositive scores.
+    manager.table[0, 1] = -1
+    metadata.csa2_global_page_tables[0].copy_(manager.table)
+    _plan_indexer(metadata)
+    assert all(g.throwaway_prefix is None for g in metadata.csa2_indexer_groups[0])
+    masked = indexer(state, 0, rows)
+    manager.throwaway_topk = None
+    _plan_indexer(metadata)
+    assert torch.equal(masked, indexer(state, 0, rows))
+    assert ((masked >= 0) & ((masked < 64) | (masked >= 128))).all()
 
 
 class _TwoOwners:

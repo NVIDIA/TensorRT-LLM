@@ -2073,8 +2073,12 @@ class DecoderWarmup:
 
         from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
             CSA2Indexer,
+            prewarm_full_prefill_topk,
             prewarm_prefill_topk,
             prewarm_sparse_candidate_kernels,
+        )
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+            FULL_PREFILL_MIN_ROWS,
         )
         from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode, CSA2Params
 
@@ -2117,9 +2121,19 @@ class DecoderWarmup:
                 widths = []
             if widths:
                 logger.info(f"CSA2 prefill Top-K prewarm compiled widths {widths}")
+            runner = kv_cache_manager.throwaway_topk
+            if (
+                runner is None
+                and self._config.max_num_tokens >= FULL_PREFILL_MIN_ROWS
+                and os.environ.get("TRTLLM_DISAGG_ROLE") != "generation"
+            ):
+                runner = prewarm_full_prefill_topk(kv_cache_manager)
         torch.cuda.synchronize()
         if self.mapping.tp_size > 1 and self.dist is not None:
-            self.dist.tp_allgather(1)
+            # All TP ranks must plan the same groups, even when one workspace did not fit.
+            if not all(self.dist.tp_allgather(runner is not None)):
+                runner = None
+        kv_cache_manager.throwaway_topk = runner
         if compiled:
             logger.info("CSA2 sparse indexer prewarm complete")
 

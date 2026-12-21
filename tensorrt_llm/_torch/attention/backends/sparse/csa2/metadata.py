@@ -45,6 +45,10 @@ if TYPE_CHECKING:
     from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
 
+# Compressed prefix size and query count that amortize fused selection on SM103.
+FULL_PREFILL_MIN_KEYS = 32768
+FULL_PREFILL_MIN_ROWS = 4096
+
 _SWA_TILE = 128
 _HEAD_DIM = 512
 _TMA_MIN_BACKING_BYTES = 128 << 10
@@ -299,6 +303,9 @@ class CSA2IndexerGroup:
     width: int
     keys: int
     descriptors: torch.Tensor | None
+    # The fused selector needs a dense prefix in original token units.
+    throwaway_prefix: int | None = None
+    fallback_rows: int | None = None
 
 
 class _CoalescedUploads:
@@ -832,6 +839,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def indexer_sm(self) -> int:
         return _indexer_sm_version(self.csa2_token_requests.device)
 
+    def _can_fuse_prefix(self, owner: int, request: int, width: int) -> bool:
+        """Check the host page map before selection. Zero-filled holes can outrank negative scores."""
+        from .cache_manager import CSA2CacheRole
+
+        manager = cast("CSA2CacheManager", self.kv_cache_manager)
+        pages = ceil_div(width, self.csa2_global_page_sizes[owner])
+        return manager.batch_intervals_mapped(
+            [(owner, CSA2CacheRole.GLOBAL)],
+            np.zeros(1, dtype=np.int64),
+            np.asarray([pages], dtype=np.int64),
+            self.csa2_global_page_tables[owner].shape[1],
+            rows=np.asarray([request], dtype=np.int64),
+        )
+
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
@@ -870,10 +891,19 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
+        runner = getattr(self.kv_cache_manager, "throwaway_topk", None)
         self.csa2_indexer_groups = {}
         for owner in sorted({layer.kv_source for layer in modes if layer.mode == CSA2Mode.FULL}):
             ratio = layout.compress_ratios[owner]
             max_positions = self.csa2_global_max_positions[owner]
+            fuse = (
+                runner is not None
+                and sm == 103
+                and ratio == 2
+                and owner != layout.candidate_source_layer_id
+                and not self.is_cuda_graph
+                and not torch.cuda.is_current_stream_capturing()
+            )
             raw = []
             for request in range(requests):
                 begin, end = ranges[request]
@@ -884,6 +914,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
                 step = min(chunk_size, tile_rows(widest))
+                # The fused selector tiles Q internally and never allocates [rows, width].
+                # Isolate its gather so another request cannot alias the runner's K storage.
+                if (
+                    fuse
+                    and is_prefill
+                    and end - begin >= FULL_PREFILL_MIN_ROWS
+                    and widest >= FULL_PREFILL_MIN_KEYS
+                    and widest == (prefix + end - begin) // ratio
+                ):
+                    raw.append((True, [(begin, end, widest, request)], (prefix, step)))
+                    continue
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -892,15 +933,21 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         else min(max_positions, (prefix + stop - begin) // ratio)
                     )
                     piece = (start, stop, width, request)
-                    phase, group = raw[-1] if raw else (None, None)
-                    if not decoded and phase == is_prefill and width > 0 and group[-1][2] > 0:
+                    phase, group, whole = raw[-1] if raw else (None, None, None)
+                    if (
+                        whole is None
+                        and not decoded
+                        and phase == is_prefill
+                        and width > 0
+                        and group[-1][2] > 0
+                    ):
                         merged = max(width, *(block[2] for block in group))
                         if stop - group[0][0] <= min(chunk_size, tile_rows(merged)):
                             group.append(piece)
                             continue
-                    raw.append((is_prefill, [piece]))
+                    raw.append((is_prefill, [piece], None))
             groups = self.csa2_indexer_groups[owner] = []
-            for is_prefill, pieces in raw:
+            for is_prefill, pieces, whole in raw:
                 first, last = pieces[0][0], pieces[-1][1]
                 if pieces[0][2] <= 0:
                     groups.append(
@@ -919,6 +966,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         keys += piece_width
                         width = max(width, piece_width)
                 group = CSA2IndexerGroup(is_prefill, first, last, lo, hi, sizes, width, keys, None)
+                if whole is not None:
+                    prefix, step = whole
+                    # Only local execution can depend on page residency or workspace capacity.
+                    # All TP ranks must use the same group boundaries for the allgather.
+                    group.fallback_rows = step
+                    if runner.can_run(width) and self._can_fuse_prefix(owner, pieces[0][3], width):
+                        group.throwaway_prefix = prefix + local_start
                 groups.append(group)
                 slices.append((group, offset, len(rows)))
         self.csa2_indexer_decode_planned = not native_decode

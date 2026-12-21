@@ -155,9 +155,11 @@ class FP4PrefillMQALogitsKernel:
         native_bf16: bool = False,
         native_fp16: bool = False,
         input_dtype=cutlass.Float4E2M1FN,
+        csa2_reduction: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.pdl = bool(pdl)
+        self.csa2_reduction = csa2_reduction
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -1932,11 +1934,12 @@ class FP4PrefillMQALogitsKernel:
                                 # Preserve (S0+S2)+(S1+S3) rounding with two packed HADD2 instructions.
                                 result_t = (ps[0] + ps[2]) + (ps[1] + ps[3])
                             else:
-                                # Preserve left-to-right accumulation. ReLU scaling is already folded
-                                # into the register weights; do not rescale the final sum.
+                                # The register weights include ReLU scaling.
                                 if cutlass.const_expr(self.native_lowp):
                                     reduced=native_add(self.output_dtype,s_acc[0],s_acc[1])
                                     result_t=cutlass.Float32(self.output_dtype(native_lo(self.output_dtype,reduced)+native_hi(self.output_dtype,reduced)))
+                                elif cutlass.const_expr(self.csa2_reduction):
+                                    result_t = (s_acc[0] + s_acc[2]) + (s_acc[1] + s_acc[3])
                                 else:
                                     result_t = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
                             # drop * scale_val (FP4 SF baked into acc).
@@ -2275,11 +2278,12 @@ class FP4PrefillMQALogitsKernel:
                                 # Preserve (S0+S2)+(S1+S3) rounding with two packed HADD2 instructions.
                                 result_t = (ps[0] + ps[2]) + (ps[1] + ps[3])
                             else:
-                                # Preserve left-to-right accumulation. ReLU scaling is already folded
-                                # into the register weights; do not rescale the final sum.
+                                # The register weights include ReLU scaling.
                                 if cutlass.const_expr(self.native_lowp):
                                     reduced=native_add(self.output_dtype,s_acc[0],s_acc[1])
                                     result_t=cutlass.Float32(self.output_dtype(native_lo(self.output_dtype,reduced)+native_hi(self.output_dtype,reduced)))
+                                elif cutlass.const_expr(self.csa2_reduction):
+                                    result_t = (s_acc[0] + s_acc[2]) + (s_acc[1] + s_acc[3])
                                 else:
                                     result_t = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
                             # drop * scale_val (FP4 SF baked into acc).

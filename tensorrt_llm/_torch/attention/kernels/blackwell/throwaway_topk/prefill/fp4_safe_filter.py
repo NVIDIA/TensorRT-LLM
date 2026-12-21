@@ -180,6 +180,7 @@ class FP4PrefillMQALogitsKernel:
         offsets32: bool = False,
         glm_mid_kv: bool = False,
         glm_dual_kv: bool = False,
+        csa2_reduction: bool = False,
         glm_pair_skip_empty: bool = False,
         glm_direct_bounds: bool = False,
         dsv4_unroll: bool = False,
@@ -299,6 +300,7 @@ class FP4PrefillMQALogitsKernel:
         self.num_groups = 1 if num_heads==32 and top_k!=2048 and not glm_dual_kv else 2
         # Pair adjacent queries in MMA columns so FP32x2 needs no register shuffles.
         # Preserve the strict-mode schedule and all other head/tile layouts.
+        self.csa2_reduction = csa2_reduction
         self.interleaved_queries = (num_heads == 32 and top_k == 512
             and self.num_groups == 2 and num_epi_subtiles == 1
             and weights_prepared and self.block_q == 4 and mode == "filter"
@@ -2011,7 +2013,7 @@ class FP4PrefillMQALogitsKernel:
                                                 if cutlass.const_expr(pair_q==queries_per_wg//2-1):
                                                     cute.arch.mbarrier_arrive(math_barriers+self.num_umma_stages+umma_cons_state_0.index)
                                                     umma_cons_state_0.advance()
-                                                scores[local0],scores[local0+1]=interleaved_weighted_sum(cute.make_tensor(tTR_rAcc.iterator,cute.make_layout(32)),cute.make_tensor(tTR_rAcc.iterator+32,cute.make_layout(32)),glm_weights,local0,self.use_relu_trick,4278190080 if candidates.element_type==cutlass.Int32 else 4026531840)
+                                                scores[local0],scores[local0+1]=interleaved_weighted_sum(cute.make_tensor(tTR_rAcc.iterator,cute.make_layout(32)),cute.make_tensor(tTR_rAcc.iterator+32,cute.make_layout(32)),glm_weights,local0,self.use_relu_trick,4278190080 if candidates.element_type==cutlass.Int32 else 4026531840,self.csa2_reduction)
                                             else:
                                                 acc0=head_zero(self.output_dtype if self.native_lowp else None)
                                                 acc1=head_zero(self.output_dtype if self.native_lowp else None)
@@ -2128,7 +2130,7 @@ class FP4PrefillMQALogitsKernel:
                                         if cutlass.const_expr(pair_q==queries_per_wg//2-1):
                                             cute.arch.mbarrier_arrive(math_barriers+self.num_umma_stages+umma_cons_state_0.index)
                                             umma_cons_state_0.advance()
-                                        scores[local0],scores[local0+1]=interleaved_weighted_sum(cute.make_tensor(tTR_rAcc.iterator,cute.make_layout(32)),cute.make_tensor(tTR_rAcc.iterator+32,cute.make_layout(32)),glm_weights,local0,self.use_relu_trick,4278190080 if candidates.element_type==cutlass.Int32 else 4026531840)
+                                        scores[local0],scores[local0+1]=interleaved_weighted_sum(cute.make_tensor(tTR_rAcc.iterator,cute.make_layout(32)),cute.make_tensor(tTR_rAcc.iterator+32,cute.make_layout(32)),glm_weights,local0,self.use_relu_trick,4278190080 if candidates.element_type==cutlass.Int32 else 4026531840,self.csa2_reduction)
                                     else:
                                         acc0=head_zero(self.output_dtype if self.native_lowp else None)
                                         acc1=head_zero(self.output_dtype if self.native_lowp else None)
@@ -2455,8 +2457,9 @@ def _uniform_weight(ptr, *, loc=None, ip=None):
     return cutlass.Float32(value)
 
 @cute.jit
-def interleaved_weighted_sum(fragment0,fragment1,weights,local0,relu:cutlass.Constexpr,integer_mask:cutlass.Constexpr=15):
-    """Four FP32 chains per query, original head order and left-associated sum."""
+def interleaved_weighted_sum(fragment0,fragment1,weights,local0,relu:cutlass.Constexpr,integer_mask:cutlass.Constexpr=15,
+                             csa2_reduction: cutlass.Constexpr = False):
+    """Reduce four FP32 chains per query in the order of the selected scorer."""
     acc=cute.make_rmem_tensor((8,),cutlass.Float32)
     acc.fill(0.0)
     for h in cutlass.range_constexpr(32):
@@ -2475,10 +2478,19 @@ def interleaved_weighted_sum(fragment0,fragment1,weights,local0,relu:cutlass.Con
         w=cute.make_tensor(weights.iterator+local0*32+h*2,cute.make_layout(2)).load()
         chain=cute.make_tensor(acc.iterator+(h%4)*2,cute.make_layout(2))
         chain.store(indexer_fma_packed_f32x2(positive,w,chain.load(),rnd="rn"))
-    result=cute.make_tensor(acc.iterator,cute.make_layout(2)).load()
-    for chain in cutlass.range_constexpr(1,4):
-        other=cute.make_tensor(acc.iterator+chain*2,cute.make_layout(2)).load()
-        result=indexer_add_packed_f32x2(result,other,rnd="rn")
+    result = cute.make_tensor(acc.iterator, cute.make_layout(2)).load()
+    if cutlass.const_expr(csa2_reduction):
+        # Each pair contains the same head from two queries.
+        odd = cute.make_tensor(acc.iterator + 2, cute.make_layout(2)).load()
+        even_tail = cute.make_tensor(acc.iterator + 4, cute.make_layout(2)).load()
+        odd_tail = cute.make_tensor(acc.iterator + 6, cute.make_layout(2)).load()
+        even = indexer_add_packed_f32x2(result, even_tail, rnd="rn")
+        odd = indexer_add_packed_f32x2(odd, odd_tail, rnd="rn")
+        result = indexer_add_packed_f32x2(even, odd, rnd="rn")
+    else:
+        for chain in cutlass.range_constexpr(1,4):
+            other=cute.make_tensor(acc.iterator+chain*2,cute.make_layout(2)).load()
+            result=indexer_add_packed_f32x2(result,other,rnd="rn")
     return result[0],result[1]
 
 @cute.jit
