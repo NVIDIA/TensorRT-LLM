@@ -3520,6 +3520,14 @@ _STANDALONE_LAUNCH = {
     "tensor_parallel_size": 4,
     "enable_attention_dp": True,
 }
+_ULYSSES_STANDALONE_LAUNCH = {
+    "dwdp_config": _DENSE_ONLY,
+    "cuda_graph_config": None,
+    "tensor_parallel_size": 1,
+    "context_parallel_size": 8,
+    "cp_config": {"cp_type": "ULYSSES"},
+    "enable_attention_dp": False,
+}
 
 
 @pytest.mark.parametrize(
@@ -3544,6 +3552,84 @@ _STANDALONE_LAUNCH = {
         ({**_STANDALONE_LAUNCH, "cuda_graph_config": {}}, "cuda_graph_config=None"),
         ({**_STANDALONE_LAUNCH, "lora_config": {}}, "lora_config=None"),
         ({**_STANDALONE_LAUNCH, "pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
+        (_ULYSSES_STANDALONE_LAUNCH, None),
+        ({**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {}}, None),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "enable_attention_dp": True},
+            "enable_attention_dp=False with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "tensor_parallel_size": 2},
+            "tensor_parallel_size=1 with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
+            "cp_config.cp_type=ULYSSES",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
+            "cp_config.cp_type",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": True,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": False,
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DFlash",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "MTP",
+                    "num_nextn_predict_layers": 1,
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
+        (
+            {**_STANDALONE_LAUNCH, "context_parallel_size": 0},
+            "context_parallel_size >= 1",
+        ),
     ],
 )
 def test_dwdp_launch_rules_match_runtime(
@@ -3592,3 +3678,28 @@ def test_dwdp_launch_rules_leave_unset_fields_to_runtime(
         TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         assert Draft202012Validator(schemas[filename]).is_valid(launch), filename
+
+
+def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict]) -> None:
+    """A disagg worker inheriting top-level Ulysses CP is not rejected by the attention-DP rule."""
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    disagg_ulysses = {
+        "context_parallel_size": 8,
+        "cp_config": {"cp_type": "ULYSSES"},
+        "context_servers": {
+            "dwdp_config": _DENSE_ONLY,
+            "cuda_graph_config": None,
+            "tensor_parallel_size": 1,
+            "enable_attention_dp": False,
+        },
+    }
+    assert validator.is_valid(disagg_ulysses)
+    assert not validator.is_valid(
+        {
+            **disagg_ulysses,
+            "context_servers": {
+                **disagg_ulysses["context_servers"],
+                "context_parallel_size": 1,
+            },
+        }
+    )

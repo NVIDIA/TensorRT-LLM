@@ -514,6 +514,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "enable_tokenization_cache_split_encode"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "encode_only"
     },
     {
@@ -1791,7 +1796,8 @@
         "mistral_large_4",
         "musespark",
         "nemotron-v3",
-        "qwen4"
+        "qwen4",
+        "ergo"
       ],
       "capture_policy": "allowlist|none",
       "kind": "categorical",

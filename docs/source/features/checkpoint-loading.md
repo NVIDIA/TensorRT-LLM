@@ -412,8 +412,9 @@ options to speed up weight loading via efficient streaming from storage.
   files into the OS page cache if there is enough CPU memory. It then maps
   each file one time, and loads each tensor to GPU through a view of that
   mapping. There could be many read contentions. For the model families that
-  load their checkpoint lazily, it does not read the files ahead: each rank
-  reads only the tensors that it loads.
+  load their checkpoint lazily, each rank then reads only the tensors that it
+  loads. It does not read the files first for a model that drops the page
+  cache of its checkpoint files while it loads them.
 - `rank_striped_read_ahead`: It divides the checkpoint files into pieces and
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.

@@ -113,6 +113,8 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default TIMEOUT (30)
+  # MV2-EXCEPTION(accuracy-test): pre-merge l0_b300 runs this case on sm_103; this post-merge entry runs it on sm_107.
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen435bA3bNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_mmmu_long_context TIMEOUT (60)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_spcompress_attention[uses_spcompress=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_spcompress_attention[uses_spcompress=True]
