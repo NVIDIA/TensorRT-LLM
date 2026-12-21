@@ -81,6 +81,8 @@ class HfCheckpointLoader(BaseCheckpointLoader):
             # The model remapper drops unowned keys before touching their
             # slices. Eager loading or read-ahead would read those bytes anyway.
             loader = self.weight_loader
+            # `uses_context_only_lazy_loading` accepts only the built-in loader.
+            assert isinstance(loader, HfWeightLoader)
             loader._reset_checkpoint_io_status()
             status = loader._last_checkpoint_io_status
             status.selected = CheckpointIOPolicy.NATIVE
