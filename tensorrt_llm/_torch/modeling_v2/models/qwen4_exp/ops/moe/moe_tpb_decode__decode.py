@@ -20,7 +20,8 @@ Operands (`BlockExperts`), block-major, a rank's `blocks` as the loader lays the
 from __future__ import annotations
 
 import functools
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import NamedTuple, Sequence
 
 import torch
 
@@ -36,11 +37,15 @@ from .fp8_block_scale_moe_runner__cached_dispatch import dequantize_block_weight
 
 # torch.ops.mv2_qwen4_exp, the family's shared native code (csrc/fp8BlockMoeTpb*).
 native_ops = load_family_ops(__name__)
+_PDL = bool(get_env_enable_pdl())
 
 RANKS = 4
 MAX_ROWS = 8
+LAMPORT_SLOTS = 3
 #: Intermediate columns of one work item of the folded shared-expert slice (`SharedBlocks`).
 SHARED_ITEM_COLS = 32
+_SENTINEL_U32 = 0x80008000
+_NEG_ZERO_BF16_I16 = -32768  # 0x8000
 
 
 class Geometry(NamedTuple):
@@ -107,6 +112,225 @@ class SharedBlocks(NamedTuple):
     dn: torch.Tensor
 
 
+@dataclass
+class MoeTpbLamport:
+    """One rank's dedicated CUDA IPC slot buffers and per-unit slot counters for fusing the 4-rank
+    Lamport TP sum into `moe_tpb_decode` (`csrc/fp8BlockMoeTpb.cu`).
+    """
+
+    rank: int
+    hidden: int
+    max_rows: int
+    use_pdl: bool
+    ipc: object
+    peers: tuple[int, int, int, int]
+    counters: torch.Tensor
+
+    def takes(self, x: torch.Tensor) -> bool:
+        """Whether the fused epilogue takes a MoE site's `[rows, hidden]` bf16 activation `x`."""
+        return (
+            x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= self.max_rows
+            and x.shape[1] == self.hidden
+        )
+
+    @property
+    def workspace_bytes(self) -> int:
+        return LAMPORT_SLOTS * RANKS * self.max_rows * self.hidden * 2
+
+
+def build_lamport(mapping, hidden: int, use_pdl: bool | None = None) -> MoeTpbLamport:
+    """Open dedicated 3-slot CUDA IPC buffers and per-unit counters over `mapping`'s 4-rank TP
+    group (one node, before any CUDA graph capture) for `moe_tpb_decode`'s fused TP-sum epilogue.
+    """
+    from tensorrt_llm._ipc_utils import IpcMemory, cuda
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    rank, world = mapping.tp_rank, mapping.tp_size
+    assert world == RANKS, f"the launch sums over {RANKS} ranks, not {world}"
+    dist = Distributed.get(mapping)
+    dev = torch.device("cuda", torch.cuda.current_device())
+    cap = torch.cuda.get_device_capability(dev)
+    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    pdl = (_PDL if use_pdl is None else bool(use_pdl)) and cap[0] >= 9
+    err = None
+    try:
+        if cap[0] < 9:
+            raise ValueError(f"sm_{cap[0]}{cap[1]} < sm_90")
+        if int(hidden) not in {g.hidden for g in GEOMETRIES.values()}:
+            raise ValueError(f"hidden {hidden} has no compiled TPB geometry")
+    except Exception as exc:  # noqa: BLE001 - every rank learns it before the next collective
+        err = f"{type(exc).__name__}: {exc}"
+    votes = dist.tp_allgather((int(hidden), int(sms), pdl, err))
+    bad = [(r, v) for r, v in enumerate(votes) if v[3] is not None or v[:3] != votes[0][:3]]
+    if bad:
+        raise RuntimeError(f"moe_tpb_decode lamport build: ranks disagree or failed: {bad}")
+    nbytes = LAMPORT_SLOTS * RANKS * MAX_ROWS * int(hidden) * 2
+    ipc = IpcMemory(mapping, nbytes, open_ipc=True, label="moe_tpb_decode lamport slots")
+    init_err, counters, peers = None, None, ()
+    try:
+        assert ipc.open_ipc, "the TP group spans nodes: no CUDA IPC"
+        (status,) = cuda.cuMemsetD32(ipc.local_ptr, _SENTINEL_U32, nbytes // 4)
+        if status != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuMemsetD32 of the moe_tpb_decode lamport slots: {status!r}")
+        counters = torch.zeros((MAX_ROWS * (int(hidden) // 4),), dtype=torch.int32, device=dev)
+        peers = tuple(int(p) for p in ipc.peer_ptrs)
+        assert len(peers) == RANKS and all(p % 16 == 0 for p in peers), peers
+        torch.cuda.synchronize(dev)
+    except Exception as exc:  # noqa: BLE001 - coordinate failure before any rank falls back
+        init_err = f"{type(exc).__name__}: {exc}"
+    init_errs = dist.tp_allgather(init_err)
+    bad_init = [(r, e) for r, e in enumerate(init_errs) if e is not None]
+    if bad_init:
+        raise RuntimeError(f"moe_tpb_decode lamport init failed: {bad_init}")
+    return MoeTpbLamport(
+        rank=rank,
+        hidden=int(hidden),
+        max_rows=MAX_ROWS,
+        use_pdl=pdl,
+        ipc=ipc,
+        peers=peers,
+        counters=counters,
+    )
+
+
+def lamport_reference(inputs_in_rank_order: Sequence[torch.Tensor]) -> torch.Tensor:
+    """The 4-rank TP sum: each rank's bf16 partial (-0.0 as +0.0) summed in fp32 in rank order
+    from +0.0, rounded once.
+    """
+    acc = torch.zeros_like(inputs_in_rank_order[0], dtype=torch.float32)
+    for p in inputs_in_rank_order:
+        acc = acc + torch.where(p.view(torch.int16) == _NEG_ZERO_BF16_I16, 0.0, p.float())
+    return acc.to(torch.bfloat16)
+
+
+def check_lamport_blocks(
+    geometry: Geometry, rank: int, seed: int, device
+) -> tuple[BlockExperts, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deterministic `(blocks, sh_gu, sh_gl, sh_dn)` for `rank` driving normal multi-scale outputs,
+    guaranteed `-0.0bf16` partials (single-rank, all-4-rank, low/high/both bf16x2 lanes), bf16
+    subnormals and cross-rank cancelling columns.
+    """
+    B, H = geometry.blocks, geometry.hidden
+    kb = H // 128
+    items = geometry.shared_items
+    gen_shared = torch.Generator(device=device).manual_seed(seed * 7919 + 29)
+    pair_w1 = torch.randn(32, 256, H, generator=gen_shared, device=device, dtype=torch.float32)
+    pair_w2 = torch.randn(32, H, 128, generator=gen_shared, device=device, dtype=torch.float32)
+    sh_gl = (0.05 * torch.randn(H, generator=gen_shared, device=device)).to(torch.bfloat16)
+
+    gen = torch.Generator(device=device).manual_seed(seed * 7919 + rank + 1)
+    w1 = torch.empty((B, 256, H), dtype=torch.float8_e4m3fn, device=device)
+    w2 = torch.empty((B, H, 128), dtype=torch.float8_e4m3fn, device=device)
+    for lo in range(0, B, 64):
+        hi = min(lo + 64, B)
+        c1 = torch.randn(hi - lo, 256, H, generator=gen, device=device, dtype=torch.float32)
+        c2 = torch.randn(hi - lo, H, 128, generator=gen, device=device, dtype=torch.float32)
+        if lo == 0:
+            n = min(32, hi - lo)
+            c1[:n] = pair_w1[:n]
+            c2[:n] = pair_w2[:n]
+        # Intermediate column 0 has up == gate (`z * silu(z) > 0`), so negative tiny `w2[:, c, 0]`
+        # with `s2[:, 0] = 2^-135` produces negative fp32 values in `(-2^-134, 0)` that round to
+        # `-0.0bf16` (`0x8000`) after cluster reduction.
+        c1[:, 128, :] = c1[:, 0, :]
+        c2[:, :128, :] = 0.0
+        for c in (0, 1, 2, 3, 4, 7, 8, 9):
+            c2[:, c, 0] = -(2.0**-4)
+        for c in range(16 + rank, 64, 7):
+            c2[:, c, 0] = -(2.0**-4)
+        c2[:, 128:256, 1:] = 0.0
+        c2[:, 128:256, 0] = (rank + 1) * (1.0 if rank % 2 == 0 else -1.0)
+        sign = 1.0 if rank % 2 == 0 else -1.0
+        if lo == 0:
+            n = min(32, hi - lo)
+            c2[:n, 256::19, :] = sign * pair_w2[:n, 256::19, :]
+        w1[lo:hi] = c1.to(torch.float8_e4m3fn)
+        w2[lo:hi] = c2.to(torch.float8_e4m3fn)
+
+    s1_half = 0.02 + 0.03 * torch.rand(
+        (B, 1, kb), generator=gen, device=device, dtype=torch.float32
+    )
+    if B >= 32:
+        shared_s1 = 0.03 * torch.ones((32, 1, kb), device=device, dtype=torch.float32)
+        s1_half[:32] = shared_s1
+    s1 = s1_half.expand(B, 2, kb).contiguous()
+
+    s2 = (0.01 + 0.04 * torch.rand((B, kb), generator=gen, device=device, dtype=torch.float32)) * (
+        torch.exp2(torch.randint(-4, 5, (B, kb), generator=gen, device=device).float())
+    )
+    if B >= 32:
+        s2[:32, 2:] = 0.02
+    s2[:, 0] = 2.0**-135
+    s2[:, 1] = 2.0**-124
+
+    sh_gu = (0.05 * torch.randn((items, 64, H), generator=gen, device=device)).to(torch.bfloat16)
+    sh_dn = (0.05 * torch.randn((items, H, SHARED_ITEM_COLS), generator=gen, device=device)).to(
+        torch.bfloat16
+    )
+    sh_dn[:, :256, :] = 0
+    blocks = BlockExperts(w1.contiguous(), s1.contiguous(), w2.contiguous(), s2.contiguous(), rank)
+    return blocks, sh_gu.contiguous(), sh_gl.contiguous(), sh_dn.contiguous()
+
+
+def check_lamport_step(
+    rows: int, geometry: Geometry, seed: int, device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rank-replicated `(logits, xq, xsf, sh_x)` for `rows` tokens; deterministic per `seed`."""
+    H, E = geometry.hidden, geometry.experts
+    gen = torch.Generator(device=device).manual_seed(seed * 6151 + rows * 37 + 3)
+    logits = torch.randn((rows, E), generator=gen, device=device, dtype=torch.float32)
+    logits[0, :8] += 6.0
+    logits = logits.to(torch.bfloat16).contiguous()
+    xq = (1.5 * torch.randn((rows, H), generator=gen, device=device)).to(torch.float8_e4m3fn)
+    xsf = (0.25 + 0.5 * torch.rand((H // 128, rows), generator=gen, device=device)).float()
+    sh_x = (0.5 * torch.randn((rows, H), generator=gen, device=device)).to(torch.bfloat16)
+    return logits, xq.contiguous(), xsf.contiguous(), sh_x.contiguous()
+
+
+def self_check(
+    lam: MoeTpbLamport,
+    stock,
+    mapping,
+    geometry: Geometry | None = None,
+    seed: int = 6161,
+) -> dict:
+    """Compare `moe_tpb_decode(..., lamport=lam)` against `stock(...)` (`core.tp_sum(moe_tpb_decode(...))`)
+    across `rows=1..8` twice (both unfolded and, for `rows=3..8`, with `SharedBlocks` folded,
+    wrapping the 3 rotating slots) and against `lamport_reference` over the 4 ranks' partials; a
+    TP collective.
+    """
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    if geometry is None:
+        geometry = next(g for g in GEOMETRIES.values() if g.hidden == lam.hidden)
+    dist = Distributed.get(mapping)
+    dev = torch.device("cuda", torch.cuda.current_device())
+    blocks, sh_gu, sh_gl, sh_dn = check_lamport_blocks(geometry, lam.rank, seed, dev)
+    vs_stock, vs_reference, ref_points = [], [], []
+    probe = {(False, 1), (False, 4), (False, MAX_ROWS), (True, 4), (True, MAX_ROWS)}
+    for cycle in range(2):
+        for rows in range(1, lam.max_rows + 1):
+            logits, xq, xsf, sh_x = check_lamport_step(
+                rows, geometry, seed + 100 * cycle + rows, dev
+            )
+            modes = (False, True) if rows >= 3 else (False,)
+            for fold in modes:
+                shared = SharedBlocks(sh_x, sh_gu, sh_gl, sh_dn) if fold else None
+                got = moe_tpb_decode(logits, xq, xsf, blocks, shared, lam)
+                want = stock(logits, xq, xsf, blocks, shared)
+                vs_stock.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
+                if cycle == 0 and (fold, rows) in probe:
+                    part = moe_tpb_decode(logits, xq, xsf, blocks, shared)
+                    parts = [p.to(dev) for p in dist.tp_allgather(part.cpu())]
+                    ref = lamport_reference(parts)
+                    vs_reference.append(int((got.view(torch.int16) != ref.view(torch.int16)).sum()))
+                    ref_points.append((fold, rows))
+    torch.cuda.synchronize(dev)
+    return {"stock": vs_stock, "reference": vs_reference, "reference_rows": ref_points}
+
+
 def block_ids(rank: int, geometry: Geometry = QWEN38_FLASH) -> tuple[list[int], list[int]]:
     """(expert, block) of each of a rank's `geometry.blocks` blocks: j < experts is expert j's block
     (rank - j) % 4; with five blocks an expert, j >= experts is expert 4 (j - experts) + rank's block 4."""
@@ -131,7 +355,7 @@ def _workspace(device: torch.device) -> torch.Tensor:
 
 @functools.cache
 def _pdl(device_index: int) -> bool:
-    return get_env_enable_pdl() and torch.cuda.get_device_capability(device_index)[0] >= 9
+    return _PDL and torch.cuda.get_device_capability(device_index)[0] >= 9
 
 
 def _cells():
@@ -174,14 +398,15 @@ def _cells():
 
 
 class MoeTpbDecode(OpWrapper):
-    """`partial = moe_tpb_decode(logits, xq, xsf, blocks, shared=None)`.
+    """`out = moe_tpb_decode(logits, xq, xsf, blocks, shared=None, lamport=None)`.
 
     `logits` `[T, E]` bf16 (the front end's), `xq` `[T, H]` e4m3 and `xsf` `[H / 128, >= T]` fp32 its
     1x128 scales transposed (`moe_front_router_quant`'s), `blocks` this rank's `BlockExperts`, `shared`
-    this rank's slice of the shared expert to fold in (`SharedBlocks`, 3..8 rows). (H, E) is one of
-    `GEOMETRIES`, which also fixes the top-k. Returns the `[T, H]` bf16 partial of this rank's blocks:
-    the ranks' partials sum to the layer's routed experts (plus `sigmoid(gate logit) * shared` with
-    `shared`)."""
+    this rank's slice of the shared expert to fold in (`SharedBlocks`, 3..8 rows), and `lamport`
+    (`MoeTpbLamport`) optional 4-rank Lamport IPC state to fuse the TP sum into the epilogue. (H, E)
+    is one of `GEOMETRIES`, which also fixes the top-k. Returns this rank's `[T, H]` bf16 partial, or
+    the 4-rank TP sum when `lamport` is passed (bitwise equal to `lamport_tp_sum` over the partials).
+    """
 
     ARCHS = SERVED_ARCHS
     CELLS: tuple[Cell, ...] = _cells()
@@ -189,14 +414,33 @@ class MoeTpbDecode(OpWrapper):
     note = """
     Source: `torch_ext::fp8BlockMoeTpb` (`csrc/fp8BlockMoeTpbOp.cpp`, kernel in
     `csrc/fp8BlockMoeTpb.cu`). The clusters' partials meet through counters in the op's
-    per-device workspace, so calls on one device must not overlap in time. PDL per
-    `TRTLLM_ENABLE_PDL` on sm_90+.
+    per-device workspace, so calls on one device must not overlap in time. With `lamport`,
+    every rank of the 4-rank TP group calls it in lockstep over dedicated rotating IPC slots.
+    PDL per `TRTLLM_ENABLE_PDL` on sm_90+.
     """
 
-    def __call__(self, logits, xq, xsf, blocks: BlockExperts, shared: SharedBlocks | None = None):
+    def __call__(
+        self,
+        logits,
+        xq,
+        xsf,
+        blocks: BlockExperts,
+        shared: SharedBlocks | None = None,
+        lamport: MoeTpbLamport | None = None,
+    ):
         extra = {}
         if shared is not None:
             extra.update(sh_x=shared.x, sh_gu=shared.gu, sh_gl=shared.gl, sh_dn=shared.dn)
+        if lamport is not None:
+            p0, p1, p2, p3 = lamport.peers
+            extra.update(
+                lamport_counters=lamport.counters,
+                lamport_p0=p0,
+                lamport_p1=p1,
+                lamport_p2=p2,
+                lamport_p3=p3,
+            )
+        pdl = _pdl(logits.device.index) if lamport is None else lamport.use_pdl
         return native_ops.fp8_block_moe_tpb(
             logits,
             xq,
@@ -207,14 +451,24 @@ class MoeTpbDecode(OpWrapper):
             blocks.s2,
             int(blocks.rank),
             _workspace(logits.device),
-            _pdl(logits.device.index),
+            pdl,
             top_k=geometry_of(xq.shape[1], logits.shape[1]).top_k,
             **extra,
         )
 
-    def reference(self, logits, xq, xsf, blocks: BlockExperts, shared: SharedBlocks | None = None):
+    def reference(
+        self,
+        logits,
+        xq,
+        xsf,
+        blocks: BlockExperts,
+        shared: SharedBlocks | None = None,
+        lamport: MoeTpbLamport | None = None,
+    ):
         """The runner reference's arithmetic over this rank's blocks of `renorm_moe_routing_op`'s
-        routing, fp32, rounded once; with `shared`, plus `sigmoid(gate logit) * slice`."""
+        routing, fp32, rounded once; with `shared`, plus `sigmoid(gate logit) * slice`. `lamport`
+        is unused here (collective 4-rank sum is `lamport_reference`).
+        """
         routed = self._routed(logits, xq, xsf, blocks)
         if shared is None:
             return routed.to(torch.bfloat16)
@@ -245,7 +499,15 @@ class MoeTpbDecode(OpWrapper):
                 out.index_add_(0, tok, (act @ w2.t()) * w[tok, slot].float().unsqueeze(1))
         return out
 
-    def is_valid(self, logits, xq, xsf, blocks: BlockExperts, shared: SharedBlocks | None = None):
+    def is_valid(
+        self,
+        logits,
+        xq,
+        xsf,
+        blocks: BlockExperts,
+        shared: SharedBlocks | None = None,
+        lamport: MoeTpbLamport | None = None,
+    ):
         rows = logits.shape[0]
         assert logits.dtype == torch.bfloat16 and logits.is_contiguous(), logits.dtype
         assert logits.dim() == 2 and xq.dim() == 2, (tuple(logits.shape), tuple(xq.shape))
@@ -280,6 +542,19 @@ class MoeTpbDecode(OpWrapper):
                 shared.gu.is_contiguous()
                 and shared.gl.is_contiguous()
                 and shared.dn.is_contiguous()
+            )
+        if lamport is not None:
+            assert lamport.rank == blocks.rank and lamport.hidden == H, (
+                lamport.rank,
+                lamport.hidden,
+            )
+            assert rows <= lamport.max_rows, (rows, lamport.max_rows)
+            assert len(lamport.peers) == RANKS and all(p and p % 16 == 0 for p in lamport.peers)
+            assert (
+                lamport.counters.dtype == torch.int32
+                and lamport.counters.is_contiguous()
+                and lamport.counters.device == logits.device
+                and lamport.counters.numel() >= MAX_ROWS * (H // 4)
             )
 
 

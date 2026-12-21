@@ -912,6 +912,7 @@ def _pro_build(spec, seed):
         tokens_per_block=PRO_TPB, compress_ratio=PRO_CR, num_heads_q=hq, num_heads_k=hk, head_dim=PRO_D,
         index_heads=PRO_IH, index_head_dim=PRO_ID, index_q_col=iq_col, rotary_dim=PRO_ROT, eps=1e-6,
         mrope_section1=11, mrope_section2=10, rows_per_request=per,
+        with_index=spec.get("with_index", True),
     )  # fmt: skip
 
 
@@ -959,8 +960,10 @@ def _pro_check(got, want) -> None:
         a, b = a.float().reshape(-1, a.shape[-1]), b.float().reshape(-1, b.shape[-1])
         assert_within_ulp(a.to(torch.bfloat16), b.to(torch.bfloat16), PRO_ELEMENT_ULP, PRO_RMS_ULP)
 
+    with_index = g.get("with_index", True)
     banded(g["out"][:, :width], w["out"][:, :width])
-    banded(g["index_q"], w["index_q"])
+    if with_index:
+        banded(g["index_q"], w["index_q"])
     slots = _pro_written_slots(g)
     k_got = g["out"][:, hq * PRO_D : width].reshape(-1, hk, PRO_D)
     for t, page, slot in slots:
@@ -970,14 +973,15 @@ def _pro_check(got, want) -> None:
         )
         g["k_cache"][page, :, slot] = w["k_cache"][page, :, slot]
     ends = [(t, page, slot) for t, page, slot in slots if (slot + 1) % PRO_CR == 0]
-    if ends:
+    if with_index and ends:
         a = torch.stack([g["index_cache"][page, slot, 0] for _, page, slot in ends])
         b = torch.stack([w["index_cache"][page, slot, 0] for _, page, slot in ends])
         banded(a, b)
         for _, page, slot in ends:
             g["index_cache"][page, slot, 0] = w["index_cache"][page, slot, 0]
     g["out"][:, :width] = w["out"][:, :width]
-    g["index_q"].copy_(w["index_q"])
+    if with_index:
+        g["index_q"].copy_(w["index_q"])
     assert got[1].keys() == want[1].keys()
     for key, copy in got[1].items():
         differ = (copy != want[1][key]).nonzero()
@@ -1145,6 +1149,8 @@ def _sgc_build(spec, seed):
     elif gate == "contiguous":
         # A gate gathered out of the projection row (a draft-extend step's continuing rows).
         args["output_gate"] = torch.randn(rows, hq * d, generator=st.gen, device=DEV).to(q.dtype)
+    if "max_rows" in spec:
+        args["max_rows"] = spec["max_rows"]
     return args
 
 
@@ -1160,7 +1166,12 @@ def _check_sparse_gqa_splitk(cell, monkeypatch) -> None:
     _assert_straddles(args)
     q, k = args["q"], args["k_cache"]
     rows = q.shape[0]
-    assert _sgc_op.serves(q, k, args["selected_tokens"]), "the target sends this call here"
+    reach = args.get("max_rows")
+    assert _sgc_op.serves(q, k, args["selected_tokens"], max_rows=reach), (
+        "the target sends this call here"
+    )
+    if reach is not None:
+        assert not _sgc_op.serves(q, k, args["selected_tokens"]), "the op's table leaves it out"
     if "splits" in spec:
         width = args["selected_tokens"].shape[1]
         elem = 1 if spec["kv"] == torch.float8_e4m3fn else 2

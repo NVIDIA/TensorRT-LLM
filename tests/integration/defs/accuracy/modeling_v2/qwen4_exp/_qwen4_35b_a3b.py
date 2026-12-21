@@ -311,3 +311,28 @@ def assert_resend_reuses_conversation(llm: LLM, conversation_id: str) -> None:
     assert all(key in text[:max_tokens] for text in texts), (key, texts)
     reused = turns[1].outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks
     assert reused > 0, "the second turn reused no KV block of the first"
+
+
+def stochastic_passkey(
+    check: Check, llm: LLM, label: str, *, include_temperature_only: bool = False
+) -> None:
+    """Verify non-greedy sampling (top-k/top-p, plus optional temperature-only) on the loaded engine."""
+    max_tokens = passkey_max_tokens()
+    prompt, key = passkey_prompts(llm.tokenizer, (3000,))[1]
+    modes = [
+        (
+            "top-k/top-p",
+            SamplingParams(max_tokens=max_tokens, temperature=0.3, top_k=20, top_p=0.95, seed=42),
+        )
+    ]
+    if include_temperature_only:
+        modes.append(
+            ("temperature-only", SamplingParams(max_tokens=max_tokens, temperature=0.3, seed=42))
+        )
+
+    def _run(params: SamplingParams) -> None:
+        text = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0].text
+        assert key in text[:max_tokens], f"{label}: key {key!r} missing from {text[:max_tokens]!r}"
+
+    for mode_name, params in modes:
+        check(f"{label} stochastic passkey ({mode_name})", _run, params)

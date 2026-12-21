@@ -91,16 +91,20 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
 )
 
 from .qsa_nvfp4_verify_ptx import (
+    ballot,
+    cas_shared,
     ctz,
     gemm_ts,
     groups8,
     ldg2,
+    lds_u16,
     popc,
     red_or_shared,
     spread4,
     stg2,
     stg4,
     stg4f,
+    sts_u16,
     tcgen05_fence_after,
     tcgen05_fence_before,
 )
@@ -153,12 +157,22 @@ MAX_TAIL_SPLITS = 4
 #: Fewer request groups than this take the per-row kernel (GB300: it is as fast or faster
 #: below 32 rows at four rows a request, the grouped kernel from 32 rows up).
 MIN_GROUPS = 8
+#: Hash slots of the wide-table union (keys, then masks, from the start of the raw slots): at
+#: most three fifths of them filled, so a probe chain stays short.
+HASH = 4096
+#: Most rows a group of the hashed union (a mask holds four bits a row).
+HASH_MAX_RPR = 4
+#: Scan scratch words of the hashed union: (row, column round) x warp counts.
+HASH_SCAN_WORDS = 128
+#: Scan scratch words of the bitmap union (one count a warp).
+SCAN_WORDS = 32
 
 
 class _Layout(NamedTuple):
     """The shared-memory plan of one compile: bitmap words (`ngw` groups of four), the union's
-    group capacity, local tiles a CTA may own in one pass, union-scratch offsets in raw slot 0
-    and the table size in int32 words.
+    group capacity, local tiles a CTA may own in one pass, the union scratch's and the staged q
+    rows' offsets in the raw slots, the table size in int32 words, and whether the union is
+    hashed (`_layout`).
     """
 
     ngw: int
@@ -168,16 +182,14 @@ class _Layout(NamedTuple):
     u_ug: int
     u_bt: int
     tab_words: int
+    hashed: bool = False
+    u_q: int = RAW_BUF
+    scan_words: int = SCAN_WORDS
 
 
-def _layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: int):
-    """The kernel's shared-memory plan for `rpr` rows a group over a `width`-column expanded
-    selection and a `bt_width`-page block table, or None where it does not fit: the union
-    scratch (each row's token bitmap, the union's group list and the request's block-table
-    row) shares raw slot 0, the staged q rows raw slots 1-2.
-    """
-    if tpb % 4 or tpb & (tpb - 1) or rpr < 1 or rpr * group > BM:
-        return None
+def _bitmap_layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: int):
+    """The bitmap union: each row's token bitmap, the union's group list (ascending) and the
+    request's block-table row share raw slot 0, the staged q rows raw slots 1-2."""
     ngw = -(-(bt_width * tpb) // 128)
     nw = 4 * ngw
     # an expanded selection names at most ceil(width / 4) four-token groups a row
@@ -193,6 +205,46 @@ def _layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: i
         and 4 * tab_words + RAW_SLOTS * RAW_BUF + KV_SLOTS_BYTES <= SMEM_BUDGET
     )
     return _Layout(ngw, nw, ug_max, tmax, u_ug, u_bt, tab_words) if fits else None
+
+
+def _hashed_layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: int):
+    """The hashed union, for block tables too wide for the bitmaps: the hash's keys and masks
+    from the start of the raw slots (32 KB), then the staged q rows, then the union's list of
+    hash slots (u16, the first row's groups in column order, then each later row's new ones).
+    The block-table row is read from global memory at the resolve."""
+    if rpr > HASH_MAX_RPR:
+        return None
+    ug_max = rpr * -(-width // 4)
+    tmax = -(-(-(-ug_max // GPT)) // splits)
+    u_q = 2 * HASH * 4
+    u_ug = -(-(u_q + rpr * group * Q_LD) // 16) * 16
+    tab_words = 3 * tmax * GPT + 2 * tmax * rpr
+    n_i = -(-(-(-width // 4)) // THREADS)
+    fits = (
+        5 * ug_max <= 3 * HASH
+        # the q rows must lie in raw slots 1-2: the tile ring's first slot is reused at once
+        and u_q >= RAW_BUF
+        and u_ug + ug_max * 2 <= RAW_SLOTS * RAW_BUF
+        and rpr * n_i * (THREADS // 32) <= HASH_SCAN_WORDS
+        and 4 * tab_words + 4 * HASH_SCAN_WORDS + RAW_SLOTS * RAW_BUF + KV_SLOTS_BYTES
+        <= SMEM_BUDGET
+    )
+    if not fits:
+        return None
+    return _Layout(0, 0, ug_max, tmax, u_ug, 0, tab_words, True, u_q, HASH_SCAN_WORDS)
+
+
+def _layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: int):
+    """The kernel's shared-memory plan for `rpr` rows a group over a `width`-column expanded
+    selection and a `bt_width`-page block table, or None where it does not fit: the bitmap
+    union where its scratch fits raw slot 0, else the hashed union (any table width).
+    """
+    if tpb % 4 or tpb & (tpb - 1) or rpr < 1 or rpr * group > BM:
+        return None
+    lay = _bitmap_layout(rpr, group, width, bt_width, tpb, splits)
+    if lay is None:
+        lay = _hashed_layout(rpr, group, width, bt_width, tpb, splits)
+    return lay
 
 
 def _sigmoid_fast(x):
@@ -262,21 +314,28 @@ class _VerifyKernel:
         #: softmax warps holding live MMA rows (the rest only keep the barriers' counts)
         self.live_warps = -(-self.rows_m // 32)
         self.ngw, self.nw, self.ug_max, self.tmax = lay.ngw, lay.nw, lay.ug_max, lay.tmax
+        #: the hashed union (`_hashed_layout`) instead of the bitmaps
+        self.hashed = lay.hashed
+        self.scan_words = lay.scan_words
         self.raw_k = RAW_K
         self.raw_v = RAW_K
         self.raw_ks = RAW_KS
         self.raw_vs = RAW_VS
         self.raw_buf = RAW_BUF
         self.raw_bytes = RAW_SLOTS * RAW_BUF
-        # union scratch (raw slot 0, free between passes): bitmaps, group list, block-table row
+        # union scratch (free between passes): bitmaps, group list, block-table row in raw slot 0;
+        # hashed: keys and masks from the start of the raw slots, the slot list after the q rows
         self.u_bm = 0
         self.u_ug = lay.u_ug
         self.u_bt = lay.u_bt
+        self.u_hk = 0
+        self.u_hm = HASH * 4
         # q rows (bf16, 528-byte rows: conflict-free) in raw slots 1-2 until Q is in tensor memory
-        self.u_q = RAW_BUF
-        # tables (int32 words). Per group: K/V row offset and scale offset of its first token
-        # (16-byte units, -1 when the group does not resolve) and its (token, row) selection
-        # bytes; per (tile, row): the 64-bit selection word.
+        self.u_q = lay.u_q
+        # tables (int32 words). Per group: its page (-1 when the group does not resolve), the
+        # page slot of its first token and its (token, row) selection bytes; per (tile, row):
+        # the 64-bit selection word. `load_tiles` forms the 64-bit byte offsets: a pool view
+        # can span more than 2^31 16-byte units.
         self.t_roff = 0
         self.t_soff = self.tmax * GPT
         self.t_gmask = 2 * self.tmax * GPT
@@ -350,7 +409,7 @@ class _VerifyKernel:
             o_full: cute.struct.MemRange[Int64, 1]
             o_final: cute.struct.MemRange[Int64, 1]
             tmem_holding: Int32
-            scan: cute.struct.MemRange[Int32, 32]
+            scan: cute.struct.MemRange[Int32, self.scan_words]
             tab: cute.struct.Align[cute.struct.MemRange[Int32, self.tab_words], 16]
             raw: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, self.raw_bytes], 128]
             sK: cute.struct.Align[cute.struct.MemRange[F16, cute.cosize(k_layout)], 1024]
@@ -525,8 +584,6 @@ class _VerifyKernel:
         s_soff = s_tab + self.t_soff * 4
         s_gmask = s_tab + self.t_gmask * 4
         s_bits = s_tab + self.t_bits * 4
-        ks0, ks1, ks2 = self.ks
-        kss0, kss1 = self.kss
         pages = []
         gids = []
         for i in cutlass.range_constexpr(n_rs):
@@ -550,16 +607,176 @@ class _VerifyKernel:
                 nib = (_lds1(s_bm + (t * nw + wsel) * 4) >> sh) & 0xF
                 mw = mw | (spread4(nib) << t)
             okp = (kl < n_loc) & (ugi < n_ug) & (page >= 0) & (page < self.num_pages)
-            pg64 = cutlass.Int64(cutlass.max(page, 0))
-            sl0 = (gid * 4) % self.tpb
-            roff = (pg64 * ks0 + cutlass.Int64(kvh * ks1 + sl0 * ks2)) >> 4
-            soff = (pg64 * kss0 + cutlass.Int64(kvh * kss1 + sl0 * 16)) >> 4
-            roff = cutlass.Int32(cutlass.select_(okp, cutlass.Int32(roff), cutlass.Int32(-1)))
-            soff = cutlass.Int32(cutlass.select_(okp, cutlass.Int32(soff), cutlass.Int32(-1)))
+            pgw = cutlass.Int32(cutlass.select_(okp, page, cutlass.Int32(-1)))
             mw = cutlass.Int32(cutlass.select_(okp, mw, cutlass.Int32(0)))
             if slot < tmax * GPT:
-                _sts1(s_roff + slot * 4, roff)
-                _sts1(s_soff + slot * 4, soff)
+                _sts1(s_roff + slot * 4, pgw)
+                _sts1(s_soff + slot * 4, (gid * 4) % self.tpb)
+                _sts1(s_gmask + slot * 4, mw)
+        cute.arch.sync_threads()
+        for i in cutlass.range_constexpr(-(-(tmax * rpr) // THREADS)):
+            w = tidx + i * THREADS
+            if w < tmax * rpr:
+                kl = w // rpr
+                t = w % rpr
+                lo = cutlass.Int32(0)
+                hi = cutlass.Int32(0)
+                for gq in cutlass.range_constexpr(GPT):
+                    nb = (_lds1(s_gmask + (kl * GPT + gq) * 4) >> t) & 0x01010101
+                    nb = (nb | (nb >> 7) | (nb >> 14) | (nb >> 21)) & 0xF
+                    if const_expr(gq < 8):
+                        lo = lo | (nb << (4 * gq))
+                    else:
+                        hi = hi | (nb << (4 * (gq - 8)))
+                _sts1(s_bits + w * 8, lo)
+                _sts1(s_bits + w * 8 + 4, hi)
+        cute.arch.sync_threads()
+
+    @cute.jit
+    def _hash_insert(self, s_hk, s_hm, gid, bits):
+        """Insert group `gid` (linear probing over `HASH` slots; a key never moves once
+        placed) and OR `bits` into its mask; returns the slot."""
+        slot = ((gid * cutlass.Int32(-1640531535)) >> 20) & (HASH - 1)
+        probing = cutlass.Int32(1)
+        while probing != 0:
+            old = cas_shared(s_hk + slot * 4, cutlass.Int32(-1), gid)
+            if (old == -1) | (old == gid):
+                probing = cutlass.Int32(0)
+            else:
+                slot = (slot + 1) & (HASH - 1)
+        red_or_shared(s_hm + slot * 4, bits)
+        return slot
+
+    @cute.jit
+    def _union_hashed(self, act, r0, rows, sel_base, tidx, warp, lane, s_hk, s_hm, s_scan, s_ug):
+        """The union of the pass's rows' four-token groups in a shared hash (any table width):
+        the hash slots of the groups, each listed once by the lowest row naming it, in (row,
+        column) order at `s_ug` (deterministic whatever order the atomics ran in); returns their
+        count. A slot's mask holds each row's tokens of the group, four bits a row."""
+        rpr: cutlass.Constexpr = self.T
+        width: cutlass.Constexpr = self.width
+        ntok: cutlass.Constexpr = self.bt_width * self.tpb
+        n_q: cutlass.Constexpr = -(-width // 4)  # four-column quads a row
+        n_i: cutlass.Constexpr = -(-n_q // THREADS)
+        nwarps: cutlass.Constexpr = THREADS // 32
+        cute.arch.sync_threads()
+        # clear the hash: keys -1, masks 0
+        for i in cutlass.range_constexpr(-(-(HASH // 4) // THREADS)):
+            idx = tidx + i * THREADS
+            if idx < HASH // 4:
+                _sts4(s_hk + idx * 16, -1, -1, -1, -1)
+                _sts4(s_hm + idx * 16, 0, 0, 0, 0)
+        # thread: columns 4q .. 4q + 3 of each row, every load first
+        toks = []
+        for t in cutlass.range_constexpr(rpr):
+            row_sel = sel_base + cutlass.Int64(cutlass.min(r0 + t, rows - 1)) * (width * 4)
+            for i in cutlass.range_constexpr(n_i):
+                for u in cutlass.range_constexpr(4):
+                    colc = cutlass.min(4 * (tidx + i * THREADS) + u, width - 1)
+                    toks.append(_ldg1(row_sel + cutlass.Int64(colc * 4)))
+        cute.arch.sync_threads()
+        slots = []
+        for t in cutlass.range_constexpr(rpr):
+            live_t = ((act >> t) & 1) != 0
+            for i in cutlass.range_constexpr(n_i):
+                q4 = tidx + i * THREADS
+                gid = cutlass.Int32(-1)
+                bits = cutlass.Int32(0)
+                for u in cutlass.range_constexpr(4):
+                    tok = toks[(t * n_i + i) * 4 + u]
+                    ok = live_t & (4 * q4 + u < width) & (tok >= 0) & (tok < ntok)
+                    gid = cutlass.Int32(cutlass.select_(ok & (gid < 0), tok >> 2, gid))
+                    bits = bits | cutlass.Int32(
+                        cutlass.select_(ok, cutlass.Int32(1) << (tok & 3), cutlass.Int32(0))
+                    )
+                slot = cutlass.Int32(-1)
+                if gid >= 0:
+                    slot = self._hash_insert(s_hk, s_hm, gid, bits << (4 * t))
+                slots.append(slot)
+        cute.arch.sync_threads()
+        # owner: the lowest row naming the group; counts per (row, round) and warp
+        owns = []
+        for t in cutlass.range_constexpr(rpr):
+            for i in cutlass.range_constexpr(n_i):
+                k = t * n_i + i
+                own = cutlass.Int32(0)
+                if slots[k] >= 0:
+                    msk = _lds1(s_hm + slots[k] * 4)
+                    own = cutlass.Int32(
+                        cutlass.select_((ctz(msk) >> 2) == t, cutlass.Int32(1), cutlass.Int32(0))
+                    )
+                owns.append(own)
+                ball = ballot(own)
+                if lane == 0:
+                    _sts1(s_scan + (k * nwarps + warp) * 4, popc(ball))
+        cute.arch.sync_threads()
+        # place: rounds in (row, round) order, warps within a round, lanes within a warp
+        lt_mask = (cutlass.Int32(1) << lane) - 1
+        total = cutlass.Int32(0)
+        for k in cutlass.range_constexpr(rpr * n_i):
+            cnt_lane = cutlass.Int32(0)
+            if lane < nwarps:
+                cnt_lane = _lds1(s_scan + (k * nwarps + lane) * 4)
+            before_w = cute.arch.warp_reduction_sum(
+                cutlass.Int32(cutlass.select_(lane < warp, cnt_lane, cutlass.Int32(0)))
+            )
+            round_tot = cute.arch.warp_reduction_sum(cnt_lane)
+            ball = ballot(owns[k])
+            pos = total + before_w + popc(ball & lt_mask)
+            if owns[k] != 0:
+                if pos < self.ug_max:
+                    sts_u16(s_ug + pos * 2, slots[k])
+            total = total + round_tot
+        cute.arch.sync_threads()
+        return cutlass.min(total, self.ug_max)
+
+    @cute.jit
+    def _resolve_hashed(
+        self, lead, kvh, split, nsplit, n_loc, n_ug, tidx, s_hk, s_hm, s_ug, s_tab, mBT
+    ):
+        """`_resolve` over the hashed union: every local tile's groups (K/V row offset and scale
+        offset of the group's first token, (token, row) selection bytes), then each (tile, verify
+        row)'s 64-bit selection word. The page comes from the block table in global memory."""
+        rpr: cutlass.Constexpr = self.T
+        tmax: cutlass.Constexpr = self.tmax
+        tpb: cutlass.Constexpr = self.tpb
+        n_rs: cutlass.Constexpr = -(-(tmax * GPT) // THREADS)
+        s_roff = s_tab + self.t_roff * 4
+        s_soff = s_tab + self.t_soff * 4
+        s_gmask = s_tab + self.t_gmask * 4
+        s_bits = s_tab + self.t_bits * 4
+        pages = []
+        gids = []
+        msks = []
+        for i in cutlass.range_constexpr(n_rs):
+            slot = tidx + i * THREADS
+            kl = slot // GPT
+            ugi = (split + kl * nsplit) * GPT + slot % GPT
+            ok = (kl < n_loc) & (ugi < n_ug)
+            hs = cutlass.Int32(0)
+            if ok:
+                hs = lds_u16(s_ug + cutlass.min(ugi, self.ug_max - 1) * 2)
+            gid = cutlass.Int32(cutlass.select_(ok, _lds1(s_hk + hs * 4), cutlass.Int32(0)))
+            msk = cutlass.Int32(cutlass.select_(ok, _lds1(s_hm + hs * 4), cutlass.Int32(0)))
+            col = cutlass.min(cutlass.max((gid * 4) // tpb, 0), self.bt_width - 1)
+            pg = mBT[cutlass.max(lead, 0), col]
+            pages.append(cutlass.Int32(cutlass.select_(ok, pg, cutlass.Int32(-1))))
+            gids.append(gid)
+            msks.append(msk)
+        for i in cutlass.range_constexpr(n_rs):
+            slot = tidx + i * THREADS
+            page = pages[i]
+            gid = gids[i]
+            msk = msks[i]
+            mw = cutlass.Int32(0)
+            for t in cutlass.range_constexpr(rpr):
+                mw = mw | (spread4((msk >> (4 * t)) & 0xF) << t)
+            okp = (page >= 0) & (page < self.num_pages) & (msk != 0)
+            pgw = cutlass.Int32(cutlass.select_(okp, page, cutlass.Int32(-1)))
+            mw = cutlass.Int32(cutlass.select_(okp, mw, cutlass.Int32(0)))
+            if slot < tmax * GPT:
+                _sts1(s_roff + slot * 4, pgw)
+                _sts1(s_soff + slot * 4, (gid * 4) % tpb)
                 _sts1(s_gmask + slot * 4, mw)
         cute.arch.sync_threads()
         for i in cutlass.range_constexpr(-(-(tmax * rpr) // THREADS)):
@@ -600,12 +817,19 @@ class _VerifyKernel:
         mBT,
     ):
         """Union + resolve of one pass; returns the CTA's local tile count."""
-        s_bm = s_raw + self.u_bm
         s_ug = s_raw + self.u_ug
-        s_bt = s_raw + self.u_bt
-        n_ug = self._union(
-            act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_scan, s_ug, s_bt, mBT
-        )
+        if const_expr(self.hashed):
+            s_hk = s_raw + self.u_hk
+            s_hm = s_raw + self.u_hm
+            n_ug = self._union_hashed(
+                act, r0, rows, sel_base, tidx, warp, lane, s_hk, s_hm, s_scan, s_ug
+            )
+        else:
+            s_bm = s_raw + self.u_bm
+            s_bt = s_raw + self.u_bt
+            n_ug = self._union(
+                act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_scan, s_ug, s_bt, mBT
+            )
         n_tiles = (n_ug + GPT - 1) // GPT
         n_loc = cutlass.Int32(
             cutlass.select_(
@@ -614,7 +838,12 @@ class _VerifyKernel:
                 cutlass.Int32(0),
             )
         )
-        self._resolve(lead, kvh, split, nsplit, n_loc, n_ug, tidx, s_bm, s_ug, s_tab, s_bt)
+        if const_expr(self.hashed):
+            self._resolve_hashed(
+                lead, kvh, split, nsplit, n_loc, n_ug, tidx, s_hk, s_hm, s_ug, s_tab, mBT
+            )
+        else:
+            self._resolve(lead, kvh, split, nsplit, n_loc, n_ug, tidx, s_bm, s_ug, s_tab, s_bt)
         return n_loc
 
     @cute.kernel
@@ -856,6 +1085,7 @@ class _VerifyKernel:
                 elif warp >= LOAD_WARP0:
                     self.load_tiles(
                         tidx - 32 * LOAD_WARP0,
+                        kvh,
                         g,
                         n_loc,
                         s_raw,
@@ -952,6 +1182,7 @@ class _VerifyKernel:
     def load_tiles(
         self,
         lt,
+        kvh,
         g,
         n_loc,
         s_raw,
@@ -972,7 +1203,8 @@ class _VerifyKernel:
         s_roff = s_tab + self.t_roff * 4
         s_soff = s_tab + self.t_soff * 4
         s_gmask = s_tab + self.t_gmask * 4
-        tok16: cutlass.Constexpr = self.ks[2] // 16
+        ks0, ks1, ks2 = self.ks
+        kss0, kss1 = self.kss
         q8 = lt % 8
         for kl in cutlass.range(n_loc):
             gg = g + kl
@@ -988,21 +1220,27 @@ class _VerifyKernel:
             for i in cutlass.range_constexpr(BN // 8):
                 n = lt // 8 + 8 * i
                 slot = kl * GPT + n // 4
-                roff = _lds1(s_roff + slot * 4)
+                page = _lds1(s_roff + slot * 4)
+                sl = _lds1(s_soff + slot * 4) + n % 4
                 mw = _lds1(s_gmask + slot * 4)
-                ok = (roff >= 0) & (((mw >> (8 * (n % 4))) & 0xFF) != 0)
+                ok = (page >= 0) & (((mw >> (8 * (n % 4))) & 0xFF) != 0)
                 nb = cutlass.Int32(cutlass.select_(ok, cutlass.Int32(16), cutlass.Int32(0)))
-                off = cutlass.Int64(cutlass.max(roff, 0) + (n % 4) * tok16 + q8) * 16
+                off = cutlass.Int64(cutlass.max(page, 0)) * ks0 + cutlass.Int64(
+                    kvh * ks1 + sl * ks2 + 16 * q8
+                )
                 _cp16z(rk + n * RAW_LD + 16 * q8, k_base + off, nb)
                 _cp16z(rv + n * RAW_LD + 16 * q8, v_base + off, nb)
             slot = kl * GPT + lt // 4
-            soff = _lds1(s_soff + slot * 4)
+            page = _lds1(s_roff + slot * 4)
+            sl = _lds1(s_soff + slot * 4) + lt % 4
             mw = _lds1(s_gmask + slot * 4)
-            ok = (soff >= 0) & (((mw >> (8 * (lt % 4))) & 0xFF) != 0)
-            gok = (soff >= 0) & (mw != 0)
+            ok = (page >= 0) & (((mw >> (8 * (lt % 4))) & 0xFF) != 0)
+            gok = (page >= 0) & (mw != 0)
             nb = cutlass.Int32(cutlass.select_(ok, cutlass.Int32(16), cutlass.Int32(0)))
             ng = cutlass.Int32(cutlass.select_(gok, cutlass.Int32(16), cutlass.Int32(0)))
-            soff64 = cutlass.Int64(cutlass.max(soff, 0) + lt % 4) * 16
+            soff64 = cutlass.Int64(cutlass.max(page, 0)) * kss0 + cutlass.Int64(
+                kvh * kss1 + sl * 16
+            )
             _cp16z(rks + lt * 16, ks_base + soff64, nb)
             _cp16z(rvs + (lt // 4) * 64 + 16 * (lt % 4), vs_base + soff64, ng)
             cute.arch.cp_async_mbarrier_arrive_noinc(raw_full + r)
@@ -1925,6 +2163,15 @@ def _verify(segments, overlap=0.05, **overrides) -> dict:
     return dict(segments=segments, rows_per_request=4, overlap=overlap, **overrides)
 
 
+#: A Qwen4 tp1 HT GEN rank's pool view under NVFP4 KV on GB300 holds 754036 pages: its K and V
+#: data planes reach past 2^35 bytes, the most a 32-bit count of 16-byte units addresses. This
+#: pool (24 role pages a slot, layer 11's planes, 180000 pages) does too; the requests' pages
+#: are scattered over the whole pool, its last page among them. About 40 GiB (`large`).
+_LARGE_POOL = dict(
+    slots=160, pages=8196, q_heads=16, kv_heads=2, slot_pages=24, layer=11, pool_pages=180000
+)
+
+
 class QsaPagedSparseGqaNvfp4Verify(OpWrapper):
     """`qsa_paged_sparse_gqa_nvfp4_decode` for rows that come `rows_per_request` consecutive
     rows a request (an MTP verify step: T = draft length + 1 rows a generation request):
@@ -2012,6 +2259,42 @@ class QsaPagedSparseGqaNvfp4Verify(OpWrapper):
                 pool_pages=2048,
             ),
         ),
+        Cell(
+            why="Qwen4-35B-A3B tp1 HT MTP3 verify, 62 requests x 4 rows at 16 q / 2 kv heads over "
+            "the 256K-token table (8196 pages): the hashed union, gate fused",
+            spec=_verify(
+                tuple((20000 + (53 * i) % 60000, 4) for i in range(62)),
+                gated=True,
+                q_heads=16,
+                kv_heads=2,
+                slots=160,
+                pages=8196,
+            ),
+        ),
+        Cell(
+            why="Qwen4-35B-A3B tp1 HT MTP3 verify, 62 requests x 4 rows over a pool whose K / V "
+            "data planes reach past 2^35 bytes (64-bit page offsets), gate fused",
+            spec=_verify(
+                tuple((20000 + (53 * i) % 60000, 4) for i in range(62)),
+                gated=True,
+                spread=True,
+                large=True,
+                offset_edges=(2**35,),
+                **_LARGE_POOL,
+            ),
+        ),
+        Cell(
+            why="Qwen4-35B-A3B tp1 HT MTP3 verify, 128 requests x 4 rows over the 8196-page "
+            "table: the hashed union past one wave (split last wave and merge)",
+            spec=_verify(
+                tuple((2100 + (97 * i) % 40000, 4) for i in range(128)),
+                gated=True,
+                q_heads=16,
+                kv_heads=2,
+                slots=160,
+                pages=8196,
+            ),
+        ),
     )
 
     note = """
@@ -2023,16 +2306,27 @@ class QsaPagedSparseGqaNvfp4Verify(OpWrapper):
 
     Routing (`takes_grouped`, host-side, on shapes only): the grouped kernel from
     `MIN_GROUPS` (8) groups of T >= 2 rows up, on SM103/SM107, where its shared-memory plan fits
-    (T <= 6; a block table of at most 612 pages of 32 tokens at T = 4, 892 at T = 3, 1364 at
-    T = 2); the per-row kernel otherwise. Launch (`plan_launch`): within one wave of
+    (T <= 6 with the bitmap union: a block table of at most 612 pages of 32 tokens at T = 4,
+    892 at T = 3, 1364 at T = 2; with the hashed union, T <= 4 at 8 q heads a KV head and any
+    table width); the per-row kernel otherwise. Launch (`plan_launch`): within one wave of
     (group, KV head) units every unit takes the same splits, filling the GPU once (one CTA an
     SM), followed by the row merge; past one wave the units of the full waves take one
     CTA each (bf16 output, the gate fused) and the units of the partial last wave two to four,
     only their rows merged.
 
     Head geometries: tp1 / dep4's 24 q over 2 KV heads and a tp4 / tep4 rank's 6 over 1 (24
-    MMA rows a group at T = 4), each held by the cells against `reference` and the per-row
-    kernel.
+    MMA rows a group at T = 4), and Qwen4-35B-A3B tp1's 16 over 2, each held by the cells
+    against `reference` and the per-row kernel.
+
+    Union: per-row token bitmaps where the block table fits them (about 612 pages of 32 tokens at
+    four rows a request); past that, a shared hash of four-token groups (`_hashed_layout`, up to
+    four rows a request, any table width). Both list the union in a fixed order, so both are
+    deterministic.
+
+    GB300, the hashed union over the 8196-page table at Qwen4 tp1 (16 q / 2 kv heads, 2051
+    selected tokens, four rows a request, gate on, cold L2): 16 / 32 / 62 / 96 / 128 requests
+    34.9 / 44.1 / 65.0 / 96.4 / 123.0 us against 48.2 / 81.0 / 153.7 / 224.4 / 266.4 us for the
+    per-row kernel.
 
     GB300, one layer, cold L2, T = 4, the decode step's call (output gate on) on MTP3 verify
     selections dumped from a served run (a request's rows' union 1.4-1.7x a row's selection,

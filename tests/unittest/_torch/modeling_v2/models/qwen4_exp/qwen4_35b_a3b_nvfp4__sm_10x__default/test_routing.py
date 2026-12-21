@@ -8,6 +8,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_nvfp4__sm_10x__default import (  # noqa: E501
+    modeling as _modeling,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_nvfp4__sm_10x__default.modeling import (  # noqa: E501
     ModelingV2Qwen435bA3bNvfp4Sm10xDefault,
 )
@@ -50,7 +53,8 @@ def test_claimed_layouts_and_default_routing(ckpt, monkeypatch, gpu):
 
 
 def test_claimed_feature_profiles(ckpt):
-    """Core serving profiles (no-spec, MTP3, FP8/NVFP4 KV, reuse, disagg) route to the target."""
+    """Core serving profiles (no-spec, MTP3, FP8/NVFP4 KV, reuse, disagg) route to the target,
+    and disaggregated KV goes through the fabric writer by default."""
     profiles = (
         dict(),
         dict(kv_cache_config=dict(dtype="fp8", enable_block_reuse=True)),
@@ -67,6 +71,8 @@ def test_claimed_feature_profiles(ckpt):
     )
     for options in profiles:
         claimed(TARGET, ckpt, member="tp1", options=options)
+    # Disaggregated serving writes KV to fabric peers with batched copies by default.
+    assert _modeling._runtime_hooks().kv_fabric_write is True
 
     _, model_config = loaded(ckpt, "require", options=mtp_options(3))
     assert model_config.quant_config.quant_algo == QuantAlgo.MIXED_PRECISION

@@ -36,6 +36,7 @@ from .._qwen4_35b_a3b import (
     mmmu,
     passkeys,
     skip_unless_sm_10x,
+    stochastic_passkey,
     video,
 )
 
@@ -79,6 +80,7 @@ class TestModelingV2Qwen435bA3bNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
             gsm8k(check, llm, "nvfp4 tp4 fp8 kv mtp3", self.ACCEPTANCE_TP4)
             passkeys(check, llm, "nvfp4 tp4 fp8 kv mtp3", self.ACCEPTANCE_TP4_LONG_CONTEXT)
+            stochastic_passkey(check, llm, "nvfp4 tp4 fp8 kv mtp3", include_temperature_only=True)
 
     def test_tp1_high_throughput_gsm8k(self):
         """High-throughput TP1 engine: NVFP4 KV, IndexShare, breakable prefill graph, host KV tier."""
@@ -98,6 +100,7 @@ class TestModelingV2Qwen435bA3bNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
                 llm,
                 "qwen4-nvfp4-high-throughput",
             )
+            stochastic_passkey(check, llm, "nvfp4 tp1 nvfp4 kv")
 
     @pytest.mark.timeout(5400)
     @pytest.mark.skip_less_device(2)
