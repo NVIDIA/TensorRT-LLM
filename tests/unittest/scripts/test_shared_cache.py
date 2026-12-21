@@ -24,15 +24,15 @@ from pathlib import Path
 import pytest
 import yaml
 
+__extra_import_path__ = ["~/jenkins/scripts"]
+import shared_cache_registry as scr
+
 pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 REGISTRY_FILE = REPO_ROOT / "jenkins" / "config" / "shared_cache_registry.yml"
 REGISTRY_SCRIPT = REPO_ROOT / "jenkins" / "scripts" / "shared_cache_registry.py"
 SLURM_SHARED_CACHE_SH = REPO_ROOT / "jenkins" / "scripts" / "slurm_shared_cache.sh"
-
-sys.path.insert(0, str(REPO_ROOT / "jenkins" / "scripts"))
-import shared_cache_registry as scr  # noqa: E402
 
 
 def _write_registry(tmp_path: Path, payload: dict) -> Path:
