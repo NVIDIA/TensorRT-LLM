@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU test for flashinfer_chunk_gdn_inforward_split (the in-forward Mamba snapshot split of
+"""Tests for flashinfer_chunk_gdn_inforward_split (the in-forward Mamba snapshot split of
 the Qwen3.8 GDN prefill).
 
 A context chunk that reaches the prompt end is cut at the snapshot point P inside one
@@ -15,6 +15,7 @@ forward. The test holds what the cache manager then relies on:
 - `GDNMambaMetadata` names the tail's row range only when exactly one request is split.
 """
 
+import sys
 import types
 
 import pytest
@@ -32,7 +33,7 @@ from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshot
 # The op runs FlashInfer's chunked GDN kernels on the GPUs the family serves (its `ARCHS`) and
 # needs a CUDA 13 torch (FlashInfer raises otherwise). Checked before any operand is built.
 _CUDA_MAJOR = int((torch.version.cuda or "0").split(".")[0])
-pytestmark = pytest.mark.skipif(
+_GPU = pytest.mark.skipif(
     _CUDA_MAJOR < 13
     or not torch.cuda.is_available()
     or not archs.served(torch.cuda.get_device_capability()),
@@ -206,6 +207,7 @@ def _two_iterations(batch, operands, pool, stage):
     return out.to(torch.bfloat16), pool, stage
 
 
+@_GPU
 @pytest.mark.parametrize(
     "batch", [_MANY, _ONE, _LONG_TAIL], ids=["three_split", "one_split", "long_tail"]
 )
@@ -234,6 +236,7 @@ def test_split_is_the_two_context_iterations(batch) -> None:
     )
 
 
+@_GPU
 @pytest.mark.parametrize("batch", [_ONE, _LONG_TAIL], ids=["two_token_tail", "long_tail"])
 def test_sliced_tail_is_bitwise_the_gathered_tail(batch) -> None:
     operands, pool, stage = _inputs(batch, seed=2)
@@ -243,6 +246,58 @@ def test_sliced_tail_is_bitwise_the_gathered_tail(batch) -> None:
         assert torch.equal(got, want), name
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("start", [64, 65])
+def test_tep8_sliced_tail_gate_alignment(monkeypatch, start: int) -> None:
+    """A six-head FP32 gate row spans 24 bytes. Only odd starts need a copy."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm import (
+        flashinfer_chunk_gated_delta_rule as gdn,
+    )
+
+    calls = []
+    fi = types.SimpleNamespace(chunk_gated_delta_rule=lambda **kw: calls.append(kw))
+    monkeypatch.setitem(sys.modules, "flashinfer", fi)
+    monkeypatch.setattr(gdn, "_gather_carried_states", lambda pool, *_: pool)
+    monkeypatch.setattr(gdn, "cast_scatter_fp32_vk_to_vk", lambda *_: None)
+    end = start + 2
+    q = torch.zeros(1, end, 2, 8, dtype=torch.bfloat16)
+    v = torch.zeros(1, end, 6, 8, dtype=torch.bfloat16)
+    g = torch.arange(end * 6, dtype=torch.float32).view(1, end, 6)
+    beta = g + 1
+    pool = torch.zeros(1, 6, 8, 8)
+    slot = torch.tensor([0])
+    flashinfer_chunk_gdn_inforward_split(
+        q,
+        q,
+        v,
+        g,
+        beta,
+        pool,
+        cu_seqlens=torch.tensor([0, start, end]),
+        gather=slot,
+        has_initial_state=None,
+        main_rows=slot,
+        live=slot,
+        tail_tok=torch.arange(start, end),
+        cu_tail=torch.tensor([0, 2]),
+        tail_slots=slot,
+        stage=pool.clone(),
+        stage_rows=slot,
+        stage_idx=slot,
+        output=torch.empty_like(v),
+        tail_lo=start,
+        tail_hi=end,
+    )
+    assert len(calls) == 2
+    for name, source in (("g", g), ("beta", beta)):
+        tail = calls[1][name]
+        view = source[0, start:end]
+        assert torch.equal(tail, view)
+        assert tail.data_ptr() % 16 == 0
+        assert (tail.data_ptr() == view.data_ptr()) == (start == 64)
+
+
+@_GPU
 def test_tail_row_range_is_named_for_a_single_split_request_only() -> None:
     one = _split(_ONE)
     assert one.k == 1

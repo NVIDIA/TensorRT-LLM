@@ -491,6 +491,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gat
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_post_inject import (
     qwen4_exp_post_inject,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import _dep_a2a_config
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     dep_lamport_rs_inject as _rs_inject_op,
 )
@@ -764,8 +765,6 @@ _HC2_WIDE = os.environ.get("TRTLLM_QWEN4_EXP_HC2_WIDE", "1") != "0"
 _ROUTE6144_FAST = os.environ.get("TRTLLM_QWEN4_EXP_ROUTE6144_FAST", "1") != "0"
 #: Fuse router + shared-expert gate|up GEMM into one cuBLAS call (default on; set =0 to split).
 _FUSED_ROUTER_SHARED = os.environ.get("TRTLLM_QWEN4_EXP_FUSED_ROUTER_SHARED", "1") != "0"
-#: Two-kernel PDL MoE all-to-all dispatch/combine-fold path (default on; set =0 for single-kernel).
-_COMM_2K = os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
 #: Launch shared expert before fused MoE dispatch when overlap is profitable (default on; set =0 to defer).
 _SHARED_BEFORE_DISP = os.environ.get("TRTLLM_QWEN4_EXP_SHARED_BEFORE_DISP", "1") != "0"
 #: Inline route pass-1 inside 2-kernel dispatch for padded >= 24 (default on; set =0 to disable).
@@ -11818,7 +11817,7 @@ def _dp_a2a_routed(
         if pre_gug is not None and _rs_w is not None and _FUSED_ROUTER_SHARED and x.shape[0] >= 24:
             _rs_out = cublas_mm(x, _rs_w)
             logits = _rs_out[:, : core.num_experts]
-            if not _COMM_2K:
+            if not _dep_a2a_config.COMM_2K:
                 logits = logits.contiguous()
             pre_gug[0] = _rs_out[:, core.num_experts :]
         else:
@@ -11828,7 +11827,7 @@ def _dp_a2a_routed(
         if _sh_before:
             shared_expert()
         _inline_p1 = (
-            _COMM_2K
+            _dep_a2a_config.COMM_2K
             and _DISP2K_INLINE_PASS1
             and core.dp_size in (4, 8, 16, 32)
             and padded >= 24
@@ -12316,6 +12315,11 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
         if not a2a.fp4:
             raise RuntimeError("it serves fp4 rows")
         if not _fold_op.supported(core.hidden, core.hc_count, core.topk, core.dp_size):
+            if not _dep_a2a_config.supports_fusion(core.dp_size):
+                raise RuntimeError(
+                    f"Fused dispatch and combine on DEP{core.dp_size} require "
+                    "TRTLLM_QWEN4_EXP_COMM_2K=1"
+                )
             raise RuntimeError(
                 f"geometry: hidden {core.hidden}, {core.hc_count} streams, top-{core.topk}, "
                 f"{core.dp_size} ranks"
@@ -12353,7 +12357,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             for ctas in sorted({fold.ctas(r) for r in rows_list}):
                 for f, i in forms:
                     fold.compiled(ctas, f, i)
-        if _fold_op._COMM_2K and any(r >= 24 or fold.world > 16 for r in rows_list):
+        if any(_dep_a2a_config.use_two_kernels(fold.world, r) for r in rows_list):
             _fdev = device.index if device.index is not None else torch.cuda.current_device()
             _cpush = (
                 _fold_op._FOLD2K_CPUSH
@@ -12429,7 +12433,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
             _epr = disp.num_experts // disp.world
             _pf_opts = (0, _DISP_PF_LINES) if _DISP_PF_LINES > 0 else (0,)
             _inl_opts = (False, True) if _DISP2K_INLINE_PASS1 else (False,)
-            if _disp_op._COMM_2K or _use_lut:
+            if _dep_a2a_config.COMM_2K or _use_lut:
                 _cpush_i = _disp_op._DISP2K_CPUSH
                 _cpoll_i = _disp_op._DISP2K_CPOLL
                 for _inl in _inl_opts:
@@ -12534,7 +12538,7 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                     xsf_r = xsf_r.view(torch.uint8).view(r, core.hidden // _SF_VEC)
                     _check_inline = (
                         _DISP2K_INLINE_PASS1
-                        and _COMM_2K
+                        and _dep_a2a_config.COMM_2K
                         and r >= 24
                         and r % (64 // core.dp_size) == 0
                         and (g_r * core.topk) % 256 == 0
@@ -14871,6 +14875,37 @@ def _decode_index_scores(
         wide_split=True,
         **kw,
     )
+
+
+def _decode_selection_width(
+    core, q: torch.Tensor, k_cache: torch.Tensor, scores: torch.Tensor, block_topk: int, p: int
+) -> int:
+    """Only the grouped kernel can read packed quads. All fallback kernels need expanded IDs."""
+    rows = q.shape[0]
+    width = core.token_topk + core.compress_ratio - 1
+    if (
+        _DP_GQA_PACKED_QUADS_384
+        and p == 4
+        and rows > getattr(core, "dp_topk_cluster_rows", _TOPK_CLUSTER_MAX_ROWS)
+        and _topk_expand_supports(scores)
+        and (
+            rows > 304
+            or (rows >= 256 and _DP_GQA_PACKED_QUADS_256)
+            or (rows >= 128 and _DP_GQA_PACKED_QUADS_128)
+        )
+        and scores.shape[1] > 4096
+        and core.compress_ratio == 4
+        and core.token_topk == 4 * block_topk
+        and qsa_sparse_gqa_grouped_cute.serves_width(
+            q,
+            k_cache,
+            width,
+            p,
+            min_groups=getattr(core, "dp_gqa_min_requests", _GROUPED_DECODE_MIN_REQUESTS),
+        )
+    ):
+        return block_topk + 1
+    return width
 
 
 def _sparse_gqa_decode(
@@ -17568,28 +17603,10 @@ class DecodeTarget:
                 p,
                 behind_prologue=prologue,
             )
-            _pq384 = (
-                _DP_GQA_PACKED_QUADS_384
-                and p == 4
-                and num_tokens > getattr(core, "dp_topk_cluster_rows", _TOPK_CLUSTER_MAX_ROWS)
-                and _topk_expand_supports(scores)
-                and (
-                    num_tokens > 304
-                    or (num_tokens >= 256 and _DP_GQA_PACKED_QUADS_256)
-                    or (num_tokens >= 128 and _DP_GQA_PACKED_QUADS_128)
-                )
-                and scores.shape[1] > 4096
-                and core.compress_ratio == 4
-                and core.token_topk == 4 * topk_indices.shape[1]
-                and kv.k.dtype == torch.float8_e4m3fn
-            )
-            _sel_cols = (
-                (topk_indices.shape[1] + 1)
-                if _pq384
-                else (core.token_topk + core.compress_ratio - 1)
-            )
+            q = _attn_in_heads(core, proj)[0] if inplace else _packed_q(core, qkv)
+            width = _decode_selection_width(core, q, kv.k, scores, topk_indices.shape[1], p)
             selected = torch.empty(
-                [num_tokens, _sel_cols],
+                [num_tokens, width],
                 dtype=torch.int32,
                 device=proj.device,
             )
@@ -17603,7 +17620,6 @@ class DecodeTarget:
                 topk_row_starts,
                 selected,
             )
-            q = _attn_in_heads(core, proj)[0] if inplace else _packed_q(core, qkv)
             attn = _sparse_gqa_decode(
                 core, kv, q, block_table, selected, req_idx, tokens_per_block, gate, p, trunk=True
             )

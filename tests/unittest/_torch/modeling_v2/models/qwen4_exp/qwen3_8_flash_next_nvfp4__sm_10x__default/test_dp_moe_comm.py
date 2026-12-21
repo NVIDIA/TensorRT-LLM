@@ -318,6 +318,28 @@ def test_shell_step_is_one_region(comm):
     assert args[0] == "md" and args[5] == "sm"
 
 
+def test_dep32_fusion_requires_two_kernels(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_combine_fold as fold,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_dispatch_fused as dispatch,
+    )
+
+    monkeypatch.setattr(M._dep_a2a_config, "COMM_2K", False)
+    assert fold.supported(2560, 4, 10, 16)
+    assert not fold.supported(2560, 4, 10, 32)
+    with pytest.raises(ValueError, match="COMM_2K"):
+        fold.build(None, 0, 32, 2560, 10, 4, False)
+    with pytest.raises(ValueError, match="COMM_2K"):
+        dispatch.build(None, 0, 32, 2560, 512, 10)
+
+    monkeypatch.setattr(M._dep_a2a_config, "COMM_2K", True)
+    assert fold.supported(2560, 4, 10, 32)
+    assert M._dep_a2a_config.use_two_kernels(32, 1)
+    assert not M._dep_a2a_config.use_two_kernels(16, 1)
+
+
 def test_dep_a2a_dispatch_fused_poller_timeout_and_dep16_48row_no_zc(monkeypatch):
     """Every `poller(...)` call in `dep_a2a_dispatch_fused.py` forwards `timeout_cycles`
     (matching the 3/7/15-peer `_poll_all_*` arity), and with zero-copy disabled the 48-row DEP16
@@ -363,7 +385,7 @@ def test_dep_a2a_dispatch_fused_poller_timeout_and_dep16_48row_no_zc(monkeypatch
             return torch.zeros((48, 8), dtype=torch.bfloat16)
 
     monkeypatch.setattr(disp_mod, "_DISP2K_ZC", False)
-    monkeypatch.setattr(M, "_COMM_2K", True)
+    monkeypatch.setattr(M._dep_a2a_config, "COMM_2K", True)
     monkeypatch.setattr(M, "_DISP2K_INLINE_PASS1", False)
     monkeypatch.setattr(M, "_FUSED_ROUTER_SHARED", False)
     monkeypatch.setattr(M, "_dp_a2a_fold_forms", lambda *a, **kw: frozenset({"fin"}))

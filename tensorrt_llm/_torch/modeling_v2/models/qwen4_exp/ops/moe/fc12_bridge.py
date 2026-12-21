@@ -26,8 +26,8 @@ from cutlass.cute.runtime import make_ptr
 
 import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops as _cdo
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.moe.fused_moe.quantization import swizzle_sf, unswizzle_sf
 from tensorrt_llm._torch.utils import ActivationType as _ActT
+from tensorrt_llm._torch.utils import swizzle_sf, unswizzle_sf
 
 from .sm103_fused_fc12_contig import Sm103BlockScaledContiguousGroupedGemmFusedFc12Kernel
 
