@@ -279,6 +279,7 @@ def test_body_limit_error_returns_the_worker_envelope(tmp_path: Path) -> None:
     worker = RequestBodyLimitMiddleware(app=None, max_bytes=1)
     scope = {
         "type": "http",
+        "method": "POST",
         "path": "/v1/chat/completions",
         "root_path": "",
         "headers": [(b"content-length", b"2")],
