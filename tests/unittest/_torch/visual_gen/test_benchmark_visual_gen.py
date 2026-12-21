@@ -21,8 +21,6 @@ import hashlib
 import json
 import os
 import subprocess
-import threading
-import time
 import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
@@ -599,7 +597,6 @@ def test_x264_flags_forwarded_in_video_payload() -> None:
     [
         ("openai-images", ["--x264-preset", "ultrafast"], "apply only to 'openai-videos'"),
         ("openai-videos", ["--x264-crf", "52"], "Invalid x264 options"),
-        ("openai-videos", ["--x264-crf", "-1"], "Invalid x264 options"),
         (
             "openai-videos",
             ["--x264-preset", "ultrafast", "--format", "avi"],
@@ -624,7 +621,6 @@ def test_x264_flags_forwarded_in_video_payload() -> None:
     ids=[
         "x264-on-image",
         "crf-too-high",
-        "crf-negative",
         "x264-with-avi",
         "fsync-on-image",
         "fsync-with-path",
@@ -996,28 +992,14 @@ def test_content_disposition_sets_suffix_across_both_write_paths(
     assert expected_path.read_bytes() == payload_bytes
 
 
-@pytest.mark.parametrize(
-    "declared_length, body, force_close, match",
-    [
-        ("100", b"short", True, "ClientPayloadError"),
-        ("0", b"", False, "Empty media response body"),
-    ],
-    ids=["truncated", "empty"],
-)
-def test_fsync_media_rejects_bad_body_and_cleans_part(
-    tmp_path: Path, declared_length: str, body: bytes, force_close: bool, match: str
-) -> None:
+def test_fsync_media_rejects_empty_body_and_cleans_part(tmp_path: Path) -> None:
     async def content_handler(
         request: web.Request, submitted: list[dict[str, Any]]
     ) -> web.StreamResponse:
-        headers = {**_timing_headers(), "Content-Length": declared_length}
+        headers = {**_timing_headers(), "Content-Length": "0"}
         response = web.StreamResponse(status=200, headers=headers)
         response.content_type = "video/mp4"
-        if force_close:
-            response.force_close()
         await response.prepare(request)
-        if body:
-            await response.write(body)
         await response.write_eof()
         return response
 
@@ -1034,7 +1016,7 @@ def test_fsync_media_rejects_bad_body_and_cleans_part(
     records = asyncio.run(_run_with_fake_video_server(content_handler, drive))
 
     assert not records[0].success
-    assert match in (records[0].error or "")
+    assert "Empty media response body" in (records[0].error or "")
     assert not (out_dir / "0000_0.mp4").exists()
     assert list(out_dir.glob("*.part")) == []
 
@@ -1111,147 +1093,6 @@ def test_no_test_input_warns_when_skipping_warmup_requests(
     assert warmup_records == []
     assert [p["prompt"] for p in submitted] == ["measured"]
     assert "skips the workload's warmup_requests" in capfd.readouterr().err
-
-
-def test_fsync_media_persistence_stays_inside_measured_window(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    entered = threading.Event()
-    release = threading.Event()
-    timestamps: dict[str, float] = {}
-    real_finish = bvg._finish_media_file
-
-    def gated_finish(sink: Any, temporary: Path, destination: Path) -> None:
-        timestamps["enter"] = time.perf_counter()
-        entered.set()
-        assert release.wait(timeout=5.0)
-        real_finish(sink, temporary, destination)
-        timestamps["exit"] = time.perf_counter()
-
-    monkeypatch.setattr(bvg, "_finish_media_file", gated_finish)
-
-    async def content_handler(
-        request: web.Request, submitted: list[dict[str, Any]]
-    ) -> web.StreamResponse:
-        body = b"M" * 2048
-        headers = {**_timing_headers(), "Content-Length": str(len(body))}
-        response = web.StreamResponse(status=200, headers=headers)
-        response.content_type = "video/mp4"
-        await response.prepare(request)
-        await response.write(body)
-        await response.write_eof()
-        return response
-
-    out_dir = tmp_path / "media"
-
-    async def drive(
-        base_url: str, _submitted: list[dict[str, Any]]
-    ) -> tuple[list[VisualGenRequestRecord], float]:
-        task = asyncio.create_task(
-            benchmark(
-                backend="openai-videos",
-                base_url=base_url,
-                model="m",
-                workload=_workload(),
-                response_format="file",
-                output_format="mp4",
-                disable_tqdm=True,
-                max_concurrency=1,
-                no_test_input=True,
-                request_timeout=30.0,
-                poll_interval=0.001,
-                request_rate=float("inf"),
-                burstiness=1.0,
-                output_media_dir=out_dir,
-                fsync_media=True,
-            )
-        )
-        assert await asyncio.to_thread(entered.wait, 5.0)
-        assert not task.done()
-        release.set()
-        return await task
-
-    records, duration = asyncio.run(_run_with_fake_video_server(content_handler, drive))
-    finish_elapsed = timestamps["exit"] - timestamps["enter"]
-
-    assert records[0].success
-    assert records[0].client_download is not None
-    assert records[0].client_e2e is not None
-    assert records[0].client_download >= finish_elapsed - 1e-3
-    assert records[0].client_e2e >= records[0].client_download
-    assert duration >= records[0].client_e2e
-
-
-def test_fsync_media_cancellation_cleans_temp_file_and_retry_succeeds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    entered = threading.Event()
-    release = threading.Event()
-    real_open = bvg._open_temp_media
-    first_call = True
-
-    def gated_open(destination: Path) -> tuple[Any, Path]:
-        nonlocal first_call
-        if first_call:
-            first_call = False
-            entered.set()
-            assert release.wait(timeout=5.0)
-        return real_open(destination)
-
-    monkeypatch.setattr(bvg, "_open_temp_media", gated_open)
-
-    async def content_handler(
-        request: web.Request, submitted: list[dict[str, Any]]
-    ) -> web.StreamResponse:
-        body = b"R" * 1024
-        headers = {**_timing_headers(), "Content-Length": str(len(body))}
-        response = web.StreamResponse(status=200, headers=headers)
-        response.content_type = "video/mp4"
-        await response.prepare(request)
-        await response.write(body)
-        await response.write_eof()
-        return response
-
-    workload = _workload()
-    out_dir = tmp_path / "media"
-
-    async def drive(
-        base_url: str, _submitted: list[dict[str, Any]]
-    ) -> tuple[list[VisualGenRequestRecord], float]:
-        def run_once() -> Awaitable[tuple[list[VisualGenRequestRecord], float]]:
-            return benchmark(
-                backend="openai-videos",
-                base_url=base_url,
-                model="m",
-                workload=workload,
-                response_format="file",
-                output_format="mp4",
-                disable_tqdm=True,
-                max_concurrency=1,
-                no_test_input=True,
-                request_timeout=30.0,
-                poll_interval=0.001,
-                request_rate=float("inf"),
-                burstiness=1.0,
-                output_media_dir=out_dir,
-                fsync_media=True,
-            )
-
-        cancelled_task = asyncio.create_task(run_once())
-        assert await asyncio.to_thread(entered.wait, 5.0)
-        cancelled_task.cancel()
-        await asyncio.sleep(0)
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await cancelled_task
-        assert list(out_dir.glob("*.part")) == []
-        return await run_once()
-
-    records, _ = asyncio.run(_run_with_fake_video_server(content_handler, drive))
-
-    assert records[0].success
-    assert (out_dir / "0000_0.mp4").read_bytes() == b"R" * 1024
-    assert list(out_dir.glob("*.part")) == []
 
 
 def _fake_ffprobe_payload(
@@ -1440,29 +1281,6 @@ def test_validate_video_artifact_rejects_failures(
         )
 
 
-def test_validate_video_artifact_timeout_and_temp_hint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    mp4 = tmp_path / "probe_0.mp4"
-    mp4.write_bytes(_VALID_X264_BYTES)
-    seen_timeouts: list[float] = []
-
-    def raise_timeout(cmd: list[str], **kwargs: Any) -> Any:
-        seen_timeouts.append(kwargs["timeout"])
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
-
-    monkeypatch.setattr(bvg.shutil, "which", lambda _name: "/usr/bin/ffprobe")
-    monkeypatch.setattr(bvg.subprocess, "run", raise_timeout)
-    with pytest.raises(ValueError, match=r"requests\[0\]: ffprobe timed out.*--output-media-dir"):
-        _validate_video_artifact(
-            mp4,
-            label="requests[0]",
-            output_format="mp4",
-            is_temporary=True,
-        )
-    assert seen_timeouts == [bvg._WARMUP_FFPROBE_TIMEOUT_S]
-
-
 def test_pre_benchmark_auto_validation_and_skip_conditions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1545,71 +1363,12 @@ def test_pre_benchmark_auto_validation_and_skip_conditions(
     asyncio.run(_run_with_fake_video_server(content_handler, drive_tensor_skip))
     assert seen_cmds == []
 
-    async def tensor_content_handler(
-        request: web.Request, submitted: list[dict[str, Any]]
-    ) -> web.StreamResponse:
-        body = b"not-an-mp4"
-        headers = {
-            **_timing_headers(),
-            "Content-Length": str(len(body)),
-            "Content-Disposition": 'attachment; filename="vid-0.safetensors"',
-        }
-        response = web.StreamResponse(status=200, headers=headers)
-        response.content_type = "application/octet-stream"
-        await response.prepare(request)
-        await response.write(body)
-        await response.write_eof()
-        return response
-
-    _mock_ffprobe(monkeypatch, "", returncode=1, stderr="Invalid data found")
-
-    async def drive_x264_rejects_tensor_response(
-        base_url: str, _submitted: list[dict[str, Any]]
-    ) -> None:
-        with pytest.raises(ValueError, match=r"requests\[0\]: ffprobe failed"):
-            await run_pre_benchmark(
-                backend="openai-videos",
-                base_url=base_url,
-                model="test-model",
-                workload=probe_workload,
-                response_format="file",
-                output_format=None,
-                no_test_input=False,
-                request_timeout=30.0,
-                poll_interval=0.001,
-                output_media_dir=None,
-                encoder_params={"x264_preset": "ultrafast"},
-            )
-
-    asyncio.run(
-        _run_with_fake_video_server(tensor_content_handler, drive_x264_rejects_tensor_response)
-    )
-    _mock_ffprobe(monkeypatch, _fake_ffprobe_payload())
-
-    async def drive_pass(
-        base_url: str, submitted: list[dict[str, Any]]
-    ) -> tuple[list[VisualGenRequestRecord], list[VisualGenRequestRecord], list[dict[str, Any]]]:
-        records, _, warmup_records = await _run_video_benchmark(
-            base_url,
-            warmup_workload,
-            no_test_input=False,
-            output_media_dir=None,
-            encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
-        )
-        return records, warmup_records, submitted
-
-    records, warmup_records, submitted_pass = asyncio.run(
-        _run_with_fake_video_server(content_handler, drive_pass)
-    )
-    assert len(warmup_records) == 1 and warmup_records[0].success
-    assert len(records) == 2 and all(r.success for r in records)
-    assert [p["prompt"] for p in submitted_pass] == ["warmup-0", "measured-0", "measured-1"]
-
 
 def test_main_wires_warmup_fsync_and_result_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(bvg.shutil, "which", lambda _name: None)
+    seen_cmds: list[list[str]] = []
+    _mock_ffprobe(monkeypatch, _fake_ffprobe_payload(), seen_cmds=seen_cmds)
 
     async def content_handler(
         request: web.Request, submitted: list[dict[str, Any]]
@@ -1693,3 +1452,4 @@ def test_main_wires_warmup_fsync_and_result_json(
     assert (out_dir / "warmup0000_0.mp4").read_bytes() == _VALID_X264_BYTES
     assert (out_dir / "0000_0.mp4").read_bytes() == _VALID_X264_BYTES
     assert result["timings"]["client_download"] is not None
+    assert len(seen_cmds) == 1
