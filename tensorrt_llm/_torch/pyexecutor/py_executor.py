@@ -8016,7 +8016,8 @@ class PyExecutor:
             # Apply same-iteration decisions without a second empty TP vote.
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self._activate_completed_remote_tails()
-        if self._kv_send_reap and self.kv_cache_transceiver is not None:
+        if (getattr(self, "_kv_send_reap", False)
+                and self.kv_cache_transceiver is not None):
             # Release sends that finished while the loop sat idle before the
             # timeout check measures them. Every rank runs this, so any
             # collective inside stays symmetric.
@@ -12609,7 +12610,7 @@ class PyExecutor:
                     iter_stats_enabled=self.enable_iter_perf_stats,
                     **({
                         "num_inflight_kv_sends": _num_inflight_kv_sends(self)
-                    } if self._kv_send_reap else {}))
+                    } if getattr(self, "_kv_send_reap", False) else {}))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
