@@ -26,12 +26,10 @@ from _validating import ULP, assert_within_ulp, certifying  # noqa: E402, F401
 if not torch.cuda.is_available():
     pytest.skip("m3_draft_attention requires a CUDA device", allow_module_level=True)
 
-# Band, in BF16 ulps (2^-8) of each token's [heads x 128] row's largest magnitude (element) and of the relative RMS.
-# The reference reads the same FP8 cache rows the call attends, so what is left is the FP8 FMHA's own arithmetic:
-# it takes the rotated Q in E4M3 (rounding the reference's Q to E4M3 takes the RMS gap from ~9 to ~7 ulps) and rounds
-# the softmax probabilities before the PV product. Measured on GB300 over these cells (max element / RMS): 14.8 / 8.7
-# (4 x 4 rows), 13.3 / 7.4 (8 x 1), 19.1 / 7.7 (512 context rows). The band leaves about 1.5x; a reference shifted
-# by one row is far outside it.
+# Measure element error against each row's maximum magnitude and RMS error across all rows.
+# Non-paged prefill reads packed BF16 QKV. Generation reads the FP8 cache and rounds Q and
+# softmax probabilities. The limits use the GB300 generation measurements from the
+# SM103 tests with 4 x 4 and 8 x 1 rows. A shifted reference must exceed these limits.
 _ELEMENT_ULP = 30.0
 _RMS_ULP = 12.0
 
@@ -94,7 +92,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest res
         qkv = torch.randn(total + _PAD, width, generator=gen, device="cuda").to(torch.bfloat16)
 
         certifying(op)
-        # Native non-paged context RoPE mutates qkv in-place; clone so the reference sees unrotated inputs.
+        # Non-paged prefill rotates Q and K in place. Preserve the original inputs for the reference.
         out = op(backend, qkv.clone(), metadata)
         ref = op.reference(backend, qkv, metadata)
         assert out.shape == (total, rt.HEADS * rt.HEAD_DIM) and out.dtype == torch.bfloat16
