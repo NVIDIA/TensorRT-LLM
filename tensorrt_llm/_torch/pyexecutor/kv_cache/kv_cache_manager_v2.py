@@ -4808,9 +4808,9 @@ class KVCacheManagerV2(BaseResourceManager):
             # existing logical block, so it is left alone. A page released by a
             # shrink and later handed back regrows past the (then shorter)
             # previous length, so it is refilled -- the recycled-page leak the
-            # fill exists to catch stays covered. (This assumes every shrink is
-            # observed by a fill call before the ordinal is regrown, which holds
-            # because a fill follows every resize, and release clears the state.)
+            # fill exists to catch stays covered. (Every in-place shrink trims
+            # ``_fresh_pages_filled`` via ``_after_shrink`` or runs a fill call
+            # before regrowth, and release clears the state.)
             prev_size = 0 if previous is None else int(previous.size)
             fresh = []
             for ordinal, page in enumerate(base):
@@ -8397,6 +8397,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 ineligible_reason = "kv_compression_manages_history=True"
             elif self._has_cp_helix:
                 ineligible_reason = "helix context parallelism enabled"
+            elif getattr(self, "dkv", None) is not None:
+                ineligible_reason = "DKV enabled"
             elif self._fresh_page_fill is not None:
                 ineligible_reason = "TRTLLM_KV_FRESH_PAGE_FILL enabled"
             elif self.max_beam_width != 1:
@@ -8434,6 +8436,8 @@ class KVCacheManagerV2(BaseResourceManager):
             return f"pipeline parallelism enabled (pp_size={self.mapping.pp_size})"
         if self._has_cp_helix:
             return "helix context parallelism enabled"
+        if getattr(self, "dkv", None) is not None:
+            return "DKV enabled"
         if self._sparse_kv_offload is not None:
             return "sparse KV offload enabled"
         if getattr(self, "enable_swa_scratch_reuse", False):
@@ -13373,11 +13377,20 @@ class KVCacheManagerV2(BaseResourceManager):
         self._remove_kv_cache(request.py_request_id)
 
     def _after_shrink(self, request_id: int, kv_cache: _KVCache) -> None:
-        """Tell the lender, if one is attached, that ``kv_cache`` may have shrunk in place: blocks
-        past its capacity lost their pages, and growing again does not bring their contents back.
-        Every in-place shrink the manager makes calls this right after it."""
+        """Notify the lender and fresh-page tracker that ``kv_cache`` may have shrunk in place.
+
+        Blocks past the shortened capacity lost their pages, so regrowth must treat them as fresh.
+        Every in-place shrink the manager makes calls this right after it.
+        """
         if self._sharing is not None:
             self._sharing._on_shrink(request_id, kv_cache)
+        fresh_pages = getattr(self, "_fresh_pages_filled", None)
+        if isinstance(fresh_pages, dict) and request_id in fresh_pages:
+            state = fresh_pages[request_id]
+            num_blocks = int(kv_cache.num_blocks)
+            for pool_id, previous in list(state.items()):
+                if previous.size > num_blocks:
+                    state[pool_id] = previous[:num_blocks].copy()
 
     def get_layer_page_index_scale(self, layer_idx: int) -> int:
         """Page-index scale of this layer's KV buffer. Layers in one pool can
@@ -14559,6 +14572,7 @@ class KVCacheManagerV2(BaseResourceManager):
                         )
                     if need_cap_shrink:
                         self._cpp_cap[rid] = needed_cpp
+                        self._after_shrink(rid, kv_cache)
                     self._next_swa_sync_hist[rid] = self._next_swa_stale_history(history_length)
                     self._deferred_hist_len.pop(rid, None)
                     self._allocated_draft_lens.pop(rid, None)
@@ -14598,10 +14612,12 @@ class KVCacheManagerV2(BaseResourceManager):
             batch_caps.append(new_capacity)
             batch_hists.append(history_length)
         if batch_caches:
+            fresh_pages = getattr(self, "_fresh_pages_filled", None)
+            need_shrink_hook = self._sharing is not None or (
+                isinstance(fresh_pages, dict) and bool(fresh_pages)
+            )
             prev_caps = (
-                [kv_cache.capacity for kv_cache in batch_caches]
-                if self._sharing is not None
-                else None
+                [kv_cache.capacity for kv_cache in batch_caches] if need_shrink_hook else None
             )
             try:
                 if resize_many is not None:
@@ -14631,8 +14647,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     if first_failure is None:
                         first_failure = (req, cap, hist)
                     continue
-                # Inline check: without a lender this per-request hot path makes no extra call.
-                if cap is not None and self._sharing is not None:
+                # Inline check: without a lender or fresh-page diagnostic this per-request hot path makes no extra call.
+                if cap is not None and need_shrink_hook:
                     self._after_shrink(req.py_request_id, kv_cache)
                 self._allocated_draft_lens.pop(req.py_request_id, None)
             for ok, req in zip(results, batch_reqs):

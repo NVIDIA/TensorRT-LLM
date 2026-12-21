@@ -1312,6 +1312,193 @@ def test_disagg_prealloc_reclaims_across_multi_receiver_lazy_floor_and_resume_th
     sub_mgr.__class__ = _CustomPrepareCacheSubManager
     assert sub_mgr._disagg_prealloc_ineligible_reason() is not None
 
+    dkv_mgr = _make_stub_manager(
+        tpb=tpb, max_seq_len=1024, defer_decode_resize=True, disagg_gen_prealloc_tokens=256
+    )
+    dkv_mgr.dkv = object()
+    assert not dkv_mgr._can_defer_decode_resize()
+    assert dkv_mgr._disagg_prealloc_ineligible_reason() == "DKV enabled"
+
+
+@pytest.mark.cpu_only
+def test_disagg_prealloc_reclaim_syncs_fresh_page_fill_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pressure reclaim and rewind shrinks keep _fresh_pages_filled aligned with num_blocks."""
+    from unittest.mock import Mock, call
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
+
+    tpb = 64
+    total_pages = 128
+    fill_value = 0.0
+    buffer = torch.full((total_pages, 2), -1.0)
+    free_pages = list(range(total_pages - 1, -1, -1))
+
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=Mock()))
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+    )
+    fill_mock = Mock(wraps=kv_cache_v2_module._fill_kv_pages)
+    monkeypatch.setattr(kv_cache_v2_module, "_fill_kv_pages", fill_mock)
+
+    class _PagedKvCache:
+        def __init__(self, capacity: int = 0, history_length: int = 0) -> None:
+            self.capacity = capacity
+            self.history_length = history_length
+            self.is_active = True
+            self.beam_width = 1
+            self.num_committed_tokens = 0
+            self.pages: list[int] = []
+            need = (capacity + tpb - 1) // tpb
+            for _ in range(need):
+                self.pages.append(free_pages.pop())
+
+        @property
+        def num_blocks(self) -> int:
+            return len(self.pages)
+
+        def get_base_page_indices(self, pool_id: int) -> np.ndarray:
+            del pool_id
+            return np.asarray(self.pages, dtype=np.int32)
+
+        def resize(self, capacity: Optional[int], history_length: Optional[int] = None) -> bool:
+            new_cap = self.capacity if capacity is None else capacity
+            new_hist = self.history_length if history_length is None else history_length
+            need = (new_cap + tpb - 1) // tpb
+            delta = need - len(self.pages)
+            if delta > len(free_pages):
+                return False
+            if delta > 0:
+                for _ in range(delta):
+                    self.pages.append(free_pages.pop())
+            elif delta < 0:
+                for _ in range(-delta):
+                    free_pages.append(self.pages.pop())
+            self.capacity, self.history_length = new_cap, new_hist
+            return True
+
+        def resume(self, _stream: int) -> bool:
+            self.is_active = True
+            return True
+
+    mgr = _make_stub_manager(
+        tpb=tpb,
+        max_seq_len=8192,
+        windows=[None],
+        defer_decode_resize=False,
+        disagg_gen_prealloc_tokens=256,
+    )
+    mgr.__dict__.pop("_fill_fresh_kv_pages")
+    mgr.__dict__.pop("_after_shrink")
+
+    def _prepare(req: types.SimpleNamespace) -> int:
+        if req.py_request_id not in mgr.kv_cache_map:
+            mgr.kv_cache_map[req.py_request_id] = _PagedKvCache()
+        return 0
+
+    mgr.__dict__.update(
+        _fresh_page_fill=fill_value,
+        _fresh_pages_filled={},
+        _fresh_fill_announced=True,
+        _fresh_fill_unavailable_announced=False,
+        _on_allocation_stream=set(),
+        num_locality_domains=1,
+        layer_specs=None,
+        num_pools=1,
+        pp_layers=[0],
+        layer_offsets={0: 0},
+        layer_to_pool_mapping_dict={0: 0},
+        kv_factor=1,
+        get_buffers=lambda _idx: buffer,
+        get_layer_page_index_scale=lambda _idx: 1,
+        _stream=types.SimpleNamespace(cuda_stream=0, device=torch.device("cuda:0")),
+        _reserves_completion=False,
+        _reserves_disagg_completion=False,
+        prepare_context_cache=_prepare,
+    )
+
+    kv_a = _PagedKvCache(capacity=64 * tpb, history_length=64 * tpb)
+    mgr.kv_cache_map[1] = kv_a
+    mgr._fill_fresh_kv_pages(1)
+
+    req_b = _make_req(2, prompt_len=60 * tpb, num_tokens=60 * tpb, max_new_tokens=257)
+    assert mgr.prepare_disagg_gen_init(req_b)
+    kv_b = mgr.kv_cache_map[2]
+    assert kv_b.num_blocks == 64 and not free_pages
+    assert mgr._fresh_pages_filled[2][0].size == 64
+    b_prompt_pages = list(kv_b.pages[:60])
+    b_optional_pages = list(kv_b.pages[60:])
+    # Prompt KV arrives over the transfer backend into B's 60 prompt pages.
+    for p in b_prompt_pages:
+        buffer[p] = 1.5
+
+    # A grows to page 65, reclaiming B's 4 optional pages under pressure.
+    fill_mock.reset_mock()
+    req_a = _make_req(1, prompt_len=64 * tpb, num_tokens=64 * tpb, max_new_tokens=512)
+    assert mgr.try_allocate_generation(req_a)
+    assert kv_a.num_blocks == 65
+    assert kv_b.num_blocks == 60 and 2 not in mgr._disagg_prealloc_credit
+    assert mgr._fresh_pages_filled[2][0].size == 60
+    page_taken_by_a = kv_a.pages[-1]
+    assert page_taken_by_a in b_optional_pages
+    assert fill_mock.call_args_list == [call(buffer, [page_taken_by_a], fill_value)]
+    # A writes into the reclaimed page; another free page holds stale data.
+    buffer[page_taken_by_a] = 7.0
+    different_page = next(p for p in free_pages if p != b_optional_pages[0])
+    free_pages.remove(different_page)
+    free_pages.append(different_page)
+    buffer[different_page] = 9.0
+
+    # B grows to ordinal 60 with a different physical page: only that page is filled.
+    fill_mock.reset_mock()
+    req_b.max_beam_num_tokens = 60 * tpb
+    assert mgr.try_allocate_generation(req_b)
+    assert kv_b.num_blocks == 61 and kv_b.pages[60] == different_page
+    assert fill_mock.call_args_list == [call(buffer, [different_page], fill_value)]
+    assert torch.equal(buffer[different_page], torch.full((2,), fill_value))
+    for p in b_prompt_pages:
+        assert torch.equal(buffer[p], torch.full((2,), 1.5))
+
+    # Reconcile B's first decode step, then release A's reclaimed page (still holding 7.0).
+    req_b.max_beam_num_tokens = 60 * tpb + 1
+    mgr.update_resources(types.SimpleNamespace(generation_requests=[req_b]))
+    assert kv_a.resize(64 * tpb)
+    assert free_pages[-1] == page_taken_by_a
+
+    # B grows across the block-61 boundary with 1 speculative draft token (acquiring
+    # page_taken_by_a at ordinal 61), rejects it in update_resources, then regrows.
+    assert kv_b.resize(61 * tpb - 1, 61 * tpb - 1)
+    fill_mock.reset_mock()
+    req_b.max_beam_num_tokens = 61 * tpb - 1
+    req_b.py_draft_tokens = [0]
+    assert mgr.try_allocate_generation(req_b)
+    assert kv_b.num_blocks == 62 and kv_b.pages[61] == page_taken_by_a
+    assert fill_mock.call_args_list == [call(buffer, [page_taken_by_a], fill_value)]
+    assert torch.equal(buffer[page_taken_by_a], torch.full((2,), fill_value))
+
+    # Speculative rewind in update_resources shrinks B back to 61 pages and trims the snapshot.
+    req_b.max_beam_num_tokens = 61 * tpb
+    req_b.py_num_accepted_draft_tokens = 0
+    req_b.py_rewind_len = 1
+    mgr.update_resources(types.SimpleNamespace(generation_requests=[req_b]))
+    assert kv_b.num_blocks == 61 and mgr._fresh_pages_filled[2][0].size == 61
+    assert free_pages[-1] == page_taken_by_a
+    buffer[page_taken_by_a] = 8.0
+
+    fill_mock.reset_mock()
+    req_b.max_beam_num_tokens = 61 * tpb
+    req_b.py_draft_tokens = []
+    req_b.py_rewind_len = 0
+    assert mgr.try_allocate_generation(req_b)
+    assert kv_b.num_blocks == 62 and kv_b.pages[61] == page_taken_by_a
+    assert fill_mock.call_args_list == [call(buffer, [page_taken_by_a], fill_value)]
+    assert torch.equal(buffer[page_taken_by_a], torch.full((2,), fill_value))
+    for p in b_prompt_pages:
+        assert torch.equal(buffer[p], torch.full((2,), 1.5))
+
 
 @pytest.mark.cpu_only
 def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
