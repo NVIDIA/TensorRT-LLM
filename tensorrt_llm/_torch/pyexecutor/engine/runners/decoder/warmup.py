@@ -44,6 +44,7 @@ from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
 from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
 from tensorrt_llm._torch.speculative.utils import get_draft_len_for_batch_size, get_static_draft_len
 from tensorrt_llm._utils import global_mpi_rank
+from tensorrt_llm.executor.logprobs import reduce_prompt_logprobs
 from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig, PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -546,6 +547,12 @@ class DecoderWarmup:
                 warmup_topk_module()
             for head in self._context_logits_heads:
                 head.prepare_context_logits_workspace()
+            if self._context_logits_heads:
+                # Bounded projection reduces prompt logprobs between TP votes;
+                # compile that Triton kernel at startup instead of on a request.
+                reduce_prompt_logprobs(
+                    torch.zeros((1, 16), dtype=torch.float32, device="cuda"), [0], 0
+                )
             self._prewarm_engram_kernels(kv_cache_manager)
             self._prewarm_csa2_sparse_indexer(kv_cache_manager)
             self._prewarm_minimax_m3_msa_indexer(kv_cache_manager)
@@ -1431,9 +1438,7 @@ class DecoderWarmup:
                 (1 + self._config.max_total_draft_tokens + 1, 1, static_draft_len)
             )
         else:
-            logger.debug(
-                "Skipped TRTLLM-Gen flashinfer_trtllm_gen FMHA lib JIT warmup When enable cute_dsl_mla FMHA lib"
-            )
+            logger.debug("Skipped TRTLLM-Gen FMHA lib JIT warmup When enable cute_dsl_mla FMHA lib")
 
         for num_tokens, num_gen_requests, draft_len in warmup_requests_configs:
             warmup_request = self._dummy_requests.create_warmup_request(
@@ -1685,7 +1690,7 @@ class DecoderWarmup:
                 (capture_tokens,) = self._config.prefill_cuda_graph_num_tokens
                 configs.append((capture_tokens, 0, True))
             with self._graphs.no_cuda_graph(), autotune_context, contextlib.ExitStack() as scopes:
-                if synchronize_trtllm_cache and enable_megamoe_autotune:
+                if synchronize_trtllm_cache:
                     from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
                         MEGAMOE_TUNING_OP_PREFIX,
                     )
@@ -1698,7 +1703,8 @@ class DecoderWarmup:
                     AutoTuner.get().post_tune_merge_tactics(
                         custom_op_prefix=MEGAMOE_TUNING_OP_PREFIX
                     )
-                    scopes.enter_context(tune_megamoe_adaptive_buckets())
+                    if enable_megamoe_autotune:
+                        scopes.enter_context(tune_megamoe_adaptive_buckets())
                 for num_tokens, batch_gen_requests, parent_moe_graph in configs:
                     warmup_request = self._dummy_requests.create_warmup_request(
                         resource_manager, num_tokens, batch_gen_requests

@@ -44,11 +44,13 @@ import pytest
 import torch
 
 import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm.*)
-from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
+from tensorrt_llm._torch.moe.core.deepgemm_fp8_block_scales import (
     fused_expand_group_quant_fp8,
-    masked_index_copy_group_quant_fp8,
     preprocess_after_permute,
     triton_fused_gather_finalize,
+)
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
+    masked_index_copy_group_quant_fp8,
     triton_masked_index_gather,
 )
 from tensorrt_llm._utils import get_sm_version

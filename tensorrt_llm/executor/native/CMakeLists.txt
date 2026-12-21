@@ -23,6 +23,10 @@
 #
 # Sets ENGINE_WIRE_SOURCES and ENGINE_WIRE_INCLUDE_DIRS in the parent scope; the
 # consumer must depend on the engine_wire_proto target and link libprotobuf.
+# When TRTLLM_ENABLE_ENGINE_GRPC is ON, also defines trtllm_engine_grpc.
+
+option(TRTLLM_ENABLE_ENGINE_GRPC
+       "Enable building static insecure gRPC (trtllm_engine_grpc target)" OFF)
 
 function(engine_wire_fetch_protobuf)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -42,6 +46,63 @@ endfunction()
 
 if(NOT TARGET libprotobuf)
   engine_wire_fetch_protobuf()
+endif()
+
+# Static insecure gRPC (grpc++_unsecure) using TRT-LLM's abseil and protobuf.
+# Standalone c-ares and zlib are passed via CARES_ROOT_DIR and ZLIB_ROOT_DIR.
+# Only targets linked by consumers are built (EXCLUDE_FROM_ALL).
+function(engine_service_fetch_grpc)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  set(CMAKE_C_VISIBILITY_PRESET hidden)
+  set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+  set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+  # CMP0077 lets c-ares (max policy 3.10) honor normal variables in option().
+  # CMP0126 keeps gRPC's set(CACHE) calls from overriding normal variables here.
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
+  set(BUILD_SHARED_LIBS OFF)
+  set(gRPC_BUILD_TESTS OFF)
+  set(gRPC_BUILD_CODEGEN OFF)
+  set(gRPC_INSTALL OFF)
+  set(gRPC_DOWNLOAD_ARCHIVES OFF)
+  set(gRPC_USE_SYSTEMD OFF)
+  set(gRPC_BUILD_GRPCPP_OTEL_PLUGIN OFF)
+  # abseil targets already exist and are reused automatically by gRPC. Pass
+  # libprotobuf directly so gRPC does not add a second protobuf build.
+  set(gRPC_PROTOBUF_PROVIDER none)
+  set(_gRPC_PROTOBUF_LIBRARIES libprotobuf)
+  set(gRPC_SSL_PROVIDER none)
+  set(gRPC_RE2_PROVIDER none)
+  set(gRPC_CARES_PROVIDER module)
+  set(CARES_BUILD_TOOLS OFF)
+  set(CARES_INSTALL OFF)
+  set(CARES_STATIC_PIC ON)
+  set(gRPC_ZLIB_PROVIDER module)
+  set(RENAME_ZCONF OFF)
+  set(ZLIB_BUILD_EXAMPLES OFF)
+  set(ZLIB_BUILD_TESTING OFF)
+  set(ZLIB_BUILD_SHARED OFF)
+  set(ZLIB_INSTALL OFF)
+  FetchContent_MakeAvailable(c-ares zlib grpc)
+  set(CARES_ROOT_DIR "${c-ares_SOURCE_DIR}")
+  set(ZLIB_ROOT_DIR "${zlib_SOURCE_DIR}")
+  add_subdirectory(${grpc_SOURCE_DIR} ${grpc_BINARY_DIR} EXCLUDE_FROM_ALL)
+endfunction()
+
+if(TRTLLM_ENABLE_ENGINE_GRPC)
+  if(NOT TARGET grpc++_unsecure)
+    engine_service_fetch_grpc()
+  endif()
+  if(NOT TARGET trtllm_engine_grpc)
+    add_library(trtllm_engine_grpc INTERFACE)
+    target_link_libraries(trtllm_engine_grpc INTERFACE grpc++_unsecure)
+    if(UNIX AND NOT APPLE)
+      # Keep archive symbols hidden inside the consumer shared module. c-ares
+      # exports default-visibility symbols that would otherwise leak.
+      target_link_options(trtllm_engine_grpc INTERFACE
+                          "LINKER:--exclude-libs,ALL")
+    endif()
+  endif()
 endif()
 
 get_filename_component(ENGINE_WIRE_PROTO_ROOT

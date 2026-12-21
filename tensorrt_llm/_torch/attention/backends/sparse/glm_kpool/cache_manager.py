@@ -34,7 +34,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     kda_fused_verify_unsupported_reason,
     resolve_kda_spec_options,
 )
-from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDAReplayRegion
+from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDA2Fp4LiveHistory, KDAReplayRegion
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
@@ -89,6 +89,7 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
         kda_replay_num_spec: int | None = None,
         kda_draft_records: bool | None = None,
         kda_mtp_replay: bool | None = None,
+        kda_2fp4_replay: bool = False,
         use_replay_state_update: bool = False,
         model_config: ModelConfig | None = None,
         model: torch.nn.Module | None = None,
@@ -112,6 +113,9 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
             kda_mtp_replay: Whether the model's KDA layers can verify drafts
                 with the KDA MTP replay kernels instead of the fused verify.
                 Resolved from ``model`` when ``None``.
+            kda_2fp4_replay: Whether the recurrent states are packed 2FP4
+                checkpoints replayed by ``KDA2Fp4ReplayState``
+                (``kv_cache_config.mamba_state_config.kda_2fp4_replay``).
             model_config: Model config from ``_create_kv_cache_manager``. When
                 provided, sets the sparse MLA attention geometry (one key-only
                 head of latent + RoPE width) and derives ``index_state_dim`` if
@@ -165,8 +169,9 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
             model=model,
             model_config=model_config,
         )
+        self._kda_2fp4 = kda_2fp4_replay
         self._kda_replay: KDAReplayState | None = None
-        self._kda_replay_region: KDAReplayRegion | None = None
+        self._kda_replay_region: KDAReplayRegion | KDA2Fp4LiveHistory | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")
         super().__init__(**pool_args)
 

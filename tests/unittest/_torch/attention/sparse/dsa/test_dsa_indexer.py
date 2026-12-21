@@ -26,7 +26,7 @@ import builtins
 import functools
 import random
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -6261,3 +6261,50 @@ def test_mtp_shared_rows_are_the_inline_statements(
 
     assert torch.equal(seam_buffer, buffer)
     assert torch.equal(got.shared_topk_indices, expected.shared_topk_indices)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "pool_error,fail_default,retry",
+    [
+        (torch.OutOfMemoryError("allocation failed"), False, True),
+        (RuntimeError("CUDA driver error: out of memory"), False, True),
+        (RuntimeError("CUDA out of memory. Tried to allocate 1 GiB"), False, True),
+        (RuntimeError("CUDA driver error: invalid argument"), False, False),
+        (None, False, False),
+        (torch.OutOfMemoryError("allocation failed"), True, True),
+        (None, True, False),
+    ],
+)
+def test_compressed_prefill_retries_pool_oom_on_default_allocator(
+    monkeypatch, pool_error, fail_default, retry
+):
+    pool, scope = Mock(), MagicMock()
+    pools = {0: pool}
+    device = torch.device("cuda:0")
+    capturing = pool_error is None
+    use_pool = Mock(return_value=scope)
+    logits = torch.ones((1, 8))
+    default_error = torch.OutOfMemoryError("default allocator failed") if fail_default else None
+
+    def run():
+        if scope.__enter__.called and not scope.__exit__.called:
+            raise pool_error
+        if default_error is not None:
+            raise default_error
+        return logits
+
+    monkeypatch.setattr(dsa_indexer, "_MQA_LOGITS_POOLS", pools)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", use_pool)
+    compute = Mock(side_effect=run)
+    expected_error = pool_error if not retry and not capturing else default_error
+    if expected_error is None:
+        assert dsa_indexer._run_mqa_logits(device, 8, compute) is logits
+    else:
+        with pytest.raises(type(expected_error)) as raised:
+            dsa_indexer._run_mqa_logits(device, 8, compute)
+        assert raised.value is expected_error
+    assert compute.call_count == 1 + retry
+    assert pools == ({} if retry else {0: pool})
+    assert use_pool.call_args_list == ([] if capturing else [call(pool, device=device)])
