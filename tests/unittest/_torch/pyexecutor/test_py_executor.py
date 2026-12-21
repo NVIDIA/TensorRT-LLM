@@ -8046,6 +8046,39 @@ def test_first_token_response_carries_the_prefill_logits(monkeypatch, overlap):
         assert torch.equal(response.result.generation_logits, first_logits.transpose(0, 1))
 
 
+@pytest.mark.parametrize("deferred", [False, True], ids=["default", "model_defers"])
+def test_first_token_response_rides_the_transfer_flush_only_when_the_model_defers(deferred):
+    """Without multi-rank attention DP the overlap loop's first-token call sends at once by
+    default. A model with ``RuntimeHooks.defer_disagg_first_token_flush`` holds the response
+    until the pass's transfer flush, which sends it once."""
+    executor = _first_token_executor(overlap=True)
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
+    executor._merged_transfer_flush = None
+    if deferred:
+        executor._defer_first_token_flush = True
+    py_result = PyResult(
+        prompt_len=4,
+        max_new_tokens=4,
+        use_device_memory=False,
+        streaming=True,
+        use_chunked_generation_logits=False,
+    )
+    request = _prepared_gen_request(11, py_result)
+
+    executor._handle_first_token_response(
+        types.SimpleNamespace(generation_requests=[request]), ride_transfer_flush=True
+    )
+    if not deferred:
+        assert len(executor._response_channel.responses[11]) == 1
+        assert not executor._pending_transfer_responses
+        return
+    assert 11 not in executor._response_channel.responses
+    executor._flush_pending_transfer_responses(merge=True)
+    assert not executor._pending_transfer_responses
+    assert len(executor._response_channel.responses[11]) == 1
+
+
 def _make_gen_only_stream_request(request_id, decoding_iter):
     request = MagicMock()
     request.py_request_id = request_id

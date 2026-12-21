@@ -77,6 +77,18 @@ class MTPIndexShareMetadata(Protocol):
         """Ask the indexer to reuse its captured selection instead of scoring."""
 
 
+@runtime_checkable
+class SpecDecodeStepMetadata(Protocol):
+    """Metadata that advances itself after a one-row-a-request MTP draft step.
+
+    The draft loop calls it in place of ``kv_lens_cuda[:batch_size] += 1`` and
+    ``update_for_spec_dec()``.
+    """
+
+    def advance_spec_decode_step(self, batch_size: int, *, refresh_mapping: bool) -> None:
+        """Add 1 to the first ``batch_size`` KV lengths; refresh the row mapping when asked."""
+
+
 def use_self_sampling_gvr(
     *,
     enable_heuristic_topk: bool,

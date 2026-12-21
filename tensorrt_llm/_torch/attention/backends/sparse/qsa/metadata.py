@@ -699,6 +699,26 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         super().update_for_spec_dec()
         self.on_update_kv_lens()
 
+    def advance_spec_decode_step(self, batch_size: int, *, refresh_mapping: bool) -> None:
+        """Add 1 to ``kv_lens_cuda[:batch_size]`` after a one-row-a-request draft step.
+
+        With ``qsa_policy.draft_step_advance`` the model's update writes the lengths and, with
+        ``refresh_mapping``, the row mapping. Without it, or when it declines, this runs the
+        add and ``update_for_spec_dec()``. The draft loop passes ``refresh_mapping=False``
+        after its last step: no draft step reads the mapping after that step.
+        """
+        advance = self.qsa_policy.draft_step_advance
+        if (
+            advance is not None
+            and self.qsa_has_local_layers
+            and advance(self, batch_size, refresh_mapping=refresh_mapping)
+        ):
+            super().update_for_spec_dec()
+            super().on_update_kv_lens()
+            return
+        self.kv_lens_cuda[:batch_size] += 1
+        self.update_for_spec_dec()
+
 
 def _plain_block_offsets_copy(manager: object, block_offsets: Optional[torch.Tensor]) -> bool:
     """Require an explicit capability from the manager that owns the destination."""

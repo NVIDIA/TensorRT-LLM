@@ -200,6 +200,18 @@ class SparseAttentionClasses:
     indexer_prewarm: Optional[Callable[[Any, Any], None]] = None
 
 
+class QsaDraftStepAdvance(Protocol):
+    """Add 1 to ``kv_lens_cuda[:batch_size]`` after a one-row-a-request MTP draft step and, with
+    ``refresh_mapping``, rebuild the QSA row mapping over the new lengths.
+
+    Called by ``QSAAttentionMetadata.advance_spec_decode_step`` with the metadata itself, in place of
+    its device statements. It writes the same lengths and mapping as those statements. Returns False,
+    having written nothing, when it cannot take the step; the metadata then runs its own statements.
+    """
+
+    def __call__(self, metadata: Any, batch_size: int, *, refresh_mapping: bool) -> bool: ...
+
+
 @dataclass(frozen=True)
 class QsaRuntimePolicy:
     """QSA sparse-attention metadata preparation a model may opt into.
@@ -217,6 +229,11 @@ class QsaRuntimePolicy:
     # on_update_kv_lens, or a decode prologue that writes the mapping), and a changed block table is copied
     # and unscaled in one launch (triton_qsa_copy_block_offsets) where the manager's copy is the plain one.
     steady_replay_gap: bool = False
+    # The model's one-launch update after a one-row-a-request MTP draft step: the KV-length add and, when a
+    # further draft step reads it, the row mapping (QSAAttentionMetadata.advance_spec_decode_step).
+    # MV2-EXCEPTION(modelcore): engine attention metadata - qsa.draft_step_advance: the speculative worker's
+    # draft loop advances the QSA metadata between draft steps; the model supplies the kernel.
+    draft_step_advance: Optional[QsaDraftStepAdvance] = None
 
 
 @dataclass(frozen=True)
@@ -581,6 +598,13 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_fabric_write: batched copy-engine KV writes to fabric peers;
     # both disagg sides must agree before the transceiver is built.
     kv_fabric_write: bool = False
+    # On a disaggregated generation server without multi-rank attention DP, the overlap loop holds the first
+    # token of a newly received request until its forward is launched, and sends it with the pass's transfer
+    # flush (PyExecutor._handle_first_token_response). The first decode step then starts before the response
+    # work; TTFT grows by that work. Read by this model's executor at construction.
+    # MV2-EXCEPTION(modelcore): engine executor loop - defer_disagg_first_token_flush: the first-token response
+    # rides the transfer flush after the forward launch; response delivery is the executor's.
+    defer_disagg_first_token_flush: bool = False
     # The transfer agent's bounce buffer scatters received KV on the execution stream, between forwards, the copy
     # engines scatter where no order stream is registered, and its private copy streams take the default priority
     # (agent_bounce_params scatter_on_order_stream=1, scatter_copy_engine=1, copy_stream_priority=default). Applied

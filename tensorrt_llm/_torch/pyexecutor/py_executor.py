@@ -1074,6 +1074,10 @@ class PyExecutor:
     # Skip the batch wait on busy fetches while context work is held
     # (RuntimeHooks.ctx_batch_wait_skip); read once at construction.
     _ctx_batch_wait_skip = False
+    # Hold the first token of a received disagg request for the pass's transfer
+    # flush also without multi-rank attention DP
+    # (RuntimeHooks.defer_disagg_first_token_flush); read once at construction.
+    _defer_first_token_flush = False
     # Post-launch admission on an attention-DP disaggregated generation
     # server; see _init_postlaunch_admit. ``_postlaunch_build`` stages the
     # LlmRequest build of fetched generation-only requests,
@@ -1530,6 +1534,8 @@ class PyExecutor:
                 model_hooks)
         if model_hooks.postlaunch_admission:
             self._postlaunch_admission_opted_in = True
+        if model_hooks.defer_disagg_first_token_flush:
+            self._defer_first_token_flush = True
         if model_hooks.gpu_timestamps:
             arm_gpu_timestamps()
         timing_side_stream = False
@@ -16774,7 +16780,10 @@ class PyExecutor:
 
         With ``ride_transfer_flush`` the caller's ``_flush_pending_transfer_responses``
         later in this iteration, before any later token of these requests, delivers
-        them: under multi-rank attention DP that spares a response gather.
+        them: under multi-rank attention DP that spares a response gather. A model
+        that sets ``RuntimeHooks.defer_disagg_first_token_flush`` holds them there
+        also without it, so the flush sends them after ``_forward_step`` queued the
+        step on the GPU.
         """
         new_responses = []
         for req in scheduled_batch.generation_requests:
@@ -16789,8 +16798,9 @@ class PyExecutor:
                     continue
                 new_responses.append((req.py_request_id, response))
 
-        if (ride_transfer_flush and self.enable_attention_dp
-                and self.dist.world_size != 1):
+        if ride_transfer_flush and (self._defer_first_token_flush or
+                                    (self.enable_attention_dp
+                                     and self.dist.world_size != 1)):
             self._pending_transfer_responses.extend(new_responses)
             return
         self._enqueue_responses(new_responses)
