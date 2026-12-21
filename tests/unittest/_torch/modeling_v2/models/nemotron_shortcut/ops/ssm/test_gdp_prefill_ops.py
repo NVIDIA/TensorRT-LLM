@@ -826,6 +826,115 @@ def test_gdp_replay_reset_slots_device_kernel():
     assert (trackers[1] > 0).all() and (trackers[4] > 0).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdp_replay_bookkeeping_kernels():
+    """Verify Triton hand_off, stage, and advance on active, padded, and flush-boundary rows."""
+    dev = torch.device("cuda")
+    torch.manual_seed(17)
+    spec = gdp_replay_state.GdpReplaySpec(
+        tokens=3,
+        heads=2,
+        value_dim=8,
+        key_dim=8,
+        householder=2,
+        conv_channels=16,
+        ring_slots=12,
+        conv_rows=16,
+        base_modulus=24,
+        own_slots=True,
+        checkpoint_dtype=torch.float16,
+        flush_min=4,
+    )
+    n_slots, n_layers, taps, capacity = 5, 2, 3, 6
+    windows, rings, ssms, ckpts, table_rows = [], [], [], [], []
+    for _ in range(n_layers):
+        win = torch.randn((n_slots, spec.conv_channels, taps), dtype=torch.bfloat16, device=dev)
+        ring = torch.full(
+            (n_slots, spec.conv_rows, spec.conv_channels), -7.0, dtype=torch.bfloat16, device=dev
+        )
+        ssm = torch.randn((n_slots, spec.heads, spec.value_dim, spec.key_dim), device=dev)
+        ckpt = torch.full(
+            (n_slots, spec.heads, spec.value_dim, spec.key_dim),
+            -3.0,
+            dtype=torch.float16,
+            device=dev,
+        )
+        windows.append(win)
+        rings.append(ring)
+        ssms.append(ssm)
+        ckpts.append(ckpt)
+        table_rows.append(
+            [
+                win.data_ptr(),
+                ring.data_ptr(),
+                win.stride(0),
+                ring.stride(0),
+                ssm.data_ptr(),
+                ckpt.data_ptr(),
+                ssm.stride(0),
+                ckpt.stride(0),
+            ]
+        )
+
+    trackers = torch.full((n_slots, 4), 9, dtype=torch.int32, device=dev)
+    state = SimpleNamespace(
+        spec=spec,
+        layers=[None] * n_layers,
+        conv_taps=taps,
+        checkpoint_elements=spec.heads * spec.value_dim * spec.key_dim,
+        state_dtype=torch.float32,
+        conv_table=torch.tensor(table_rows, dtype=torch.int64, device=dev),
+        trackers=trackers,
+        slots=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        base=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        hist_len=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        ring_bank=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        valid_len=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+    )
+
+    # hand_off copies conv windows (transposed [C, TAPS] -> [TAPS, C]), checkpoints, and zeroes targets.
+    sources = torch.tensor([1, -1, 0, 2], dtype=torch.int32, device=dev)
+    targets = torch.tensor([2, 1, 0, -1], dtype=torch.int32, device=dev)
+    gdp_replay_kernels.hand_off(state, sources, targets)
+    for win, ring, ssm, ckpt in zip(windows, rings, ssms, ckpts):
+        assert torch.equal(ring[2, :taps], win[1].transpose(0, 1))
+        assert torch.equal(ring[0, :taps], win[0].transpose(0, 1))
+        assert torch.equal(ckpt[2], ssm[1].to(torch.float16))
+        assert torch.equal(ckpt[0], ssm[0].to(torch.float16))
+        assert (ring[1] == -7.0).all()
+        assert (ckpt[1] == -3.0).all()
+    assert trackers[0].tolist() == [0, 0, 0, 0]
+    assert trackers[2].tolist() == [0, 0, 0, 0]
+    assert trackers[1].tolist() == [9, 9, 9, 9]
+
+    # stage populates committed, prefill-phase, out-of-range, dummy, and tail-padding rows.
+    trackers[2] = torch.tensor([5, 3, 1, 1], dtype=torch.int32, device=dev)
+    trackers[3] = torch.tensor([22, 4, 1, 1], dtype=torch.int32, device=dev)
+    trackers[4] = torch.tensor([99, 1, 0, 1], dtype=torch.int32, device=dev)
+    batch_slots = torch.tensor([4, 0, 2, 3, 4, 1], dtype=torch.int32, device=dev)
+    dummy = torch.tensor([0, 0, 0, 0, 0, 1], dtype=torch.uint8, device=dev)
+    gdp_replay_kernels.stage(state, batch_slots, dummy, first=1, live_rows=5)
+    assert state.slots.tolist() == [0, 2, 3, 4, -1, -1]
+    assert state.base.tolist() == [0, 5, 22, 0, 0, 0]
+    assert state.hist_len.tolist() == [0, 3, 4, 0, 0, 0]
+    assert state.ring_bank.tolist() == [0, 1, 1, 0, 0, 0]
+    assert state.valid_len.tolist() == [3, 3, 3, 3, 0, 0]
+
+    # advance commits clamped accepted counts, rotates base/bank on flush, and skips slot=-1.
+    accepted = torch.tensor([2, 99, 2, 0, 3], dtype=torch.int32, device=dev)
+    gdp_replay_kernels.advance(state, count=5, accepted=accepted)
+    assert trackers[0].tolist() == [0, 2, 0, 1]
+    assert trackers[2].tolist() == [5, 6, 1, 1]
+    assert trackers[3].tolist() == [2, 2, 0, 1]
+    assert trackers[4].tolist() == [0, 1, 0, 1]
+    assert trackers[1].tolist() == [9, 9, 9, 9]
+
+    # count=0 is a no-op.
+    snap = trackers.clone()
+    gdp_replay_kernels.advance(state, count=0, accepted=accepted)
+    assert torch.equal(trackers, snap)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="Requires sm_100 or sm_103 GPU",

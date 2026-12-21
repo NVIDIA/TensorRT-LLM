@@ -713,7 +713,7 @@ def chunked_prefill(
         raise ValueError(f"slot index exceeds pool capacity {pool.shape[0]}")
     if not skip_zero:
         zero_fresh_states(pool, slots, resumed, any_resumed)
-    if not _WARM_STATE["cudnn_warm"]:
+    if not _WARM_STATE["cudnn_warm"] and not torch.cuda.is_current_stream_capturing():
         warm_up_chunked_prefill(q, k, v, log_decay, beta, pool)
     if has_padding:
         assert slots_list is not None

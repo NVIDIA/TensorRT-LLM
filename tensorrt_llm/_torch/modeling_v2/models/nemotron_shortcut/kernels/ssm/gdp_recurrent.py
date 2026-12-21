@@ -38,7 +38,7 @@ def _ordered_recurrence(
     BV: tl.constexpr,
     SCALE: tl.constexpr,
 ):
-    tile, sequence_head = tl.program_id(0), tl.program_id(1)
+    sequence_head, tile = tl.program_id(0), tl.program_id(1)
     sequence, head = sequence_head // H, sequence_head % H
     first = tl.load(BOUNDS + sequence).to(tl.int64)
     stop = tl.load(BOUNDS + sequence + 1).to(tl.int64)
@@ -105,7 +105,7 @@ def ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds) -> t
     initial = torch.where(valid[:, None, None, None], pool[safe_slots], 0.0)
     out = q.new_empty((tokens, heads, value_dim))
     if slots.numel() > 0:
-        _ordered_recurrence[(value_dim // _VALUE_TILE, slots.numel() * heads)](
+        _ordered_recurrence[(slots.numel() * heads, value_dim // _VALUE_TILE)](
             q,
             k,
             v,
