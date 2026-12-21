@@ -5870,9 +5870,8 @@ def test_selfsampling_topk_tie_barrier_stress() -> None:
             logits[r, nr - (top_k - 1) : nr] = hi_vals
             if nr < npad:
                 logits[r, nr:] = 3.3e38
-        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
-        for _ in range(4):
-            out.fill_(-7)
+        outs = [torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV) for _ in range(4)]
+        for out in outs:
             ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=False)
         torch.cuda.synchronize()
         if _routes_as_picked() and ss_host._tallws_gate(
@@ -5890,9 +5889,48 @@ def test_selfsampling_topk_tie_barrier_stress() -> None:
             else:
                 family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
             assert family == "tallws", f"expected tallws routing, got {family}"
-        _check_adversarial_exact(
-            logits[check_rows],
-            out[check_rows],
-            [row_lens[r] for r in check_rows],
-            deterministic=False,
+        for out in outs:
+            _check_adversarial_exact(
+                logits[check_rows],
+                out[check_rows],
+                [row_lens[r] for r in check_rows],
+                deterministic=False,
+            )
+
+    # Hint-enabled run() with mixed finite and -inf values refining to T == -inf (needg == 1)
+    # exercises the s_wmn/s_wmx barrier before gather_hint in both main and cluster kernels.
+    for rows_h, n_h, top_k_h, want_fam in (
+        (8, 163840, 2048, "main"),
+        (24, 163840, 512, "clus"),
+    ):
+        if _routes_as_picked():
+            assert (
+                ss_host.route(
+                    rows_h,
+                    n_h,
+                    n_h,
+                    top_k_h,
+                    props.multi_processor_count,
+                    props.major * 10 + props.minor,
+                    False,
+                )["kernel"]
+                == want_fam
+            )
+        logits_h = torch.full((rows_h, n_h), float("-inf"), dtype=torch.float32, device=_DEV)
+        fin_pos = torch.linspace(0, n_h - 1, top_k_h // 2, device=_DEV).long()
+        fin_vals = torch.linspace(1.0, 2.0, top_k_h // 2, dtype=torch.float32, device=_DEV)
+        logits_h[:, fin_pos] = fin_vals
+        pre_idx = (
+            torch.arange(top_k_h, dtype=torch.int32, device=_DEV)
+            .unsqueeze(0)
+            .expand(rows_h, -1)
+            .contiguous()
         )
+        outs_h = [
+            torch.full((rows_h, top_k_h), -7, dtype=torch.int32, device=_DEV) for _ in range(4)
+        ]
+        for out_h in outs_h:
+            ss_host.run(logits_h, pre_idx, n_h, out_h)
+        torch.cuda.synchronize()
+        for out_h in outs_h:
+            _check_adversarial_exact(logits_h, out_h, [n_h] * rows_h, deterministic=False)

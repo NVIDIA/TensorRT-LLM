@@ -6242,6 +6242,7 @@ class GvrMainKernel:
                 )
         if needg != cutlass.Int32(0):
             if cutlass.const_expr(not self.hint_free):
+                cute.arch.barrier()
                 GMIN, GMAX = C.gather_hint(
                     x_addr, p_addr, k, n, tidx, s_wmn, s_wmx, blk=BLK, kpt=KPT
                 )  # 2 barriers inside
@@ -20262,6 +20263,7 @@ class GvrClusKernel:
             if needg != cutlass.Int32(0):
                 # degenerate sample: identical on every rank of the cluster
                 if cutlass.const_expr(not self.hint_free):
+                    cute.arch.barrier()
                     GMIN, GMAX = C.gather_hint(
                         x_addr, p_addr, k, n, tidx, s_wmn, s_wmx, blk=BLK, kpt=1
                     )  # 2 barriers

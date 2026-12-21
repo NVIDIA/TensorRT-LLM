@@ -1762,6 +1762,7 @@ class GvrTallWsKernel(GvrMainKernel):
                 ws_tie_done = Int32(0)
                 if n > k:
                     if tie_have != Int32(0):
+                        _bar_cons()
                         if ctid == Int32(0):
                             s_res[0] = Int32(1)
                             s_res[1] = Int32(tie_key)
