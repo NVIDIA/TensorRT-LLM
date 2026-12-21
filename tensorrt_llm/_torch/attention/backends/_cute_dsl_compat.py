@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""CuTe DSL cache operations for PrimTS with the pinned FlashInfer 0.7.3 runtime."""
+"""CuTe DSL cache operations for PrimTS with the pinned FlashInfer runtime."""
 
 import json
 import os
@@ -17,7 +17,7 @@ from flashinfer.jit.core import MissingJITCacheError, get_tmpdir, logger
 from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl as _FlashInferJitSpecCuteDsl
 from flashinfer.jit.cute_dsl_core import _hash_source_files, _read_meta, cute_dsl_cache_disabled
 
-# FlashInfer 0.7.3 hashes the explicitly selected source files.
+# FlashInfer releases without this switch hash the explicitly selected source files.
 cute_dsl_strict_cache_key = getattr(cute_dsl_core, "cute_dsl_strict_cache_key", lambda: False)
 
 # CuTe DSL compiler options are process-global, even for distinct kernels.

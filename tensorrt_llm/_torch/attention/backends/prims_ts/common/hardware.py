@@ -21,7 +21,7 @@ from typing import Any
 
 
 def resolve_enable_pdl(enable_pdl: bool | None, device: Any) -> bool:
-    """Resolve ``enable_pdl`` using FlashInfer's helper or the 0.7.3 fallback."""
+    """Resolve ``enable_pdl`` with FlashInfer's helper, or a local fallback when it has none."""
     import flashinfer.utils as flashinfer_utils
 
     upstream = getattr(flashinfer_utils, "resolve_enable_pdl", None)

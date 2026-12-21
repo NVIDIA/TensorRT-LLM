@@ -5594,7 +5594,7 @@ For more information, please refer to <http://unlicense.org>
   - `Tracker`: https://github.com/tox-dev/py-filelock/issues
 
 
-## flashinfer-python (0.7.3)
+## flashinfer-python (0.7.8)
 
 ### Licenses
 License: `Apache-2.0`

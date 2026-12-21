@@ -352,11 +352,10 @@ def prepare_batch_decode_plan(
     )
     if balanced_scheduler is True:
         raise ValueError(
-            "balanced_scheduler requires a newer flashinfer metadata extension "
-            "with route_order support"
+            "balanced_scheduler (longest-first route ordering) is not enabled in "
+            "TensorRT-LLM"
         )
-    # Pinned flashinfer-python 0.7.3 ships the 16-argument run_packed metadata
-    # ABI without route_order outputs, so longest-first route ordering stays off.
+    # TensorRT-LLM keeps longest-first route ordering off; it is not validated here.
     balanced_scheduler = False
     if balanced_scheduler is not False and (
         use_q_token_kv_block_sparse_route

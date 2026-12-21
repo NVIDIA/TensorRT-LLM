@@ -172,7 +172,8 @@ class FlashInferMXFP8GemmRunner(TunableRunner):
             return False
 
     def _prepare(self, inputs: list[torch.Tensor]):
-        from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE, _get_cache_buf
+        from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
+        from flashinfer.utils import _get_cache_buf
 
         act, act_scale, weight, weight_scale = inputs
         major, minor = torch.cuda.get_device_capability(act.device)

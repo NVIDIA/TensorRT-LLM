@@ -22,7 +22,7 @@ caller-owned; only the recommendation evaluates alternative groups.
 from dataclasses import dataclass, replace
 from typing import Dict, NamedTuple
 
-# Pinned flashinfer-python 0.7.3 metadata extension supports Q1-Q8 only.
+# TensorRT-LLM enables Q1-Q8 only; the G16 / G32 recipes are not validated here.
 MAX_GROUP_SIZE = 8
 SUPPORTED_GROUP_SIZES = tuple(range(1, 9))
 # Widest sparse block for G16/G32: their Keeps softmax reads each lane's
