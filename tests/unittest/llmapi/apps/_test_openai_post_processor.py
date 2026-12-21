@@ -5,8 +5,8 @@
 Launches a real ``trtllm-serve`` with ``--post_processor_hook`` pointing at one of
 the sample hooks in ``_postproc_hook_samples`` and asserts the client-visible
 effect (rewrite / suppress / terminate) across the chat and completions
-endpoints, streaming and non-streaming, with the postproc worker pool both
-disabled (in-proxy detok) and enabled (worker-process detok).
+endpoints, streaming and non-streaming, covering both worker-pool modes
+(in-proxy detok and worker-process detok, with terminate exercised on both).
 
 The hooks are stateless and deterministic so assertions hold regardless of the
 model's (non-deterministic) output:
@@ -34,11 +34,11 @@ _HOOKS = {
 
 
 # Representative (hook, num_postprocess_workers) pairs covering every hook
-# behavior and both worker-pool modes (in-proxy detok and processpool detok).
+# behavior and both worker-pool modes, with terminate checked on both cancel paths.
 _SERVER_SCENARIOS = [
     pytest.param(("uppercase", 0), id="uppercase-disable_processpool"),
-    pytest.param(("uppercase", 2), id="uppercase-enable_processpool"),
-    pytest.param(("suppress", 0), id="suppress-disable_processpool"),
+    pytest.param(("suppress", 2), id="suppress-enable_processpool"),
+    pytest.param(("terminate", 0), id="terminate-disable_processpool"),
     pytest.param(("terminate", 2), id="terminate-enable_processpool"),
 ]
 

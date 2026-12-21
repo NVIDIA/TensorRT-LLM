@@ -2,18 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/aae6927be06dedbda39c6b0c30f6aa3242b84388/tests/entrypoints/openai/test_chat.py
-import os
-import tempfile
 from typing import List
 
 import numpy as np
 import openai
 import pytest
-import yaml
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
-from .utils import invalid_logit_bias_helper, logit_bias_effect_helper
+from .utils import (APP_TEST_CUDA_GRAPH_CONFIG, invalid_logit_bias_helper,
+                    logit_bias_effect_helper)
 
 pytestmark = pytest.mark.threadleak(enabled=False)
 
@@ -23,8 +21,6 @@ _CHAT_SERVER_PROFILES = [
     pytest.param((False, 0), id="no_extra_options-disable_processpool"),
     pytest.param((True, 2), id="extra_options-enable_processpool"),
 ]
-
-_CHAT_CUDA_GRAPH_CONFIG = {"batch_sizes": [1, 2, 4, 8]}
 
 
 @pytest.fixture(scope="module", ids=["Qwen3-0.6B"])
@@ -53,31 +49,8 @@ def num_postprocess_workers(server_profile: tuple[bool, int]) -> int:
 
 
 @pytest.fixture(scope="module")
-def temp_extra_llm_api_options_file(request: pytest.FixtureRequest):
-    temp_dir = tempfile.gettempdir()
-    temp_file_path = os.path.join(temp_dir, "extra_llm_api_options.yaml")
-    try:
-        extra_llm_api_options_dict = {
-            "enable_chunked_prefill": False,
-            "cuda_graph_config": _CHAT_CUDA_GRAPH_CONFIG,
-            "kv_cache_config": {
-                "enable_block_reuse": False,
-                "max_tokens": 40000
-            }
-        }
-
-        with open(temp_file_path, 'w') as f:
-            yaml.dump(extra_llm_api_options_dict, f)
-
-        yield temp_file_path
-    finally:
-        if os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
-
-
-@pytest.fixture(scope="module")
 def server(model_name: str, backend: str, extra_llm_api_options: bool,
-           temp_extra_llm_api_options_file: str, num_postprocess_workers: int):
+           num_postprocess_workers: int):
     model_path = get_model_path(model_name)
     args = ["--backend", f"{backend}"]
     args.extend(["--kv_cache_free_gpu_memory_fraction",
@@ -91,12 +64,13 @@ def server(model_name: str, backend: str, extra_llm_api_options: bool,
     # in several concurrently live engines.
     args.extend(["--max_batch_size", "32"])
     args.extend(["--max_num_tokens", "1024"])
-    extra_config = None
+    extra_config: dict = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
     if extra_llm_api_options:
-        args.extend(
-            ["--extra_llm_api_options", temp_extra_llm_api_options_file])
-    else:
-        extra_config = {"cuda_graph_config": _CHAT_CUDA_GRAPH_CONFIG}
+        extra_config["enable_chunked_prefill"] = False
+        extra_config["kv_cache_config"] = {
+            "enable_block_reuse": False,
+            "max_tokens": 40000,
+        }
     args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
     with RemoteOpenAIServer(model_path, args,
                             extra_config=extra_config) as remote_server:
@@ -114,7 +88,7 @@ def server_with_beam_search(model_name: str, backend: str):
     args.extend(["--max_batch_size", "32"])
     args.extend(["--max_num_tokens", "1024"])
     args.extend(["--num_postprocess_workers", "0"])
-    extra_config = {"cuda_graph_config": _CHAT_CUDA_GRAPH_CONFIG}
+    extra_config = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
     with RemoteOpenAIServer(model_path, args,
                             extra_config=extra_config) as remote_server:
         yield remote_server

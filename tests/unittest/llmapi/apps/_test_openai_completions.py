@@ -13,9 +13,8 @@ from utils.util import similar
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
-from .utils import invalid_logit_bias_helper, logit_bias_effect_helper
-
-_COMPLETION_CUDA_GRAPH_CONFIG = {"batch_sizes": [1, 2, 4, 8]}
+from .utils import (APP_TEST_CUDA_GRAPH_CONFIG, invalid_logit_bias_helper,
+                    logit_bias_effect_helper)
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +43,7 @@ def server(model_name: str, backend: str, num_postprocess_workers: int):
     args.extend(["--max_batch_size", "32"])
     args.extend(["--max_num_tokens", "1024"])
     args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
-    extra_config = {"cuda_graph_config": _COMPLETION_CUDA_GRAPH_CONFIG}
+    extra_config = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
     with RemoteOpenAIServer(model_path, args,
                             extra_config=extra_config) as remote_server:
         yield remote_server
@@ -64,7 +63,7 @@ def server_with_beam_search(model_name: str, backend: str):
     args.extend(["--max_num_tokens", "1024"])
     args.extend(["--max_beam_width", "2"])
     args.extend(["--num_postprocess_workers", "0"])
-    extra_config = {"cuda_graph_config": _COMPLETION_CUDA_GRAPH_CONFIG}
+    extra_config = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
     with RemoteOpenAIServer(model_path, args,
                             extra_config=extra_config) as remote_server:
         yield remote_server

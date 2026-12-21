@@ -10,8 +10,7 @@ from tensorrt_llm.version import __version__ as VERSION
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
-
-_MISC_CUDA_GRAPH_CONFIG = {"batch_sizes": [1, 2, 4, 8]}
+from .utils import APP_TEST_CUDA_GRAPH_CONFIG
 
 
 @pytest.fixture(scope="module",
@@ -64,7 +63,7 @@ def server(model_name: str, backend: str, max_batch_size: str, max_seq_len: str,
         args.extend(["--max_batch_size", max_batch_size])
     if max_seq_len is not None:
         args.extend(["--max_seq_len", max_seq_len])
-    extra_config = {"cuda_graph_config": _MISC_CUDA_GRAPH_CONFIG}
+    extra_config = {"cuda_graph_config": APP_TEST_CUDA_GRAPH_CONFIG}
     with RemoteOpenAIServer(model_path, args,
                             extra_config=extra_config) as remote_server:
         yield remote_server
@@ -119,10 +118,8 @@ def test_tokenize(server: RemoteOpenAIServer):
 async def test_request_cancellation(server: RemoteOpenAIServer, model_name: str,
                                     enable_beam_search: bool, backend: str,
                                     max_beam_width: int) -> None:
-    use_beam_search = enable_beam_search
-
     beam_search_args = {}
-    if use_beam_search:
+    if enable_beam_search:
         beam_search_args = dict(
             use_beam_search=True,
             n=1,
