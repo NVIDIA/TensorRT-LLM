@@ -2374,8 +2374,9 @@ FUSED_MODULE_COMPONENTS = {
 }
 
 
-def _validate_layerwise_fp8_kv_scales(model: nn.Module,
-                                      weights: dict[str, torch.Tensor]) -> None:
+def _validate_layerwise_fp8_kv_scales(
+        model: nn.Module, weights: dict[str, torch.Tensor],
+        should_skip_module: Callable[[str], bool]) -> None:
     """Check mapped checkpoint scales before the QKV loader consumes them."""
     if (not isinstance(model, DecoderModelForCausalLM)
             or not model.model_config.layerwise_kv_cache_quant_algos):
@@ -2385,6 +2386,8 @@ def _validate_layerwise_fp8_kv_scales(model: nn.Module,
                 or layer.quant_config.kv_cache_quant_algo != QuantAlgo.FP8):
             continue
         name = strip_torch_compile_wrapper(name)
+        if should_skip_module(f"{name}.qkv_proj"):
+            continue
         for prefix in (name, f"{name}.attn"):
             for suffix in ("k_proj.k_scale", "v_proj.v_scale", "k_scale",
                            "v_scale"):
@@ -2415,7 +2418,11 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
     if params_map is not None:
         weights = rename_weights_with_regex(params_map, weights)
         logger.info(f"Renamed weights with params_map: {params_map}")
-    _validate_layerwise_fp8_kv_scales(model, weights)
+
+    def should_skip_module(name: str) -> bool:
+        return any(skip_module in name for skip_module in skip_modules)
+
+    _validate_layerwise_fp8_kv_scales(model, weights, should_skip_module)
 
     tp_size = 1 if model.model_config.mapping.enable_attention_dp else model.model_config.mapping.tp_size
     num_kv_heads = model.config.num_key_value_heads if hasattr(
@@ -2433,7 +2440,7 @@ def _load_weights_impl(model: Union[nn.Module, DecoderModelForCausalLM],
             # never carry it.
             name = strip_torch_compile_wrapper(name)
             # skip load weights if module is in skip_modules
-            if any(skip_module in name for skip_module in skip_modules):
+            if should_skip_module(name):
                 return
 
             # skip load weights if tie word embeddings is enabled and layer is lm_head
@@ -2578,7 +2585,8 @@ def _load_weights_impl_v2(model: Union[nn.Module, DecoderModelForCausalLM],
     if params_map is not None:
         weights = weight_mapper.rename_by_params_map(params_map, weights)
         logger.info(f"Renamed weights with params_map: {params_map}")
-    _validate_layerwise_fp8_kv_scales(model, weights)
+    _validate_layerwise_fp8_kv_scales(model, weights,
+                                      weight_mapper.should_skip_module)
     device_id = local_mpi_rank()
 
     def load_single_module(name, module):
