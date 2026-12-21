@@ -3570,6 +3570,62 @@ _ULYSSES_STANDALONE_LAUNCH = {
             {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
             "cp_config.cp_type",
         ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": True,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                    "context_kv_only": False,
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "context_kv_only",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "DFlash",
+                    "max_draft_len": 4,
+                    "speculative_model": "/tmp/dummy_draft",
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
+        (
+            {
+                **_ULYSSES_STANDALONE_LAUNCH,
+                "speculative_config": {
+                    "decoding_type": "MTP",
+                    "num_nextn_predict_layers": 1,
+                },
+            },
+            "speculative_config=None or a DSpark drafter",
+        ),
     ],
 )
 def test_dwdp_launch_rules_match_runtime(

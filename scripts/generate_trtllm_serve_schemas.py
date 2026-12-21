@@ -163,6 +163,14 @@ def _dwdp_launch_rules() -> list[dict]:
 
     unset = {"type": "null"}
     standalone_dwdp = dwdp_fields(("enable_experts",), enable_experts=False)
+    dspark_context_kv_only = {
+        "type": "object",
+        "properties": {
+            "decoding_type": {"const": "DSpark"},
+            "context_kv_only": {"const": True},
+        },
+        "required": ["decoding_type", "context_kv_only"],
+    }
     return [
         # Expert DWDP (enable_experts, True by default): a DWDP group of complete model replicas,
         # no CUDA graphs.
@@ -181,7 +189,7 @@ def _dwdp_launch_rules() -> list[dict]:
             prefill_cuda_graph_backend={"const": "disabled"},
             sleep_config=unset,
             lora_config=unset,
-            speculative_config=unset,
+            speculative_config=_nullable(dspark_context_kv_only),
             enable_locality_domains={"const": False},
             pipeline_parallel_size={"const": 1},
         ),

@@ -2415,7 +2415,26 @@
                 "type": "null"
               },
               "speculative_config": {
-                "type": "null"
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_kv_only": {
+                        "const": true
+                      },
+                      "decoding_type": {
+                        "const": "DSpark"
+                      }
+                    },
+                    "required": [
+                      "decoding_type",
+                      "context_kv_only"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "torch_compile_config": {
                 "type": "null"
@@ -5021,7 +5040,7 @@
         },
         "enable_dense": {
           "default": false,
-          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP or Ulysses context-parallel ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Only for models whose decoder provides dense DWDP roots (Kimi-K3), on context servers (trtllm-serve refuses it on generation servers and warns without --server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of the group must set the same value. Requires eager execution (no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA or speculative config, locality domains off, pipeline_parallel_size=1 and FABRIC peer handles.",
+          "description": "Dense DWDP: row-shard the replicated dense weights of the MoE decoder layers (attention, shared expert, router and the other dense weights of the MoE block) over the DWDP group, or without expert DWDP over the attention-DP or Ulysses context-parallel ranks of the instance, and gather each layer into small staging slots two layers ahead of its use, which frees most of them for the KV cache. Only for models whose decoder provides dense DWDP roots (Kimi-K3), on context servers (trtllm-serve refuses it on generation servers and warns without --server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of the group must set the same value. Requires eager execution (no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep or LoRA, no speculative config except DSpark with context_kv_only=True, locality domains off, pipeline_parallel_size=1 and FABRIC peer handles.",
           "status": "prototype",
           "title": "Enable Dense",
           "type": "boolean"
@@ -12145,7 +12164,26 @@
             "type": "null"
           },
           "speculative_config": {
-            "type": "null"
+            "anyOf": [
+              {
+                "properties": {
+                  "context_kv_only": {
+                    "const": true
+                  },
+                  "decoding_type": {
+                    "const": "DSpark"
+                  }
+                },
+                "required": [
+                  "decoding_type",
+                  "context_kv_only"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "torch_compile_config": {
             "type": "null"
