@@ -916,6 +916,7 @@ class IndexState:
         self._requests: torch.Tensor | None = None
         self._decode_tiles: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._width = 0
+        self._nvfp4_index = False
         self._buffers: _DecodeBuffers | None = None
         self._mapping = mapping
         self._split_enabled = (
@@ -927,10 +928,12 @@ class IndexState:
         self._lam: SelectionLamport | None = None
         self._split_maps: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def _use_fp16_logits(self, width: int) -> bool:
+    def _use_fp16_logits(self, width: int, *, nvfp4_index: bool | None = None) -> bool:
+        use_nvfp4_index = self._nvfp4_index if nvfp4_index is None else nvfp4_index
         return (
             width >= _FP16_INDEX_MIN_SEQ
             and self.union
+            and use_nvfp4_index
             and not self.batch_invariant
             and self._mapping is not None
             and (self._mapping.enable_attention_dp or self._mapping.tp_size == 1)
@@ -941,6 +944,7 @@ class IndexState:
         max_width = 1 + (md.max_total_draft_tokens or 0)
         rows = md.max_num_sequences * max_width
         width = getattr(md.kv_cache_manager, "mixed_precision_max_seq_len", md.max_seq_len)
+        self._nvfp4_index = bool(getattr(md.kv_cache_manager, "nvfp4_index_key", False))
         self._rows = torch.arange(rows, dtype=torch.int32, device=device)
         self._requests = torch.arange(md.max_num_sequences, dtype=torch.int32, device=device)
         self._decode_tiles = {
@@ -1100,6 +1104,7 @@ class IndexState:
         force_per_row: bool = False,
         tile_m: int = _PREFILL_ROWS,
         is_decode: bool = False,
+        nvfp4_index: bool | None = None,
     ) -> list[_Pass]:
         """Partition contiguous rows of each request without exceeding the score-buffer budget."""
         tiles = []
@@ -1120,7 +1125,7 @@ class IndexState:
         per_row = self.union and (force_per_row or not items)
         height = 1 if per_row else (self.item_rows if items else self.context_rows)
         prefix = [kv - n for kv, n in zip(kv_lens, seq_lens)] if items else []
-        prefill_elem = 2 if self._use_fp16_logits(width) else 4
+        prefill_elem = 2 if self._use_fp16_logits(width, nvfp4_index=nvfp4_index) else 4
         budget = max(tile_m, _PREFILL_SCORE_BYTES // (prefill_elem * width))
         passes = []
         first = 0
@@ -1237,6 +1242,7 @@ class IndexState:
                     force_per_row=False,
                     tile_m=prefill_tile_m,
                     is_decode=False,
+                    nvfp4_index=layout.nvfp4_index,
                 )
             else:
                 if num_ctx > 0:
@@ -1253,6 +1259,7 @@ class IndexState:
                             force_per_row=False,
                             tile_m=prefill_tile_m,
                             is_decode=False,
+                            nvfp4_index=layout.nvfp4_index,
                         )
                     )
                 if num_ctx < len(seq_lens):
@@ -1270,6 +1277,7 @@ class IndexState:
                             force_per_row=True,
                             tile_m=_DECODE_ROWS,
                             is_decode=True,
+                            nvfp4_index=layout.nvfp4_index,
                         )
                     )
         elif self.union and n_rows:
@@ -1289,7 +1297,7 @@ class IndexState:
             causal_tiles=causal_tiles,
             dense_kv=dense_kv,
             context_rows=self.context_rows,
-            fp16_logits=self._use_fp16_logits(width),
+            fp16_logits=self._use_fp16_logits(width, nvfp4_index=layout.nvfp4_index),
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,

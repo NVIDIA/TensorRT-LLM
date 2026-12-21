@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -42,6 +41,7 @@ __all__ = [
     "grouped_experts",
     "grouped_quantized_experts",
     "nvfp4_low_m_available",
+    "warm_nvfp4_relu2_table",
 ]
 
 
@@ -137,8 +137,10 @@ def _nvfp4_gemm_dispatch(
     block_scales: torch.Tensor,
     alpha: torch.Tensor,
     out_dtype: torch.dtype,
+    *,
+    deterministic: bool = False,
 ) -> torch.Tensor:
-    if os.environ.get("FORCE_DETERMINISTIC", "0") != "1":
+    if not deterministic:
         return nvfp4_fi_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
     return nvfp4_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
 
@@ -146,14 +148,22 @@ def _nvfp4_gemm_dispatch(
 _NVFP4_ACT_TABLES: dict[tuple[float, torch.device], torch.Tensor] = {}
 
 
-def _cached_nvfp4_relu2_table(clamp: float, device: torch.device) -> torch.Tensor:
+def _cached_nvfp4_relu2_table(clamp: float, device: torch.device) -> torch.Tensor | None:
     key = (float(clamp), device)
     table = _NVFP4_ACT_TABLES.get(key)
     if table is None:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return None
         table = _build_nvfp4_activation_table(lambda v: soft_clamped_relu2(v, clamp), device)
-        torch.cuda.current_stream(device).synchronize()
+        if device.type == "cuda":
+            torch.cuda.current_stream(device).synchronize()
         _NVFP4_ACT_TABLES[key] = table
     return table
+
+
+def warm_nvfp4_relu2_table(clamp: float, device: torch.device) -> torch.Tensor | None:
+    """Pre-build and cache the BF16 clamped-ReLU2 lookup table before CUDA graph capture."""
+    return _cached_nvfp4_relu2_table(clamp, device)
 
 
 def _nvfp4_low_m(
@@ -161,7 +171,11 @@ def _nvfp4_low_m(
 ) -> torch.Tensor | None:
     if x.dtype != torch.bfloat16 or x.data_ptr() % 16:
         return None
-    table = _cached_nvfp4_relu2_table(relu2_clamp, x.device) if relu2_clamp is not None else None
+    table = None
+    if relu2_clamp is not None:
+        table = _cached_nvfp4_relu2_table(relu2_clamp, x.device)
+        if table is None:
+            return None
     return nvfp4_low_m_gemm(
         x, proj.weight, proj.block_scales, proj.inverse_input_scale, proj.alpha, table
     )
@@ -173,7 +187,11 @@ def _nvfp4_preq_low_m(
     x_sf: torch.Tensor,
     relu2_clamp: float | None = None,
 ) -> torch.Tensor | None:
-    table = _cached_nvfp4_relu2_table(relu2_clamp, x_q.device) if relu2_clamp is not None else None
+    table = None
+    if relu2_clamp is not None:
+        table = _cached_nvfp4_relu2_table(relu2_clamp, x_q.device)
+        if table is None:
+            return None
     return nvfp4_preq_low_m_gemm(
         x_q,
         x_sf,
@@ -297,6 +315,7 @@ class Nvfp4Projection:
     uniform_input_scale: bool = False
     low_m: bool = False
     high_m_preq: bool = False
+    deterministic: bool = False
 
     def apply(
         self,
@@ -336,7 +355,13 @@ class Nvfp4Projection:
                     return clamped_relu2_q(out, relu2_clamp, plan)
             packed, scales = fp4_quantize(x, self.inverse_input_scale, 16)
         out = _nvfp4_gemm_dispatch(
-            packed, self.weight, scales, self.block_scales, self.alpha, x.dtype
+            packed,
+            self.weight,
+            scales,
+            self.block_scales,
+            self.alpha,
+            x.dtype,
+            deterministic=self.deterministic,
         )
         out = out[:, : self.out_features]
         if relu2_clamp is None:

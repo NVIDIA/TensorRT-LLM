@@ -99,6 +99,41 @@ def test_mtp_embed_eh_norm_certified_cells(cell: Cell, certifying: Callable[...,
 
 
 @_NEEDS_BLACKWELL
+def test_mtp_embed_eh_norm_invalid_id_zero_eps() -> None:
+    """Invalid token IDs stay zero without NaN when eps=0.0 across BF16, FP8, and NVFP4."""
+    dev = torch.device("cuda")
+    rows, vocab, h = 3, 64, 512
+    _, emb_w, hidden, enorm, hnorm = _make_inputs(rows, vocab, h, False, dev, seed=19)
+    ids = torch.tensor([0, -1, vocab + 5], dtype=torch.int32, device=dev)
+    fp8_scale = torch.tensor([0.05], dtype=torch.float32, device=dev)
+    nvfp4_scale = torch.tensor([2.5], dtype=torch.float32, device=dev)
+
+    with validating(mtp_embed_eh_norm, mtp_embed_eh_norm_fp8, mtp_embed_eh_norm_nvfp4):
+        got = mtp_embed_eh_norm(ids, emb_w, hidden, enorm, hnorm, 0.0)
+        got_fp8_bf16, got_fp8 = mtp_embed_eh_norm_fp8(
+            ids, emb_w, hidden, enorm, hnorm, 0.0, fp8_scale
+        )
+        got_nv_bf16, got_nv_q, got_nv_sf = mtp_embed_eh_norm_nvfp4(
+            ids, emb_w, hidden, enorm, hnorm, 0.0, nvfp4_scale
+        )
+
+    ref = mtp_embed_eh_norm.reference(ids, emb_w, hidden, enorm, hnorm, 0.0)
+    assert not torch.isnan(got).any() and not torch.isnan(ref).any()
+    assert bool((got[1:, :h] == 0).all()) and bool((ref[1:, :h] == 0).all())
+    torch.testing.assert_close(got, ref, atol=1e-2, rtol=1e-2)
+
+    assert not torch.isnan(got_fp8_bf16).any() and not torch.isnan(got_fp8.float()).any()
+    assert bool((got_fp8_bf16[1:, :h] == 0).all())
+    assert bool((got_fp8[1:, :h].float() == 0).all())
+
+    assert not torch.isnan(got_nv_bf16).any()
+    assert bool((got_nv_bf16[1:, :h] == 0).all())
+    assert bool((got_nv_q[1:, : h // 2] == 0).all())
+    sf_2d = got_nv_sf[_swizzle_sf_indices(rows, (2 * h) // 16, dev)]
+    assert bool((sf_2d[1:, : h // 16] == 0).all())
+
+
+@_NEEDS_BLACKWELL
 @pytest.mark.parametrize("cell", mtp_embed_eh_norm_fp8.CELLS, ids=lambda c: c.why)
 def test_mtp_embed_eh_norm_fp8_certified_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
     certifying(mtp_embed_eh_norm_fp8)

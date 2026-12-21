@@ -24,6 +24,7 @@ from .ops import (
     make_merged_fp8_outputs,
     nvfp4_low_m_available,
     quant_plan,
+    warm_nvfp4_relu2_table,
 )
 from .weights import load, plan_weights
 
@@ -65,8 +66,16 @@ class Nvfp4Decoder(ShortcutDecoder):
             if isinstance(part, Nvfp4Projection) and part.weight.dim() == 2:
                 part.low_m = self.nvfp4_low_m
                 part.high_m_preq = self.nvfp4_low_m and ("shared" not in name)
+                part.deterministic = self.batch_invariant
         view = parts[0] if len(parts) == 1 else parts
         return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
+
+    def build_layer_views(self) -> None:
+        super().build_layer_views()
+        if self.nvfp4_low_m and self.w:
+            dev = next(iter(self.w.values())).device
+            if dev.type == "cuda":
+                warm_nvfp4_relu2_table(self.clamp, dev)
 
     def _declare_attention(
         self,

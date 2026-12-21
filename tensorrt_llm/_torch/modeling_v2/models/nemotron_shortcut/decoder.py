@@ -476,6 +476,7 @@ class ShortcutDecoder(DecoderModel):
         self._ar1_evs: list[torch.cuda.Event] = []
         self._ar2_evs: list[torch.cuda.Event] = []
         self._mnnvl_ar: tuple[Any, ...] | None = None
+        self._on_bind_cache_layout: Callable[[torch.device], None] | None = None
         self.kinds = list(cfg.block_types)
         self.num_layers = len(self.kinds)
         self.local_layer_ids = list(mapping.pp_layers(self.num_layers))
@@ -924,6 +925,13 @@ class ShortcutDecoder(DecoderModel):
                 max_total_rows=_DEP_LAMPORT_RAGGED_MAX_TOTAL,
                 device=dev,
             )
+        if (
+            sm100_103
+            and self.attn_dp
+            and not self.batch_invariant
+            and self._on_bind_cache_layout is not None
+        ):
+            self._on_bind_cache_layout(dev)
         if dev.type == "cuda" and not self.batch_invariant and self._moe_stream is None:
             n_layers = self.num_layers
             self._moe_stream = torch.cuda.Stream(device=dev)
@@ -938,10 +946,12 @@ class ShortcutDecoder(DecoderModel):
         if (
             sm100_103
             and self.tp_size > 1
+            and self._mapping is not None
             and not self.batch_invariant
             and not self.deterministic_allreduce
             and self._mnnvl_ar is None
         ):
+            mnnvl_ar = None
             try:
                 from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import (
                     mnnvl_workspace_args,
@@ -954,7 +964,7 @@ class ShortcutDecoder(DecoderModel):
                     self._mapping, max_rows=max_rows, hidden=self.hidden, dtype=torch.bfloat16
                 )
                 have_bytes = ws["comm_buffer"].shape[-1] * ws["comm_buffer"].element_size()
-                self._mnnvl_ar = (
+                mnnvl_ar = (
                     ws["comm_buffer"],
                     ws["buffer_flags"],
                     ws["world"],
@@ -963,14 +973,23 @@ class ShortcutDecoder(DecoderModel):
                     have_bytes,
                     workspace_bytes,
                 )
-                logger.info(
-                    f"Nemotron Shortcut MNNVL BF16 AllReduce active: TP{ws['world']} "
-                    f"rows=[{min_rows}, {max_rows}], buffer={have_bytes // (1 << 20)} MiB"
-                )
             except (RuntimeError, ValueError, OSError) as error:
                 logger.warning(
                     f"Nemotron Shortcut MNNVL AllReduce init disabled "
                     f"({type(error).__name__}: {error})"
+                )
+            from tensorrt_llm._torch.distributed.communicator import Distributed
+
+            ok = mnnvl_ar is not None
+            if all(Distributed.get(self._mapping).tp_allgather(ok)) and mnnvl_ar is not None:
+                self._mnnvl_ar = mnnvl_ar
+                logger.info(
+                    f"Nemotron Shortcut MNNVL BF16 AllReduce active: TP{mnnvl_ar[2]} "
+                    f"rows=[{mnnvl_ar[3]}, {mnnvl_ar[4]}], buffer={mnnvl_ar[5] // (1 << 20)} MiB"
+                )
+            elif ok:
+                logger.warning(
+                    "Nemotron Shortcut MNNVL AllReduce disabled because another TP rank failed init"
                 )
         self._cache_bound = True
 
@@ -2183,6 +2202,30 @@ class DepShardedLmHead(nn.Module):
     def dtype(self) -> Any:
         return self._head.dtype
 
+    def init_lamport(self, device: torch.device, hidden: int | None = None) -> None:
+        """Initialize the DEP LMHead Lamport ring eagerly before CUDA graph capture."""
+        if (
+            self._lam_inited
+            or self._mapping is None
+            or device.type != "cuda"
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        dim = hidden or self._hidden or int(self._head.weight.shape[1])
+        if dim <= 0:
+            return
+        self._lam_inited = True
+        out_dt = self._head.dtype or torch.bfloat16
+        elem_b = 4 if out_dt == torch.float32 else 2
+        self._lam = build_dep_lmhead_lamport(
+            self._mapping,
+            dim,
+            self._shard,
+            elem_b,
+            max_rows=768,
+            device=device,
+        )
+
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         from tensorrt_llm._torch.distributed.ops import alltoall_helix
 
@@ -2208,22 +2251,8 @@ class DepShardedLmHead(nn.Module):
         if m < max_m:
             pad = x_in.new_zeros((max_m - m, x_in.shape[1]))
             x_in = torch.cat([x_in, pad], dim=0)
-        if (
-            not self._lam_inited
-            and self._mapping is not None
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            self._lam_inited = True
-            out_dt = self._head.dtype or x_in.dtype
-            elem_b = 4 if out_dt == torch.float32 else 2
-            self._lam = build_dep_lmhead_lamport(
-                self._mapping,
-                x_in.shape[1],
-                self._shard,
-                elem_b,
-                max_rows=768,
-                device=x_in.device,
-            )
+        if not self._lam_inited:
+            self.init_lamport(x_in.device, hidden=x_in.shape[1])
         out_dt = self._head.dtype or x_in.dtype
         if (
             self._lam is not None
@@ -2444,6 +2473,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 mapping=self.model._mapping,
                 hidden_size=cfg.hidden_size,
             )
+            self.model._on_bind_cache_layout = self.lm_head.init_lamport
             logger.info(
                 f"Nemotron Shortcut DEP{self.model.dp_size} vocab-sharded FP8 LMHead active "
                 f"(shard={cfg.vocab_size // self.model.dp_size})"
@@ -2633,6 +2663,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     and attn_metadata.num_contexts == 0
                     and not return_context_logits
                     and not getattr(spec_metadata, "return_generation_logits", False)
+                    and not getattr(spec_metadata, "enable_penalty", False)
+                    and getattr(spec_metadata, "watermark_ready", False) is not True
                     and getattr(spec_metadata, "runtime_draft_len", 0) > 0
                     and self.spec_worker.guided_decoder is None
                     and self.spec_worker._verifies_target_by_argmax()

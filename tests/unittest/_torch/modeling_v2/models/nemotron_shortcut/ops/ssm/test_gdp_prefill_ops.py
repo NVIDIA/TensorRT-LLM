@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import importlib
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +46,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_replay
 )
 from tensorrt_llm._torch.modules.nemotron_shortcut import gdp_replay_kernels, gdp_replay_state
 from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_region import GdpReplayRegion
+from tensorrt_llm._torch.pyexecutor import device_copy
 
 _ALL_SSM_OPS = (
     gdp_conv_prefill,
@@ -111,6 +114,206 @@ def test_gdp_ops_cells_and_cpu_contracts():
     torch.testing.assert_close(dst_pool[2], src[2])
     torch.testing.assert_close(dst_pool[0], torch.full_like(dst_pool[0], 1.5))
     torch.testing.assert_close(dst_pool[1], torch.full_like(dst_pool[1], 3.25))
+
+
+@pytest.mark.cpu_only
+def test_gdp_replay_provider_vendor_lock_and_copy_sites(monkeypatch):
+    """Verify public provider preference, vendor lock metadata, copy sites, and error checks."""
+    from tensorrt_llm._torch.modules.nemotron_shortcut import _gdp_conv_replay
+
+    # Vendor lock pins the immutable upstream revision and records local modifications.
+    assert _gdp_conv_replay.UPSTREAM_REPO == "https://github.com/flashinfer-ai/flashinfer"
+    assert _gdp_conv_replay.UPSTREAM_PR == 10771
+    assert _gdp_conv_replay.UPSTREAM_COMMIT == "d7077c9ef"
+    assert len(_gdp_conv_replay.LOCAL_CHANGES) >= 1
+
+    # Replay copy sites use _torch/pyexecutor/device_copy.py CopySiteEnum.
+    assert issubclass(gdp_replay_state.GdpReplayCopySite, device_copy.CopySiteEnum)
+    assert gdp_replay_state.GdpReplayCopySite.REPLAY_INDICES.name == "REPLAY_INDICES"
+    assert gdp_replay_state.GdpReplayCopySite.HAND_OFF_SLOTS.name == "HAND_OFF_SLOTS"
+    assert "DeviceCopyBuffer" in inspect.getsource(GdpReplayRegion.bind)
+    assert "GdpReplayCopySite.REPLAY_INDICES" in inspect.getsource(GdpReplayRegion.bind)
+
+    # All six vendored CuTe kernel classes register class-name profiler prefixes.
+    from pathlib import Path
+
+    vendor_dir = Path(_gdp_conv_replay.__file__).resolve().parent / "gdp_conv_replay_kernels"
+    expected_prefixes = (
+        ("conv.py", "RingConvKernel"),
+        ("fused.py", "FusedConvGdpKernel"),
+        ("gated_norm.py", "GatedNormKernel"),
+        ("gated_norm.py", "GatedRmsNormKernel"),
+        ("gdp.py", "GdpReplayKernel"),
+        ("materialize.py", "MaterializeKernel"),
+    )
+    for rel_file, cls_name in expected_prefixes:
+        source = (vendor_dir / rel_file).read_text(encoding="utf-8")
+        assert f"{cls_name}.kernel.set_name_prefix(" in source
+        assert f"{cls_name}.__name__" in source
+        assert "remove_cutlass_symbol=True" in source
+        assert "keep_mangled_name=False" in source
+
+    # Error discrimination separates absent optional CUTLASS/cuDNN backends from broken installs.
+    assert gdp_replay_state.is_missing_replay_backend(
+        ModuleNotFoundError("no cutlass", name="cutlass")
+    )
+    assert gdp_replay_state.is_missing_replay_backend(
+        ModuleNotFoundError("no cutlass.cute", name="cutlass.cute")
+    )
+    assert not gdp_replay_state.is_missing_replay_backend(
+        ModuleNotFoundError("broken flashinfer", name="flashinfer._missing")
+    )
+    assert not gdp_replay_state.is_missing_replay_backend(
+        ModuleNotFoundError("missing dep", name="some_other_pkg")
+    )
+
+    # Broken cuDNN install must propagate instead of silently disabling chunked prefill.
+    def _broken_import(name):
+        if name == "cudnn.linear_attention.ops.gdp":
+            raise ModuleNotFoundError("missing dependency", name="broken_dep")
+        return importlib.import_module(name)
+
+    monkeypatch.setattr(gdp_chunked_kernels.importlib, "import_module", _broken_import)
+    with pytest.raises(ModuleNotFoundError, match="missing dependency"):
+        gdp_chunked_kernels._resolve_cudnn_gdp_fwd()
+
+    # Installed FlashInfer public API takes precedence over private submodules and bundled fallback.
+    fake_public = SimpleNamespace(
+        gdp_conv_replay=object(),
+        gdp_gated_rmsnorm=object(),
+        hist_slots=lambda t: 8 + t,
+        conv_state_rows=lambda t: 8,
+        ring_start_modulus=lambda r, c: c,
+        workspace_bytes=lambda t, b, h: 1024,
+    )
+    fake_submodule = SimpleNamespace(
+        gdp_conv_replay=object(),
+        gdp_gated_rmsnorm=object(),
+        hist_slots=lambda t: 8 + t,
+        conv_state_rows=lambda t: 8,
+        ring_start_modulus=lambda r, c: c,
+        workspace_bytes=lambda t, b, h: 1024,
+    )
+    gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+    try:
+        monkeypatch.setattr(
+            gdp_replay_state.importlib,
+            "import_module",
+            lambda name: (
+                fake_public if name == "flashinfer" else (_ for _ in ()).throw(AssertionError(name))
+            ),
+        )
+        op_mod, geom = gdp_replay_state.get_gdp_replay_kernels()
+        assert op_mod is fake_public
+        assert geom == gdp_replay_state.GDP_REPLAY_GEOMETRY
+
+        # Package lacking required symbols falls back to flashinfer.gdp_conv_replay_kernels.
+        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+        monkeypatch.setattr(
+            gdp_replay_state.importlib,
+            "import_module",
+            lambda name: (
+                SimpleNamespace()
+                if name == "flashinfer"
+                else (fake_submodule if name == "flashinfer.gdp_conv_replay_kernels" else None)
+            ),
+        )
+        op_mod, _ = gdp_replay_state.get_gdp_replay_kernels()
+        assert op_mod is fake_submodule
+
+        # Absent replay submodule falls back to bundled gdp_conv_replay_kernels.
+        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+
+        def _missing_submod(name):
+            if name == "flashinfer":
+                return SimpleNamespace()
+            if name == "flashinfer.gdp_conv_replay_kernels":
+                raise ModuleNotFoundError("no submod", name="flashinfer.gdp_conv_replay_kernels")
+            raise AssertionError(name)
+
+        monkeypatch.setattr(gdp_replay_state.importlib, "import_module", _missing_submod)
+        op_mod, _ = gdp_replay_state.get_gdp_replay_kernels()
+        from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
+            gdp_conv_replay_kernels as bundled_mod,
+        )
+
+        assert op_mod is bundled_mod
+
+        # Unrelated ModuleNotFoundError inside replay submodule import must propagate.
+        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+
+        def _broken_submod(name):
+            if name == "flashinfer":
+                return SimpleNamespace()
+            if name == "flashinfer.gdp_conv_replay_kernels":
+                raise ModuleNotFoundError("missing inner dep", name="unrelated_dep")
+            raise AssertionError(name)
+
+        monkeypatch.setattr(gdp_replay_state.importlib, "import_module", _broken_submod)
+        with pytest.raises(ModuleNotFoundError, match="missing inner dep"):
+            gdp_replay_state.get_gdp_replay_kernels()
+    finally:
+        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
+
+    # Strict replay option types reject bool flush_min and non-bool launch_dependents.
+    dummy = torch.zeros(1)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_replay_decode._GDP_OP",
+        SimpleNamespace(gdp_conv_replay=lambda *a, **kw: None),
+    )
+    with pytest.raises(TypeError, match="flush_min"):
+        gdp_replay_decode_op(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            None,
+            0.1,
+            True,
+            dummy,
+            dummy,
+            dummy,
+            1e-6,
+            None,
+            dummy,
+        )
+    with pytest.raises(TypeError, match="launch_dependents"):
+        gdp_replay_decode_op(
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            dummy,
+            None,
+            0.1,
+            9,
+            dummy,
+            dummy,
+            dummy,
+            1e-6,
+            None,
+            dummy,
+            launch_dependents=1,  # type: ignore[arg-type]
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

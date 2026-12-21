@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import os
 import shutil
 import signal
@@ -81,6 +82,10 @@ _RAGGED_RMSNORM_WRAPPERS = (
 )
 
 
+def _decode_e2m1x8(word: int) -> list[float]:
+    return [_E2M1_LUT[(word >> (4 * i)) & 0xF] for i in range(8)]
+
+
 def _dequant_nvfp4_unswizzled(
     q_u8: torch.Tensor, sf_u8_flat: torch.Tensor, inv_scale: float
 ) -> torch.Tensor:
@@ -142,6 +147,53 @@ def _assert_nvfp4_swizzled_close(
         g_vals = torch.stack((lut[g & 0xF], lut[(g >> 4) & 0xF]), dim=-1)
         r_vals = torch.stack((lut[r & 0xF], lut[(r >> 4) & 0xF]), dim=-1)
         torch.testing.assert_close(g_vals, r_vals, atol=1.0, rtol=0.25)
+
+
+@pytest.mark.cpu_only
+def test_sentinel_collision_accuracy_bounds() -> None:
+    """Verify production sentinel/fallback constants and lossless NVFP4/FP8 escaping."""
+    sentinel = int(k_lam._SENTINEL_C.value)
+    fallback_f32 = int(k_lam._FALLBACK_C.value)
+    fallback_fp4 = int(k_lam._FALLBACK_FP4_C.value)
+    fallback_fp8 = int(k_lam._FALLBACK_FP8_C.value)
+    argmax_sentinel = int(k_lam._ARGMAX_SENTINEL_I32_C.value) & 0xFFFFFFFF
+
+    assert k_lam.SENTINEL == 0xFFC08000
+    assert sentinel == k_lam.SENTINEL_I32 == -4161536
+    assert (sentinel & 0xFFFFFFFF) == k_lam.SENTINEL
+    assert fallback_f32 == 0x7FC08000
+    assert (fallback_fp4 & 0xFFFFFFFF) == 0xFFC00000
+    assert fallback_fp8 == 0x7FC08000
+    assert k_lam._ARGMAX_SENTINEL == 0xFFFFFFFE
+    assert argmax_sentinel == k_lam._ARGMAX_SENTINEL
+
+    # 1. FP32, BF16x2, and FP16x2: NaN lane sign flips while finite low half (-0.0) is bit-exact.
+    f32 = torch.tensor([sentinel], dtype=torch.int32).view(torch.float32)
+    f32_esc = torch.tensor([fallback_f32], dtype=torch.int32).view(torch.float32)
+    bf16 = torch.tensor([sentinel], dtype=torch.int32).view(torch.bfloat16)
+    bf16_esc = torch.tensor([fallback_f32], dtype=torch.int32).view(torch.bfloat16)
+    fp16 = torch.tensor([sentinel], dtype=torch.int32).view(torch.float16)
+    fp16_esc = torch.tensor([fallback_f32], dtype=torch.int32).view(torch.float16)
+    assert torch.isnan(f32).all() and torch.isnan(f32_esc).all()
+    assert torch.isnan(bf16[1]) and torch.isnan(bf16_esc[1])
+    assert int(bf16.view(torch.uint16)[0].item()) == int(bf16_esc.view(torch.uint16)[0].item())
+    assert torch.isnan(fp16[1]) and torch.isnan(fp16_esc[1])
+    assert int(fp16.view(torch.uint16)[0].item()) == int(fp16_esc.view(torch.uint16)[0].item())
+
+    # 2. FP8 E4M3x4: escape flips only byte 3's NaN sign, preserving all 3 finite bytes bit-exact.
+    fp8_orig = torch.tensor([sentinel], dtype=torch.int32).view(torch.float8_e4m3fn)
+    fp8_esc = torch.tensor([fallback_fp8], dtype=torch.int32).view(torch.float8_e4m3fn)
+    assert torch.isnan(fp8_orig.float())[3] and torch.isnan(fp8_esc.float())[3]
+    assert torch.equal(fp8_orig.view(torch.uint8)[:3], fp8_esc.view(torch.uint8)[:3])
+
+    # 3. NVFP4 E2M1x8: escape flips only nibble 3 (-0.0 -> +0.0) with zero decoded numerical error.
+    orig = _decode_e2m1x8(sentinel & 0xFFFFFFFF)
+    sanitized = _decode_e2m1x8(fallback_fp4 & 0xFFFFFFFF)
+    assert orig == [0.0, 0.0, 0.0, -0.0, 0.0, -2.0, -6.0, -6.0]
+    assert sanitized == [0.0, 0.0, 0.0, 0.0, 0.0, -2.0, -6.0, -6.0]
+    assert math.copysign(1.0, orig[3]) == -1.0
+    assert math.copysign(1.0, sanitized[3]) == 1.0
+    assert all(a == b for a, b in zip(orig, sanitized))
 
 
 @pytest.mark.cpu_only
