@@ -61,6 +61,44 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._draft_updates_device = None
         self._draft_indices_device = None
 
+    def prepare_vocab_sharded_sampling(self, lm_head: torch.nn.Module) -> None:
+        """Prepare native greedy keys for a replicated or group-sharded V4.1 target head.
+
+        Args:
+            lm_head: Loaded target projection with a BF16 [vocab, hidden] weight.
+        """
+        from ..modules.bf16_argmax_head import prepare_bf16_head
+
+        super().prepare_vocab_sharded_sampling(lm_head)
+        if not self._supports_replicated_bf16_head(lm_head):
+            return
+        group = self.group_verify
+        if group is not None:
+            group.sm103_argmax_rows = prepare_bf16_head(
+                group.weight, group.local_vocab, group.vocab_offset, group_size=group.group_size
+            )
+        else:
+            self._sm103_argmax_rows = prepare_bf16_head(lm_head.weight, lm_head.num_embeddings)
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Clear managed draft page/residency caches alongside base DSpark rolling state."""
+        super().reset_forward_hot_reload_state()
+        self._draft_page_versions.clear()
+        self._draft_page_indices.clear()
+        self._draft_prepared_batch = None
+        self._managed_residency.clear()
+        self._chunking_ids.clear()
+        self._private_context_history.clear()
+        self._table_slots = None
+        if self._draft_table_storage is not None:
+            self._draft_table_storage.fill_(BAD_PAGE_INDEX)
+        if self._draft_capacities is not None:
+            self._draft_capacities.zero_()
+        if self._slot_upload is not None:
+            self._slot_upload.invalidate()
+        if self._capacity_upload is not None:
+            self._capacity_upload.invalidate()
+
     def _allocate_context_storage(self, rows: int, stages: int, window: int, head_dim: int) -> None:
         return None
 

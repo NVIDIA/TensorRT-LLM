@@ -67,7 +67,11 @@ def _generation_request(post_processors, tokens=(1, 2, 3)):
 def _engine(vocab_size=None, attention_dp=False):
     engine = object.__new__(DecoderRunner)
     engine._mapping = SimpleNamespace(
-        is_last_pp_rank=lambda: True, enable_attention_dp=attention_dp
+        is_last_pp_rank=lambda: True,
+        enable_attention_dp=attention_dp,
+        tp_rank=3,
+        has_cp_helix=lambda: False,
+        tp_group_shares_requests=not attention_dp,
     )
     engine._model = SimpleNamespace(lm_head=SimpleNamespace(num_embeddings=vocab_size))
     return engine
@@ -84,34 +88,59 @@ def _recording_allgather(monkeypatch, vocab):
 
     def allgather(tensor, mapping, dim=-1):
         calls.append((tensor, mapping, dim))
-        return torch.zeros(tensor.shape[0], vocab, dtype=torch.bfloat16)
+        return tensor.repeat(1, vocab // tensor.shape[1])
 
     monkeypatch.setattr(distributed, "allgather", allgather)
     return calls
 
 
-def test_sharded_logits_are_gathered_for_post_processors(monkeypatch):
+@pytest.mark.parametrize("helix", [False, True], ids=["tp", "helix_attention_dp"])
+def test_sharded_logits_are_gathered_for_post_processors(
+    monkeypatch: pytest.MonkeyPatch, helix: bool
+) -> None:
+    from tensorrt_llm.mapping import CpType, Mapping
+
     calls = _recording_allgather(monkeypatch, vocab=32)
-    seen = []
-    request = _generation_request(
-        [lambda req_id, rows, tokens, s, c: seen.append(tuple(rows.shape))]
-    )
-    shard = torch.ones(1, 8, dtype=torch.bfloat16)
+
+    def penalize(req_id: int, rows: torch.Tensor, tokens: list, s: object, c: object) -> None:
+        assert rows.shape == (1, 1, 32)
+        rows[..., 26] = -req_id
+
+    first, second = _generation_request([penalize]), _generation_request([penalize])
+    second.py_request_id = 8
+    first.py_draft_tokens = [10, 11, 12]
+    second.py_draft_tokens = [13, 14, 15]
+    shard = torch.ones(8, 8, dtype=torch.bfloat16)
     engine = _engine()
+    if helix:
+        engine._mapping = Mapping(
+            world_size=4,
+            rank=3,
+            tp_size=1,
+            cp_size=4,
+            cp_config={"cp_type": CpType.HELIX},
+            enable_attention_dp=True,
+        )
 
-    engine._execute_logit_post_processors(
-        _scheduled(request), {"logits": shard, "logits_vocab_shard": True}
-    )
+    outputs = {"logits": shard, "logits_vocab_shard": True}
+    engine._execute_logit_post_processors(_scheduled(first, second), outputs)
+    assert outputs["logits_vocab_shard"] and outputs["logits"] is shard
+    expected = torch.ones_like(shard)
+    expected[0, 2], expected[4, 2] = -7, -8
+    torch.testing.assert_close(shard, expected)
 
-    assert len(calls) == 1
-    assert calls[0][0] is shard and calls[0][1] is engine._mapping and calls[0][2] == -1
-    assert seen == [(1, 1, 32)]  # the post-processor sees the whole vocabulary
+    ((tensor, group, dim),) = calls
+    assert tensor is shard and dim == -1
+    if helix:
+        assert group.tp_size == 4 and group.cp_size == 1 and group.tp_group_shares_requests
+    else:
+        assert group is engine._mapping
 
 
 def test_sharded_logits_without_post_processors_are_not_gathered(monkeypatch):
     calls = _recording_allgather(monkeypatch, vocab=32)
 
-    _engine()._execute_logit_post_processors(
+    _engine(attention_dp=True)._execute_logit_post_processors(
         _scheduled(_generation_request(None)),
         {"logits": torch.ones(1, 8, dtype=torch.bfloat16), "logits_vocab_shard": True},
     )
@@ -140,12 +169,13 @@ def test_sharded_logits_drop_the_vocab_padding(monkeypatch):
         [lambda req_id, rows, tokens, s, c: seen.append(tuple(rows.shape))]
     )
 
+    shard = torch.ones(1, 8, dtype=torch.bfloat16)
     _engine(vocab_size=30)._execute_logit_post_processors(
-        _scheduled(request),
-        {"logits": torch.ones(1, 8, dtype=torch.bfloat16), "logits_vocab_shard": True},
+        _scheduled(request), {"logits": shard, "logits_vocab_shard": True}
     )
 
     assert seen == [(1, 1, 30)]
+    assert shard[0, -2:].tolist() == [1, 1]
 
 
 def test_sharded_logits_under_attention_dp_raise(monkeypatch):

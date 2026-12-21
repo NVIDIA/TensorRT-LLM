@@ -1,0 +1,15 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -555,6 +555,12 @@
+ #     More info can be found at https://github.com/grpc/grpc/pull/25272.
+ #
+ function(protobuf_generate_grpc_cpp_with_import_path_correction FILE_LOCATION IMPORT_PATH)
++  # When gRPC_BUILD_CODEGEN is OFF, all targets that compile generated .proto
++  # files are skipped; return early so configure does not require the external
++  # third_party/grpc-proto submodule or online archive downloads.
++  if(NOT gRPC_BUILD_CODEGEN)
++    return()
++  endif()
+   if(NOT FILE_LOCATION)
+     message(SEND_ERROR "Error: PROTOBUF_GENERATE_GRPC_CPP() called without any proto files")
+     return()

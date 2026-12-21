@@ -15,6 +15,8 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules import gated_mlp as gated_mlp_module
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import Linear as _RealLinear
+from tensorrt_llm._torch.modules.situ import SituAndMul
+from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._torch.visual_gen import config as visual_gen_config
 
 
@@ -260,7 +262,6 @@ def test_deepseek_dense_layer_enables_locality_domain_bf16_mlp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm._torch.models import modeling_deepseekv3
-    from tensorrt_llm._torch.utils import AuxStreamType
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
     policy = LocalityDomainPolicy(enabled=True)
@@ -490,3 +491,130 @@ def test_fp8_block_scale_mlp_small_m_matches_deep_gemm(rows, backend):
     expected = mlp(x)
     graph.replay()
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
+class _UnfusedKimiMLP(nn.Module):
+    """HF ``KimiMLP`` layout: separate gate/up GEMMs + torch.cat."""
+
+    def __init__(self, hidden_size, intermediate_size, situ_beta, situ_linear_beta, dtype):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False, dtype=dtype)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False, dtype=dtype)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False, dtype=dtype)
+        self.act_fn = SituAndMul(beta=situ_beta, linear_beta=situ_linear_beta)
+
+    def forward(self, x):
+        gate_up = torch.cat([self.gate_proj(x), self.up_proj(x)], dim=-1)
+        return self.down_proj(self.act_fn(gate_up))
+
+
+def _make_pair(
+    hidden_size,
+    intermediate_size,
+    situ_beta,
+    situ_linear_beta,
+    device,
+    seed=1234,
+    *,
+    fused_activation=False,
+):
+    """Unfused reference with random split weights + fused twin via row-concat."""
+    torch.manual_seed(seed)
+    dtype = torch.bfloat16
+    ref = _UnfusedKimiMLP(hidden_size, intermediate_size, situ_beta, situ_linear_beta, dtype).to(
+        device
+    )
+    with torch.no_grad():
+        for proj in (ref.gate_proj, ref.up_proj, ref.down_proj):
+            proj.weight.copy_(torch.randn_like(proj.weight, dtype=torch.float32) * 0.05)
+
+    fused = GatedMLP(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        bias=False,
+        activation=SituAndMul(
+            beta=situ_beta, linear_beta=situ_linear_beta, use_fused_activation=fused_activation
+        ),
+        dtype=dtype,
+        reduce_output=True,
+    ).to(device)
+    with torch.no_grad():
+        # GatedMLP expects the gate projection before the up projection.
+        inter = intermediate_size
+        fused.gate_up_proj.weight[:inter].copy_(ref.gate_proj.weight)
+        fused.gate_up_proj.weight[inter:].copy_(ref.up_proj.weight)
+        fused.down_proj.weight.copy_(ref.down_proj.weight)
+    return fused, ref
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
+class TestGatedMLPSiTU:
+    @pytest.mark.parametrize(
+        "situ_beta,situ_linear_beta",
+        [
+            (4.0, 25.0),  # Kimi K3 defaults
+            (1.0, None),  # linear_beta disabled (identity up half)
+        ],
+        ids=["default", "no_linear_beta"],
+    )
+    @pytest.mark.parametrize("num_tokens", [1, 500], ids=lambda n: f"tokens{n}")
+    def test_fused_gate_up_matches_unfused_reference(
+        self, num_tokens: int, situ_beta: float, situ_linear_beta: float | None
+    ) -> None:
+        device = torch.device("cuda")
+        hidden_size, intermediate_size = 512, 384
+        fused, ref = _make_pair(hidden_size, intermediate_size, situ_beta, situ_linear_beta, device)
+
+        torch.manual_seed(7)
+        x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device) * 0.5
+        out_fused = fused(x)
+        out_ref = ref(x)
+
+        assert out_fused.shape == out_ref.shape and out_fused.dtype == out_ref.dtype
+        # Identical weights and identical eager activation; the only difference
+        # is one [H, 2I] GEMM vs two [H, I] GEMMs (kernel-tactic level).
+        torch.testing.assert_close(out_fused, out_ref, rtol=1.6e-2, atol=1e-3)
+
+    def test_gate_up_half_swap_mutation_breaks_accuracy(self) -> None:
+        """Check that swapping the gate and up weights breaks agreement with the unfused MLP."""
+        device = torch.device("cuda")
+        hidden_size, intermediate_size = 512, 384
+        fused, ref = _make_pair(hidden_size, intermediate_size, 4.0, 25.0, device)
+        torch.manual_seed(13)
+        x = torch.randn(64, hidden_size, dtype=torch.bfloat16, device=device) * 0.5
+        torch.testing.assert_close(fused(x), ref(x), rtol=1.6e-2, atol=1e-3)
+        with torch.no_grad():
+            swapped = torch.cat(
+                [
+                    fused.gate_up_proj.weight[intermediate_size:],
+                    fused.gate_up_proj.weight[:intermediate_size],
+                ],
+                dim=0,
+            )
+            fused.gate_up_proj.weight.copy_(swapped)
+
+        with pytest.raises(AssertionError):
+            torch.testing.assert_close(fused(x), ref(x), rtol=1.6e-2, atol=1e-3)
+
+    @pytest.mark.parametrize(
+        "situ_beta,situ_linear_beta",
+        [(4.0, 25.0), (1.0, None)],
+        ids=["default", "no_linear_beta"],
+    )
+    def test_gated_mlp_supports_fused_situ(
+        self, situ_beta: float, situ_linear_beta: float | None
+    ) -> None:
+        """Compare fused SiTU with separate gate and up projections."""
+        device = torch.device("cuda")
+        hidden_size, intermediate_size = 512, 384
+        gated, reference = _make_pair(
+            hidden_size,
+            intermediate_size,
+            situ_beta,
+            situ_linear_beta,
+            device,
+            seed=17,
+            fused_activation=True,
+        )
+        x = torch.randn(64, hidden_size, dtype=torch.bfloat16, device=device) * 0.5
+        torch.testing.assert_close(gated(x), reference(x), rtol=1.6e-2, atol=1e-3)

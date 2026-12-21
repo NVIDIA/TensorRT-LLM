@@ -25,6 +25,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, const_expr
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
 from tensorrt_llm._torch.cute_dsl_utils import (
@@ -36,8 +37,6 @@ from tensorrt_llm._torch.cute_dsl_utils import (
 from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import (
     _asm,
     _f32,
-    _gdc_launch,
-    _gdc_wait,
     _i32,
     _i64,
     _ld_f32,
@@ -300,6 +299,11 @@ def _atomic_add_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Non
 
 
 @dsl_user_op
+def _tcgen05_before_sync(*, loc=None, ip=None) -> None:
+    _asm(None, [], "tcgen05.fence::before_thread_sync;", "~{memory}", loc=loc, ip=ip)
+
+
+@dsl_user_op
 def _tmem_ld32(taddr: Int32, *, loc=None, ip=None):
     """Load 32 consecutive TMEM columns for this thread's lane (32x32b shape)."""
     regs = ", ".join(f"${k}" for k in range(32))
@@ -313,33 +317,6 @@ def _tmem_ld32(taddr: Int32, *, loc=None, ip=None):
         ip=ip,
     )
     return _unpack(out, 32, loc, ip)
-
-
-@dsl_user_op
-def _mapa_u32(saddr: Int32, peer: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(
-        _asm(
-            T.i32(),
-            [_i32(saddr, loc, ip), _i32(peer, loc, ip)],
-            "mapa.shared::cluster.u32 $0, $1, $2;",
-            "=r,r,r",
-            False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _mbar_arrive_cluster(saddr: Int32, *, loc=None, ip=None) -> None:
-    _asm(
-        None,
-        [_i32(saddr, loc, ip)],
-        "mbarrier.arrive.shared::cluster.b64 _, [$0];",
-        "r,~{memory}",
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op
@@ -644,6 +621,8 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         has_drop_rows: bool = False,
         use_pdl: bool = True,
     ) -> None:
+        # The constructor accepts use_pdl for compatibility. V4 launches in stream order.
+        self.use_pdl = False
         self.hidden_size = hidden_size
         self.num_experts = num_experts
         self.top_k = top_k
@@ -659,7 +638,6 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         self.has_count_mask = has_count_mask
         self.has_unrouted = has_unrouted
         self.has_drop_rows = has_drop_rows
-        self.use_pdl = use_pdl
         self.k_tiles = hidden_size // self.BK
         assert self.k_tiles % (2 * self.STAGES) == 0, (
             f"k_tiles={self.k_tiles} must be a multiple of 2*STAGES={2 * self.STAGES} "
@@ -742,16 +720,16 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         sB0_one = cute.slice_(sB0_staged, (None, None, None, 0))
         sB1_one = cute.slice_(sB1_staged, (None, None, None, 0))
         a_op = utils.sm100.cluster_shape_to_tma_atom_A((1, 1), tiled_mma_a1.thr_id)
-        b_op0 = utils.sm100.cluster_shape_to_tma_atom_B((2, 1), tiled_mma0.thr_id)
-        b_op1 = utils.sm100.cluster_shape_to_tma_atom_B((2, 1), tiled_mma1.thr_id)
+        # Each CTA owns the TMA transactions for its local B tiles.
+        b_op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         tma_a, gA_tma = cute.nvgpu.make_tiled_tma_atom_A(
             a_op, mA, sA_one, tiler_a1, tiled_mma_a1, cl_a1.shape
         )
         tma_b0, gB0_tma = cute.nvgpu.make_tiled_tma_atom_B(
-            b_op0, mB0, sB0_one, tiler0, tiled_mma0, cl_vmnk.shape
+            b_op, mB0, sB0_one, tiler0, tiled_mma0, cl_vmnk.shape
         )
         tma_b1, gB1_tma = cute.nvgpu.make_tiled_tma_atom_B(
-            b_op1, mB1, sB1_one, tiler1, tiled_mma1, cl_vmnk.shape
+            b_op, mB1, sB1_one, tiler1, tiled_mma1, cl_vmnk.shape
         )
         tx_a = cute.size_in_bytes(BFloat16, sA_one)
         tx_b = cute.size_in_bytes(BFloat16, sB0_one) + cute.size_in_bytes(BFloat16, sB1_one)
@@ -799,7 +777,6 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
             block=[self.THREADS, 1, 1],
             cluster=(2, 1, 1),
             stream=stream,
-            use_pdl=self.use_pdl,
             min_blocks_per_mp=1,
         )
 
@@ -861,7 +838,8 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         @cute.struct
         class SharedStorage:
             full_a_mbar: cute.struct.MemRange[cutlass.Int64, STAGES]
-            full_b_mbar: cute.struct.MemRange[cutlass.Int64, STAGES]
+            full_b_local_mbar: cute.struct.MemRange[cutlass.Int64, STAGES]
+            peer_b_ready: cute.struct.MemRange[cutlass.Int64, STAGES]
             mma_empty: cute.struct.MemRange[cutlass.Int64, STAGES]
             quant_empty: cute.struct.MemRange[cutlass.Int64, STAGES]
             acc_mbar: cute.struct.MemRange[cutlass.Int64, 1]
@@ -882,7 +860,8 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         )
 
         full_a_mbar = storage.full_a_mbar.data_ptr()
-        full_b_mbar = storage.full_b_mbar.data_ptr()
+        full_b_local_mbar = storage.full_b_local_mbar.data_ptr()
+        peer_b_ready = storage.peer_b_ready.data_ptr()
         mma_empty = storage.mma_empty.data_ptr()
         quant_empty = storage.quant_empty.data_ptr()
         acc_mbar = storage.acc_mbar.data_ptr()
@@ -893,16 +872,13 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
             with cute.arch.elect_one():
                 for st in cutlass.range_constexpr(STAGES):
                     cute.arch.mbarrier_init(full_a_mbar + st, 1)
-                    cute.arch.mbarrier_init(full_b_mbar + st, 2)
+                    cute.arch.mbarrier_init(full_b_local_mbar + st, 1)
+                    cute.arch.mbarrier_init(peer_b_ready + st, 1)
                     cute.arch.mbarrier_init(mma_empty + st, 1)
                     cute.arch.mbarrier_init(quant_empty + st, self.Q_THREADS)
                 cute.arch.mbarrier_init(acc_mbar, 1)
                 cute.arch.mbarrier_init(tmem_dealloc_mbar, 1)
             cute.arch.mbarrier_init_fence()
-        # Drain predecessor work before any global reads, 2-CTA TMEM allocation, or cluster sync
-        # so overlapping PDL grids cannot deadlock on TMEM columns or SM occupancy.
-        if const_expr(self.use_pdl):
-            _gdc_wait()
         if tidx < Int32(384):
             bias_s[tidx] = _ld_global_nc_f32(bias_ptr + Int64(tidx) * Int64(4))
         live_n = num_rows
@@ -966,7 +942,6 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         # Epilogue reuses the contiguous 200 KB (sA + sB0 + sB1) region for 192 KB of FP32 logits.
         epi_smem = _smem_addr(sA.iterator)
         taken = Int32(-(2**31))
-        leader_full_b_base = _mapa_u32(_smem_addr(full_b_mbar), Int32(0))
 
         cl_tile = bidx >> Int32(1)
         cl_stride = gdim >> Int32(1)
@@ -985,6 +960,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                     cute.arch.mbarrier_wait(quant_empty + st, ph ^ Int32(1))
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(full_a_mbar + st, tx_a)
+                        cute.arch.mbarrier_arrive_and_expect_tx(full_b_local_mbar + st, tx_b)
                     cute.copy(
                         tma_a,
                         tAgA_m[(None, kt)],
@@ -992,23 +968,18 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                         tma_bar_ptr=full_a_mbar + st,
                         cache_policy=Int64(_TMA_CACHE_EVICT_FIRST),
                     )
-                    if is_leader:
-                        with cute.arch.elect_one():
-                            cute.arch.mbarrier_arrive_and_expect_tx(
-                                full_b_mbar + st, tx_b * Int32(2)
-                            )
                     cute.copy(
                         tma_b0,
                         tBgB0_0[(None, kt)],
                         tBsB0[(None, st)],
-                        tma_bar_ptr=full_b_mbar + st,
+                        tma_bar_ptr=full_b_local_mbar + st,
                         cache_policy=Int64(_TMA_CACHE_EVICT_LAST),
                     )
                     cute.copy(
                         tma_b1,
                         tBgB1_0[(None, kt)],
                         tBsB1[(None, st)],
-                        tma_bar_ptr=full_b_mbar + st,
+                        tma_bar_ptr=full_b_local_mbar + st,
                         cache_policy=Int64(_TMA_CACHE_EVICT_LAST),
                     )
                     st = st + Int32(1)
@@ -1036,7 +1007,21 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                     tiled_mma1.set(tcgen05.Field.ACCUMULATE, False)
                     for kt in cutlass.range(K_TILES, unroll=1):
                         cute.arch.mbarrier_wait(full_a_mbar + st, ph)
-                        cute.arch.mbarrier_wait(full_b_mbar + st, ph)
+                        cute.arch.mbarrier_wait(full_b_local_mbar + st, ph)
+                        # Only the peer's shared A/B tiles cross this barrier. Acquire them
+                        # once after the successful cluster wait, before issuing the MMA.
+                        while not prims.mbarrier_try_wait_parity(
+                            peer_b_ready + st,
+                            ph,
+                            scope=prims.MBarrierScope.CLUSTER,
+                            order=prims.MemOrder.RELAXED,
+                        ):
+                            pass
+                        # The peer signals via the generic proxy. Order the async MMA
+                        # reads after the handoff without fencing unrelated global stores.
+                        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+                        prims.fence_proxy_sync_restrict(prims.MemOrder.ACQUIRE)
+                        _tcgen05_after_sync()
                         for kb in cutlass.range_constexpr(self.BK // mma_inst_k):
                             cute.gemm(
                                 tiled_mma0,
@@ -1067,8 +1052,15 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                     ph = Int32(0)
                     for kt in cutlass.range(K_TILES, unroll=1):
                         cute.arch.mbarrier_wait(full_a_mbar + st, ph)
+                        cute.arch.mbarrier_wait(full_b_local_mbar + st, ph)
                         with cute.arch.elect_one():
-                            _mbar_arrive_cluster(leader_full_b_base + st * Int32(8))
+                            # Pair a cluster-scope shared-memory release with the relaxed
+                            # arrival. A full release also drains global stores every K tile.
+                            prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+                            prims.fence_proxy_sync_restrict(prims.MemOrder.RELEASE)
+                            cute.arch.mbarrier_arrive(
+                                peer_b_ready + st, 0, relaxed=True, scope=nvvm.MemScopeKind.CLUSTER
+                            )
                         st = st + Int32(1)
                         if st == Int32(STAGES):
                             st = Int32(0)
@@ -1228,6 +1220,8 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                             words[q * 4 + 2],
                             words[q * 4 + 3],
                         )
+                # Finish all TMEM reads before the next persistent tile reuses these columns.
+                _tcgen05_before_sync()
             cute.arch.sync_threads()
 
             # All 16 compute warps route 8 rows each directly from shared memory.
@@ -1424,13 +1418,28 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
         if warp == 17:
             cute.arch.relinquish_tmem_alloc_permit(is_two_cta=True)
             with cute.arch.elect_one():
-                _mbar_arrive_cluster(_mapa_u32(_smem_addr(tmem_dealloc_mbar), cta_rank ^ Int32(1)))
-            cute.arch.mbarrier_wait(tmem_dealloc_mbar, 0)
+                cute.arch.mbarrier_arrive(
+                    tmem_dealloc_mbar, cta_rank ^ Int32(1), scope=nvvm.MemScopeKind.CLUSTER
+                )
+            while not prims.mbarrier_try_wait_parity(
+                tmem_dealloc_mbar,
+                0,
+                scope=prims.MBarrierScope.CLUSTER,
+                order=prims.MemOrder.ACQUIRE,
+            ):
+                pass
             cute.arch.dealloc_tmem(tmem_ptr0, self.tmem_cols, is_two_cta=True)
-        # Synchronize before releasing dependents so producer tail and 2-CTA TMEM dealloc finish.
+        # Both CTAs remain resident until their peer has completed the 2-CTA TMEM deallocation.
         cute.arch.sync_threads()
-        if const_expr(self.use_pdl):
-            _gdc_launch()
+        _cluster_arrive()
+        _cluster_wait()
+
+
+DSv4FusedRouterGemmQuantRouteV4Kernel.kernel.set_name_prefix(
+    DSv4FusedRouterGemmQuantRouteV4Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _V4_COMPILED_CACHE: dict[tuple, object] = {}
@@ -1554,7 +1563,6 @@ def _get_v4_compiled(
     has_count_mask: bool,
     has_unrouted: bool,
     has_drop_rows: bool,
-    use_pdl: bool,
     *,
     device: Optional[torch.device] = None,
 ) -> Optional[object]:
@@ -1574,7 +1582,6 @@ def _get_v4_compiled(
         has_count_mask,
         has_unrouted,
         has_drop_rows,
-        use_pdl,
     )
     fn = _V4_COMPILED_CACHE.get(key)
     if fn is None:
@@ -1596,7 +1603,6 @@ def _get_v4_compiled(
             has_count_mask=has_count_mask,
             has_unrouted=has_unrouted,
             has_drop_rows=has_drop_rows,
-            use_pdl=use_pdl,
         )
         fp = cute.runtime.make_ptr(BFloat16, 0, cute.AddressSpace.gmem, assumed_align=16)
         fn = cute.compile(
@@ -1631,7 +1637,7 @@ def _get_v4_compiled(
         logger.debug(
             "Compiled DSv4FusedRouterGemmQuantRouteV4Kernel "
             "(K=%d, E=%d, top_k=%d, mxfp8=%s, shared_nvfp4_sf=%s, staged=%s, "
-            "remap=%s, replicas=%s, count=%s, unrouted=%s, pdl=%s)",
+            "remap=%s, replicas=%s, count=%s, unrouted=%s, pdl=False)",
             hidden_size,
             num_experts,
             top_k,
@@ -1642,7 +1648,6 @@ def _get_v4_compiled(
             replicas,
             has_count,
             has_unrouted,
-            use_pdl,
         )
     return fn
 
@@ -1665,7 +1670,7 @@ def prewarm(
     use_pdl: bool = True,
     device: Optional[torch.device] = None,
 ) -> bool:
-    """Compile the SM103 fused router+quant specialization and cache occupancy before capture."""
+    """Compile and cache SM103 V4 before capture. V4 launches serially regardless of use_pdl."""
     if _sm_version(device) != 103 or _is_stream_capturing(device):
         return False
     if _max_clusters_for_device(device) <= 0:
@@ -1687,7 +1692,6 @@ def prewarm(
             has_count_mask,
             has_unrouted,
             has_drop_rows,
-            use_pdl,
             device=device,
         )
         is not None
@@ -1746,7 +1750,7 @@ def fused_router_gemm_quant_route(
         count_rows: Optional contiguous 1D int8 CUDA per-row count mask.
         count_row_offset: Non-negative starting global row index for warmup counting.
         unrouted_u8: Optional contiguous 1B-element CUDA mask (``numel >= M``) zeroing rows.
-        use_pdl: Launch with CUDA programmatic dependent launch (PDL) wait/release.
+        use_pdl: Accepted for compatibility. V4 uses stream ordering for successive 2-CTA grids.
         shared_nvfp4_sf: Optional 1B-element CUDA 128x4 swizzled NVFP4 scales (mutually exclusive
             with MXFP8 outputs).
         live_row_word: Optional 1-element int32 CUDA live-row word (``moe/live_rows.py``, requires
@@ -1926,7 +1930,6 @@ def fused_router_gemm_quant_route(
         has_count_mask,
         has_unrouted,
         has_drop_rows,
-        use_pdl,
         device=dev,
     )
     if fn is None:

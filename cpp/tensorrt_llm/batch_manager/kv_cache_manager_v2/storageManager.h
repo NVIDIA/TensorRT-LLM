@@ -27,9 +27,11 @@
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/storage/remoteIoPool.h"
 #include "tensorrt_llm/common/assert.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -43,6 +45,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -62,20 +65,6 @@ using MigrationRecorder
     = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
 using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, CacheLevel)>;
 
-//! A committed page that the last host-memory cache level drops, described while its slot still holds the data.
-//! `address` points at the page's cold-page form in host memory and is valid only during the hook call.
-struct HostDropRecord
-{
-    std::string key;   //!< Radix block key.
-    int32_t lifeCycle; //!< Life cycle of the page.
-    int32_t numTokens; //!< Tokens the page holds.
-    uint64_t address;  //!< Host address of the page's cold-page form; valid only during the hook call.
-    uint64_t bytes;    //!< Size of that form.
-};
-
-//! Called from inside eviction with the committed pages the last host level drops, before their slots are freed.
-using HostDropHook = std::function<void(std::vector<HostDropRecord> const&)>;
-
 //! A dropped host page copied into slot `slot` of the host-drop ring (see StorageManager::setUpHostDropRing).
 struct HostDropRingRecord
 {
@@ -94,34 +83,16 @@ struct HostDropRingInfo
     bool kernelCopy;    //!< True: the batched page-copy kernel; false: a host-callback memcpy on the ring's stream.
 };
 
-//! Lossless ring hand-off (see StorageManager::setUpHostDropRing): when the ring has no free slot, the evicting call
-//! waits for slots instead of dropping the page without a hand-off.
-struct HostDropLosslessConfig
-{
-    bool enabled = false; //!< Wait for released slots instead of dropping pages when the ring is full.
-    //! Waiting budget, in seconds, in (0, kHostDropMaxWaitS]. Within any interval of 2 x maxWaitS, all waits total at
-    //! most maxWaitS; while it is spent, pages are dropped and counted in ringFull. A wait holds the exclusive API
-    //! lock, so keep it short. Only capacity eviction waits; forced eviction and destroyed pages never do.
-    double maxWaitS = 2.0;
-    //! A wait ends once this many slots (or every page still to stage) are free; capped at half the ring.
-    size_t minChunk = 64;
-};
-
-//! Upper bound of HostDropLosslessConfig::maxWaitS.
-inline constexpr double kHostDropMaxWaitS = 60.0;
 //! Longest teardown wait, in seconds, for ring slots a consumer still holds.
 inline constexpr double kHostDropTeardownMaxWaitS = 5.0;
 
 //! Cumulative host-drop hand-off counters, in pages.
 struct HostDropStats
 {
-    std::atomic<int64_t> handed{0};   //!< Pages passed to the hook or staged in the ring.
+    std::atomic<int64_t> handed{0};   //!< Pages staged in the ring.
     std::atomic<int64_t> ringFull{0}; //!< Pages dropped without a hand-off: no ring slot was free, or the ring
                                       //!< closed before the consumer drained them.
     std::atomic<int64_t> errors{0};   //!< Failed hand-off calls.
-    std::atomic<int64_t> waits{0};    //!< Lossless ring only: waits of an evicting thread for released ring slots.
-    std::atomic<int64_t> waitNs{0};   //!< Lossless ring only: their total duration.
-    std::atomic<int64_t> timeouts{0}; //!< Lossless ring only: waits that spent the budget without enough slots.
 };
 
 // Immutable bidirectional mapping between lifecycles and pool groups.
@@ -467,40 +438,23 @@ public:
     //! The hot level's second medium: host pages the GPU reads through a device mapping.
     [[nodiscard]] std::optional<CacheTier> sparseBackingMedium() const;
 
-    //! Installs (or, with an empty hook, removes) the host-drop hook and returns the previous one, so the caller can
-    //! destroy it outside the manager's API lock. Inert until set; KvCacheManager::shutdown() removes it. The hook
-    //! runs on the evicting thread under the exclusive API lock: it must not call back into the manager.
-    [[nodiscard]] HostDropHook setHostDropHook(HostDropHook hook)
-    {
-        std::swap(mHostDropHook, hook);
-        return hook;
-    }
-
-    [[nodiscard]] bool hasHostDropHook() const noexcept
-    {
-        return static_cast<bool>(mHostDropHook);
-    }
-
-    //! Switches the last host level to the asynchronous hand-off: each dropped committed page is copied into a pinned
-    //! ring on a dedicated stream and queued for drainHostDrops(); no hook runs on the evicting thread. The ring is
-    //! allocated on the first call (at most `ringBytes`, at least 16 slots), and a repeated call must pass the same
-    //! arguments. `preferKernel=false` forces the host-callback copy. With `lossless.enabled`, a full ring makes the
-    //! evicting call wait for releaseHostDropSlots(), within HostDropLosslessConfig::maxWaitS, instead of dropping.
+    //! Hands the last host level's drops off: each dropped committed page is copied into a pinned ring on a dedicated
+    //! stream and queued for drainHostDrops(). The ring is allocated on the first call (at most `ringBytes`, at least
+    //! 16 slots), and a repeated call must pass the same size. Copies use the batched page-copy kernel where the
+    //! device offers it, and a host-callback copy otherwise. A page that finds the ring full is dropped and counted
+    //! in ringFull.
     //!
     //! Teardown closes the ring: nothing more is drained, undrained records move from handed to ringFull, and late
     //! releases are ignored. It waits up to kHostDropTeardownMaxWaitS for drained slots, and leaks the ring if the
     //! consumer still holds some.
-    HostDropRingInfo setUpHostDropRing(
-        size_t ringBytes, bool preferKernel, HostDropLosslessConfig const& lossless = HostDropLosslessConfig{});
+    HostDropRingInfo setUpHostDropRing(size_t ringBytes);
     //! Ring records whose copies have completed, oldest first; a batch is never split. Empty once the ring is closed or
     //! KVCM2 is poisoned.
     std::vector<HostDropRingRecord> drainHostDrops(size_t maxRecords);
     //! Takes back drained records that never reached the consumer (e.g. a failed conversion), freeing their slots and
     //! counting their pages in ringFull instead of handed.
     void returnUndeliveredHostDrops(std::vector<HostDropRingRecord> const& records);
-    //! Returns drained ring slots to the free list, each once; otherwise nothing is released and this throws. A
-    //! consumer must not take the manager's lock between drainHostDrops() and this call, since a lossless wait holds
-    //! it.
+    //! Returns drained ring slots to the free list, each once; otherwise nothing is released and this throws.
     void releaseHostDropSlots(std::vector<int32_t> const& slots);
 
     [[nodiscard]] bool hostDropAsync() const noexcept
@@ -588,6 +542,32 @@ public:
     };
 
     [[nodiscard]] DiskCopyCounters diskCopyCounters() const noexcept;
+
+    [[nodiscard]] bool asyncRemoteIoEnabled() const noexcept
+    {
+        return mRemoteIoPool != nullptr;
+    }
+
+    [[nodiscard]] size_t pageStagingBytes() const noexcept
+    {
+        return mPageStagingManager != nullptr ? mPageStagingManager->totalSize() : 0;
+    }
+
+    enum class RetainedCopyInsertFaultStage : uint8_t
+    {
+        kNone = 0,
+        kListAlloc = 1,
+        kMapEmplace = 2,
+    };
+
+    void setBackgroundRemoteWriteDelayForTesting(std::chrono::nanoseconds delay);
+    void injectRemoteWriteFailuresForTesting(size_t count) noexcept;
+    void injectRemoteAdmissionFailuresForTesting(size_t count, size_t skip = 0) noexcept;
+    void injectRemoteWaitFailuresForTesting(size_t count, size_t skip = 0) noexcept;
+    void injectRetainedCopyInsertFailureForTesting(
+        RetainedCopyInsertFaultStage stage, size_t count, size_t skip = 0) noexcept;
+    void setPoisonTeardownTimeoutForTesting(std::chrono::milliseconds timeout) noexcept;
+    void waitRemoteIoIdle();
 
     friend class KvCacheManager;
     // White-box test introspection reaches computePoolGroupSlotsForBatch() via friendship
@@ -733,7 +713,7 @@ private:
     [[nodiscard]] LayerGroupId getMigrationBatchingLayerGroupId(
         CacheLevel dstLevel, CacheLevel srcLevel, LifeCycleId lifeCycle) const;
     void submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream, bool requireRemoteWriteConfirm = false);
 
     //! The level's storage when it is a remote level (storage/remoteMem.h), else null.
     [[nodiscard]] RemoteCacheLevelStorage* remoteLevel(CacheLevel level) const;
@@ -749,16 +729,28 @@ private:
     //! A fault or timeout fails the client (RemoteMemError).
     void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
         CUstream stream, std::unique_ptr<StagingBuffer>& staging);
+    //! Reaps completed async remote staging leases and transfers timed-out unquiesced entries to
+    //! mUnquiescedRemoteTransfers. Must be called on the serialized StorageManager thread.
+    void reapCompletedAsyncRemoteStaging() noexcept;
+    //! Acquires a staging slice for an asynchronous remote transfer, reaping completed handles and waiting for
+    //! in-flight tasks (promoting background write-through first) when staging is temporarily full.
+    [[nodiscard]] std::unique_ptr<StagingBuffer> acquireAsyncRemoteStaging(size_t minBytes, size_t maxBytes,
+        size_t sizeGranularity, size_t alignment, CUstream stream, RemoteMemClient const* srcClient,
+        RemoteMemClient const* dstClient);
+    //! Per-batch byte cap for pipelined async remote transfers so multiple workers can hold staging concurrently.
+    [[nodiscard]] size_t asyncRemoteBatchCap(size_t pageBytes) const noexcept;
+    //! Remaining byte budget for background remote write-through tasks.
+    [[nodiscard]] size_t backgroundRemoteWriteBudget() const noexcept;
     //! The client of a remote tier's rendezvous directory, created on first use; null for any other tier.
     SharedPtr<RemoteMemClient> remoteClientFor(CacheTierConfig const& tier);
-    //! A hot-to-remote or remote-to-hot migration: the cold-page codec runs against the page-staging buffer and the
-    //! remote level's client moves the bytes. Separate from the disk path.
+    //! Copy hot pools directly for mapped memory with the default codec. Otherwise run the codec on staging.
     void submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
-    //! A cold-to-cold migration where either side is a remote level, through the page-staging buffer. A failed
-    //! transfer on the host throws RemoteMemError before any page is pointed at its new slot.
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream, bool requireRemoteWriteConfirm = false);
+    //! Copy encoded pages directly within one mapped client or between that client and local memory.
+    //! Stage transfers across clients so a failed read or write retires only the affected client.
     void submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
-        PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+        PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+        bool requireRemoteWriteConfirm = false);
 
     template <typename Submit>
     bool submitColdPageCodec(PageIndexLocation location, PageIndexPair const* pageIndices, size_t numPages,
@@ -785,6 +777,7 @@ private:
     void recordDroppedPage(Page const& page, bool belowPriorityThreshold = false);
 
     bool mEnableStats;
+    bool const mUsesDefaultConcatCodec;
     std::map<std::pair<CacheLevel, PoolGroupIndex>, StorageMovementStatistics> mMovementStats;
     LifeCycleRegistry const& mLifeCycles;
     std::shared_ptr<EventSink> mEventSink;
@@ -809,28 +802,19 @@ private:
     // Owns the configured codec and outlives the storage and staging resources declared below.
     std::unique_ptr<IKvCacheColdPageCodec> mColdPageCodec;
 
-    // Host-drop hand-off; inert unless a connector installs a hook or sets up the ring.
-    HostDropHook mHostDropHook;
+    // Host-drop hand-off; inert unless a connector sets up the ring.
     HostDropStats mHostDropStats;
-    void _handOffDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level);
-    //! Hands off the committed host pages that eviction is about to drop from `level`, waiting for ring slots when the
-    //! ring is lossless and `mayWait`, and marks every page handled so its destruction does not hand it off again. The
-    //! pages must be droppable and still hold their slots.
-    void _handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait);
+    //! Hands off the committed host pages that eviction is about to drop from `level`, and marks every page handled
+    //! so its destruction does not hand it off again. The pages must be droppable and still hold their slots.
+    void _handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level);
     //! _handOffEvictedPages() for `pages` alone, without the pages their destruction prunes.
-    void _handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait);
+    void _handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level);
     //! Droppable committed host pages that destroying `pages` frees with them: destroying a page whose life cycle
     //! requires prefix coverage removes its block's subtree, and the other pages of those blocks are freed unlinked,
     //! where no hand-off can see them. Excludes pages already handed off.
     [[nodiscard]] std::vector<SharedPtr<Page>> _pagesPrunedWith(std::vector<SharedPtr<Page>> const& pages) const;
-    //! `mayWait` allows the lossless hand-off to wait for released slots; a page destroyed outside eviction passes
-    //! false, since its destructor may run anywhere.
-    void _queueHostDrops(std::vector<Page*> const& pages, CacheLevel level, bool mayWait);
-    //! Waits for `want` free ring slots within the lossless waiting budget. Returns with `lock` held.
-    void _waitForHostDropSlots(std::unique_lock<std::mutex>& lock, size_t want);
-    //! Lossless waiting budget left at `atNs`: maxWait less the waiting inside [atNs - 2 x maxWait, atNs]. Prunes
-    //! older waits. The caller holds mHostDropMutex.
-    [[nodiscard]] int64_t _hostDropWaitBudgetNs(int64_t atNs);
+    //! Copies `pages` into free ring slots and queues them for the consumer as one batch; the rest count in ringFull.
+    void _queueHostDrops(std::vector<Page*> const& pages, CacheLevel level);
     void _releaseHostDropResources();
     //! Leaks the ring and what may still access it (stream, page-index buffer, copier), for a teardown that cannot
     //! prove a consumer or a queued copy is done with them.
@@ -852,17 +836,9 @@ private:
         kDrained, //!< Returned by drainHostDrops() and not yet released.
     };
 
-    //! Arguments of the setUpHostDropRing() call that allocated the ring; a repeated call must match them.
-    struct HostDropRingRequest
-    {
-        size_t ringBytes = 0;          //!< Requested ring size.
-        bool preferKernel = false;     //!< Requested copy path.
-        HostDropLosslessConfig config; //!< Requested lossless configuration.
-    };
-
     std::mutex mHostDropMutex; //!< Guards the ring state below; never held while waiting for the API lock.
     std::unique_ptr<StaticHostMem> mHostDropRing;       //!< The pinned ring; null until set up.
-    HostDropRingRequest mHostDropRequest;               //!< What the ring was set up with.
+    size_t mHostDropRingBytes = 0;                      //!< Size the ring was set up with.
     size_t mHostDropSlotBytes = 0;                      //!< Stride between ring slots.
     std::vector<int32_t> mHostDropFree;                 //!< Free ring slots.
     std::vector<HostDropSlotState> mHostDropSlotState;  //!< Owner of each ring slot.
@@ -873,33 +849,26 @@ private:
     bool mHostDropKernel = false;                       //!< Whether ring copies use the batched page-copy kernel.
     CudaUniqPtr<PageIndexPair> mHostDropPairsDev;       //!< Page-index pairs the copy kernel reads.
     size_t mHostDropPairsCap = 0;                       //!< Capacity of mHostDropPairsDev, in pairs.
-    std::atomic<bool> mHostDropAsync{false};            //!< Whether the ring, rather than the hook, takes drops.
-    bool mHostDropLossless = false;                     //!< Lossless hand-off enabled.
-    int64_t mHostDropMaxWaitNs = 0;                     //!< Lossless waiting budget per window.
-    size_t mHostDropMinChunk = 0;                       //!< Slots a lossless wait asks for.
-    std::deque<std::pair<int64_t, int64_t>> mHostDropWaitSpans; //!< Recent lossless waits, as [start, end) in ns.
+    std::atomic<bool> mHostDropAsync{false};            //!< Whether the ring takes drops.
     bool mHostDropClosing = false; //!< Set by teardown: nothing more is drained, and releases are lenient.
-    std::condition_variable mHostDropSlotsFreed; //!< Signalled when slots are released or the ring goes away.
+    std::condition_variable mHostDropSlotsFreed; //!< Signalled when slots are released.
 
     // Optional model-sized page staging is owned here and borrowed by CopyEngine.
     std::unique_ptr<StagingBufferManager> mPageStagingManager;
     std::unique_ptr<CopyEngine> mCopyEngine;
-    // One remote-memory client per rendezvous directory, shared by this manager's levels that name it. The page
-    // staging buffer is registered with each and deregistered before the staging is freed.
-    std::vector<SharedPtr<RemoteMemClient>> mRemoteClients;
+    // Pre-owned behind unique_ptr so unsafe poisoned teardown can leak the complete bundle (clients, mutexes, donors,
+    // claims, unquiesced attempts, and staging leases) via .release() with zero allocations.
+    std::unique_ptr<std::vector<SharedPtr<RemoteMemClient>>> mRemoteClients{
+        std::make_unique<std::vector<SharedPtr<RemoteMemClient>>>()};
 
-    //! A host-concluded remote transfer that had not quiesced by its deadline, and the staging lease it may still
-    //! access: kept out of use until it quiesces (reapQuiescedRemoteTransfers), leaked with its client at teardown
-    //! if it never does.
-    struct UnquiescedRemoteTransfer
-    {
-        std::unique_ptr<RemoteTransferAttempt> attempt;
-        std::unique_ptr<StagingBuffer> staging;
-        RemoteMemClient* client;
-    };
-
-    std::vector<UnquiescedRemoteTransfer> mUnquiescedRemoteTransfers;
+    // Preallocated list nodes are spliced here without allocating after transfer submission, so unquiesced transfers
+    // and their staging leases can never be dropped on OOM.
+    std::unique_ptr<std::list<UnquiescedRemoteTransfer>> mUnquiescedRemoteTransfers{
+        std::make_unique<std::list<UnquiescedRemoteTransfer>>()};
+    std::unique_ptr<RemoteIoPool> mRemoteIoPool;
+    std::chrono::milliseconds mPoisonTeardownTimeout{std::chrono::seconds(2)};
     bool mHasRemoteLevel = false;
+    bool mLeakPageStaging = false;
     // The deepest level that still takes pages: the last level, until trailing remote levels fail.
     CacheLevel mLastLiveLevel{0};
     // Failed remote levels takeNewlyFailedRemoteLevels() has returned.
@@ -947,6 +916,9 @@ private:
     // Allocated only when a codec requests device indices; protected through codec completion.
     std::unique_ptr<StagingBufferManager> mIndexStagingManager;
 
+    using RetainedCopyWrite = std::variant<std::monostate, std::shared_ptr<BackgroundDiskWrites const>,
+        std::shared_ptr<BackgroundRemoteWrites const>>;
+
     struct RetainedCopy
     {
         Page* page;
@@ -956,14 +928,14 @@ private:
         // Set while a fallen page is about to take this slot back, so reclaiming skips it.
         bool reserved;
         // The write-through that made this copy, while it may still be running; promoted if an eviction takes the
-        // copy back before it finishes. Null for copies kept after a restore.
-        std::shared_ptr<BackgroundDiskWrites const> write;
+        // copy back before it finishes. Monostate for copies kept after a restore.
+        RetainedCopyWrite write;
     };
 
     using RetainedCopyList = std::list<RetainedCopy>;
 
-    void addRetainedCopy(Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot,
-        std::shared_ptr<BackgroundDiskWrites const> write = nullptr);
+    void addRetainedCopy(
+        Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot, RetainedCopyWrite write = std::monostate{});
     //! Takes \p page's retained copy at \p level back as its slot. If the copy's write is still running, it is
     //! promoted to a required write; the slot's ready event orders the page after it.
     [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level);
@@ -976,8 +948,8 @@ private:
     void releaseAllRetainedCopies(std::optional<CacheLevel> level);
     void eraseRetainedCopy(RetainedCopyList::iterator iter);
 
-    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
-    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
+    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk/remote tier
+    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk/remote tier
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.
@@ -985,18 +957,22 @@ private:
     std::unordered_map<Page const*, RetainedCopyList::iterator> mRetainedByPage;
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> mNumRetainedCopies;
     DiskCopyCounters mDiskCopyCounters; // `retained` is filled in by diskCopyCounters()
+    RetainedCopyInsertFaultStage mRetainedCopyFaultStage{RetainedCopyInsertFaultStage::kNone};
+    size_t mRetainedCopyFaultSkips{0};
+    size_t mRetainedCopyFaultCount{0};
+    bool consumeInjectedRetainedCopyInsertFailure(RetainedCopyInsertFaultStage stage) noexcept;
 
-    // Write-through: pages evicted GPU -> host are also copied to free disk slots as retained copies, as background
-    // writes. It never evicts or reclaims anything to make room.
-    void writeThroughToDisk(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages);
+    // Write-through: pages evicted GPU -> host are also copied to free disk or remote slots as retained copies, as
+    // background writes. It never evicts or reclaims anything to make room.
+    void writeThroughToCold(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages);
     // Completion event of a write-through still reading this host page, or a null event. The caller waits for it,
     // so a pending write is promoted to a required one.
-    [[nodiscard]] CachedCudaEvent pendingDiskWrite(Page const& page) const;
+    [[nodiscard]] CachedCudaEvent pendingColdWrite(Page const& page) const;
     // If the copy's write is still in flight, promote it to a required write (something is about to wait for it) and
     // return true.
     bool promoteIfPending(RetainedCopy const& copy) const;
-    bool mDiskWriteThrough{false};              // any disk tier writes through
-    TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk tier
+    bool mColdWriteThrough{false};              // any disk or remote tier writes through
+    TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk or remote tier
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
