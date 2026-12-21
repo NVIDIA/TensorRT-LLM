@@ -24,9 +24,10 @@ official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, Optional
 
+import numpy as np
 import torch
 import triton
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -36,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
+from ...distributed.communicator import Distributed
 from ...memory_buffer_utils import Buffers, get_memory_buffers
 from ...model_config import _get_kv_cache_layer_specs
 from ...modules.top_k import TopK, TopKImplementation
@@ -429,6 +431,8 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         scores = self._batch_score_buffer(count)
         compaction = self.compaction
         consumer = self.kv_cache_manager._stream
+        mapping = self.kv_cache_manager.mapping
+        group = Distributed.get(mapping) if "scoring" in self.cross_rank_stages else None
         serial = count > 1 and scores is None
         batches = ([item] for item in candidates) if serial else (candidates,)
 
@@ -440,8 +444,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                     range(item.request.py_prompt_len, item.request.py_prompt_len + self.budget)
                     for item in batch
                 ]
-                compaction.prepare_inputs(batch, stream, destinations)
-                self.select_tokens(batch, score_buffer=scores)
+                if group is None:
+                    compaction.prepare_inputs(batch, stream, destinations)
+                    self._score_requests(len(batch), scores)
+                else:
+                    self._score_tp_union(group, batch, stream, destinations, count)
+                self._select_kept_ordinals(len(batch))
                 compaction.compact(len(batch))
                 if batch[-1] is candidates[-1]:
                     break
@@ -453,6 +461,39 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         if self._unreclaimed_slots:
             for item in candidates:
                 self._unreclaimed_slots.pop(item.request.py_request_id, None)
+
+    def _score_tp_union(
+        self,
+        group: Distributed,
+        batch: list[EvictionRequest],
+        stream: torch.cuda.Stream,
+        destinations: list[range],
+        request_count: int,
+    ) -> None:
+        """Agree on the current request before gathering its scores on the GPU."""
+        (item,) = batch
+        req = item.request
+        plan = (
+            request_count,
+            req.py_request_id,
+            req.py_prompt_len,
+            item.source_length,
+            req.py_num_compressed_tokens,
+        )
+        try:
+            self.compaction.prepare_inputs(batch, stream, destinations)
+            self._score_requests(1)
+            # Preserve unsigned request IDs on the signed transport.
+            local = np.asarray(plan, dtype=np.uint64).view(np.int64)
+        except Exception:
+            # A failed allocation must not require another GPU allocation.
+            group.tp_allgather_int64([-1] * len(plan), prefer_cpu=True)
+            raise
+        if (group.tp_allgather_int64(local, prefer_cpu=True) != local).any():
+            raise RuntimeError("TP ranks did not prepare the same eviction")
+        rows = self._selection_scores_rows
+        gathered = allgather(rows[:1], self.kv_cache_manager.mapping, dim=0)
+        fold_union_ranks(gathered, rows, request_count=1)
 
     def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
         """TP union uses the resident row so peers issue the same sequence of collectives."""
@@ -484,18 +525,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             key="triattention_batch_scores_oom",
         )
         return None
-
-    def select_tokens(
-        self, batch: Sequence[EvictionRequest], *, score_buffer: torch.Tensor | None = None
-    ) -> None:
-        """Score locally, combine shared scores and select the retained positions."""
-        request_count = len(batch)
-        self._score_requests(request_count, score_buffer)
-        if "scoring" in self.cross_rank_stages:
-            scores = self._selection_scores_rows
-            gathered = allgather(scores[:request_count], self.kv_cache_manager.mapping, dim=0)
-            fold_union_ranks(gathered, scores, request_count=request_count)
-        self._select_kept_ordinals(request_count)
 
     def _score_requests(
         self, request_count: int, score_buffer: Optional[torch.Tensor] = None

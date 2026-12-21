@@ -381,7 +381,8 @@ def mocked_eviction_internals(manager):
     moves.compact = mock.Mock()
     with (
         mock.patch.object(manager, "compaction", moves, create=True),
-        mock.patch.object(manager, "select_tokens"),
+        mock.patch.object(manager, "_score_requests"),
+        mock.patch.object(manager, "_select_kept_ordinals"),
     ):
         yield moves.prepare_inputs
 

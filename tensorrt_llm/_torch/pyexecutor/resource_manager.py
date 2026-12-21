@@ -24,7 +24,6 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Callable, Dict, List, Literal, NamedTuple,
                     Optional, Sequence, Set, Tuple, Union, overload)
-from weakref import WeakValueDictionary
 
 import torch
 
@@ -3088,13 +3087,9 @@ class KVCacheCompressionManager(BaseResourceManager):
     mappings, or migration lifecycle.
     """
 
-    # Declare the stages that exchange data on this deployment before the executor starts.
+    # The method owns the data exchange at each declared stage.
     cross_rank_stages: Tuple[CompressionStage, ...] = ()
-    uses_context_for_eviction = False
-    _sync_pp_observations = False
-    _missing_context_ids: Optional[Set[int]] = None
-    _context_batches: WeakValueDictionary[int, "ScheduledRequests"]
-    _agreed_missing_ids: Optional[Set[int]] = None
+    on_context_chunk_end: Optional[Callable[[List["LlmRequest"]], None]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
     #: Version of the page format this method's cold-page codec writes. A
@@ -3109,14 +3104,6 @@ class KVCacheCompressionManager(BaseResourceManager):
         *,
         pretrained_config: Optional["PretrainedConfig"] = None,
     ) -> None:
-        base = KVCacheCompressionManager
-        self._observes_chunks = type(
-            self).on_context_chunk_end is not base.on_context_chunk_end
-        consumes = self.uses_context_for_eviction or type(
-            self).on_context_step_end is not base.on_context_step_end
-        if self._observes_chunks and consumes:
-            self._missing_context_ids = set()
-            self._context_batches = WeakValueDictionary()
         self.config = config
         self.pretrained_config = pretrained_config
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
@@ -3136,13 +3123,6 @@ class KVCacheCompressionManager(BaseResourceManager):
                 draft_kv_cache_manager, KVCacheManagerV2):
             raise TypeError(
                 "draft KV-cache compression requires KVCacheManagerV2")
-        if self._missing_context_ids is not None:
-            mapping = kv_cache_manager.mapping
-            if (not self.cross_rank_stages and mapping.tp_size > 1
-                    and mapping.tp_group_shares_requests):
-                self.cross_rank_stages = ("input", )
-            self._sync_pp_observations = (self.config.changes_physical_kv_length
-                                          and mapping.pp_size > 1)
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
         self._set_history_ownership(self.config.changes_physical_kv_length)
@@ -3159,10 +3139,6 @@ class KVCacheCompressionManager(BaseResourceManager):
         """Release this phase's pools without closing a caller-owned observer."""
         self._set_history_ownership(False)
         self.kv_cache_manager = self.draft_kv_cache_manager = None
-        if self._missing_context_ids is not None:
-            self._missing_context_ids.clear()
-            self._context_batches.clear()
-            self._agreed_missing_ids = None
 
     def shutdown(self) -> None:
         self.unbind_kv_cache_managers()
@@ -3262,52 +3238,6 @@ class KVCacheCompressionManager(BaseResourceManager):
         scoring buffers).
         """
 
-    def on_context_chunk_end(self, requests: List["LlmRequest"],
-                             **kwargs) -> Optional[Sequence[int]]:
-        """Return IDs with missing observations, or None if every chunk was observed.
-
-        A missing chunk makes that request's input incomplete until release or replay.
-        Report missing data explicitly. Unexpected exceptions are execution failures.
-
-        Runs on the execution stream before request positions advance. Read
-        context_current_position and context_chunk_size now. Do not resize
-        caches here: the executor has yet to reconcile this forward's KV.
-        """
-
-    @property
-    def requires_lockstep_updates(self) -> bool:
-        return bool(self.cross_rank_stages) or self._sync_pp_observations
-
-    @property
-    def context_chunk_callback(self):
-        return self._finish_context_chunk if self._observes_chunks else None
-
-    def _finish_context_chunk(self, batch: "ScheduledRequests",
-                              executed: Optional[List[LlmRequest]]) -> None:
-        """A scheduling veto clears only the pending chunk, without calling the observer."""
-        unavailable = self.on_context_chunk_end(
-            executed) if executed is not None else None
-        missing = self._missing_context_ids
-        if missing is None:
-            return
-        requests = batch.context_requests if executed is None else executed
-        for req in requests:
-            rid = req.py_request_id
-            if self._context_batches.get(rid) is batch:
-                missing.discard(rid)
-                if executed is None or not req.is_last_context_chunk:
-                    del self._context_batches[rid]
-        if unavailable:
-            missing.update(unavailable)
-
-    def _missing_context_inputs(self, missing: Set[int]) -> Set[int]:
-        """Share exclusions once per update, including empty local contributions."""
-        if self._agreed_missing_ids is not None:
-            return self._agreed_missing_ids
-        from ..kv_cache_compression.runtime import missing_context_inputs
-        return missing_context_inputs(self.kv_cache_manager.mapping, missing,
-                                      self._sync_pp_observations)
-
     def on_context_step_end(self, requests: List["LlmRequest"],
                             **kwargs) -> None:
         """Fired once per iteration with the requests whose prefill finished
@@ -3361,17 +3291,9 @@ class KVCacheCompressionManager(BaseResourceManager):
         chunk -- the same ``is_first_context_chunk`` gate ``KVCacheManager``
         uses, so no manager-side dedup bookkeeping is needed.
         """
-        missing = self._missing_context_ids
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
-                if missing is not None:
-                    missing.discard(req.py_request_id)
                 self.on_request_init(req)
-            # A skipped observer must not look like a successful chunk. Only the
-            # matching forward may clear this mark, never a later chunk or replay.
-            if missing is not None and not req.is_dummy and req.py_request_id not in missing:
-                self._context_batches[req.py_request_id] = scheduled_batch
-                missing.add(req.py_request_id)
         self.on_generation_step_begin(scheduled_batch)
 
     def update_resources(
@@ -3383,43 +3305,23 @@ class KVCacheCompressionManager(BaseResourceManager):
         """Fire :meth:`on_context_step_end` with the requests whose final
         prefill chunk ran this iteration, then :meth:`on_generation_step_end`.
 
-        A short request may already have released its KV. A replay of the
-        same request ID belongs to a different forward.
+        Uses the scheduler's ``context_requests_last_chunk`` split (computed at
+        schedule time from ``is_last_context_chunk``) rather than tracking
+        request-state transitions: it is iteration-exact and immune to a
+        short-output request going straight to ``GENERATION_TO_COMPLETE``
+        (which, under the overlap scheduler, never passes through
+        ``GENERATION_IN_PROGRESS``). Signature matches the other resource
+        managers so PyExecutor passes ``attn_metadata`` /
+        ``kv_cache_dtype_byte_size`` through transparently.
         """
-        completed = scheduled_batch.context_requests_last_chunk
-        missing = self._missing_context_ids
-        if missing is not None:
-            for req in completed:
-                rid = req.py_request_id
-                if self._context_batches.get(rid) is scheduled_batch:
-                    del self._context_batches[rid]
-                    if not req.is_finished:
-                        continue
-                # Extra exclusions apply only to this update.
-                if rid not in missing:
-                    if missing is self._missing_context_ids:
-                        missing = missing.copy()
-                    missing.add(rid)
-            self._agreed_missing_ids = self._missing_context_inputs(missing)
-            if completed and self._agreed_missing_ids:
-                completed = [
-                    r for r in completed
-                    if r.py_request_id not in self._agreed_missing_ids
-                ]
-        try:
-            if completed:
-                self.on_context_step_end(completed)
-            self.on_generation_step_end(scheduled_batch)
-        finally:
-            if missing is not None:
-                self._agreed_missing_ids = None
+        if scheduled_batch.context_requests_last_chunk:
+            self.on_context_step_end(
+                scheduled_batch.context_requests_last_chunk)
+        self.on_generation_step_end(scheduled_batch)
 
     def free_resources(self, request: "LlmRequest") -> None:
         """Fire :meth:`on_request_finish`."""
         self.on_request_finish(request)
-        if self._missing_context_ids is not None:
-            self._context_batches.pop(request.py_request_id, None)
-            self._missing_context_ids.discard(request.py_request_id)
 
 
 class ResourceManager:
@@ -3456,16 +3358,6 @@ class ResourceManager:
     def get_resource_manager(
             self, type: ResourceManagerType) -> Optional[BaseResourceManager]:
         return self.resource_managers.get(type)
-
-    @staticmethod
-    def detach_compression_manager(resources: dict) -> None:
-        """Profiling borrows the observer again for the serving pass."""
-        manager = resources.pop(
-            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
-        if isinstance(manager, KVCacheCompressionManager):
-            manager.unbind_kv_cache_managers()
-        elif manager is not None:
-            manager.shutdown()
 
     def get_request_kv_block_budgets(
             self,
@@ -3552,7 +3444,6 @@ class ResourceManager:
         attn_metadata: Optional["AttentionMetadata"] = None,
         kv_cache_dtype_byte_size: Optional[float] = None,
         skip_kv_cache_manager: bool = False,
-        skip_kv_cache_compression: bool = False,
     ):
         for resource_type, resource_manager in self.resource_managers.items():
             if hasattr(resource_manager, "update_resources"):
@@ -3562,8 +3453,7 @@ class ResourceManager:
                     resource_manager.update_resources(scheduled_batch,
                                                       attn_metadata,
                                                       kv_cache_dtype_byte_size)
-                elif not (skip_kv_cache_compression and resource_type
-                          == ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER):
+                else:
                     resource_manager.update_resources(scheduled_batch)
 
     def free_resources(self, request: LlmRequest):

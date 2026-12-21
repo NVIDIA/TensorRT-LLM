@@ -1055,9 +1055,7 @@ class PyExecutor:
     # True while the overlap loop runs with the execution stream current
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
-    _on_context_chunk_end: Optional[Callable[
-        [ScheduledRequests, Optional[List[LlmRequest]]], None]] = None
-    _requires_lockstep_updates = False
+    _on_context_chunk_end: Optional[Callable[[List[LlmRequest]], None]] = None
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
     _execution_stream_loop_armed = False
@@ -1619,10 +1617,7 @@ class PyExecutor:
         compression = self.resource_manager.resource_managers.get(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
         self._on_context_chunk_end = getattr(compression,
-                                             "context_chunk_callback", None)
-        self._requires_lockstep_updates = getattr(compression,
-                                                  "requires_lockstep_updates",
-                                                  False)
+                                             "on_context_chunk_end", None)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
         # A request its transferred first token ends never decodes, so its
@@ -3765,7 +3760,6 @@ class PyExecutor:
             raise RuntimeError(
                 "Cannot release resources after an executor hang")
         self._on_context_chunk_end = None
-        self._requires_lockstep_updates = False
         self.resource_manager = None
         self.scheduler = None
         self.kv_cache_manager = None
@@ -4081,9 +4075,6 @@ class PyExecutor:
         if self.kv_cache_transceiver is not None:
             self.kv_cache_transceiver.prepare_shutdown()
         if self.resource_manager is not None:
-            if not release_model_owned_graphs:
-                ResourceManager.detach_compression_manager(
-                    self.resource_manager.resource_managers)
             if preserve_kv_cache_managers:
                 preserved_types = (
                     ResourceManagerType.KV_CACHE_MANAGER,
@@ -6845,11 +6836,7 @@ class PyExecutor:
                     sample_state_scheduled_requests,
                     attn_metadata,
                     kv_cache_dtype_byte_size,
-                    skip_kv_cache_manager=self._is_kv_manager_v2,
-                    # During shutdown each PP rank drains its own queue. No
-                    # matching compression collective is guaranteed then.
-                    skip_kv_cache_compression=(self._requires_lockstep_updates
-                                               and self._event_loop_completed))
+                    skip_kv_cache_manager=self._is_kv_manager_v2)
 
                 self._remove_inflight_ids(scheduled_requests)
 
@@ -7451,8 +7438,6 @@ class PyExecutor:
                 torch.cuda.current_stream())
         if not self._is_kv_manager_v2:
             return
-        if self._on_context_chunk_end is not None:
-            self._on_context_chunk_end(scheduled_batch, None)
         managers = [self.kv_cache_manager]
         if self.enable_joint_kv_cache_reuse:
             managers.append(self.draft_kv_cache_manager)
@@ -14772,8 +14757,8 @@ class PyExecutor:
                                                   None), 'tokens_per_block', 0),
                                       shared_capacity=None if cap < 0 else cap)
 
-        context_requests = scheduled_requests.context_requests
-        num_ctx_tokens = _scheduled_context_tokens(context_requests)
+        num_ctx_tokens = _scheduled_context_tokens(
+            scheduled_requests.context_requests)
         adp_dummy_ctx_tokens, adp_dummy_gen_tokens = \
             self._compute_adp_dummy_tokens(scheduled_requests)
         self._iter_adp_dummy_ctx_tokens += adp_dummy_ctx_tokens
@@ -14792,7 +14777,6 @@ class PyExecutor:
                 enable_spec_decode=self.enable_spec_decode,
                 runtime_draft_len=self.runtime_draft_len)
 
-        observer_failed = False
         try:
             # Test-only fault injection: fail the Nth non-warmup forward step
             # (1-based, comma-separated list) so the forward-error survival
@@ -14844,12 +14828,6 @@ class PyExecutor:
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
-                elif (outputs is None and self._requires_lockstep_updates
-                      and (microbatch_id is None or self.dist.is_last_pp_rank)):
-                    # Intermediate pipeline stages can legitimately have no local output.
-                    raise RuntimeError(
-                        "Missing forward output before a cross-rank resource update"
-                    )
                 if track_gate_widths:
                     # DSpark can produce a wider block than this forward verified.
                     scheduled_requests.gate_verify_draft_len = self.runtime_draft_len
@@ -14865,43 +14843,19 @@ class PyExecutor:
                     self.kv_cache_manager.finish_inforward_snapshots(
                         scheduled_requests)
 
-            # Observe before overlap can advance to the next chunk. A failed
-            # observer must still hand off the successful forward on the caller stream.
-            try:
-                if (num_ctx_tokens and self._on_context_chunk_end is not None
-                        and not self.is_warmup
-                        and (outputs is not None or
-                             (microbatch_id is not None
-                              and not self.dist.is_last_pp_rank))):
-                    chunks = [
-                        req for req in context_requests
-                        if not req.is_dummy and req.context_chunk_size > 0
-                    ]
-                    if chunks:
-                        with CudaStreamScope(self.execution_stream):
-                            self._on_context_chunk_end(scheduled_requests,
-                                                       chunks)
-            except Exception:
-                # Peers may already be sampling or running the next PP stage.
-                # Arm the shared failure path before stream handoff can fail.
-                observer_failed = True
-                mapping = self.model_engine.mapping
-                if (mapping.pp_size > 1 or mapping.cp_size > 1 or
-                    (mapping.tp_size > 1 and mapping.tp_group_shares_requests)):
-                    self._requires_lockstep_updates = True
-                raise
-            finally:
-                if not self._loop_on_execution_stream:
-                    self._stream_ordering_events[1].record(
-                        self.execution_stream)
-                    current_cuda_stream().wait_event(
-                        self._stream_ordering_events[1])
-                if self._is_kv_manager_v2:
-                    self.kv_cache_manager.update_forward_resources(
-                        scheduled_requests,
-                        wait_for_input_copy=self.
-                        _wait_for_model_engine_input_copy)
-                self._kv_connector_wait_for_save()
+            # Ensure the default stream waits for execution_stream to complete
+            # before downstream operations use the outputs.
+            if not self._loop_on_execution_stream:
+                self._stream_ordering_events[1].record(self.execution_stream)
+                current_cuda_stream().wait_event(
+                    self._stream_ordering_events[1])
+
+            if self._is_kv_manager_v2:
+                self.kv_cache_manager.update_forward_resources(
+                    scheduled_requests,
+                    wait_for_input_copy=self._wait_for_model_engine_input_copy)
+
+            self._kv_connector_wait_for_save()
             if route_capture is not None:
                 route_capture.finish_forward()  # R3: disarm between forwards
 
@@ -14915,7 +14869,6 @@ class PyExecutor:
                             for req in scheduled_requests.all_requests())):
                 self._scheduler_progress_since_vote = True
 
-            return outputs
         except SegmentReplayError:
             # The rank-crash watchdog releases peers waiting for this rank's generation.
             raise
@@ -14930,32 +14883,30 @@ class PyExecutor:
             error_msg = str(e)
             logger.error(
                 f"Encountered an error in forward function: {error_msg}")
-            if self._requires_lockstep_updates:
-                # A transfer may still own the pages when a peer is waiting in KVCC.
-                if self._kv_connector_moves_kv:
-                    self._kv_connector_failed = True
-                raise
-            if (self.enable_attention_dp
-                    and self.kv_connector_manager is not None
-                    and (not observer_failed or self._kv_connector_moves_kv)):
+            if self.enable_attention_dp and self.kv_connector_manager is not None:
                 # Layer hooks and wait_for_save can fail after submitting DMA.
                 # Peers may be in model collectives. _event_loop_wrapper arms start_rank_crash_kill_watchdog and
                 # hard_kill_on_rank_crash; these propagate MPI abort/SIGKILL to
                 # unblock peers without another connector collective. TP1 has
                 # no peers and retains its unsafe executor until process exit.
                 self._kv_connector_fail(error_msg)
-            if observer_failed:
-                # A failed forward discards both this batch and its overlap predecessor.
-                affected = scheduled_requests.all_requests()
-                if self.previous_batch is not None:
-                    affected.extend(
-                        self.previous_batch.scheduled_requests.all_requests())
-                ids = {id(req) for req in affected}
-                failed = [req for req in self.active_requests if id(req) in ids]
-                self._handle_errors(error_msg, requests=failed)
-            else:
-                self._handle_errors(error_msg)
+            self._handle_errors(error_msg)
             return None
+
+        # Observe completed chunks before overlap advances their positions.
+        if (self._on_context_chunk_end is not None and num_ctx_tokens
+                and not self.is_warmup):
+            # Intermediate pipeline stages can complete without local logits.
+            if outputs is None and (microbatch_id is None
+                                    or self.dist.is_last_pp_rank):
+                return None
+            chunks = [
+                req for req in scheduled_requests.context_requests
+                if not req.is_dummy and req.context_chunk_size > 0
+            ]
+            if chunks:
+                self._on_context_chunk_end(chunks)
+        return outputs
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):
@@ -16824,8 +16775,7 @@ class PyExecutor:
 
     def _mark_loop_error_delivered(self, error: BaseException) -> None:
         # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
-        # A local waiter cannot release peers waiting in a KV compression collective.
-        if error is self._event_loop_error and not self._requires_lockstep_updates:
+        if error is self._event_loop_error:
             self._event_loop_error_delivered.set()
 
     def _terminate_requests(self,

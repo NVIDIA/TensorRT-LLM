@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Coordinate eviction across requests and participating tensor-parallel ranks."""
+"""Validate cache layouts and collect confirmed tokens for an eviction policy."""
 
 from __future__ import annotations
 
@@ -22,9 +22,6 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
-import numpy as np
-
-from ...distributed.communicator import Distributed
 from ...pyexecutor.llm_request import LlmRequestState
 from ...pyexecutor.resource_manager import CompressionStage, KVCacheCompressionManager
 
@@ -105,7 +102,7 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
 
 
 class TokenEvictionManager(KVCacheCompressionManager):
-    """Coordinate requests and rank participation for token eviction."""
+    """Validate cache support and expose the written range of each candidate."""
 
     capabilities = EvictionCapabilities()
     supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
@@ -128,8 +125,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
             unknown = set(self.cross_rank_stages).difference(get_args(CompressionStage))
             if unknown:
                 raise ValueError(f"Unknown token eviction stages: {sorted(unknown)}")
-            if mapping.tp_size <= 1 or not mapping.tp_group_shares_requests:
-                raise ValueError("Cross-rank stages require multiple TP ranks with shared requests")
         for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):
             if cache is None:
                 continue
@@ -149,15 +144,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
         if self._unreclaimed_slots:
             self._unreclaimed_slots.pop(rid, None)
 
-    def stage_group(self, stage: CompressionStage) -> Distributed | None:
-        """Only ranks serving the same requests can share token data."""
-        if stage not in self.cross_rank_stages:
-            return None
-        mapping = self.kv_cache_manager.mapping
-        if not mapping.tp_group_shares_requests:
-            raise ValueError(f"Cross-rank {stage} requires shared requests")
-        return Distributed.get(mapping) if mapping.tp_size > 1 else None
-
     @abstractmethod
     def should_evict(self, request: LlmRequest, source_length: int) -> bool:
         """Decide using the confirmed cache length, excluding in-flight reservations."""
@@ -169,101 +155,73 @@ class TokenEvictionManager(KVCacheCompressionManager):
         *,
         reserved_ids: Collection[int] = (),
     ) -> list[EvictionRequest]:
-        """Resolve live requests and align peer scoring, including empty ranks."""
+        """Resolve eligible requests and exclude reservations that do not contain written KV."""
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
         unreclaimed = self._unreclaimed_slots
         retained = manager._retained_generation_allocations
         draft_retained = draft._retained_generation_allocations if draft is not None else ()
-        missing = self._missing_context_ids
-        group = self.stage_group("scoring")
-        if missing is not None:
-            group = group or self.stage_group("input")
-            missing = self._missing_context_inputs(missing)
         candidates = []
-        try:
-            for request in requests:
-                # Decode must own the pages before eviction.
-                if request.is_dummy or getattr(request, "is_context_only_request", False):
-                    continue
-                if getattr(request, "is_generation_only_request", False) and request.state not in (
-                    LlmRequestState.GENERATION_IN_PROGRESS,
-                    LlmRequestState.GENERATION_TO_COMPLETE,
-                ):
-                    continue
-                rid = request.py_request_id
-                # A veto leaves an unwritten slot even with zero draft tokens.
-                if rid in retained or rid in draft_retained or (missing and rid in missing):
-                    continue
-                target_cache = manager.kv_cache_map.get(rid)
-                if target_cache is None:
-                    continue
-                draft_cache = draft.kv_cache_map[rid] if draft is not None else None
-                reserved = manager.num_extra_kv_tokens
-                if not target_cache.is_active or (
-                    draft_cache is not None and not draft_cache.is_active
-                ):
-                    if unreclaimed is not None and rid not in reserved_ids:
-                        # No next forward owns these slots. Measure the total on each suspension
-                        # so a second skipped rewind cannot count the first one twice.
-                        confirmed = (
-                            request.max_beam_num_tokens - 1 - request.py_num_compressed_tokens
-                        )
-                        target_extra = target_cache.capacity - confirmed - reserved
-                        draft_extra = (
-                            draft_cache.capacity - confirmed - draft.num_extra_kv_tokens
-                            if draft_cache is not None
-                            else 0
-                        )
-                        if target_extra < 0 or draft_extra < 0:
-                            raise RuntimeError(f"Suspended KV cache too short for request {rid}")
-                        unreclaimed[rid] = (target_extra, draft_extra)
-                    continue
-                if rid in reserved_ids:
-                    # KVCM has retired the completed step. The next allocation can be narrower
-                    # than the configured maximum, even when speculation is enabled.
-                    pending = manager._inflight_draft_lens.get(rid)
-                    reserved = (
-                        reserved + 1 + pending[0]
-                        if pending
-                        else manager._generation_kv_capacity_headroom
+        for request in requests:
+            # Decode must own the pages before eviction.
+            if request.is_dummy or getattr(request, "is_context_only_request", False):
+                continue
+            if getattr(request, "is_generation_only_request", False) and request.state not in (
+                LlmRequestState.GENERATION_IN_PROGRESS,
+                LlmRequestState.GENERATION_TO_COMPLETE,
+            ):
+                continue
+            rid = request.py_request_id
+            # A veto leaves an unwritten slot even with zero draft tokens.
+            if rid in retained or rid in draft_retained:
+                continue
+            target_cache = manager.kv_cache_map.get(rid)
+            if target_cache is None:
+                continue
+            draft_cache = draft.kv_cache_map[rid] if draft is not None else None
+            reserved = manager.num_extra_kv_tokens
+            if not target_cache.is_active or (
+                draft_cache is not None and not draft_cache.is_active
+            ):
+                if unreclaimed is not None and rid not in reserved_ids:
+                    # No next forward owns these slots. Measure the total on each suspension
+                    # so a second skipped rewind cannot count the first one twice.
+                    confirmed = request.max_beam_num_tokens - 1 - request.py_num_compressed_tokens
+                    target_extra = target_cache.capacity - confirmed - reserved
+                    draft_extra = (
+                        draft_cache.capacity - confirmed - draft.num_extra_kv_tokens
+                        if draft_cache is not None
+                        else 0
                     )
-                target_extra, draft_extra = unreclaimed.get(rid, (0, 0)) if unreclaimed else (0, 0)
-                length = int(target_cache.capacity) - reserved - target_extra
-                if length < target_cache.history_length:
-                    raise RuntimeError(
-                        f"Request {rid} KV length {length} is below finalized history {target_cache.history_length}"
-                    )
-                if not self.should_evict(request, length):
-                    continue
-                draft_tail = 0
-                if draft_cache is not None:
-                    # Both caches retain the same confirmed positions, but reserve independently.
-                    draft_tail = int(draft_cache.capacity) - draft_extra - length
-                    if not 0 <= draft_tail <= draft._generation_kv_capacity_headroom:
-                        raise RuntimeError(
-                            f"Invalid draft KV reservation {draft_tail} for request {rid}"
-                        )
-                candidates.append(
-                    EvictionRequest(
-                        request, target_cache, draft_cache, length, reserved, draft_tail
-                    )
+                    if target_extra < 0 or draft_extra < 0:
+                        raise RuntimeError(f"Suspended KV cache too short for request {rid}")
+                    unreclaimed[rid] = (target_extra, draft_extra)
+                continue
+            if rid in reserved_ids:
+                # KVCM has retired the completed step. The next allocation can be narrower
+                # than the configured maximum, even when speculation is enabled.
+                pending = manager._inflight_draft_lens.get(rid)
+                reserved = (
+                    reserved + 1 + pending[0]
+                    if pending
+                    else manager._generation_kv_capacity_headroom
                 )
-            if group is None:
-                return candidates
-            # Finish local packing before advertising a count. Preserve unsigned request IDs.
-            rows = [
-                (r.py_request_id, r.py_prompt_len, r.py_num_compressed_tokens, length)
-                for r, _, _, length, _, _ in candidates
-            ]
-            plan = np.asarray(rows, dtype=np.uint64).view(np.int64).ravel() if rows else None
-        except Exception:
-            if group is not None:
-                group.tp_allgather_int64([-1], prefer_cpu=True)
-            raise
-
-        count = len(candidates)
-        if (group.tp_allgather_int64([count], prefer_cpu=True) != count).any():
-            raise RuntimeError("TP ranks disagree on eviction request count")
-        if plan is not None and (group.tp_allgather_int64(plan, prefer_cpu=True) != plan).any():
-            raise RuntimeError("TP ranks disagree on eviction requests or lengths")
+            target_extra, draft_extra = unreclaimed.get(rid, (0, 0)) if unreclaimed else (0, 0)
+            length = int(target_cache.capacity) - reserved - target_extra
+            if length < target_cache.history_length:
+                raise RuntimeError(
+                    f"Request {rid} KV length {length} is below finalized history {target_cache.history_length}"
+                )
+            if not self.should_evict(request, length):
+                continue
+            draft_tail = 0
+            if draft_cache is not None:
+                # Both caches retain the same confirmed positions, but reserve independently.
+                draft_tail = int(draft_cache.capacity) - draft_extra - length
+                if not 0 <= draft_tail <= draft._generation_kv_capacity_headroom:
+                    raise RuntimeError(
+                        f"Invalid draft KV reservation {draft_tail} for request {rid}"
+                    )
+            candidates.append(
+                EvictionRequest(request, target_cache, draft_cache, length, reserved, draft_tail)
+            )
         return candidates

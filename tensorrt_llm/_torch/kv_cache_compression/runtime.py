@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""KV compression admission and rank agreement."""
+"""Check KV compression compatibility and bind local cache resources."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from ..pyexecutor.connectors.registry import uses_connector
 from ..pyexecutor.resource_manager import KVCacheCompressionManager, ResourceManagerType
 
 
-def validate_connector(args, worker_cls, speculative_prefill_only: bool) -> None:
+def validate_connector(args, connector) -> None:
     """Only allow shortening when a connector cannot hold published decode pages."""
     config = args.kv_cache_compression_config
     extra = args.extra_resource_managers.get(ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
@@ -30,13 +30,12 @@ def validate_connector(args, worker_cls, speculative_prefill_only: bool) -> None
         config = observer
     if not getattr(config, "changes_physical_kv_length", extra is not None):
         return
-    connector = args.kv_connector_config
-    if uses_connector(connector, "mooncake-store"):
+    if uses_connector(args.kv_connector_config, "mooncake-store"):
         raise NotImplementedError("mooncake-store requires stable KV page indices")
-    if getattr(worker_cls, "capacity_only", None) is True:
+    if connector.capacity_only:
         return
     if (
-        (connector.context_only or speculative_prefill_only)
+        (connector.context_only or connector.speculative_prefill_only)
         and extra is None
         and config.algorithm == "triattention"
     ):
@@ -47,7 +46,11 @@ def validate_connector(args, worker_cls, speculative_prefill_only: bool) -> None
 def bind_compression_manager(manager, mapping, target, draft):
     """Publish history ownership only after all ranks have bound their local caches."""
 
-    if mapping.world_size == 1 or not isinstance(manager, KVCacheCompressionManager):
+    if (
+        mapping.world_size == 1
+        or not isinstance(manager, KVCacheCompressionManager)
+        or not (manager.config.changes_physical_kv_length or manager.cross_rank_stages)
+    ):
         manager.bind_kv_cache_managers(target, draft)
         return
 
@@ -74,25 +77,3 @@ def bind_compression_manager(manager, mapping, target, draft):
     del staged._defer_history
     vars(manager).update(vars(staged))
     manager._set_history_ownership(manager.config.changes_physical_kv_length)
-
-
-def missing_context_inputs(mapping, missing: set[int], sync_pp: bool) -> set[int]:
-    """Use the existing MPI or Gloo groups, including ranks with no missing inputs."""
-    for dim, enabled in (
-        ("tp", mapping.tp_size > 1 and mapping.tp_group_shares_requests),
-        ("pp", sync_pp),
-    ):
-        if not enabled:
-            continue
-        dist = Distributed.get(mapping)
-        if isinstance(dist, TorchDist):
-            group = dist.mapping.tp_group_pg if dim == "tp" else dist.mapping.pp_group_pg
-            peers = [None] * group.size()
-            torch.distributed.all_gather_object(peers, missing, group=group)
-        elif dim == "tp":
-            peers = dist.tp_allgather(missing, small_payload=True)
-        else:
-            peers = dist.pp_allgather(missing)
-        if any(peers):
-            missing = set().union(*peers)
-    return missing

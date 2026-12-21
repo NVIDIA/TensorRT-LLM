@@ -135,9 +135,7 @@ def _forward_step_executor(
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
-        _kv_connector_moves_kv=False,
         _on_context_chunk_end=None,
-        _requires_lockstep_updates=False,
         kv_cache_manager=Mock(),
     )
 
@@ -389,52 +387,29 @@ def test_context_chunk_end(case):
     else:
         executor._handle_errors.assert_not_called()
     if case in ("first", "last", "intermediate_pp"):
-        observer.assert_called_once_with(batch, [req])
+        observer.assert_called_once_with([req])
     else:
         observer.assert_not_called()
 
 
-@pytest.mark.parametrize("tp,pp,adp", [(1, 1, False), (2, 1, False), (1, 2, False), (2, 1, True)])
-def test_chunk_observer_failure(tp, pp, adp):
-    import weakref
-
-    outputs = weakref.WeakSet()
-
-    def forward(*args, **kwargs):
-        result = torch.empty(1)
-        outputs.add(result)
-        return result
-
-    def fail(*args):
-        raise RuntimeError("observer failed")
-
-    mapping = Mapping(world_size=tp * pp, tp_size=tp, pp_size=pp, enable_attention_dp=adp)
-    ex = _forward_step_executor(Mock(route_capture=None, mapping=mapping, forward=forward))
-    ex._on_context_chunk_end = fail
-    if adp:
-        ex.enable_attention_dp = True
-        ex.kv_connector_manager = types.SimpleNamespace(capacity_only=True)
+def test_chunk_observer_runs_after_forward_handoff_and_before_position_changes():
+    ex = _forward_step_executor(Mock(route_capture=None))
     batch = ScheduledRequests()
-    req = types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
-    batch.context_requests_last_chunk = [req]
-    ex.previous_batch = None
-    ex.active_requests = [req, object()]
-    if tp * pp > 1 and not adp:
-        with pytest.raises(RuntimeError, match="observer failed"):
-            _run_forward_step(ex, batch)
-        assert ex._requires_lockstep_updates
-        ex._handle_errors.assert_not_called()
-    else:
-        enabled = gc.isenabled()
-        gc.disable()
-        try:
-            assert _run_forward_step(ex, batch) is None
-            assert not outputs
-        finally:
-            if enabled:
-                gc.enable()
-        ex._handle_errors.assert_called_once_with("observer failed", requests=[req])
-    ex._kv_connector_wait_for_save.assert_called_once()
+    req = types.SimpleNamespace(is_dummy=False, context_current_position=0, context_chunk_size=4)
+    batch.context_requests_chunking = [req]
+    observed = []
+
+    def observe(requests):
+        ex._kv_connector_wait_for_save.assert_called_once()
+        ex._stream_ordering_events[1].record.assert_called_once_with(ex.execution_stream)
+        observed.append(requests[0].context_current_position)
+        raise ValueError("observer")
+
+    ex._on_context_chunk_end = observe
+    with pytest.raises(ValueError, match="observer"):
+        _run_forward_step(ex, batch)
+    assert observed == [0]
+    ex._handle_errors.assert_not_called()
 
 
 def test_forward_step_keeps_draft_len_when_forward_fails():
@@ -7553,11 +7528,8 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
 
     assert events == ["target_update", "cancel", "responses", "other_updates"]
     executor.kv_cache_manager.update_resources.assert_called_once_with(batch, metadata, 2.0)
-    expected = {"skip_kv_cache_manager": True}
-    if loop == "pp":
-        expected["skip_kv_cache_compression"] = False
     executor.resource_manager.update_resources.assert_called_once_with(
-        batch, metadata, 2.0, **expected
+        batch, metadata, 2.0, skip_kv_cache_manager=True
     )
 
 

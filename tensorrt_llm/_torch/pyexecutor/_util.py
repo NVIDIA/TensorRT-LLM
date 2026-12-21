@@ -4879,6 +4879,13 @@ class KvCacheCreator:
         other managers are built per build, as the estimation one is shut down.
         """
         config = self._llm_args.kv_cache_compression_config
+        connector = getattr(self, "_kv_connector_manager", None)
+        if connector is not None and (
+                config is not None
+                or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+                in self._llm_args.extra_resource_managers):
+            from ..kv_cache_compression.runtime import validate_connector
+            validate_connector(self._llm_args, connector)
         model = getattr(self._model_engine, "model", None)
         model_codec = (runtime_hooks_of(model).cold_page_codec
                        if config is None else None)
@@ -5220,7 +5227,10 @@ class KvCacheCreator:
                              ResourceManagerType.CROSS_KV_CACHE_MANAGER):
             monitor_providers.unregister_providers_of(
                 resources.get(manager_type))
-        ResourceManager.detach_compression_manager(resources)
+        compression_manager = resources.pop(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
+        if compression_manager is not None:
+            compression_manager.shutdown()
         kv_cache_manager = resources.pop(ResourceManagerType.KV_CACHE_MANAGER,
                                          None)
         if kv_cache_manager is not None:

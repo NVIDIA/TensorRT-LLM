@@ -21,7 +21,6 @@ from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
     EvictionCapabilities,
     TokenEvictionManager,
 )
-from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.mapping import Mapping
 
@@ -102,91 +101,60 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("tp,pp,adp", [(2, 1, False), (1, 3, False), (2, 2, False), (2, 2, True)])
-def test_observation_retry_and_rank_agreement(tp, pp, adp):
-    class Observer(_Positions):
-        uses_context_for_eviction = True
-
+def test_local_selection_needs_no_rank_agreement():
+    class LocalPolicy(_Positions):
         def on_context_chunk_end(self, requests):
-            return [7] if not requests[0].is_last_context_chunk else None
+            self.seen = {r.py_request_id for r in requests}
 
-        def on_context_step_end(self, requests):
-            self.completed = requests
-
-        def on_generation_step_end(self, batch):
-            self.selected = self.collect_eviction_requests(batch.generation_requests)
+        def should_evict(self, request, source_length):
+            return request.py_request_id in self.seen and source_length > 4
 
     cache = make_fake_v2()
-    cache.mapping = Mapping(world_size=tp * pp, tp_size=tp, pp_size=pp, enable_attention_dp=adp)
-    requests = [
-        make_request(i, is_first_context_chunk=True, is_last_context_chunk=False, is_finished=False)
-        for i in range(7, 14)
-    ]
+    cache.mapping = Mapping(world_size=4, tp_size=2, pp_size=2)
     cache.kv_cache_map = {
-        i: SimpleNamespace(is_active=True, capacity=8, history_length=0) for i in (7, 8, 9)
+        i: SimpleNamespace(is_active=True, capacity=8, history_length=0) for i in (7, 8)
     }
-    policy = Observer(SimpleNamespace(changes_physical_kv_length=True))
+    policy = LocalPolicy(SimpleNamespace(changes_physical_kv_length=False))
     policy.bind_kv_cache_managers(cache)
-    observe = policy.context_chunk_callback
-    first = ScheduledRequests()
-    first.context_requests_chunking = requests
-    policy.prepare_resources(first)
-    observe(first, requests)
-    for req in requests:
-        req.is_first_context_chunk, req.is_last_context_chunk = False, True
-    vetoed = ScheduledRequests()
-    vetoed.context_requests_last_chunk = requests
-    policy.prepare_resources(vetoed)
-    observe(vetoed, None)
-    batch = ScheduledRequests()
-    batch.context_requests_last_chunk = requests
-    batch.generation_requests = requests[:3]
-    policy.prepare_resources(batch)
-    observe(batch, requests[:-1])
-    released, replayed, finished, skipped = requests[3:]
-    policy.free_resources(released)
-    finished.is_finished = True
-    replayed.is_first_context_chunk = True
-    replay = ScheduledRequests()
-    replay.context_requests_last_chunk = [replayed]
-    policy.prepare_resources(replay)
-    observe(replay, [replayed])
-    with mock.patch.object(Distributed, "get") as group:
-        comm = group.return_value
-        comm.tp_allgather.side_effect = lambda ids, **kw: [ids, {8}]
-        remote = {8} if adp or tp == 1 else set()
-        comm.pp_allgather.side_effect = lambda ids: [ids, remote] + [set()] * (pp - 2)
-        comm.tp_allgather_int64.side_effect = lambda rows, **kw: np.stack([rows, rows])
-        policy.update_resources(batch)
-        assert comm.tp_allgather.call_count == int(tp > 1 and not adp)
-        assert comm.pp_allgather.call_count == int(pp > 1)
-        assert policy.completed == [requests[2]]
-        assert [r.request for r in policy.selected] == [requests[2]]
-        assert policy._missing_context_ids == {7, skipped.py_request_id}
-        policy.update_resources(replay)
-        assert policy.completed == [replayed]
+    requests = [make_request(7), make_request(8)]
+    with mock.patch.object(Distributed, "get", side_effect=AssertionError("unexpected collective")):
+        policy.on_context_chunk_end(requests[1:])
+        assert [r.request for r in policy.collect_eviction_requests(requests)] == requests[1:]
 
 
 @pytest.mark.cpu_only
-def test_shared_scoring_requires_identical_requests():
-    policy = make_triattention(
-        mapping=Mapping(world_size=2, tp_size=2), eviction_mode="union", budget=4, beta=4
-    )
-    cache = policy.kv_cache_manager
-    cache.kv_cache_map[7] = SimpleNamespace(is_active=True, capacity=10, history_length=2)
-    with mock.patch.object(Distributed, "get") as group:
+@pytest.mark.parametrize("failure", ["upload", "score", "peer"])
+def test_triattention_checks_readiness_only_before_shared_scoring(failure):
+    from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+
+    from .conftest import mocked_eviction_internals
+
+    policy = make_triattention(mapping=Mapping(world_size=2, tp_size=2), budget=4, beta=4)
+    cache = SimpleNamespace(is_active=True, capacity=6, history_length=2)
+    policy.kv_cache_manager.kv_cache_map[7] = cache
+    request = make_request(7, py_prompt_len=2)
+    with (
+        mock.patch.object(Distributed, "get") as group,
+        mock.patch.object(triattention, "allgather") as gather,
+        mocked_eviction_internals(policy) as upload,
+    ):
+        policy.evict([request])
+        group.assert_not_called()
+        cache.capacity = 10
         vote = group.return_value.tp_allgather_int64
-        vote.return_value = np.array([[0], [1]])
-        with pytest.raises(RuntimeError, match="count"):
-            policy.collect_eviction_requests([])
-        vote.side_effect = [np.array([[1], [1]]), np.array([[7, 2, 0, 10], [8, 2, 0, 10]])]
-        with pytest.raises(RuntimeError, match="lengths"):
-            policy.collect_eviction_requests([make_request(7, py_prompt_len=2)])
-        cache.kv_cache_map[7].history_length = 11
-        vote.side_effect = None
-        with pytest.raises(RuntimeError, match="history"):
-            policy.collect_eviction_requests([make_request(7)])
-        vote.assert_called_with([-1], prefer_cpu=True)
+        vote.return_value = np.array([[1, 7, 2, 10, 0], [1, 8, 2, 10, 0]])
+        if failure == "upload":
+            upload.side_effect = RuntimeError("upload")
+        if failure == "score":
+            policy._score_requests.side_effect = RuntimeError("score")
+        with pytest.raises(RuntimeError, match="TP ranks" if failure == "peer" else failure):
+            policy.evict([request])
+        vote.assert_called_once()
+        assert vote.call_args.kwargs["prefer_cpu"]
+        expected = [1, 7, 2, 10, 0] if failure == "peer" else [-1] * 5
+        np.testing.assert_array_equal(vote.call_args.args[0], expected)
+        gather.assert_not_called()
+        policy.compaction.compact.assert_not_called()
 
 
 @pytest.mark.cpu_only

@@ -1666,12 +1666,6 @@ def _create_py_executor(
             spec_config, worker_cls, scheduler_cls, cache_transceiver_config,
             v2_selection)
 
-        if (llm_args.kv_cache_compression_config is not None
-                or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
-                in llm_args.extra_resource_managers):
-            from ..kv_cache_compression.runtime import validate_connector
-            validate_connector(llm_args, worker_cls, speculative_prefill_only)
-
         try:
             rank = tensorrt_llm.mpi_rank()
             # Some connector API implementations may need to establish out-of-band communication between the scheduler and workers.

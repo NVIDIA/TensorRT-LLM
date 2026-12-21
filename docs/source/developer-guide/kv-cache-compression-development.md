@@ -126,7 +126,7 @@ request initialization
   -> prepare method state
 
 prefill / chunked prefill
-  -> observe each local chunk on the execution stream
+  -> observe each completed local chunk before positions advance
   -> final context chunk completes
   -> optional context-final compression
 
@@ -153,13 +153,14 @@ points. Algorithms override only the hooks they need.
 | `on_generation_step_end(scheduled_batch)` | After each scheduled forward iteration and KV-cache update | Compress the updated KV state before the next iteration, when needed |
 | `on_request_finish(request)` | When a request completes or aborts | Release request-local compression state |
 
-All six hooks default to no-op. For example, an algorithm that can derive all
-round inputs at generation end does not need a generation-begin snapshot.
+The chunk hook is optional. PyExecutor calls it after the caller stream joins a successful
+forward and before the next scheduling pass. An intermediate pipeline stage can complete
+without local logits. Warmup, dummy rows and cancelled forwards do not produce observations.
 
-`on_context_chunk_end` runs before positions advance. Return IDs with missing inputs.
-Final-context hooks and policies with `uses_context_for_eviction = True` skip those IDs
-until replay or release. Consumers agree on exclusions across shared TP ranks and,
-when shortening KV, across PP stages. Standalone observers stay local.
+Use this hook only to read inputs. Handle missing observations in the method.
+Track coverage by request and position if the algorithm requires a complete prompt.
+A replay can repeat a position. Clear request state on release. Unexpected hook
+exceptions propagate to the execution loop like other resource callback failures.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
@@ -170,8 +171,10 @@ uses; the framework handles registration and callback wiring.
 ### Token eviction
 
 Declare verified layouts and deployments in `EvictionCapabilities` and list supported speculative modes.
-Register the same manager and `cross_rank_stages` on all participating ranks.
-Enter collectives in the same order even when a rank has no candidates.
+Declare shared inputs and scores in `cross_rank_stages`. Each method owns its communication.
+Participants must process the same requests and enter collectives in the same order.
+A method that shortens KV based on local observations must agree on those decisions
+across ranks that share the request. Independent attention-DP workers can handle different requests.
 
 After KV writes, call `collect_eviction_requests` with next-step reservations.
 The policy decides when to evict in `should_evict`. On the ordered stream, call
@@ -180,7 +183,9 @@ history and call `update_cache_lengths` before releasing pages.
 
 TriAttention uses dense KV and preserves sliding windows. PP needs per-layer decisions.
 Replicated KV heads require union scoring. MLA compaction is unimplemented.
-Connectors that track only appended pages cannot safely follow shrinking and regrowth.
+KVCC checks the resolved connector role before cache allocation. Connectors that track
+only appended pages cannot safely follow shrinking and regrowth. This release excludes
+Mooncake Store with methods that shorten KV, including capacity-only roles.
 
 ## Storage-bound methods
 

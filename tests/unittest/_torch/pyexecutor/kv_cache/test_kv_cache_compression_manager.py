@@ -156,7 +156,7 @@ class TestBaseABC:
         m = KVCacheCompressionManager(_compression_config())
         m.bind_kv_cache_managers(fake_kv_cache_manager)
         assert m.on_request_init(MagicMock()) is None
-        assert m.on_context_chunk_end([MagicMock()]) is None
+        assert m.on_context_chunk_end is None
         assert m.on_context_step_end([MagicMock()]) is None
         assert m.on_generation_step_begin(MagicMock()) is None
         assert m.on_generation_step_end(MagicMock()) is None
@@ -294,6 +294,21 @@ class TestResourceManagerAPI:
         rec.clear()
         m.update_resources(_batch(generation=[req]))
         assert rec == ["s:on_generation_step_end"]
+
+    def test_retry_observes_only_the_executed_chunk(self, fake_kv_cache_manager):
+        class Observer(_MockCompressionManager):
+            def on_context_chunk_end(self, requests):
+                self._record("observed")
+
+        events = []
+        manager = Observer(fake_kv_cache_manager, events)
+        request = _req(7, first_chunk=False)
+        manager.prepare_resources(_batch(context=[request]))  # Veto before forward.
+        retry = _batch(context=[request], last_chunk=[request])
+        manager.prepare_resources(retry)
+        manager.on_context_chunk_end(retry.context_requests)
+        manager.update_resources(retry)
+        assert events == ["m:observed", "m:on_context_step_end[1]", "m:on_generation_step_end"]
 
     def test_step_end_fires_once_per_iteration(self, fake_kv_cache_manager):
         rec = []
@@ -433,9 +448,9 @@ class TestKvCacheCreatorLifecycle:
         assert resources[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] is expected_manager
         expected_manager.bind_kv_cache_managers.assert_not_called()
 
-    def test_profile_teardown_unbinds_compression_manager(self) -> None:
+    def test_teardown_pops_and_shuts_down_compression_manager(self) -> None:
         creator = _new_cache_creator()
-        compression_manager = MagicMock(spec=KVCacheCompressionManager)
+        compression_manager = MagicMock()
         resources = {
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: compression_manager,
             ResourceManagerType.KV_CACHE_MANAGER: MagicMock(),
@@ -444,8 +459,7 @@ class TestKvCacheCreatorLifecycle:
 
         creator.teardown_managers(resources)
 
-        compression_manager.unbind_kv_cache_managers.assert_called_once_with()
-        compression_manager.shutdown.assert_not_called()
+        compression_manager.shutdown.assert_called_once_with()
         assert ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER not in resources
 
 
@@ -454,24 +468,45 @@ def test_kvcc_connector_admission():
     from tensorrt_llm._torch.pyexecutor.connectors.registry import CONNECTOR_REGISTRY
 
     config = _PhysicalLengthChangingConfig(algorithm="triattention")
-    connector = SimpleNamespace(connector_module="custom", context_only=False)
+    connector = SimpleNamespace(
+        capacity_only=False, context_only=False, speculative_prefill_only=False
+    )
     args = SimpleNamespace(
         kv_cache_compression_config=config,
         extra_resource_managers={},
-        kv_connector_config=connector,
+        kv_connector_config=SimpleNamespace(connector_module="custom"),
     )
+    creator = _new_cache_creator()
+    creator._kv_connector_manager = connector
+    creator._llm_args = args
     with pytest.raises(NotImplementedError, match="published"):
-        validate_connector(args, object, False)
-    validate_connector(args, object, True)
-    validate_connector(args, SimpleNamespace(capacity_only=True), False)
-    connector.connector_module = CONNECTOR_REGISTRY["mooncake-store"]["connector_module"]
+        creator._create_kv_cache_compression_manager(SimpleNamespace())
+    connector.speculative_prefill_only = True
+    validate_connector(args, connector)
+    connector.speculative_prefill_only = False
+    connector.capacity_only = True
+    validate_connector(args, connector)
+    args.kv_connector_config.connector_module = CONNECTOR_REGISTRY["mooncake-store"][
+        "connector_module"
+    ]
     with pytest.raises(NotImplementedError, match="mooncake"):
-        validate_connector(args, object, True)
+        validate_connector(args, connector)
     args.kv_cache_compression_config = SimpleNamespace(algorithm="quantization_for_cold_page")
     args.extra_resource_managers[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
         KVCacheCompressionManager(_compression_config())
     )
-    validate_connector(args, object, False)
+    validate_connector(args, connector)
+
+
+def test_local_observer_binds_without_communication(fake_kv_cache_manager):
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
+
+    manager = KVCacheCompressionManager(_compression_config())
+    with patch.object(util_mod.Distributed, "get", side_effect=AssertionError("unexpected vote")):
+        bind_compression_manager(
+            manager, SimpleNamespace(world_size=2), fake_kv_cache_manager, None
+        )
+    assert manager.kv_cache_manager is fake_kv_cache_manager
 
 
 @pytest.mark.parametrize("failure", [None, "local", "peer"])
