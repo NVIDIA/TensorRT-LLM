@@ -3410,23 +3410,35 @@ def test_kda_mixer_validates_conv_width_and_gates_optimized_decode(monkeypatch):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("manager_cls", [Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager])
 @pytest.mark.parametrize(
-    "with_bias,explicit_mtp,worker_sm",
-    [(False, None, 100), (True, None, 100), (True, True, 100), (False, None, 120)],
+    "with_bias,explicit_mtp,worker_sm,ring,expected",
+    [
+        (False, None, 100, "0", GDNMtpReplayState),
+        (False, True, 100, "1", GDNFlashInferRingReplayState),
+        (True, None, 100, "0", GDNCachedReplayState),
+        (True, True, 100, "0", GDNCachedReplayState),
+        (False, None, 120, "0", GDNCachedReplayState),
+        (False, None, 120, "1", GDNCachedReplayState),
+        (False, None, 80, "1", GDNCachedReplayState),
+    ],
 )
-def test_gdn_manager_mtp_replay_requires_bias_free_conv_and_supported_worker(
-    monkeypatch, manager_cls, with_bias, explicit_mtp, worker_sm
+def test_gdn_replay_sizing_and_allocation_agree(
+    monkeypatch, manager_cls, with_bias, explicit_mtp, worker_sm, ring, expected
 ):
     from tensorrt_llm._torch import cute_dsl_utils
+    from tensorrt_llm._torch.modules.fla import _device, _flashinfer_compat
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cm
-    from tensorrt_llm._torch.modules.fla import flashinfer_cached_replay
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
-    monkeypatch.setattr(fla_cm, "get_sm_version", lambda: 100)
-    monkeypatch.setattr(fla_cm, "get_current_sm_version", lambda: worker_sm)
-    monkeypatch.setattr(fla_cm, "is_gdn_cute_target_compatible", lambda sm: True)
-    monkeypatch.setattr(fla_cm, "is_gdn_replay_enabled", lambda: True)
-    monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "1" if worker_sm == 120 else "0")
-    monkeypatch.setattr(flashinfer_cached_replay, "get_current_sm_version", lambda: worker_sm)
+    monkeypatch.setattr(
+        _device, "current", lambda device=None: _device.RecurrentDevice(worker_sm, 100)
+    )
+    monkeypatch.setattr(
+        _flashinfer_compat,
+        "_ring_replay_compat",
+        _flashinfer_compat.FlashInferRingReplayCompat(available=True),
+    )
+    monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "1")
+    monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", ring)
     monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
     monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", lambda self, **kwargs: None)
 
@@ -3444,12 +3456,8 @@ def test_gdn_manager_mtp_replay_requires_bias_free_conv_and_supported_worker(
 
     model = _Model(layer)
     spec_config = SimpleNamespace(decoding_type="MTP", tokens_per_gen_step=4)
-    manager = manager_cls(
-        model=model,
-        spec_config=spec_config,
-        use_replay_state_update=True,
-        gdn_mtp_replay=explicit_mtp,
-    )
+    options = dict(model=model, spec_config=spec_config, gdn_mtp_replay=explicit_mtp)
+    manager = manager_cls(**options)
     manager.spec_config = spec_config
     manager.local_num_mamba_layers = 2
     manager._global_n_groups = 4
@@ -3468,14 +3476,32 @@ def test_gdn_manager_mtp_replay_requires_bias_free_conv_and_supported_worker(
 
     state = manager._initialize_spec_state()
     manager._speculative_state = state
-    assert (manager._gdn_mtp_layer_unsupported_reason is not None) is with_bias
-    if with_bias or worker_sm == 120:
-        assert isinstance(state, GDNCachedReplayState)
-        assert manager.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
-    else:
-        assert manager.gdn_mtp_replay is True
-        assert isinstance(state, GDNMtpReplayState)
-        assert manager.gdn_verify_mode is GDNVerifyMode.MTP_REPLAY
+    assert isinstance(state, expected)
+    assert manager.gdn_verify_mode is expected.verify_mode
+
+    source = SimpleNamespace(
+        num_heads=16,
+        n_groups=4,
+        head_dim=128,
+        state_size=128,
+        conv_kernel=4,
+        dtype=torch.bfloat16,
+        mamba_ssm_cache_dtype=torch.bfloat16,
+    )
+    monkeypatch.setattr(
+        fla_cm, "_get_local_mamba_cache_layout", lambda *args, **kwargs: (source, 2, 0)
+    )
+    layout = manager._state_layout
+    declared = sum(
+        dtype.itemsize * math.prod(shape)
+        for layer in layout.mamba_pp_layers
+        for dtype, shape in state.replay_layout(layout, layer).values()
+    )
+    for shared in (True, False):
+        estimate = fla_cm.estimate_gdn_replay_bytes_per_slot(
+            None, layout.mapping, shares_state_slot=shared, **options
+        )
+        assert estimate == (declared if shared == state.replay_shares_state_slot else 0)
 
 
 @pytest.mark.cpu_only
@@ -3632,6 +3658,7 @@ def test_kda_sizing_resolves_model_draft_records_and_gates_geometry(monkeypatch)
 @pytest.mark.cpu_only
 def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
     from tensorrt_llm._torch import cute_dsl_utils
+    from tensorrt_llm._torch.modules.fla import _device
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cm
 
     source = SimpleNamespace(
@@ -3644,7 +3671,7 @@ def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
         mamba_ssm_cache_dtype=torch.bfloat16,
         mamba_ssm_stochastic_rounding=False,
     )
-    monkeypatch.setattr(fla_cm, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(_device, "current", lambda device=None: _device.RecurrentDevice(100, 100))
     monkeypatch.setattr(fla_cm, "is_gdn_flashinfer_replay_enabled", lambda: False)
     monkeypatch.setattr(
         fla_cm,
@@ -3663,8 +3690,7 @@ def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
     assert auto_bytes > 0
     # An SM120 worker retains the cached replay layout even when device zero supports MTP.
     monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
-    monkeypatch.setattr(fla_cm, "is_gdn_cute_target_compatible", lambda sm: True)
-    monkeypatch.setattr(fla_cm, "get_current_sm_version", lambda: 120)
+    monkeypatch.setattr(_device, "current", lambda device=None: _device.RecurrentDevice(120, 100))
     assert (
         fla_cm.estimate_gdn_replay_bytes_per_slot(
             model_config,

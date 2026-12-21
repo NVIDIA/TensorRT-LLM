@@ -8,9 +8,9 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm._torch.modules.fla.op import exp
 from tensorrt_llm._torch.modules.fla.utils import input_guard
-from tensorrt_llm._utils import get_sm_version
 
 _SMALL_GRID_HEAD_TILES = 512
 _BV16_MAX_HEAD_TILES = 64
@@ -904,6 +904,7 @@ def fused_recurrent_gated_delta_rule_cached_replay_update(
         H, HV, head_tiles
     )
     use_small_grid_mapping = use_fine_grained_mapping and head_tiles <= _SMALL_GRID_HEAD_TILES
+    launch_with_pdl = launch_with_pdl and _device.current(q.device).supports_pdl
     if block_v is None:
         block_v = _default_cached_replay_block_v(use_fine_grained_mapping, head_tiles, V)
     if num_warps is None:
@@ -944,9 +945,6 @@ def fused_recurrent_gated_delta_rule_cached_replay_update(
     else:
         A_log = q
         dt_bias = q
-
-    if launch_with_pdl and get_sm_version() < 90:
-        launch_with_pdl = False
 
     s_h0_0, s_h0_1, s_h0_2, s_h0_3 = ssm_states.stride()
     assert s_h0_3 == 1 and s_h0_2 == K and s_h0_1 == V * K

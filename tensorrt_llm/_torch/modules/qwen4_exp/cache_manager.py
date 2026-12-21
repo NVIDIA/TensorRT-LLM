@@ -30,7 +30,7 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNIntermediateState,
     GDNReplayManagerMixin,
     GDNReplayState,
-    _scan_gdn_mtp_layers,
+    _resolve_gdn_mtp_request,
     create_gdn_state,
     estimate_gdn_replay_bytes_per_slot,
     uses_gdn_fused_verify,
@@ -277,10 +277,9 @@ class Qwen4ExpHybridCacheManager(
         pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
-        has_gdn_layer, layer_unsupported_reason = _scan_gdn_mtp_layers(model)
-        if gdn_mtp_replay is None:
-            gdn_mtp_replay = has_gdn_layer and layer_unsupported_reason is None
-        self._gdn_mtp_layer_unsupported_reason = layer_unsupported_reason
+        self.gdn_mtp_replay, self._gdn_mtp_layer_unsupported_reason = _resolve_gdn_mtp_request(
+            model, gdn_mtp_replay
+        )
         self._gdn_stacked_pools_cache = None
         if model_config is not None:
             if pretrained_config is None:
@@ -297,7 +296,6 @@ class Qwen4ExpHybridCacheManager(
             inforward_snapshot_min_main = 0
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
-        self.gdn_mtp_replay = gdn_mtp_replay
         # A disaggregated context server never decodes and keeps no replay history.
         self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None

@@ -24,9 +24,9 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm._torch.modules.mamba import PAD_SLOT_ID
-from tensorrt_llm._utils import get_sm_version
 
 
 def _get_kernel_width(weight: torch.Tensor) -> int:
@@ -1027,8 +1027,7 @@ def causal_conv1d_update(
         raise ValueError(
             "Saving snapshots with conv_state_indices requires intermediate_state_indices"
         )
-    # PDL needs sm >= 90.
-    if get_sm_version() < 90:
+    if (launch_dependent_kernels or launch_with_pdl_wait) and not _device.current().supports_pdl:
         launch_dependent_kernels = False
         launch_with_pdl_wait = False
 

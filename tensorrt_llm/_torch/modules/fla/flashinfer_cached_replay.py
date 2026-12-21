@@ -23,25 +23,16 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
     FLASHINFER_REPLAY_RING_SIZE as FLASHINFER_REPLAY_RING_SIZE,
 )
-from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
-    get_current_sm_version,
-    get_ring_replay_compat,
-    is_gdn_cute_target_compatible,
-)
-from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
+from tensorrt_llm._torch.modules.fla._flashinfer_compat import get_ring_replay_compat
 
 
 def is_flashinfer_cached_replay_available() -> bool:
     """Whether the worker can run the FlashInfer ring replay kernel."""
-    sm_version = get_current_sm_version()
-    return (
-        is_flashinfer_gdn_decode_supported_arch(sm_version)
-        and is_gdn_cute_target_compatible(sm_version)
-        and get_ring_replay_compat().available
-    )
+    return _device.current().supports_flashinfer_decode and get_ring_replay_compat().available
 
 
 def _align16(t: torch.Tensor) -> torch.Tensor:

@@ -23,21 +23,22 @@ from typing import Optional
 import pytest
 import torch
 
-from tensorrt_llm._torch.modules.fla import _flashinfer_compat as fi_compat
 from tensorrt_llm._torch.modules.fla import (
+    _device,
     flashinfer_cached_replay,
     flashinfer_chunk,
     fused_recurrent,
     fused_sigmoid_gating_recurrent,
     gdn_dispatch,
 )
+from tensorrt_llm._torch.modules.fla import _flashinfer_compat as fi_compat
 from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_chunk_fn
 from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch, is_sm_100f
 
 
 def _reset_compat_caches() -> None:
-    fi_compat._sm_version_for_device.cache_clear()
-    fi_compat.is_gdn_cute_target_compatible.cache_clear()
+    _device._for_index.cache_clear()
+    _device._cute_dsl_arch.cache_clear()
     fi_compat.get_flashinfer_module.cache_clear()
     fi_compat._get_flashinfer_gdn_prefill_module.cache_clear()
     fi_compat.get_sm100_prefill_direct_launcher.cache_clear()
@@ -52,6 +53,11 @@ def _clean_compat_caches():
     _reset_compat_caches()
     yield
     _reset_compat_caches()
+
+
+def _mock_device(monkeypatch: pytest.MonkeyPatch, sm: int) -> None:
+    worker = _device.RecurrentDevice(sm, sm)
+    monkeypatch.setattr(_device, "current", lambda device=None: worker)
 
 
 def _make_dispatch(**overrides) -> gdn_dispatch.GDNKernelDispatch:
@@ -72,13 +78,7 @@ def _make_dispatch(**overrides) -> gdn_dispatch.GDNKernelDispatch:
 @pytest.mark.cpu_only
 def test_gdn_dispatch_single_point_env_resolution_and_gate_convention(monkeypatch):
     """All 7 GDN env vars resolve once at init and expose explicit prefill_g_is_linear."""
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: False)
+    _mock_device(monkeypatch, 90)
     monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda *_args, **_kw: True)
     monkeypatch.setattr(
         gdn_dispatch,
@@ -169,7 +169,7 @@ def test_compat_missing_prefill_direct_launcher_falls_back_to_public(monkeypatch
         raise ImportError(name)
 
     monkeypatch.setattr(fi_compat, "importlib", SimpleNamespace(import_module=fake_import))
-    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda *_args, **_kw: True)
+    _mock_device(monkeypatch, 100)
 
     assert fi_compat.get_sm100_prefill_direct_launcher() is None
     q = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
@@ -302,11 +302,7 @@ def test_compat_ring_replay_incompatibility_disables_ring_cleanly(monkeypatch, a
             )
         ),
     )
-    monkeypatch.setattr(
-        flashinfer_cached_replay,
-        "is_flashinfer_gdn_decode_supported_arch",
-        lambda *_args, **_kw: True,
-    )
+    _mock_device(monkeypatch, 100)
     assert fi_compat.get_ring_replay_compat().available is False
     assert flashinfer_cached_replay.is_flashinfer_cached_replay_available() is False
 
@@ -315,9 +311,9 @@ def test_compat_ring_replay_incompatibility_disables_ring_cleanly(monkeypatch, a
 def test_gdn_dispatch_short_circuits_flashinfer_probes(monkeypatch):
     """Disabled, unsupported-arch, or non-128-head init skips FlashInfer module probes."""
     monkeypatch.setattr(
-        gdn_dispatch,
-        "is_flashinfer_prefill_available",
-        lambda *_args, **_kw: pytest.fail("prefill probe must short-circuit"),
+        fi_compat,
+        "get_flashinfer_module",
+        lambda: pytest.fail("prefill probe must short-circuit"),
     )
     monkeypatch.setattr(
         gdn_dispatch,
@@ -325,14 +321,14 @@ def test_gdn_dispatch_short_circuits_flashinfer_probes(monkeypatch):
         lambda: pytest.fail("decode probe must short-circuit"),
     )
 
-    monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda: 90)
+    _mock_device(monkeypatch, 90)
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
     d_disabled = _make_dispatch()
     assert d_disabled.use_flashinfer_prefill is False
     assert d_disabled.flashinfer_decode_eligible is False
 
-    monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda: 80)
+    _mock_device(monkeypatch, 80)
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
     d_arch = _make_dispatch()
@@ -340,7 +336,7 @@ def test_gdn_dispatch_short_circuits_flashinfer_probes(monkeypatch):
     assert d_arch.flashinfer_decode_eligible is False
 
     for sm in (90, 120):
-        monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda sm=sm: sm)
+        _mock_device(monkeypatch, sm)
         d_head64 = _make_dispatch(head_k_dim=64, head_v_dim=64, conv_dim_per_tp=1024)
         assert d_head64.prefill_chunk_fn is triton_chunk_fn
         assert not d_head64.prefill_g_is_linear
@@ -389,13 +385,8 @@ def test_gdn_dispatch_isolates_blackwell_kernel_imports(monkeypatch):
 @pytest.mark.cpu_only
 def test_gdn_dispatch_decode_direct_launch_guards_multitoken_batches(monkeypatch):
     """Multi-token or missing-cu_seqlens decode calls fall back to Triton instead of T=1 direct launch."""
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
+    _mock_device(monkeypatch, 100)
     monkeypatch.setattr(
         gdn_dispatch,
         "get_bf16_state_decode_compat",
@@ -476,15 +467,7 @@ def test_prefill_fallback_on_missing_api_plain_kernel_cuda_or_shape(monkeypatch,
     """Incompatible FlashInfer prefill module, plain binding, CUDA version, or K!=V selects Triton."""
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: False
-    )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
-    monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda *_args, **_kw: 100)
-    monkeypatch.setattr(fi_compat, "get_sm_version", lambda: 100)
+    _mock_device(monkeypatch, 100)
     monkeypatch.setattr(
         fi_compat, "_cuda_major_version", lambda: 12 if case == "cuda12_sm100" else 13
     )
@@ -528,13 +511,7 @@ def test_decode_fallback_when_compat_import_raises(monkeypatch, exc_cls):
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "0")
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
+    _mock_device(monkeypatch, 100)
 
     def fake_import(name: str, package: str | None = None):
         if name == "flashinfer.gdn_kernels.gdn_decode_bf16_state":
@@ -574,7 +551,7 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
         else:
             dst[idx] = src.to(dst.dtype)
 
-    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda *_args, **_kw: True)
+    _mock_device(monkeypatch, 100)
     monkeypatch.setattr(flashinfer_chunk, "get_sm100_prefill_direct_launcher", lambda: fake_direct)
     monkeypatch.setattr(
         flashinfer_chunk,
@@ -750,13 +727,8 @@ def test_fp16_activation_with_bf16_state_falls_back_to_triton(
     monkeypatch, input_dtype, output_dtype
 ):
     """FP16 activations or outputs with a BF16 state pool route to Triton instead of FlashInfer."""
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
+    _mock_device(monkeypatch, 100)
     monkeypatch.setattr(
         gdn_dispatch,
         "get_bf16_state_decode_compat",
@@ -838,11 +810,7 @@ def test_ring_replay_probe_is_readonly_until_strided_launch(monkeypatch):
             )
         ),
     )
-    monkeypatch.setattr(
-        flashinfer_cached_replay,
-        "is_flashinfer_gdn_decode_supported_arch",
-        lambda *_args, **_kw: True,
-    )
+    _mock_device(monkeypatch, 100)
 
     assert flashinfer_cached_replay.is_flashinfer_cached_replay_available() is True
     assert fake_mod._STRIDED_QKV is False
@@ -1192,13 +1160,13 @@ def test_flashinfer_on_mixed_devices_requires_native_worker_target(
     monkeypatch, first_sm, target, eligible
 ):
     """The SM100 worker needs its own binding and a native CuTe target."""
-    monkeypatch.setattr(fi_compat, "get_sm_version", lambda: first_sm)
+    monkeypatch.setattr(_device, "get_sm_version", lambda: first_sm)
     cuda = SimpleNamespace(
-        is_available=lambda: True,
+        is_initialized=lambda: True,
         current_device=lambda: 1,
         get_device_properties=lambda idx: SimpleNamespace(major=(first_sm // 10, 10)[idx], minor=0),
     )
-    monkeypatch.setattr(fi_compat, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(_device, "torch", SimpleNamespace(cuda=cuda))
     monkeypatch.setattr(fi_compat, "_cuda_major_version", lambda: 13)
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
@@ -1220,7 +1188,8 @@ def test_flashinfer_on_mixed_devices_requires_native_worker_target(
     monkeypatch.setattr(fi_compat, "importlib", SimpleNamespace(import_module=fake_import))
     fi_compat._bf16_state_decode_compat = fi_compat.FlashInferGdnDecodeCompat(available=True)
     fi_compat._ring_replay_compat = fi_compat.FlashInferRingReplayCompat(available=True)
-    assert fi_compat.get_current_sm_version() == 100
+    monkeypatch.setattr(_device, "importlib", SimpleNamespace(import_module=fake_import))
+    assert _device.current().sm == 100
     dispatch = _make_dispatch()
     assert dispatch.use_flashinfer_prefill is eligible
     assert dispatch.prefill_g_is_linear is eligible
@@ -1245,13 +1214,7 @@ def test_deterministic_mode_pins_plain_prefill_and_fp32_mixed_beta(monkeypatch):
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
+    _mock_device(monkeypatch, 100)
     monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda *_args, **_kw: True)
 
     dispatch = _make_dispatch()
@@ -1497,6 +1460,74 @@ def test_gdn_verify_rejects_branching_trees_before_state_work(monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.usefixtures("_clean_compat_caches")
+@pytest.mark.parametrize("first_sm,worker_sm,pdl", [(100, 80, False), (80, 90, True)])
+def test_cached_verify_launches_follow_worker(monkeypatch, first_sm, worker_sm, pdl):
+    """Both sides of the convolution-to-replay dependency must run on the worker."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm._torch.modules.fla import cached_replay, utils
+    from tensorrt_llm._torch.modules.mamba import causal_conv1d_triton
+
+    cuda = SimpleNamespace(
+        is_initialized=lambda: True,
+        current_device=lambda: 1,
+        get_device_properties=lambda i: SimpleNamespace(
+            major=(first_sm, worker_sm)[i] // 10, minor=0
+        ),
+    )
+    monkeypatch.setattr(_device, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(_device, "get_sm_version", lambda: first_sm)
+    monkeypatch.setattr(utils, "custom_device_ctx", nullcontext)
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
+    conv, replay = MagicMock(), MagicMock()
+    monkeypatch.setattr(causal_conv1d_triton, "_causal_conv1d_update_kernel", conv)
+    monkeypatch.setattr(cached_replay, "_cached_replay_kernel", replay)
+
+    # Prime device zero before dispatching on the second device.
+    assert _device.current(torch.device("cuda:0")).sm == first_sm
+    indices = torch.zeros(1, dtype=torch.int32)
+    history = SimpleNamespace(
+        old_x=torch.empty(1, 2, 16, 8, 128),
+        old_B=torch.empty(1, 2, 16, 4, 128),
+        old_dt=torch.empty(1, 2, 8, 16),
+        old_dA_cumsum=None,
+        cache_buf_idx=indices,
+        prev_num_accepted_tokens=indices,
+    )
+    _make_dispatch().verify(
+        verify_mode=gdn_dispatch.GDNVerifyMode.CACHED_REPLAY,
+        mixed_qkv=torch.empty(4, 2048),
+        a=torch.empty(4, 8),
+        b=torch.empty(4, 8),
+        conv_weight=torch.empty(2048, 4),
+        conv_bias=None,
+        conv_states=torch.empty(1, 2048, 3),
+        ssm_states=torch.empty(1, 8, 128, 128),
+        A_log=torch.empty(8),
+        dt_bias=torch.empty(8),
+        state_indices=indices,
+        num_decodes=1,
+        draft_token_num=4,
+        intermediate_conv_states=torch.empty(1, 4, 2048, 3),
+        intermediate_ssm_states=None,
+        intermediate_state_indices=indices,
+        replay_metadata=SimpleNamespace(replay_step_width=4, replay_history_size=16),
+        layer_cache=history,
+        pdl_wait=True,
+    )
+    producer = conv.__getitem__.return_value.call_args.kwargs
+    consumer = replay.__getitem__.return_value.call_args.kwargs
+    assert producer["LAUNCH_DEPENDENT_KERNELS"] is pdl
+    assert producer.get("WAIT_PRODUCER", False) is pdl
+    assert producer.get("launch_pdl", False) is pdl
+    assert consumer["LAUNCH_WITH_PDL"] is pdl
+    assert consumer["launch_pdl"] is pdl
+
+
+@pytest.mark.cpu_only
 def test_fused_recurrent_grid_x_and_physical_stride_validation(monkeypatch):
     """Fused recurrent maps N*HV to grid X (>65535 safe) and validates physical state strides."""
     launched: list[tuple[tuple[int, int, int], dict[str, object]]] = []
@@ -1613,6 +1644,27 @@ def test_gpu_fused_recurrent_shortened_step_and_strided_views():
             ref_out[b_idx, t_idx] = (state * (q_t * scale).unsqueeze(-1)).sum(dim=1)
             ref_inter[b_idx, t_idx] = state.transpose(-1, -2)
         h0_ref[slot] = state.transpose(-1, -2).to(h0_ref.dtype)
+
+    # K-strided input is legal for reads. A write must never disappear into a temporary.
+    state = torch.stack((h0_view, torch.zeros_like(h0_view)), dim=-1)[..., 0]
+    inputs = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state_source=state,
+        initial_state_indices=indices,
+        use_qk_l2norm_in_kernel=True,
+    )
+    read_out = fused_recurrent.fused_recurrent_gated_delta_rule_update(
+        **inputs, disable_state_update=True
+    )
+    torch.testing.assert_close(read_out.float(), ref_out, rtol=1e-2, atol=1e-2)
+    with pytest.raises(ValueError, match="packed inner"):
+        fused_recurrent.fused_recurrent_gated_delta_rule_update(**inputs)
+    assert torch.equal(state, h0_view)
 
     # A single padding element per step breaks the alignment of the vectorized stores.
     row_size = HV * V * K

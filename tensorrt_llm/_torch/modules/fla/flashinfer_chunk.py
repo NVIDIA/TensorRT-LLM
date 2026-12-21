@@ -43,8 +43,8 @@ from typing import Literal, Optional, Tuple, Union
 
 import torch
 
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
-    get_current_sm_version,
     get_flashinfer_module,
     get_sm100_prefill_direct_launcher,
 )
@@ -53,7 +53,6 @@ from tensorrt_llm._torch.modules.fla.fused_state_io import (
     gather_cast_vk_to_fp32_vk,
 )
 from tensorrt_llm._torch.modules.fla.l2norm import l2norm_fwd
-from tensorrt_llm._utils import is_sm_100f
 
 # Indexed pool I/O on the plain SM100/SM103 kernel (see the module docstring).
 # Escape hatch for A/B runs.
@@ -138,7 +137,7 @@ def chunk_gated_delta_rule_indexed_direct(
     if (
         not enabled
         or cu_seqlens.numel() - 1 > _INDEXED_STATE_IO_MAX_SEQS
-        or not is_sm_100f(get_current_sm_version(pool.device))
+        or not _device.current(pool.device).is_sm100
     ):
         return False
     launcher = get_sm100_prefill_direct_launcher()
@@ -283,7 +282,7 @@ def chunk_gated_delta_rule(
     # (``use_cp=False``) and a handful of sequences: the indexed variant pays
     # ~1 us per sequence.
     indexed_io_enabled = _INDEXED_STATE_IO if indexed_state_io is None else indexed_state_io
-    sm100f = is_sm_100f(get_current_sm_version(initial_state.device))
+    sm100f = _device.current(initial_state.device).is_sm100
     if (
         indexed_io_enabled
         and inplace_indexed_state_update

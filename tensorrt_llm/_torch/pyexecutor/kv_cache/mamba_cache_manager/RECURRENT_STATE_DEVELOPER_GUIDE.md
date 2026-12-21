@@ -566,6 +566,24 @@ Rules:
   verification buffers. Plain `State` views and unbound views raise `RuntimeError`, and whole-pool
   `SpeculativeState` tensors keep the layer axis at dimension 0.
 
+### GDN kernel dispatch and replay storage
+
+`modules/fla/_device.py` resolves the active CUDA worker and caches its capabilities by
+device index. CuTe kernels also need a compatible compiler target. The Triton convolution
+uses the active launch device. The replay scan runs on the query tensor's device.
+Both kernels require SM90 or later for programmatic dependent launch (PDL).
+
+Qwen3.5 and Qwen4Exp use `_resolve_gdn_replay_state()` for both the cache estimate and
+allocation. When replay is enabled, an eligible FlashInfer ring takes priority over
+MTP replay. Cached replay handles the remaining cases. The selected state determines
+the history layout, slot ownership and `GDNVerifyMode`. Keep that mode for the lifetime
+of the allocated buffers.
+
+`GDNKernelDispatch` uses the selected mode for verification. It also selects prefill
+and decode kernels at layer initialization. Keep FlashInfer binding and version checks
+in `modules/fla/_flashinfer_compat.py`. Select the prefill gate representation and
+state workspace with the kernel so the producer and consumer agree on their inputs.
+
 ## Disaggregation
 
 V2 disaggregated transfer reads recurrent-state metadata through manager declarations and the

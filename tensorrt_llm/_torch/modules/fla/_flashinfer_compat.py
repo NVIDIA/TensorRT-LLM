@@ -46,7 +46,7 @@ from typing import Any, Callable, Optional
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm.logger import logger
 
 FLASHINFER_REPLAY_RING_SIZE = 32
@@ -124,45 +124,16 @@ def _get_flashinfer_gdn_prefill_module() -> Optional[Any]:
         return None
 
 
-@functools.lru_cache(maxsize=None)
-def _sm_version_for_device(device_index: int) -> int:
-    """Return ``major * 10 + minor`` for the given CUDA device index."""
-    prop = torch.cuda.get_device_properties(device_index)
-    return prop.major * 10 + prop.minor
-
-
-def get_current_sm_version(device: Optional[torch.device] = None) -> int:
-    """Return the SM version of ``device`` or the active CUDA device."""
-    if device is not None and device.type == "cuda":
-        device_index = torch.cuda.current_device() if device.index is None else device.index
-        return _sm_version_for_device(device_index)
-    if torch.cuda.is_available():
-        return _sm_version_for_device(torch.cuda.current_device())
-    return get_sm_version()
-
-
-@functools.cache
-def is_gdn_cute_target_compatible(sm_version: int) -> bool:
-    """Require a native CuTe compiler target when the worker SM differs from device zero."""
-    if sm_version == get_sm_version():
-        return True
-    try:
-        dsl = importlib.import_module("cutlass.cutlass_dsl").CuTeDSL._get_dsl()
-        return dsl.envar.arch == f"sm_{sm_version}a"
-    except (ImportError, AttributeError, RuntimeError, ValueError):
-        return False
-
-
-def is_flashinfer_prefill_available(sm_version: Optional[int] = None) -> bool:
+def is_flashinfer_prefill_available(device: _device.RecurrentDevice | None = None) -> bool:
     """Return whether FlashInfer's plain GDN chunk-prefill entry can run on this GPU."""
+    device = device or _device.current()
+    if not device.supports_flashinfer_prefill:
+        return False
     fi_mod = get_flashinfer_module()
     if fi_mod is None or not callable(getattr(fi_mod, "chunk_gated_delta_rule", None)):
         return False
 
-    arch_sm = get_current_sm_version() if sm_version is None else sm_version
-    if not is_gdn_cute_target_compatible(arch_sm):
-        return False
-    arch_major = arch_sm // 10
+    arch_major = device.sm // 10
     if arch_major == 10:
         cuda_major = _cuda_major_version()
         if cuda_major is not None and cuda_major < 13:

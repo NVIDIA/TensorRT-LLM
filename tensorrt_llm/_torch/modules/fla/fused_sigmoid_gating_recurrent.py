@@ -9,12 +9,11 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
-    get_bf16_state_decode_compat, get_current_sm_version,
-    get_wide_vec_compiled_entry, is_gdn_cute_target_compatible,
+    get_bf16_state_decode_compat, get_wide_vec_compiled_entry,
     launch_wide_vec_compiled)
 from tensorrt_llm._torch.modules.fla.utils import custom_device_ctx
-from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
 
 # Env-var default resolved once at import for direct callers of
 # fused_sigmoid_gating_delta_rule_update. GDNKernelDispatch resolves its own
@@ -208,17 +207,12 @@ def _can_use_flashinfer_gdn_decode(
     """Check whether FlashInfer GDN bf16-state decode kernel can be used."""
     if _DISABLE_FLASHINFER_GDN:
         return False
-    if not get_bf16_state_decode_compat().available:
-        return False
-    # FlashInfer's GDN decode kernel is built for Hopper (SM90) and datacenter
-    # Blackwell (SM100/SM103) only; on consumer Blackwell (SM120) and other archs
-    # it aborts at launch -> fall back to the Triton fused-recurrent kernel.
-    device = initial_state_source.device if initial_state_source is not None else None
-    sm_version = get_current_sm_version(device)
-    if not (is_flashinfer_gdn_decode_supported_arch(sm_version)
-            and is_gdn_cute_target_compatible(sm_version)):
-        return False
     if initial_state_source is None:
+        return False
+    if not _device.current(
+            initial_state_source.device).supports_flashinfer_decode:
+        return False
+    if not get_bf16_state_decode_compat().available:
         return False
     if initial_state_source.dtype != torch.bfloat16:
         return False

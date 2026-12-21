@@ -54,6 +54,7 @@ from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.kimi_k3_cache_policy import KIMI_K3_FP8_KV_LAYERS_ENV
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec as ModelKVCacheLayerSpec
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNCachedReplayState,
     GDNFlashInferRingReplayState,
@@ -742,12 +743,12 @@ def test_per_manager_cache_cost_resolves_mtp_replay_from_model(
     """``_per_manager_cache_cost`` forwards ``model`` and each family resolves its own MTP
     replay mode from it during cost estimation."""
     import tensorrt_llm._torch.cute_dsl_utils as cute_dsl_utils
-    import tensorrt_llm._torch.modules.fla.cache_manager as gdn_cache_manager
     import tensorrt_llm._torch.modules.kimi_kda._kda_kernels as kda_kernels
     import tensorrt_llm._utils as trtllm_utils
 
     monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "1")
-    monkeypatch.setattr(gdn_cache_manager, "get_sm_version", lambda: 100)
+    monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "0")
+    monkeypatch.setattr(_device, "current", lambda device=None: _device.RecurrentDevice(100, 100))
     monkeypatch.setattr(trtllm_utils, "get_sm_version", lambda: 100)
     monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
     monkeypatch.setattr(kda_kernels, "is_kda_mtp_verify_available", lambda: True)
@@ -1129,7 +1130,7 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
         mamba_ssm_cache_dtype=torch.bfloat16,
     )
     monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "1")
-    monkeypatch.setattr("tensorrt_llm._torch.modules.fla.cache_manager.get_sm_version", lambda: 90)
+    monkeypatch.setattr(_device, "current", lambda device=None: _device.RecurrentDevice(90, 90))
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor._util.extract_mamba_kv_cache_params",
         lambda *args, **kwargs: mamba_params,
@@ -1189,10 +1190,10 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
     assert mgr_v2._requested_replay is None
     assert "speculative_state" not in captured_v2
     mgr_v2.spec_config = common_kwargs["spec_config"]
-    mgr_v2.ssm_state_dtype = torch.bfloat16
     mgr_v2.local_num_mamba_layers = 0
     mgr_v2._state_layout = SimpleNamespace(
         spec_config=mgr_v2.spec_config,
+        ssm_state_dtype=torch.bfloat16,
         mamba_pp_layers=(),
         n_groups_per_rank=1,
         ssm_state_shape=(4, 8, 8),
@@ -6728,7 +6729,7 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     return mgr
 
 
-def _ring_gate_manager(
+def _ring_gate_layout(
     *,
     draft_len=3,
     head_dim=128,
@@ -6740,13 +6741,11 @@ def _ring_gate_manager(
 ):
     return SimpleNamespace(
         spec_config=MTPDecodingConfig(max_draft_len=draft_len),
-        _state_layout=SimpleNamespace(
-            mamba_pp_layers=mamba_pp_layers,
-            ssm_state_shape=(4, head_dim, d_state) if mamba_pp_layers else (),
-            conv_state_dtype=conv_dtype,
-            ssm_state_dtype=ssm_dtype,
-            conv_state_layout=conv_state_layout,
-        ),
+        mamba_pp_layers=mamba_pp_layers,
+        ssm_state_shape=(4, head_dim, d_state) if mamba_pp_layers else (),
+        conv_state_dtype=conv_dtype,
+        ssm_state_dtype=ssm_dtype,
+        conv_state_layout=conv_state_layout,
     )
 
 
@@ -6794,7 +6793,7 @@ def test_gdn_flashinfer_ring_replay_gate(
     warning_log = MagicMock()
     monkeypatch.setattr("tensorrt_llm._torch.modules.fla.cache_manager.logger.warning", warning_log)
 
-    assert _use_flashinfer_ring_replay(_ring_gate_manager(**overrides), replay_enabled) is expected
+    assert _use_flashinfer_ring_replay(_ring_gate_layout(**overrides), replay_enabled) is expected
     assert warning_log.called is warns
 
 
@@ -6807,10 +6806,10 @@ def test_gdn_flashinfer_ring_replay_gate_force(monkeypatch, available):
         lambda: available,
     )
     if available:
-        assert _use_flashinfer_ring_replay(_ring_gate_manager(), True) is True
+        assert _use_flashinfer_ring_replay(_ring_gate_layout(), True) is True
     else:
         with pytest.raises(RuntimeError, match="force"):
-            _use_flashinfer_ring_replay(_ring_gate_manager(), True)
+            _use_flashinfer_ring_replay(_ring_gate_layout(), True)
 
 
 def test_gdn_flashinfer_ring_replay_gate_force_replay_disabled(monkeypatch):
@@ -6821,7 +6820,7 @@ def test_gdn_flashinfer_ring_replay_gate_force_replay_disabled(monkeypatch):
         lambda: True,
     )
     with pytest.raises(RuntimeError, match="requires GDN replay"):
-        _use_flashinfer_ring_replay(_ring_gate_manager(), False)
+        _use_flashinfer_ring_replay(_ring_gate_layout(), False)
 
 
 @skip_no_cuda
@@ -7895,16 +7894,13 @@ def test_v2_replay_estimate_reserves_the_declared_fixed_pool(monkeypatch, manage
         provider_cls = Mamba2ReplayRegion
         family_module = "tensorrt_llm._torch.modules.mamba.cache_manager"
     else:
+        monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "0")
         spec_config = MTPDecodingConfig(max_draft_len=3)
         mgr = _build_v2_gdn_replay_manager(
             manager_cls, max_batch_size=2, max_util_for_resume=max_util_for_resume
         )
         provider_cls = GDNReplayRegion
         family_module = "tensorrt_llm._torch.modules.fla.cache_manager"
-        monkeypatch.setattr(
-            f"{family_module}._flashinfer_ring_replay_reason",
-            lambda layout, spec_config, replay_enabled: (False, None),
-        )
     try:
         provider = mgr._replay_region
         assert isinstance(provider, provider_cls)
@@ -10367,7 +10363,7 @@ def _force_gdn_ring_replay(monkeypatch):
     """Select the FlashInfer ring layout without its kernel's geometry gates."""
     monkeypatch.setattr(
         "tensorrt_llm._torch.modules.fla.cache_manager._use_flashinfer_ring_replay",
-        lambda manager, replay_enabled: replay_enabled,
+        lambda layout, replay_enabled, **kwargs: replay_enabled,
     )
 
 
@@ -10550,25 +10546,30 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
     """The cache estimate counts the Triton history as the fixed pool of PRIVATE replay slots GDNReplayRegion declares,
     one per living cache with the resume headroom, and the FlashInfer rings as bytes of every recurrent-state slot,
     matching what the manager declares."""
+    from tensorrt_llm._torch.modules.fla import _flashinfer_compat
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cache_manager
 
+    monkeypatch.setenv("TRTLLM_USE_GDN_REPLAY", "1")
+    monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "1" if flashinfer_ring else "0")
+    monkeypatch.setattr(_device, "current", lambda device=None: _device.RecurrentDevice(90, 90))
+    monkeypatch.setattr(
+        _flashinfer_compat,
+        "_ring_replay_compat",
+        _flashinfer_compat.FlashInferRingReplayCompat(available=True),
+    )
     params = SimpleNamespace(
         num_heads=4,
-        head_dim=8,
-        state_size=8,
+        head_dim=128,
+        state_size=128,
         n_groups=1,
-        dtype=torch.float16,
-        mamba_ssm_cache_dtype=torch.float16,
+        conv_kernel=4,
+        dtype=torch.bfloat16,
+        mamba_ssm_cache_dtype=torch.bfloat16,
     )
     monkeypatch.setattr(
         fla_cache_manager,
         "_get_local_mamba_cache_layout",
         lambda *args, **kwargs: (params, 2, 1),
-    )
-    monkeypatch.setattr(
-        fla_cache_manager,
-        "_flashinfer_ring_replay_reason",
-        lambda layout, spec_config, replay_enabled: (flashinfer_ring, None),
     )
     if manager_cls is Qwen4ExpHybridCacheManager:
         monkeypatch.setattr(
@@ -10588,9 +10589,9 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
     )
     layout = SimpleNamespace(
         mamba_pp_layers=(0, 1),
-        ssm_state_shape=(4, 8, 8),
+        ssm_state_shape=(4, 128, 128),
         n_groups_per_rank=1,
-        conv_state_dtype=torch.float16,
+        conv_state_dtype=torch.bfloat16,
     )
     declared = sum(
         dtype.itemsize * math.prod(shape)
@@ -11386,9 +11387,9 @@ def test_v2_gdn_mtp_replay_is_selected_when_supported(
     the configuration and keeps the cached replay otherwise; the GDN MTP replay history is a
     PRIVATE region with replay slots of its own, local to the worker."""
     import tensorrt_llm._torch.cute_dsl_utils as cute_dsl_utils
-    import tensorrt_llm._torch.modules.fla.cache_manager as gdn_cache_manager
 
-    monkeypatch.setattr(gdn_cache_manager, "get_sm_version", lambda: sm)
+    monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "0")
+    monkeypatch.setattr(_device, "current", lambda device=None: _device.RecurrentDevice(sm, sm))
     monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", cute_dsl)
     mgr = Qwen35HybridCacheManager(
         mamba_params=MambaKVCacheParams(

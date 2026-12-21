@@ -40,12 +40,11 @@ from tensorrt_llm._torch.utils import (
     is_gdn_flashinfer_replay_required,
     is_gdn_replay_enabled,
 )
-from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
 
-from ._flashinfer_compat import get_current_sm_version, is_gdn_cute_target_compatible
+from . import _device
 from .cached_replay import (
     CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE,
     build_gdn_history_descriptors,
@@ -1154,10 +1153,12 @@ def gdn_mtp_replay_layer_unsupported_reason(layer: torch.nn.Module) -> Optional[
     return None
 
 
-def _scan_gdn_mtp_layers(model: torch.nn.Module | None) -> tuple[bool, Optional[str]]:
-    """Return whether ``model`` has GDN layers and the first MTP replay rejection."""
-    if model is None:
-        return False, None
+def _resolve_gdn_mtp_request(
+    model: torch.nn.Module | None, requested: bool | None
+) -> tuple[bool, str | None]:
+    """Apply the model default and retain layer restrictions even for an explicit request."""
+    if model is None or requested is False:
+        return bool(requested), None
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
     has_gdn_layer = False
@@ -1166,28 +1167,20 @@ def _scan_gdn_mtp_layers(model: torch.nn.Module | None) -> tuple[bool, Optional[
             has_gdn_layer = True
             reason = gdn_mtp_replay_layer_unsupported_reason(module)
             if reason is not None:
-                return True, reason
-    return has_gdn_layer, None
+                return bool(requested), reason
+    return has_gdn_layer if requested is None else requested, None
 
 
-def _gdn_mtp_replay_unsupported_reason(
-    layout: MambaStateLayout,
-    spec_config: object | None,
-    *,
-    model: torch.nn.Module | None = None,
-) -> Optional[str]:
+def _gdn_mtp_replay_unsupported_reason(layout: MambaStateLayout) -> Optional[str]:
     """Why the GDN MTP replay kernels cannot serve ``layout``, or None when they can."""
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
     num_heads, head_dim, d_state = layout.ssm_state_shape
     groups = layout.n_groups_per_rank
-    worker_sm = get_current_sm_version()
-    if not is_sm_100f(get_sm_version()) or not is_sm_100f(worker_sm):
-        return "requires an SM100/SM103 GPU"
+    if not _device.current().supports_mtp_replay:
+        return "requires an SM100-family worker with a compatible CuTe target"
     if not IS_CUTLASS_DSL_AVAILABLE:
         return "requires CUTLASS DSL"
-    if not is_gdn_cute_target_compatible(worker_sm):
-        return "requires a CuTe compiler target that matches the worker GPU"
     if layout.conv_state_layout != "q_k_v":
         return "requires the q_k_v convolution state layout"
     if layout.conv_state_dtype != torch.bfloat16 or layout.ssm_state_dtype != torch.bfloat16:
@@ -1201,20 +1194,16 @@ def _gdn_mtp_replay_unsupported_reason(
         3,
     ):
         return "requires a 4-tap convolution over the q|k|v channels"
-    if spec_config is not None and spec_config.tokens_per_gen_step > 8:
+    if layout.spec_config is not None and layout.spec_config.tokens_per_gen_step > 8:
         return "supports at most 8 tokens per generation step"
-    if model is not None:
-        _, reason = _scan_gdn_mtp_layers(model)
-        if reason is not None:
-            return reason
     return None
 
 
-def _gdn_replay_gate(
-    spec_config: object | None, ssm_cache_dtype: torch.dtype
-) -> tuple[bool, list[str]]:
-    """Return whether GDN replay is selected, with the reasons it is not."""
-    use_replay = spec_config is not None and get_sm_version() >= 80
+def _gdn_replay_enabled(
+    *, spec_config: object | None, ssm_cache_dtype: torch.dtype, manager_cls: type | None
+) -> bool:
+    """Apply automatic replay gates. Sizing has no manager instance and emits no logs."""
+    use_replay = spec_config is not None and _device.current().supports_cached_replay
     reasons = []
     if spec_config is None:
         reasons.append("GDN replay kernel requires speculative decoding; using non-replay path")
@@ -1234,22 +1223,14 @@ def _gdn_replay_gate(
         use_replay = False
     if not is_gdn_replay_enabled():
         use_replay = False
-    return use_replay, reasons
+    if manager_cls is None:
+        return use_replay
 
-
-def select_gdn_replay_state(
-    *,
-    spec_config: object | None,
-    ssm_cache_dtype: torch.dtype,
-    manager_cls: type,
-) -> GDNReplayState | None:
-    """Apply GDN replay feature gates and return the policy when eligible."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         CppMambaHybridCacheManager,
         MambaHybridCacheManagerV2,
     )
 
-    use_replay, reasons = _gdn_replay_gate(spec_config, ssm_cache_dtype)
     for reason in reasons:
         logger.info(reason)
     if use_replay and not issubclass(
@@ -1262,19 +1243,37 @@ def select_gdn_replay_state(
         )
         use_replay = False
     logger.info(f"GDN replay state update: {'ENABLED' if use_replay else 'DISABLED'}")
-    return GDNCachedReplayState(spec_config.tokens_per_gen_step) if use_replay else None
+    return use_replay
 
 
-def _flashinfer_ring_replay_reason(
-    layout: MambaStateLayout, spec_config: object | None, replay_enabled: bool
-) -> tuple[bool, Optional[str]]:
-    """Return whether ring replay is requested, and why it cannot run if it cannot."""
+def select_gdn_replay_state(
+    *,
+    spec_config: object | None,
+    ssm_cache_dtype: torch.dtype,
+    manager_cls: type,
+) -> GDNReplayState | None:
+    """Apply GDN replay feature gates and return the policy when eligible."""
+    if _gdn_replay_enabled(
+        spec_config=spec_config, ssm_cache_dtype=ssm_cache_dtype, manager_cls=manager_cls
+    ):
+        return GDNCachedReplayState(spec_config.tokens_per_gen_step)
+    return None
+
+
+def _use_flashinfer_ring_replay(
+    layout: MambaStateLayout,
+    replay_enabled: bool,
+    *,
+    report: bool = True,
+) -> bool:
+    """Resolve the ring history layout. Only report configuration errors at allocation."""
     # Managers without local GDN layers (e.g. the one-model MTP draft) hold no history.
     if not is_gdn_flashinfer_replay_enabled() or not layout.mamba_pp_layers:
-        return False, None
+        return False
     from .flashinfer_cached_replay import is_flashinfer_cached_replay_available
 
     _, head_dim, d_state = layout.ssm_state_shape
+    spec_config = layout.spec_config
     reason = None
     if not replay_enabled:
         reason = "requires GDN replay to be enabled"
@@ -1290,31 +1289,51 @@ def _flashinfer_ring_replay_reason(
         reason = (
             f"supports 4 or 8 tokens per generation step, got {spec_config.tokens_per_gen_step}"
         )
-    return True, reason
-
-
-def _use_flashinfer_ring_replay(manager: MambaHybridCacheManagerV2, replay_enabled: bool) -> bool:
-    """Whether GDN replay should use the FlashInfer ring-buffer kernel.
-
-    Decided once at load: the ring and double-buffer history layouts differ,
-    so the kernel cannot be switched per call.
-    """
-    requested, reason = _flashinfer_ring_replay_reason(
-        manager._state_layout, manager.spec_config, replay_enabled
-    )
-    if not requested:
-        return False
     if reason is None:
         return True
+    if not report:
+        return False
     if is_gdn_flashinfer_replay_required():
         raise RuntimeError(
             f"TRTLLM_USE_GDN_FLASHINFER_REPLAY=force but FlashInfer GDN replay {reason}"
         )
-    logger.warning(
-        f"TRTLLM_USE_GDN_FLASHINFER_REPLAY=1 ignored: FlashInfer GDN replay {reason}; "
-        "using the Triton replay kernel"
-    )
+    logger.warning(f"TRTLLM_USE_GDN_FLASHINFER_REPLAY=1 ignored: FlashInfer GDN replay {reason}")
     return False
+
+
+def _resolve_gdn_replay_state(
+    layout: MambaStateLayout,
+    *,
+    use_replay: bool | None,
+    mtp: bool,
+    layer_reason: str | None,
+    allow_ring: bool = True,
+    manager_cls: type | None = None,
+) -> GDNReplayState | None:
+    """Sizing and allocation must select the same history representation and verify kernel."""
+    spec_config = layout.spec_config
+    report = manager_cls is not None
+    if use_replay is None:
+        use_replay = _gdn_replay_enabled(
+            spec_config=spec_config, ssm_cache_dtype=layout.ssm_state_dtype, manager_cls=manager_cls
+        )
+    elif use_replay and spec_config is None:
+        raise ValueError("GDN replay requires speculative decoding")
+    if allow_ring and _use_flashinfer_ring_replay(layout, use_replay, report=report):
+        if report:
+            logger.info("GDN replay kernel: FlashInfer ring buffer")
+        return GDNFlashInferRingReplayState(spec_config.tokens_per_gen_step)
+    if not use_replay:
+        return None
+    if mtp:
+        reason = layer_reason or _gdn_mtp_replay_unsupported_reason(layout)
+        if reason is None:
+            if report:
+                logger.info("GDN replay kernel: GDN MTP replay")
+            return GDNMtpReplayState(spec_config.tokens_per_gen_step)
+        if report:
+            logger.info(f"GDN MTP replay {reason}, using the cached replay")
+    return GDNCachedReplayState(spec_config.tokens_per_gen_step)
 
 
 def create_gdn_state(
@@ -1323,32 +1342,14 @@ def create_gdn_state(
     allow_flashinfer_ring: bool = False,
 ) -> GDNIntermediateState | GDNReplayState:
     """Shared selection for the Qwen3.5 and Qwen4 cache managers."""
-    if use_replay is False:
-        state = None
-    elif use_replay is True:
-        if manager.spec_config is None:
-            raise ValueError("GDN replay requires speculative decoding")
-        state = GDNCachedReplayState(manager.spec_config.tokens_per_gen_step)
-    else:
-        state = select_gdn_replay_state(
-            spec_config=manager.spec_config,
-            ssm_cache_dtype=manager.ssm_state_dtype,
-            manager_cls=type(manager),
-        )
-    if allow_flashinfer_ring and _use_flashinfer_ring_replay(manager, state is not None):
-        logger.info("GDN replay kernel: FlashInfer ring buffer")
-        state = GDNFlashInferRingReplayState(manager.spec_config.tokens_per_gen_step)
-    elif state is not None and manager.gdn_mtp_replay:
-        # The model's GDN layers can verify with the GDN MTP replay kernels;
-        # configurations they cannot serve keep the cached replay.
-        reason = manager._gdn_mtp_layer_unsupported_reason
-        if reason is None:
-            reason = _gdn_mtp_replay_unsupported_reason(manager._state_layout, manager.spec_config)
-        if reason is None:
-            logger.info("GDN replay kernel: GDN MTP replay")
-            state = GDNMtpReplayState(manager.spec_config.tokens_per_gen_step)
-        else:
-            logger.info(f"GDN MTP replay {reason}; using the cached replay")
+    state = _resolve_gdn_replay_state(
+        manager._state_layout,
+        use_replay=use_replay,
+        mtp=manager.gdn_mtp_replay,
+        layer_reason=manager._gdn_mtp_layer_unsupported_reason,
+        allow_ring=allow_flashinfer_ring,
+        manager_cls=type(manager),
+    )
     if state is None:
         return GDNIntermediateState()
     state.fused_verify = manager.gdn_fused_verify
@@ -1385,43 +1386,17 @@ def _estimated_gdn_replay_state(
     geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="q_k_v")
     if geometry.ssm_state_encoding is not None:
         return None
-    requested_replay = kwargs.get("use_replay_state_update")
-    if requested_replay is False:
-        return None
-    if requested_replay is True:
-        use_replay = True
-    else:
-        use_replay, _ = _gdn_replay_gate(spec_config, geometry.ssm_state_dtype)
-    if not use_replay:
-        return None
     layout = geometry.to_estimation_layout(
         local_layers,
         mapping,
         spec_config=spec_config,
         conv_state_layout="q_k_v",
     )
-    requested, reason = _flashinfer_ring_replay_reason(layout, spec_config, use_replay)
-    if requested and reason is None:
-        state = GDNFlashInferRingReplayState(spec_config.tokens_per_gen_step)
-    else:
-        gdn_mtp_replay = kwargs.get("gdn_mtp_replay")
-        model = kwargs.get("model")
-        has_gdn_layer, layer_reason = (
-            _scan_gdn_mtp_layers(model)
-            if (gdn_mtp_replay is None or gdn_mtp_replay) and model is not None
-            else (False, None)
-        )
-        if gdn_mtp_replay is None:
-            gdn_mtp_replay = has_gdn_layer and layer_reason is None
-        if (
-            gdn_mtp_replay
-            and layer_reason is None
-            and _gdn_mtp_replay_unsupported_reason(layout, spec_config) is None
-        ):
-            state = GDNMtpReplayState(spec_config.tokens_per_gen_step)
-        else:
-            state = GDNCachedReplayState(spec_config.tokens_per_gen_step)
-    return state, layout
+    mtp, layer_reason = _resolve_gdn_mtp_request(kwargs.get("model"), kwargs.get("gdn_mtp_replay"))
+    state = _resolve_gdn_replay_state(
+        layout, use_replay=kwargs.get("use_replay_state_update"), mtp=mtp, layer_reason=layer_reason
+    )
+    return (state, layout) if state is not None else None
 
 
 def estimate_gdn_replay_bytes_per_slot(
@@ -1442,10 +1417,6 @@ def estimate_gdn_replay_bytes_per_slot(
         for layer_id in layout.mamba_pp_layers
         for dtype, shape in state.replay_layout(layout, layer_id).values()
     )
-
-
-def _first_gdn_mtp_layer_unsupported_reason(model: torch.nn.Module | None) -> Optional[str]:
-    return _scan_gdn_mtp_layers(model)[1]
 
 
 if TYPE_CHECKING:
@@ -1585,16 +1556,14 @@ class Qwen35HybridCacheManager(
         pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
-        has_gdn_layer, layer_unsupported_reason = _scan_gdn_mtp_layers(model)
-        if gdn_mtp_replay is None:
-            gdn_mtp_replay = has_gdn_layer and layer_unsupported_reason is None
-        self._gdn_mtp_layer_unsupported_reason = layer_unsupported_reason
+        self.gdn_mtp_replay, self._gdn_mtp_layer_unsupported_reason = _resolve_gdn_mtp_request(
+            model, gdn_mtp_replay
+        )
         if model_config is not None:
             # The manager tells its draft layers apart by the model's layer count.
             pool_args.setdefault("pretrained_config", model_config.pretrained_config)
         self._requested_replay = use_replay_state_update
         self.gdn_fused_verify = gdn_fused_verify
-        self.gdn_mtp_replay = gdn_mtp_replay
         # A disaggregated context server never decodes and keeps no replay history.
         self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
@@ -1772,8 +1741,7 @@ def uses_gdn_mtp_replay(model: torch.nn.Module) -> bool:
     the fused kernels into an FP8 out_proj input (gdn_verify_tcgen05 /
     trtllm::gdn_verify), which keep the cached replay history.
     """
-    has_gdn_layer, reason = _scan_gdn_mtp_layers(model)
-    return has_gdn_layer and reason is None
+    return _resolve_gdn_mtp_request(model, None)[0]
 
 
 def get_gdn_cache_params(config, *, spec_config=None, quant_config=None):

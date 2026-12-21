@@ -177,9 +177,14 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
             tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
 
 
-def _validate_packed_state_inner(tensor: torch.Tensor, *, name: str, hv: int,
-                                 v: int, k: int) -> None:
-    """Validate that the trailing ``(HV, V, K)`` dimensions are packed."""
+def _prepare_state_inner(tensor: torch.Tensor,
+                         *,
+                         name: str,
+                         hv: int,
+                         v: int,
+                         k: int,
+                         read_only: bool = False) -> torch.Tensor:
+    """Only read-only inputs may be repacked. Writes must reach the original storage."""
     expected = (hv, v, k)
     actual = tuple(tensor.shape[-3:])
     if actual != expected:
@@ -187,8 +192,11 @@ def _validate_packed_state_inner(tensor: torch.Tensor, *, name: str, hv: int,
     s_hv, s_v, s_k = tensor.stride()[-3:]
     if (k > 1 and s_k != 1) or (v > 1 and s_v != k) or (hv > 1
                                                         and s_hv != v * k):
+        if read_only:
+            return tensor.contiguous()
         raise ValueError(f"{name} must have packed inner (HV, V, K) strides "
                          f"({v * k}, {k}, 1), got {(s_hv, s_v, s_k)}")
+    return tensor
 
 
 def _resolve_state_strides(
@@ -201,25 +209,26 @@ def _resolve_state_strides(
     HV: int,
     V: int,
     K: int,
-) -> tuple[int, int, int]:
-    """Validate state layouts and return physical ``(h0_slot, inter_slot, inter_step)`` strides."""
-    stride_h0_slot = 0
+    disable_state_update: bool = False,
+) -> tuple[Optional[torch.Tensor], int, int]:
+    """Prepare the input pool and resolve the physical intermediate slot and step strides."""
     if initial_state_source is not None:
         if initial_state_source.ndim != 4:
             raise ValueError(
                 f"initial_state_source must be 4D [slots, HV, V, K], got {initial_state_source.ndim}D"
             )
-        _validate_packed_state_inner(initial_state_source,
-                                     name="initial_state_source",
-                                     hv=HV,
-                                     v=V,
-                                     k=K)
-        stride_h0_slot = initial_state_source.stride(0)
+        initial_state_source = _prepare_state_inner(
+            initial_state_source,
+            name="initial_state_source",
+            hv=HV,
+            v=V,
+            k=K,
+            read_only=disable_state_update)
 
     stride_inter_slot = 0
     stride_inter_step = 0
     if intermediate_states_buffer is not None:
-        _validate_packed_state_inner(
+        _prepare_state_inner(
             intermediate_states_buffer,
             name="intermediate_states_buffer",
             hv=HV,
@@ -248,7 +257,7 @@ def _resolve_state_strides(
                 f"4D [slots*steps, HV, V, K], got {intermediate_states_buffer.ndim}D"
             )
 
-    return stride_h0_slot, stride_inter_slot, stride_inter_step
+    return initial_state_source, stride_inter_slot, stride_inter_step
 
 
 def fused_recurrent_gated_delta_rule_update_fwd(
@@ -277,7 +286,8 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     num_stages = 3
     num_warps = 1
 
-    stride_h0_slot, stride_inter_slot, stride_inter_step = _resolve_state_strides(
+    initial_state_source, stride_inter_slot, stride_inter_step = _resolve_state_strides(
+        disable_state_update=disable_state_update,
         initial_state_source=initial_state_source,
         intermediate_states_buffer=intermediate_states_buffer,
         cache_steps=cache_steps,
@@ -309,7 +319,8 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         cu_seqlens=cu_seqlens,
         scale=scale,
         intermediate_states_buffer=intermediate_states_buffer,
-        stride_h0_slot=stride_h0_slot,
+        stride_h0_slot=initial_state_source.stride(0)
+        if initial_state_source is not None else 0,
         stride_inter_slot=stride_inter_slot,
         stride_inter_step=stride_inter_step,
         T=T,

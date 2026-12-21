@@ -36,11 +36,10 @@ from typing import Any, Callable, Literal, Optional
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.modules.fla import _device
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
     get_bf16_state_decode_compat,
-    get_current_sm_version,
     is_flashinfer_prefill_available,
-    is_gdn_cute_target_compatible,
 )
 from tensorrt_llm._torch.modules.fla.cached_replay import (
     fused_recurrent_gated_delta_rule_cached_replay_update,
@@ -87,11 +86,6 @@ from tensorrt_llm._torch.modules.mamba.gdn_prefill_conv import (
     gdn_prefill_conv_eligible,
     gdn_prefill_conv_post,
     gdn_prefill_conv_supported,
-)
-from tensorrt_llm._utils import (
-    is_flashinfer_gdn_decode_supported_arch,
-    is_flashinfer_gdn_prefill_supported_arch,
-    is_sm_100f,
 )
 from tensorrt_llm.logger import logger
 
@@ -291,22 +285,16 @@ class GDNKernelDispatch:
         )
 
         # Resolve GPU architecture and FlashInfer capabilities once for the active device.
-        sm_version = get_current_sm_version()
-        prefill_arch_ok = is_flashinfer_gdn_prefill_supported_arch(sm_version)
-        decode_arch_ok = is_flashinfer_gdn_decode_supported_arch(sm_version)
-        sm100f = is_sm_100f(sm_version)
+        device = _device.current()
         head_128 = head_k_dim == 128 and head_v_dim == 128
 
         self.use_flashinfer_prefill = (
-            prefill_env
-            and prefill_arch_ok
-            and head_128
-            and is_flashinfer_prefill_available(sm_version)
+            prefill_env and head_128 and is_flashinfer_prefill_available(device)
         )
         self.prefill_g_is_linear = self.use_flashinfer_prefill
         self.prefill_graphable = self.use_flashinfer_prefill
-        self.prefill_needs_state_workspace = self.use_flashinfer_prefill and not sm100f
-        self.prefill_plain_pin_applies = decode_arch_ok
+        self.prefill_needs_state_workspace = self.use_flashinfer_prefill and not device.is_sm100
+        self.prefill_plain_pin_applies = device.supports_flashinfer_decode
         self.prefill_chunk_fn = (
             flashinfer_chunk_gated_delta_rule
             if self.use_flashinfer_prefill
@@ -315,10 +303,7 @@ class GDNKernelDispatch:
 
         fi_decode_compat = (
             get_bf16_state_decode_compat()
-            if not self.disable_flashinfer_gdn
-            and decode_arch_ok
-            and head_128
-            and is_gdn_cute_target_compatible(sm_version)
+            if not self.disable_flashinfer_gdn and head_128 and device.supports_flashinfer_decode
             else None
         )
         self.flashinfer_decode_eligible = (
