@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Compare the MLA attention segments with the TP4 rank in smoke_attention_module.csv.
+# Each request has 8191 cached tokens. The module benchmark staggers histories by up to three tokens.
+metadata:
+  model_name: glm_5.3_flash_fp8
+  supported_gpus: [GB300]
+hardware:
+  gpus_per_node: 4
+server_configs:
+- name: glm53_flash_fp8_mv2_tp4
+  model_name: glm_5.3_flash_fp8
+  server_env_var: PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  modeling_v2: require
+  load_format: auto
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 4
+  moe_expert_parallel_size: 1
+  pipeline_parallel_size: 1
+  max_batch_size: 8
+  max_num_tokens: 8192
+  max_seq_len: 8224
+  trust_remote_code: true
+  enable_attention_dp: false
+  enable_chunked_prefill: true
+  disable_mm_encoder: true
+  cuda_graph_config:
+    batch_sizes: [8]
+    enable_padding: true
+  kv_cache_config:
+    enable_block_reuse: false
+    enable_swa_scratch_reuse: false
+    free_gpu_memory_fraction: 0.5
+    dtype: fp8
+    tokens_per_block: 32
+  moe_config:
+    backend: AUTO
+  breakdown_configs:
+  - name: glm53_tp4_decode
+    batch_size: 8
+    input_len: 1
+    kv_len: 8191
+    cache_fill: prefill
+    iterations: 20
