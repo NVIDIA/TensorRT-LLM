@@ -47,7 +47,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.mapping import Mapping
@@ -1327,6 +1327,28 @@ def test_kv_page_offset_uses_v2_manager_displacement() -> None:
         )
         == 128
     )
+
+
+@pytest.mark.cpu_only
+def test_kv_page_offset_uses_layer_converters_in_a_shared_group() -> None:
+    attn = _Attention()
+    attn.local_layer_idx = 1
+
+    def converter(layer, role):
+        assert layer == 1
+        return SimpleNamespace(
+            scale=4, expansion=1, layer_offset={Role.KEY: 2, Role.VALUE: 3}[role]
+        )
+
+    metadata = SimpleNamespace(
+        kv_cache_manager=_make_v2_manager(
+            _use_per_layer_page_tables=True,
+            impl=SimpleNamespace(get_page_index_converter=converter),
+            kv_offset=torch.tensor([128]),
+        ),
+        host_kv_cache_pool_mapping=torch.tensor([[0, 0], [1, 0]], dtype=torch.int32),
+    )
+    assert fmha_utils.get_kv_page_offset(attn, metadata, 0) == 1
 
 
 def test_kv_page_offset_is_inferred_from_v1_host_tables() -> None:
