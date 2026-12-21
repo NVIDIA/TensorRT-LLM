@@ -1623,3 +1623,198 @@ def test_ownk_routing_validates_layout_and_output_contracts(monkeypatch):
             ownk_e2p=torch.empty((m, 13), dtype=torch.int32, device=dev),
             ownk_wts=torch.empty((m, 13), dtype=torch.bfloat16, device=dev),
         )
+
+
+# MiniMax-M3.1's un-finalized decode MoE (decode_moe.run_minimax2_engine): MiniMax2 routing, SwiGLU-OAI, all experts
+# local; the intermediate size of its TP4 slice.
+MM2_E, MM2_TOPK, MM2_INTER, MM2_SCALE = 128, 4, 768, 2.5
+
+
+def _mm2_meta_args(m, inter=MM2_INTER, **override):
+    def t(*shape, dtype=torch.uint8):
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    scalar = t(MM2_E, dtype=torch.float32)
+    args = dict(
+        routing_logits=t(m, MM2_E, dtype=torch.float32),
+        routing_bias=scalar,
+        hidden_states=t(m, H // 2),
+        hidden_states_scale=t(m * H // 16),
+        gemm1_weights=t(MM2_E, 2 * inter, H // 2),
+        gemm1_weights_scale=t(MM2_E, 2 * inter, H // 16),
+        gemm1_alpha=scalar,
+        gemm1_beta=scalar,
+        gemm1_clamp_limit=scalar,
+        gemm2_weights=t(MM2_E, H, inter // 2),
+        gemm2_weights_scale=t(MM2_E, H, inter // 16),
+        output1_scale_scalar=scalar,
+        output1_scale_gate_scalar=scalar,
+        output2_scale_scalar=scalar,
+    )
+    args.update(override)
+    return args
+
+
+def test_minimax2_engine_serves_by_shape_only(monkeypatch):
+    """`minimax2_engine_serves` decides from shapes and dtypes (meta tensors: no device work): 9..48 rows with
+    every SwiGLU-OAI operand, contiguous operands only; `select`'s engine gate still refuses SwiGLU-OAI calls."""
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe as dm
+    from tensorrt_llm._torch.utils import ActType_TrtllmGen
+
+    monkeypatch.setattr(dm, "get_sm_version", lambda: 103)
+
+    def serves(m, **override):
+        return dm.minimax2_engine_serves(
+            **_mm2_meta_args(m, **override),
+            num_experts=MM2_E,
+            top_k=MM2_TOPK,
+            intermediate_size=MM2_INTER,
+        )
+
+    assert [serves(m) for m in (8, 9, 16, 24, 48, 49)] == [False, True, True, True, True, False]
+    assert not serves(16, gemm1_clamp_limit=None)
+    assert not serves(16, routing_bias=None)
+    assert serves(16, routing_bias=torch.empty((MM2_E,), dtype=torch.bfloat16, device="meta"))
+    assert not serves(16, routing_logits=torch.empty((16, MM2_E + 1), device="meta"))
+    assert not serves(
+        16, routing_logits=torch.empty((16, MM2_E), dtype=torch.bfloat16, device="meta")
+    )
+    assert not serves(16, gemm1_beta=torch.empty((MM2_E,), dtype=torch.bfloat16, device="meta"))
+    # Operands the kernels would address with packed strides: an expanded logits row, a padded logits slice, a
+    # strided bias and a column slice of the activations.
+    row = torch.empty((1, MM2_E), device="meta")
+    assert not serves(16, routing_logits=row.expand(16, MM2_E))
+    assert not serves(16, routing_logits=torch.empty((16, MM2_E + 8), device="meta")[:, :MM2_E])
+    assert not serves(16, routing_bias=torch.empty((2 * MM2_E,), device="meta")[::2])
+    assert not serves(
+        16, hidden_states=torch.empty((16, H), dtype=torch.uint8, device="meta")[:, : H // 2]
+    )
+    assert serves(16, routing_logits=torch.empty((32, MM2_E), device="meta")[:16])
+    assert not dm.minimax2_engine_serves(
+        **_mm2_meta_args(16), num_experts=MM2_E, top_k=MM2_TOPK, intermediate_size=512
+    )
+    monkeypatch.setattr(dm, "get_sm_version", lambda: 90)
+    assert not serves(16)
+    args = SimpleNamespace(**_mm2_meta_args(16), gemm1_bias=None)
+    assert not dm._engine_fits(args, ActType_TrtllmGen.SwiGlu, MM2_TOPK)
+
+
+def _mm2_experts(inter, seed=20261215):
+    from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4TRTLLMGenFusedMoEMethod
+
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rnd(*shape, lo=0, hi=256):
+        return torch.randint(lo, hi, shape, dtype=torch.uint8, device="cuda", generator=gen)
+
+    def uniform(lo, hi):
+        return (lo + (hi - lo) * torch.rand(MM2_E, device="cuda", generator=gen)).contiguous()
+
+    module = SimpleNamespace(
+        w3_w1_weight=rnd(MM2_E, 2 * inter, H // 2),
+        w2_weight=rnd(MM2_E, H, inter // 2),
+        w3_w1_weight_scale=rnd(MM2_E, 2 * inter, H // 16, lo=0x08, hi=0x70).view(
+            torch.float8_e4m3fn
+        ),
+        w2_weight_scale=rnd(MM2_E, H, inter // 16, lo=0x08, hi=0x70).view(torch.float8_e4m3fn),
+        is_gated_activation=True,
+        bias=False,
+    )
+    NVFP4TRTLLMGenFusedMoEMethod()._shuffle_all_experts(module)
+    x_scale, h_scale = 448.0 * 6.0 / 8.0, 448.0 * 6.0 / 24.0
+    a = 1.5 / (x_scale * 2.93 * 1.3 * H**0.5) * uniform(0.8, 1.2)
+    return SimpleNamespace(
+        module=module,
+        scale_c=(h_scale * a).float().contiguous(),
+        alpha1=a.float().contiguous(),
+        alpha2=(uniform(0.8, 1.2) / (h_scale * 2.93 * 1.3 * inter**0.5)).float().contiguous(),
+        # SwiGLU-OAI per expert; the clamp limit, on FC1's accumulators, engages on part of them.
+        act_alpha=uniform(1.6, 1.8).float().contiguous(),
+        act_beta=uniform(0.5, 1.5).float().contiguous(),
+        act_clamp=(0.5 / a).float().contiguous(),
+        x_scale=x_scale,
+    )
+
+
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
+def test_minimax2_engine_matches_the_runner(bias_dtype, state):
+    """`run_minimax2_engine` (MiniMax2 routing, then the engine with `act_oai` and the FC2 cubin's zero tail)
+    returns the runner's un-finalized triple on a tile-8 tactic: gemm2 rows bit for bit at the expanded -> permuted
+    index, the same bf16 weights and index."""
+    import tensorrt_llm  # noqa: F401
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops as G
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe as dm
+
+    m, inter = 16, MM2_INTER
+    ex = _mm2_experts(inter)
+    w = ex.module
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    x = torch.randn(m, H, device="cuda", generator=gen).to(torch.bfloat16)
+    xq, xsf = torch.ops.trtllm.fp4_quantize(
+        x, torch.tensor([ex.x_scale], device="cuda"), 16, False, False
+    )
+    xsf = xsf.view(torch.float8_e4m3fn).flatten()
+    logits = torch.randn(m, MM2_E, device="cuda", generator=gen)
+    bias = (0.1 * torch.randn(MM2_E, device="cuda", generator=gen)).to(bias_dtype)
+    operands = (
+        logits,
+        bias,
+        xq,
+        xsf,
+        w.w3_w1_weight,
+        w.w3_w1_weight_scale,
+        ex.act_alpha,
+        ex.act_beta,
+        ex.act_clamp,
+        w.w2_weight,
+        w.w2_weight_scale,
+        ex.scale_c,
+        ex.alpha1,
+        ex.alpha2,
+    )
+    assert dm.minimax2_engine_serves(
+        *operands, num_experts=MM2_E, top_k=MM2_TOPK, intermediate_size=inter
+    )
+    runner = G.FP4BlockScaleMoERunner(
+        MM2_E,
+        MM2_TOPK,
+        None,
+        None,
+        inter,
+        0,
+        MM2_E,
+        MM2_SCALE,
+        int(RoutingMethodType.MiniMax2),
+        False,
+        G.ActType_TrtllmGen.SwiGlu.value,
+    )
+    cr = runner.get_runner()
+    tactics = [list(map(int, t)) for t in cr.get_valid_configs(MM2_TOPK, H, inter, MM2_E, m)]
+    tile8 = [
+        t
+        for t in tactics
+        if t[0] == dm.TILE_N and dm.cute_fc2_reproduces(cr.get_gemm2_kernel_options(t[0], t[1]))
+    ]
+    assert tile8, tactics
+    tactic = tile8[0]
+    fc2_tile_k = int(cr.get_gemm2_kernel_options(*tactic)["tileK"])
+    (lg, bs, xq_, xsf_, w31, w31s, alpha, beta, clamp, w2, w2s, s1, s1g, s2) = operands
+    inputs = [lg, bs, xq_, xsf_, w31, w31s, None, alpha, beta, clamp, w2, w2s, None, s1, s1g, s2]
+    ref_rows, ref_wts, ref_e2p = runner.forward(inputs + [None, None], tactic=tactic)
+    rows, wts, e2p = dm.run_minimax2_engine(
+        *operands,
+        num_experts=MM2_E,
+        top_k=MM2_TOPK,
+        routed_scaling_factor=MM2_SCALE,
+        intermediate_size=inter,
+        fc2_cubin_tile_k=fc2_tile_k,
+        state=state,
+        spare_sms=32,
+        release_after_wait=False,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(e2p, ref_e2p.view(m, MM2_TOPK))
+    assert wts.dtype == ref_wts.dtype == torch.bfloat16 and torch.equal(wts, ref_wts)
+    idx = e2p.flatten().long()
+    assert torch.equal(rows[idx].view(torch.int16), ref_rows[idx].view(torch.int16))

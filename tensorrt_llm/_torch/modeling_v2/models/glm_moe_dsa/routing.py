@@ -424,6 +424,11 @@ def route(
     ):
         served, tep4_checkpoint = _tep4_checkpoint(model_config)
         if served:
+            if model_config.moe_disable_finalize_fusion:
+                raise NoTarget(
+                    "ModelingV2Glm52Nvfp4Sm103Tep4 requires the fused MoE finalize "
+                    "(moe_disable_finalize_fusion / FORCE_DETERMINISTIC is not supported)"
+                )
             _decline_unmixed_mla_rope(
                 "ModelingV2Glm52Nvfp4Sm103Tep4",
                 "its CuTe DSL prefill and decode RoPE kernels (cute_dsl_mla_rope_append_prefill, "
