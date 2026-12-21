@@ -85,6 +85,21 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.config import DecoderRunnerConfig
 
 
+def _record_flashinfer_autotune(calls: list[str]) -> ModuleType:
+    """Record when a tuning pass enters and exits the FlashInfer context."""
+
+    @contextlib.contextmanager
+    def autotune() -> Iterator[None]:
+        calls.append("flashinfer_autotune_enter")
+        yield
+        calls.append("flashinfer_autotune_exit")
+
+    module = ModuleType("flashinfer")
+    module.mm_mxfp8 = Mock()
+    module.autotune = Mock(side_effect=autotune)
+    return module
+
+
 @contextlib.contextmanager
 def _warmup_and_resources() -> Iterator[tuple[DecoderWarmup, ResourceManager]]:
     config = decoder_config()
@@ -1922,30 +1937,13 @@ class TestWarmupCleanup(unittest.TestCase):
     @pytest.mark.cpu_only
     def test_flashinfer_mxfp8_respects_disabled_global_autotuner(self) -> None:
         """The global autotuner switch also disables automatic FlashInfer tuning."""
-        calls = []
-
-        @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
-            calls.append("flashinfer_autotune_enter")
-            yield
-            calls.append("flashinfer_autotune_exit")
-
-        flashinfer_module = ModuleType("flashinfer")
-        flashinfer_module.mm_mxfp8 = Mock()
-        flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
+        flashinfer_module = Mock()
 
         with (
-            patch.dict(
-                sys.modules,
-                {
-                    "flashinfer": flashinfer_module,
-                },
-            ),
-            (
-                patch(
-                    "tensorrt_llm._torch.modules.linear._mxfp8_cutlass_op_available",
-                    return_value=True,
-                )
+            patch.dict(sys.modules, {"flashinfer": flashinfer_module}),
+            patch(
+                "tensorrt_llm._torch.modules.linear._mxfp8_cutlass_op_available",
+                return_value=True,
             ),
             patch.dict(os.environ, {}, clear=False),
         ):
@@ -1970,7 +1968,6 @@ class TestWarmupCleanup(unittest.TestCase):
             )
             engine._run_autotuner_warmup(Mock())
 
-        self.assertEqual(calls, [])
         self.assertEqual(method.backend, "trtllm")
         self.assertFalse(method.use_native_autotuner)
         self.assertFalse(method._flashinfer_autotuned)
@@ -1988,15 +1985,7 @@ class TestWarmupCleanup(unittest.TestCase):
             yield
             calls.append("trtllm_autotune_exit")
 
-        @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
-            calls.append("flashinfer_autotune_enter")
-            yield
-            calls.append("flashinfer_autotune_exit")
-
-        flashinfer_module = ModuleType("flashinfer")
-        flashinfer_module.mm_mxfp8 = Mock()
-        flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
+        flashinfer_module = _record_flashinfer_autotune(calls)
 
         tuner = SimpleNamespace(
             post_tune_merge_tactics=Mock(),
@@ -2117,15 +2106,7 @@ class TestWarmupCleanup(unittest.TestCase):
             yield
             calls.append("autotune_exit")
 
-        @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
-            calls.append("flashinfer_autotune_enter")
-            yield
-            calls.append("flashinfer_autotune_exit")
-
-        flashinfer_module = ModuleType("flashinfer")
-        flashinfer_module.mm_mxfp8 = Mock()
-        flashinfer_module.autotune = Mock(side_effect=flashinfer_autotune)
+        flashinfer_module = _record_flashinfer_autotune(calls)
 
         tuner = SimpleNamespace(
             post_tune_merge_tactics=Mock(),

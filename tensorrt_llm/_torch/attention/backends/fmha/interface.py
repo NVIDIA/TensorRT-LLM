@@ -15,12 +15,14 @@
 
 import weakref
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, ClassVar, Hashable, Optional, final
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
+from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -35,6 +37,19 @@ class FmhaPhase(str, Enum):
 
     CONTEXT = "context"
     GENERATION = "generation"
+
+
+@dataclass(frozen=True)
+class FmhaPrewarmConfig:
+    """Deprecated FMHA prewarm inputs. Decoder startup no longer calls the prewarm hooks."""
+
+    dtype: torch.dtype
+    kv_cache_dtype: DataType
+    tokens_per_block: int
+    extra_tokens_per_block: frozenset[int] = frozenset()
+    context: bool = True
+    generation: bool = True
+    helix: bool = False
 
 
 class Fmha(ABC):

@@ -380,11 +380,11 @@ subtracted from that earlier peak. The fixed reserve also covers one prefill
 indexer group's FP32 logits, whose width follows the attended prefix; the MQA
 logits element budget and the step's query rows bound them.
 The attended-KV admission cap applies to the prefix gather, independently of
-the fixed graph arena. The attention-DP minimum-KV-split scratch of
-`fmha/gqa_decode.py` needs no declaration: it is sized by the largest
-generation CUDA-graph batch, which graph warmup runs before KV-cache sizing,
-and larger eager batches use the native TRTLLM-Gen split heuristic. Projection
-and native/provider scratch still require representative peak-memory profiling.
+the fixed graph arena. The attention-DP minimum-KV-split workspace in
+`fmha/gqa_decode.py` needs no declaration. Graph warmup sizes it for the
+largest generation CUDA graph batch before KV cache sizing.
+For larger eager batches, the selected kernel determines the KV split.
+Projection and native kernel workspaces still need representative peak-memory profiling.
 
 ### 2.4 Capability reference
 
@@ -587,6 +587,12 @@ checks availability for its own KV cache type.
 constructing fresh library instances and starting with an empty selection cache.
 `TrtllmAttention` prepares the per-forward state and executes the library that
 the manager selects.
+
+Decoder startup no longer calls `Fmha.can_prewarm()` or `Fmha.prewarm()`.
+Existing libraries can still import `FmhaPrewarmConfig` from `fmha.interface`.
+For model-specific decode kernels, implement
+`prewarm_decode_kernels(max_num_tokens: int, verify_batches: bool) -> int`
+on the model module. Return the number of kernels that the module compiled.
 
 The native attention op exposes each of its kernel libraries as its own FMHA
 library: `TrtllmGenFmha`, `FlashMlaFmha`, `XqaFmha`, `FmhaV2Fmha`, `MmhaFmha`

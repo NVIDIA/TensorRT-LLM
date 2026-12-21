@@ -251,9 +251,13 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
     graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
     warmup = object.__new__(DecoderWarmup)
     warmup.model = model
-    warmup.mapping = (
-        Mapping(world_size=2, cp_size=2, cp_config={"cp_type": cp_type}) if cp_type else Mapping()
-    )
+    if cp_type:
+        warmup.mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": cp_type})
+    elif enabled:
+        warmup.mapping = Mapping(world_size=4, pp_size=2, tp_size=2)
+    else:
+        warmup.mapping = Mapping()
+    warmup.dist = Mock()
     warmup.sparse_attention_config = None
     warmup._inputs = SimpleNamespace(guided_decoder=None)
     warmup._metrics = {}
@@ -276,6 +280,8 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
 
     def observe(phase):
         def forward(*args, **kwargs):
+            if phase == "_run_attention_warmup":
+                warmup.dist.tp_allgather.assert_not_called()
             if phase == "_run_autotuner_warmup":
                 assert kwargs == {"mode": AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION}
             observed.append((phase, model.use_compiled_forward()))
@@ -287,6 +293,7 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(
         "_prewarm_csa2_sparse_indexer",
         "_prewarm_minimax_m3_msa_indexer",
         "_prewarm_cute_dsl_indexer_q",
+        "_prewarm_throwaway_topk",
         "_prewarm_model_decode_kernels",
         "_prewarm_fp8_low_m_gemms",
         "_ensure_dsa_attn_metadata_for_warmup",
