@@ -319,6 +319,12 @@ directory), on an executable mount, and under trusted ancestors; otherwise
 TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
 Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
 worker claims its own local slot while preserving explicit overrides.
+When you also set `TRTLLM_CACHE_DIR` without overriding `TRITON_CACHE_DIR`,
+each worker seeds settled validated entries (valid JSON metadata and complete
+ELF binaries, up to 300 s) from `<TRTLLM_CACHE_DIR>/triton`. One elected
+worker per node publishes new settled entries back once every 60 s for 45
+minutes through atomic renames. Driver processes release their publisher lock
+before spawning MPI pool or Ray workers so an active GPU worker publishes.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its

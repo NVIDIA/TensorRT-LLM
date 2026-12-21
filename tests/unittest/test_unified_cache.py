@@ -1,13 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import builtins
+import errno
+import json
 import os
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,8 +37,10 @@ def _clear_cache_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     for name in _bootstrap._UNIFIED_CACHE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     locks_before = len(_local_cache._held_locks)
+    _local_cache.release_publisher()
     _local_cache._managed_paths.clear()
     yield
+    _local_cache.release_publisher()
     while len(_local_cache._held_locks) > locks_before:
         os.close(_local_cache._held_locks.pop())
     _local_cache._managed_paths.clear()
@@ -800,3 +807,464 @@ def test_ray_executor_strips_managed_local_cache_but_keeps_explicit_overrides(
     finally:
         if stubbed_ray:
             sys.modules.pop("tensorrt_llm.llmapi.engine_client.ray_executor", None)
+
+
+_LATER_S = 600.0
+_DEFAULT_TRITON_META = json.dumps(
+    {"name": "k", "target": {"backend": "cuda", "arch": 100, "warp_size": 32}}
+).encode()
+
+
+def _elf64(payload: bytes = b"\x90" * 64) -> bytes:
+    """Build a minimal little-endian ELF64 object with one PROGBITS section."""
+    data_off = 64
+    shoff = data_off + len(payload)
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    header[4], header[5], header[6] = 2, 1, 1
+    struct.pack_into("<HHIQQQIHHHHHH", header, 16, 1, 190, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 2, 0)
+    null_sh = bytes(64)
+    sh = struct.pack("<IIQQQQIIQQ", 0, 1, 0, 0, data_off, len(payload), 0, 0, 1, 0)
+    return bytes(header) + payload + null_sh + sh
+
+
+def _elf64_phdr_only(payload: bytes = b"\x90" * 64) -> bytes:
+    """Build a minimal sectionless ELF64 shared object with one PT_LOAD header."""
+    phoff = 64
+    phentsize = 56
+    data_off = phoff + phentsize
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    header[4], header[5], header[6] = 2, 1, 1
+    struct.pack_into(
+        "<HHIQQQIHHHHHH", header, 16, 3, 62, 1, 0, phoff, 0, 0, 64, phentsize, 1, 0, 0, 0
+    )
+    ph = struct.pack("<IIQQQQQQ", 1, 5, data_off, 0, 0, len(payload), len(payload), 0x1000)
+    return bytes(header) + ph + payload
+
+
+def _make_triton_entry(
+    root: Path,
+    key: str,
+    name: str = "k",
+    cubin: bytes | None = None,
+    meta: bytes | None = None,
+    extra: dict[str, bytes] | None = None,
+    omit_from_group: tuple[str, ...] = (),
+    unreferenced: dict[str, bytes] | None = None,
+) -> Path:
+    entry_dir = root / key
+    entry_dir.mkdir(parents=True)
+    files = {
+        f"{name}.ttir": b"ttir",
+        f"{name}.ptx": b"ptx",
+        f"{name}.json": _DEFAULT_TRITON_META if meta is None else meta,
+        f"{name}.cubin": _elf64() if cubin is None else cubin,
+    }
+    files.update(extra or {})
+    for fname, data in files.items():
+        (entry_dir / fname).write_bytes(data)
+    for fname, data in (unreferenced or {}).items():
+        (entry_dir / fname).write_bytes(data)
+    group = {
+        "child_paths": {
+            fname: str(entry_dir / fname) for fname in files if fname not in set(omit_from_group)
+        }
+    }
+    (entry_dir / f"__grp__{name}.json").write_text(json.dumps(group))
+    return entry_dir
+
+
+def _set_mtime_future(path: Path, seconds: float = 3600.0) -> None:
+    future_ts = time.time() + seconds
+    for child in path.iterdir():
+        os.utime(child, (future_ts, future_ts))
+
+
+def test_local_cache_elf_complete() -> None:
+    good = _elf64()
+    assert _local_cache.elf_complete(good)
+    for cut in (0, 10, 63, 64, 100, len(good) - 1):
+        assert not _local_cache.elf_complete(good[:cut])
+    assert not _local_cache.elf_complete(b"\x00" * len(good))
+    bad = bytearray(good)
+    struct.pack_into("<Q", bad, len(good) - 64 + 32, 10**6)
+    assert not _local_cache.elf_complete(bytes(bad))
+
+    ph_good = _elf64_phdr_only()
+    assert _local_cache.elf_complete(ph_good)
+    assert not _local_cache.elf_complete(ph_good[:-1])
+    ph_bad_entsize = bytearray(ph_good)
+    struct.pack_into("<H", ph_bad_entsize, 54, 16)
+    assert not _local_cache.elf_complete(bytes(ph_bad_entsize))
+
+
+def test_local_cache_seed_copies_only_good_entries(tmp_path: Path) -> None:
+    shared, local = tmp_path / "shared", tmp_path / "local"
+    local.mkdir()
+    good = _make_triton_entry(shared, "GOOD", unreferenced={"stray.txt": b"ignore"})
+    _make_triton_entry(shared, "EMPTYJSON", meta=b"")
+    _make_triton_entry(shared, "BADJSON", meta=b'{"name": ')
+    _make_triton_entry(shared, "NESTEDJSON", meta=b"[" * 2000)
+    _make_triton_entry(shared, "SHORTCUBIN", cubin=_elf64()[:150])
+    missing = _make_triton_entry(shared, "MISSINGCHILD")
+    (missing / "k.ptx").unlink()
+    _make_triton_entry(shared, "NOCUBIN_MANIFEST", omit_from_group=("k.cubin",))
+    _make_triton_entry(shared, "NOMETA_MANIFEST", omit_from_group=("k.json",))
+    nogroup = _make_triton_entry(shared, "NOGROUP")
+    (nogroup / "__grp__k.json").unlink()
+    sym_entry = _make_triton_entry(shared, "SYMLINK_FILE")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("do-not-copy")
+    os.symlink(outside, sym_entry / "leak.txt")
+    os.symlink(good, shared / "SYMLINK_DIR")
+    (shared / "SOONLY").mkdir()
+    (shared / "SOONLY" / "cuda_utils.so").write_bytes(_elf64())
+    (shared / "tmp.pid_1_x").mkdir()
+    (shared / ".trtllm.host.1.abc").mkdir()
+    _set_mtime_future(_make_triton_entry(shared, "YOUNG"))
+
+    now = time.time() + _LATER_S
+    copied_keys: set[str] = set()
+    stats = _local_cache.seed(
+        str(shared), str(local), min_age_s=60, now=now, copied_keys=copied_keys
+    )
+    assert stats == {"copied": 2, "present": 0, "young": 1, "incomplete": 4, "invalid": 6}
+    assert copied_keys == {"GOOD", "SOONLY"}
+    assert sorted(p.name for p in local.iterdir()) == ["GOOD", "SOONLY"]
+    assert not (local / "GOOD" / "stray.txt").exists()
+    group = json.loads((local / "GOOD" / "__grp__k.json").read_text())
+    for fname, path in group["child_paths"].items():
+        assert path == str(local / "GOOD" / fname)
+        assert Path(path).read_bytes() == (good / fname).read_bytes()
+
+    again = _local_cache.seed(str(shared), str(local), min_age_s=60, now=now)
+    assert again["copied"] == 0 and again["present"] == 2
+    assert _local_cache.seed(str(tmp_path / "nope"), str(local))["missing"] == 1
+
+
+def test_local_cache_publish_write_once_and_repairs_stale_empty_dst(tmp_path: Path) -> None:
+    local, target = tmp_path / "local", tmp_path / "shared"
+    _make_triton_entry(local, "A", unreferenced={"extra.bin": b"unreferenced"})
+    _make_triton_entry(local, "B")
+    _make_triton_entry(local, "EMPTY_OLD")
+    _make_triton_entry(local, "EMPTY_YOUNG")
+    inflight = _make_triton_entry(local, "INFLIGHT")
+    (inflight / "__grp__k.json").unlink()
+    _set_mtime_future(_make_triton_entry(local, "JUSTNOW"))
+    target.mkdir()
+    (target / "B").mkdir()
+    (target / "B" / "marker").write_text("theirs")
+    (target / "EMPTY_OLD").mkdir()
+    (target / "EMPTY_YOUNG").mkdir()
+    young_ts = time.time() + _LATER_S - 5.0
+    os.utime(target / "EMPTY_YOUNG", (young_ts, young_ts))
+
+    done: set[str] = set()
+    now = time.time() + _LATER_S
+    assert _local_cache.publish_pass(str(local), str(target), done, now=now) == 2
+    assert (target / "B" / "marker").read_text() == "theirs"
+    assert (target / "EMPTY_OLD" / "__grp__k.json").is_file()
+    assert list((target / "EMPTY_YOUNG").iterdir()) == []
+    assert "EMPTY_YOUNG" not in done
+    assert not (target / "A" / "extra.bin").exists()
+    assert not (target / "INFLIGHT").exists() and not (target / "JUSTNOW").exists()
+    assert {"A", "B", "EMPTY_OLD"} <= done
+    assert not ({"INFLIGHT", "JUSTNOW", "EMPTY_YOUNG"} & done)
+    group = json.loads((target / "A" / "__grp__k.json").read_text())
+    assert all(p.startswith(str(target / "A") + os.sep) for p in group["child_paths"].values())
+    assert not [p for p in target.iterdir() if p.name.startswith(".")]
+    assert _local_cache.publish_pass(str(local), str(target), done, now=now) == 0
+
+
+def test_local_cache_publish_errors_and_stale_temp_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    local, target, seeded = tmp_path / "local", tmp_path / "shared", tmp_path / "seeded"
+    seeded.mkdir()
+    _make_triton_entry(local, "A")
+    real_rename = os.rename
+    err: list[OSError | None] = [OSError(errno.EIO, "transient I/O error")]
+
+    def _flaky_rename(src: str, dst: str) -> None:
+        if err[0] is not None:
+            raise err[0]
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", _flaky_rename)
+    now = time.time() + _LATER_S
+
+    # seed() counts I/O failure as invalid, not present.
+    stats = _local_cache.seed(str(local), str(seeded), min_age_s=0, now=now)
+    assert stats["invalid"] == 1 and stats["present"] == 0
+
+    # Target-wide fatal errno propagates so the publisher backs off.
+    err[0] = OSError(errno.EROFS, "read-only fs")
+    with pytest.raises(OSError) as exc_info:
+        _local_cache.publish_pass(str(local), str(target), set(), settle_s=0, now=now)
+    assert exc_info.value.errno == errno.EROFS
+
+    # Non-fatal per-key failure retries up to _MAX_PUBLISH_FAILURES, then installs on recovery.
+    err[0] = OSError(errno.EIO, "transient I/O error")
+    done: set[str] = set()
+    failures: dict[str, int] = {}
+    for _ in range(2):
+        assert (
+            _local_cache.publish_pass(
+                str(local), str(target), done, settle_s=0, now=now, failures=failures
+            )
+            == 0
+        )
+        assert "A" not in done
+    err[0] = None
+    assert (
+        _local_cache.publish_pass(
+            str(local), str(target), done, settle_s=0, now=now, failures=failures
+        )
+        == 1
+    )
+    assert "A" in done and (target / "A" / "__grp__k.json").is_file()
+
+    # Stale .trtllm.* temp dirs older than STALE_TMP_AGE_S are removed; fresh ones stay.
+    stale_tmp = target / ".trtllm.host.1.old"
+    fresh_tmp = target / ".trtllm.host.1.new"
+    stale_tmp.mkdir()
+    fresh_tmp.mkdir()
+    old_ts = now - _local_cache.STALE_TMP_AGE_S - 10.0
+    os.utime(stale_tmp, (old_ts, old_ts))
+    os.utime(fresh_tmp, (now, now))
+    _local_cache._cleanup_stale_shared_temps(str(target), now)
+    assert not stale_tmp.exists() and fresh_tmp.exists()
+
+
+def test_local_cache_setup_seeds_elects_single_publisher_and_hands_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    local_root = tmp_path / "local"
+    shared_root = tmp_path / "shared"
+    shared_triton = shared_root / "triton"
+    _make_triton_entry(shared_triton, "WARM")
+
+    monkeypatch.setattr(_local_cache, "SEED_MIN_AGE_S", 0.0)
+    monkeypatch.setattr(_local_cache, "PUBLISH_EVERY_S", 0.05)
+    monkeypatch.setattr(_local_cache, "PUBLISH_FOR_S", 5.0)
+    monkeypatch.setattr(_local_cache, "PUBLISH_SETTLE_S", 0.0)
+    monkeypatch.setenv(_bootstrap._LOCAL_CACHE_ROOT_ENV, str(local_root))
+    monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(shared_root))
+
+    # Explicit TRITON_CACHE_DIR skips seeding and starts no publisher.
+    explicit_triton = str(tmp_path / "explicit-triton")
+    monkeypatch.setenv("TRITON_CACHE_DIR", explicit_triton)
+    _bootstrap._setup_unified_cache()
+    assert os.environ["TRITON_CACHE_DIR"] == explicit_triton
+    assert _local_cache._publisher_thread is None
+    monkeypatch.delenv("TRITON_CACHE_DIR")
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR")
+    while _local_cache._held_locks:
+        os.close(_local_cache._held_locks.pop())
+    _local_cache._managed_paths.clear()
+
+    _bootstrap._setup_unified_cache()
+
+    worker0_triton = Path(os.environ["TRITON_CACHE_DIR"])
+    assert (worker0_triton / "WARM" / "__grp__k.json").is_file()
+    assert _local_cache._publisher_thread is not None and _local_cache._publisher_thread.is_alive()
+
+    # A second process on the same node sees the publisher lock held and does not start one.
+    probe_code = "\n".join(
+        [
+            "import importlib.util, sys",
+            "spec = importlib.util.spec_from_file_location('_lc', sys.argv[1])",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "fd = mod._try_acquire_publisher_lock(sys.argv[2], sys.argv[3])",
+            "print('FREE' if fd is not None else 'BUSY')",
+        ]
+    )
+    probe = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            probe_code,
+            str(Path(_local_cache.__file__)),
+            str(local_root),
+            str(shared_triton),
+        ],
+        text=True,
+    ).strip()
+    assert probe == "BUSY"
+
+    # Releasing driver-managed env via strip_managed_env() frees the publisher lock for workers.
+    worker_env = dict(os.environ)
+    _local_cache.strip_managed_env(worker_env)
+    assert "TRITON_CACHE_DIR" not in worker_env
+    assert _local_cache._publisher_thread is None
+
+    # A spawned worker now claims the publisher lock and publishes its compiled entry back.
+    spawn_code = "\n".join(
+        [
+            "import importlib.util, os, sys, time",
+            "spec = importlib.util.spec_from_file_location('_lc', sys.argv[1])",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "mod.PUBLISH_EVERY_S = 0.05",
+            "mod.PUBLISH_FOR_S = 0.3",
+            "mod.PUBLISH_SETTLE_S = 0.0",
+            "ws = mod.setup()",
+            "assert mod._publisher_thread is not None",
+            "mod._publisher_thread.join(timeout=10)",
+            "print(ws)",
+        ]
+    )
+    worker1_triton = local_root / "worker-1" / "triton"
+    _make_triton_entry(worker1_triton, "COMPILED_BY_WORKER")
+    for p in (local_root / "worker-1", worker1_triton):
+        os.chmod(p, 0o700)
+    out = subprocess.check_output(
+        [sys.executable, "-c", spawn_code, str(Path(_local_cache.__file__))],
+        env=worker_env,
+        text=True,
+        timeout=15,
+    ).strip()
+    assert out == str(local_root / "worker-1")
+    assert (shared_triton / "COMPILED_BY_WORKER" / "__grp__k.json").is_file()
+
+
+def test_local_cache_install_entry_atomic_against_concurrent_seed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    local, shared, peer = tmp_path / "local", tmp_path / "shared", tmp_path / "peer"
+    shared.mkdir()
+    peer.mkdir()
+    _make_triton_entry(local, "K0")
+
+    shared_prefix = str(shared) + os.sep
+    hook_calls = [0]
+    in_hook = [False]
+    observed: list[dict[str, int]] = []
+    real_open = builtins.open
+    real_rename = os.rename
+    real_replace = os.replace
+    real_link = os.link
+
+    def _probe_peer() -> None:
+        if in_hook[0]:
+            return
+        in_hook[0] = True
+        try:
+            hook_calls[0] += 1
+            observed.append(_local_cache.seed(str(shared), str(peer), min_age_s=0))
+        finally:
+            in_hook[0] = False
+
+    def _hooked_open(
+        path: str | os.PathLike[str], mode: str = "r", *args: object, **kwargs: object
+    ):
+        if any(m in mode for m in ("w", "a", "x", "+")) and str(path).startswith(shared_prefix):
+            _probe_peer()
+        return real_open(path, mode, *args, **kwargs)
+
+    def _wrap_fs(fn):
+        def _wrapped(src: str, dst: str, *args: object, **kwargs: object):
+            if str(dst).startswith(shared_prefix):
+                _probe_peer()
+            return fn(src, dst, *args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(_local_cache, "open", _hooked_open, raising=False)
+    monkeypatch.setattr(_local_cache.os, "rename", _wrap_fs(real_rename))
+    monkeypatch.setattr(_local_cache.os, "replace", _wrap_fs(real_replace))
+    monkeypatch.setattr(_local_cache.os, "link", _wrap_fs(real_link))
+
+    assert _local_cache.publish_pass(str(local), str(shared), set(), settle_s=0) == 1
+    assert hook_calls[0] >= 5
+    assert all(s["copied"] == 0 and s["incomplete"] == 0 and s["invalid"] == 0 for s in observed), (
+        observed
+    )
+    assert list(peer.iterdir()) == []
+
+    final = _local_cache.seed(str(shared), str(peer), min_age_s=0)
+    assert final["copied"] == 1 and final["invalid"] == 0 and final["incomplete"] == 0
+
+
+def test_local_cache_concurrent_publish_and_seed(tmp_path: Path) -> None:
+    race_code = "\n".join(
+        [
+            "import importlib.util, os, sys, time",
+            "spec = importlib.util.spec_from_file_location('_lc', sys.argv[1])",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "shared, local, go_file, done_dir, wid = sys.argv[2:7]",
+            "while not os.path.exists(go_file):",
+            "    time.sleep(0.005)",
+            "bad, copied = 0, 0",
+            "seeded_dir = local + '.seeded'",
+            "os.makedirs(seeded_dir, exist_ok=True)",
+            "for _ in range(3):",
+            "    mod.publish_pass(local, shared, set(), settle_s=0)",
+            "    stats = mod.seed(shared, seeded_dir, min_age_s=0)",
+            "    bad += stats['invalid'] + stats['incomplete']",
+            "    copied += stats['copied']",
+            "open(os.path.join(done_dir, wid), 'w').close()",
+            "while len(os.listdir(done_dir)) < 4:",
+            "    time.sleep(0.005)",
+            "stats = mod.seed(shared, seeded_dir, min_age_s=0)",
+            "bad += stats['invalid'] + stats['incomplete']",
+            "copied += stats['copied']",
+            "print(f'{bad} {copied}')",
+        ]
+    )
+    shared = tmp_path / "shared"
+    done_dir = tmp_path / "done"
+    go_file = tmp_path / "go"
+    shared.mkdir()
+    done_dir.mkdir()
+    local_dirs = []
+    for wid in range(4):
+        local = tmp_path / f"local{wid}"
+        for idx in range(25):
+            _make_triton_entry(local, f"K{idx:02d}", extra={"pad.bin": os.urandom(4096)})
+        local_dirs.append(local)
+
+    procs = []
+    try:
+        for wid, local in enumerate(local_dirs):
+            procs.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        race_code,
+                        str(Path(_local_cache.__file__)),
+                        str(shared),
+                        str(local),
+                        str(go_file),
+                        str(done_dir),
+                        str(wid),
+                    ],
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        go_file.write_text("go")
+        outs = [proc.communicate(timeout=120)[0].strip() for proc in procs]
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+    assert [proc.returncode for proc in procs] == [0] * 4
+    assert outs == ["0 25"] * 4
+    expected_keys = [f"K{idx:02d}" for idx in range(25)]
+    assert sorted(p.name for p in shared.iterdir()) == expected_keys
+    for local in local_dirs:
+        seeded = Path(f"{local}.seeded")
+        assert sorted(p.name for p in seeded.iterdir()) == expected_keys
+        for entry_dir in seeded.iterdir():
+            group = json.loads((entry_dir / "__grp__k.json").read_text())
+            assert all(
+                Path(p).parent == entry_dir and Path(p).stat().st_size > 0
+                for p in group["child_paths"].values()
+            )
