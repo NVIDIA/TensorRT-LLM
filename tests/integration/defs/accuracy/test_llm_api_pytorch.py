@@ -3743,6 +3743,45 @@ class TestLagunaXS_2_1(LlmapiAccuracyTestHarness):
 
 @pytest.mark.skip_less_device_memory(80000)
 @skip_pre_blackwell
+class TestQwen3_30B_A3B(LlmapiAccuracyTestHarness):
+    MODEL_NAME = "Qwen3/Qwen3-30B-A3B"
+    MODEL_PATH = f"{llm_models_root()}/Qwen3/saved_models_Qwen3-30B-A3B_nvfp4_hf"
+
+    def test_nvfp4_activation_4over6(self, tmp_path):
+        """NVFP4 with Four Over Six activation quantization (activation_4over6).
+
+        Four Over Six changes only how NVFP4 activations are quantized, so it
+        applies to the NVFP4 attention projections of this ModelOpt export; the
+        MoE experts are unchanged. The setting has no runtime override, so the
+        test serves a copy of the checkpoint whose hf_quant_config.json adds the
+        entry; every other file is a symlink to the original.
+        """
+        source = Path(self.MODEL_PATH)
+        model_dir = tmp_path / "Qwen3-30B-A3B-NVFP4-4over6"
+        model_dir.mkdir()
+        for path in source.iterdir():
+            if path.name != "hf_quant_config.json":
+                (model_dir / path.name).symlink_to(path)
+        hf_quant_config = json.loads(
+            (source / "hf_quant_config.json").read_text())
+        quantization = hf_quant_config["quantization"]
+        # Without NVFP4 attention projections the test would not exercise 4/6.
+        assert quantization["quant_algo"] == "NVFP4"
+        assert not any("self_attn" in name
+                       for name in quantization.get("exclude_modules") or [])
+        quantization["activation_4over6"] = {"err_mode": "MSE", "e4m3_max": 256}
+        (model_dir / "hf_quant_config.json").write_text(
+            json.dumps(hf_quant_config))
+
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.6)
+        with LLM(str(model_dir), kv_cache_config=kv_cache_config) as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm, extra_acc_spec="activation_4over6")
+
+
+@pytest.mark.skip_less_device_memory(80000)
+@skip_pre_blackwell
 class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen/Qwen3.6-35B-A3B"
     MODEL_PATH = f"{llm_models_root()}/Qwen3.6-35B-A3B-NVFP4"
