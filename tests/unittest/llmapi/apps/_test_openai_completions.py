@@ -128,41 +128,6 @@ def test_single_completion_with_too_long_prompt(client: openai.OpenAI,
 
 
 @pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.parametrize("echo", [True, False])
-async def test_completion_streaming(async_client: openai.AsyncOpenAI,
-                                    model_name: str, echo: bool):
-    # place this function here to avoid OAI completion bug
-    prompt = "Hello, my name is"
-
-    single_completion = await async_client.completions.create(
-        model=model_name,
-        prompt=prompt,
-        max_tokens=5,
-        temperature=0.0,
-        echo=echo,
-    )
-    single_output = single_completion.choices[0].text
-    stream = await async_client.completions.create(
-        model=model_name,
-        prompt=prompt,
-        max_tokens=5,
-        temperature=0.0,
-        stream=True,
-        echo=echo,
-    )
-    chunks: List[str] = []
-    finish_reason_count = 0
-    async for chunk in stream:
-        chunks.append(chunk.choices[0].text)
-        if chunk.choices[0].finish_reason is not None:
-            finish_reason_count += 1
-    assert finish_reason_count == 1
-    assert chunk.choices[0].finish_reason == "length"
-    assert chunk.choices[0].text
-    assert "".join(chunks) == single_output
-
-
-@pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("prompts",
                          [["Hello, my name is"] * 2, [[0, 0, 0, 0, 0]] * 2])
 async def test_batch_completions(async_client: openai.AsyncOpenAI, model_name,

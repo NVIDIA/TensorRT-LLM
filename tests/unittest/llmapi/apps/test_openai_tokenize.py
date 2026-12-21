@@ -24,6 +24,8 @@ from pydantic import ValidationError
 
 from tensorrt_llm.serve.openai_protocol import TokenizeRequest
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_missing_prompt_rejected():
     with pytest.raises(ValidationError):

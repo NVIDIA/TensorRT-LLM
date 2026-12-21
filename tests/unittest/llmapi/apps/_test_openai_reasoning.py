@@ -57,15 +57,12 @@ def client(server: RemoteOpenAIServer) -> openai.OpenAI:
     return server.get_client()
 
 
-@pytest.mark.parametrize("use_beam_search", [False, True])
-def test_reasoning_parser(client: openai.OpenAI, model_name: str, backend: str,
-                          enable_beam_search: bool, max_beam_width: int,
-                          use_beam_search: bool):
-    if backend == "pytorch" and use_beam_search != enable_beam_search:
-        pytest.skip("PyTorch backend fixes beam width on startup.")
-
+def test_reasoning_parser(client: openai.OpenAI, model_name: str,
+                          enable_beam_search: bool, max_beam_width: int):
+    # The PyTorch backend fixes the beam width at startup, so each server runs
+    # the request type that matches its beam width.
     messages = [{"role": "user", "content": "hi"}]
-    if not use_beam_search:
+    if not enable_beam_search:
         n, extra_body = 1, None
     else:
         n, extra_body = max_beam_width, dict(use_beam_search=True)

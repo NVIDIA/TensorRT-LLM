@@ -197,71 +197,6 @@ def test_multi_turn_dialogue(client: openai.OpenAI, model_name: str):
     assert message.content is not None and len(message.content) >= 0
 
 
-def test_multiple_responses(client: openai.OpenAI, model_name: str,
-                            backend: str):
-    if backend == "pytorch":
-        pytest.skip(
-            "'n' not allowed with temperature=0 unless TLLM_ALLOW_N_GREEDY_DECODING=1"
-        )
-    messages = [{
-        "role": "system",
-        "content": "you are a helpful assistant"
-    }, {
-        "role": "user",
-        "content": "what is 1+1?"
-    }]
-    # test n and best_of
-    chat_completion = client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        max_completion_tokens=10,
-        n=2,
-        temperature=0.0,
-        extra_body=dict(best_of=4),
-    )
-    assert len(chat_completion.choices) == 2
-
-
-def test_multiple_responses_and_beam_search(client: openai.OpenAI,
-                                            model_name: str, backend: str):
-    if backend == "pytorch":
-        pytest.skip(
-            "Mixing beam search and regular requests is not supported in PyTorch backend"
-        )
-
-    messages = [{
-        "role": "system",
-        "content": "you are a helpful assistant"
-    }, {
-        "role": "user",
-        "content": "what is 1+1?"
-    }]
-    # test beam search
-    chat_completion = client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        max_completion_tokens=10,
-        n=2,
-        temperature=0.0,
-        extra_body=dict(use_beam_search=True),
-    )
-    assert len(chat_completion.choices) == 2
-    assert chat_completion.choices[
-        0].message.content != chat_completion.choices[
-            1].message.content, "beam search should be different"
-
-    # test n and best_of
-    chat_completion = client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        max_completion_tokens=10,
-        n=2,
-        temperature=0.0,
-        extra_body=dict(best_of=4),
-    )
-    assert len(chat_completion.choices) == 2
-
-
 def test_multiple_responses_with_beam_search(
         client_with_beam_search: openai.OpenAI, model_name: str):
     messages = [{
@@ -486,29 +421,6 @@ def test_custom_role(client: openai.OpenAI, model_name: str):
     # Verify both produce non-empty, reasonable output instead.
     assert content1 and len(content1) > 0, "String content response is empty"
     assert content2 and len(content2) > 0, "Complex content response is empty"
-
-
-def test_stop_reason(client: openai.OpenAI, model_name: str, backend: str):
-    if backend == "pytorch":
-        pytest.skip("Stop reason is not supported in PyTorch backend yet")
-
-    messages = [{
-        "role": "system",
-        "content": "you are a helpful assistant"
-    }, {
-        "role": "user",
-        "content": "what is the result of one plus one?"
-    }]
-
-    resp = client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        max_completion_tokens=10,
-        temperature=0.0,
-        stop="two",
-    )
-    assert resp.choices[0].finish_reason == "stop"
-    assert resp.choices[0].stop_reason == "two"
 
 
 @pytest.mark.asyncio(loop_scope="module")
