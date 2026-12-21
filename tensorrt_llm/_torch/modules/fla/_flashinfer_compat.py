@@ -141,6 +141,18 @@ def get_current_sm_version(device: Optional[torch.device] = None) -> int:
     return get_sm_version()
 
 
+@functools.cache
+def is_gdn_cute_target_compatible(sm_version: int) -> bool:
+    """Require a native CuTe compiler target when the worker SM differs from device zero."""
+    if sm_version == get_sm_version():
+        return True
+    try:
+        dsl = importlib.import_module("cutlass.cutlass_dsl").CuTeDSL._get_dsl()
+        return dsl.envar.arch == f"sm_{sm_version}a"
+    except (ImportError, AttributeError, RuntimeError, ValueError):
+        return False
+
+
 def is_flashinfer_prefill_available(sm_version: Optional[int] = None) -> bool:
     """Return whether FlashInfer's plain GDN chunk-prefill entry can run on this GPU."""
     fi_mod = get_flashinfer_module()
@@ -148,6 +160,8 @@ def is_flashinfer_prefill_available(sm_version: Optional[int] = None) -> bool:
         return False
 
     arch_sm = get_current_sm_version() if sm_version is None else sm_version
+    if not is_gdn_cute_target_compatible(arch_sm):
+        return False
     arch_major = arch_sm // 10
     if arch_major == 10:
         cuda_major = _cuda_major_version()

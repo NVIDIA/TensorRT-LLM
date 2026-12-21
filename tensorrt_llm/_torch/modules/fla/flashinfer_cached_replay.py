@@ -29,14 +29,18 @@ from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
     get_current_sm_version,
     get_ring_replay_compat,
+    is_gdn_cute_target_compatible,
 )
 from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
 
 
 def is_flashinfer_cached_replay_available() -> bool:
-    """Whether the FlashInfer ring replay kernel is importable on this GPU."""
-    return get_ring_replay_compat().available and is_flashinfer_gdn_decode_supported_arch(
-        get_current_sm_version()
+    """Whether the worker can run the FlashInfer ring replay kernel."""
+    sm_version = get_current_sm_version()
+    return (
+        is_flashinfer_gdn_decode_supported_arch(sm_version)
+        and is_gdn_cute_target_compatible(sm_version)
+        and get_ring_replay_compat().available
     )
 
 

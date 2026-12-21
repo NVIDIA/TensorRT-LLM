@@ -11,7 +11,8 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
     get_bf16_state_decode_compat, get_current_sm_version,
-    get_wide_vec_compiled_entry, launch_wide_vec_compiled)
+    get_wide_vec_compiled_entry, is_gdn_cute_target_compatible,
+    launch_wide_vec_compiled)
 from tensorrt_llm._torch.modules.fla.utils import custom_device_ctx
 from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
 
@@ -213,8 +214,9 @@ def _can_use_flashinfer_gdn_decode(
     # Blackwell (SM100/SM103) only; on consumer Blackwell (SM120) and other archs
     # it aborts at launch -> fall back to the Triton fused-recurrent kernel.
     device = initial_state_source.device if initial_state_source is not None else None
-    if not is_flashinfer_gdn_decode_supported_arch(
-            get_current_sm_version(device)):
+    sm_version = get_current_sm_version(device)
+    if not (is_flashinfer_gdn_decode_supported_arch(sm_version)
+            and is_gdn_cute_target_compatible(sm_version)):
         return False
     if initial_state_source is None:
         return False

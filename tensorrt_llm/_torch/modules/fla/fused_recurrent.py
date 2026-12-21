@@ -34,9 +34,7 @@ from tensorrt_llm._torch.modules.fla.utils import input_guard
     "CACHE_INTERMEDIATE_STATES":
     lambda args: args["intermediate_states_buffer"] is not None,
 })
-@triton.jit(do_not_specialize=[
-    "T", "stride_h0_slot", "stride_inter_slot", "stride_inter_step"
-])
+@triton.jit(do_not_specialize=["T"])
 def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     q,
     k,

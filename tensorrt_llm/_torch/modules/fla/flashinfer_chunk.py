@@ -100,7 +100,7 @@ def _int32_cu_seqlens(cu_seqlens: torch.Tensor) -> torch.Tensor:
         # A graph replays on later iterations: it must record the cast itself
         # instead of reading the cached cast of the iteration it was captured in.
         return cu_seqlens.to(torch.int32)
-    key = (cu_seqlens.data_ptr(), cu_seqlens.numel(), cu_seqlens.device.index)
+    key = (cu_seqlens.data_ptr(), cu_seqlens.numel(), cu_seqlens.get_device())
     cached = _int32_cu_seqlens_cache.get(key)
     if cached is None:
         if len(_int32_cu_seqlens_cache) >= _INT32_CU_SEQLENS_CACHE_MAX:
@@ -130,15 +130,14 @@ def chunk_gated_delta_rule_indexed_direct(
     """The indexed single-launch path of ``chunk_gated_delta_rule`` for callers
     holding FlashInfer's own layouts: packed contiguous ``[T, H, D]`` q/k/v, the
     ``[T, HV]`` fp32 linear-space gate and fp32 beta, a ``[T, HV, V]`` output view
-    and int32/int64 pool slots (read and written in place). No layout, dtype or
-    gate-space work and no re-validation, just the launch: ~12 us of host time
-    against ~23 for the generic entry on the same call. Returns False without
+    and int32/int64 pool slots (read and written in place). The caller supplies
+    16-byte aligned gate and beta views from prefill scratch. Returns False without
     launching when the direct launcher is unavailable or the sequence count is
     above the indexed threshold; the caller then uses the generic entry."""
     enabled = _INDEXED_STATE_IO if indexed_state_io is None else indexed_state_io
     if (
         not enabled
-        or cu_seqlens.shape[0] - 1 > _INDEXED_STATE_IO_MAX_SEQS
+        or cu_seqlens.numel() - 1 > _INDEXED_STATE_IO_MAX_SEQS
         or not is_sm_100f(get_current_sm_version(pool.device))
     ):
         return False
@@ -164,15 +163,11 @@ def chunk_gated_delta_rule_indexed_direct(
     return True
 
 
-def _aligned_rows(tensor: torch.Tensor, start: int, end: int) -> torch.Tensor:
-    """Return rows ``[start, end)`` of ``tensor``, copied if the view is not 16-byte aligned.
-
-    FlashInfer's GDN prefill kernels assume 16-byte aligned operands. A ``g`` or
-    ``beta`` row holds one fp32 value per value head, so a row slice can start off
-    that boundary, e.g. at an odd token with 6 value heads.
-    """
-    rows = tensor[start:end]
-    return rows if rows.data_ptr() % 16 == 0 else rows.clone()
+def _aligned_rows(rows: torch.Tensor) -> torch.Tensor:
+    """FlashInfer requires packed gate and beta rows with a 16-byte aligned start."""
+    if rows.data_ptr() % 16 or not rows.is_contiguous():
+        return rows.clone(memory_format=torch.contiguous_format)
+    return rows
 
 
 # Mirror the @torch.compiler.disable on the legacy Triton wrapper
@@ -258,9 +253,7 @@ def chunk_gated_delta_rule(
             g2 = g2.contiguous()
     else:
         g2 = torch.exp(g.squeeze(0))
-    # ``.to(torch.float32)`` allocates a fresh contiguous fp32 tensor when the
-    # source is bf16 (the common case), or returns the (already contiguous)
-    # input view when beta is already fp32 — no .contiguous() needed.
+    # A float32 beta can retain the caller's strides and storage offset until the launch.
     beta2 = beta.squeeze(0).to(torch.float32)
 
     # --- Step 3: emulate use_qk_l2norm_in_kernel -------------------------
@@ -302,6 +295,8 @@ def chunk_gated_delta_rule(
         assert initial_state_indices.dtype in (torch.int32, torch.int64), (
             f"state_indices must be int32/int64, got {initial_state_indices.dtype}"
         )
+        g2 = _aligned_rows(g2)
+        beta2 = _aligned_rows(beta2)
         launcher = get_sm100_prefill_direct_launcher()
         if launcher is not None:
             # Same call the public wrapper makes after its checks (scale
@@ -430,8 +425,8 @@ def chunk_gated_delta_rule(
             q=q3[tok_lo:tok_hi],
             k=k3[tok_lo:tok_hi],
             v=v3[tok_lo:tok_hi],
-            g=_aligned_rows(g2, tok_lo, tok_hi),
-            beta=_aligned_rows(beta2, tok_lo, tok_hi),
+            g=_aligned_rows(g2[tok_lo:tok_hi]),
+            beta=_aligned_rows(beta2[tok_lo:tok_hi]),
             scale=scale,
             initial_state=gathered_init,
             cu_seqlens=group_cu,

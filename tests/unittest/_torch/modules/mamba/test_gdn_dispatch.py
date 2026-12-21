@@ -37,6 +37,7 @@ from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch, is_sm_1
 
 def _reset_compat_caches() -> None:
     fi_compat._sm_version_for_device.cache_clear()
+    fi_compat.is_gdn_cute_target_compatible.cache_clear()
     fi_compat.get_flashinfer_module.cache_clear()
     fi_compat._get_flashinfer_gdn_prefill_module.cache_clear()
     fi_compat.get_sm100_prefill_direct_launcher.cache_clear()
@@ -160,14 +161,14 @@ def test_compat_missing_prefill_direct_launcher_falls_back_to_public(monkeypatch
 
     fake_fi = types.SimpleNamespace(chunk_gated_delta_rule=fake_public)
 
-    def fake_import(name: str):
+    def fake_import(name: str, package: str | None = None):
         if name == "flashinfer.gdn_kernels.blackwell.gdn_prefill":
             return fake_blackwell_mod
         if name == "flashinfer":
             return fake_fi
         raise ImportError(name)
 
-    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    monkeypatch.setattr(fi_compat, "importlib", SimpleNamespace(import_module=fake_import))
     monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda *_args, **_kw: True)
 
     assert fi_compat.get_sm100_prefill_direct_launcher() is None
@@ -242,12 +243,12 @@ def test_compat_missing_wide_vec_symbols_falls_back_to_public_decode(monkeypatch
         gated_delta_rule_mtp=fake_mtp,
     )
 
-    def fake_import(name: str):
+    def fake_import(name: str, package: str | None = None):
         if name == "flashinfer.gdn_kernels.gdn_decode_bf16_state":
             return fake_mod
         raise ImportError(name)
 
-    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    monkeypatch.setattr(fi_compat, "importlib", SimpleNamespace(import_module=fake_import))
 
     compat = fi_compat.get_bf16_state_decode_compat()
     assert compat.available is True
@@ -293,9 +294,13 @@ def test_compat_ring_replay_incompatibility_disables_ring_cleanly(monkeypatch, a
     """Incompatible FlashInfer ring symbols mark ring replay unavailable for clean fallback."""
     fake_mod = types.SimpleNamespace(**attrs)
     monkeypatch.setattr(
-        fi_compat.importlib,
-        "import_module",
-        lambda name: fake_mod if name.endswith("gdn_decode_bf16_wy_ucache_flush") else None,
+        fi_compat,
+        "importlib",
+        SimpleNamespace(
+            import_module=lambda name, package=None: (
+                fake_mod if name.endswith("gdn_decode_bf16_wy_ucache_flush") else None
+            )
+        ),
     )
     monkeypatch.setattr(
         flashinfer_cached_replay,
@@ -319,40 +324,29 @@ def test_gdn_dispatch_short_circuits_flashinfer_probes(monkeypatch):
         "get_bf16_state_decode_compat",
         lambda: pytest.fail("decode probe must short-circuit"),
     )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: False)
 
-    # Case 1: Disabled via environment variables on supported arch.
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
-    )
+    monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda: 90)
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
     d_disabled = _make_dispatch()
     assert d_disabled.use_flashinfer_prefill is False
     assert d_disabled.flashinfer_decode_eligible is False
 
-    # Case 2: Unsupported arch with env vars enabled.
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
-    )
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: False
-    )
+    monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda: 80)
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
     d_arch = _make_dispatch()
     assert d_arch.use_flashinfer_prefill is False
     assert d_arch.flashinfer_decode_eligible is False
 
-    # Case 3: Non-128 head dim on supported decode arch skips decode probe.
-    monkeypatch.setattr(
-        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
-    )
-    d_head64 = _make_dispatch(head_k_dim=64, head_v_dim=64, conv_dim_per_tp=1024)
-    assert d_head64.flashinfer_decode_eligible is False
+    for sm in (90, 120):
+        monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda sm=sm: sm)
+        d_head64 = _make_dispatch(head_k_dim=64, head_v_dim=64, conv_dim_per_tp=1024)
+        assert d_head64.prefill_chunk_fn is triton_chunk_fn
+        assert not d_head64.prefill_g_is_linear
+        assert not d_head64.prefill_graphable
+        assert not d_head64.prefill_needs_state_workspace
+        assert not d_head64.flashinfer_decode_eligible
 
 
 @pytest.mark.cpu_only
@@ -372,7 +366,7 @@ def test_gdn_dispatch_isolates_blackwell_kernel_imports(monkeypatch):
     )
     fake_splitk = SimpleNamespace(name="splitk")
 
-    def fake_import(name: str):
+    def fake_import(name: str, package: str | None = None):
         if name.endswith(".resident_fp8_gemm"):
             raise ImportError("resident_fp8_gemm unavailable")
         if name.endswith(".gdn_verify_tcgen05"):
@@ -381,7 +375,7 @@ def test_gdn_dispatch_isolates_blackwell_kernel_imports(monkeypatch):
             return fake_splitk
         raise ImportError(name)
 
-    monkeypatch.setattr(gdn_dispatch.importlib, "import_module", fake_import)
+    monkeypatch.setattr(gdn_dispatch, "importlib", SimpleNamespace(import_module=fake_import))
     try:
         assert gdn_dispatch.GDNKernelDispatch.get_resident_fp8_gemm_mod() is None
         assert gdn_dispatch.GDNKernelDispatch.verify_tcgen05_supported(4, 8, 4) is True
@@ -490,7 +484,7 @@ def test_prefill_fallback_on_missing_api_plain_kernel_cuda_or_shape(monkeypatch,
     )
     monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
     monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda *_args, **_kw: 100)
-    monkeypatch.setattr(fi_compat, "get_current_sm_version", lambda *_args, **_kw: 100)
+    monkeypatch.setattr(fi_compat, "get_sm_version", lambda: 100)
     monkeypatch.setattr(
         fi_compat, "_cuda_major_version", lambda: 12 if case == "cuda12_sm100" else 13
     )
@@ -505,14 +499,14 @@ def test_prefill_fallback_on_missing_api_plain_kernel_cuda_or_shape(monkeypatch,
         fake_fi = types.SimpleNamespace(chunk_gated_delta_rule=lambda *a, **k: None)
         fake_prefill = types.SimpleNamespace(chunk_gated_delta_rule_sm100=lambda *a, **k: None)
 
-    def fake_import(name: str):
+    def fake_import(name: str, package: str | None = None):
         if name == "flashinfer":
             return fake_fi
         if name == "flashinfer.gdn_prefill":
             return fake_prefill
         raise ImportError(name)
 
-    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    monkeypatch.setattr(fi_compat, "importlib", SimpleNamespace(import_module=fake_import))
     dims = (
         dict(head_k_dim=128, head_v_dim=64, conv_dim_per_tp=1536)
         if case == "rectangular_kv"
@@ -542,12 +536,12 @@ def test_decode_fallback_when_compat_import_raises(monkeypatch, exc_cls):
     )
     monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
 
-    def fake_import(name: str):
+    def fake_import(name: str, package: str | None = None):
         if name == "flashinfer.gdn_kernels.gdn_decode_bf16_state":
             raise exc_cls("incompatible flashinfer decode build")
         raise ImportError(name)
 
-    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    monkeypatch.setattr(fi_compat, "importlib", SimpleNamespace(import_module=fake_import))
     dispatch = _make_dispatch()
     assert dispatch.flashinfer_decode_eligible is False
     assert dispatch.flashinfer_verify_eligible is False
@@ -563,6 +557,9 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
     scatter_calls: list[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
 
     def fake_direct(*args, **kwargs):
+        for actual, expected in zip(args[3:5], (g, beta)):
+            assert actual.data_ptr() % 16 == 0
+            assert torch.equal(actual, expected.squeeze(0))
         direct_calls.append(kwargs)
 
     def fake_public(**kwargs):
@@ -597,8 +594,8 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
     q = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
     k = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
     v = torch.zeros(1, 4, 4, 16, dtype=torch.bfloat16)
-    g = torch.ones(1, 4, 4, dtype=torch.float32)
-    beta = torch.ones(1, 4, 4, dtype=torch.float32)
+    g = torch.linspace(0, 1, 17, dtype=torch.float32)[1:].view(1, 4, 4)
+    beta = torch.linspace(1, 0, 17, dtype=torch.float32)[1:].view(1, 4, 4)
     cu = torch.tensor([0, 4], dtype=torch.int64)
     pool = torch.zeros(4, 4, 16, 16, dtype=torch.bfloat16)
     indices = torch.tensor([1], dtype=torch.int32)
@@ -653,8 +650,8 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
             q.squeeze(0),
             k.squeeze(0),
             v.squeeze(0),
-            g.squeeze(0),
-            beta.squeeze(0),
+            g.squeeze(0).clone(),
+            beta.squeeze(0).clone(),
             out.squeeze(0),
             cu,
             pool,
@@ -681,6 +678,29 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
     )
     assert len(direct_calls) == 2
     assert len(gather_calls) == 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("options", [{"scratch": False}, {"beta_dtype": torch.bfloat16}])
+def test_fused_prefill_rejects_incompatible_output_options(options):
+    dispatch = _make_dispatch(fused_prefill=True)
+    with pytest.raises(ValueError, match="scratch=True and FP32 beta"):
+        dispatch.conv_prefill(
+            mixed_qkv=torch.empty(1, 2048, dtype=torch.bfloat16),
+            conv_weight=torch.empty(2048, 4, dtype=torch.bfloat16),
+            conv_bias=None,
+            conv_states=torch.zeros(1, 2048, 3, dtype=torch.bfloat16),
+            has_initial_state=torch.tensor([False]),
+            cache_indices=torch.tensor([0], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            a=torch.empty(1, 8, dtype=torch.bfloat16),
+            b=torch.empty(1, 8, dtype=torch.bfloat16),
+            A_log=torch.empty(8),
+            dt_bias=torch.empty(8),
+            g_linear=True,
+            use_fused_prefill_conv=True,
+            **options,
+        )
 
 
 @pytest.mark.cpu_only
@@ -810,9 +830,13 @@ def test_ring_replay_probe_is_readonly_until_strided_launch(monkeypatch):
         gated_delta_rule_mtp_ucache_flush=lambda **kw: calls.append(fake_mod._STRIDED_QKV),
     )
     monkeypatch.setattr(
-        fi_compat.importlib,
-        "import_module",
-        lambda name: fake_mod if name.endswith("gdn_decode_bf16_wy_ucache_flush") else None,
+        fi_compat,
+        "importlib",
+        SimpleNamespace(
+            import_module=lambda name, package=None: (
+                fake_mod if name.endswith("gdn_decode_bf16_wy_ucache_flush") else None
+            )
+        ),
     )
     monkeypatch.setattr(
         flashinfer_cached_replay,
@@ -1011,6 +1035,8 @@ def test_gpu_prefill_fallback_parity_when_private_launcher_missing(monkeypatch):
 
     def _spy_public(*args, **kwargs):
         routes.append("public_wrapper")
+        assert kwargs["g"].data_ptr() % 16 == 0
+        assert kwargs["beta"].data_ptr() % 16 == 0
         return real_public(*args, **kwargs)
 
     monkeypatch.setattr(flashinfer_chunk, "get_sm100_prefill_direct_launcher", lambda: _spy_direct)
@@ -1045,12 +1071,17 @@ def test_gpu_prefill_fallback_parity_when_private_launcher_missing(monkeypatch):
     )
 
     monkeypatch.setattr(flashinfer_chunk, "get_sm100_prefill_direct_launcher", lambda: None)
+    # Offset both inputs by one float to exercise alignment in the public fallback.
+    gates = torch.empty(2 * T * HV + 1, device=dev, dtype=torch.float32)[1:].view(2, 1, T, HV)
+    gates[0].copy_(g.exp())
+    gates[1].copy_(beta)
     out_fb, _ = flashinfer_chunk.chunk_gated_delta_rule(
         q=q,
         k=k,
         v=v,
-        g=g,
-        beta=beta,
+        g=gates[0],
+        beta=gates[1],
+        g_is_linear=True,
         initial_state=pool_fb,
         initial_state_indices=indices,
         inplace_indexed_state_update=True,
@@ -1153,41 +1184,56 @@ def test_gpu_decode_fallback_parity_when_wide_vec_private_symbols_missing(monkey
 
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("_clean_compat_caches")
-def test_prefill_probe_uses_active_cuda_device_not_device_zero(monkeypatch):
-    """Mixed-GPU workers probe the current CUDA device instead of device 0."""
-    device_props = {
-        0: SimpleNamespace(major=9, minor=0),
-        1: SimpleNamespace(major=10, minor=0),
-    }
-    monkeypatch.setattr(fi_compat.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(fi_compat.torch.cuda, "current_device", lambda: 1)
-    monkeypatch.setattr(
-        fi_compat.torch.cuda, "get_device_properties", lambda idx: device_props[idx]
+@pytest.mark.parametrize(
+    "first_sm,target,eligible",
+    [(90, "sm_100a", True), (80, "sm_80", False), (80, "sm_100f", False), (80, None, False)],
+)
+def test_flashinfer_on_mixed_devices_requires_native_worker_target(
+    monkeypatch, first_sm, target, eligible
+):
+    """The SM100 worker needs its own binding and a native CuTe target."""
+    monkeypatch.setattr(fi_compat, "get_sm_version", lambda: first_sm)
+    cuda = SimpleNamespace(
+        is_available=lambda: True,
+        current_device=lambda: 1,
+        get_device_properties=lambda idx: SimpleNamespace(major=(first_sm // 10, 10)[idx], minor=0),
     )
+    monkeypatch.setattr(fi_compat, "torch", SimpleNamespace(cuda=cuda))
     monkeypatch.setattr(fi_compat, "_cuda_major_version", lambda: 13)
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
-    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "0")
+    monkeypatch.setattr(fused_sigmoid_gating_recurrent, "_DISABLE_FLASHINFER_GDN", False)
 
-    fake_fi = types.SimpleNamespace(chunk_gated_delta_rule=lambda *a, **k: None)
-    fake_prefill = types.SimpleNamespace(
-        chunk_gated_delta_rule_sm90=None,
-        chunk_gated_delta_rule_sm100=lambda *a, **k: None,
-    )
-
-    def fake_import(name: str):
+    def fake_import(name: str, package: str | None = None):
         if name == "flashinfer":
-            return fake_fi
+            return SimpleNamespace(chunk_gated_delta_rule=lambda **kw: None)
         if name == "flashinfer.gdn_prefill":
-            return fake_prefill
+            return SimpleNamespace(
+                chunk_gated_delta_rule_sm90=None, chunk_gated_delta_rule_sm100=lambda **kw: None
+            )
+        if name == "cutlass.cutlass_dsl" and target is not None:
+            dsl = SimpleNamespace(envar=SimpleNamespace(arch=target))
+            return SimpleNamespace(CuTeDSL=SimpleNamespace(_get_dsl=lambda: dsl))
         raise ImportError(name)
 
-    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    monkeypatch.setattr(fi_compat, "importlib", SimpleNamespace(import_module=fake_import))
+    fi_compat._bf16_state_decode_compat = fi_compat.FlashInferGdnDecodeCompat(available=True)
+    fi_compat._ring_replay_compat = fi_compat.FlashInferRingReplayCompat(available=True)
     assert fi_compat.get_current_sm_version() == 100
-    assert fi_compat.is_flashinfer_prefill_available() is True
-
     dispatch = _make_dispatch()
-    assert dispatch.use_flashinfer_prefill is True
+    assert dispatch.use_flashinfer_prefill is eligible
+    assert dispatch.prefill_g_is_linear is eligible
+    assert dispatch.prefill_graphable is eligible
     assert dispatch.prefill_needs_state_workspace is False
+    assert dispatch.flashinfer_decode_eligible is eligible
+    assert dispatch.flashinfer_verify_eligible is eligible
+    assert flashinfer_cached_replay.is_flashinfer_cached_replay_available() is eligible
+    pool = torch.empty(1, dtype=torch.bfloat16)
+    assert (
+        fused_sigmoid_gating_recurrent._can_use_flashinfer_gdn_decode(pool, 128, 128, 1, 1)
+        is eligible
+    )
 
 
 @pytest.mark.cpu_only
@@ -1545,9 +1591,6 @@ def test_gpu_fused_recurrent_shortened_step_and_strided_views():
     h0_view = h0_backing[::2]  # shape [3, HV, V, K], outer stride = 2 * HV * V * K
     h0_ref = h0_view.clone()
 
-    inter_backing = torch.full(
-        (4, alloc_steps * 2, HV, V, K), -9.0, device=dev, dtype=torch.bfloat16
-    )
     indices = torch.tensor([2, 0], device=dev, dtype=torch.int32)
 
     # Compute exact FP32 reference for the two active steps.
@@ -1571,12 +1614,15 @@ def test_gpu_fused_recurrent_shortened_step_and_strided_views():
             ref_inter[b_idx, t_idx] = state.transpose(-1, -2)
         h0_ref[slot] = state.transpose(-1, -2).to(h0_ref.dtype)
 
-    # Exercise shortened cache_steps=T < alloc_steps and omitted cache_steps=None on strided views.
-    for cache_steps in (T, None):
+    # A single padding element per step breaks the alignment of the vectorized stores.
+    row_size = HV * V * K
+    for cache_steps, padding in ((T, 0), (None, 1)):
         h0_case_backing = h0_backing.clone()
         h0_case = h0_case_backing[::2]
-        inter_case_backing = inter_backing.clone()
-        inter_case = inter_case_backing[:3, ::2]
+        inter_case_backing = torch.full(
+            (4, alloc_steps * 2, row_size + padding), -9.0, device=dev, dtype=torch.bfloat16
+        )
+        inter_case = inter_case_backing[:3, ::2, :row_size].view(3, alloc_steps, HV, V, K)
 
         actual_out = fused_recurrent.fused_recurrent_gated_delta_rule_update(
             q=q,
@@ -1604,4 +1650,6 @@ def test_gpu_fused_recurrent_shortened_step_and_strided_views():
             )
         # Untouched slot 1 and interleaved backing rows stay intact (no input_guard copy loss).
         assert torch.all(inter_case[1] == -9.0)
+        assert torch.all(inter_case_backing[:, 1::2] == -9.0)
+        assert torch.all(inter_case_backing[:, :, row_size:] == -9.0)
         assert torch.equal(h0_case_backing[1::2], h0_backing[1::2])

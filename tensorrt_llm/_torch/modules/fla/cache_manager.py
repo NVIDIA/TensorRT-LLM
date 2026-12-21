@@ -45,6 +45,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
 
+from ._flashinfer_compat import get_current_sm_version, is_gdn_cute_target_compatible
 from .cached_replay import (
     CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE,
     build_gdn_history_descriptors,
@@ -1180,10 +1181,13 @@ def _gdn_mtp_replay_unsupported_reason(
 
     num_heads, head_dim, d_state = layout.ssm_state_shape
     groups = layout.n_groups_per_rank
-    if not is_sm_100f(get_sm_version()):
+    worker_sm = get_current_sm_version()
+    if not is_sm_100f(get_sm_version()) or not is_sm_100f(worker_sm):
         return "requires an SM100/SM103 GPU"
     if not IS_CUTLASS_DSL_AVAILABLE:
         return "requires CUTLASS DSL"
+    if not is_gdn_cute_target_compatible(worker_sm):
+        return "requires a CuTe compiler target that matches the worker GPU"
     if layout.conv_state_layout != "q_k_v":
         return "requires the q_k_v convolution state layout"
     if layout.conv_state_dtype != torch.bfloat16 or layout.ssm_state_dtype != torch.bfloat16:
@@ -1277,7 +1281,7 @@ def _flashinfer_ring_replay_reason(
     elif layout.conv_state_layout != "q_k_v":
         reason = "requires the q_k_v convolution state layout"
     elif not is_flashinfer_cached_replay_available():
-        reason = "needs FlashInfer and an SM90/SM100/SM103 GPU"
+        reason = "needs FlashInfer and a compatible CuTe target on SM90/SM100/SM103"
     elif layout.conv_state_dtype != torch.bfloat16 or layout.ssm_state_dtype != torch.bfloat16:
         reason = "requires bf16 model and SSM state dtypes"
     elif d_state != 128 or head_dim != 128:

@@ -40,6 +40,7 @@ from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
     get_bf16_state_decode_compat,
     get_current_sm_version,
     is_flashinfer_prefill_available,
+    is_gdn_cute_target_compatible,
 )
 from tensorrt_llm._torch.modules.fla.cached_replay import (
     fused_recurrent_gated_delta_rule_cached_replay_update,
@@ -295,14 +296,11 @@ class GDNKernelDispatch:
         decode_arch_ok = is_flashinfer_gdn_decode_supported_arch(sm_version)
         sm100f = is_sm_100f(sm_version)
         head_128 = head_k_dim == 128 and head_v_dim == 128
-        # FlashInfer chunk prefill assumes square head states (K == V) and requires
-        # head_dim == 128 on SM100-family Blackwell GPUs.
-        prefill_head_ok = head_k_dim == head_v_dim and (not sm100f or head_k_dim == 128)
 
         self.use_flashinfer_prefill = (
             prefill_env
             and prefill_arch_ok
-            and prefill_head_ok
+            and head_128
             and is_flashinfer_prefill_available(sm_version)
         )
         self.prefill_g_is_linear = self.use_flashinfer_prefill
@@ -317,7 +315,10 @@ class GDNKernelDispatch:
 
         fi_decode_compat = (
             get_bf16_state_decode_compat()
-            if not self.disable_flashinfer_gdn and decode_arch_ok and head_128
+            if not self.disable_flashinfer_gdn
+            and decode_arch_ok
+            and head_128
+            and is_gdn_cute_target_compatible(sm_version)
             else None
         )
         self.flashinfer_decode_eligible = (
@@ -519,6 +520,10 @@ class GDNKernelDispatch:
         """Run prefill causal convolution and post-conv gate/L2-norm preparation."""
         num_tokens = mixed_qkv.shape[0]
         if use_fused_prefill_conv:
+            if not scratch or beta_dtype != torch.float32:
+                raise ValueError(
+                    "Fused GDN prefill convolution requires scratch=True and FP32 beta"
+                )
             shape = (
                 num_tokens,
                 self.num_k_heads_per_tp,
@@ -763,9 +768,12 @@ class GDNKernelDispatch:
             and packed is not None
             and g_linear
             and use_cp is False
-            and output is not None
+            and self.prefill_indexed_state_io
+            and not self.prefill_needs_state_workspace
         ):
             q3, k3, v3, g2, beta2 = packed
+            if output is None:
+                output = q3.new_empty(1, q3.shape[0], max(q3.shape[1], v3.shape[1]), q3.shape[2])
             if chunk_gated_delta_rule_indexed_direct(
                 q3,
                 k3,
@@ -776,6 +784,7 @@ class GDNKernelDispatch:
                 cu_seqlens,
                 ssm_states,
                 state_indices,
+                scale=self.scale,
                 indexed_state_io=self.prefill_indexed_state_io,
             ):
                 return output

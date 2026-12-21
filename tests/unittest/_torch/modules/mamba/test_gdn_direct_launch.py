@@ -11,6 +11,7 @@ batch through forward_core must reproduce the generic entries bit for bit on
 the same kernels."""
 
 from collections.abc import Callable
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
@@ -23,13 +24,18 @@ import tensorrt_llm._torch.modules.fla.gdn_dispatch as gd
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
-from tensorrt_llm._utils import is_sm_100f
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
-def _sm100():
-    return torch.cuda.is_available() and is_sm_100f()
+def _sm100() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+
+
+@pytest.fixture(autouse=True)
+def _enable_indexed_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
+    monkeypatch.setenv("TLLM_GDN_PREFILL_INDEXED_STATE_IO", "1")
 
 
 def _make_mixer():
@@ -194,17 +200,22 @@ def _make_fused_prefill_mixer() -> Qwen3NextGatedDeltaNet:
 
 
 @pytest.mark.skipif(not _sm100(), reason="FlashInfer GDN prefill kernels (SM100/SM103)")
-@pytest.mark.parametrize("ctx_lens", [[70, 45], [130, 1, 300]])
+@pytest.mark.parametrize(
+    "ctx_lens,preallocated", [([70, 45], True), ([130, 1, 300], True), ([70, 45], False)]
+)
 @torch.no_grad()
-def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
+def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens, preallocated):
     """A context-only batch on the fused prefill conv writes the shared scratch and launches FlashInfer's scan
     straight from its packed views: the launcher gets bit-identical q / k / v / alpha / beta, slots and lengths as
     through the public adapter, and the output and states are bitwise the adapter's."""
+    if find_spec("flashinfer") is None:
+        pytest.skip("FlashInfer is not installed")
+    if torch.version.cuda and int(torch.version.cuda.split(".", 1)[0]) < 13:
+        pytest.skip("FlashInfer SM100 GDN prefill requires CUDA 13 or later")
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
     dev = "cuda"
     mixer = _make_fused_prefill_mixer()
-    if not mixer._dispatch.use_flashinfer_prefill:
-        pytest.skip("FlashInfer GDN prefill is unavailable")
+    assert mixer._dispatch.use_flashinfer_prefill
     assert mixer._dispatch.fused_prefill_conv
     conv_dim = mixer.conv_dim_per_tp
     width = mixer.conv_kernel_size - 1
@@ -227,6 +238,7 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
         launched = {"direct": 0, "inputs": None}
 
         def recording_launcher(q, k, v, gate, beta, out, cu, init, final, scale, state_indices):
+            assert gate.data_ptr() % 16 == 0 and beta.data_ptr() % 16 == 0
             launched["inputs"] = [t.clone() for t in (q, k, v, gate, beta, cu, state_indices)] + [
                 scale
             ]
@@ -264,7 +276,7 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
             ),
         )
         md.prepare(attn)
-        out = torch.empty(1, total, mixer.num_v_heads_per_tp, 128, dtype=torch.bfloat16, device=dev)
+        out = x.new_empty(1, total, mixer.num_v_heads_per_tp, 128) if preallocated else None
         with monkeypatch.context() as m:
             m.setattr(fc, "get_sm100_prefill_direct_launcher", lambda: recording_launcher)
             if direct:
@@ -279,10 +291,12 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
                 lambda *a, **k: fused_calls.append(1) or real_fused(*a, **k),
             )
             mixed_qkv, z, a, b, _ = mixer._compute_tokenwise_inputs(x)
-            mixer.forward_core(mixed_qkv, a, b, attn, md, output=out)
+            result = mixer.forward_core(mixed_qkv, a, b, attn, md, output=out)
         torch.cuda.synchronize()
         assert fused_calls == [1], "the batch must take the fused prefill conv"
-        return out.clone(), conv, ssm, launched
+        if out is not None:
+            assert result.data_ptr() == out.data_ptr()
+        return result.clone(), conv, ssm, launched
 
     out_ref, conv_ref, ssm_ref, via_adapter = run(False)
     out_got, conv_got, ssm_got, direct = run(True)

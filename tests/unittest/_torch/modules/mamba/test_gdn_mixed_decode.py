@@ -170,9 +170,7 @@ def test_mixed_decode_matches_decode_only(
         else None
     )
     actual_conv, actual_state = conv.clone(), state.clone()
-    # The prefill scan has two entry points (the adapter, and the single-launch direct
-    # path taken with a preallocated output on SM100, which returns False elsewhere and
-    # then falls back to the adapter); both run for real, only observed.
+    # Observe both the direct SM100 launch and the generic adapter.
     dispatch = layer._dispatch
     direct_launches = []
     real_direct = gdn_dispatch.chunk_gated_delta_rule_indexed_direct

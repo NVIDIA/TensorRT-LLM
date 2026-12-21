@@ -3410,20 +3410,23 @@ def test_kda_mixer_validates_conv_width_and_gates_optimized_decode(monkeypatch):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("manager_cls", [Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager])
 @pytest.mark.parametrize(
-    "with_bias,explicit_mtp",
-    [(False, None), (True, None), (True, True)],
+    "with_bias,explicit_mtp,worker_sm",
+    [(False, None, 100), (True, None, 100), (True, True, 100), (False, None, 120)],
 )
-def test_gdn_manager_rejects_biased_conv_for_mtp_replay(
-    monkeypatch, manager_cls, with_bias, explicit_mtp
+def test_gdn_manager_mtp_replay_requires_bias_free_conv_and_supported_worker(
+    monkeypatch, manager_cls, with_bias, explicit_mtp, worker_sm
 ):
     from tensorrt_llm._torch import cute_dsl_utils
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cm
+    from tensorrt_llm._torch.modules.fla import flashinfer_cached_replay
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
     monkeypatch.setattr(fla_cm, "get_sm_version", lambda: 100)
-    monkeypatch.setattr(fla_cm, "is_sm_100f", lambda sm: True)
+    monkeypatch.setattr(fla_cm, "get_current_sm_version", lambda: worker_sm)
+    monkeypatch.setattr(fla_cm, "is_gdn_cute_target_compatible", lambda sm: True)
     monkeypatch.setattr(fla_cm, "is_gdn_replay_enabled", lambda: True)
-    monkeypatch.setattr(fla_cm, "is_gdn_flashinfer_replay_enabled", lambda: False)
+    monkeypatch.setenv("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "1" if worker_sm == 120 else "0")
+    monkeypatch.setattr(flashinfer_cached_replay, "get_current_sm_version", lambda: worker_sm)
     monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
     monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", lambda self, **kwargs: None)
 
@@ -3465,12 +3468,11 @@ def test_gdn_manager_rejects_biased_conv_for_mtp_replay(
 
     state = manager._initialize_spec_state()
     manager._speculative_state = state
-    if with_bias:
-        assert manager._gdn_mtp_layer_unsupported_reason is not None
+    assert (manager._gdn_mtp_layer_unsupported_reason is not None) is with_bias
+    if with_bias or worker_sm == 120:
         assert isinstance(state, GDNCachedReplayState)
         assert manager.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
     else:
-        assert manager._gdn_mtp_layer_unsupported_reason is None
         assert manager.gdn_mtp_replay is True
         assert isinstance(state, GDNMtpReplayState)
         assert manager.gdn_verify_mode is GDNVerifyMode.MTP_REPLAY
@@ -3629,6 +3631,7 @@ def test_kda_sizing_resolves_model_draft_records_and_gates_geometry(monkeypatch)
 
 @pytest.mark.cpu_only
 def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
+    from tensorrt_llm._torch import cute_dsl_utils
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cm
 
     source = SimpleNamespace(
@@ -3658,6 +3661,20 @@ def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
         model_config, mapping, shares_state_slot=False, spec_config=spec_config
     )
     assert auto_bytes > 0
+    # An SM120 worker retains the cached replay layout even when device zero supports MTP.
+    monkeypatch.setattr(cute_dsl_utils, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(fla_cm, "is_gdn_cute_target_compatible", lambda sm: True)
+    monkeypatch.setattr(fla_cm, "get_current_sm_version", lambda: 120)
+    assert (
+        fla_cm.estimate_gdn_replay_bytes_per_slot(
+            model_config,
+            mapping,
+            shares_state_slot=False,
+            spec_config=spec_config,
+            gdn_mtp_replay=True,
+        )
+        == auto_bytes
+    )
     assert (
         fla_cm.estimate_gdn_replay_bytes_per_slot(
             model_config,
