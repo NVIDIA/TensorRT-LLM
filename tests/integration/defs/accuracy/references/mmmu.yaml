@@ -53,10 +53,12 @@ Qwen/Qwen3.8-Flash-Next:
     accuracy: 59.22
 # Kimi K3 VL multimodal (MoonViT3d vision tower + KimiLinear KDA/MLA hybrid
 # backbone). bf16 checkpoint with MXFP4-packed routed experts, DEP16 on 4x4
-# GB300; single-run reference (lm-eval stderr +/-1.16 at n=900). A score at or
-# below about 81.6 with clean logs signals the kimi_k3_mmmu
-# extractor silently falling back (truncated CoT) — a harness failure, not a
-# model regression. No quant_algo key: the checkpoint's quantization lives in
+# GB300; single-run reference (lm-eval stderr +/-1.16 at n=900).
+# Harness-failure bound: a score of approximately 81.6 or less with clean logs
+# shows a harness failure, not a model regression. 81.6 is the Kimi-K2.5 NVFP4
+# score on this MMMU harness. At such a score, the kimi_k3_mmmu extractor falls
+# back silently because the chain of thought stops before the response channel
+# opens. No quant_algo key: the checkpoint's quantization lives in
 # the nested text_config.quantization_config (compressed-tensors), which the
 # LLM-args layer does not surface — the reference matcher sees
 # quant_algo=None.

@@ -508,11 +508,9 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
     # answer; extract_kimi_k3_mmmu_answer reads the channel and falls back to
     # the K2.5 cascade for channel-less outputs. No chat_template_kwargs: K3
     # thinks by default. preserve_caller_max_tokens keeps max_tokens=16384
-    # over lm-eval's 512-token MMMU default — without it the CoT is truncated
-    # before the response channel opens, the extractor silently falls back,
-    # and the score sinks toward about 81.6 (see references/mmmu.yaml):
-    # treat such a score with clean logs as a harness failure, not a model
-    # regression.
+    # over lm-eval's 512-token MMMU default. Without it, the CoT stops before
+    # the response channel opens, and the extractor falls back silently.
+    # The score then drops to the harness-failure bound in references/mmmu.yaml.
     EXTRA_EVALUATOR_KWARGS: ClassVar[dict] = dict(
         post_process_fn=extract_kimi_k3_mmmu_answer,
         preserve_caller_max_tokens=True,
