@@ -75,6 +75,21 @@ __all__ = [
 LOG_EVERY_REQUESTS = 1000
 # Split encode: the most pieces one text is cut into.
 SPLIT_ENCODE_MAX_PIECES = 8
+# Split encode: the methods of a Hugging Face fast tokenizer's own call that
+# run before or after its backend encodes the text. A tokenizer class that
+# overrides any of them may preprocess text that the backend never sees.
+_FAST_TOKENIZER_CALL_PATH = (
+    "__call__",
+    "_call_one",
+    "encode",
+    "encode_plus",
+    "_encode_plus",
+    "batch_encode_plus",
+    "_batch_encode_plus",
+    "tokenize",
+    "prepare_for_tokenization",
+    "_convert_encoding",
+)
 # Agentic prompts share a system/tool preamble that can run to tens of thousands
 # of characters, so entries in one bucket cannot be told apart by their start.
 # Each entry keeps the PROBE_CHARS characters before its re-tokenization point; a
@@ -204,10 +219,6 @@ class _ChunkOffsets(Sequence):
     def __len__(self) -> int:
         return self._len
 
-    @property
-    def num_pieces(self) -> int:
-        return len(self._encodings)
-
     @overload
     def __getitem__(self, index: int) -> tuple[int, int]: ...
 
@@ -225,6 +236,17 @@ class _ChunkOffsets(Sequence):
         start, end = self._encodings[piece].token_to_chars(index - self._token_starts[piece])
         shift = self._char_starts[piece]
         return (start + shift, end + shift)
+
+
+def _overridden(cls: type, base: type, names: Sequence[str]) -> list[str]:
+    """The names that cls resolves to a class outside base's MRO."""
+    base_mro = set(base.__mro__)
+    overridden = []
+    for name in names:
+        owner = next((c for c in cls.__mro__ if name in c.__dict__), None)
+        if owner is not None and owner not in base_mro:
+            overridden.append(name)
+    return overridden
 
 
 class _SplitEncoder:
@@ -254,11 +276,15 @@ class _SplitEncoder:
         cls, tokenizer: object, max_pieces: int = SPLIT_ENCODE_MAX_PIECES
     ) -> _SplitEncoder | None:
         """A split encoder that cuts before the tokenizer's BOS token, or None with a warning."""
+        reason = None
         if not hasattr(tokenizer, "backend_tokenizer"):
             # A wrapper (TransformersTokenizer) around the Hugging Face tokenizer.
-            tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+            wrapper, tokenizer = tokenizer, getattr(tokenizer, "tokenizer", tokenizer)
+            if tokenizer is not wrapper:
+                reason = cls._unsupported_wrapper(wrapper)
         token = getattr(tokenizer, "bos_token", None)
-        reason = cls._unsupported(tokenizer, token)
+        if reason is None:
+            reason = cls._unsupported(tokenizer, token)
         if reason is not None:
             logger.warning(f"Prefix token cache: split encode disabled: {reason}")
             return None
@@ -300,10 +326,32 @@ class _SplitEncoder:
         return encoder
 
     @staticmethod
+    def _unsupported_wrapper(wrapper: object) -> str | None:
+        from ..tokenizer.tokenizer import TransformersTokenizer
+
+        if not isinstance(wrapper, TransformersTokenizer) or _overridden(
+            type(wrapper), TransformersTokenizer, ("__call__",)
+        ):
+            return f"{type(wrapper).__name__} may change the text it passes to the tokenizer"
+        return None
+
+    @staticmethod
     def _unsupported(tokenizer: object, token: str | None) -> str | None:
         backend = getattr(tokenizer, "backend_tokenizer", None)
         if backend is None or not hasattr(backend, "encode_batch"):
             return "the tokenizer has no fast backend"
+        from transformers import PreTrainedTokenizerFast
+
+        if not isinstance(tokenizer, PreTrainedTokenizerFast):
+            return "the tokenizer is not a Hugging Face fast tokenizer"
+        overridden = _overridden(
+            type(tokenizer), PreTrainedTokenizerFast, _FAST_TOKENIZER_CALL_PATH
+        )
+        if overridden:
+            return (
+                f"{type(tokenizer).__name__} overrides {', '.join(overridden)}, so its own "
+                "call may preprocess text that its backend does not"
+            )
         if not token:
             return "the tokenizer has no BOS token"
         if getattr(tokenizer, "split_special_tokens", False):
@@ -346,7 +394,10 @@ class _SplitEncoder:
         return cuts
 
     def __call__(self, text: str) -> tuple[list[int], Sequence[tuple[int, int]]]:
-        cuts = self.cuts(text)
+        return self.encode(text, self.cuts(text))
+
+    def encode(self, text: str, cuts: list[int]) -> tuple[list[int], Sequence[tuple[int, int]]]:
+        """Encode text in the pieces that start at cuts."""
         pieces = [text[a:b] for a, b in zip(cuts, cuts[1:] + [len(text)])]
         encodings = self._backend.encode_batch(pieces, add_special_tokens=False)
         ids: list[int] = []
@@ -614,11 +665,12 @@ class PrefixTokenCache:
                     "differently in pieces than whole"
                 )
             return ids, offsets
-        ids, offsets = split(text)
-        if offsets.num_pieces > 1:
-            with self._lock:
-                self.split_encodes += 1
-        return ids, offsets
+        cuts = split.cuts(text)
+        if len(cuts) == 1:
+            return self._tokenize(tokenizer, text)
+        with self._lock:
+            self.split_encodes += 1
+        return split.encode(text, cuts)
 
     @staticmethod
     def _tokenize(

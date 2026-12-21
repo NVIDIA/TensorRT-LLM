@@ -118,7 +118,8 @@ enable_tokenization_cache_split_encode: true
   Every piece but the last holds at least one eighth of the text, so a text
   has at most 8 pieces.
 - The fast tokenizer's backend encodes the pieces in parallel in one call. The
-  ids and offsets equal those of the whole text.
+  ids and offsets equal those of the whole text. A text that stays one piece is
+  tokenized by the tokenizer's own call.
 - It helps only when prompts contain the BOS token many times, for example a
   chat template that writes BOS before every message. Many templates write BOS
   once or not at all. Their prompts stay one piece, and the option has no
@@ -136,6 +137,9 @@ enable_tokenization_cache_split_encode: true
 The cache logs a warning and tokenizes whole texts when any of these holds:
 
 - the tokenizer has no fast backend, or no BOS token;
+- the tokenizer's class overrides a method of the Hugging Face fast
+  tokenizer's call, such as `_encode_plus` or `tokenize`, or a subclass of
+  `TransformersTokenizer` wraps it and overrides `__call__`;
 - the BOS token is not an added token or is normalized;
 - any added token strips whitespace (`lstrip` or `rstrip`) or matches single
   words only;

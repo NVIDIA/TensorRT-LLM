@@ -593,6 +593,7 @@ def test_qwen2vl_processor_skips_the_cache_for_special_token_tokenizers(
 def _fast_tokenizer(
     bos_token: str | None = "<s>",
     corpus: tuple[str, ...] | list[str] = ("the cat sat on the mat", "user assistant tool result"),
+    tokenizer_cls: type[PreTrainedTokenizerFast] | None = None,
 ) -> PreTrainedTokenizerFast:
     """A small byte-level BPE fast tokenizer, trained in process, with bos_token added."""
     tokenizers = pytest.importorskip("tokenizers")
@@ -606,7 +607,8 @@ def _fast_tokenizer(
         initial_alphabet=tokenizers.pre_tokenizers.ByteLevel.alphabet(),
     )
     backend.train_from_iterator(list(corpus) * 20, trainer)
-    return PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos_token)
+    tokenizer_cls = tokenizer_cls or PreTrainedTokenizerFast
+    return tokenizer_cls(tokenizer_object=backend, bos_token=bos_token)
 
 
 def _chat_turns(n: int = 10) -> list[str]:
@@ -771,8 +773,68 @@ def test_split_encode_probe_leaves_the_shared_tokenizer_unchanged() -> None:
     tokenizer = _InfillingTokenizer(tokenizer_object=base.backend_tokenizer, bos_token="<s>")
     tokenizer.add_tokens(["<FILL_ME>"])
     before = tokenizer.backend_tokenizer.to_str()
-    _cache().enable_split_encode(tokenizer)
+    # Run the probe although the class overrides _encode_plus.
+    with patch.object(prefix_token_cache, "_overridden", return_value=[]):
+        _cache().enable_split_encode(tokenizer)
     assert tokenizer.backend_tokenizer.to_str() == before
+
+
+def _nbsp_tokenizer_cls() -> type[PreTrainedTokenizerFast]:
+    from transformers import PreTrainedTokenizerFast
+
+    class _NbspTokenizer(PreTrainedTokenizerFast):
+        """Replaces non-breaking spaces before its backend sees the text."""
+
+        def _encode_plus(self, text: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(text, str):
+                text = text.replace("\u00a0", " ")
+            return super()._encode_plus(text, *args, **kwargs)
+
+    return _NbspTokenizer
+
+
+def test_split_encode_refuses_a_tokenizer_that_overrides_its_call_path() -> None:
+    tokenizer = _fast_tokenizer(tokenizer_cls=_nbsp_tokenizer_cls())
+    cache = _cache(min_chars=64)
+    with patch.object(prefix_token_cache.logger, "warning") as warning:
+        assert not cache.enable_split_encode(tokenizer)
+    assert "overrides _encode_plus" in warning.call_args.args[0]
+    for prompt in _chat_turns(4):
+        prompt = prompt.replace(" ", "\u00a0")
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+
+
+def test_split_encode_tokenizes_a_single_piece_with_the_tokenizer() -> None:
+    tokenizer = _fast_tokenizer(tokenizer_cls=_nbsp_tokenizer_cls())
+    cache = _cache(min_chars=64)
+    # Enable it although the class overrides _encode_plus, so only the
+    # single-piece path keeps the tokenizer's preprocessing.
+    with patch.object(prefix_token_cache, "_overridden", return_value=[]):
+        assert cache.enable_split_encode(tokenizer)
+    text = "<s>system\n" + "the cat sat on the mat. " * 20
+    for prompt in (text, text + "user\u00a0one", "<s>user\u00a0" + "the\u00a0cat\u00a0sat " * 10):
+        assert len(cache._split_encoder.cuts(prompt)) == 1
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache._split_verified and cache.split_encodes == 0
+
+
+def test_split_encode_refuses_a_wrapper_that_overrides_its_call() -> None:
+    from tensorrt_llm.tokenizer.tokenizer import TransformersTokenizer
+
+    class _RewritingWrapper(TransformersTokenizer):
+        def __call__(self, text: str, *args: Any, **kwargs: Any) -> Any:
+            return super().__call__(text.lower(), *args, **kwargs)
+
+    assert _cache().enable_split_encode(TransformersTokenizer(_fast_tokenizer()))
+    with patch.object(prefix_token_cache.logger, "warning") as warning:
+        assert not _cache().enable_split_encode(_RewritingWrapper(_fast_tokenizer()))
+    assert "_RewritingWrapper may change the text" in warning.call_args.args[0]
 
 
 def test_split_encode_is_off_for_a_backend_it_cannot_copy() -> None:
