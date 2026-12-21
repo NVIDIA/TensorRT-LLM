@@ -26,6 +26,10 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx
   # MiniMax-M3.1-Flash sm_103 DEP16 / DEP32 generation ModelCore: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep
+  # MiniMax-M3.1-Flash sm_103 tp4 decode ModelCore: its device-free (cpu_only) tests.
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_deployment.py
+  # MiniMax-M3.1-Flash sm_103 tp8 decode ModelCore: its device-free (cpu_only) tests.
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_deployment.py
   - disaggregated/test_aiperf_gate.py::test_fires_on_error_storm
   - disaggregated/test_aiperf_gate.py::test_passes_healthy_run_with_cancellations
   - disaggregated/test_aiperf_gate.py::test_missing_export_raises
@@ -105,6 +109,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default
   - unittest/_torch/pyexecutor
   - unittest/_torch/executor/test_handle_responses_fast_path.py
+  - unittest/_torch/executor/test_kda_2fp4_config.py
   - unittest/test_startup.py
   - unittest/test_unified_cache.py
   - unittest/_torch/executor/test_profile_window_filenames.py
@@ -366,6 +371,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen4_exp/common
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default
+  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_routing.py
   - unittest/_torch/modeling_v2/models/glm5_next/test_glm5_next_generic_calls_audit.py
   # GLM-5.3-Flash targets' cpu_only checks: UNCERTIFIED_GENERIC_CALLS against the sources, and layer-prefix
