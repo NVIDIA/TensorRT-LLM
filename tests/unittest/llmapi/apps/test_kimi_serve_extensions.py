@@ -26,6 +26,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.serve.extensions.kimi_k3 import (
     dynamic_tool_dicts,
     enforce_kimi_param_policy,
@@ -37,13 +38,13 @@ from tensorrt_llm.serve.openai_protocol import (
     StreamOptions,
     _response_format_to_guided_decoding_params,
 )
-from tensorrt_llm.serve.serving_extensions import apply_model_chat_extensions
-from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import (
+from tensorrt_llm.serve.parsers.tool.kimi_k3_tool_parser import (
     KimiK3ToolParser,
     _escape_attr,
     _parse_attrs,
     _unescape_attr,
 )
+from tensorrt_llm.serve.serving_extensions import apply_model_chat_extensions
 
 # The L0 CPU stage invokes registered files with `-m cpu_only`; without this
 # marker every test is deselected and pytest exits with code 5.
@@ -494,7 +495,7 @@ class TestKimiGenericThinkingKwargs:
         ]
 
     def test_thinking_off_is_parsed_as_an_answer_from_the_start(self) -> None:
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         req = self.apply(chat_template_kwargs={"enable_thinking": False})
         parser = ReasoningParserFactory.create_reasoning_parser("kimi_k3", req.chat_template_kwargs)
@@ -604,7 +605,7 @@ class TestKimiResponseFormatGuidedDecoding:
 
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="kimi_k3",
+            structured_output_format=ReasoningParserFactory.structured_output_format("kimi_k3"),
             chat_template_kwargs={"thinking": True},
         )
         stag = json.loads(params.structural_tag)
@@ -620,7 +621,7 @@ class TestKimiResponseFormatGuidedDecoding:
 
         params = _response_format_to_guided_decoding_params(
             ResponseFormat(type="json_object"),
-            reasoning_parser="kimi_k3",
+            structured_output_format=ReasoningParserFactory.structured_output_format("kimi_k3"),
             chat_template_kwargs={"thinking": False},
         )
         assert params.structural_tag is None
@@ -646,11 +647,15 @@ class TestKimiK3StrictGrammar:
     def test_format_shape(self, monkeypatch: pytest.MonkeyPatch) -> None:
         strict = json.loads(json.dumps(WEATHER_TOOL))
         strict["function"]["strict"] = True
+        omitted = {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+        }
         loose = {
             "type": "function",
-            "function": {"name": "search", "parameters": {"type": "object"}},
+            "function": {"name": "search", "parameters": {"type": "object"}, "strict": False},
         }
-        fmt = self.build(monkeypatch, [strict, loose])
+        fmt = self.build(monkeypatch, [strict, omitted, loose])
         assert fmt["type"] == "triggered_tags"
         assert fmt["triggers"] == ["<|open|>tools<|sep|>"]
         # The deadlock traps: these must stay False or the grammar forbids
@@ -665,7 +670,7 @@ class TestKimiK3StrictGrammar:
         assert calls["type"] == "tags_with_separator"
         assert calls["separator"] == ""
         assert calls["at_least_one"] is True
-        strict_tag, loose_tag = calls["tags"]
+        strict_tag, omitted_tag, loose_tag = calls["tags"]
         assert strict_tag["begin"] == '<|open|>call tool="get_weather"'
         elements = strict_tag["content"]["elements"]
         assert elements[0]["type"] == "regex"
@@ -676,8 +681,143 @@ class TestKimiK3StrictGrammar:
         assert elements[2]["type"] == "json_schema"
         assert elements[2]["json_schema"] == WEATHER_TOOL["function"]["parameters"]
         assert strict_tag["end"] == "<|close|>json<|sep|><|close|>call<|sep|>"
+        assert omitted_tag["begin"] == '<|open|>call tool="lookup"'
+        assert omitted_tag["content"]["elements"][2] == {
+            "type": "json_schema",
+            "json_schema": {"type": "object"},
+        }
         assert loose_tag["content"] == {"type": "any_text"}
         assert loose_tag["end"] == "<|close|>call<|sep|>"
+
+    def test_omitted_strict_defaults_on_and_false_opts_out(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from tensorrt_llm.serve.openai_server import _build_tool_strict_guided_decoding_params
+        from tensorrt_llm.serve.parsers.tool.tool_parser_factory import ToolParserFactory
+
+        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
+        omitted = ChatCompletionToolsParam.model_validate(WEATHER_TOOL)
+        opted_out = ChatCompletionToolsParam.model_validate(
+            {
+                "type": "function",
+                "function": {"name": "search", "parameters": {"type": "object"}, "strict": False},
+            }
+        )
+        assert omitted.function.strict is None
+
+        # Omitted strict activates the kimi_k3 schema grammar on xgrammar.
+        guided = _build_tool_strict_guided_decoding_params(
+            [omitted], "kimi_k3", guided_decoding_backend="xgrammar"
+        )
+        assert guided is not None and guided.structural_tag is not None
+        tag = json.loads(guided.structural_tag)["format"]["tags"][0]["content"]["tags"][0]
+        assert (
+            tag["content"]["elements"][2]["json_schema"] == WEATHER_TOOL["function"]["parameters"]
+        )
+
+        # Fail closed when backend is omitted, None, or non-xgrammar.
+        assert _build_tool_strict_guided_decoding_params([omitted], "kimi_k3") is None
+        assert (
+            _build_tool_strict_guided_decoding_params(
+                [omitted], "kimi_k3", guided_decoding_backend="llguidance"
+            )
+            is None
+        )
+        assert (
+            _build_tool_strict_guided_decoding_params(
+                [omitted], "kimi_k3", guided_decoding_backend=None
+            )
+            is None
+        )
+
+        # Explicit strict=False on all tools disables the grammar.
+        assert (
+            _build_tool_strict_guided_decoding_params(
+                [opted_out], "kimi_k3", guided_decoding_backend="xgrammar"
+            )
+            is None
+        )
+
+        # Non-custom parsers skip construction entirely when no tool has strict=True.
+        qwen3_cls = ToolParserFactory.parsers["qwen3"]
+        with patch.object(
+            qwen3_cls, "__init__", side_effect=AssertionError("should not construct")
+        ):
+            assert (
+                _build_tool_strict_guided_decoding_params(
+                    [omitted], "qwen3", guided_decoding_backend="xgrammar"
+                )
+                is None
+            )
+
+        # With the gate off, kimi_k3 also skips parser construction when no tool has strict=True.
+        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "0")
+        with patch.object(
+            KimiK3ToolParser, "__init__", side_effect=AssertionError("should not construct")
+        ):
+            assert (
+                _build_tool_strict_guided_decoding_params(
+                    [omitted], "kimi_k3", guided_decoding_backend="xgrammar"
+                )
+                is None
+            )
+
+    def test_omitted_strict_uncompilable_schema_falls_back_to_any_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        xgrammar = pytest.importorskip("xgrammar")
+        broken = {
+            "type": "function",
+            "function": {
+                "name": "bad_ref",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"$ref": "#/$defs/does_not_exist"}},
+                },
+            },
+        }
+        fmt = self.build(monkeypatch, [broken])
+        assert fmt is not None
+        tag = fmt["tags"][0]["content"]["tags"][0]
+        assert tag["content"] == {"type": "any_text"}
+        xgrammar.Grammar.from_structural_tag(json.dumps({"type": "structural_tag", "format": fmt}))
+
+    @pytest.mark.parametrize("backend", ["llguidance", None])
+    def test_mixed_strict_and_omitted_skips_default_schema_check_off_xgrammar(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str | None
+    ) -> None:
+        from unittest.mock import patch
+
+        from tensorrt_llm.serve.openai_server import _build_tool_strict_guided_decoding_params
+        from tensorrt_llm.serve.parsers.tool import kimi_k3_tool_parser
+
+        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
+        strict_tool = ChatCompletionToolsParam.model_validate(
+            {
+                "type": "function",
+                "function": {**WEATHER_TOOL["function"], "strict": True},
+            }
+        )
+        omitted_tool = ChatCompletionToolsParam.model_validate(
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}},
+            }
+        )
+        with patch.object(
+            kimi_k3_tool_parser,
+            "_json_schema_compiles",
+            side_effect=AssertionError("must not compile omitted-strict schema off xgrammar"),
+        ):
+            guided = _build_tool_strict_guided_decoding_params(
+                [strict_tool, omitted_tool], "kimi_k3", guided_decoding_backend=backend
+            )
+        assert guided is not None and guided.structural_tag is not None
+        tags = json.loads(guided.structural_tag)["format"]["tags"][0]["content"]["tags"]
+        assert tags[0]["content"]["elements"][2]["type"] == "json_schema"
+        assert tags[1]["content"]["type"] == "any_text"
 
     def test_tool_name_attribute_escaping_round_trip(self, monkeypatch: pytest.MonkeyPatch) -> None:
         name = 'we"ird&name'

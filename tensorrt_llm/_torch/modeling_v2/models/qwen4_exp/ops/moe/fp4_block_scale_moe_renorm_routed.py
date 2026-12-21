@@ -41,7 +41,7 @@ ACT_SWIGLU = 0
 #: logged error with no exception and **no routing launch** -- the GEMMs then
 #: read stale routing buffers. So the guard admits what was measured, not what
 #: the tier list might also cover.
-CERTIFIED_PAIRS = frozenset({(512, 10)})
+CERTIFIED_PAIRS = frozenset({(512, 10), (256, 8)})
 
 #: The geometry `DECODE_TACTICS` was measured on: (num_experts, top_k, hidden, intermediate).
 DECODE_TACTICS_GEOMETRY = (512, 10, 2560, 640)

@@ -621,7 +621,12 @@ class PrimsTSFmha(PhasedFmha):
 
         if q.dtype not in self.SUPPORTED_DTYPES:
             return False, f"query dtype {q.dtype} is unsupported."
-        cache_dtype = meta.kv_cache_manager.dtype
+        manager = meta.kv_cache_manager
+        cache_dtype = (
+            manager.get_layer_dtype(attn.layer_idx)
+            if isinstance(manager, KVCacheManagerV2) and manager.has_per_layer_kv_dtype
+            else manager.dtype
+        )
         expected_dtype = torch.float8_e4m3fn if is_fp8_kv else q.dtype
         if cache_dtype != torch_dtype_to_binding(expected_dtype):
             if is_fp8_kv:
@@ -924,8 +929,8 @@ class PrimsTSFmha(PhasedFmha):
                 "query device, with at least one element per query element."
             )
         for name, scale in (
-            ("mla_bmm1_scale", fwd.mla_bmm1_scale),
-            ("mla_bmm2_scale", fwd.mla_bmm2_scale),
+            ("bmm1_scale", fwd.bmm1_scale),
+            ("bmm2_scale", fwd.bmm2_scale),
         ):
             if (
                 scale is None
@@ -952,8 +957,8 @@ class PrimsTSFmha(PhasedFmha):
                 )
             # The producer stores the regular BMM1 scale at index 0, and its
             # log2 version at index 1. PrimTS expects the regular scale.
-            bmm1_scale = float(fwd.mla_bmm1_scale.view(-1)[0].item())
-            bmm2_scale = float(fwd.mla_bmm2_scale.view(-1)[0].item())
+            bmm1_scale = float(fwd.bmm1_scale.view(-1)[0].item())
+            bmm2_scale = float(fwd.bmm2_scale.view(-1)[0].item())
             if not all(math.isfinite(scale) and scale > 0 for scale in (bmm1_scale, bmm2_scale)):
                 raise RuntimeError("PrimTS FP8 MLA scales must be finite and positive.")
             self._mla_fp8_scales = (bmm1_scale, bmm2_scale)

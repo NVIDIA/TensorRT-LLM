@@ -174,15 +174,19 @@ def parse_modelopt_layerwise_kv_cache(config: Dict[str, Any]) -> dict[str, str]:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("KV-cache layer names must be nonempty strings.")
         algo = entry.get("quant_algo") if isinstance(entry, dict) else None
-        if not isinstance(algo, str) or algo.upper() not in ("FP8", "NVFP4"):
-            raise ValueError(f"KV-cache layer {name!r} requires FP8 or NVFP4, got {algo!r}.")
+        if not isinstance(algo, str) or not algo.strip():
+            raise ValueError(f"KV-cache layer {name!r} requires a nonempty quant_algo.")
+        # The worker checks format support after it resolves the explicit KV dtype.
         recipe[name] = algo.upper()
     return recipe
 
 
-def read_modelopt_quant_config(raw: Dict[str, Any]) -> Dict[str, Any]:
+def read_modelopt_quant_config(
+    raw: Dict[str, Any], *, kv_sidecar: dict[str, Any] | None = None
+) -> Dict[str, Any]:
     """Normalize either modelopt shape into the legacy ``quantization`` inner dict.
 
+    Pass the normalized ``kv_sidecar`` to use only the weights from the inline fallback.
     Raises ``ValueError`` if ``raw`` is not a recognized modelopt config.
     """
     if not isinstance(raw, dict):
@@ -200,7 +204,11 @@ def read_modelopt_quant_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         result = {k: v for k, v in raw.items() if k not in _SKIP}
         if "ignore" in raw:
             result["exclude_modules"] = raw["ignore"]
-        if "kv_cache_scheme" in raw and raw.get("kv_cache_quant_algo") != "MIXED_PRECISION":
+        if (
+            kv_sidecar is None
+            and "kv_cache_scheme" in raw
+            and raw.get("kv_cache_quant_algo") != "MIXED_PRECISION"
+        ):
             algo = _kv_cache_scheme_to_algo(raw["kv_cache_scheme"])
             if algo is not None:
                 result["kv_cache_quant_algo"] = algo
@@ -209,7 +217,16 @@ def read_modelopt_quant_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             f"Not a modelopt quant config (producer={raw.get('producer')!r}, "
             f"quant_method={raw.get('quant_method')!r})"
         )
-    if parse_modelopt_layerwise_kv_cache(result):
+    if kv_sidecar is not None:
+        result.pop("kv_cache_quant_algo", None)
+        for key in ("kv_cache_schema_version", "kv_cache_quantized_layers"):
+            result[key] = kv_sidecar[key]
+        if kv_sidecar.get("quantized_layers") is not None:
+            result["quantized_layers"] = {
+                **(result.get("quantized_layers") or {}),
+                **kv_sidecar["quantized_layers"],
+            }
+    elif parse_modelopt_layerwise_kv_cache(result):
         # A uniform recipe can still omit layers. Only the listed layers use its format.
         result.pop("kv_cache_quant_algo", None)
     return _canonicalize_algos(result)
