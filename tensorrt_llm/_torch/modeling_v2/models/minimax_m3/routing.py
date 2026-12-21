@@ -37,11 +37,18 @@ from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import (
+    NoTarget,
+    engine_kv_cache_quant_algo,
+    moe_eplb_mode,
+    require_checkpoint_router,
+    routes,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.mapping import Mapping
 
 # The GPU architectures these targets are written for: the tp4 / tp8 decode
 # kernels (the tcgen05 GEMVs, the fused MoE engines, the attention megakernels
@@ -166,6 +173,7 @@ _M31_DSPARK_GEOMETRY = dict(
 _M31_DSPARK_TARGET_LAYERS = [3, 17, 31, 45, 59]
 # The attention-DP generation worker's sizes (DEP4 / DEP8 / DEP16).
 _M31_DEP_SIZES = (4, 8, 16)
+_M31_DEP_BACKEND = "MEGAMOE_CUTEDSL"
 
 
 def _rope_theta(text_config: Any) -> Any:
@@ -231,10 +239,8 @@ def _dep2ctx(m) -> bool:
     )
 
 
-def _dep(m) -> bool:
-    """The MiniMax-M3.1-Flash generation worker's DEP topology: one attention-DP group over every rank, with the routed
-    experts split over all of them by expert parallelism (DEP4 / DEP8 / DEP16). The DEP target checks the same at
-    construction."""
+def _dep(m: Mapping) -> bool:
+    """The generation worker uses one attention-DP group with experts split over all ranks."""
     return bool(
         m.enable_attention_dp
         and m.world_size in _M31_DEP_SIZES
@@ -244,6 +250,68 @@ def _dep(m) -> bool:
         and m.pp_size == 1
         and m.cp_size == 1
     )
+
+
+def check_m31_dep_deployment(mapping: Mapping, moe_backend: str) -> None:
+    """Check the DEP requirements shared by routing and direct model construction."""
+    missing = []
+    if not _dep(mapping):
+        missing.append(
+            f"DEP4, DEP8 or DEP16 (got world_size={mapping.world_size}, tp={mapping.tp_size}, "
+            f"pp={mapping.pp_size}, cp={mapping.cp_size}, moe_ep={mapping.moe_ep_size}, "
+            f"moe_tp={mapping.moe_tp_size}, attention_dp={mapping.enable_attention_dp})"
+        )
+    if moe_backend != _M31_DEP_BACKEND:
+        missing.append(f"{_M31_DEP_BACKEND} (got moe_backend={moe_backend!r})")
+    if getattr(mapping, "enable_lm_head_tp_in_adp", False):
+        missing.append(
+            "a replicated lm_head (the DSpark drafter does not support enable_lm_head_tp_in_adp)"
+        )
+    if missing:
+        raise NoTarget("MiniMax DEP requires " + "; ".join(missing))
+
+
+def m31_dep_combine_format() -> str:
+    """Use the same MegaMoE wire format for routing and workspace construction."""
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import SUPPORTED_COMBINE_FORMATS
+
+    combine = os.environ.get("MEGAMOE_COMBINE_FORMAT", "bf16")
+    if combine not in SUPPORTED_COMBINE_FORMATS:
+        raise NoTarget(f"Unsupported MEGAMOE_COMBINE_FORMAT={combine!r}")
+    return combine
+
+
+def _check_m31_dep(model_config: ModelConfig, text_config: Any) -> None:
+    """Only select the fixed DEP kernels when every routed layer has the supported recipe."""
+    from tensorrt_llm._torch.models.modeling_utils import moe_experts_quant_config
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+    from tensorrt_llm._torch.peft.lora.validation import has_moe_lora_targets
+
+    check_m31_dep_deployment(model_config.mapping, model_config.moe_backend)
+    # The resolver checks active EPLB modes. Do not silently discard a requested
+    # placement when the engine cannot create a balancer for this architecture.
+    if model_config.moe_load_balancer is not None and moe_eplb_mode(model_config) is None:
+        raise NoTarget(
+            "MiniMax DEP cannot apply moe_config.load_balancer without an active balancer"
+        )
+    if os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1":
+        raise NoTarget("MiniMax DEP requires fixed MegaMoE tactics")
+    if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
+        raise NoTarget("MiniMax DEP requires MEGAMOE_UGPU_LAYOUT=none")
+    m31_dep_combine_format()
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        reason = op.MEGAMOE_OP_UNAVAILABLE_REASON
+        raise NoTarget("MegaMoE CuTe DSL is unavailable" + (f": {reason}" if reason else ""))
+    if has_moe_lora_targets(model_config.lora_config):
+        raise NoTarget("MiniMax DEP does not support LoRA on routed experts")
+    frequency = _field(text_config, "moe_layer_freq")
+    for layer in range(_field(text_config, "num_hidden_layers")):
+        if frequency is not None and not int(frequency[layer]):
+            continue
+        prefix = f"model.layers.{layer}.block_sparse_moe.experts"
+        quant = moe_experts_quant_config(model_config, prefix) or model_config.quant_config
+        if quant is None or quant.quant_algo != QuantAlgo.NVFP4 or quant.group_size != 16:
+            raise NoTarget(f"MiniMax DEP requires NVFP4 with group_size=16 at {prefix}")
 
 
 def _m31_topology(m) -> Optional[str]:
@@ -681,6 +749,8 @@ def route(
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx
         if not m31_refused and m31_topology == "dep":
+            require_checkpoint_router(llm_args)
+            _check_m31_dep(model_config, text_config)
             from .minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
             )
