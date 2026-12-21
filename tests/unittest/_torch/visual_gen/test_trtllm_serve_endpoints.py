@@ -2773,7 +2773,7 @@ class TestVideoGenerationAsync:
             json={
                 "prompt": "Pick up the block",
                 "size": "64x64",
-                "seconds": 1.0,
+                "num_frames": 9,
                 "fps": 8,
                 "extra_params": {"view_point": "ego_view"},
             },
@@ -5079,8 +5079,7 @@ class TestImageBatchCap:
 class TestVideoFrameBudgetCap:
     """Upper bounds keep unbounded work / memory requests from reaching
     the engine. The defaults (a minute of video at 120 fps) are
-    generous enough for common workloads; clients hitting the cap can
-    raise it at deployment time."""
+    generous enough for common workloads."""
 
     @pytest.mark.parametrize(
         "field,value,boundary",
@@ -5398,6 +5397,69 @@ class TestAsyncVideoTransport:
         assert content.headers["content-type"] == "video/x-msvideo"
 
 
+@pytest.fixture()
+def seconds_rejecting_video_client(tmp_path, monkeypatch):
+    """Video client whose pipeline declares a parameter that rejects ``seconds``."""
+    from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
+
+    specs = {
+        "frames_only": ExtraParamSchema(type="str", default=None, rejects_seconds=True),
+        "other": ExtraParamSchema(type="str", default=None),
+    }
+    gen = MockVisualGen(video_output=_make_dummy_video_tensor(), extra_param_specs=specs)
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    return _create_server(gen)
+
+
+@pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads
+class TestSecondsRejectedWhereDeclared:
+    """A request that sets a parameter declared ``rejects_seconds`` states its length
+    in ``num_frames``; every other request has ``seconds`` converted to frames."""
+
+    @staticmethod
+    def _post(client, **body):
+        return client.post(
+            "/v1/videos/generations",
+            json={"prompt": "pick up the block", "size": "64x64", "fps": 8, **body},
+            headers={"content-type": "application/json"},
+        )
+
+    def test_seconds_alone_is_rejected(self, seconds_rejecting_video_client):
+        resp = self._post(
+            seconds_rejecting_video_client, seconds=1.0, extra_params={"frames_only": "robot"}
+        )
+        assert resp.status_code == 400
+        body = resp.json()
+        _assert_llm_envelope(body, code=400, message_contains="frames_only")
+        # The message must name the way out, not just the refusal.
+        assert "num_frames" in body["message"]
+
+    @pytest.mark.parametrize("length", [{"num_frames": 9}, {"num_frames": 9, "seconds": 1.0}])
+    def test_num_frames_is_accepted_with_or_without_seconds(
+        self, seconds_rejecting_video_client, length
+    ):
+        resp = self._post(
+            seconds_rejecting_video_client, extra_params={"frames_only": "robot"}, **length
+        )
+        assert resp.status_code == 200
+        assert seconds_rejecting_video_client.mock_gen.last_params.num_frames == 9
+
+    @pytest.mark.parametrize("extra_params", [None, {"frames_only": None}, {"other": "x"}])
+    def test_untriggered_request_converts_seconds(
+        self, seconds_rejecting_video_client, extra_params
+    ):
+        """The declared parameter unset, or another one set: an ordinary video request."""
+        resp = self._post(seconds_rejecting_video_client, seconds=2.0, extra_params=extra_params)
+        assert resp.status_code == 200
+        assert seconds_rejecting_video_client.mock_gen.last_params.num_frames == 16
+
+    def test_a_declared_default_triggers_it(self, checkpoint_policy_video_client):
+        """A checkpoint that selects Policy itself serves no request by ``seconds``."""
+        resp = self._post(checkpoint_policy_video_client, seconds=1.0)
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="action_mode")
+
+
 class TestTensorOnlyFormatResolution:
     """A request whose result an encoder cannot carry must not be served as video."""
 
@@ -5456,6 +5518,7 @@ class TestTensorOnlyFormatResolution:
                 "format": "base64",
                 "role": "first_frame",
             },
+            num_frames=33,
             extra_params={"action": state},
         )
 

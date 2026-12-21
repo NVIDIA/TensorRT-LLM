@@ -317,7 +317,8 @@ class _RolloutInputs:
     """Action tokens ``[1, T * A, hidden_size]``, frame-major (``_sim_action_hidden``)."""
     actions: Optional[torch.Tensor]
     """The request's action rows ``[1, rows, action_dim]``, padded to the model's row
-    width; ``None`` without an action stream."""
+    width, then its last row once for every frame the rollout generates past the
+    request's length; ``None`` without an action stream."""
     raw_action_dim: Optional[int]
     """Values per action row as the request sent them."""
     latents: Optional[torch.Tensor]
@@ -540,8 +541,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                     "already in the checkpoint's normalized action space, D the width the "
                     "checkpoint's embodiment table declares for the request's embodiment. "
                     "Each latent frame after the first takes the checkpoint's "
-                    "action_tokens_per_frame rows; rows after the last whole group are "
-                    "not used."
+                    "action_tokens_per_frame rows; a request whose rows do not fill the "
+                    "last group is generated with its last row repeated up to a whole "
+                    "group and returned at the length requested."
                 ),
             }
         )
@@ -557,9 +559,11 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             update={
                 "description": (
                     "Action rows the request uses: a longer trajectory is cut to it, a "
-                    "shorter one is padded by repeating its last row. Omitted: the "
-                    "embodiment preset's size, not the trajectory's length, so set it to "
-                    "the rows sent."
+                    "shorter one is padded by repeating its last row. With num_frames set "
+                    "it must be num_frames - 1; any other value is replaced by "
+                    "num_frames - 1 with a warning. Omitted: num_frames - 1 if num_frames "
+                    "is set, else the rows sent. Every length from 2 frames is returned "
+                    "as requested."
                 ),
             }
         )
@@ -764,6 +768,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             action_fps=action_fps,
             transfer_config=transfer_config,
             sigma_grid=sigma_grid,
+            action=action,
         )
         if isinstance(prompt, str):
             prompt = [prompt]
@@ -838,15 +843,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"Cosmos3 Sim got {len(row_ids)} domain ids for "
                 f"{resolved.action_chunk_size} action rows."
             )
-        if mode is not None and self._latent_frames(resolved.num_frames) < 2:
-            rows = self.sim.action_tokens_per_frame
-            raise ValueError(
-                f"Cosmos3 Sim generates one latent frame per {rows} action rows; "
-                f"action_chunk_size={resolved.action_chunk_size} generates none."
-            )
         content = (resolved.action_content_height, resolved.action_content_width)
         height, width = (resolved.height, resolved.width) if None in content else content
-        self.check_envelope(height, width, resolved.num_frames)
+        self.check_envelope(height, width, resolved.num_frames + resolved.action_extra_frames)
         return resolved, row_ids
 
     def _resolve_embodiment(
@@ -921,8 +920,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         ``(None, None, None)`` of a prompt alone. ``first_frame`` is latent frame 0
         ``[1, C, 1, H, W]``: the request's first frame on its canvas, encoded alone (the
         VAE encodes latent frame 0 from pixel frame 0 only) and cut to the picture's
-        content. ``actions`` are the trajectory's rows ``[1, rows, action_dim]`` and
-        ``raw_action_dim`` the values per row the request sent."""
+        content. ``actions`` are the trajectory's rows ``[1, rows, action_dim]``, with
+        the last one repeated for every frame the rollout generates past the request's
+        length, and ``raw_action_dim`` the values per row the request sent."""
         if not request.do_action:
             return None, None, None
         frame = self._preprocess_action_first_frame(
@@ -945,6 +945,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             generator=make_noise_generator(seed, self.device),
             action_input=action,
             use_state=request.use_state,
+            extra_rows=request.action_extra_frames,
         )
         return first_frame, actions, raw_action_dim
 
@@ -958,7 +959,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         """What the rollout of ``request`` starts from: its inputs decoded, its action
         rows projected and, on a rank that decodes after the rollout, storage for the
         frames. ``row_domain_ids`` is the embodiment id of each action row, or ``None``
-        for one embodiment. No noise is drawn: every chunk draws its own."""
+        for one embodiment. A forward-dynamics request of a length the VAE does not
+        produce runs to the next one it does (``request.action_extra_frames`` more
+        frames). No noise is drawn: every chunk draws its own."""
         if not request.do_action and action is not None:
             raise ValueError(
                 "Cosmos3 Sim got action rows without an action mode, so they would not be "
@@ -972,7 +975,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         setup_error: Optional[Exception] = None
         try:
             first_frame, actions, raw_action_dim = self._request_inputs(request, action, seed)
-            frames = self._latent_frames(request.num_frames)
+            frames = self._latent_frames(request.num_frames + request.action_extra_frames)
+            if row_domain_ids is not None and request.action_extra_frames:
+                # The rows past the request's repeat its last row, in that row's embodiment.
+                row_domain_ids += row_domain_ids[-1:] * request.action_extra_frames
             if first_frame is None:
                 s = self.vae_scale_factor_spatial
                 size = (request.height // s, request.width // s)
@@ -1613,8 +1619,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         timer: CudaPhaseTimer,
     ) -> PipelineOutput:
         """Decode the latents of a rollout whose chunks were not decoded as they finished
-        (``video`` is ``None``), run the video guardrail and package the result: the
-        video and, for forward dynamics, the trajectory as the request sent it."""
+        (``video`` is ``None``), cut the frames generated past the request's length, run
+        the video guardrail and package the result: the video and, for forward dynamics,
+        the trajectory as the request sent it."""
         timer.mark_post_start()
         if video is None:
             decode_start = time.time()
@@ -1623,6 +1630,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 logger.info(f"Video decoded in {time.time() - decode_start:.2f}s")
         elif self.rank == 0:
             logger.info("Video decoded while it was generated")
+        if request.action_extra_frames and video is not None:
+            video = video[:, : request.num_frames]
         if self.rank == 0:
             logger.info(f"Total pipeline time: {time.time() - pipeline_start:.2f}s")
             if use_guardrails and self.safety_checker is not None:
@@ -1637,7 +1646,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 action=(
                     None
                     if actions is None
-                    else actions[:, :, : inputs.raw_action_dim].float().cpu()
+                    else actions[:, : request.action_chunk_size, : inputs.raw_action_dim]
+                    .float()
+                    .cpu()
                 ),
             )
         )

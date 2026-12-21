@@ -1479,6 +1479,69 @@ class TestCosmos3Action:
             chunk_size=NUM_FRAMES - 1,
         )
 
+    def test_forward_dynamics_returns_the_length_asked_for(self, cosmos3_pipeline):
+        """Ten rows and no length field: eleven frames, a length the video VAE does not
+        produce, come back with ten rows (the request is generated at thirteen)."""
+        _require_action_pipeline(cosmos3_pipeline)
+        rows = 10
+        image = _make_test_image().resize((self.ACTION_WIDTH, self.ACTION_HEIGHT))
+        result = _run_forward(
+            cosmos3_pipeline,
+            image=image,
+            height=self.ACTION_HEIGHT,
+            width=self.ACTION_WIDTH,
+            num_frames=None,
+            guidance_scale=ACTION_GENERATION_DEFAULTS["guidance_scale"],
+            action_mode="forward_dynamics",
+            domain_name="bridge_orig_lerobot",
+            action=[[0.1] * self.RAW_ACTION_DIM for _ in range(rows)],
+        )
+        _assert_valid_video(
+            result.video,
+            num_frames=rows + 1,
+            height=self.ACTION_HEIGHT,
+            width=self.ACTION_WIDTH,
+        )
+        _assert_valid_action(result.action, raw_action_dim=self.RAW_ACTION_DIM, chunk_size=rows)
+
+    def test_inverse_dynamics_returns_the_length_asked_for(self, cosmos3_pipeline):
+        """Seven frames of the clip are read and extended to the nine the request is
+        generated at; seven frames and six rows come back."""
+        _require_action_pipeline(cosmos3_pipeline)
+        num_frames = NUM_FRAMES - 2
+        result = _run_forward(
+            cosmos3_pipeline,
+            image=None,
+            height=self.ACTION_HEIGHT,
+            width=self.ACTION_WIDTH,
+            num_frames=num_frames,
+            guidance_scale=ACTION_GENERATION_DEFAULTS["guidance_scale"],
+            action_mode="inverse_dynamics",
+            domain_name="bridge_orig_lerobot",
+            raw_action_dim=self.RAW_ACTION_DIM,
+            video=_V2V_FIXTURE_MP4.read_bytes(),
+        )
+        assert result.video.shape[1] == num_frames
+        _assert_valid_action(
+            result.action, raw_action_dim=self.RAW_ACTION_DIM, chunk_size=num_frames - 1
+        )
+
+    def test_first_frame_latent_does_not_depend_on_later_frames(self, cosmos3_pipeline):
+        """Policy and forward dynamics encode their first frame alone. That is the
+        latent frame 0 of the same frame repeated over a whole clip, because the VAE
+        encodes latent frame 0 from pixel frame 0 only."""
+        image = (
+            torch.rand((1, 3, 128, 160), generator=torch.Generator().manual_seed(SEED))
+            .mul_(2.0)
+            .sub_(1.0)
+        )
+        clip = image.unsqueeze(2).expand(-1, -1, NUM_FRAMES, -1, -1).contiguous()
+        with torch.inference_mode():
+            alone = cosmos3_pipeline._encode_video_tensor(image.unsqueeze(2))
+            repeated = cosmos3_pipeline._encode_video_tensor(clip)
+        assert alone.shape[2] == 1
+        assert torch.equal(alone, repeated[:, :, :1])
+
     def test_inverse_dynamics_rejects_short_video(self, cosmos3_pipeline):
         _require_action_pipeline(cosmos3_pipeline)
         with pytest.raises(ValueError, match=r"requires \d+ frames at"):
@@ -1487,7 +1550,7 @@ class TestCosmos3Action:
                 image=None,
                 height=self.ACTION_HEIGHT,
                 width=self.ACTION_WIDTH,
-                num_frames=NUM_FRAMES,
+                num_frames=NUM_FRAMES + 1,
                 guidance_scale=ACTION_GENERATION_DEFAULTS["guidance_scale"],
                 action_mode="inverse_dynamics",
                 domain_name="bridge_orig_lerobot",

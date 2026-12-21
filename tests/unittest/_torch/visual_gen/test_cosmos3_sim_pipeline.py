@@ -1050,19 +1050,22 @@ def test_request_is_checked_at_the_size_of_its_frames(monkeypatch):
     assert pipe._resolve_sim_request(raw_action_dim=None, **request)[0] is smaller
 
 
-def test_forward_dynamics_request_that_generates_no_frame_is_refused(monkeypatch):
-    """Every latent frame after the first takes ``A`` action rows. A trajectory shorter
-    than that would come back as the first frame alone, so it is refused."""
-    resolved = [_GenericRequest(num_frames=4, action_chunk_size=3)]
+def test_request_is_checked_at_the_length_it_is_generated_at(monkeypatch):
+    """A forward-dynamics request of a length the VAE does not produce runs to the next
+    one it does, and that is the length the cache has to hold. A trajectory shorter
+    than one latent frame's rows is such a request, not a refused one."""
+    resolved = [_GenericRequest(num_frames=4, action_chunk_size=3, action_extra_frames=1)]
     monkeypatch.setattr(
         Cosmos3OmniMoTPipeline, "_resolve_request", lambda self, **kwargs: resolved[0]
     )
     pipe = _envelope_pipe()
+    pipe.check_envelope = Mock()
     request = dict(action_mode="forward_dynamics", domain_name=None, domain_id=None)
-    with pytest.raises(ValueError, match="action_chunk_size=3 generates none"):
-        pipe._resolve_sim_request(raw_action_dim=None, **request)
+    assert pipe._resolve_sim_request(raw_action_dim=None, **request)[0] is resolved[0]
+    assert pipe.check_envelope.call_args.args == (480, 832, 5)
     resolved[0] = _GenericRequest(num_frames=5, action_chunk_size=4)
     assert pipe._resolve_sim_request(raw_action_dim=None, **request)[0] is resolved[0]
+    assert pipe.check_envelope.call_args.args == (480, 832, 5)
 
 
 def test_domain_runs_group_consecutive_rows():
@@ -1126,7 +1129,7 @@ def test_output_takes_the_video_the_rollout_decoded(monkeypatch):
         timer.mark_pre_start()
         timer.mark_denoise_start()
         return pipe._rollout_output(
-            SimpleNamespace(frame_rate=24.0),
+            SimpleNamespace(frame_rate=24.0, action_extra_frames=0, action_chunk_size=4),
             inputs,
             video,
             use_guardrails=False,
@@ -1144,6 +1147,36 @@ def test_output_takes_the_video_the_rollout_decoded(monkeypatch):
     out = output(None)
     assert out.video is video and out.action is None
     assert pipe.decode_latents.call_args.args[0] is inputs.latents
+
+
+@pytest.mark.parametrize("decoded_during_rollout", [True, False])
+def test_output_is_cut_back_to_the_length_requested(monkeypatch, decoded_during_rollout):
+    """A request generated past its length returns the frames and the action rows it
+    asked for. The video is cut without a copy."""
+    monkeypatch.setattr(Cosmos3SimPipeline, "rank", property(lambda self: 0))
+    pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.safety_checker = None
+    video = torch.arange(9, dtype=torch.uint8).view(1, 9, 1, 1, 1).expand(1, 9, 4, 4, 3)
+    rows = torch.arange(8, dtype=torch.float32).view(1, 8, 1).expand(1, 8, 8)
+    inputs = SimpleNamespace(actions=rows, raw_action_dim=3, latents=object())
+    pipe.decode_latents = Mock(return_value=video)
+    timer = CudaPhaseTimer()
+    timer.mark_pre_start()
+    timer.mark_denoise_start()
+    out = pipe._rollout_output(
+        SimpleNamespace(frame_rate=24.0, num_frames=7, action_extra_frames=2, action_chunk_size=6),
+        inputs,
+        video if decoded_during_rollout else None,
+        use_guardrails=False,
+        pipeline_start=0.0,
+        timer=timer,
+    )
+    assert out.video.shape == (1, 7, 4, 4, 3)
+    assert out.video[0, :, 0, 0, 0].tolist() == list(range(7))
+    assert out.video.data_ptr() == video.data_ptr()
+    assert out.action.shape == (1, 6, 3) and out.action[0, :, 0].tolist() == list(range(6))
+    assert pipe.decode_latents.called is not decoded_during_rollout
 
 
 def test_chunk_noise_seeds_wrap_at_64_bits(monkeypatch):
@@ -1239,6 +1272,7 @@ class _GenericRequest:
     width: int = 832
     num_frames: int = 17
     action_chunk_size: Optional[int] = 4
+    action_extra_frames: int = 0
     action_content_height: Optional[int] = None
     action_content_width: Optional[int] = None
 
@@ -1344,6 +1378,7 @@ def test_request_without_actions_takes_an_embodiment(monkeypatch):
         domain_id=16,
         raw_action_dim=None,
         num_frames=9,
+        action_extra_frames=0,
         height=64,
         width=64,
     )
@@ -1454,6 +1489,7 @@ def test_request_runs_through_the_sim_entry_point(monkeypatch):
     fields = by_name["resolution"][1]
     assert set(fields) == resolved_by_family
     assert fields["image"] == "first frame" and fields["action_mode"] == "forward_dynamics"
+    assert fields["action"] == "rows"
     assert fields["use_duration_template"] is False
     assert fields["use_resolution_template"] is None
     assert by_name["tokens"] == (("request", ["a prompt"]), {})
@@ -1690,6 +1726,7 @@ def test_first_frame_is_encoded_alone(monkeypatch):
         height=480,
         width=832,
         num_frames=901,
+        action_extra_frames=0,
         action_content_height=468,
         action_content_width=832,
         action_chunk_size=900,
@@ -1725,6 +1762,53 @@ def test_first_frame_is_encoded_alone(monkeypatch):
     )
     with pytest.raises(ValueError, match="first-frame latent has 2 frames"):
         pipe._prepare_rollout(request, row_ids, object(), seed=3)
+
+
+def test_rollout_runs_to_a_length_the_vae_produces(monkeypatch):
+    """A forward-dynamics request of 7 frames is generated at 9, the next length the VAE
+    produces: three latent frames, and the request's action rows followed by its last
+    row once per frame past the request's length, in that row's embodiment."""
+    monkeypatch.setattr(
+        Cosmos3OmniMoTPipeline,
+        "_preprocess_action_first_frame",
+        lambda self, image, video, target_h, target_w: torch.zeros(1, 3, target_h, target_w),
+    )
+    monkeypatch.setattr(
+        Cosmos3OmniMoTPipeline,
+        "_encode_video_tensor",
+        lambda self, video: torch.ones(1, 16, 1, video.shape[3] // 16, video.shape[4] // 16),
+    )
+    monkeypatch.setattr(Cosmos3SimPipeline, "_keeps_rollout_latents", lambda self: False)
+    pipe = _envelope_pipe()
+    pipe._device = torch.device("cpu")
+    pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+    pipe.transformer.latent_channel_size = 16
+    rows = torch.zeros(1, 8, 64)
+    asked = []
+    pipe._prepare_action_latents = lambda **kwargs: asked.append(kwargs) or (rows, None, None, 59)
+    projected = []
+    pipe._sim_action_hidden = lambda *args: projected.append(args) or "action tokens"
+    request = SimpleNamespace(
+        do_action=True,
+        action_mode="forward_dynamics",
+        image=object(),
+        height=480,
+        width=832,
+        num_frames=7,
+        action_extra_frames=2,
+        action_content_height=468,
+        action_content_width=832,
+        action_chunk_size=6,
+        raw_action_dim=None,
+        use_state=False,
+        domain_id=15,
+        domain_name=None,
+    )
+
+    inputs = pipe._prepare_rollout(request, (15, 15, 15, 2, 2, 16), object(), seed=3)
+    assert (asked[0]["action_chunk_size"], asked[0]["extra_rows"]) == (6, 2)
+    assert inputs.latent_shape == (16, 3, 29, 52)
+    assert projected == [(rows, 15, (15, 15, 15, 2, 2, 16, 16, 16), 3)]
 
 
 @pytest.mark.parametrize(
