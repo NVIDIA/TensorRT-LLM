@@ -31,7 +31,6 @@ from dataclasses import replace
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
 from cutlass.cute.typing import Float32, Int32, Int64
 
 # Rows and columns of a tile.
@@ -43,17 +42,29 @@ PARTIAL_ROW_PITCH = 136
 PACKED_QUERY_ROWS_PER_HEAD = 32
 
 
-def make_thread_cooperative_group(size: int):
-    return pipeline.CooperativeGroup(pipeline.Agent.Thread, size)
+def select_ternary_pipeline(cond, if_pipe, else_pipe):
+    """`if_pipe` when `cond` is true, `else_pipe` when it is not, selected at run time.
 
+    The two pipelines must be of the same kind and have the same agents. The result is a handle
+    to the barriers of the selected pipeline. The function copies the pipeline object, because
+    the constructor of a pipeline initializes its barriers, and these barriers are initialized
+    already.
+    """
 
-def offset_pipeline(pipe, offset):
-    full = pipe.sync_object_full
-    empty = pipe.sync_object_empty
+    def select_barriers(if_barriers, else_barriers):
+        if_pointer = if_barriers.barrier_storage
+        address = select_ternary(
+            cond, if_pointer.toint(), else_barriers.barrier_storage.toint(), Int32
+        )
+        pointer = cute.make_ptr(
+            if_pointer.dtype, address, if_pointer.memspace, assumed_align=if_pointer.alignment
+        )
+        return if_barriers.__new_from_mlir_values__([pointer])
+
     return replace(
-        pipe,
-        sync_object_full=full.__new_from_mlir_values__([full.barrier_storage + offset]),
-        sync_object_empty=empty.__new_from_mlir_values__([empty.barrier_storage + offset]),
+        if_pipe,
+        sync_object_full=select_barriers(if_pipe.sync_object_full, else_pipe.sync_object_full),
+        sync_object_empty=select_barriers(if_pipe.sync_object_empty, else_pipe.sync_object_empty),
     )
 
 

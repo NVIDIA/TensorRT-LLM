@@ -56,9 +56,8 @@ from .common import (
     _tmem_release,
     cp_async_bulk_1d_global2shared,
     make_aligned_tensor,
-    make_thread_cooperative_group,
-    offset_pipeline,
     select_ternary,
+    select_ternary_pipeline,
     subgroup_sync,
     tcgen05_mma_f8f6f4,
     thread_fmax,
@@ -533,8 +532,8 @@ class _BlackwellRotatedAttention:
         if warp == self.load_warp:
             cute.nvgpu.cpasync.prefetch_descriptor(q_atom)
 
-        single = make_thread_cooperative_group(1)
-        softmax_group = make_thread_cooperative_group(self.softmax_threads)
+        single = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
+        softmax_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.softmax_threads)
         q_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.query_stages,
             producer_group=single,
@@ -546,7 +545,7 @@ class _BlackwellRotatedAttention:
         kv_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.kv_stages,
             producer_group=single,
-            consumer_group=make_thread_cooperative_group(2),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 2),
             tx_count=self.packed_kv_slot,
             barrier_storage=s.kv_barriers.data_ptr(),
             defer_sync=True,
@@ -580,13 +579,14 @@ class _BlackwellRotatedAttention:
             defer_sync=True,
         )
         _, p_reader0 = prob0.make_participants()
-        _, p_reader1 = pipeline.PipelineAsyncUmma.create(
+        prob1 = pipeline.PipelineAsyncUmma.create(
             num_stages=1,
             producer_group=softmax_group,
             consumer_group=single,
             barrier_storage=s.p1_barriers.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        _, p_reader1 = prob1.make_participants()
         ref0 = pipeline.PipelineAsync.create(
             num_stages=1,
             producer_group=softmax_group,
@@ -595,13 +595,14 @@ class _BlackwellRotatedAttention:
             defer_sync=True,
         )
         _, ref_reader0 = ref0.make_participants()
-        _, ref_reader1 = pipeline.PipelineAsync.create(
+        ref1 = pipeline.PipelineAsync.create(
             num_stages=1,
             producer_group=softmax_group,
             consumer_group=softmax_group,
             barrier_storage=s.ref1_barriers.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        _, ref_reader1 = ref1.make_participants()
         out_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=2,
             producer_group=single,
@@ -612,11 +613,12 @@ class _BlackwellRotatedAttention:
         out_writer0, out_reader = out_pipe.make_participants()
         out_writer1, _ = out_pipe.make_participants()
 
-        # The paired barrier objects are adjacent, so both softmax groups can use one program.
+        # Both softmax groups run one program; these are their ends of the pipelines above.
         stage = warp // 4
-        _, read_scores = offset_pipeline(score0, stage * 2).make_participants()
-        send_prob, _ = offset_pipeline(prob0, stage * 2).make_participants()
-        send_ref, _ = offset_pipeline(ref0, stage * 2).make_participants()
+        first_stage = stage == 0
+        _, read_scores = select_ternary_pipeline(first_stage, score0, score1).make_participants()
+        send_prob, _ = select_ternary_pipeline(first_stage, prob0, prob1).make_participants()
+        send_ref, _ = select_ternary_pipeline(first_stage, ref0, ref1).make_participants()
 
         allocator = utils.TmemAllocator(
             s.tmem_base.ptr,

@@ -127,8 +127,7 @@ from .common import (
     _tmem_acquire,
     _tmem_release,
     make_aligned_tensor,
-    make_thread_cooperative_group,
-    offset_pipeline,
+    select_ternary_pipeline,
     subgroup_sync,
 )
 from .tail_plan import TailLimits
@@ -1867,11 +1866,11 @@ class BlackwellPlpAttentionForward:
                 cute.arch.mbarrier_init(p_tail_base, softmax_threads)
                 cute.arch.mbarrier_init(p_tail_base + 1, softmax_threads)
         corr_threads = warp_threads * len(self.correction_warp_ids)
-        mma_group = make_thread_cooperative_group(1)
+        mma_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
 
         load_q_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.q_stage,
-            producer_group=make_thread_cooperative_group(1),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
             consumer_group=mma_group,
             tx_count=self.tma_copy_q_bytes,
             barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
@@ -1881,8 +1880,8 @@ class BlackwellPlpAttentionForward:
         # Both product warps take every K and V tile: a slot is free once both released it.
         load_kv_pipe = pipeline.PipelineTmaUmma.create(
             num_stages=self.kv_stage,
-            producer_group=make_thread_cooperative_group(1),
-            consumer_group=make_thread_cooperative_group(2),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 2),
             tx_count=PACKED_KV_SLOT if self.kv_paired else self.tma_copy_k_bytes,
             barrier_storage=storage.load_kv_mbar_ptr.data_ptr(),
             defer_sync=True,
@@ -1915,7 +1914,7 @@ class BlackwellPlpAttentionForward:
         mma_s0_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=mma_group,
-            consumer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
             barrier_storage=storage.mma_s0_mbar_ptr.data_ptr(),
             defer_sync=True,
         )
@@ -1925,7 +1924,7 @@ class BlackwellPlpAttentionForward:
         mma_s1_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=1,
             producer_group=mma_group,
-            consumer_group=make_thread_cooperative_group(softmax_threads),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
             barrier_storage=storage.mma_s1_mbar_ptr.data_ptr(),
             defer_sync=True,
         )
@@ -1934,36 +1933,38 @@ class BlackwellPlpAttentionForward:
         _, s1_done = mma_s1_pipe.make_participants()
         p0_mma_pipe = pipeline.PipelineAsyncUmma.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
             consumer_group=mma_group,
             barrier_storage=storage.p0_mma_mbar_ptr.data_ptr(),
             defer_sync=True,
         )
         _, p0_mma_consumer = p0_mma_pipe.make_participants()
-        p1_mma_producer, p1_mma_consumer = pipeline.PipelineAsyncUmma.create(
+        p1_mma_pipe = pipeline.PipelineAsyncUmma.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
             consumer_group=mma_group,
             barrier_storage=storage.p1_mma_mbar_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        p1_mma_producer, p1_mma_consumer = p1_mma_pipe.make_participants()
         # Row vectors of a tile: written to shared memory by the softmax threads, read by the
         # correction thread of the same row.
         s0_corr_pipe = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
-            consumer_group=make_thread_cooperative_group(corr_threads),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, corr_threads),
             barrier_storage=storage.s0_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
         )
         _, s0_corr_consumer = s0_corr_pipe.make_participants()
-        s1_corr_producer, s1_corr_consumer = pipeline.PipelineAsync.create(
+        s1_corr_pipe = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
-            consumer_group=make_thread_cooperative_group(corr_threads),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, corr_threads),
             barrier_storage=storage.s1_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        s1_corr_producer, s1_corr_consumer = s1_corr_pipe.make_participants()
         o0_ready_producer = None
         o0_ready_consumer = None
         o1_ready_producer = None
@@ -1973,14 +1974,14 @@ class BlackwellPlpAttentionForward:
             # keys are in it.
             o0_ready_producer, o0_ready_consumer = pipeline.PipelineAsyncUmma.create(
                 num_stages=1,
-                producer_group=make_thread_cooperative_group(corr_threads),
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, corr_threads),
                 consumer_group=mma_group,
                 barrier_storage=storage.o0_ready_mbar_ptr.data_ptr(),
                 defer_sync=True,
             ).make_participants()
             o1_ready_producer, o1_ready_consumer = pipeline.PipelineAsyncUmma.create(
                 num_stages=1,
-                producer_group=make_thread_cooperative_group(corr_threads),
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, corr_threads),
                 consumer_group=mma_group,
                 barrier_storage=storage.o1_ready_mbar_ptr.data_ptr(),
                 defer_sync=True,
@@ -1990,9 +1991,9 @@ class BlackwellPlpAttentionForward:
         if cutlass.const_expr(self.exact_keys > 0):
             load_orig_producer, load_orig_consumer = pipeline.PipelineAsync.create(
                 num_stages=self.orig_stages,
-                producer_group=make_thread_cooperative_group(1),
-                consumer_group=make_thread_cooperative_group(
-                    2 * softmax_threads if self.lite else corr_threads
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+                consumer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, 2 * softmax_threads if self.lite else corr_threads
                 ),
                 barrier_storage=storage.load_orig_mbar_ptr.data_ptr(),
                 defer_sync=True,
@@ -2004,8 +2005,8 @@ class BlackwellPlpAttentionForward:
             # as soon as the key rows are in; both buffers are handed back through load_orig.
             pipeline.PipelineAsync.create(
                 num_stages=1,
-                producer_group=make_thread_cooperative_group(1),
-                consumer_group=make_thread_cooperative_group(corr_threads),
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, corr_threads),
                 barrier_storage=storage.load_vorig_mbar_ptr.data_ptr(),
                 defer_sync=True,
             )
@@ -2016,8 +2017,10 @@ class BlackwellPlpAttentionForward:
             # k_bias tiles: loaded by one warp, read by every softmax thread.
             load_kb_producer, load_kb_consumer = pipeline.PipelineAsync.create(
                 num_stages=KB_STAGES,
-                producer_group=make_thread_cooperative_group(1),
-                consumer_group=make_thread_cooperative_group(2 * softmax_threads),
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+                consumer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, 2 * softmax_threads
+                ),
                 barrier_storage=storage.load_kb_mbar_ptr.data_ptr(),
                 defer_sync=True,
             ).make_participants()
@@ -2025,7 +2028,7 @@ class BlackwellPlpAttentionForward:
             # The bias tiles are an operand of the MMA warp's products.
             load_kb_producer, load_kb_consumer = pipeline.PipelineTmaUmma.create(
                 num_stages=KB_STAGES,
-                producer_group=make_thread_cooperative_group(1),
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
                 consumer_group=mma_group,
                 tx_count=self.tma_copy_kb_bytes,
                 barrier_storage=storage.load_kb_mbar_ptr.data_ptr(),
@@ -2036,7 +2039,7 @@ class BlackwellPlpAttentionForward:
         mma_corr_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=2,
             producer_group=mma_group,
-            consumer_group=make_thread_cooperative_group(corr_threads),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, corr_threads),
             barrier_storage=storage.mma_corr_mbar_ptr.data_ptr(),
             defer_sync=True,
         )
@@ -2048,53 +2051,62 @@ class BlackwellPlpAttentionForward:
             # overwrite S0 columns), and the other way around.
             s0_p1_inplace_pipe = pipeline.PipelineAsync.create(
                 num_stages=1,
-                producer_group=make_thread_cooperative_group(softmax_threads),
-                consumer_group=make_thread_cooperative_group(softmax_threads),
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
                 barrier_storage=storage.s0_p1_inplace_barrier_ptr.data_ptr(),
                 defer_sync=True,
             )
-            s1_p0_inplace_producer, s1_p0_inplace_consumer = pipeline.PipelineAsync.create(
+            s1_p0_inplace_pipe = pipeline.PipelineAsync.create(
                 num_stages=1,
-                producer_group=make_thread_cooperative_group(softmax_threads),
-                consumer_group=make_thread_cooperative_group(softmax_threads),
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
                 barrier_storage=storage.s1_p0_inplace_barrier_ptr.data_ptr(),
                 defer_sync=True,
-            ).make_participants()
+            )
+            s1_p0_inplace_producer, s1_p0_inplace_consumer = s1_p0_inplace_pipe.make_participants()
         # Same for the Q/K scale factors of stage j, copied into S(1-j) by the MMA warp.
         qk_sf_inplace_0_pipe = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
             consumer_group=mma_group,
             barrier_storage=storage.qk_sf_inplace_0_barrier_ptr.data_ptr(),
             defer_sync=True,
         )
         _, qk_sf_inplace_0_consumer = qk_sf_inplace_0_pipe.make_participants()
-        qk_sf_inplace_1_producer, qk_sf_inplace_1_consumer = pipeline.PipelineAsync.create(
+        qk_sf_inplace_1_pipe = pipeline.PipelineAsync.create(
             num_stages=1,
-            producer_group=make_thread_cooperative_group(softmax_threads),
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, softmax_threads),
             consumer_group=mma_group,
             barrier_storage=storage.qk_sf_inplace_1_barrier_ptr.data_ptr(),
             defer_sync=True,
-        ).make_participants()
+        )
+        qk_sf_inplace_1_producer, qk_sf_inplace_1_consumer = (
+            qk_sf_inplace_1_pipe.make_participants()
+        )
         # Both softmax warpgroups run the same instructions; these are their ends of the
-        # pipelines above, addressed by the warpgroup's stage. Only the softmax warps use
-        # them; the barriers of the two stages of a kind are adjacent in the storage.
+        # pipelines above, selected by the warpgroup's stage. Only the softmax warps use them.
         softmax_stage = warp_idx // len(self.softmax0_warp_ids)
-        other_stage = 1 - softmax_stage
-        _, mma_si_consumer = offset_pipeline(mma_s0_pipe, softmax_stage * 2).make_participants()
-        pi_mma_producer, _ = offset_pipeline(p0_mma_pipe, softmax_stage * 2).make_participants()
-        si_corr_producer, _ = offset_pipeline(s0_corr_pipe, softmax_stage * 2).make_participants()
+        first_stage = softmax_stage == 0
+        _, mma_si_consumer = select_ternary_pipeline(
+            first_stage, mma_s0_pipe, mma_s1_pipe
+        ).make_participants()
+        pi_mma_producer, _ = select_ternary_pipeline(
+            first_stage, p0_mma_pipe, p1_mma_pipe
+        ).make_participants()
+        si_corr_producer, _ = select_ternary_pipeline(
+            first_stage, s0_corr_pipe, s1_corr_pipe
+        ).make_participants()
         si_inplace_producer = None
         si_inplace_consumer = None
         if cutlass.const_expr(self.inplace_p):
-            si_inplace_producer, _ = offset_pipeline(
-                s0_p1_inplace_pipe, softmax_stage * 2
+            si_inplace_producer, _ = select_ternary_pipeline(
+                first_stage, s0_p1_inplace_pipe, s1_p0_inplace_pipe
             ).make_participants()
-            _, si_inplace_consumer = offset_pipeline(
-                s0_p1_inplace_pipe, other_stage * 2
+            _, si_inplace_consumer = select_ternary_pipeline(
+                first_stage, s1_p0_inplace_pipe, s0_p1_inplace_pipe
             ).make_participants()
-        si_qk_sf_inplace_producer, _ = offset_pipeline(
-            qk_sf_inplace_0_pipe, other_stage * 2
+        si_qk_sf_inplace_producer, _ = select_ternary_pipeline(
+            first_stage, qk_sf_inplace_1_pipe, qk_sf_inplace_0_pipe
         ).make_participants()
         qk_gate_0 = qk_sf_inplace_0_consumer
         qk_gate_1 = qk_sf_inplace_1_consumer
