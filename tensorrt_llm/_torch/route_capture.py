@@ -284,6 +284,30 @@ class RouteCapture:
         if open_request_ids is not None:
             self._stale_rids = set(open_request_ids)
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Drained hot-reload boundary reset: finish and discard outstanding async
+        copies and retired/unfinished per-request rows so pre-reload routes can
+        never repopulate ``SharedRouteCache``, while keeping the fixed-address
+        capture buffer and copier intact for recaptured CUDA graphs."""
+        if self._copier is not None:
+            self._copier.drain(lambda _rows, _layout: None, force=True)
+        if self._buf is not None:
+            # Invalidate the fixed-address device buffer in place so an incomplete
+            # candidate capture can never copy pre-reload expert IDs into _store.
+            self._buf.fill_(_MISSING)
+        self._layout = None
+        self._had_context = False
+        self._store.clear()
+        self._gen_count.clear()
+        self._req_toks.clear()
+        self._req_plen.clear()
+        self._req_hashes.clear()
+        self._req_reused.clear()
+        self._attached.clear()
+        self._stale_rids.clear()
+        self._recompute_shared.clear()
+        self.clear_shared()
+
     def finish_forward(self) -> None:
         self._finish_forward()
 
@@ -856,8 +880,8 @@ class RouteCapture:
                     cur += 1  # replay hit cached KV prefix; publish only computed tail
                     continue
                 break  # not captured yet — resume next step
-            if row is self._missing_row:
-                cur += 1  # never publish the sentinel under an evicted key
+            if row is self._missing_row or bool((row == _MISSING).any()):
+                cur += 1  # never publish the sentinel or incomplete rows under a shared key
                 continue
             key = hashes[cur]
             if key not in self._shared:  # write-once
