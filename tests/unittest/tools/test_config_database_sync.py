@@ -274,14 +274,6 @@ class TestConfigDatabaseSync(unittest.TestCase):
             self.assertNotIn(entry.config_path, commands)
             self.assertEqual(entry.recipe_page, guide.as_posix())
             self.assertIn(f"](../../../{entry.config_path})", content)
-            config = Path(entry.config_path)
-            scales = yaml.safe_load((REPO_ROOT / config).read_text()).get(
-                "beam_kv_cache_scale_file"
-            )
-            if scales:
-                scale_file = config.parent / scales
-                self.assertTrue((REPO_ROOT / scale_file).is_file())
-                self.assertIn(f"](../../../{scale_file.as_posix()})", content)
         for key, value in (
             ("config_path", "examples/configs/curated/missing.yaml"),
             ("recipe_page", "docs/source/missing.md"),

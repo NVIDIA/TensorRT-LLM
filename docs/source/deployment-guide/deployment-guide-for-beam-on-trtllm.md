@@ -12,7 +12,7 @@ configuration is available to the Python `LLM` API.
 One node with four GB300 GPUs serves prefill and decode.
 
 The recipe uses DFlash2 speculative decoding. It stores the target's KV in FP8 with
-explicit scales and the drafter's KV in BF16. The server provides streaming and
+unit scales by default and the drafter's KV in BF16. The server provides streaming and
 non-streaming text chat completions through the native OpenAI-compatible server.
 
 The eager recipe provides a baseline. The `-go.yaml` recipe enables grouped GPU expert dispatch,
@@ -33,13 +33,12 @@ or pass an empty list for text-only requests.
 - **TensorRT LLM**: an installation containing the Beam ModelingV2 target and matching native
   libraries. Follow the [source build instructions](../installation/build-from-source.md) for
   the checkout containing this guide. An older release image may not contain this target.
-- **Two checkpoints and the bundled scale file** must be readable by every rank of every worker.
+- **Two checkpoints** must be readable by every rank of every worker.
 
   | Placeholder | Input |
   |---|---|
   | `<TARGET_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-NVFP4](https://huggingface.co/reflection/Beam-1.0-501B-A23B-NVFP4/tree/80a30d8345244752aef49aa9ad66c9f6df1e2dea). Download the full snapshot, including all indexed weight shards, quantization metadata, tokenizer and chat template. |
   | `<DRAFTER_CHECKPOINT>` | [reflection/Beam-1.0-501B-A23B-DFlash2](https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2/tree/163b276be744c8ce2b8385ea85de54edb3088211). Download its `config.json` and `model.safetensors`. |
-  | `<KV_SCALES>` | Save the [FP8 target KV scales](../../../examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json) beside the DFlash2 YAML file. |
 
   Point the recipe at the local directories for these revisions. The server reads the weights directly.
 
@@ -47,15 +46,13 @@ or pass an empty list for text-only requests.
   otherwise `quantization_config` in `config.json`. It requires ModelOpt NVFP4
   with group size 16. Exclude all non-expert linear layers and leave all expert
   projections quantized. A checkpoint that declares KV-cache quantization is
-  refused. The FP8 serving recipes below supply KV-cache scales separately.
+  refused.
 
   For the [eager BF16 KV baseline](../../../examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml) on four GB300 GPUs, run
   `trtllm-serve <TARGET_CHECKPOINT> --config examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml`
   from the repository root. The recipe sets `max_batch_size: 1` and leaves `kv_cache_config.max_tokens` unset.
 
-The bundled table uses `"scale": 1.0` for all 52 target layers. The target also accepts
-a per-layer `scales` map in place of `scale`. Each layer shares its scale between keys and
-values. Use a separately calibrated table when serving a different checkpoint.
+The FP8 target uses a scale of `1.0` for keys and values in all 52 layers by default.
 Run the following commands from the repository root on each worker.
 
 ## Deployment configuration
@@ -102,9 +99,20 @@ add flags such as `--enable_chunked_prefill` or `--max_batch_size` unless you in
 qualified configuration.
 
 FP8 is opt-in for the target. The drafter always uses BF16 KV. Without `kv_cache_config.dtype: fp8` the target keeps its
-default BF16 KV cache, which takes no scale table. Each FP8 recipe sets
-`beam_kv_cache_scale_file` to the bundled JSON beside the YAML. When copying a recipe,
-copy the JSON beside it or set the field to an absolute path readable by the workers.
+default BF16 KV cache, which takes no scale table.
+
+For custom FP8 calibration, add the following top-level setting to the serving YAML.
+Use an absolute path readable by every worker. The YAML value takes precedence over
+the environment of the process that starts the server.
+
+```yaml
+env_overrides:
+  TRTLLM_MODELING_V2_KV_CACHE_SCALES: /absolute/path/to/kv_cache_scales.json
+```
+
+The JSON equivalent of the default is `{"target": {"layers": 52, "scale": 1.0}}`.
+For per-layer calibration, replace `scale` with a `scales` map keyed by strings
+`"0"` through `"51"`. A missing or invalid file stops startup.
 
 ### Environment settings
 
@@ -114,7 +122,7 @@ Export these in the shell that starts each `trtllm-serve` worker. The MPI sessio
 | Variable | Value | Purpose |
 |---|---|---|
 | `TRTLLM_SKIP_KV_CACHE_ESTIMATION` | Leave unset for aggregated serving | Setting this to `1` skips the startup profiling pass used to estimate KV capacity. |
-| `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | `<KV_SCALES>` (optional) | Overrides the recipe file for this process. The worker validates the selected table during argument processing and checks that all ranks agree at model load. |
+| `TRTLLM_MODELING_V2_KV_CACHE_SCALES` | Absolute JSON path (optional) | Supplies custom FP8 target scales. All ranks must agree at load time. |
 | `TLLM_LOG_LEVEL` | `info` (optional) | Shows the rank logs used in [Verify the deployment](#verify-the-deployment). |
 
 ### Capacity and batching
@@ -151,7 +159,7 @@ To enable decode CUDA graphs and overlap, use `beam-nvfp4-dflash2-fp8kv-aggregat
 in place of the eager recipe in the command below.
 
 Run one `trtllm-serve` process with access to all four GPUs of the node; it starts the TP4
-workers. Copy the aggregated recipe and its adjacent scale JSON, then replace `<DRAFTER_CHECKPOINT>` in the YAML with the drafter
+workers. Copy the aggregated recipe, then replace `<DRAFTER_CHECKPOINT>` in the YAML with the drafter
 directory.
 
 ```bash
@@ -228,7 +236,6 @@ from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
 llm = LLM(
     model="<TARGET_CHECKPOINT>",
     modeling_v2="require",
-    beam_kv_cache_scale_file="examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json",
     reasoning_parser="beam_harmony_text",
     tensor_parallel_size=4,
     moe_tensor_parallel_size=4,
@@ -266,11 +273,11 @@ With `TLLM_LOG_LEVEL=info`, each rank of a worker logs the facts that identify t
 configuration:
 
 - `[modeling_v2] ModelingV2BeamFullModelNvfp4Sm103Tp4: 52 layers, rank <r> of 4, ... speculative decoding DFlash, KV cache FP8`
-- `[modeling_v2] FP8 KV cache: {...}` with the scale table's digest and the per-layer target scales
+- `[modeling_v2] FP8 KV cache: {...}` with the source and all 52 target scales
 - `DFlash: binding the drafter ctx cache` with five layers and `torch.bfloat16`
 - `DFlash: target and draft KV layers share one KV cache manager (57 layers, disagg=False)`
 
-Check that every rank reports the same scale-table digest.
+Check for `source` set to `default` and 52 unit scales, or the same file digest on every rank for a custom table.
 
 ## Accuracy and limitations
 
@@ -325,7 +332,7 @@ The evaluator records each question attempt in `results.jsonl` and summarizes th
 `summary.json`. To resume with unchanged settings, reuse the output directory.
 
 Use a fresh output directory if you change the FP8 scales, even at the same path.
-Managed mode checks the SHA-256 digest of the scale file the server uses.
+Managed mode checks the SHA-256 digest of any custom scale file.
 It also requires a fresh directory for older calibrated runs that lack this digest.
 Endpoint mode cannot detect changes to the server's calibration.
 
@@ -353,7 +360,6 @@ Both runs used the Beam Python sources with the TensorRT LLM
 The first-100 test runs outside L0. Full GSM8K evaluation is manual only.
 
 See the [nightly staging layout and environment overrides](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md#optimized-aggregated-recipe-test).
-Nightly reads the scale file from the recipe unless QA stages a `kv_cache_scales.json`
-beside the checkpoints or sets `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`.
+Nightly uses unit scales unless QA sets `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`.
 On a four-GB300 worker, the selected QA test uses the staged checkpoints by default and
 fails if required assets are missing. Set `TRTLLM_RUN_NVFP4_SERVING_GSM8K100=0` to skip it explicitly.

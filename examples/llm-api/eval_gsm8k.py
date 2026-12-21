@@ -221,14 +221,15 @@ def _managed(args: argparse.Namespace) -> tuple[runner.ManagedServer, Optional[i
         else None,
         "server_env_names": sorted({name for name, _ in args.server_env}),
     }
-    # The server resolves recipe paths from the YAML directory and overrides from its cwd.
-    scale_path = env.get("TRTLLM_MODELING_V2_KV_CACHE_SCALES")
-    if not scale_path and config.get("beam_kv_cache_scale_file") is not None:
-        configured = config["beam_kv_cache_scale_file"]
-        if not isinstance(configured, str) or not configured:
-            raise runner.EvaluationError("beam_kv_cache_scale_file must be a nonempty path")
-        scale_path = os.path.join(os.path.dirname(os.path.abspath(args.config)), configured)
-    if scale_path:
+    # Worker env_overrides take precedence over the server process environment.
+    key = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
+    overrides = config.get("env_overrides") or {}
+    if not isinstance(overrides, dict):
+        raise runner.EvaluationError("env_overrides must be a mapping")
+    scale_path = overrides.get(key, env.get(key))
+    if scale_path is not None:
+        if not isinstance(scale_path, str) or not os.path.isabs(scale_path):
+            raise runner.EvaluationError(f"{key} must be an absolute path")
         try:
             settings["kv_scales_sha256"] = protocol.sha256_file(scale_path)
         except OSError as error:

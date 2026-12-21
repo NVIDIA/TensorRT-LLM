@@ -805,7 +805,7 @@ def test_beam_scale_identity_uses_the_effective_file(
     recipe = tmp_path / "recipe"
     recipe.mkdir()
     config = recipe / "config.yaml"
-    config.write_text("max_seq_len: 69632\nbeam_kv_cache_scale_file: scales.json\n")
+    config.write_text("max_seq_len: 69632\n")
     bundled = recipe / "scales.json"
     override = tmp_path / "scales.json"
     bundled.write_text('{"target": {"layers": 52, "scale": 2}}')
@@ -813,15 +813,23 @@ def test_beam_scale_identity_uses_the_effective_file(
     args = eval_gsm8k.build_parser().parse_args(
         ["--model", "model", "--config", str(config), "--output-dir", "out", "--dataset-dir", "."]
     )
-    first = eval_gsm8k._managed(args)[0].settings
-    assert first["kv_scales_sha256"] == protocol.sha256_file(bundled)
+    assert "kv_scales_sha256" not in eval_gsm8k._managed(args)[0].settings
     monkeypatch.setenv(key, "scales.json")
-    inherited = eval_gsm8k._managed(args)[0].settings
-    assert inherited["kv_scales_sha256"] == protocol.sha256_file(override)
-    args.server_env = [(key, "recipe/scales.json")]
+    with pytest.raises(runner.EvaluationError, match="absolute path"):
+        eval_gsm8k._managed(args)
+    monkeypatch.setenv(key, str(override))
+    assert eval_gsm8k._managed(args)[0].settings["kv_scales_sha256"] == protocol.sha256_file(
+        override
+    )
+    args.server_env = [(key, str(bundled))]
     explicit = eval_gsm8k._managed(args)[0].settings
-    assert explicit["kv_scales_sha256"] == first["kv_scales_sha256"]
-    assert "recipe/scales.json" not in json.dumps(explicit)
+    assert explicit["kv_scales_sha256"] == protocol.sha256_file(bundled)
+    assert str(bundled) not in json.dumps(explicit)
+    args.server_env = [(key, str(override))]
+    config.write_text(f"max_seq_len: 69632\nenv_overrides:\n  {key}: {bundled}\n")
+    assert eval_gsm8k._managed(args)[0].settings["kv_scales_sha256"] == protocol.sha256_file(
+        bundled
+    )
     bundled.unlink()
     with pytest.raises(runner.EvaluationError, match="cannot read KV-cache scales") as exc:
         eval_gsm8k._managed(args)
@@ -831,7 +839,8 @@ def test_beam_scale_identity_uses_the_effective_file(
 def test_managed_environment_values_are_private_and_rotation_resumes(tmp_path, monkeypatch, capfd):
     config = tmp_path / "config.yaml"
     monkeypatch.delenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", raising=False)
-    config.write_text("max_batch_size: 1\nmax_seq_len: 69632\nbeam_kv_cache_scale_file: kv.json\n")
+    config.write_text("max_batch_size: 1\nmax_seq_len: 69632\n")
+    monkeypatch.setenv("TRTLLM_MODELING_V2_KV_CACHE_SCALES", str(tmp_path / "kv.json"))
     scales = tmp_path / "kv.json"
     scales.write_text('{"target": {"layers": 52, "scale": 2}}')
     output = tmp_path / "results"

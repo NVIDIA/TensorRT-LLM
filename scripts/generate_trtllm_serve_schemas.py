@@ -287,27 +287,16 @@ def _encoder_parallel_launch_rules() -> list[dict]:
 
 
 def _launch_rules() -> list[dict]:
-    """Check explicit launch settings, leaving omitted or inherited values to runtime validation."""
+    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+
+    ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
+    ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
+    parallelism). As there, values the YAML does not set are left to runtime validation.
+    """
     defer = {"type": "object", **_is_set_to("defer_generation_only_release", {"const": True})}
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
-        {
-            "if": _is_set_to("beam_kv_cache_scale_file", {"type": "string"}),
-            "then": {
-                "properties": {
-                    "checkpoint_format": {"enum": ["HF", "beam_nvfp4", None]},
-                    "modeling_v2": {"const": "require"},
-                    "kv_cache_config": {"properties": {"dtype": {"const": "fp8"}}},
-                },
-                # The legacy flat spelling supplies the dtype only when the
-                # worker has no explicit nested dtype.
-                "if": {
-                    "not": _is_set_to("kv_cache_config", {"type": "object", "required": ["dtype"]})
-                },
-                "then": {"properties": {"kv_cache_dtype": {"const": "fp8"}}},
-            },
-        },
         {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
