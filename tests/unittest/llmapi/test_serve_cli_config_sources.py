@@ -30,7 +30,12 @@ import pytest
 
 from tensorrt_llm.commands._config_overrides import ConfigOverride
 from tensorrt_llm.commands.serve import get_llm_args, main
-from tensorrt_llm.commands.serve_cli._config_sources import ConfigSources, ResolvedConfig
+from tensorrt_llm.commands.serve_cli._config_sources import (
+    ConfigSources,
+    ExtractedServerYaml,
+    ResolvedConfig,
+    extract_server_yaml,
+)
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MultimodalConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.usage.config import TelemetryConfig, UsageContext
@@ -547,3 +552,111 @@ def test_embeddings_takes_no_server_key_out_of_the_yaml(
         "embeddings has no server-only YAML key; the key reaches the LLM constructor, which "
         "rejects it",
     )
+
+
+def test_pre_extracted_server_yaml_resolves_identically_and_rejects_command_mismatch() -> None:
+    raw_yaml = {
+        "max_batch_size": 16,
+        "allow_request_chat_template": True,
+        "internal_request_auth_key": "key-x",
+    }
+    snapshot = copy.deepcopy(raw_yaml)
+    extracted = extract_server_yaml("serve", raw_yaml)
+    assert raw_yaml == snapshot
+    assert isinstance(extracted, ExtractedServerYaml)
+    assert dict(extracted.server_yaml) == {
+        "allow_request_chat_template": True,
+        "internal_request_auth_key": "key-x",
+    }
+    assert dict(extracted.remaining_yaml) == {"max_batch_size": 16}
+
+    sources = ConfigSources(
+        command="serve",
+        yaml=extracted,
+        cli_llm_args={"max_batch_size": 8, "tensor_parallel_size": 2},
+        cli_explicit=frozenset({"tensor_parallel_size"}),
+        overrides=(ConfigOverride(("max_batch_size",), 32),),
+    )
+    direct = ConfigSources(
+        command="serve",
+        yaml=raw_yaml,
+        cli_llm_args={"max_batch_size": 8, "tensor_parallel_size": 2},
+        cli_explicit=frozenset({"tensor_parallel_size"}),
+        overrides=(ConfigOverride(("max_batch_size",), 32),),
+    ).resolve()
+    first = sources.resolve()
+    second = sources.resolve()
+    assert first == direct
+    assert second == direct
+    assert first.llm_args is not second.llm_args
+    assert dict(extracted.remaining_yaml) == {"max_batch_size": 16}
+
+    with pytest.raises(ValueError, match="cannot be resolved for 'mm_embedding_serve'"):
+        ConfigSources(
+            command="mm_embedding_serve",
+            yaml=extracted,
+            cli_llm_args={},
+            cli_explicit=frozenset(),
+        ).resolve()
+
+
+@pytest.mark.parametrize(
+    ("yaml_body", "match"),
+    [
+        (
+            'allow_request_chat_template: "yes"\n',
+            "allow_request_chat_template must be a boolean, got str",
+        ),
+        (
+            'internal_request_auth_key: ""\n',
+            "internal_request_auth_key must be a non-empty string",
+        ),
+    ],
+)
+def test_serve_validates_server_only_yaml_before_gpu_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, yaml_body: str, match: str
+) -> None:
+    calls = _record_launcher(monkeypatch, "serve", "launch_server")
+    monkeypatch.setattr(inspect.getmodule(get_llm_args), "device_count", lambda: 0)
+    config = tmp_path / "bad_serve.yaml"
+    config.write_text(yaml_body, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=match):
+        main(args=["serve", "org/model-x", "--config", str(config)], standalone_mode=False)
+    assert calls == []
+
+
+def test_serve_preserves_yaml_cli_and_set_precedence_with_pre_extracted_server_yaml(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _record_launcher(monkeypatch, "serve", "launch_server")
+    config = tmp_path / "serve.yaml"
+    config.write_text(
+        "allow_request_chat_template: true\n"
+        "internal_request_auth_key: key-x\n"
+        "max_batch_size: 16\n"
+        "max_num_tokens: 1024\n",
+        encoding="utf-8",
+    )
+
+    main(
+        args=[
+            "serve",
+            "org/model-x",
+            "--config",
+            str(config),
+            "--max_batch_size",
+            "8",
+            "--set",
+            "max_num_tokens=2048",
+        ],
+        standalone_mode=False,
+    )
+
+    [call] = calls
+    assert call["allow_request_chat_template"] is True
+    assert call["internal_disagg_auth_key"] == "key-x"
+    assert call["llm_args"]["max_batch_size"] == 8
+    assert call["llm_args"]["max_num_tokens"] == 2048
+    assert "allow_request_chat_template" not in call["llm_args"]
+    assert "internal_request_auth_key" not in call["llm_args"]

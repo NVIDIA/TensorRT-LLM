@@ -54,6 +54,36 @@ from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
 
 
 @dataclass(frozen=True)
+class ExtractedServerYaml:
+    """Validated early-extracted server-only YAML values and remaining LLM YAML."""
+
+    command: ServeCommand
+    server_yaml: Mapping[str, Any]
+    """Per early-extracted server YAML key of the subcommand: its validated YAML value, or its default."""
+    remaining_yaml: Mapping[str, Any]
+    """Copy of the YAML mapping with early-extracted server-only keys removed."""
+
+
+def extract_server_yaml(command: ServeCommand, yaml: Mapping[str, Any]) -> ExtractedServerYaml:
+    """Extract and validate ``command``'s early server-only YAML keys without mutating ``yaml``."""
+    remaining = dict(yaml)
+    server_yaml: dict[str, Any] = {}
+    for option in yaml_options(command):
+        if not option.extract_before_merge:
+            continue
+        key = cast(str, option.yaml_key)  # yaml_options() yields options with a YAML key
+        value = remaining.pop(key, option.yaml_default)
+        if option.yaml_validator is not None:
+            value = option.yaml_validator(value)
+        server_yaml[key] = value
+    return ExtractedServerYaml(
+        command=command,
+        server_yaml=server_yaml,
+        remaining_yaml=remaining,
+    )
+
+
+@dataclass(frozen=True)
 class ResolvedConfig:
     """What one invocation's sources resolve to."""
 
@@ -71,8 +101,9 @@ class ConfigSources:
     """The configuration sources of one trtllm-serve invocation, with their precedence."""
 
     command: ServeCommand
-    yaml: Mapping[str, Any]
-    """The parsed ``--config`` mapping; empty when there is none."""
+    yaml: Mapping[str, Any] | ExtractedServerYaml
+    """The parsed ``--config`` mapping (empty when there is none), or an
+    ``ExtractedServerYaml`` produced earlier by ``extract_server_yaml()``."""
     cli_llm_args: Mapping[str, Any]
     """The CLI-derived LLM arguments (``get_llm_args``)."""
     cli_explicit: frozenset[str]
@@ -80,19 +111,24 @@ class ConfigSources:
     overrides: tuple[ConfigOverride, ...] = ()
     """The parsed ``--set`` assignments (``serve`` only)."""
 
+    @staticmethod
+    def extract_server_yaml(command: ServeCommand, yaml: Mapping[str, Any]) -> ExtractedServerYaml:
+        """Extract and validate ``command``'s early server-only YAML keys without mutating ``yaml``."""
+        return extract_server_yaml(command, yaml)
+
     def resolve(self) -> ResolvedConfig:
         """Apply the precedence and return new mappings."""
-        yaml = dict(self.yaml)
-        server_yaml: dict[str, Any] = {}
-        for option in yaml_options(self.command):
-            if not option.extract_before_merge:
-                continue
-            key = cast(str, option.yaml_key)  # yaml_options() yields options with a YAML key
-            value = yaml.pop(key, option.yaml_default)
-            if option.yaml_validator is not None:
-                value = option.yaml_validator(value)
-            server_yaml[key] = value
-        yaml = _apply_overrides(yaml, self.overrides)
+        if isinstance(self.yaml, ExtractedServerYaml):
+            if self.yaml.command != self.command:
+                raise ValueError(
+                    f"ExtractedServerYaml for {self.yaml.command!r} cannot be resolved "
+                    f"for {self.command!r}."
+                )
+            extracted = self.yaml
+        else:
+            extracted = extract_server_yaml(self.command, self.yaml)
+        server_yaml = dict(extracted.server_yaml)
+        yaml = _apply_overrides(extracted.remaining_yaml, self.overrides)
         explicit = set(self.cli_explicit) - {
             override.path[0] for override in self.overrides if len(override.path) == 1
         }

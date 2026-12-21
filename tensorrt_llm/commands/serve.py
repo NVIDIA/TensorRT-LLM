@@ -2028,7 +2028,9 @@ def serve(
             except Exception:
                 pass
         nonlocal server_role, allow_request_chat_template
-        env_overrides = raw_llm_args_extra_dict.get("env_overrides")
+        extracted_yaml = ConfigSources.extract_server_yaml(
+            "serve", raw_llm_args_extra_dict)
+        env_overrides = extracted_yaml.remaining_yaml.get("env_overrides")
         if isinstance(env_overrides, dict):
             try:
                 validate_engine_env_overrides(env_overrides,
@@ -2071,7 +2073,7 @@ def serve(
             explicit_cli_keys=explicit_cli_keys)
 
         resolved = ConfigSources(command="serve",
-                                 yaml=raw_llm_args_extra_dict,
+                                 yaml=extracted_yaml,
                                  cli_llm_args=llm_args,
                                  cli_explicit=frozenset(explicit_cli_keys),
                                  overrides=parsed_config_overrides).resolve()
