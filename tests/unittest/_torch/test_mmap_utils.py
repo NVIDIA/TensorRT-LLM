@@ -152,6 +152,7 @@ def test_to_device_asks_the_driver_about_the_target_device(
     from tensorrt_llm._torch.modules import linear
 
     asked, populated = [], []
+    current = [0]
 
     def attribute(attr, device: int):
         # Only a copy to device 1 faults the source in inside the driver.
@@ -159,26 +160,38 @@ def test_to_device_asks_the_driver_about_the_target_device(
         return _utils.cudart.cudaError_t.cudaSuccess, int(device == 1)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(_utils.cudart, "cudaDeviceGetAttribute", attribute)
     monkeypatch.setattr(linear, "populate_tensor_pages", populated.append)
     # The test has no GPU, so a mock replaces the tensor and its copy.
     tensor = Mock(spec=torch.Tensor, device=torch.device("cpu"))
     tensor.is_contiguous.return_value = True
-    names = ("cuda:0", "cuda:1", "cuda", "cuda:0", "cuda:1", "cpu")
-    devices = [torch.device(name) for name in names]
+    # Each copy: the target, and the device that is current at the time of the copy.
+    copies = [
+        ("cuda", 0),
+        ("cuda:0", 0),
+        ("cuda:1", 0),
+        ("cuda", 1),
+        ("cuda:0", 1),
+        ("cuda:1", 1),
+        ("cpu", 1),
+    ]
+    devices = [torch.device(name) for name, _ in copies]
+    answers = _utils._device_uses_host_page_tables
 
-    _utils.pageable_copies_fault_in_driver.cache_clear()
+    answers.cache_clear()
     try:
-        for device in devices:
+        for device, (_, current_index) in zip(devices, copies):
+            current[0] = current_index
             assert linear._to_device(tensor, device) is tensor.to.return_value
     finally:
-        _utils.pageable_copies_fault_in_driver.cache_clear()
+        answers.cache_clear()
 
     assert tensor.to.call_args_list == [call(device) for device in devices]
-    # One question for each target. `cuda` without an index is the current device, device 1.
-    assert asked == [0, 1, 1]
-    # Only the copies to device 1 populate the pages first.
+    # One question for each device index. `cuda` without an index is the current device.
+    assert asked == [0, 1]
+    # Only the copies to device 1 populate the pages first. The second `cuda` copy is one of
+    # them, because device 1 is current at that time.
     assert populated == [tensor] * 3
 
 
