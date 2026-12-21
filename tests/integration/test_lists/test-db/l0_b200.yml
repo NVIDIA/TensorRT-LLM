@@ -42,26 +42,11 @@ l0_b200:
   - unittest/_torch/modeling/test_gemma_swa_scratch.py
   - accuracy/test_gemma3_swa_scratch_default.py::TestGemma3SwaScratchDefault::test_default_scratch_matches_opt_out
   - unittest/_torch/kernels/parallel_hw_agnostic/test_minimax_m3_nvfp4_horizontal_producer.py
-  - unittest/_torch/models/test_minimax_m3.py::test_minimax_m3_unfused_index_projection_tp_construction
-  - unittest/_torch/models/test_minimax_m3.py::test_horizontal_producer_explicit_caches_match_manager
-  - unittest/_torch/models/test_minimax_m3.py::test_horizontal_producer_plan_reuses_and_invalidates
-  - unittest/_torch/models/test_minimax_m3.py::test_horizontal_producer_plan_caches_unsupported_layout
-  - unittest/_torch/models/test_minimax_m3.py::test_horizontal_producer_checks_slot_capacity_after_plan_hit
-  - unittest/_torch/models/test_minimax_m3.py::test_horizontal_producer_plan_cache_is_bounded
-  - unittest/_torch/models/test_minimax_m3.py::test_piecewise_offload_packed_projection_fallback
-  - unittest/_torch/models/test_minimax_m3.py::test_compiled_offload_keeps_the_captured_producer_off
-  - unittest/_torch/models/test_minimax_m3.py::test_nvfp4_reload_preserves_attention_scale_storage[cuda]
-  - unittest/_torch/models/test_minimax_m3.py::test_registered_conditional_generation_text_forward
+  # Group the MiniMax-M3 GPU cases into one entry per file via positive -k selectors so
+  # they share one inner pytest import/session while remaining CBTS-trackable.
+  - unittest/_torch/models/test_minimax_m3.py -k "test_minimax_m3_unfused_index_projection_tp_construction or test_horizontal_producer_explicit_caches_match_manager or test_horizontal_producer_plan_reuses_and_invalidates or test_horizontal_producer_plan_caches_unsupported_layout or test_horizontal_producer_checks_slot_capacity_after_plan_hit or test_horizontal_producer_plan_cache_is_bounded or test_piecewise_offload_packed_projection_fallback or test_compiled_offload_keeps_the_captured_producer_off or test_nvfp4_reload_preserves_attention_scale_storage or test_registered_conditional_generation_text_forward or test_minimax_m3_gate_stays_fp32_when_tf32_is_allowed or test_minimax_m3_gate_bf16_split_matches_fp32_router or test_packaged_nvfp4_experts_load_and_run_on_cutlass or test_packaged_index_projection_keeps_mxfp8_scales_per_tp4_rank"
   # MiniMax-M3 VL checkpoint-backed processor parity (the CPU stage's -m cpu_only leaves these out)
-  - unittest/_torch/models/test_minimax_m3_vl.py::test_real_checkpoint_video_fast_path_matches_processor_input_ids
-  - unittest/_torch/models/test_minimax_m3_vl.py::test_real_checkpoint_two_video_fast_path_matches_processor_input_ids
-  - unittest/_torch/models/test_minimax_m3_vl.py::test_real_checkpoint_float_media_match_uint8_pixels
-  - unittest/_torch/models/test_minimax_m3.py::test_minimax_m3_gate_stays_fp32_when_tf32_is_allowed
-  - unittest/_torch/models/test_minimax_m3.py::test_minimax_m3_gate_bf16_split_matches_fp32_router
-  # MiniMax-M3 compressed-tensors NVFP4 MoE packaging, one GPU: expert loading and
-  # numerics on CUTLASS; MXFP8 index-projection scales per simulated TP4 rank.
-  - unittest/_torch/models/test_minimax_m3.py::test_packaged_nvfp4_experts_load_and_run_on_cutlass
-  - unittest/_torch/models/test_minimax_m3.py::test_packaged_index_projection_keeps_mxfp8_scales_per_tp4_rank
+  - unittest/_torch/models/test_minimax_m3_vl.py -k "test_real_checkpoint_video_fast_path_matches_processor_input_ids or test_real_checkpoint_two_video_fast_path_matches_processor_input_ids or test_real_checkpoint_float_media_match_uint8_pixels"
   # C++ cache transceiver logic regressions and MLA transfers, in one pytest process (-k: see l0_sanity_check).
   - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress or test_cancel_request_in_transmission or test_async_transfer_keeps_llm_request_alive or test_kv_transfer_timeout or test_context_transfer_bounded_poll_keeps_request_in_progress or test_cpp_nixl_hybrid_receive_counts_attention_and_recurrent_bytes or test_kv_cache_transceiver_single_process and mla and ctx_fp8_gen_fp8"
   - unittest/others/test_lora_manager.py
@@ -76,10 +61,6 @@ l0_b200:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding[xgrammar-mtp_nextn=2]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_guided_decoding_breakable_prefill_cuda_graph
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_batch_waiting[batch_wait_timeout_iters=10-batch_wait_max_tokens_ratio=1.0-mtp_nextn=0-fp8kv=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False-v2_kv_cache=True]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark[TRTLLM] # SM100+ only; l0_h100 runs [VANILLA]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[standard-fused_chain]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[block-per_position]
-  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_guided_decoding
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4[trtllm_gen]
   - accuracy/test_llm_api_pytorch.py::TestQwen3_6_35B_A3B::test_nvfp4_dflash[TRTLLM]
   - accuracy/test_epd_disagg_multimodal.py::TestVideoMMEEPD::test_disaggregated_videomme[qwen3vl_2b_instruct]
@@ -101,7 +82,6 @@ l0_b200:
   - unittest/_torch/attention/sparse/msa/test_minimax_m3_sparse_attn_decode.py TIMEOUT (45)
   - unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py TIMEOUT (120)
-  - unittest/_torch/debugger
   - unittest/_torch/peft/test_fp8_lora_grouped_gemm_regressions.py
   - unittest/_torch/kv_cache_compression
   - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_codec_gpu.py
@@ -118,7 +98,6 @@ l0_b200:
   - unittest/_torch/modules/test_mhc.py
   - unittest/_torch/modules/test_mega_mhc_pipeline.py::test_mega_mhc_pipeline_changed_input_graph[bf16-shifted-many-task-waves]
   - unittest/_torch/modules/test_engram.py
-  - unittest/_torch/modules/test_multi_stream_utils.py
   - unittest/_torch/modules/test_megamoe_shared_mlp_scales.py
   - unittest/_torch/modules/test_logits_cast.py
   # Qwen3.5 decode MoE: NVFP4 and BF16 draft engines, CuTe FC2 (decode / route fronts below).
@@ -141,7 +120,7 @@ l0_b200:
   - unittest/_torch/speculative/test_dspark_fused_accept.py
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
   - unittest/_torch/speculative/test_dspark_stage0_table.py
-  - unittest/_torch/moe/test_dspark_draft_moe_tables.py
+  - unittest/_torch/moe/models/deepseek_v41/test_dspark_draft_moe_tables.py
   - unittest/_torch/speculative/test_spec_store_scatter.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_count_routing_early_exit_mask_and_cuda_graph
@@ -166,8 +145,9 @@ l0_b200:
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_generation.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_mla_rope_append_paged_kv_assign_q.py
   - unittest/_torch/modeling_v2/attention/test_modeling_v2_load_paged_kv_cache_for_mla.py
-  # The family entry also covers its NVFP4 QSA operations.
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut
+  # The family entry also covers its NVFP4 QSA operations; multi-rank DEP Lamport
+  # tests (gpu2 / gpu4) run post-merge on l0_gb300_multi_gpus.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/graph/test_modeling_v2_eager_on_graph.py
   # Kimi K3 MLA tests that run on sm_100 only (the MLA kernels the generic path picks there).
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/test_modeling_v2_k3_cute_dsl_mla_decode.py
@@ -190,6 +170,9 @@ l0_b200:
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4 --ignore=unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/comm/test_modeling_v2_mhc_ar_boundary.py
   # KDA runtime state-pool coverage.
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bf16_state_pool.py
+  - unittest/_torch/modules/kimi_kda/test_kda_2fp4_replay.py
+  - unittest/_torch/modules/kimi_kda/test_kda_2fp4_prefill.py
+  - unittest/_torch/modules/kimi_kda/test_kda_2fp4_replay_manager.py
   # GPU KDA disagg transfer + peer-validation (cpu_only cases skipped by the
   # stage's "not cpu_only" markexpr and run on the CPU-Generic stage instead).
   - unittest/disaggregated/test_kda_mamba_transfer.py
@@ -215,7 +198,6 @@ l0_b200:
   - unittest/_torch/modules/test_fp4_num_tokens_slice.py
   - unittest/_torch/modules/test_awq_quantization.py
   - unittest/_torch/modules/test_mxfp8_linear.py
-  - unittest/_torch/modules/test_group_rmn_norm.py
   - unittest/_torch/modules/test_swiglu_2in.py
   - unittest/_torch/modules/test_gated_mlp_split.py
   - unittest/_torch/modules/test_low_m_gemm.py
@@ -225,7 +207,6 @@ l0_b200:
   - unittest/_torch/modules/test_gate_add_rmsnorm_fp8.py
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/modules/test_embedding_lookup.py
-  - unittest/_torch/moe/test_draft_experts_nvfp4.py
   - unittest/_torch/modules/mamba
   # DWDP expert prefetch on real streams and copies; the peer-GPU gather
   # cases skip below 2 GPUs.
@@ -237,12 +218,14 @@ l0_b200:
   # PagePool occupancy on the real VMM path, read by the memory monitor.
   - unittest/_torch/modules/dwdp/test_page_pool_statistics.py
   # ------------- MoE components tests ---------------
-  - unittest/_torch/moe/impls/test_trtllm_cutedsl_grouped_gemm.py
-  - unittest/_torch/moe/impls/test_trtllm_trtllm_gen_fused_moe.py
+  - unittest/_torch/moe/features/test_draft_experts_nvfp4.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_grouped_gemm/test_single_gpu.py
+  - unittest/_torch/moe/impls/trtllm_trtllm_gen_fused_moe/test_single_gpu.py
   - unittest/_torch/modules/test_mxfp8_linear_partial_loading.py
-  # Pre-merge runs the SM-agnostic MoE checks on one GPU type each: the load balancer and
-  # the fused DeepGEMM helpers here; test_moe_routing.py, the test_cutlass_moe_* checks and
-  # test_kimi_k3_mlp.py on H100 (l0_h100), and post-merge here.
+  # Pre-merge runs each SM-agnostic MoE check on one GPU type.
+  # B200 runs the load balancer and fused DeepGEMM helper tests.
+  # H100 runs test_moe_routing.py, test_cutlass_moe_* and the Kimi K3 MLP tests.
+  # B200 also runs these H100 checks post-merge.
   - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/features/test_comm_timeout_guard.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
@@ -252,15 +235,17 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_nvfp4_misaligned_input_raises
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_nvfp4_per_expert_fc1_act_scale
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_mxfp4_fp8_input_quantization
-  - unittest/_torch/moe/test_kimi_k3_moe_gate.py::test_fused_route_quant_matches_unfused_chain
-  - unittest/_torch/moe/impls/test_trtllm_cutedsl_mega_moe.py
+  - unittest/_torch/moe/models/kimi_k3/general/test_moe_gate.py::test_fused_route_quant_matches_unfused_chain
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_single_gpu.py
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_tuning_mode_forces_top_maxt_bucket
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_helper_bearing_tactics_match_the_helper_free_launch
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_runner_cache_identity_includes_swiglu_constants
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_minimax_m3_swiglu_bias_numerics
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_nvfp4_awq_matches_cutlass
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_quantizes_into_the_staging_of_a_hinted_run
-  - unittest/_torch/moe/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/test_live_rows.py
+  - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_kernels.py::test_router_adaptive_route_is_bitwise_its_definition
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_kernel_properties_report_whether_the_reduce_masks_dropped_routes
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31
   # Four of the 16 cases, covering every value of each parameter, in one entry like the
@@ -278,7 +263,7 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_cutedsl_mxfp8_fused_fc12_accuracy_ab
   # MXFP8 MoE weight loading and partial refits on SM100 (CUTLASS and CuTe DSL fused FC12).
   - unittest/_torch/moe/test_moe_weight_loading.py
-  - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_single_gpu.py
   # ------------- MoE: test_single_gpu (by impl) ---------------
   # MegaMoE CuteDSL and TRTLLM W4A8_NVFP4_FP8 use separate SM100 and SM103 kernels.
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_NVFP4_FP8"
@@ -298,8 +283,6 @@ l0_b200:
   # accuracy deviation found so far is Blackwell-only), so it is not
   # hw-agnostic and needs its own Blackwell run.
   - unittest/_torch/speculative/test_fused_sampling_op.py
-  - unittest/_torch/speculative/test_chain_speculative_sampling_op.py
-  - unittest/_torch/speculative/test_dynamic_tree_sampling_dispatch.py
   # One-model speculative decoding step-copy kernels and the engine's decode
   # step that runs them (SM 100 / SM 103; they skip on other GPUs).
   - unittest/_torch/kernels/test_spec_step_copies.py
@@ -312,20 +295,18 @@ l0_b200:
   - unittest/_torch/visual_gen/kernels/parallel
   - unittest/_torch/misc/test_autotuner.py::test_nvmmh_tactics_compute_the_product
   - unittest/_torch/misc/test_autotuner.py::test_trtllm_gen_moe_tactics_file_keeps_routing_configurations_apart
-  - unittest/_torch/moe/kernels/serial
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/kernels/serial
   - unittest/_torch/modeling/test_modeling_llama.py
   - unittest/_torch/modeling/test_modeling_afmoe.py
   - unittest/_torch/modeling/test_modeling_deepseekv41_multimodal.py
   - unittest/_torch/modeling/test_modeling_exaone_moe.py
   - unittest/_torch/modeling/test_gemma4_multimodal.py
-  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_26b_dummy
-  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e2b_dummy
-  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e2b_dummy_small_max_seq_len[256]
-  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e2b_dummy_small_max_seq_len[512]
+  # One -k entry runs the non-31B Gemma4 dummy E2E cases in one inner pytest session.
+  # The cases share one MPI worker, and CBTS tracks each listed name.
+  # 31B keeps its own entry to isolate its occasional stall (see test_gemma4_e2e_dummy.py).
+  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py -k "test_e2e_text_26b_dummy or test_e2e_text_e2b_dummy or test_e2e_text_e2b_dummy_small_max_seq_len or test_e2e_text_e4b_dummy or test_e2e_text_kv_shared_trtllm_dummy or test_e2e_multimodal_26b_dummy"
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_31b_dummy
-  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_e4b_dummy
-  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_multimodal_26b_dummy
   # Muse Spark Open: the decoder's GPU module tests, the tower load and the
   # decoder's Triton fast paths, which need only CUDA. The GB300 kernels' tests
   # run in l0_gb300 and l0_gb300_multi_gpus, the cpu_only files in l0_cpu.
@@ -384,7 +365,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_quant_ops.py
   - unittest/_torch/visual_gen/test_quant_ignore_runtime.py::test_execution_mode_preserves_quantization_routes
   - unittest/_torch/visual_gen/test_quant_ignore_runtime.py::test_native_linear_instances_keep_fusions_and_survive_offload
-  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore_compile_cuda_graph TIMEOUT (30)
   - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_cutedsl_step] TIMEOUT (20)
   - unittest/_torch/visual_gen/test_pertoken_adaln.py
   - unittest/_torch/visual_gen/test_attention_cute_dsl.py
@@ -420,7 +400,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/visual_gen/test_block_causal_attention.py
   - unittest/_torch/visual_gen/test_paged_rollout_kv_cache.py
-  - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_wino_vae.py
   - unittest/_torch/visual_gen/test_wino_vae_kernels.py
@@ -513,8 +492,6 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_t2i_smoke TIMEOUT (20)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_t2v_smoke TIMEOUT (20)
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_fp8_i2v_smoke TIMEOUT (20)
-  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[linear_fp8_block_layer] TIMEOUT (20)
-  - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[linear_nvfp4_step] TIMEOUT (20)
   - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_flashinfer_step] TIMEOUT (20)
   - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_trtllm_sage_layer] TIMEOUT (20)
   - visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_cudnn_layer] TIMEOUT (20)
@@ -537,6 +514,8 @@ l0_b200:
   # Covered by H100 pre_merge for primary HW-agnostic signal; keep B200 runtime
   # canary in post_merge for CUDA IPC / virtual memory / profiling paths.
   - unittest/_torch/misc
+  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[standard-fused_chain]
+  - accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_dspark_rejection_sampling[block-per_position]
   # Qwen3 and Qwen3-MoE LoRA end to end; pre-merge runs them on H100 (l0_h100).
   - unittest/_torch/modules/tests_lora_modules/test_qwen3_sanity.py
   # Kimi K3 routing shape (896 experts, top_k 16) on the TRTLLM backend.
@@ -546,6 +525,7 @@ l0_b200:
   # the kernels/parallel pre_merge entry.
   - unittest/_torch/kernels/parallel/test_indexer_topk.py -m post_merge TIMEOUT (90)
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut -m post_merge TIMEOUT (30)
   # Keep new full-corpus EAGLE-3 baselines in post_merge until repeated green
   # runs establish stable references.
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=0-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False]
@@ -576,29 +556,16 @@ l0_b200:
   - examples/visual_gen/test_visual_gen_flux.py::test_flux1_lpips_against_golden
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_lpips_against_golden
   - examples/visual_gen/test_visual_gen_glm.py::test_glm_image_lpips_against_golden
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux1-fp8-blockwise]
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux1-nvfp4]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux1-nvfp4-static]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux1-nvfp4-static-mha-quantize]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux1-cuda-graph]
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-fp8-blockwise]
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-nvfp4]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-cuda-graph]
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwenimage_feature_accuracy_against_golden[fp8-blockwise]
-  - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwenimage_feature_accuracy_against_golden[nvfp4]
   - examples/visual_gen/test_visual_gen_qwen_image.py::test_qwenimage_feature_accuracy_against_golden[cuda-graph]
-  - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_feature_accuracy_against_golden[fp8-blockwise]
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_feature_accuracy_against_golden[nvfp4]
-  - examples/visual_gen/test_visual_gen_glm.py::test_glm_image_feature_accuracy_against_golden[fp8-blockwise]
-  - examples/visual_gen/test_visual_gen_glm.py::test_glm_image_feature_accuracy_against_golden[nvfp4]
   - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_feature_accuracy_against_golden[fp8-blockwise]
   - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_feature_accuracy_against_golden[nvfp4]
   - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_feature_accuracy_against_golden[cuda-graph]
-  - examples/visual_gen/test_visual_gen_wan.py::test_wan_feature_accuracy_against_golden[wan21-fp8-blockwise]
-  - examples/visual_gen/test_visual_gen_wan.py::test_wan_feature_accuracy_against_golden[wan21-nvfp4]
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_feature_accuracy_against_golden[wan21-cuda-graph]
-  - examples/visual_gen/test_visual_gen_wan.py::test_wan_feature_accuracy_against_golden[wan22-fp8-blockwise]
-  - examples/visual_gen/test_visual_gen_wan.py::test_wan_feature_accuracy_against_golden[wan22-nvfp4]
   - examples/visual_gen/test_visual_gen_wan.py::test_wan_feature_accuracy_against_golden[wan22-cuda-graph]
   - examples/visual_gen/test_visual_gen_ltx2.py::test_ltx2_lpips_against_golden
   - examples/visual_gen/test_visual_gen_ltx23.py::test_ltx23_lpips_against_golden[bf16]
@@ -647,10 +614,6 @@ l0_b200:
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[qwen-image-50-steps] TIMEOUT (15)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[qwen-image-compile-50-steps] TIMEOUT (30)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[qwen-image-compile-cuda-graph] TIMEOUT (30)
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1-dynamic-nvfp4] TIMEOUT (10)
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux2-dynamic-nvfp4] TIMEOUT (15)
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1-dynamic-fp8] TIMEOUT (10)
-  - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux2-dynamic-fp8] TIMEOUT (15)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_matches_singletons[flux1-static-nvfp4] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_quantized_attention_fallback[cudnn-fp8] TIMEOUT (10)
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_quantized_attention_fallback[flashinfer-mxfp8] TIMEOUT (10)
@@ -714,8 +677,10 @@ l0_b200:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "deepgemm.cuda.mega_moe."
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/moe/test_trtllm_gen_nvfp4_core.py
-  - unittest/_torch/moe/test_kimi_k3_situ_moe.py
-  - unittest/_torch/moe/test_kimi_k3_mlp.py
+  - unittest/_torch/moe/models/kimi_k3/test_kimi_k3_situ_moe.py
+  - unittest/_torch/moe/models/kimi_k3/general/test_shared_expert.py
+  - unittest/_torch/modules/test_gated_mlp.py::TestGatedMLPSiTU
+  - unittest/_torch/modeling/test_kimi_linear_modeling.py::test_kimi_k3_dense_layer_uses_gated_mlp
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip

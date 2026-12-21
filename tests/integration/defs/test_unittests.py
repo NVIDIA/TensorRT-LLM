@@ -67,21 +67,33 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
             completion.set('value', str(session_complete).lower())
 
     if is_retry:
-        base_suite.attrib['failures'] = extra_suite.attrib['failures']
         # pytest may generate testcase node without classname or name attribute when worker crashed catastrophically.
         # Simply ignore these nodes since they are not meaningful.
         extra_suite_nodes = [
             element for element in extra_suite if 'name' in element.attrib
         ]
-        case_names = {(element.attrib['classname'], element.attrib['name'])
+        case_names = {(element.attrib.get('classname',
+                                          ''), element.attrib['name'])
                       for element in extra_suite_nodes}
-        base_suite[:] = [
+        merged_cases = [
             element for element in base_suite if 'name' in element.attrib
-            if (element.attrib['classname'],
+            if (element.attrib.get('classname', ''),
                 element.attrib['name']) not in case_names
         ] + extra_suite_nodes
+        base_suite[:] = merged_cases
         if properties is not None:
             base_suite.insert(0, properties)
+        counts = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+        for case in merged_cases:
+            counts['tests'] += 1
+            if case.find('failure') is not None:
+                counts['failures'] += 1
+            elif case.find('error') is not None:
+                counts['errors'] += 1
+            elif case.find('skipped') is not None:
+                counts['skipped'] += 1
+        for attr, value in counts.items():
+            base_suite.attrib[attr] = str(value)
     else:
         merge_attr("errors")
         merge_attr("failures")
@@ -252,22 +264,6 @@ def _cpu_worker_thread_env(num_workers: int) -> dict:
     return {name: per_worker for name in _CPU_THREAD_BUDGET_VARS}
 
 
-def _stage_unittest_markexpr(markexpr: Optional[str],
-                             stage_name: Optional[str]) -> Optional[str]:
-    """The unittest mark expression for a CI stage.
-
-    Unit tests marked ``post_merge`` run only in Post-Merge stages, which
-    ``getMakoArgsFromStageName`` in ``jenkins/L0_Test.groovy`` recognizes by
-    "Post-Merge" in the stage name. Every other CI stage leaves them out. A run
-    without a stage name (a local run) keeps the expression unchanged.
-    """
-    if not stage_name or "Post-Merge" in stage_name:
-        return markexpr
-    if markexpr:
-        return f"({markexpr}) and not post_merge"
-    return "not post_merge"
-
-
 def _unittest_case_filename(case: str) -> str:
     """Keep artifacts readable and distinguish full entries with a shared prefix."""
     prefix = re.sub(r'[/\s"\']+', '-', case)[:63]
@@ -317,8 +313,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     waives_file = request.config.getoption("--waives-file")
     run_ray = request.config.getoption("--run-ray")
-    unittest_markexpr = _stage_unittest_markexpr(
-        request.config.getoption("--unittest-markexpr"), my_test_prefix)
+    unittest_markexpr = request.config.getoption("--unittest-markexpr")
 
     num_workers = 1
 
@@ -598,10 +593,16 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         elif dry_run or passed:
             os.rename(parallel_output_xml, output_xml)
         else:
+            if not _junit_culprits(parallel_output_xml):
+                os.rename(parallel_output_xml, output_xml)
+                _fail_unittests(
+                    f"parallel phase exited with code {exit_code} without a "
+                    "failed test in its report; nothing to retry", output_xml,
+                    output_dir, case, unfinished_test_path)
             # Run failed case sequentially.
             retry_command = command + [
-                "-p", "no:xdist", "--xdist-phase=parallel", '--lf',
-                f"--periodic-junit-xmlpath={retry_output_xml}"
+                "-p", "no:xdist", "--xdist-phase=parallel", "--lf",
+                "--lfnf=none", f"--periodic-junit-xmlpath={retry_output_xml}"
             ]
             exit_code = run_command(retry_command)
             passed = exit_code == 0
@@ -642,6 +643,10 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (no_xdist phase)",
                     output_xml, output_dir, case, unfinished_test_path)
+
+    if passed and _junit_culprits(output_xml):
+        passed = False
+        exit_code = 1
 
     request.node.user_properties.append(("unittest_exit_code", str(exit_code)))
     if not passed:

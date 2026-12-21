@@ -131,7 +131,7 @@ def _check_prefixes(args, full: torch.Tensor) -> int:
 
 
 _CELLS = [
-    pytest.param(c, id=c.why[:60], marks=[pytest.mark.large] if c.spec.get("large") else [])
+    pytest.param(c, id=c.why[:60], marks=[pytest.mark.post_merge] if c.spec.get("large") else [])
     for c in op.CELLS
 ]
 
@@ -183,7 +183,7 @@ def test_is_valid_refuses_an_out_shorter_than_kv_req() -> None:
 
 
 _TILED_CELLS = [
-    pytest.param(c, id=c.why[:60], marks=[pytest.mark.large] if c.spec.get("large") else [])
+    pytest.param(c, id=c.why[:60], marks=[pytest.mark.post_merge] if c.spec.get("large") else [])
     for c in tiled_op.CELLS
 ]
 

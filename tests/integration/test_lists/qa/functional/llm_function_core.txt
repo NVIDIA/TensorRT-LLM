@@ -42,6 +42,7 @@ accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_chunked_prefill
 accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[no_reuse]
 accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[block_reuse]
 accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_nixl_backend
+accuracy/test_disaggregated_serving.py::TestQwen3_8BDFlash::test_gsm8k_1p1d_unified_draft_kv
 accuracy/test_disaggregated_serving.py::TestQwen3_8_Flash_Next::test_fp8_nixl_python[no_reuse]
 accuracy/test_disaggregated_serving.py::TestQwen3_8_Flash_Next::test_fp8_nixl_python[prefix_cache]
 accuracy/test_disaggregated_serving.py::TestQwen3_8_Flash_Next::test_fp8_nixl_python[prefix_cache_offsets]
@@ -402,6 +403,7 @@ accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep/test_accuracy.py::Tes
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_eagle3_gsm8k_and_acceptance_piecewise_cuda_graph
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm103Tp4::test_gsm8k_piecewise_cuda_graph
 # ModelingV2 MiniMax-M3: 2 or 4 Rubin GPUs (SM107).
+accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep/test_moe.py::test_m31_moe_across_ranks
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_eagle3_gsm8k_and_acceptance
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp2/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp2::test_gsm8k_piecewise_cuda_graph
 accuracy/modeling_v2/minimax_m3/minimax_m3_nvfp4__sm_107__tp4/test_accuracy.py::TestModelingV2MiniMaxM3Nvfp4Sm107Tp4::test_eagle3_gsm8k_and_acceptance
@@ -414,13 +416,14 @@ accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/test_ac
 accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/test_accuracy.py::TestModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx::test_dspark_gsm8k
 accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/test_accuracy.py::TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx::test_gsm8k
 accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/test_accuracy.py::TestModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx::test_dspark_gsm8k
+# ModelingV2 Ergo: four SM103 GPUs of one node, GSM8K under attention TP 4.
+# MV2-EXCEPTION(accuracy-test): post-merge already runs this case on GB300; this QA entry is the release run on B300
+accuracy/modeling_v2/ergo/ergo_mxfp4__sm_103__default/test_accuracy.py::TestModelingV2ErgoMxfp4Sm103Default::test_gsm8k[tep4]
 # ModelingV2 Inkling-2-Small: one GB300 tray (4 GPUs, SM103).
 accuracy/modeling_v2/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_accuracy.py::TestModelingV2Inkling2SmallNvfp4Sm103Tep4::test_gsm8k
-# ModelingV2 Qwen4-35B-A3B disaggregated 1P1D (2 GPUs, SM103).
+# ModelingV2 Qwen4-35B-A3B disaggregated 1P1D (2 GPUs, SM103/SM107).
 accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_disaggregated_tp1 TIMEOUT (90)
-accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_fp8[latency_moe_deepgemm]
-accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm]
-accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm_eagle]
+accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen435bA3bNvfp4Sm10xDefault::test_disaggregated_tp1 TIMEOUT (90)
 # ModelingV2 Mistral Large 4: SM103 non-speculative tp4 baseline (DSpark quick profiles run
 # in L0 pre/post-merge) and SM107 (four Rubin GPUs) minimal deployment matrix: one quick
 # DSpark profile per ModelCore (tep4, dep4, tp4; 60 min timeout each).
@@ -473,8 +476,6 @@ accuracy/test_llm_api_pytorch_multimodal.py::TestExaone4_5_33B::test_auto_dtype[
 accuracy/test_llm_api_pytorch_multimodal.py::TestGemma4_26B_A4B::test_nvfp4
 accuracy/test_llm_api_pytorch_multimodal.py::TestGemma4_31B::test_multi_image_encoder_budget
 accuracy/test_llm_api_pytorch_multimodal.py::TestGemma4Unified12B::test_guided_decoding TIMEOUT (60)
-accuracy/test_llm_api_pytorch_multimodal.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm]
-accuracy/test_llm_api_pytorch_multimodal.py::TestMistralSmall24B::test_auto_dtype[forced_chunked_prefill]
 accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[bf16]
 accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[fp8_mmmu_encoder_cuda_graph]
 accuracy/test_llm_api_pytorch_multimodal.py::TestNanoV3Omni::test_auto_dtype[nvfp4]
@@ -517,7 +518,6 @@ disaggregated/test_auto_scaling.py::test_worker_restart[http-round_robin]
 disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
 disaggregated/test_disaggregated.py::test_disaggregated_cache_aware_balance
 disaggregated/test_disaggregated.py::test_disaggregated_cancel_large_context_requests[DeepSeek-V3-Lite-bf16]
-disaggregated/test_disaggregated.py::test_disaggregated_chat_completion_tool_calls
 disaggregated/test_disaggregated.py::test_disaggregated_conditional
 disaggregated/test_disaggregated.py::test_disaggregated_ctxpp2_genpp2
 disaggregated/test_disaggregated.py::test_disaggregated_ctxpp2_gentp2
@@ -527,7 +527,6 @@ disaggregated/test_disaggregated.py::test_disaggregated_ctxtp2_genpp2
 disaggregated/test_disaggregated.py::test_disaggregated_ctxtp2pp2_gentp2pp2
 disaggregated/test_disaggregated.py::test_disaggregated_cuda_graph
 disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_cache_aware_balance[DeepSeek-V3-Lite-bf16]
-disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_conditional[DeepSeek-V3-Lite-bf16]
 disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_conditional_v2[DeepSeek-V3-Lite-bf16]
 disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_empty_batch[DeepSeek-V3-Lite-bf16]
 disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_bf16_tllm_gen_helix[DeepSeek-V3-Lite-bf16-short_prompt]
@@ -551,7 +550,6 @@ disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v41_gsm8k_ctxtp
 disaggregated/test_disaggregated.py::test_disaggregated_diff_max_tokens
 disaggregated/test_disaggregated.py::test_disaggregated_genbs1
 disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt_oss/gpt-oss-120b]
-disaggregated/test_disaggregated.py::test_disaggregated_kv_cache_time_output
 disaggregated/test_disaggregated.py::test_disaggregated_load_balance
 disaggregated/test_disaggregated.py::test_disaggregated_logprobs_serving
 disaggregated/test_disaggregated.py::test_disaggregated_mixed
@@ -570,13 +568,10 @@ disaggregated/test_disaggregated.py::test_disaggregated_sa
 disaggregated/test_disaggregated.py::test_disaggregated_single_gpu
 disaggregated/test_disaggregated.py::test_disaggregated_qwen3_multi_orchestrator
 disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
-disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer_missing_blocks[False-Qwen3-0.6B]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_cancel_gen_requests[Qwen3-0.6B]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_llama_context_capacity[False-False-DeepSeek-V3-Lite-fp8/fp8]
-disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[False-Qwen3-0.6B]
-disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[True-Qwen3-0.6B]
-disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[False-Qwen3-0.6B]
-disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[True-Qwen3-0.6B]
+disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits_and_logprobs[False-Qwen3-0.6B]
+disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits_and_logprobs[True-Qwen3-0.6B]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[False-False-DeepSeek-V3-Lite-fp8/fp8]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[False-True-DeepSeek-V3-Lite-fp8/fp8]
 disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[True-False-DeepSeek-V3-Lite-fp8/fp8]
@@ -616,6 +611,7 @@ test_e2e.py::test_trtllm_benchmark_serving[gpt_oss/gpt-oss-20b]
 test_e2e.py::test_trtllm_multimodal_benchmark_serving
 
 # ModelingV2 GLM-5.2 op matrices: four visible VR200 GPUs (SM107).
+accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/test_moe.py::test_glm_moe_across_ranks
 unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/dsa/test_modeling_v2_hist_topk_op_matrix.py
 unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_draft_ehproj_table.py
 unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/spec/test_modeling_v2_draft_sample_glue.py
@@ -627,37 +623,63 @@ accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/test_accurac
 # without and with MTP 3, and the MTP acceptance length, at both of its layouts.
 accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance[tp4] TIMEOUT (45)
 accuracy/modeling_v2/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4/test_glm5_next.py::TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance[tp4_ep4] TIMEOUT (45)
-# Four-rank Nemotron Shortcut QA uses GB300 or VR200 (>= 256 GiB per GPU) for BF16 and GB200, GB300 or VR200 for quantized weights.
+# Four-rank Nemotron Shortcut QA uses GB300 or VR200 (>= 256 GiB per GPU) for BF16 and GB200, GB300, VR200 or H200 for quantized weights.
 test_e2e.py::test_nemotron_shortcut_serving[nvfp4] TIMEOUT (90)
+test_e2e.py::test_nemotron_shortcut_serving[nvfp4-sm90-tp8] TIMEOUT (90)
 accuracy/modeling_v2/nemotron_shortcut/bf16__sm_10x__default/test_accuracy.py::TestShortcutBf16::test_gsm8k
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_10x__default/test_accuracy.py::TestShortcutMxfp8::test_gsm8k
+# Hopper (SM90) Nemotron Shortcut targets: BF16 on 8xH200, MXFP8 and NVFP4 on 4xH200 (tp4) or 8xH100 (tp8).
+accuracy/modeling_v2/nemotron_shortcut/bf16__sm_90__default/test_accuracy.py::TestShortcutBf16Sm90::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::TestShortcutMxfp8Sm90::test_gsm8k[tp4]
+accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::TestShortcutMxfp8Sm90::test_gsm8k[tp8]
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k[tp4]
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k[tp8]
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode[tp4]
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode[tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_decoded_video_frames[nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_evs_conditioned_video[unpruned-nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_evs_conditioned_video[evs-nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_lora.py::test_multi_adapter_generation[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_lora.py::test_multi_adapter_generation[nvfp4-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[plain-bf16]
 accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[plain-nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[mtp2-bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[mtp2-bf16-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[mtp2-nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix_resume[mtp2-nvfp4-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_host_cache_round_trip[bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_host_cache_round_trip[bf16-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_host_cache_round_trip[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_host_cache_round_trip[nvfp4-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[bf16-static]
+accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[bf16-static-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[mxfp8-static]
+accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[mxfp8-static-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[nvfp4-static]
+accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[nvfp4-static-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k_online_eplb
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_10x__default/test_accuracy.py::TestShortcutMxfp8::test_gsm8k_online_eplb
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[bf16-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[mxfp8]
+accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[mxfp8-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[nvfp4-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[bf16]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[bf16-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[nvfp4]
-accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_attention_dp_matches_tp_generation
-# Whole-model replay controls require two four-rank engine loads; keep them in QA.
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_long_context_passkey[nvfp4-sm90-tp8]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_attention_dp_matches_tp_generation[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_attention_dp_matches_tp_generation[nvfp4-sm90-tp8]
+# Whole-model replay controls require two engine loads; keep them in QA.
 accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[bf16] TIMEOUT (30)
+accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[bf16-sm90-tp8] TIMEOUT (30)
 accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[mxfp8] TIMEOUT (30)
+accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[mxfp8-sm90-tp8] TIMEOUT (30)
 accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[nvfp4] TIMEOUT (30)
+accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[nvfp4-sm90-tp8] TIMEOUT (30)
 
 # Qwen3.8-Flash-Next-NVFP4 QA-only deployments (sm_103 and sm_107; single-GPU and tep4 cases run in L0):
 # dep4 attention-DP + EP4 with FP8 KV, and tp1 1P1D disaggregated AgentX serving.
@@ -708,8 +730,8 @@ unittest/_torch/visual_gen/test_wan22_ti2v_5b_pipeline.py::TestWan22TI2V5BCombin
 
 # NVFP4 examples for T2V-A14B and I2V-A14B.
 examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
-examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
 
+examples/visual_gen/test_visual_gen_wan.py::test_wan_i2v_example
 # Wan 2.2 I2V serving: synchronous and asynchronous video-generation requests.
 unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_sync
 unittest/_torch/visual_gen/test_trtllm_serve_e2e.py::TestWanImageToVideo::test_ti2v_async_lifecycle
