@@ -97,8 +97,10 @@ class BreakdownCase:
     ``prefill`` fill. With ``random``, the default, each id is a seeded random id. With
     ``consecutive``, each prompt counts up by one from a seeded random id, modulo the vocabulary.
     The random dataset of the serving benchmark (``--random-ids``) makes its prompts in this way.
-    ``samples`` is the number of input sets of the case. Each set has its own token ids, prompts
-    and cache contents. ``iterations`` overrides the tool's timed iterations of each set.
+    Data files (``data_files``) can replace the lengths, the token ids and the cache contents that
+    these fields set. ``samples`` is the number of input sets of the case. Each set has its own
+    token ids, prompts and cache contents. ``iterations`` overrides the tool's timed iterations of
+    each set.
     ``sampling`` holds the requests' sampling params, (name, value) pairs of
     :data:`SAMPLING_FIELDS`: those of the requests whose steps the case stands for. Without them the
     requests decode greedily; :attr:`decodes_greedily` resolves them as the server does.
@@ -288,17 +290,25 @@ def check_pinned_acceptance(
         )
 
 
-def check_model_data(cases: Sequence[BreakdownCase], *, load_format: str) -> None:
+def check_model_data(
+    cases: Sequence[BreakdownCase],
+    *,
+    load_format: str,
+    input_files: bool = False,
+    cache_files: bool = False,
+) -> None:
     """Raise if a case uses data that the model makes, and the weights are dummy weights.
 
     These are the caches that the model's prefill writes (``cache_fill: prefill``) and the decode
     tokens that the model makes (``decode_inputs: model``). Dummy weights make data that no
-    checkpoint makes.
+    checkpoint makes. KV cache files (``cache_files``) replace the caches of each case, and input
+    files (``input_files``) replace its token ids.
     """
     made = [
         case.name
         for case in cases
-        if case.cache_fill == PREFILL_FILL or case.decode_inputs == MODEL_INPUTS
+        if (case.cache_fill == PREFILL_FILL and not cache_files)
+        or (case.decode_inputs == MODEL_INPUTS and not input_files)
     ]
     if made and str(load_format).lower() == "dummy":
         raise ValueError(

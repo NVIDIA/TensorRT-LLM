@@ -324,6 +324,10 @@ SPEC_DECODING_PERF_METRIC_LOG_QUERIES = {
 # - the model segments, the decoder layers and each module over all the layers;
 # - for each layer kind: its mean layer, its slowest layer and the means of its modules.
 # Each metric uploads as d_eb_<metric>.
+# The tool reads data files in place of the data that it makes, when the environment of the tool
+# (the test environment and `server_env_var`) sets the variables of E2E_BREAKDOWN_DATA_ENV:
+# a checkpoint whose weights the engine loads, input files and KV cache files
+# (tensorrt_llm/tools/e2e_breakdown/data_files.py). Each case row uploads their values.
 E2E_BREAKDOWN_METRIC_LOG_QUERY = re.compile(
     r"^E2E Breakdown (?P<case>[A-Za-z0-9_.-]+) (?P<metric>[A-Za-z0-9_]+) \(ms\): "
     r"(?P<value>[-+0-9.eE]+)$"
@@ -332,6 +336,12 @@ E2E_BREAKDOWN_METRIC_LOG_QUERY = re.compile(
 E2E_BREAKDOWN_MODULES_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "e2e_breakdown"
 )
+# The database field of each environment variable of the data files; "" when it is not set.
+E2E_BREAKDOWN_DATA_ENV = {
+    "s_breakdown_checkpoint": "TLLM_E2E_BREAKDOWN_CHECKPOINT",
+    "s_breakdown_inputs": "TLLM_E2E_BREAKDOWN_INPUTS",
+    "s_breakdown_kv_cache": "TLLM_E2E_BREAKDOWN_KV_CACHE",
+}
 # Every case reports these.
 E2E_BREAKDOWN_REQUIRED_METRICS = ("forward", "probed_forward")
 # Only the unprobed forward can fail a build. The other metrics get baselines and diff lines, so
@@ -3274,7 +3284,8 @@ class BreakdownCaseConfig:
     A decode step runs seeded random tokens, or the tokens that the model made in the step
     before with ``decode_inputs: model`` (checkpoint weights only). The prompts hold seeded random
     ids, or with ``prompt_ids: consecutive`` ids that count up from a random id, as the random
-    dataset of the serving benchmark makes them.
+    dataset of the serving benchmark makes them. The data files of ``E2E_BREAKDOWN_DATA_ENV`` can
+    replace these lengths, token ids and cache contents.
     """
 
     def __init__(self, case_data: dict):
@@ -6566,6 +6577,12 @@ class PerfSanityTestConfig:
                 server_perf_results = self._perf_results.get(server_idx, [])
                 breakdown_configs = self.server_breakdown_configs.get(server_idx)
                 if breakdown_configs is not None:
+                    # The data files that the tool read, from the environment of run_breakdown.
+                    tool_env = {**os.environ, **server_config.to_env()}
+                    data_files = {
+                        field: tool_env.get(name, "")
+                        for field, name in E2E_BREAKDOWN_DATA_ENV.items()
+                    }
                     # One row per case; skipped together if the breakdown failed.
                     if len(server_perf_results) == len(breakdown_configs):
                         for case_idx, (case, metrics) in enumerate(
@@ -6578,6 +6595,7 @@ class PerfSanityTestConfig:
                                 else "aggr_server",
                                 **server_config_dict,
                                 **case.to_db_data(),
+                                **data_files,
                                 "s_test_case_name": f"{server_config.name}-{case.name}",
                                 **{f"d_eb_{name}": value for name, value in metrics.items()},
                             }

@@ -46,6 +46,11 @@ batch of the case as its own batch, with ids of its own. Thus the experts see th
 ranks, as in serving. A DFlash2 drafter maps each dummy request to its dummy slot, whose history is
 zero. Thus the drafter part of a step costs less than in serving.
 
+Data files (``data_files``) can replace the data that the tool makes. The input files of a set give
+the lengths and the token ids of its requests. The KV cache files of a set give the contents of
+their caches. The tool writes these contents when it builds the batch of the set, in place of the
+cache fill. The checks of the token ids then check the ids of the input files.
+
 Under one-engine speculative decoding, the random draft tokens match none of the tokens of the
 target. Thus the decode cases need a pinned acceptance of their steps
 (``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS``), as perf-sanity pins it. Without it, the tool
@@ -64,6 +69,7 @@ import inspect
 import os
 import threading
 import time
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -117,6 +123,15 @@ from .cases import (
     module_layers,
     pinned_tokens_per_step,
 )
+from .data_files import (
+    READ_ERRORS,
+    DataFiles,
+    Inputs,
+    page_regions,
+    read_inputs,
+    read_kv_cache,
+    restore_kv_cache,
+)
 from .instrument import check_forward, instrument
 from .recording import RecordedForward, Recording, Segment
 from .spec import breakdown_module
@@ -143,6 +158,7 @@ class RankSpec:
     log_level: str
     module_layers_per_kind: Optional[int]
     breakdown_dir: Optional[str]
+    data: DataFiles
 
 
 def _set_log_level(level: str) -> None:
@@ -157,12 +173,15 @@ def build_llm_args(
     cases: Sequence[BreakdownCase],
     *,
     load_format: str,
+    data: Optional[DataFiles] = None,
 ) -> TorchLlmArgs:
     """The engine's llm_args, from a serving configuration and the breakdown's settings.
 
     ``config`` is what ``trtllm-serve --config`` reads, for the checkpoint directory ``model``; the
-    breakdown's settings are those of ``cases.engine_llm_args``.
+    breakdown's settings are those of ``cases.engine_llm_args``. ``data`` holds the directories of
+    the data files that replace the data of the cases.
     """
+    data = data or DataFiles()
 
     def llm_args(overrides: Mapping[str, Any]) -> TorchLlmArgs:
         merged = update_llm_args_with_extra_dict(
@@ -181,7 +200,12 @@ def build_llm_args(
         one_engine_spec_decode=one_engine,
         forced=forced_acceptance(environment),
     )
-    check_model_data(cases, load_format=load_format)
+    check_model_data(
+        cases,
+        load_format=load_format,
+        input_files=data.inputs is not None,
+        cache_files=data.kv_cache is not None,
+    )
     # One-engine speculative decoding captures a decode graph per sampling variant, unless the
     # graphs are planned before the variant is known (confidence scheduling).
     greedy_graphs_only = one_engine and not getattr(
@@ -228,6 +252,7 @@ def run_breakdown(
     log_level: str = "info",
     module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
     breakdown_dir: Optional[str] = None,
+    data: Optional[DataFiles] = None,
 ) -> List[Dict[str, Any]]:
     """Measure ``cases`` on every rank of the engine ``config`` builds; one result per rank.
 
@@ -237,9 +262,19 @@ def run_breakdown(
     level. The tool probes the modules of ``module_layers_per_kind`` layers of each layer kind, or
     of each layer if None (``cases.module_layers``). The breakdown module of the target is in
     ``breakdown_dir`` (``spec.breakdown_module``). Without one, the tool times only whole forwards.
+    The input sets read the data files in the directories of ``data`` (``data_files``). The tool
+    checks that each of these files is there before it builds the engine.
     """
     _set_log_level(log_level)
-    llm_args = build_llm_args(model, config, cases, load_format=load_format)
+    data = data or DataFiles()
+    llm_args = build_llm_args(model, config, cases, load_format=load_format, data=data)
+    world_size = llm_args.parallel_config.world_size
+    missing = data.missing(cases, world_size)
+    if missing:
+        raise FileNotFoundError(
+            f"{len(missing)} data files of the input sets of the cases on {world_size} ranks are "
+            f"not there, among them {missing[:4]}"
+        )
     spec = RankSpec(
         model,
         llm_args,
@@ -250,8 +285,8 @@ def run_breakdown(
         log_level,
         module_layers_per_kind,
         breakdown_dir,
+        data,
     )
-    world_size = llm_args.parallel_config.world_size
     if get_spawn_proxy_process_env():
         session = create_mpi_comm_session(world_size)
     elif world_size > 1:
@@ -281,6 +316,7 @@ def run_rank(spec: RankSpec) -> Dict[str, Any]:
             seed=spec.seed,
             module_layers_per_kind=spec.module_layers_per_kind,
             breakdown_dir=spec.breakdown_dir,
+            data=spec.data,
         )
         try:
             cases = runner.measure(spec.cases, iterations=spec.iterations, warmup=spec.warmup)
@@ -729,9 +765,12 @@ class BreakdownRunner:
         seed: int,
         module_layers_per_kind: Optional[int] = DEFAULT_MODULE_LAYERS_PER_KIND,
         breakdown_dir: Optional[str] = None,
+        data: Optional[DataFiles] = None,
     ) -> None:
         self.seed = seed
         self.llm_args = llm_args
+        # The directories of the data files that replace the data that the tool makes.
+        self._data = data or DataFiles()
         executor = None
         start = time.perf_counter()
         try:
@@ -843,6 +882,17 @@ class BreakdownRunner:
                 else f"layers {sorted(self.module_layers)}, every other layer timed whole"
             )
         )
+        if self._data.inputs is not None:
+            logger.info(
+                f"E2E breakdown: the input sets read the input files in {self._data.inputs}"
+            )
+        if self._data.kv_cache is not None:
+            # A KV cache manager whose pages the files cannot hold raises here, before any case.
+            layout = page_regions(self.kv_cache_manager)
+            logger.info(
+                f"E2E breakdown: the input sets read the KV cache files in {self._data.kv_cache}, "
+                f"of {len(layout)} layer groups with {[len(regions) for regions in layout]} regions"
+            )
 
     def layer_kinds(self) -> Dict[int, str]:
         """The layer kinds of the breakdown spec of the ModelCore, or no kinds."""
@@ -1062,7 +1112,8 @@ class BreakdownRunner:
         batch, fed_ids = self._decode_batch(case, sample)
         expected = (case.batch_size, 0, case.num_tokens(self.tokens_per_decode_step))
         # With the model's decode tokens, each warmup replay feeds the tokens it made to the next.
-        feeds = case.decode_inputs == MODEL_INPUTS
+        # The input files replace these tokens.
+        feeds = case.decode_inputs == MODEL_INPUTS and self._data.inputs is None
         check_inputs = True
         try:
             forwards: List[Forward] = []
@@ -1150,11 +1201,16 @@ class BreakdownRunner:
         the KV cache manager backs only the window of that history, as in a served decode step.
         Then the model's prefill has no pages to write. The model's decode tokens are the tokens
         that a one-engine speculative decoding step makes in its forward, in the warmup replays.
+        The KV cache files replace the model fill, and the input files replace the model's decode
+        tokens.
         """
         fills = [
             case.name
             for case in cases
-            if case.is_decode and case.cache_fill == PREFILL_FILL and case.kv_len > 0
+            if case.is_decode
+            and case.cache_fill == PREFILL_FILL
+            and (case.kv_len > 0 or self._data.inputs is not None)
+            and self._data.kv_cache is None
         ]
         if fills and getattr(self.kv_cache_manager, "enable_swa_scratch_reuse", False):
             raise ValueError(
@@ -1162,7 +1218,11 @@ class BreakdownRunner:
                 f"(cache_fill: {PREFILL_FILL}). The KV cache manager reuses SWA scratch pages, so "
                 "it backs only the window of a decode request's history"
             )
-        made = [case.name for case in cases if case.decode_inputs == MODEL_INPUTS]
+        made = [
+            case.name
+            for case in cases
+            if case.decode_inputs == MODEL_INPUTS and self._data.inputs is None
+        ]
         if made and not self._samples_in_forward:
             raise ValueError(
                 f"cases {made}: the model's decode tokens (decode_inputs: {MODEL_INPUTS}) are the "
@@ -1272,11 +1332,8 @@ class BreakdownRunner:
 
         The timed forwards must not make the caching allocator release memory or retry.
         """
-        expected = (
-            case.batch_size,
-            case.batch_size,
-            case.num_tokens(self.tokens_per_decode_step),
-        )
+        # The chunks of the input files can differ from the input_len of the case.
+        expected = (case.batch_size, case.batch_size, fed_ids.numel())
         forwards = []
         releases: Mapping[str, int] = {}
         for iteration in range(warmup + iterations):
@@ -1389,16 +1446,113 @@ class BreakdownRunner:
             0, self._vocab_size, (rows, columns), dtype=torch.int32, generator=generator
         )
 
+    def _read_data(
+        self, case: BreakdownCase, sample: int
+    ) -> Tuple[Optional[Inputs], Optional[Dict[str, Any]], List[int]]:
+        """This rank's data files of input set ``sample`` of ``case``, and the cached tokens of its requests.
+
+        The files are the input file and the KV cache file, or None where the tool makes the data.
+        Each request has the cached tokens of the files, or else the ``kv_len`` of the case. This is
+        a collective that every rank calls. A file that fails its checks raises on every rank.
+        Without attention DP, the input files of the ranks must hold the same requests.
+        """
+        size = case.batch_size
+        past = [case.kv_len] * size
+        if self._data.inputs is None and self._data.kv_cache is None:
+            return None, None, past
+        rank = global_mpi_rank()
+        inputs: Optional[Inputs] = None
+        kv_cache: Optional[Dict[str, Any]] = None
+        error: Optional[RuntimeError] = None
+        try:
+            path = self._data.inputs_path(case.name, sample, rank)
+            if path is not None:
+                inputs = read_inputs(
+                    path,
+                    batch_size=size,
+                    vocab_size=self._vocab_size,
+                    tokens_per_request=self.tokens_per_decode_step if case.is_decode else None,
+                )
+                past = inputs.past_lens
+            path = self._data.kv_cache_path(case.name, sample, rank)
+            if path is not None:
+                kv_cache = read_kv_cache(path, batch_size=size)
+                cached = [int(length) for length in kv_cache["past_lens"].tolist()]
+                if inputs is not None and cached != past:
+                    raise ValueError(
+                        f"{path}: past_lens {cached} are not the past_lens {past} of {inputs.path}"
+                    )
+                past = cached
+            self._check_lengths(case, past, inputs)
+        except READ_ERRORS as failure:
+            error = RuntimeError(f"case {case.name}, input set {sample}: {failure}")
+        _raise_on_every_rank(error)
+        if inputs is not None and not self._attention_dp:
+            digest = [
+                inputs.past_lens,
+                inputs.input_lens,
+                zlib.crc32(inputs.input_ids.numpy().tobytes()),
+            ]
+            gathered = [value["inputs"] for value in _gather_ranks({"inputs": digest})]
+            differ = [other for other, value in enumerate(gathered) if value != gathered[0]]
+            if differ:
+                raise RuntimeError(
+                    f"case {case.name}, input set {sample}: the input files of ranks {differ} hold "
+                    "other lengths or token ids than the input file of rank 0, and the ranks of a "
+                    "tensor-parallel group run one batch"
+                )
+        logger.info(
+            f"E2E breakdown: {case.name}, input set {sample}: {size} requests of "
+            f"{min(past)}..{max(past)} cached tokens"
+            + ("" if inputs is None else f" and {sum(inputs.input_lens)} input tokens")
+            + " from the data files"
+        )
+        return inputs, kv_cache, past
+
+    def _check_lengths(
+        self, case: BreakdownCase, past: Sequence[int], inputs: Optional[Inputs]
+    ) -> None:
+        """Raise if the lengths of the data files of ``case`` do not fit the engine or the cache fill.
+
+        The serving configuration and the cases set the engine limits (``cases.engine_llm_args``).
+        A model fill (``cache_fill: prefill``) writes the same number of cached tokens for each
+        request.
+        """
+        size = case.batch_size
+        chunks = [case.input_len] * size if inputs is None else inputs.input_lens
+        # A decode request runs one step of tokens_per_decode_step tokens on its input token.
+        new = [case.input_len] * size if case.is_decode else chunks
+        longest = max(p + n for p, n in zip(past, new)) + self.tokens_per_decode_step
+        if longest > self._config.max_seq_len:
+            raise ValueError(
+                f"the data files give requests of up to {longest} tokens, and the engine has a "
+                f"max_seq_len of {self._config.max_seq_len}: raise the kv_len of the case"
+            )
+        tokens = size * self.tokens_per_decode_step if case.is_decode else sum(chunks)
+        if tokens > self._config.max_num_tokens:
+            raise ValueError(
+                f"the data files give a forward of {tokens} tokens, and the engine has a "
+                f"max_num_tokens of {self._config.max_num_tokens}: raise the input_len of the case"
+            )
+        if case.cache_fill == PREFILL_FILL and self._data.kv_cache is None and len(set(past)) > 1:
+            raise ValueError(
+                f"the model fill (cache_fill: {PREFILL_FILL}) writes one number of cached tokens "
+                f"for each request, and the data files give {sorted(set(past))}"
+            )
+
     def _decode_batch(
         self, case: BreakdownCase, sample: int
     ) -> Tuple[ScheduledRequests, torch.Tensor]:
         """``case``'s generation requests of input set ``sample``, and the token ids they feed.
 
-        The requests are built as the decoder's CUDA graph warmup builds them, with ``kv_len``
-        cached tokens each. Then the tool fills the caches of these tokens (``_fill_caches``).
+        The requests are built as the decoder's CUDA graph warmup builds them. Each has the cached
+        tokens of the data files, or else ``kv_len`` cached tokens. Then the tool fills the caches
+        of these tokens (``_fill_caches``). The token ids are those of the input file, or else
+        seeded random ids.
         """
         factory, config, rm = self._factory, self._config, self.resource_manager
         size = case.batch_size
+        inputs, kv_cache, past = self._read_data(case, sample)
         add_kwargs = {}
         # With SWA scratch reuse, the manager cannot add the draft tokens to a materialized
         # history. The requests then declare their history, as the decoder's CUDA graph warmup
@@ -1410,7 +1564,7 @@ class BreakdownRunner:
         # The history is cached; the request's one input token comes on top of it.
         requests = self.kv_cache_manager.add_dummy_requests(
             list(range(size)),
-            token_nums=[case.kv_len + 1] * size,
+            token_nums=[length + 1 for length in past],
             is_gen=True,
             max_num_draft_tokens=self.tokens_per_decode_step - 1,
             kv_reserve_draft_tokens=config.max_draft_loop_tokens,
@@ -1423,7 +1577,7 @@ class BreakdownRunner:
         )
         if requests is None:
             raise RuntimeError(
-                f"case {case.name}: no KV cache for {size} requests of {case.kv_len} cached "
+                f"case {case.name}: no KV cache for {size} requests of up to {max(past)} cached "
                 "tokens; raise kv_cache_config"
             )
         batch = ScheduledRequests()
@@ -1433,11 +1587,14 @@ class BreakdownRunner:
             raise RuntimeError(f"case {case.name}: the dummy requests' other resources do not fit")
         batch = self._batch_stack.enter_context(factory.release_batch_context(batch, rm))
         # A model fill runs the requests as context requests: the decode fields come after it.
-        self._fill_caches(case, sample, batch.generation_requests)
+        self._fill_caches(case, sample, batch.generation_requests, past, kv_cache)
         # The engine reads a generation request's input from its last token and draft tokens.
-        ids = self._random_ids(size, self.tokens_per_decode_step, sample)
+        if inputs is not None:
+            rows = inputs.rows()
+        else:
+            rows = self._random_ids(size, self.tokens_per_decode_step, sample).tolist()
         fed = []
-        for request, row in zip(batch.generation_requests, ids.tolist()):
+        for request, row in zip(batch.generation_requests, rows):
             request.get_last_tokens = lambda beam=0, token=row[0]: token
             request.py_draft_tokens = row[1 : 1 + len(request.py_draft_tokens or [])]
             # A served decode step verifies the drafts that the drafter made in the step before.
@@ -1451,16 +1608,20 @@ class BreakdownRunner:
     ) -> Tuple[ScheduledRequests, torch.Tensor]:
         """``case``'s context requests of input set ``sample``, and the token ids they feed.
 
-        The requests are built as the engine's general warmup builds them, each computing prompt
-        tokens ``[kv_len, kv_len + input_len)``. Then the tool fills the caches of the first
-        ``kv_len`` tokens (``_fill_caches``).
+        The requests are built as the engine's general warmup builds them. Each computes the chunk
+        of its prompt after its cached tokens: ``input_len`` tokens after ``kv_len`` cached tokens,
+        or the chunk and the cached tokens of the data files. Then the tool fills the caches of the
+        cached tokens (``_fill_caches``). The prompts hold seeded ids, with the chunks of the input
+        file in place of their chunks.
         """
         config, rm = self._config, self.resource_manager
         size = case.batch_size
-        prompt_len = case.kv_len + case.input_len
+        inputs, kv_cache, past = self._read_data(case, sample)
+        chunks = [case.input_len] * size if inputs is None else inputs.input_lens
+        prompt_lens = [cached + chunk for cached, chunk in zip(past, chunks)]
         requests = self.kv_cache_manager.add_dummy_requests(
             list(range(size)),
-            token_nums=[prompt_len] * size,
+            token_nums=prompt_lens,
             is_gen=False,
             max_num_draft_tokens=config.max_total_draft_tokens,
             kv_reserve_draft_tokens=config.max_draft_loop_tokens,
@@ -1470,17 +1631,23 @@ class BreakdownRunner:
         )
         if requests is None:
             raise RuntimeError(
-                f"case {case.name}: no KV cache for {size} requests of {prompt_len} tokens; "
-                "raise kv_cache_config"
+                f"case {case.name}: no KV cache for {size} requests of up to {max(prompt_lens)} "
+                "tokens; raise kv_cache_config"
             )
         # The engine reads a context chunk's input from the request's prompt tokens, and the token
         # after a chunk that is not the last.
-        ids = self._random_ids(
-            size, prompt_len, sample, consecutive=case.prompt_ids == CONSECUTIVE_IDS
-        )
-        for request, row in zip(requests, ids.tolist()):
-            request.context_current_position = case.kv_len
-            request.context_chunk_size = case.input_len
+        prompts = self._random_ids(
+            size, max(prompt_lens), sample, consecutive=case.prompt_ids == CONSECUTIVE_IDS
+        ).tolist()
+        chunk_ids = None if inputs is None else inputs.rows()
+        fed: List[int] = []
+        for i, request in enumerate(requests):
+            row = prompts[i][: prompt_lens[i]]
+            if chunk_ids is not None:
+                row = row[: past[i]] + chunk_ids[i]
+            fed += row[past[i] :]
+            request.context_current_position = past[i]
+            request.context_chunk_size = chunks[i]
             request.get_tokens_range = lambda beam, begin, end, tokens=row: tokens[begin:end]
             request.get_token = lambda beam, position, tokens=row: tokens[position]
         batch = ScheduledRequests()
@@ -1497,28 +1664,38 @@ class BreakdownRunner:
             static_draft_len=static_draft_len,
             draft_len=static_draft_len,
         )
-        self._fill_caches(case, sample, requests)
-        return batch, ids[:, case.kv_len :].reshape(-1)
+        self._fill_caches(case, sample, requests, past, kv_cache)
+        return batch, torch.tensor(fed, dtype=torch.int32)
 
     def _fill_caches(
-        self, case: BreakdownCase, sample: int, requests: Sequence[LlmRequest]
+        self,
+        case: BreakdownCase,
+        sample: int,
+        requests: Sequence[LlmRequest],
+        past: Sequence[int],
+        kv_cache: Optional[Dict[str, Any]],
     ) -> None:
         """Fill the caches of input set ``sample`` as ``case.cache_fill`` sets, then the draft counts.
 
-        With ``random``, the pools hold seeded random bytes, and the index keys are seeded keys as
-        the indexer writes them (``_IndexKeys``). With ``zeros``, the pools and the index keys hold
-        zeros. With ``prefill``, they hold zeros, and then the model writes the caches of the
-        ``kv_len`` cached tokens of ``requests`` (``_model_fill``). Thus the caches that no prefill
-        writes, such as the cached draft updates of a recurrent layer, hold zeros, not random bytes.
-        A decode case prefills seeded random prompts. A prefill case prefills the start of the
-        prompts of its requests. The accepted-draft counts of the recurrent state slots are those of
-        the forced acceptance (``_AcceptedDrafts``). The fills run on the stream of the forwards
-        that read the caches. That stream first waits for the stream of the caller, where the
-        requests of the batch set up their resources.
+        ``past`` holds the cached tokens of each request. With ``random``, the pools hold seeded
+        random bytes, and the index keys are seeded keys as the indexer writes them
+        (``_IndexKeys``). With ``zeros``, the pools and the index keys hold zeros. With
+        ``prefill``, they hold zeros, and then the model writes the caches of the cached tokens of
+        ``requests`` (``_model_fill``). Thus the caches that no prefill writes, such as the cached
+        draft updates of a recurrent layer, hold zeros, not random bytes. A decode case prefills
+        seeded random prompts. A prefill case prefills the start of the prompts of its requests.
+        The accepted-draft counts of the recurrent state slots are those of the forced acceptance
+        (``_AcceptedDrafts``). The KV cache file ``kv_cache`` replaces this fill and these counts
+        (``_restore_caches``). The fills run on the stream of the forwards that read the caches.
+        That stream first waits for the stream of the caller, where the requests of the batch set
+        up their resources.
         """
         seed = self.seed + sample * _SET_SEED_STEP
         stream = self.executor.execution_stream
         stream.wait_stream(torch.cuda.current_stream())
+        if kv_cache is not None:
+            self._restore_caches(case, sample, requests, kv_cache)
+            return
         with torch.cuda.stream(stream):
             if case.cache_fill == "random":
                 fill_random_(self._cache_regions, seed)
@@ -1528,27 +1705,71 @@ class BreakdownRunner:
                     region.zero_()
                 for pages in self._index_keys.pages:
                     pages.zero_()
-        if case.cache_fill == PREFILL_FILL and case.kv_len > 0:
+        # ``_check_lengths`` checked that a model fill has one length for each request.
+        length = past[0]
+        if case.cache_fill == PREFILL_FILL and length > 0:
             prompts = None
             if case.is_decode:
                 prompts = self._random_ids(
                     len(requests),
-                    case.kv_len,
+                    length,
                     sample,
                     prompt=True,
                     consecutive=case.prompt_ids == CONSECUTIVE_IDS,
                 ).tolist()
             start = time.perf_counter()
-            forwards = self._model_fill(requests, case.kv_len, prompts)
+            forwards = self._model_fill(requests, length, prompts)
             torch.cuda.synchronize()
             seconds = time.perf_counter() - start
             self._fill_seconds[case.name] += seconds
             logger.info(
                 f"E2E breakdown: {case.name}, input set {sample}: the model wrote the caches of "
-                f"{len(requests)} x {case.kv_len} tokens in {forwards} forwards, {seconds:.1f} s"
+                f"{len(requests)} x {length} tokens in {forwards} forwards, {seconds:.1f} s"
             )
         with torch.cuda.stream(stream):
             self._accepted_drafts.fill_(seed, self.forced_acceptance, self.draft_len)
+
+    def _restore_caches(
+        self,
+        case: BreakdownCase,
+        sample: int,
+        requests: Sequence[LlmRequest],
+        kv_cache: Dict[str, Any],
+    ) -> None:
+        """Set the caches to zero, then write the KV cache file of input set ``sample`` into them.
+
+        Request ``i`` of the file goes to ``requests[i]`` (``data_files.restore_kv_cache``). The
+        writes run on the stream of the forwards. This is a collective that every rank calls: a
+        file that fails its checks raises on every rank.
+        """
+        path = self._data.kv_cache_path(case.name, sample, global_mpi_rank())
+        assert path is not None
+        stream = self.executor.execution_stream
+        start = time.perf_counter()
+        counts: Dict[str, int] = {}
+        error: Optional[RuntimeError] = None
+        with torch.cuda.stream(stream):
+            # The regions of a KVCacheManagerV2 are all its GPU pools, with the index keys and the
+            # recurrent states.
+            for region in self._cache_regions:
+                region.zero_()
+            try:
+                counts = restore_kv_cache(
+                    kv_cache,
+                    path,
+                    self.kv_cache_manager,
+                    [request.py_request_id for request in requests],
+                )
+            except (*READ_ERRORS, IndexError) as failure:
+                error = RuntimeError(f"case {case.name}, input set {sample}: {failure}")
+        stream.synchronize()
+        _raise_on_every_rank(error)
+        (logger.warning if counts["missing"] else logger.info)(
+            f"E2E breakdown: {case.name}, input set {sample}: wrote {counts['pages']} pages and "
+            f"{counts['slots']} slots of {path} in {time.perf_counter() - start:.1f} s; "
+            f"{counts['missing']} pages of the file have no page in the requests, and "
+            f"{counts['extra']} pages of the requests have no page in the file and hold zeros"
+        )
 
     def _model_fill(
         self,

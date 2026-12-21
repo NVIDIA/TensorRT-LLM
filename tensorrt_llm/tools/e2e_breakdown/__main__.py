@@ -3,6 +3,9 @@
 """Time the forward breakdown of a modeling_v2 target.
 
 The engine is the one a serving configuration builds (see ``tensorrt_llm.tools.e2e_breakdown``).
+Three environment variables can replace the data that the tool makes: TLLM_E2E_BREAKDOWN_CHECKPOINT
+(the checkpoint whose weights the engine loads), TLLM_E2E_BREAKDOWN_INPUTS (input files) and
+TLLM_E2E_BREAKDOWN_KV_CACHE (KV cache files). See ``tensorrt_llm.tools.e2e_breakdown.data_files``.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import yaml
 from tensorrt_llm.logger import severity_map
 
 from .cases import DEFAULT_MODULE_LAYERS_PER_KIND, load_cases
+from .data_files import CHECKPOINT_ENV, DataFiles
 
 #: The weights of the engine: ``dummy`` (random values of the checkpoint's shapes) or ``auto``.
 LOAD_FORMATS = ("dummy", "auto")
@@ -42,7 +46,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--model",
         required=True,
-        help="checkpoint directory; with --load-format dummy only its configuration is read",
+        help="checkpoint directory; with --load-format dummy only its configuration is read. "
+        f"{CHECKPOINT_ENV} replaces it, with the weights of its checkpoint",
     )
     parser.add_argument(
         "--config", help="serving configuration YAML, as trtllm-serve --config reads it"
@@ -109,13 +114,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"--config {args.config}: load_format {config.get('load_format')!r} is not one of "
             f"{', '.join(LOAD_FORMATS)}"
         )
+    model = args.model
+    checkpoint = os.environ.get(CHECKPOINT_ENV)
+    if checkpoint:
+        if args.load_format == "dummy":
+            parser.error(
+                f"{CHECKPOINT_ENV} loads the weights of a checkpoint, not --load-format dummy"
+            )
+        if not os.path.isdir(checkpoint):
+            parser.error(f"{CHECKPOINT_ENV}={checkpoint}: not a checkpoint directory")
+        model, load_format = checkpoint, "auto"
+    try:
+        data = DataFiles.from_environ(os.environ)
+    except ValueError as error:
+        parser.error(str(error))
     cases = load_cases(args.cases)
 
     from .report import aggregate, format_table, metric_lines
     from .runner import run_breakdown
 
     rank_results = run_breakdown(
-        args.model,
+        model,
         config,
         cases,
         iterations=args.iterations,
@@ -125,8 +144,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         log_level=args.log_level,
         module_layers_per_kind=args.module_layers_per_kind,
         breakdown_dir=None if args.breakdown_dir is None else os.path.abspath(args.breakdown_dir),
+        data=data,
     )
-    result = {"model": args.model, **aggregate(cases, rank_results)}
+    result = {
+        "model": model,
+        "load_format": load_format,
+        "inputs": data.inputs,
+        "kv_cache": data.kv_cache,
+        **aggregate(cases, rank_results),
+    }
     print(format_table(result))
     for line in metric_lines(result):
         print(line)

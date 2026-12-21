@@ -398,20 +398,33 @@ def metric_lines(result: Mapping[str, Any]) -> List[str]:
 
 
 def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
-    """A readable table of the breakdown of ``case`` (every case when None)."""
+    """A readable table of the breakdown of ``case`` (every case when None).
+
+    The ``inputs`` and ``kv_cache`` of ``result`` are the directories of the data files that
+    replace the lengths, the token ids and the cache fill of the cases (``data_files``).
+    """
     lines = []
+    input_files, cache_files = result.get("inputs"), result.get("kv_cache")
     for name, case_result in result["cases"].items():
         if case is not None and name != case:
             continue
         forward = case_result["forward_ms"]
         sampling = case_result.get("sampling")
         samples = case_result.get("samples", 1)
-        fill = case_result.get("cache_fill", "random")
+        fill = "the KV cache files" if cache_files else case_result.get("cache_fill", "random")
         if "cache_fill_s" in case_result:
             fill += f" ({case_result['cache_fill_s']:.1f} s of model fills)"
+        if input_files:
+            requests = "requests of the input files"
+        else:
+            cached = (
+                "the cached tokens of the KV cache files"
+                if cache_files
+                else f"{case_result['kv_len']} cached"
+            )
+            requests = f"requests x {case_result['input_len']} new tokens on {cached}"
         lines.append(
-            f"{name}: {case_result['phase']}, {case_result['batch_size']} requests x "
-            f"{case_result['input_len']} new tokens on {case_result['kv_len']} cached, "
+            f"{name}: {case_result['phase']}, {case_result['batch_size']} {requests}, "
             + (
                 "sampling " + ", ".join(f"{key}={value}" for key, value in sampling.items())
                 if sampling
@@ -420,7 +433,7 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
             + f", cache fill {fill}, "
             + (
                 "the model's decode tokens, "
-                if case_result.get("decode_inputs") == MODEL_INPUTS
+                if case_result.get("decode_inputs") == MODEL_INPUTS and not input_files
                 else ""
             )
             + (f"{samples} input sets x " if samples > 1 else "")
