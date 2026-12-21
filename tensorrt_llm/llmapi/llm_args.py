@@ -4115,6 +4115,81 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
         return hosts
 
 
+class StoreHostDonorLateMeasuredConfig(StrictBaseModel):
+    """Size the late donation from measured host memory.
+
+    After warmup, and on a context server after its first request, a
+    background pass lends ``budget - usage - buffer`` every few minutes. The
+    budget per GPU in use is ``min(MemTotal / GPUs on the node, cgroup
+    memory.max / GPUs in use)``. The usage is the memory that reclaim cannot
+    free. No pass lends while the usage slope to the job's end would use up
+    the buffer. Lent memory is not taken back.
+    """
+    buffer_per_gpu: Union[StrictInt, str] = Field(
+        "36GiB",
+        status="prototype",
+        telemetry=False,
+        description="Host memory per GPU in use that is kept free and never "
+        "lent, also for the growth still to come.")
+    head_buffer_per_gpu: Union[StrictInt, str] = Field(
+        "64GiB",
+        status="prototype",
+        telemetry=False,
+        description="The same on the head node, which also runs the "
+        "frontend and the pool master.")
+    budget_per_gpu: Optional[Union[StrictInt, str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Optional cap on the host memory budget per GPU in use.")
+    max_lent_per_node: Optional[Union[StrictInt, str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Optional cap on what all measured donors of a node lend "
+        "together.")
+    head_hosts: Optional[List[str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Host names that count as head nodes. Default: the node "
+        "the pool master runs on. A node whose role cannot be determined "
+        "counts as a head node.")
+
+    @field_validator("buffer_per_gpu",
+                     "head_buffer_per_gpu",
+                     "budget_per_gpu",
+                     "max_lent_per_node",
+                     mode="after")
+    @classmethod
+    def _check_size(cls, value, info: ValidationInfo):
+        if value is None:
+            return value
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        try:
+            parsed = parse_size(value, strict_units=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"store_host_donor.late_measured.{info.field_name}: {exc}")
+        if parsed < 0 or (parsed == 0 and info.field_name == "budget_per_gpu"):
+            raise ValueError(
+                f"store_host_donor.late_measured.{info.field_name}: {value!r} "
+                "is out of range")
+        return value
+
+    @field_validator("head_hosts", mode="after")
+    @classmethod
+    def _check_head_hosts(cls, value):
+        if value is None:
+            return value
+        hosts = [host.strip() for host in value]
+        if not hosts or not all(hosts):
+            raise ValueError("store_host_donor.late_measured.head_hosts must "
+                             f"be a nonempty list of names, got {value}")
+        return hosts
+
+
 class StoreHostDonorConfig(StrictBaseModel):
     """Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.
 
@@ -4174,7 +4249,8 @@ class StoreHostDonorConfig(StrictBaseModel):
         description="Host bytes per node, for this server's ranks on it, "
         "registered after this server's ranks finished warmup and CUDA graph "
         "capture; other servers on the node may still be starting. 'auto' "
-        "sizes it per GPU from the late_auto budget.")
+        "sizes it per GPU from the late_auto budget, or from measured memory "
+        "with late_measured.")
     numa_nodes: Optional[List[NonNegativeInt]] = Field(
         None,
         status="prototype",
@@ -4213,6 +4289,12 @@ class StoreHostDonorConfig(StrictBaseModel):
         telemetry=False,
         description="Budget the late size is computed from when "
         "late_size_per_node is 'auto'.")
+    late_measured: Optional[StoreHostDonorLateMeasuredConfig] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Lend from measured host memory when late_size_per_node "
+        "is 'auto'; an alternative to late_auto.")
     hbm_lend_size_per_gpu: Union[StrictInt, str] = Field(
         0,
         status="prototype",
@@ -4258,10 +4340,11 @@ class StoreHostDonorConfig(StrictBaseModel):
         from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
             parse_size
         auto = self.late_size_per_node == "auto"
-        if auto != (self.late_auto is not None):
+        sizers = (self.late_auto is not None) + (self.late_measured is not None)
+        if sizers != (1 if auto else 0):
             raise ValueError(
-                "store_host_donor: late_size_per_node 'auto' and late_auto go "
-                "together; set both or neither.")
+                "store_host_donor: late_size_per_node 'auto' takes exactly one "
+                "of late_auto and late_measured; a fixed size takes neither.")
         if auto:
             return self
         if (parse_size(self.startup_size_per_node, strict_units=True) == 0

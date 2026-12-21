@@ -2265,6 +2265,11 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     collective. The GPU memory lend runs earlier, before PyTorch's memory cap.
     """
     py_executor.store_host_donor = donor
+    if getattr(donor, "measured", None) is not None:
+        # A context server (it holds a KV connector) lends once serving began.
+        donor.wait_traffic = getattr(py_executor.llm_args,
+                                     "kv_connector_config", None) is not None
+        donor.traffic_probe = lambda: py_executor.num_fetch_requests > 0
     _fleet_vote(dist, donor.wait_startup)
     _share_egm_stop(donor, dist)
     if donor.late_delay_seconds == 0:

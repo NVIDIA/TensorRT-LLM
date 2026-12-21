@@ -385,16 +385,15 @@ def _cross_field_rules(definitions: dict) -> None:
     )
     # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
     donor = definitions["StoreHostDonorConfig"]
+    late_auto, late_measured = (
+        _is_set_to(name, {"type": "object"}) for name in ("late_auto", "late_measured")
+    )
+    auto = _is_set_to("late_size_per_node", {"const": "auto"})
     donor.setdefault("allOf", []).extend(
         [
-            when(
-                _is_set_to("late_size_per_node", {"const": "auto"}),
-                _is_set_to("late_auto", {"type": "object"}),
-            ),
-            when(
-                _is_set_to("late_auto", {"type": "object"}),
-                _is_set_to("late_size_per_node", {"const": "auto"}),
-            ),
+            when(auto, {"oneOf": [late_auto, late_measured]}),
+            when(late_auto, auto),
+            when(late_measured, auto),
         ]
     )
     for branch in donor["properties"]["numa_nodes"]["anyOf"]:
@@ -418,17 +417,23 @@ def _cross_field_rules(definitions: dict) -> None:
             "granularity": 1,
             "job_memory_limit": 1,
         },
+        "StoreHostDonorLateMeasuredConfig": {
+            "buffer_per_gpu": 0,
+            "head_buffer_per_gpu": 0,
+            "budget_per_gpu": 1,
+            "max_lent_per_node": 0,
+        },
     }
     for model, fields in size_minima.items():
         for name, minimum in fields.items():
             for branch in definitions[model]["properties"][name]["anyOf"]:
                 if branch.get("type") == "integer":
                     branch["minimum"] = minimum
-    # StoreHostDonorLateAutoConfig._check_head_hosts().
-    late_auto = definitions["StoreHostDonorLateAutoConfig"]
-    for branch in late_auto["properties"]["head_hosts"]["anyOf"]:
-        if branch.get("type") == "array":
-            branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
+    # _check_head_hosts() of both late sizing models.
+    for model in ("StoreHostDonorLateAutoConfig", "StoreHostDonorLateMeasuredConfig"):
+        for branch in definitions[model]["properties"]["head_hosts"]["anyOf"]:
+            if branch.get("type") == "array":
+                branch.update(minItems=1, items={"type": "string", "pattern": r"\S"})
     # SchedulerConfig.validate_waiting_queue_max_wait_s().
     definitions["SchedulerConfig"].setdefault("allOf", []).append(
         when(

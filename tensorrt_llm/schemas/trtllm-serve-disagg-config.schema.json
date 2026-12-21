@@ -11260,13 +11260,27 @@
             ]
           },
           "then": {
-            "properties": {
-              "late_auto": {
-                "type": "object"
+            "oneOf": [
+              {
+                "properties": {
+                  "late_auto": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "late_auto"
+                ]
+              },
+              {
+                "properties": {
+                  "late_measured": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "late_measured"
+                ]
               }
-            },
-            "required": [
-              "late_auto"
             ]
           }
         },
@@ -11279,6 +11293,28 @@
             },
             "required": [
               "late_auto"
+            ]
+          },
+          "then": {
+            "properties": {
+              "late_size_per_node": {
+                "const": "auto"
+              }
+            },
+            "required": [
+              "late_size_per_node"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "late_measured": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "late_measured"
             ]
           },
           "then": {
@@ -11357,6 +11393,22 @@
           "title": "Late Delay Seconds",
           "type": "number"
         },
+        "late_measured": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreHostDonorLateMeasuredConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Lend from measured host memory when late_size_per_node is 'auto'; an alternative to late_auto.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          }
+        },
         "late_mode": {
           "default": "auto",
           "description": "How the late size is registered: mounted on the startup client ('same_client'), through a second client ('new_client'), or the former when the Mooncake bindings support it ('auto').",
@@ -11383,7 +11435,7 @@
             }
           ],
           "default": 0,
-          "description": "Host bytes per node, for this server's ranks on it, registered after this server's ranks finished warmup and CUDA graph capture; other servers on the node may still be starting. 'auto' sizes it per GPU from the late_auto budget.",
+          "description": "Host bytes per node, for this server's ranks on it, registered after this server's ranks finished warmup and CUDA graph capture; other servers on the node may still be starting. 'auto' sizes it per GPU from the late_auto budget, or from measured memory with late_measured.",
           "status": "prototype",
           "telemetry": {
             "exclude": true
@@ -11668,6 +11720,114 @@
         "head_process_peak_per_gpu"
       ],
       "title": "StoreHostDonorLateAutoConfig",
+      "type": "object"
+    },
+    "StoreHostDonorLateMeasuredConfig": {
+      "additionalProperties": false,
+      "description": "Size the late donation from measured host memory.\n\nAfter warmup, and on a context server after its first request, a\nbackground pass lends ``budget - usage - buffer`` every few minutes. The\nbudget per GPU in use is ``min(MemTotal / GPUs on the node, cgroup\nmemory.max / GPUs in use)``. The usage is the memory that reclaim cannot\nfree. No pass lends while the usage slope to the job's end would use up\nthe buffer. Lent memory is not taken back.",
+      "properties": {
+        "budget_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional cap on the host memory budget per GPU in use.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Budget Per Gpu"
+        },
+        "buffer_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "36GiB",
+          "description": "Host memory per GPU in use that is kept free and never lent, also for the growth still to come.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Buffer Per Gpu"
+        },
+        "head_buffer_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "64GiB",
+          "description": "The same on the head node, which also runs the frontend and the pool master.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Buffer Per Gpu"
+        },
+        "head_hosts": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Host names that count as head nodes. Default: the node the pool master runs on. A node whose role cannot be determined counts as a head node.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Hosts"
+        },
+        "max_lent_per_node": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional cap on what all measured donors of a node lend together.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Max Lent Per Node"
+        }
+      },
+      "title": "StoreHostDonorLateMeasuredConfig",
       "type": "object"
     },
     "TelemetryConfig": {
