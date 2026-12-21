@@ -9,7 +9,7 @@ scales drawn directly, weight global scales 1, so every weight is exact in FP32)
 ``CUTEDSL`` (SM103 / SM107):
 
 * against an FP32 reference on the same NVFP4 input (the module's own quantization) with the
-  FC1 output requantized to NVFP4 as the kernel does (``_fp4_moe_test_utils._q_nvfp4``);
+  FC1 output requantized to NVFP4 as the kernel does;
 * with ``x`` written on another stream and joined through ``input_ready_event``, and chunked
   (``max_chunk_tokens`` below the token count): the plain call's output up to the order of the
   finalize's BF16 scatter-add (:data:`ORDER_ULP`).
@@ -22,6 +22,9 @@ dies.
     pytest -s test_modeling_v2_k3r_experts.py
 """
 
+from functools import partial
+from unittest.mock import create_autospec
+
 import pytest
 import torch
 
@@ -29,12 +32,26 @@ from tensorrt_llm._torch.cute_dsl_utils import (
     IS_CUTLASS_DSL_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.common.weights import (
+    K3CuteDslNvfp4WeightsSpec,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe.cute_dsl_nvfp4_experts import (
+    cute_dsl_grouped_gemm_nvfp4_experts,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe.k3_fc12_experts import (
+    k3_fc12_experts,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import (
+    CUTEDSL_FUSED_FC12_NVFP4_ID,
+    CUTEDSL_GROUPED_GEMM_NVFP4_ID,
+    build_cutedsl_nvfp4_weight_layout,
+)
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
 
-__extra_import_path__ = ["../../../..", "../../../../moe"]
-from _fp4_moe_test_utils import _q_nvfp4  # noqa: E402
-from _validating import assert_within_ulp  # noqa: E402
+__extra_import_path__ = ["../../../.."]
+from _validating import assert_within_ulp, validating  # noqa: E402
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe import (  # noqa: E402
     k3r_experts as kx,
@@ -43,7 +60,8 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe import (  # noqa:
 pytestmark = pytest.mark.skipif(
     not IS_CUTLASS_DSL_AVAILABLE
     or not torch.cuda.is_available()
-    or get_sm_version() not in (103, 107),
+    or get_sm_version() not in (103, 107)
+    or (get_sm_version() == 107 and not IS_CUTLASS_DSL_RUBIN_AVAILABLE),
     reason="the K3 CuTe DSL routed experts run on SM103 / SM107",
 )
 
@@ -134,37 +152,41 @@ class _Layer:
         rows = logits[:, 0].long()
         return kx.SortedRouting(self.ids[rows], self.weights[rows], None)
 
-    def reference(self, module) -> torch.Tensor:
+    def reference(self, module, op) -> torch.Tensor:
         """FP32 MoE on the module's own NVFP4 input, the FC1 output requantized to NVFP4."""
         x_q, x_sf = module.quantize_input(self.x)
         x_q, x_sf = x_q.view(torch.uint8), x_sf.view(torch.uint8)
         codes = torch.stack([x_q & 0x0F, x_q >> 4], dim=-1).reshape(x_q.shape[0], HIDDEN).long()
         scale = x_sf.view(torch.float8_e4m3fn).float().repeat_interleave(SV, 1)
         x = torch.tensor(E2M1, device=DEV)[codes] * scale / self.g1
-        out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float32, device=DEV)
-        prev = torch.backends.cuda.matmul.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        try:
-            for e, (w1, w3, w2) in enumerate(self.experts):
-                tok, slot = (self.ids == e).nonzero(as_tuple=True)
-                if tok.numel() == 0:
-                    continue
-                xe = x[tok]
-                act = _situ(xe @ w1[2].t(), xe @ w3[2].t())
-                act = _q_nvfp4(act, self.g2) / self.g2
-                out.index_add_(0, tok, (act @ w2[2].t()) * self.weights[tok, slot].unsqueeze(1))
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = prev
-        return out.to(torch.bfloat16)
+        return op.reference(
+            x,
+            self.ids,
+            self.weights,
+            ((g[2], u[2], d[2]) for g, u, d in self.experts),
+            self.g2,
+            SITU_BETA,
+            SITU_LINEAR_BETA,
+        )
 
 
 def _family(kernels: str = "CUTEDSL", max_chunk_tokens: int = 8192, **fc12) -> torch.nn.Module:
     return kx.K3RoutedExperts(
         kernels=kernels,
-        num_experts=NUM_EXPERTS,
-        top_k=TOP_K,
         hidden_size=HIDDEN,
         intermediate_size=INTER,
+        launch_sm=get_sm_version(),
+        make_weights_spec=partial(
+            K3CuteDslNvfp4WeightsSpec,
+            sm=get_sm_version(),
+            impl_id=(
+                CUTEDSL_FUSED_FC12_NVFP4_ID
+                if kernels == "CUTEDSL_FC12"
+                else CUTEDSL_GROUPED_GEMM_NVFP4_ID
+            ),
+        ),
+        num_experts=NUM_EXPERTS,
+        top_k=TOP_K,
         mapping=Mapping(world_size=1, tp_size=1, rank=0),
         layer_idx=0,
         situ_beta=SITU_BETA,
@@ -190,7 +212,9 @@ def _forward(module, layer, **kwargs) -> torch.Tensor:
     return out
 
 
-@pytest.mark.parametrize("num_tokens", [1, 24, 200])
+@pytest.mark.parametrize(
+    "num_tokens", [c.spec["tokens"] for c in cute_dsl_grouped_gemm_nvfp4_experts.CELLS]
+)
 def test_cutedsl_against_fp32_reference(num_tokens):
     """The kernel and the reference read the same NVFP4 operands; they differ in accumulation
     order, the kernel's SiTU approximations and the FC1 outputs whose E2M1 code that flips. The
@@ -199,8 +223,10 @@ def test_cutedsl_against_fp32_reference(num_tokens):
     layer = _Layer(num_tokens, seed=num_tokens)
     module = _family()
     layer.load(module)
-    got = _forward(module, layer)
-    want = layer.reference(module)
+    op = cute_dsl_grouped_gemm_nvfp4_experts
+    with validating(op):
+        got = _forward(module, layer)
+    want = layer.reference(module, op)
     assert_within_ulp(got, want, 32, 4)
 
 
@@ -210,6 +236,45 @@ def test_cutedsl_against_fp32_reference(num_tokens):
 #: (top-8) differ in a third to a half of the elements, by up to 3.5 bf16 ulp of the row's largest
 #: and 0.97 ulp in relative RMS. Gates: 8 element / 2 RMS.
 ORDER_ULP, ORDER_RMS_ULP = 8, 2
+
+
+def test_cutedsl_first_forward_after_restore_and_dwdp_rebind() -> None:
+    """Each change to the live weights must be visible on the very next grouped launch."""
+    from tensorrt_llm._torch.modules.dwdp.weight_manager import DWDPWeightManager
+
+    layer = _Layer(1, seed=7)
+    source = _family()
+    layer.load(source)
+    state = source.state_dict()
+    reference = layer.reference(source, cute_dsl_grouped_gemm_nvfp4_experts)
+    module = _family()
+    module.load_state_dict(state)
+    assert_within_ulp(_forward(module, layer), reference, 32, 4)
+
+    # A stale binding would read the cleared copy after assign=True replaces the Parameters.
+    for parameter in module.parameters():
+        parameter.zero_()
+    module.load_state_dict(state, assign=True)
+    plain = _forward(module, layer)
+    assert_within_ulp(plain, reference, 32, 4)
+    assert plain.count_nonzero() > 0
+
+    backend = module.backend
+    # The setup collective installs new alpha Parameters. wait_and_bind keeps each
+    # large Parameter and repoints its storage to the current full expert bank.
+    backend.fc2_alpha = torch.nn.Parameter(-backend.fc2_alpha, requires_grad=False)
+    banks = iter((backend.w2_weight.detach(), torch.zeros_like(backend.w2_weight)))
+
+    def wait_and_bind(backend_module, layer_idx):
+        backend_module.w2_weight.data = next(banks)
+
+    manager = create_autospec(DWDPWeightManager, instance=True)
+    manager.wait_and_bind.side_effect = wait_and_bind
+    module.dwdp_manager = manager
+    module.enable_dwdp = True
+    assert_within_ulp(_forward(module, layer), -plain, ORDER_ULP, ORDER_RMS_ULP)
+    assert _forward(module, layer).count_nonzero() == 0
+    assert manager.finish_layer.call_count == 2
 
 
 def test_cutedsl_joins_input_stream_and_chunks():
@@ -247,13 +312,17 @@ def test_construction_refuses_fc12_options_on_cutedsl():
 
 
 @needs_fc12
-@pytest.mark.parametrize("num_tokens", [1, 24, 64])
+@pytest.mark.parametrize(
+    "num_tokens", [c.spec["tokens"] for c in k3_fc12_experts.CELLS if "ep" not in c.spec]
+)
 def test_fc12_prezeroed_output(num_tokens):
     layer = _Layer(num_tokens, seed=300 + num_tokens)
     module = _family("CUTEDSL_FC12", sm_reserve=16)
     layer.load(module)
-    plain = _forward(module, layer)
-    assert_within_ulp(plain, layer.reference(module), 32, 4)
+    op = k3_fc12_experts
+    with validating(op):
+        plain = _forward(module, layer)
+    assert_within_ulp(plain, layer.reference(module, op), 32, 4)
 
     with torch.inference_mode():
         zeroed = module.new_zeroed_output(num_tokens, torch.device(DEV))
@@ -266,6 +335,115 @@ def test_fc12_prezeroed_output(num_tokens):
     torch.cuda.synchronize()
     assert out.data_ptr() == zeroed.output.data_ptr()
     assert_within_ulp(out, plain, ORDER_ULP, ORDER_RMS_ULP)
+
+
+@needs_fc12
+@torch.inference_mode()
+def test_fc12_prezero_cuda_graph_replay() -> None:
+    """Replay Helix8's prezero and routed path with new rows at the captured addresses."""
+    tokens = 8
+    layer = _Layer(tokens, seed=512)
+    module = _family("CUTEDSL_FC12", sm_reserve=16)
+    layer.load(module)
+    logits = _token_logits(tokens)
+    x = layer.x.clone()
+    batches = (layer.x, layer.x.flip(0))
+    expected = [module(batch, logits, route=layer.route).clone() for batch in batches]
+    assert not torch.equal(expected[0], expected[1])
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        zeroed = module.new_zeroed_output(tokens, x.device)
+        fork = torch.cuda.Event()
+
+        def forward() -> torch.Tensor:
+            fork.record()
+            kx.zero_on_side_stream(zeroed, fork)
+            return module(x, logits, route=layer.route, zeroed_output=zeroed)
+
+        forward()  # Initialize stream events and compile before capture.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = forward()
+        assert output.data_ptr() == zeroed.output.data_ptr()
+        for batch, reference in zip(batches, expected, strict=True):
+            x.copy_(batch)
+            zeroed.buffer.fill_(-1)
+            graph.replay()
+            assert_within_ulp(output, reference, ORDER_ULP, ORDER_RMS_ULP)
+
+
+@needs_fc12
+@torch.inference_mode()
+def test_fc12_capture_replays_experts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two chunks tune different routing tiles; a standalone launch keeps its own tile."""
+    from itertools import product
+
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    tiles = (256, 128)
+    num_tokens = len(tiles) + 1
+    layer = _Layer(num_tokens, seed=150)
+    module = _family("CUTEDSL_FC12", max_chunk_tokens=1)
+    layer.load(module)
+    expected = layer.reference(module, k3_fc12_experts)
+    x, sf = module.quantize_input(layer.x)
+    logits = _token_logits(len(tiles))
+    chunk_input = kx.Fp4QuantizedTensor(x[:-1], sf[:-1], is_sf_swizzled=False)
+    ids, scales = layer.ids[-1:], layer.weights[-1:]
+    tables = kx.MoeSortOutputs(*kx.moe_sort(ids, scales, NUM_EXPERTS, TOP_K, 0, NUM_EXPERTS, 256))
+
+    def run() -> torch.Tensor:
+        chunks = module(chunk_input, logits, route=layer.route)
+        standalone = k3_fc12_experts(
+            x[-1:],
+            sf[-1:],
+            module.backend.bound_weights,
+            module.backend.fc2_input_scale,
+            tables,
+            scales,
+            torch.empty_like(chunks[:1]),
+            num_experts=NUM_EXPERTS,
+            tile_size=256,
+            ep_size=1,
+            situ_beta=SITU_BETA,
+            situ_linear_beta=SITU_LINEAR_BETA,
+            reserved_sms=0,
+            die_sched_min_tokens=None,
+            zeroed_counters=None,
+        )
+        return torch.cat((chunks, standalone))
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "get", staticmethod(lambda: tuner))
+    cached = iter(tiles)
+    lookup = tuner.profiling_cache.search_cache
+
+    def choose_chunk_tile(op, *args, **kwargs):
+        if op == kx.TILE_TUNER_KEYS["CUTEDSL_FC12"]:
+            return True, 0, next(cached), 0.0
+        return lookup(op, *args, **kwargs)
+
+    monkeypatch.setattr(tuner.profiling_cache, "search_cache", choose_chunk_tile)
+    with tuner.capture() as capture:
+        got = run()
+    assert_within_ulp(got, expected, 32, 4)
+    # Check all legal combinations, then exercise both MMA widths at every position.
+    by_width = {}
+    for combination in capture:
+        (_, tile_a), (_, a), (_, tile_b), (_, b), (_, standalone) = combination
+        assert (tile_a, tile_b) == tiles
+        assert (a[0][0], b[0][0], standalone[0][0]) == (*tiles, 256)
+        widths = (a[0][1], b[0][1], standalone[0][1])
+        assert widths not in by_width
+        by_width[widths] = combination
+    assert set(by_width) == set(product((128, 256), repeat=num_tokens))
+    for widths in ((128, 256, 128), (256, 128, 256)):
+        with tuner.replay(by_width[widths]):
+            got = run()
+        for row, want in zip(got, expected, strict=True):
+            assert_within_ulp(row.view(1, -1), want.view(1, -1), 32, 4)
 
 
 @needs_fc12
@@ -286,3 +464,83 @@ def test_fc12_die_major(num_tokens):
         assert torch.equal(getattr(module.backend, name), getattr(flat.backend, name)), name
     got = _forward(module, layer)
     assert_within_ulp(got, want, ORDER_ULP, ORDER_RMS_ULP)
+
+
+@needs_fc12
+@pytest.mark.parametrize("cell", [c for c in k3_fc12_experts.CELLS if "ep" in c.spec])
+def test_fc12_helix8_expert_window(cell: Cell) -> None:
+    """Exercise one rank's real expert operand sizes; only one local expert receives rows."""
+    spec = cell.spec
+    m, h, inter = spec["tokens"], spec["hidden"], spec["intermediate"]
+    experts, top_k, ep = spec["experts"], spec["top_k"], spec["ep"]
+    local, offset = experts // ep, experts - experts // ep
+    gen = torch.Generator(device=DEV).manual_seed(cell.seed_base())
+    gate, up = (_rand_nvfp4(inter, h, gen) for _ in range(2))
+    down = _rand_nvfp4(h, inter, gen)
+    op = k3_fc12_experts
+    layout = build_cutedsl_nvfp4_weight_layout(
+        h, inter, sm=107, impl_id=CUTEDSL_FUSED_FC12_NVFP4_ID
+    )
+    fc1, sf1, _ = layout.apply_fc1(torch.cat((up[0], gate[0])), torch.cat((up[1], gate[1])))
+    fc2, sf2, _ = layout.apply_fc2(down[0], down[1])
+
+    def bank(operand: torch.Tensor) -> torch.Tensor:
+        # Other slots are unreachable. Keep the actual contiguous expert stride the kernel uses.
+        value = operand.new_empty((local, *operand.shape))
+        value[-1].copy_(operand)
+        return value
+
+    # Exact NVFP4 inputs are used in place of a second quantization of the reference.
+    x, x_sf, x_float = _rand_nvfp4(m, h, gen)
+    ids = torch.arange(top_k, device=DEV, dtype=torch.int32).repeat(m, 1)
+    ids[:, -1] = experts - 1
+    scales = torch.rand((m, top_k), device=DEV, generator=gen)
+    tables = kx.MoeSortOutputs(
+        *kx.moe_sort(ids, scales, experts, top_k, offset, local, spec["tile"])
+    )
+    # The last local slot is the only active expert. A wrong offset must change both alphas.
+    distance = torch.arange(local - 1, -1, -1, device=DEV, dtype=torch.float32)
+    fc1_alpha = 0.5 + distance / 512
+    down_scale = 2.0 + distance / 128
+    g2 = 8.0
+    view = kx.NvFp4WeightView(
+        bank(fc1),
+        bank(sf1),
+        fc1_alpha,
+        bank(fc2),
+        bank(sf2),
+        down_scale / g2,
+        local,
+        offset,
+        layout=layout,
+    )
+    out = torch.empty((m, h), device=DEV, dtype=torch.bfloat16)
+    with validating(op):
+        got = op(
+            x,
+            x_sf,
+            view,
+            torch.tensor(g2, device=DEV),
+            tables,
+            scales,
+            out,
+            num_experts=experts,
+            tile_size=spec["tile"],
+            ep_size=ep,
+            situ_beta=4.0,
+            situ_linear_beta=25.0,
+            reserved_sms=16,
+            die_sched_min_tokens=None,
+            zeroed_counters=None,
+        )
+    want = op.reference(
+        x_float,
+        ids,
+        scales,
+        [(gate[2] * 0.5, up[2] * 0.5, down[2] * 2.0)],
+        g2,
+        4.0,
+        25.0,
+        experts - 1,
+    )
+    assert_within_ulp(got, want, 32, 4)

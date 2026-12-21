@@ -2879,9 +2879,6 @@ class DSv4DSparkDraftModel(nn.Module):
     def _stage0_coefficients(self, stage: DSv4DSparkBlock, residual: torch.Tensor) -> tuple:
         """Stage 0's entry coefficients on the coefficient stream, as ``split_hc_lagged`` computes
         them: ``(pre, post, comb, done event)``."""
-        from ..modules.mhc.hyper_connection import _join_sinkhorn
-
-        _join_sinkhorn()
         fork, done = stage._mhc_attn_events
         fork.record()
         with torch.cuda.stream(stage._mhc_coeff_stream):
@@ -3723,12 +3720,15 @@ class DSv4DSparkDraftModel(nn.Module):
                 residual = entry_residual.view(T, block, -1, hidden)
             layer_input = layer_input.view(T, block, hidden)
         else:
-            attn_pre, post_mix, comb_mix, layer_input = stage.hc_attn.pre_mapping_lagged(
+            boundary = stage.hc_attn.pre_mapping_lagged(
                 residual,
                 pre_mix,
                 norm_weight=stage.input_layernorm.weight,
                 norm_eps=stage.input_layernorm.variance_epsilon,
+                sinkhorn_stream=getattr(stage, "_mhc_coeff_stream", None),
+                return_coeff_event=True,
             )
+            attn_pre, post_mix, comb_mix, layer_input, attn_coeff_event = boundary
         # Rolling-window cache: persist through the worker-owned ``stage_window``
         # for cross-step decode, else a fresh zero window for a single block.
         persist = stage_window is not None
@@ -3808,9 +3808,9 @@ class DSv4DSparkDraftModel(nn.Module):
                 **stage._dspark_attn,
                 **self._attn_params,
             )
+        if attn_coeff_event is not None:
+            torch.cuda.current_stream().wait_event(attn_coeff_event)
         if split:
-            if attn_coeff_event is not None:
-                torch.cuda.current_stream().wait_event(attn_coeff_event)
             residual, ffn_pre, post_mix, comb_mix, layer_input, ffn_coeff_event = (
                 stage.hc_ffn.split_hc_lagged(
                     attn,
@@ -3827,8 +3827,8 @@ class DSv4DSparkDraftModel(nn.Module):
             )
             residual = residual.view(T, block, -1, hidden)
             layer_input = layer_input.view(T, block, hidden)
-        elif pre_mix is not None:
-            residual, ffn_pre, post_mix, comb_mix, layer_input = stage.hc_ffn.fused_hc_lagged(
+        elif attn_pre is not None:
+            boundary = stage.hc_ffn.fused_hc_lagged(
                 attn,
                 residual,
                 post_mix,
@@ -3836,7 +3836,10 @@ class DSv4DSparkDraftModel(nn.Module):
                 attn_pre,
                 norm_weight=stage.post_attention_layernorm.weight,
                 norm_eps=stage.post_attention_layernorm.variance_epsilon,
+                sinkhorn_stream=getattr(stage, "_mhc_coeff_stream", None),
+                return_coeff_event=True,
             )
+            residual, ffn_pre, post_mix, comb_mix, layer_input, ffn_coeff_event = boundary
         elif stage.enable_fused_hc:
             residual, post_mix, comb_mix, layer_input = stage.hc_ffn.fused_hc(
                 x_prev=attn,
