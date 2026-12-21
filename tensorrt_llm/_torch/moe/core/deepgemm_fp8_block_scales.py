@@ -117,7 +117,8 @@ def _fused_expand_group_quant_fp8(
 
         # Compute source row: unpermuted_idx = k_rank * num_source_tokens + token_id
         unpermuted_idx = tl.load(perm_to_unperm_ptr + token_index)
-        source_row = unpermuted_idx % num_source_tokens
+        # Padded dispatch buffers can span more than 2**31 elements.
+        source_row = (unpermuted_idx % num_source_tokens).to(tl.int64)
 
         output_s_int32 = 0
         for group_index in tl.range(4):
@@ -311,8 +312,8 @@ def fused_gather_finalize_kernel(
             scale = tl.load(scales_ptr + k_offset)
             acc += h3_val.to(tl.float32) * scale
 
-    # Store result
-    output_offset = pid_row * unpadded_dim_size + hidden_offsets
+    # The output covers the full dispatch buffer, including inactive rows.
+    output_offset = pid_row.to(tl.int64) * unpadded_dim_size + hidden_offsets
     tl.store(output_ptr + output_offset, acc.to(output_ptr.dtype.element_ty), mask=valid_hidden)
 
 
