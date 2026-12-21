@@ -7,20 +7,23 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib
+import queue
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Protocol, cast
 
 import grpc
 import pytest
 
+import tensorrt_llm
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult, PyResult
 from tensorrt_llm.bindings import executor as tllm
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import grpc_stubs
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.grpc import (
     DirectGrpcEngineServer,
@@ -30,50 +33,85 @@ from tensorrt_llm.executor.grpc import (
 )
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 
-@pytest.fixture(scope="module")
-def native_mods() -> tuple[ModuleType, ModuleType]:
-    svc_mod: ModuleType | None = None
-    for name in (
-        "tensorrt_llm.bindings.internal._direct_engine_service",
-        "direct_engine_service_standalone",
-    ):
+class _AsyncBidiStream(Protocol):
+    async def write(self, msg: pb.session_pb2.ClientMessage) -> None: ...
+    async def read(self) -> pb.session_pb2.ServerMessage: ...
+    async def done_writing(self) -> None: ...
+
+
+def _proto_req(
+    handle: int,
+    tokens: Sequence[int],
+    *,
+    streaming: bool = False,
+    end_id: int = 2,
+    max_tokens: int = 2,
+    accepts_external_tensor_results: bool = False,
+) -> pb.request_pb2.Request:
+    return pb.request_pb2.Request(
+        handle=handle,
+        prompt_tokens=list(tokens),
+        streaming=streaming,
+        stop=pb.request_pb2.StopParams(end_id=end_id, max_tokens=max_tokens),
+        accepts_external_tensor_results=accepts_external_tensor_results,
+    )
+
+
+async def _open_async_stream(
+    stub: grpc_stubs.SessionServiceStub, label: str, *, minor: int = 3
+) -> tuple[_AsyncBidiStream, pb.session_pb2.SessionAccepted]:
+    stream = cast(_AsyncBidiStream, stub.Stream())
+    await stream.write(
+        pb.session_pb2.ClientMessage(
+            open=pb.session_pb2.SessionOpen(
+                version=pb.common_pb2.ProtocolVersion(major=1, minor=minor),
+                frontend_label=label,
+            )
+        )
+    )
+    acc = await asyncio.wait_for(stream.read(), timeout=5.0)
+    assert acc.WhichOneof("payload") == "accepted"
+    return stream, acc.accepted
+
+
+async def _read_done_row(stream: _AsyncBidiStream, handle: int) -> wire_codec.FrameRow:
+    while True:
+        msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+        if msg.WhichOneof("payload") == "frame" and msg.frame.n_rows > 0:
+            for row in wire_codec.decode_frame(msg.frame):
+                if row.handle == handle and (row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
+                    return row
+
+
+def _iter_result_with_timeout(
+    gen: GenerationResult, timeout_s: float = 10.0
+) -> Iterator[GenerationResult]:
+    deadline = time.monotonic() + timeout_s
+    while not gen._done:
+        remaining = max(0.0, deadline - time.monotonic())
         try:
-            svc_mod = importlib.import_module(name)
-            break
-        except ModuleNotFoundError:
-            pass
-    if svc_mod is None:
-        pytest.skip("neither _direct_engine_service nor direct_engine_service_standalone imports")
-        raise AssertionError("unreachable")
-    ring_mod: ModuleType | None = svc_mod if hasattr(svc_mod, "StepRow") else None
-    if ring_mod is None:
-        for name in (
-            "tensorrt_llm.bindings.internal._direct_ring",
-            "direct_ring_standalone",
-        ):
-            try:
-                ring_mod = importlib.import_module(name)
-                break
-            except ModuleNotFoundError:
-                pass
-    if ring_mod is None:
-        pytest.skip("direct_ring module unavailable")
-        raise AssertionError("unreachable")
-    return ring_mod, svc_mod
+            gen._result_step(remaining)
+        except queue.Empty:
+            raise TimeoutError(f"Streaming result did not complete within {timeout_s}s") from None
+        yield gen
 
 
 class _SimpleTokenizer(TokenizerBase):
     name_or_path = "direct-agg-mock-tok"
 
+    def __init__(self, *, vocab_size: int = 128) -> None:
+        self._vocab_size = vocab_size
+
     @property
     def vocab_size(self) -> int:
-        return 128
+        return self._vocab_size
 
     @property
     def eos_token_id(self) -> int:
@@ -92,7 +130,7 @@ class _SimpleTokenizer(TokenizerBase):
         return self
 
     def __len__(self) -> int:
-        return 128
+        return self._vocab_size
 
     def encode(self, text: str, *args: object, **kwargs: object) -> list[int]:
         return [10 + (ord(ch) % 20) for ch in text] or [10]
@@ -104,12 +142,31 @@ class _SimpleTokenizer(TokenizerBase):
 class _FakeDirectWorker(BaseWorker):
     """Minimal in-process BaseWorker producing deterministic step-batched responses."""
 
-    def __init__(self, *, step_delay_s: float = 0.002) -> None:
-        self.result_queue = None
-        self.postproc_queues = None
-        self.frontend_result_queues = None
+    def __init__(
+        self,
+        *,
+        step_delay_s: float = 0.002,
+        client_io_during_gpu_wait: bool = False,
+        kv_capacity: dict[str, int] | None = None,
+        hold_by_first_token: dict[int, threading.Event] | None = None,
+        started_by_first_token: dict[int, threading.Event] | None = None,
+    ) -> None:
+        self.result_queue = self.postproc_queues = self.frontend_result_queues = None
         self.doing_shutdown = False
-        self.engine = SimpleNamespace(_event_loop_error=None, wait_for_intake_window=lambda: None)
+        self._fatal_error: str | None = None
+        self.intake_window_calls = 0
+        self._kv_capacity = dict(kv_capacity) if kv_capacity is not None else {}
+        self._hold_by_first_token = dict(hold_by_first_token) if hold_by_first_token else {}
+        self._started_by_first_token = (
+            dict(started_by_first_token) if started_by_first_token else {}
+        )
+        self.engine = SimpleNamespace(
+            _event_loop_error=None,
+            execution_error=None,
+            shutdown_event=threading.Event(),
+            client_io_during_gpu_wait=client_io_during_gpu_wait,
+            wait_for_intake_window=self._on_intake_window,
+        )
         self._lock = threading.Lock()
         self._next_cid = 100
         self._client_id_to_request_id: dict[int, int] = {}
@@ -118,11 +175,21 @@ class _FakeDirectWorker(BaseWorker):
         self._threads: list[threading.Thread] = []
         self.submitted_requests: list[GenerationRequest] = []
 
+    def _on_intake_window(self) -> None:
+        with self._lock:
+            self.intake_window_calls += 1
+
+    def get_kv_cache_capacity(self) -> dict[str, int]:
+        return dict(self._kv_capacity)
+
+    def get_kv_cache_load(self) -> dict[str, object]:
+        return {}
+
     def shutdown(self) -> None:
         self.doing_shutdown = True
 
-    def set_result_queue(self, queue: object) -> None:
-        self.result_queue = queue
+    def set_result_queue(self, queue_obj: object) -> None:
+        self.result_queue = queue_obj
 
     def _get_next_client_id(self) -> int:
         with self._lock:
@@ -193,6 +260,28 @@ class _FakeDirectWorker(BaseWorker):
         return LlmResponse(cid, result=llm_res, client_id=cid)
 
     def _run_request(self, cid: int, req: GenerationRequest) -> None:
+        first_tok = int(req.prompt_token_ids[0]) if req.prompt_token_ids else -1
+        started_ev = self._started_by_first_token.get(first_tok)
+        if started_ev is not None:
+            started_ev.set()
+        hold_ev = self._hold_by_first_token.get(first_tok)
+        if hold_ev is not None:
+            while not hold_ev.wait(timeout=0.01):
+                with self._lock:
+                    if cid in self._aborted:
+                        self._emit(
+                            [
+                                self._make_llm_rsp(
+                                    cid,
+                                    [[]],
+                                    is_final=True,
+                                    is_sequence_final=True,
+                                    finish_reasons=[tllm.FinishReason.CANCELLED],
+                                    decoding_iter=0,
+                                )
+                            ]
+                        )
+                        return
         sp = req.sampling_params
         max_toks = int(sp.max_tokens) if sp.max_tokens is not None else 3
         max_toks = max(1, min(max_toks, 12))
@@ -281,16 +370,23 @@ class _FakeDirectWorker(BaseWorker):
 def test_gate2_zero_zmq_imports_in_direct_server_stack() -> None:
     """Gate 2: direct rank-0 server/runtime/mapper modules must never import zmq or zmq_wire."""
     grpc_dir = Path(importlib.import_module("tensorrt_llm.executor.grpc").__file__).parent
-    for fname in ("__init__.py", "request_mapper.py", "direct_runtime.py", "server.py"):
-        src = (grpc_dir / fname).read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=fname)
+    paths = [
+        grpc_dir / "__init__.py",
+        grpc_dir / "request_mapper.py",
+        grpc_dir / "direct_runtime.py",
+        grpc_dir / "server.py",
+        grpc_dir.parent / "worker_metrics.py",
+    ]
+    for path in paths:
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=path.name)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert "zmq" not in alias.name, f"{fname} imports {alias.name}"
+                    assert "zmq" not in alias.name, f"{path.name} imports {alias.name}"
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                assert "zmq" not in mod, f"{fname} imports from {mod}"
+                assert "zmq" not in mod, f"{path.name} imports from {mod}"
 
 
 @pytest.mark.parametrize("use_uds", [False, True])
@@ -350,7 +446,7 @@ def test_gate1_unmodified_grpc_proxy_agg_e2e(
                     streaming=True,
                 )
                 stream_chunks: list[list[int]] = []
-                for chunk in r_stream:
+                for chunk in _iter_result_with_timeout(r_stream, timeout_s=10.0):
                     stream_chunks.append(list(chunk.outputs[0].token_ids))
                 assert len(stream_chunks) >= 2
                 assert stream_chunks[-1] == [40, 41, 42, 43]
@@ -374,6 +470,8 @@ def test_gate1_unmodified_grpc_proxy_agg_e2e(
                 assert len(r_multi.outputs) == 2
                 assert list(r_multi.outputs[0].token_ids) == [40, 41, 42]
                 assert list(r_multi.outputs[1].token_ids) == [50, 51]
+                # client_io_during_gpu_wait is False by default: intake window must not run.
+                assert worker.intake_window_calls == 0
             finally:
                 proxy.shutdown()
 
@@ -381,12 +479,23 @@ def test_gate1_unmodified_grpc_proxy_agg_e2e(
 def test_make_direct_leader_runner_and_midstream_cancel(
     native_mods: tuple[ModuleType, ModuleType],
 ) -> None:
-    """Verify DR-06=C leader_runner factory and mid-stream cancel propagation to BaseWorker."""
+    """Verify leader runner defaults from worker limits, load/capacity metrics, intake gate, and cancel."""
     ring_mod, svc_mod = native_mods
-    worker = _FakeDirectWorker(step_delay_s=0.04)
-    stop_event = threading.Event()
+    worker = _FakeDirectWorker(
+        step_delay_s=0.04,
+        client_io_during_gpu_wait=True,
+        kv_capacity={"maxNumBlocks": 256, "tokensPerBlock": 32, "maxNumTokens": 8192},
+    )
+    worker.max_seq_len = 8192
+    worker.llm_args = SimpleNamespace(max_num_tokens=4096, max_batch_size=32, max_beam_width=1)
+    worker.engine._num_embeddings = 128256
+    worker.engine.model_engine = SimpleNamespace(
+        attn_runtime_features=SimpleNamespace(chunked_prefill=True)
+    )
+    worker.engine.active_requests = [object(), object()]
+    worker.engine.waiting_queue = [object(), object(), object()]
+    stop_event, ready_ev = threading.Event(), threading.Event()
     ready_endpoint: list[str] = []
-    ready_ev = threading.Event()
 
     def _on_ready(srv: DirectGrpcEngineServer) -> None:
         ready_endpoint.append(srv.bound_address)
@@ -394,7 +503,6 @@ def test_make_direct_leader_runner_and_midstream_cancel(
 
     runner = make_direct_leader_runner(
         DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
-        capabilities=build_default_capabilities(model_name="leader-test", vocab_size=128),
         stop_event=stop_event,
         on_ready=_on_ready,
         ring_module=ring_mod,
@@ -402,11 +510,77 @@ def test_make_direct_leader_runner_and_midstream_cancel(
     )
     t_leader = threading.Thread(target=runner, args=(worker,), daemon=True)
     t_leader.start()
-    assert ready_ev.wait(timeout=10.0)
     try:
+        assert ready_ev.wait(timeout=10.0)
+        with grpc.insecure_channel(ready_endpoint[0]) as ch:
+            ctrl_stub = grpc_stubs.ControlServiceStub(ch)
+            sess_stub = grpc_stubs.SessionServiceStub(ch)
+
+            info = ctrl_stub.GetInfo(pb.control_pb2.GetInfoRequest(), timeout=5.0)
+            assert info.server.host_build == tensorrt_llm.__version__
+            m = info.capabilities.model
+            assert (m.vocab_size, m.max_seq_len, m.max_num_tokens, m.max_batch_size) == (
+                128256,
+                8192,
+                4096,
+                32,
+            )
+            assert m.chunked_prefill is True
+
+            load = ctrl_stub.GetLoad(pb.control_pb2.GetLoadRequest(), timeout=5.0)
+            assert (load.running_requests, load.queued_requests) == (2, 3)
+            assert load.HasField("sampled_at_unix_nanos") and load.sampled_at_unix_nanos > 0
+
+            req_q: queue.Queue[pb.session_pb2.ClientMessage | None] = queue.Queue()
+            req_q.put(
+                pb.session_pb2.ClientMessage(
+                    open=pb.session_pb2.SessionOpen(
+                        version=pb.common_pb2.ProtocolVersion(major=1, minor=3),
+                        frontend_label="default-caps-check",
+                    )
+                )
+            )
+            resp_iter = sess_stub.Stream(iter(req_q.get, None), timeout=10.0)
+            try:
+                acc = next(resp_iter)
+                assert acc.WhichOneof("payload") == "accepted"
+                assert (
+                    acc.accepted.capabilities.model.vocab_size,
+                    acc.accepted.capabilities.model.max_seq_len,
+                ) == (128256, 8192)
+                assert (
+                    acc.accepted.limits.session_soft_unconsumed_bytes,
+                    acc.accepted.limits.session_hard_unconsumed_bytes,
+                ) == (16 * 1024 * 1024, 64 * 1024 * 1024)
+
+                batch = pb.session_pb2.SubmitBatch(
+                    requests=[
+                        _proto_req(1, [128000], end_id=128009, max_tokens=1),
+                        _proto_req(2, [10] * 4096, end_id=128009, max_tokens=1),
+                        _proto_req(3, [128256], end_id=128009, max_tokens=1),
+                        _proto_req(4, [10] * 8192, end_id=128009, max_tokens=1),
+                    ]
+                )
+                req_q.put(pb.session_pb2.ClientMessage(submit_batch=batch))
+                ack_pb: pb.common_pb2.SubmitAck | None = None
+                while ack_pb is None:
+                    srv_msg = next(resp_iter)
+                    kind = srv_msg.WhichOneof("payload")
+                    if kind == "submit_ack":
+                        ack_pb = srv_msg.submit_ack
+                    elif kind == "frame" and srv_msg.frame.acks:
+                        ack_pb = srv_msg.frame.acks[0]
+                rej_by_h = {r.handle: r.error.code for r in ack_pb.rejected}
+                assert rej_by_h == {
+                    3: pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    4: pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+                }
+            finally:
+                req_q.put(None)
+
         proxy = GenerationExecutorGrpcProxy(
             ready_endpoint[0],
-            tokenizer=_SimpleTokenizer(),
+            tokenizer=_SimpleTokenizer(vocab_size=128256),
             is_llm_executor=True,
             ready_timeout=10.0,
             control_timeout=5.0,
@@ -414,15 +588,21 @@ def test_make_direct_leader_runner_and_midstream_cancel(
             start_health_watcher=False,
         )
         try:
+            assert proxy.get_kv_cache_capacity() == {
+                "maxNumBlocks": 256,
+                "tokensPerBlock": 32,
+                "maxNumTokens": 8192,
+            }
             gen = proxy.generate_async([10, 11], SamplingParams(max_tokens=10), streaming=True)
-            # Consume first token then abort mid-stream.
-            first = next(iter(gen))
+            # Consume first token with a protective timeout, then abort mid-stream.
+            first = next(_iter_result_with_timeout(gen, timeout_s=10.0))
             assert len(first.outputs[0].token_ids) >= 1
             gen.abort()
             deadline = time.monotonic() + 5.0
             while not worker._aborted and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert len(worker._aborted) >= 1
+            assert worker.intake_window_calls >= 1
         finally:
             proxy.shutdown()
     finally:
@@ -456,31 +636,14 @@ async def test_gate3_protocol_minor_version_negotiation_and_gating(
         service_module=svc_mod,
     ) as srv:
         async with grpc.aio.insecure_channel(srv.bound_address) as ch:
-            stub = grpc_stubs.SessionServiceStub(ch)
-            stream = stub.Stream()
-            await stream.write(
-                pb.session_pb2.ClientMessage(
-                    open=pb.session_pb2.SessionOpen(
-                        version=pb.common_pb2.ProtocolVersion(major=1, minor=client_minor),
-                        frontend_label=f"gate3-v1.{client_minor}",
-                    )
-                )
+            stream, accepted = await _open_async_stream(
+                grpc_stubs.SessionServiceStub(ch), f"gate3-v1.{client_minor}", minor=client_minor
             )
-            acc = await asyncio.wait_for(stream.read(), timeout=5.0)
-            assert acc.WhichOneof("payload") == "accepted"
-            assert acc.accepted.version.major == 1
-            assert acc.accepted.version.minor == client_minor
-            mm_names = [s.path for s in acc.accepted.capabilities.mm.model_input_names]
+            assert (accepted.version.major, accepted.version.minor) == (1, client_minor)
+            mm_names = [s.path for s in accepted.capabilities.mm.model_input_names]
             assert mm_names == (["tensor_v1", "ext_v13"] if client_minor >= 3 else ["tensor_v1"])
 
-            # Submit a v1.3-only field (accepts_external_tensor_results): accepted only on minor=3.
-            req = pb.request_pb2.Request(
-                handle=1,
-                prompt_tokens=[10, 11],
-                streaming=True,
-                stop=pb.request_pb2.StopParams(end_id=2, max_tokens=2),
-                accepts_external_tensor_results=True,
-            )
+            req = _proto_req(1, [10, 11], streaming=True, accepts_external_tensor_results=True)
             await stream.write(
                 pb.session_pb2.ClientMessage(
                     submit_batch=pb.session_pb2.SubmitBatch(requests=[req])
@@ -500,25 +663,20 @@ async def test_gate3_protocol_minor_version_negotiation_and_gating(
                     kind = cur.WhichOneof("payload")
                     if kind == "submit_ack":
                         assert len(cur.submit_ack.rejected) == 0
-                    elif kind == "frame":
-                        if cur.frame.n_rows > 0:
-                            from tensorrt_llm.contracts.engine.v1 import wire_codec
-
-                            for row in wire_codec.decode_frame(cur.frame):
-                                if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
-                                    got_done = True
+                    elif kind == "frame" and cur.frame.n_rows > 0:
+                        got_done = any(
+                            row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                            for row in wire_codec.decode_frame(cur.frame)
+                        )
                     if not got_done:
                         cur = await asyncio.wait_for(stream.read(), timeout=5.0)
                 assert got_done
             await stream.done_writing()
 
 
-def test_out_of_topk_logprobs_rank_parity_and_crash_sets_dead(
-    native_mods: tuple[ModuleType, ModuleType],
-) -> None:
-    """Verify out-of-top-k sampled token rank sorting and worker crash DEAD transition."""
+def test_out_of_topk_logprobs_rank_parity() -> None:
+    """Verify out-of-top-k sampled token rank sorting matches PyTorch sampler ordering."""
     from tensorrt_llm.executor.grpc.direct_runtime import _extract_row_logprobs
-    from tensorrt_llm.executor.utils import ErrorResponse
 
     class _Lp:
         def __init__(self, logprob: float, rank: int) -> None:
@@ -540,7 +698,15 @@ def test_out_of_topk_logprobs_rank_parity_and_crash_sets_dead(
     assert lp_ids == [11, 12]
     assert lp_vals == [-0.2, -0.8]
 
-    # Worker crash ErrorResponse must transition DirectGrpcEngineServer to DEAD (idempotently).
+
+@pytest.mark.parametrize("trigger", ["error_response", "execution_error", "worker_fatal_error"])
+def test_engine_fatal_error_transitions_server_to_dead(
+    native_mods: tuple[ModuleType, ModuleType],
+    trigger: str,
+) -> None:
+    """Fatal engine errors must transition an idle server to DEAD even with no requests in flight."""
+    from tensorrt_llm.executor.utils import ErrorResponse
+
     ring_mod, svc_mod = native_mods
     worker = _FakeDirectWorker(step_delay_s=0.001)
     with DirectGrpcEngineServer(
@@ -551,11 +717,361 @@ def test_out_of_topk_logprobs_rank_parity_and_crash_sets_dead(
         service_module=svc_mod,
     ) as srv:
         assert srv.native_server.health_state == svc_mod.ServerHealthState.SERVING
-        assert worker.result_queue is not None
-        worker.result_queue.put(
-            ErrorResponse(client_id=0, error_msg="CUDA OOM crash", request_id=0)
-        )
-        worker.result_queue.put(
-            ErrorResponse(client_id=1, error_msg="CUDA OOM crash", request_id=1)
-        )
+        if trigger == "error_response":
+            assert worker.result_queue is not None
+            worker.result_queue.put(
+                ErrorResponse(client_id=0, error_msg="CUDA OOM crash", request_id=0)
+            )
+            worker.result_queue.put(
+                ErrorResponse(client_id=1, error_msg="CUDA OOM crash", request_id=1)
+            )
+        elif trigger == "execution_error":
+            setattr(worker.engine, "execution_error", RuntimeError("error budget exhausted"))
+        else:
+            worker._fatal_error = "immediate fatal engine error"
+
+        deadline = time.monotonic() + 5.0
+        while (
+            srv.native_server.health_state != svc_mod.ServerHealthState.DEAD
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
         assert srv.native_server.health_state == svc_mod.ServerHealthState.DEAD
+
+
+@pytest.mark.asyncio
+async def test_negative_cancel_reason_normalizes_and_session_recovers(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """CancelBatch(reason=-1) yields CANCELLED(CLIENT_DISCONNECTED) and keeps the session healthy."""
+    ring_mod, svc_mod = native_mods
+    hold_ev = threading.Event()
+    worker = _FakeDirectWorker(step_delay_s=0.002, hold_by_first_token={99: hold_ev})
+    with DirectGrpcEngineServer(
+        worker,
+        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        capabilities=build_default_capabilities(model_name="neg-cancel-test", vocab_size=128),
+        ring_module=ring_mod,
+        service_module=svc_mod,
+    ) as srv:
+        try:
+            async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+                stream, _ = await _open_async_stream(
+                    grpc_stubs.SessionServiceStub(ch), "neg-cancel"
+                )
+                await stream.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[_proto_req(1, [99, 10], streaming=True, max_tokens=4)]
+                        )
+                    )
+                )
+                await stream.write(
+                    pb.session_pb2.ClientMessage(
+                        cancel_batch=pb.session_pb2.CancelBatch(
+                            cancels=[pb.session_pb2.CancelItem(handle=1, reason=-1)]
+                        )
+                    )
+                )
+                h1_done = await _read_done_row(stream, 1)
+                assert h1_done.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+                h1_extra = h1_done.parsed_extra()
+                assert h1_extra is not None
+                assert (
+                    h1_extra.final_info.cancel_reason
+                    == pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                )
+
+                await stream.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[_proto_req(2, [10, 11])])
+                    )
+                )
+                h2_done = await _read_done_row(stream, 2)
+                assert h2_done.finish == pb.common_pb2.FINISH_REASON_END_ID
+                assert srv.native_server.health_state == svc_mod.ServerHealthState.SERVING
+                await stream.done_writing()
+        finally:
+            hold_ev.set()
+
+
+@pytest.mark.asyncio
+async def test_graceful_stop_drains_released_and_cancels_held_request(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """DirectGrpcEngineServer.stop drains released work and cancels held work before DRAINING notice."""
+    ring_mod, svc_mod = native_mods
+    ev_release, ev_held = threading.Event(), threading.Event()
+    started_1, started_2 = threading.Event(), threading.Event()
+    worker = _FakeDirectWorker(
+        step_delay_s=0.002,
+        hold_by_first_token={91: ev_release, 92: ev_held},
+        started_by_first_token={91: started_1, 92: started_2},
+    )
+    srv = DirectGrpcEngineServer(
+        worker,
+        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        capabilities=build_default_capabilities(model_name="graceful-stop-test", vocab_size=128),
+        ring_module=ring_mod,
+        service_module=svc_mod,
+    )
+    srv.start()
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            stream, _ = await _open_async_stream(grpc_stubs.SessionServiceStub(ch), "graceful-stop")
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(
+                        requests=[_proto_req(1, [91, 1]), _proto_req(2, [92, 2])]
+                    )
+                )
+            )
+            ack = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert ack.WhichOneof("payload") == "submit_ack" and not ack.submit_ack.rejected
+            assert await asyncio.to_thread(started_1.wait, 5.0)
+            assert await asyncio.to_thread(started_2.wait, 5.0)
+
+            srv.enter_draining("planned shutdown")
+            drain_notice = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert drain_notice.WhichOneof("payload") == "notice"
+            assert drain_notice.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING
+
+            stop_task = asyncio.create_task(asyncio.to_thread(srv.stop, grace_ms=800))
+            ev_release.set()
+
+            done_rows: dict[int, tuple[int, wire_codec.FrameRow]] = {}
+            closing_notices: list[tuple[int, int, str]] = []
+            seq_idx = 0
+            terminal_err: grpc.aio.AioRpcError | None = None
+            try:
+                while True:
+                    msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                    if msg is grpc.aio.EOF:
+                        break
+                    kind = msg.WhichOneof("payload")
+                    if kind == "frame" and msg.frame.n_rows > 0:
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                seq_idx += 1
+                                done_rows[row.handle] = (seq_idx, row)
+                    elif kind == "notice":
+                        seq_idx += 1
+                        closing_notices.append((seq_idx, int(msg.notice.kind), msg.notice.message))
+            except grpc.aio.AioRpcError as exc:
+                terminal_err = exc
+            await asyncio.wait_for(stop_task, timeout=10.0)
+
+            assert terminal_err is not None
+            assert terminal_err.code() == grpc.StatusCode.UNAVAILABLE
+            assert set(done_rows) == {1, 2}
+            h1_order, h1_row = done_rows[1]
+            h2_order, h2_row = done_rows[2]
+            assert h1_row.finish == pb.common_pb2.FINISH_REASON_END_ID
+            assert h2_row.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+            h2_extra = h2_row.parsed_extra()
+            assert h2_extra is not None
+            assert h2_extra.final_info.cancel_reason == pb.common_pb2.CANCEL_REASON_SHUTDOWN
+            assert closing_notices
+            notice_order, notice_kind, notice_msg = closing_notices[-1]
+            assert notice_kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING and notice_msg
+            assert notice_order > h1_order and notice_order > h2_order
+    finally:
+        ev_release.set()
+        ev_held.set()
+        srv.stop(grace_ms=500)
+
+
+@pytest.mark.parametrize("trigger", ["execution_error", "worker_fatal_error"])
+@pytest.mark.asyncio
+async def test_fatal_engine_error_with_live_request_fails_and_marks_dead(
+    native_mods: tuple[ModuleType, ModuleType],
+    trigger: str,
+) -> None:
+    """Fatal engine errors must fail active requests with ENGINE_DEAD and transition to DEAD."""
+    ring_mod, svc_mod = native_mods
+    hold_ev, started_ev = threading.Event(), threading.Event()
+    worker = _FakeDirectWorker(
+        step_delay_s=0.002,
+        hold_by_first_token={88: hold_ev},
+        started_by_first_token={88: started_ev},
+    )
+    with DirectGrpcEngineServer(
+        worker,
+        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        capabilities=build_default_capabilities(model_name="live-dead-test", vocab_size=128),
+        ring_module=ring_mod,
+        service_module=svc_mod,
+    ) as srv:
+        try:
+            async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+                stream, _ = await _open_async_stream(
+                    grpc_stubs.SessionServiceStub(ch), f"live-dead-{trigger}"
+                )
+                await stream.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[_proto_req(1, [88, 1], streaming=True, max_tokens=4)]
+                        )
+                    )
+                )
+                ack = await asyncio.wait_for(stream.read(), timeout=5.0)
+                assert ack.WhichOneof("payload") == "submit_ack" and not ack.submit_ack.rejected
+                assert await asyncio.to_thread(started_ev.wait, 5.0)
+
+                if trigger == "execution_error":
+                    setattr(worker.engine, "execution_error", RuntimeError("sync execution crash"))
+                else:
+                    worker._fatal_error = "sync worker fatal crash"
+
+                done_row = await _read_done_row(stream, 1)
+                assert done_row.finish == pb.common_pb2.FINISH_REASON_ERROR
+                extra = done_row.parsed_extra()
+                assert extra is not None
+                assert extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+                assert extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+
+                deadline = time.monotonic() + 5.0
+                while (
+                    srv.native_server.health_state != svc_mod.ServerHealthState.DEAD
+                    and time.monotonic() < deadline
+                ):
+                    await asyncio.sleep(0.01)
+                assert srv.native_server.health_state == svc_mod.ServerHealthState.DEAD
+        finally:
+            hold_ev.set()
+
+
+def test_explicit_default_capabilities_inherits_worker_beam_width(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Explicit build_default_capabilities() must not clamp a worker with max_beam_width > 1."""
+    ring_mod, svc_mod = native_mods
+    worker = _FakeDirectWorker()
+    worker.llm_args = SimpleNamespace(max_num_tokens=4096, max_batch_size=16, max_beam_width=4)
+    worker.engine._num_embeddings = 32000
+    with DirectGrpcEngineServer(
+        worker,
+        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        capabilities=build_default_capabilities(model_name="beam-model"),
+        ring_module=ring_mod,
+        service_module=svc_mod,
+    ) as srv:
+        with grpc.insecure_channel(srv.bound_address) as ch:
+            caps = (
+                grpc_stubs.ControlServiceStub(ch)
+                .GetInfo(pb.control_pb2.GetInfoRequest(), timeout=5.0)
+                .capabilities
+            )
+        assert caps.beam.max_beam_width == 4
+        assert caps.beam.beam_width.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
+        assert list(caps.beam.beam_width.values) == [4]
+
+
+def test_metrics_refresh_not_starved_under_continuous_drain(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DirectRuntime.run must refresh metrics even when drain_once continuously returns > 0."""
+    from tensorrt_llm.executor.grpc.direct_runtime import DirectRuntime, DirectRuntimeConfig
+
+    ring_mod, svc_mod = native_mods
+    worker = _FakeDirectWorker()
+    native_cfg = svc_mod.DirectServerConfig()
+    native_cfg.bind_address = "127.0.0.1:0"
+    native = svc_mod.DirectGrpcServer(native_cfg)
+    native.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
+    native.start()
+    rt = DirectRuntime(
+        worker,
+        native,
+        ring_mod,
+        svc_mod,
+        config=DirectRuntimeConfig(metrics_refresh_interval_s=0.01, poll_interval_s=0.05),
+    )
+    publishes = 0
+    orig_publish = rt.publish_metrics_once
+
+    def _counting_publish() -> None:
+        nonlocal publishes
+        publishes += 1
+        orig_publish()
+        if publishes >= 4:
+            rt.request_stop()
+
+    monkeypatch.setattr(rt, "publish_metrics_once", _counting_publish)
+    monkeypatch.setattr(rt, "drain_once", lambda: 1)
+    try:
+        asyncio.run(asyncio.wait_for(rt.run(), timeout=3.0))
+        assert publishes >= 4
+    finally:
+        native.stop(200)
+
+
+def test_chunked_try_push_batch_and_closed_outbox_semantics(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Multi-chunk try_push_batch serializes against concurrent terminal pushes and respects CLOSED."""
+    from tensorrt_llm.executor.grpc.direct_adapter import DirectResponseItem
+    from tensorrt_llm.executor.grpc.direct_runtime import DirectSessionSink, _NativeServerProto
+
+    ring_mod, _svc_mod = native_mods
+    outbox = ring_mod.SessionOutbox(4, 1 << 16, 1 << 20)
+    assert outbox.capacity == 4
+    drain_lock = threading.Lock()
+    drained_rows: list[tuple[int, int, int]] = []
+    slow_closes: list[tuple[int, str]] = []
+    interleave_started = threading.Event()
+    interleave_done = threading.Event()
+    interleave_thread: list[threading.Thread] = []
+
+    class _FakeNative:
+        def notify_session_egress(self, sid: int) -> None:
+            with drain_lock:
+                for row in outbox.drain_egress(16):
+                    drained_rows.append((int(row.handle), int(row.step_seq), int(row.row_flags)))
+                    outbox.ack_bytes(int(row.accounted_bytes))
+                should_spawn = not interleave_thread
+                if should_spawn:
+                    t = threading.Thread(target=_interleave_error)
+                    interleave_thread.append(t)
+                    t.start()
+            if should_spawn:
+                interleave_started.wait(2.0)
+                time.sleep(0.01)
+
+        def close_session_slow_consumer(self, sid: int, reason: str) -> None:
+            slow_closes.append((sid, reason))
+
+    sink = DirectSessionSink(1, outbox, ring_mod, cast(_NativeServerProto, _FakeNative()))
+
+    def _interleave_error() -> None:
+        interleave_started.set()
+        sink.push_direct_error(1, int(pb.common_pb2.ERROR_CODE_INTERNAL), "late error")
+        interleave_done.set()
+
+    items = [
+        DirectResponseItem(
+            stream_id="session-1",
+            handle=h,
+            client_id=h,
+            is_final=False,
+            token_ids=((h,),),
+            finish_reasons=(tllm.FinishReason.NOT_FINISHED,),
+        )
+        for h in range(1, 6)
+    ]
+    assert sink.try_push_batch(items) is True
+    assert interleave_done.wait(3.0)
+    for t in interleave_thread:
+        t.join(3.0)
+
+    # All 5 rows from try_push_batch must land first with the same step_seq before the error row.
+    assert [r[0] for r in drained_rows[:5]] == [1, 2, 3, 4, 5]
+    assert len({r[1] for r in drained_rows[:5]}) == 1
+    assert drained_rows[5][0] == 1 and (drained_rows[5][2] & ring_mod.ROW_FLAG_REQUEST_DONE) != 0
+
+    # PushStatus.CLOSED must not invoke close_session_slow_consumer.
+    outbox.close()
+    assert sink.try_push_batch(items[:1]) is False
+    sink.on_backpressure_disconnect("outbox closed")
+    assert slow_closes == []

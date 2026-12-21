@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import importlib
 from types import ModuleType
 
 import pytest
@@ -13,27 +12,6 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.executor.grpc.server import build_default_capabilities
 
 pytestmark = pytest.mark.cpu_only
-
-
-@pytest.fixture(scope="module")
-def svc_mod() -> ModuleType:
-    for name in (
-        "tensorrt_llm.bindings.internal._direct_engine_service",
-        "direct_engine_service_standalone",
-    ):
-        try:
-            return importlib.import_module(name)
-        except ModuleNotFoundError as exc:
-            if exc.name not in (
-                "tensorrt_llm",
-                "tensorrt_llm.bindings",
-                "tensorrt_llm.bindings.internal",
-                "tensorrt_llm.bindings.internal._direct_engine_service",
-                "direct_engine_service_standalone",
-            ):
-                raise
-    pytest.skip("neither _direct_engine_service nor direct_engine_service_standalone imports")
-    raise AssertionError("unreachable")
 
 
 def _basic_request(handle: int = 1, tokens: list[int] | None = None) -> pb.request_pb2.Request:
@@ -201,6 +179,8 @@ def test_admission_rejection_for_draining_dead_and_inflight_cap(svc_mod: ModuleT
     )
     ack_dead = pb.common_pb2.SubmitAck.FromString(ack_dead_bytes)
     assert acc_dead == []
+    assert len(ack_dead.rejected) == 2
+    assert [r.handle for r in ack_dead.rejected] == [1, 2]
     assert all(r.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD for r in ack_dead.rejected)
 
     acc_cap, ack_cap_bytes = validator.validate_submit_batch_detailed(
@@ -240,3 +220,49 @@ def test_default_logprob_rank_mm_none_payload_and_error_truncation(svc_mod: Modu
     assert by_h[11].field == "mm.mode"
     assert by_h[12].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
     assert len(by_h[12].message) < 160
+
+
+def test_stop_end_id_and_pad_id_negative_one_accepted_and_below_rejected(
+    svc_mod: ModuleType,
+) -> None:
+    """Verify stop.end_id=-1 and stop.pad_id=-1 are accepted while -2 is rejected."""
+    caps = build_default_capabilities(vocab_size=128)
+    validator = svc_mod.ProtocolValidator(caps.SerializeToString())
+
+    req_no_eos = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[10, 20],
+        streaming=True,
+        stop=pb.request_pb2.StopParams(end_id=-1, pad_id=-1),
+    )
+    req_bad_end = pb.request_pb2.Request(
+        handle=2,
+        prompt_tokens=[10, 20],
+        streaming=True,
+        stop=pb.request_pb2.StopParams(end_id=-2, pad_id=0),
+    )
+    req_bad_pad = pb.request_pb2.Request(
+        handle=3,
+        prompt_tokens=[10, 20],
+        streaming=True,
+        stop=pb.request_pb2.StopParams(end_id=2, pad_id=-2),
+    )
+    req_valid_edge = pb.request_pb2.Request(
+        handle=4,
+        prompt_tokens=[10, 20],
+        streaming=True,
+        stop=pb.request_pb2.StopParams(end_id=127, pad_id=-1),
+    )
+    batch = pb.session_pb2.SubmitBatch(
+        requests=[req_no_eos, req_bad_end, req_bad_pad, req_valid_edge]
+    )
+    accepted, ack_bytes = validator.validate_submit_batch_detailed(batch.SerializeToString())
+    ack = pb.common_pb2.SubmitAck.FromString(ack_bytes)
+    assert accepted == [0, 3]
+    assert len(ack.rejected) == 2
+    by_h = {r.handle: r.error for r in ack.rejected}
+    assert set(by_h) == {2, 3}
+    assert by_h[2].code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert by_h[2].field == "stop.end_id"
+    assert by_h[3].code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert by_h[3].field == "stop.pad_id"

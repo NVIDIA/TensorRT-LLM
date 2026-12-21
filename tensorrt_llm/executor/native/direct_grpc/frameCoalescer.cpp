@@ -43,6 +43,7 @@ constexpr uint32_t kFrameAcksField = 50U;
 constexpr uint32_t kServerMessageFrameField = 2U;
 constexpr uint32_t kServerMessageSubmitAckField = 3U;
 constexpr uint64_t kFrameHeaderOverheadBytes = 128U;
+constexpr uint64_t kPerRowBaseWireBytes = 48U;
 
 void appendVarint(std::string& out, uint64_t value)
 {
@@ -73,19 +74,60 @@ std::string packColumn(std::vector<T> const& values)
     return out;
 }
 
-uint64_t estimateRowWireBytes(EgressRow const& row) noexcept
+struct RowWireTraits
 {
-    uint64_t const tokBytes = static_cast<uint64_t>(row.frame.numTokens) * sizeof(int32_t);
-    uint64_t est = 48U + tokBytes + row.rowExtra.size();
-    if (row.sidecar != nullptr)
+    uint64_t fixedBytes = 0U;
+    uint64_t numTokens = 0U;
+    bool hasLogprobs = false;
+    bool hasLpRank = false;
+    bool hasLpTopk = false;
+    bool hasCumLogprob = false;
+};
+
+RowWireTraits inspectRowWireTraits(EgressRow const& row) noexcept
+{
+    uint64_t const numTokens = static_cast<uint64_t>(row.frame.numTokens);
+    bool const hasLogprobs = (row.sidecar != nullptr) && ((row.frame.rowFlags & kRowFlagHasLogprobs) != 0U)
+        && !row.sidecar->lpSampled.empty();
+    bool const hasLpRank = hasLogprobs && !row.sidecar->lpRank.empty();
+    bool const hasLpTopk = hasLogprobs && !row.sidecar->lpTopkIds.empty();
+    bool const hasCumLogprob = (row.sidecar != nullptr) && ((row.frame.rowFlags & kRowFlagHasCumLogprob) != 0U);
+
+    uint64_t fixedBytes = kPerRowBaseWireBytes + numTokens * sizeof(int32_t) + row.rowExtra.size();
+    if (hasLpTopk)
     {
-        est += row.sidecar->lpSampled.size() * sizeof(float);
-        est += row.sidecar->lpRank.size() * sizeof(uint32_t);
-        est += row.sidecar->lpTopkOffsets.size() * sizeof(uint32_t);
-        est += row.sidecar->lpTopkIds.size() * sizeof(int32_t);
-        est += row.sidecar->lpTopkLogprobs.size() * sizeof(float);
+        fixedBytes += static_cast<uint64_t>(row.sidecar->lpTopkIds.size()) * sizeof(int32_t);
+        fixedBytes += static_cast<uint64_t>(row.sidecar->lpTopkLogprobs.size()) * sizeof(float);
     }
-    return est;
+    return RowWireTraits{.fixedBytes = fixedBytes,
+        .numTokens = numTokens,
+        .hasLogprobs = hasLogprobs,
+        .hasLpRank = hasLpRank,
+        .hasLpTopk = hasLpTopk,
+        .hasCumLogprob = hasCumLogprob};
+}
+
+uint64_t estimateFrameWideLogprobBytes(
+    uint64_t nRows, uint64_t nTokens, bool anyLogprobs, bool anyLpRank, bool anyLpTopk, bool anyCumLp) noexcept
+{
+    uint64_t bytes = 0U;
+    if (anyLogprobs && nTokens > 0U)
+    {
+        bytes += nTokens * sizeof(float);
+        if (anyLpRank)
+        {
+            bytes += nTokens * sizeof(uint32_t);
+        }
+        if (anyLpTopk)
+        {
+            bytes += (nTokens + 1U) * sizeof(uint32_t);
+        }
+    }
+    if (anyCumLp)
+    {
+        bytes += nRows * sizeof(double);
+    }
+    return bytes;
 }
 
 std::string serializeColumnarFrame(uint64_t frameSeq, uint64_t iterFirst, uint64_t iterLast, uint64_t emitTimeNs,
@@ -466,6 +508,24 @@ bool FrameCoalescer::isStalled(SessionOutbox const& outbox, std::chrono::steady_
     return elapsedMs >= static_cast<int64_t>(mConfig.stallTimeoutMs);
 }
 
+size_t FrameCoalescer::drainOutboxRows(SessionOutbox& outbox)
+{
+    std::vector<EgressRow> drained;
+    size_t const count = outbox.drainFrames(drained, std::numeric_limits<size_t>::max());
+    for (EgressRow& row : drained)
+    {
+        mBufferedRows.push_back(std::move(row));
+    }
+    return count;
+}
+
+void FrameCoalescer::drainOutboxIntoBuffer(SessionOutbox& outbox)
+{
+    (void) drainOutboxRows(outbox);
+    trackStallAnchor(
+        mEmittedFrameSeq > mConsumedFrameSeq && isBacklogged(outbox.stats()), std::chrono::steady_clock::now());
+}
+
 CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::chrono::steady_clock::time_point now)
 {
     CoalescedMessage result{};
@@ -483,6 +543,8 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
         return result;
     }
 
+    (void) drainOutboxRows(outbox);
+
     auto popFrontAck = [&]() -> std::string
     {
         std::string ackBytes = std::move(mPendingAcks.front());
@@ -499,6 +561,7 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
         result.isFrame = false;
         result.wireBytes.reserve(ackBytes.size() + 16U);
         appendLengthDelimited(result.wireBytes, kServerMessageSubmitAckField, ackBytes);
+        trackStallAnchor(mEmittedFrameSeq > mConsumedFrameSeq && isBacklogged(outbox.stats()), now);
         return result;
     };
 
@@ -513,36 +576,26 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
         return emitStandaloneAck();
     }
 
-    auto refillBuffered = [&]() -> bool
-    {
-        if (!mBufferedRows.empty())
-        {
-            return true;
-        }
-        size_t const want = std::max<size_t>(1U, mConfig.maxRowsPerFrame);
-        std::vector<EgressRow> drained;
-        if (outbox.drainFrames(drained, want) == 0U)
-        {
-            return false;
-        }
-        for (EgressRow& row : drained)
-        {
-            mBufferedRows.push_back(std::move(row));
-        }
-        return true;
-    };
-
     std::vector<EgressRow> batchRows;
     batchRows.reserve(mConfig.maxRowsPerFrame);
     // Reserve space for ALL queued acks up front so every pending SubmitAck piggybacks on
     // this Frame without overflowing maxFrameBytes or allowing rows to overtake their ack.
-    uint64_t estBytes = kFrameHeaderOverheadBytes + mPendingAckBytes;
+    uint64_t baseEstBytes = kFrameHeaderOverheadBytes + mPendingAckBytes;
+    uint64_t batchTokens = 0U;
+    bool batchAnyLogprobs = false;
+    bool batchAnyLpRank = false;
+    bool batchAnyLpTopk = false;
+    bool batchAnyCumLp = false;
     uint64_t totalAccounted = 0U;
     uint64_t iterFirst = std::numeric_limits<uint64_t>::max();
     uint64_t iterLast = 0U;
 
-    while (batchRows.size() < mConfig.maxRowsPerFrame && refillBuffered())
+    while (batchRows.size() < mConfig.maxRowsPerFrame)
     {
+        if (mBufferedRows.empty() && drainOutboxRows(outbox) == 0U)
+        {
+            break;
+        }
         EgressRow const& next = mBufferedRows.front();
         if (mDoneHandles.find(next.frame.handle) != mDoneHandles.end()
             || isSeqFinalized(next.frame.handle, next.frame.seq))
@@ -553,8 +606,18 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
             (void) outbox.ackBytes(dropBytes);
             continue;
         }
-        uint64_t const nextEst = estimateRowWireBytes(next);
-        if (estBytes + nextEst > mConfig.maxFrameBytes)
+        RowWireTraits const traits = inspectRowWireTraits(next);
+        uint64_t const nextBaseBytes = baseEstBytes + traits.fixedBytes;
+        uint64_t const nextRows = static_cast<uint64_t>(batchRows.size()) + 1U;
+        uint64_t const nextTokens = batchTokens + traits.numTokens;
+        bool const nextAnyLogprobs = batchAnyLogprobs || traits.hasLogprobs;
+        bool const nextAnyLpRank = batchAnyLpRank || traits.hasLpRank;
+        bool const nextAnyLpTopk = batchAnyLpTopk || traits.hasLpTopk;
+        bool const nextAnyCumLp = batchAnyCumLp || traits.hasCumLogprob;
+        uint64_t const nextTotalEst = nextBaseBytes
+            + estimateFrameWideLogprobBytes(
+                nextRows, nextTokens, nextAnyLogprobs, nextAnyLpRank, nextAnyLpTopk, nextAnyCumLp);
+        if (nextTotalEst > mConfig.maxFrameBytes)
         {
             if (!batchRows.empty() || !mPendingAcks.empty())
             {
@@ -576,7 +639,12 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
         uint64_t const step64 = expandStepSeq(row.frame.stepSeq);
         iterFirst = std::min(iterFirst, step64);
         iterLast = std::max(iterLast, step64);
-        estBytes += nextEst;
+        baseEstBytes = nextBaseBytes;
+        batchTokens = nextTokens;
+        batchAnyLogprobs = nextAnyLogprobs;
+        batchAnyLpRank = nextAnyLpRank;
+        batchAnyLpTopk = nextAnyLpTopk;
+        batchAnyCumLp = nextAnyCumLp;
         totalAccounted += row.accountedBytes;
         batchRows.push_back(std::move(row));
     }
@@ -585,9 +653,7 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
     {
         if (mPendingAcks.empty())
         {
-            bool const active = (mEmittedFrameSeq > mConsumedFrameSeq)
-                && (outbox.stats().pendingCount > 0U || mUnackedWireBytes > mConfig.mergeUnconsumedBytes);
-            trackStallAnchor(active, now);
+            trackStallAnchor(mEmittedFrameSeq > mConsumedFrameSeq && isBacklogged(outbox.stats()), now);
             return result;
         }
         return emitStandaloneAck();

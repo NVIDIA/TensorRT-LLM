@@ -33,6 +33,7 @@ from ...contracts.engine.v1.bindings import (
 from ...logger import logger
 from ...version import __version__
 from ..utils import RequestError
+from ..worker_metrics import read_kv_capacity_proto, read_load_info_proto
 from .control_stats import iteration_stats_from_native, kv_event_from_native
 from .transport import (
     ChannelTag,
@@ -677,17 +678,7 @@ class ZmqControlServer:
         return self._admin(request)
 
     def _get_capacity(self) -> control_pb2.KvCapacityResponse:
-        row = self._worker.get_kv_cache_capacity()
-        blocks = _number(row, "maxNumBlocks", "max_num_blocks", "max_blocks")
-        tokens_per_block = _number(row, "tokensPerBlock", "tokens_per_block")
-        return control_pb2.KvCapacityResponse(
-            max_blocks=blocks,
-            tokens_per_block=tokens_per_block,
-            max_tokens=_number(row, "maxNumTokens", "max_num_tokens", "max_tokens")
-            or blocks * tokens_per_block,
-            host_blocks=_number(row, "hostBlocks", "host_blocks", "hostNumBlocks"),
-            kv_events_enabled=bool(row.get("kvEventsEnabled", row.get("kv_events_enabled", False))),
-        )
+        return read_kv_capacity_proto(self._worker)
 
     def _get_info(self) -> control_pb2.GetInfoResponse:
         worker = self._worker
@@ -786,55 +777,7 @@ class ZmqControlServer:
         return response
 
     def _get_load(self) -> control_pb2.LoadInfo:
-        worker = self._worker
-        row = worker.get_kv_cache_load()
-        if not row:
-            return control_pb2.LoadInfo()
-        ranks = row.get("ranks", row.get("per_dp_rank", ()))
-        engine = worker.engine
-        waiting = getattr(engine, "waiting_queue", None)
-        intake = getattr(engine, "executor_request_queue", None)
-        pending = (len(waiting) if waiting is not None else 0) + (
-            intake.get_request_queue_size() if intake is not None else 0
-        )
-        running = sum(_number(rank, "runningRequests", "running_requests") for rank in ranks)
-        if (
-            running == 0
-            and "running_requests" not in row
-            and not getattr(engine, "enable_attention_dp", False)
-        ):
-            active = getattr(engine, "active_requests", None)
-            if active is not None:
-                running = len(active)
-        used = _number(row, "usedKvBlocks", "kv_blocks_used")
-        total = _number(row, "totalKvBlocks", "kv_blocks_total")
-        response = control_pb2.LoadInfo(
-            kv_blocks_used=used,
-            kv_blocks_total=total,
-            kv_blocks_free=max(0, total - used),
-            inflight_handles=row.get("inflight_handles", len(worker._client_id_to_request_id)),
-            running_requests=row.get("running_requests", running),
-            queued_requests=row.get("queued_requests", row.get("waiting_requests", pending)),
-            running_tokens=_number(row, "runningTokens", "running_tokens"),
-            waiting_tokens=_number(row, "waitingTokens", "waiting_tokens"),
-        )
-        sampled = _number(row, "timestampUnixNanos", "sampled_at_unix_nanos")
-        if sampled:
-            response.sampled_at_unix_nanos = sampled
-        for rank in ranks:
-            dp = response.per_dp_rank.add(
-                dp_rank=_number(rank, "rank", "dp_rank"),
-                running_requests=_number(rank, "runningRequests", "running_requests"),
-                queued_requests=_number(rank, "queuedRequests", "queued_requests"),
-                kv_blocks_used=_number(rank, "usedKvBlocks", "kv_blocks_used"),
-                kv_blocks_total=_number(rank, "totalKvBlocks", "kv_blocks_total"),
-                running_tokens=_number(rank, "runningTokens", "running_tokens"),
-                waiting_tokens=_number(rank, "waitingTokens", "waiting_tokens"),
-            )
-            sampled = _number(rank, "timestampUnixNanos", "sampled_at_unix_nanos")
-            if sampled:
-                dp.sampled_at_unix_nanos = sampled
-        return response
+        return read_load_info_proto(self._worker, fallback_to_engine_counts=False)
 
     def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
         if not latest_batch or self._unread_stats_maxlen is None:
@@ -1039,10 +982,6 @@ class ZmqControlServer:
 
 def _error(code: int, message: str, **fields: str) -> bytes:
     return _ERROR + common_pb2.ErrorInfo(code=code, message=message, **fields).SerializeToString()
-
-
-def _number(row: dict, *names: str) -> int:
-    return next((int(row[name]) for name in names if row.get(name) is not None), 0)
 
 
 def _as_dict(row: object, serializer: Callable[[object], str]) -> dict:

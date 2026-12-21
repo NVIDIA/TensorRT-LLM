@@ -22,8 +22,11 @@
 #include <grpcpp/health_check_service_interface.h>
 
 #include <algorithm>
+#include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,7 +34,9 @@
 
 #if defined(__linux__)
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -56,6 +61,26 @@ constexpr std::string_view kControlGetInfoMethod = "/trtllm.engine.v1.ControlSer
 constexpr std::string_view kControlGetLoadMethod = "/trtllm.engine.v1.ControlService/GetLoad";
 constexpr std::string_view kControlGetKvCapacityMethod = "/trtllm.engine.v1.ControlService/GetKvCapacity";
 
+constexpr std::string_view kUnixAbstractPrefix = "unix-abstract:";
+constexpr std::string_view kUnixDoubleSlashPrefix = "unix://";
+constexpr std::string_view kUnixTripleSlashPrefix = "unix:///";
+constexpr std::string_view kUnixColonPrefix = "unix:";
+
+constexpr size_t kMinRingCapacity = 2U;
+constexpr size_t kMaxRingCapacity = size_t{1U} << 20U;
+constexpr uint32_t kMaxFrontendCancelReason = static_cast<uint32_t>(pbv1::CANCEL_REASON_SHUTDOWN);
+
+// Match frontend HTTP/2 keepalive probes (e.g. 30s pings) while bounding adversarial PING floods.
+constexpr int kKeepaliveMinRecvPingIntervalWithoutDataMs = 5000;
+constexpr int kHttp2MaxPingStrikes = 16;
+// Reserve concurrent HTTP/2 stream headroom above maxSessions for ControlService and health RPCs.
+constexpr uint64_t kControlRpcStreamHeadroom = 64U;
+// Short shutdown grace when tearing down a server whose post-bind UDS permission check failed.
+constexpr auto kStartupAbortShutdownGrace = std::chrono::milliseconds(200);
+// Bounded shutdown grace when DirectGrpcServer is destroyed without an explicit stop() call.
+constexpr uint32_t kDestructorStopGraceMs = 500U;
+constexpr std::string_view kShutdownNoticeMessage = "server shutting down";
+
 uint64_t steadyClockNs() noexcept
 {
     return static_cast<uint64_t>(
@@ -70,11 +95,13 @@ uint64_t unixClockMs() noexcept
             .count());
 }
 
-uint64_t unixClockNs() noexcept
+uint32_t normalizeFrontendCancelReason(int32_t rawReason) noexcept
 {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
-            .count());
+    if (rawReason < 0 || static_cast<uint32_t>(rawReason) > kMaxFrontendCancelReason)
+    {
+        return static_cast<uint32_t>(pbv1::CANCEL_REASON_UNSPECIFIED);
+    }
+    return static_cast<uint32_t>(rawReason);
 }
 
 bool isValidLoopbackIpv4(std::string_view host) noexcept
@@ -118,19 +145,113 @@ bool isValidLoopbackIpv4(std::string_view host) noexcept
 
 std::string extractFilesystemUdsPath(std::string_view endpoint)
 {
-    if (endpoint.starts_with("unix-abstract:"))
+    if (endpoint.starts_with(kUnixAbstractPrefix))
     {
         return {};
     }
-    if (endpoint.starts_with("unix://"))
+    if (endpoint.starts_with(kUnixDoubleSlashPrefix))
     {
-        return std::string(endpoint.substr(7U));
+        return std::string(endpoint.substr(kUnixDoubleSlashPrefix.size()));
     }
-    if (endpoint.starts_with("unix:"))
+    if (endpoint.starts_with(kUnixColonPrefix))
     {
-        return std::string(endpoint.substr(5U));
+        return std::string(endpoint.substr(kUnixColonPrefix.size()));
     }
     return {};
+}
+
+#if defined(__linux__)
+bool isUnixSocketAlive(std::string const& udsPath)
+{
+    struct sockaddr_un addr
+    {
+    };
+
+    if (udsPath.size() >= sizeof(addr.sun_path))
+    {
+        throw std::runtime_error("UDS socket path '" + udsPath + "' exceeds maximum AF_UNIX path length ("
+            + std::to_string(sizeof(addr.sun_path) - 1U) + " bytes)");
+    }
+    int const probeFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (probeFd < 0)
+    {
+        int const err = errno;
+        throw std::runtime_error("Failed to create AF_UNIX probe socket for '" + udsPath + "': " + std::strerror(err));
+    }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, udsPath.c_str(), udsPath.size() + 1U);
+    int const rc = ::connect(probeFd, reinterpret_cast<struct sockaddr const*>(&addr), sizeof(addr));
+    int const err = (rc == 0) ? 0 : errno;
+    (void) ::close(probeFd);
+    if (rc == 0 || err == EINPROGRESS || err == EAGAIN || err == EWOULDBLOCK || err == EISCONN)
+    {
+        return true;
+    }
+    if (err == ECONNREFUSED || err == ENOENT)
+    {
+        return false;
+    }
+    throw std::runtime_error("Failed to probe existing UDS socket '" + udsPath + "': " + std::strerror(err));
+}
+#endif
+
+DirectServerConfig validateServerConfig(DirectServerConfig config)
+{
+    if (config.bindAddress.empty())
+    {
+        throw std::invalid_argument("bind_address must not be empty");
+    }
+    for (char const c : config.bindAddress)
+    {
+        if (c == ',' || static_cast<unsigned char>(c) <= 0x20U)
+        {
+            throw std::invalid_argument(
+                "bind_address must not contain whitespace or commas: '" + config.bindAddress + "'");
+        }
+    }
+    if (config.bindAddress.starts_with(kUnixDoubleSlashPrefix))
+    {
+        if (!config.bindAddress.starts_with(kUnixTripleSlashPrefix)
+            || config.bindAddress.size() <= kUnixTripleSlashPrefix.size())
+        {
+            throw std::invalid_argument("Invalid UDS bind_address '" + config.bindAddress
+                + "': 'unix://' must be followed by an absolute path; use 'unix:///abs' or 'unix:rel'");
+        }
+    }
+    else if (config.bindAddress == kUnixColonPrefix)
+    {
+        throw std::invalid_argument(
+            "Invalid UDS bind_address 'unix:': path must not be empty; use 'unix:///abs' or 'unix:rel'");
+    }
+    if (!config.allowNonLoopbackTcp && !isLoopbackOrUdsEndpoint(config.bindAddress))
+    {
+        throw std::invalid_argument(
+            "Plaintext grpc++_unsecure endpoint '" + config.bindAddress
+            + "' is restricted to UDS or loopback TCP by default; set allow_non_loopback_tcp=True only on a "
+              "trusted isolated network");
+    }
+    auto requirePow2Cap = [](size_t cap, char const* name)
+    {
+        if (cap < kMinRingCapacity || cap > kMaxRingCapacity || !std::has_single_bit(cap))
+        {
+            throw std::invalid_argument(std::string(name) + " must be a power of two in [2, 1048576]");
+        }
+    };
+    requirePow2Cap(config.ingressRingCapacity, "ingress_ring_capacity");
+    requirePow2Cap(config.egressRingCapacity, "egress_ring_capacity");
+    if (config.sessionSoftUnconsumedBytes == 0U
+        || config.sessionHardUnconsumedBytes <= config.sessionSoftUnconsumedBytes
+        || config.sessionHardUnconsumedBytes <= sizeof(FrameRow))
+    {
+        throw std::invalid_argument(
+            "session watermarks require 0 < session_soft_unconsumed_bytes < session_hard_unconsumed_bytes and "
+            "session_hard_unconsumed_bytes > sizeof(FrameRow)");
+    }
+    if (config.maxFrameBytes == 0U || config.maxRowsPerFrame == 0U || config.maxSubmitBatch == 0U)
+    {
+        throw std::invalid_argument("max_frame_bytes, max_rows_per_frame, and max_submit_batch must all be > 0");
+    }
+    return config;
 }
 
 std::string byteBufferToString(grpc::ByteBuffer const& buf)
@@ -206,17 +327,17 @@ bool isLoopbackOrUdsEndpoint(std::string_view endpoint)
             return false;
         }
     }
-    if (endpoint.starts_with("unix-abstract:"))
+    if (endpoint.starts_with(kUnixAbstractPrefix))
     {
         return false;
     }
-    if (endpoint.starts_with("unix://"))
+    if (endpoint.starts_with(kUnixDoubleSlashPrefix))
     {
-        return endpoint.size() > 7U;
+        return endpoint.starts_with(kUnixTripleSlashPrefix) && endpoint.size() > kUnixTripleSlashPrefix.size();
     }
-    if (endpoint.starts_with("unix:"))
+    if (endpoint.starts_with(kUnixColonPrefix))
     {
-        return endpoint.size() > 5U;
+        return endpoint.size() > kUnixColonPrefix.size();
     }
     std::string_view target = endpoint;
     if (target.starts_with("ipv4:"))
@@ -332,10 +453,15 @@ private:
                 std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
                 detail = mServer.mHealthDetail;
             }
-            auto* item = resp.add_checks();
-            item->set_name("executor_loop");
-            item->set_ok(st == ServerHealthState::kServing || st == ServerHealthState::kDegraded);
-            item->set_message(detail);
+            bool const checkOk = (st == ServerHealthState::kServing || st == ServerHealthState::kDegraded);
+            auto* loopCheck = resp.add_checks();
+            loopCheck->set_name("executor_loop");
+            loopCheck->set_ok(checkOk);
+            loopCheck->set_message(detail);
+            auto* adapterCheck = resp.add_checks();
+            adapterCheck->set_name("adapter");
+            adapterCheck->set_ok(checkOk);
+            adapterCheck->set_message(detail);
             resp.SerializeToString(&respBytes);
             return grpc::Status::OK;
         }
@@ -346,11 +472,13 @@ private:
             {
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid GetInfoRequest");
             }
-            pbv1::GetInfoResponse resp;
+            std::shared_ptr<ProtocolValidator const> validator;
             {
                 std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
-                *resp.mutable_capabilities() = mServer.mValidator.capabilities();
+                validator = mServer.mValidator;
             }
+            pbv1::GetInfoResponse resp;
+            *resp.mutable_capabilities() = validator->capabilities();
             auto* srv = resp.mutable_server();
             srv->mutable_version()->set_major(kDirectProtocolMajor);
             srv->mutable_version()->set_minor(kDirectProtocolMinor);
@@ -367,29 +495,13 @@ private:
             {
                 return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "invalid GetLoadRequest");
             }
-            LoadSnapshot snap{};
+            pbv1::LoadInfo resp;
             {
                 std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
-                snap = mServer.mLoadSnapshot;
+                resp = mServer.mLoadInfo;
             }
-            pbv1::LoadInfo resp;
-            resp.set_running_requests(snap.runningRequests);
-            resp.set_queued_requests(snap.queuedRequests);
-            resp.set_inflight_handles(static_cast<uint32_t>(mServer.mTotalInflight.load(std::memory_order_acquire)));
-            resp.set_kv_blocks_used(snap.kvBlocksUsed);
-            resp.set_kv_blocks_total(snap.kvBlocksTotal);
-            resp.set_kv_blocks_host_used(snap.kvBlocksHostUsed);
-            resp.set_kv_blocks_host_total(snap.kvBlocksHostTotal);
-            resp.set_running_tokens(snap.runningTokens);
-            resp.set_waiting_tokens(snap.waitingTokens);
-            resp.set_prefill_batch_size(snap.prefillBatchSize);
-            resp.set_decode_batch_size(snap.decodeBatchSize);
-            resp.set_dropped_rows(snap.droppedRows);
-            resp.set_sampled_at_unix_nanos(unixClockNs());
-            if (snap.hasKvBlocksFree)
-            {
-                resp.set_kv_blocks_free(snap.kvBlocksFree);
-            }
+            resp.set_inflight_handles(static_cast<uint32_t>(std::min<uint64_t>(
+                mServer.mTotalInflight.load(std::memory_order_acquire), std::numeric_limits<uint32_t>::max())));
             resp.SerializeToString(&respBytes);
             return grpc::Status::OK;
         }
@@ -510,6 +622,10 @@ public:
                 {
                     return;
                 }
+                if (rec->accepted && !rec->finishing && rec->outbox != nullptr)
+                {
+                    rec->coalescer.drainOutboxIntoBuffer(*rec->outbox);
+                }
                 auto scheduleWrite = [&](std::string wire)
                 {
                     payloadToWrite = std::move(wire);
@@ -542,11 +658,14 @@ public:
                         reactorToCall = rec->reactor;
                     }
                 };
-                // Only drain graceful outbox rows BEFORE ENGINE_DEAD is popped from priorityMessages
-                // (session.proto:192).
+                // Drain graceful outbox rows before closing notices (ENGINE_DEAD / shutdown DRAINING) are popped
+                // from priorityMessages (session.proto:13-14, 192).
+                CoalescerStats const coalStats
+                    = (rec->outbox != nullptr) ? rec->coalescer.stats(*rec->outbox) : CoalescerStats{};
                 bool const hasGracefulOutbox = rec->finishing && !rec->forceImmediateClose && rec->accepted
                     && !rec->priorityMessages.empty() && rec->outbox != nullptr
-                    && (rec->outbox->stats().pendingCount > 0U || rec->coalescer.stats(*rec->outbox).bufferedRows > 0U);
+                    && (rec->outbox->stats().pendingCount > 0U || coalStats.bufferedRows > 0U
+                        || coalStats.pendingAcks > 0U);
                 bool const readyToClose = rec->finishing
                     && (rec->forceImmediateClose || (!hasGracefulOutbox && rec->priorityMessages.empty()));
                 if (readyToClose)
@@ -801,7 +920,7 @@ private:
         case pbv1::ClientMessage::kOpen:
             failProtocol(grpc::StatusCode::INVALID_ARGUMENT, "Duplicate SessionOpen on established stream");
             return;
-        case pbv1::ClientMessage::kSubmitBatch: handleSubmitBatch(msg.submit_batch(), rawBytes.size()); return;
+        case pbv1::ClientMessage::kSubmitBatch: handleSubmitBatch(*msg.mutable_submit_batch()); return;
         case pbv1::ClientMessage::kCancelBatch: handleCancelBatch(msg.cancel_batch()); return;
         case pbv1::ClientMessage::kProgress:
         {
@@ -828,11 +947,12 @@ private:
             failProtocol(grpc::StatusCode::UNAVAILABLE, "Server is draining or not serving");
             return;
         }
-        pbv1::Capabilities filteredCaps;
+        std::shared_ptr<ProtocolValidator const> validator;
         {
             std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
-            filteredCaps = mServer.mValidator.filterCapabilitiesForMinor(neg.effectiveMinor);
+            validator = mServer.mValidator;
         }
+        pbv1::Capabilities filteredCaps = validator->filterCapabilitiesForMinor(neg.effectiveMinor);
         pbv1::ServerMessage reply;
         auto* acc = reply.mutable_accepted();
         acc->mutable_version()->set_major(neg.major);
@@ -873,9 +993,9 @@ private:
             .closeReason = {}});
     }
 
-    void handleSubmitBatch(pbv1::SubmitBatch const& batch, size_t wireBytes)
+    void handleSubmitBatch(pbv1::SubmitBatch& batch)
     {
-        if (mServer.mConfig.maxSubmitBytes > 0U && wireBytes > mServer.mConfig.maxSubmitBytes)
+        if (mServer.mConfig.maxSubmitBytes > 0U && batch.ByteSizeLong() > mServer.mConfig.maxSubmitBytes)
         {
             failProtocol(grpc::StatusCode::INVALID_ARGUMENT, "SubmitBatch exceeds SessionLimits.max_submit_bytes");
             return;
@@ -887,10 +1007,10 @@ private:
             return;
         }
 
-        ProtocolValidator validatorCopy;
+        std::shared_ptr<ProtocolValidator const> validator;
         {
             std::lock_guard<std::mutex> lock(mServer.mSnapshotMu);
-            validatorCopy = mServer.mValidator;
+            validator = mServer.mValidator;
         }
 
         bool pushedAny = false;
@@ -924,18 +1044,20 @@ private:
                     .activeHandles = &mRecord->activeHandles,
                     .doneHandles = &mRecord->coalescer.doneHandles()};
 
-                BatchValidationResult valRes = validatorCopy.validateSubmitBatch(batch, ctx);
+                BatchValidationResult valRes = validator->validateSubmitBatch(batch, ctx);
                 uint64_t newlyAccepted = 0U;
                 for (uint32_t const idx : valRes.acceptedIndices)
                 {
-                    pbv1::Request const& req = batch.requests(static_cast<int>(idx));
-                    uint64_t const handle = req.handle();
+                    pbv1::Request* req = batch.mutable_requests(static_cast<int>(idx));
+                    uint64_t const handle = req->handle();
                     auto promptVec = std::make_shared<std::vector<int32_t> const>(
-                        req.prompt_tokens().begin(), req.prompt_tokens().end());
-                    std::string payload;
-                    req.SerializeToString(&payload);
+                        req->prompt_tokens().begin(), req->prompt_tokens().end());
                     uint64_t const maxTokens
-                        = (req.has_stop() && req.stop().has_max_tokens()) ? req.stop().max_tokens() : 0U;
+                        = (req->has_stop() && req->stop().has_max_tokens()) ? req->stop().max_tokens() : 0U;
+                    // Prompt tokens travel zero-copy in promptTokens; omit them from serialized metadata payload.
+                    req->clear_prompt_tokens();
+                    std::string payload;
+                    req->SerializeToString(&payload);
                     IngressItem item{.kind = IngressKind::kSubmit,
                         .sessionId = mRecord->sessionId,
                         .handle = handle,
@@ -984,13 +1106,6 @@ private:
 
     void handleCancelBatch(pbv1::CancelBatch const& cb)
     {
-        uint32_t const maxCancels = std::max<uint32_t>(
-            mServer.mConfig.maxSubmitBatch, std::max<uint32_t>(mServer.mConfig.maxInflightRequests, 256U));
-        if (!cb.all() && static_cast<uint32_t>(cb.cancels().size()) > maxCancels)
-        {
-            failProtocol(grpc::StatusCode::INVALID_ARGUMENT, "CancelBatch exceeds allowed cancel count");
-            return;
-        }
         std::vector<IngressItem> validCancels;
         {
             std::lock_guard<std::mutex> lock(mRecord->mu);
@@ -999,34 +1114,43 @@ private:
                 (void) mRecord->coalescer.onProgress(cb.consumed_frame_seq(), *mRecord->outbox);
             }
             std::string const watermark = std::to_string(mServer.mRingBridge->ingressEnqueuePos());
-            auto enqueueOne = [&](uint64_t h, uint32_t reason)
+            auto enqueueOne = [&](uint64_t h, int32_t rawReason)
             {
                 if (mRecord->cancelledHandles.insert(h).second)
                 {
                     validCancels.push_back(IngressItem{.kind = IngressKind::kCancel,
                         .sessionId = mRecord->sessionId,
                         .handle = h,
-                        .aux = reason,
+                        .aux = normalizeFrontendCancelReason(rawReason),
                         .payload = watermark});
                 }
             };
             if (cb.all())
             {
                 validCancels.reserve(mRecord->activeHandles.size());
-                uint32_t const reason = static_cast<uint32_t>(cb.all_reason());
+                int32_t const reason = static_cast<int32_t>(cb.all_reason());
                 for (uint64_t const h : mRecord->activeHandles)
                 {
                     enqueueOne(h, reason);
                 }
             }
-            else
+            else if (!mRecord->activeHandles.empty())
             {
-                validCancels.reserve(static_cast<size_t>(cb.cancels().size()));
-                for (auto const& c : cb.cancels())
+                size_t const activeCount = mRecord->activeHandles.size();
+                if (mRecord->cancelledHandles.size() < activeCount)
                 {
-                    if (mRecord->activeHandles.find(c.handle()) != mRecord->activeHandles.end())
+                    validCancels.reserve(std::min<size_t>(
+                        static_cast<size_t>(cb.cancels().size()), activeCount - mRecord->cancelledHandles.size()));
+                    for (auto const& c : cb.cancels())
                     {
-                        enqueueOne(c.handle(), static_cast<uint32_t>(c.reason()));
+                        if (mRecord->activeHandles.find(c.handle()) != mRecord->activeHandles.end())
+                        {
+                            enqueueOne(c.handle(), static_cast<int32_t>(c.reason()));
+                            if (mRecord->cancelledHandles.size() >= activeCount)
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1080,17 +1204,11 @@ private:
 };
 
 DirectGrpcServer::DirectGrpcServer(DirectServerConfig config)
-    : mConfig(std::move(config))
+    : mConfig(validateServerConfig(std::move(config)))
     , mRingBridge(std::make_shared<RingBridge>(mConfig.ingressRingCapacity))
     , mGenericService(std::make_unique<GenericServiceImpl>(*this))
+    , mValidator(std::make_shared<ProtocolValidator const>())
 {
-    if (!mConfig.allowNonLoopbackTcp && !isLoopbackOrUdsEndpoint(mConfig.bindAddress))
-    {
-        throw std::invalid_argument(
-            "Plaintext grpc++_unsecure endpoint '" + mConfig.bindAddress
-            + "' is restricted to UDS or loopback TCP by default; set allow_non_loopback_tcp=True only on a "
-              "trusted isolated network");
-    }
 #if defined(__linux__)
     mIngressEventFd = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
 #endif
@@ -1098,7 +1216,7 @@ DirectGrpcServer::DirectGrpcServer(DirectServerConfig config)
 
 DirectGrpcServer::~DirectGrpcServer()
 {
-    stop(500U);
+    stop(kDestructorStopGraceMs);
 #if defined(__linux__)
     if (mIngressEventFd >= 0)
     {
@@ -1122,6 +1240,8 @@ void DirectGrpcServer::start()
 
     std::string const udsPath = extractFilesystemUdsPath(mConfig.bindAddress);
 #if defined(__linux__)
+    static_assert(sizeof(dev_t) <= sizeof(uint64_t) && sizeof(ino_t) <= sizeof(uint64_t),
+        "UDS identity storage requires 64-bit dev_t/ino_t compatibility");
     if (!udsPath.empty())
     {
         struct stat st
@@ -1134,9 +1254,32 @@ void DirectGrpcServer::start()
             {
                 throw std::runtime_error("Refusing to overwrite non-socket or symlink at UDS path '" + udsPath + "'");
             }
+            if (st.st_uid != ::geteuid())
+            {
+                throw std::runtime_error("Refusing to remove UDS socket '" + udsPath + "' not owned by current user");
+            }
+            if (isUnixSocketAlive(udsPath))
+            {
+                throw std::runtime_error(
+                    "Refusing to overwrite live UDS socket '" + udsPath + "': endpoint is already in use");
+            }
             if (::unlink(udsPath.c_str()) != 0)
             {
-                throw std::runtime_error("Failed to remove stale UDS socket '" + udsPath + "'");
+                int const err = errno;
+                if (err != ENOENT)
+                {
+                    throw std::runtime_error(
+                        "Failed to remove stale UDS socket '" + udsPath + "': " + std::strerror(err));
+                }
+            }
+        }
+        else
+        {
+            int const err = errno;
+            if (err != ENOENT)
+            {
+                throw std::runtime_error(
+                    "Failed to lstat UDS path '" + udsPath + "' before bind: " + std::strerror(err));
             }
         }
     }
@@ -1148,16 +1291,19 @@ void DirectGrpcServer::start()
         std::min<uint64_t>(mConfig.maxReceiveMessageBytes, static_cast<uint64_t>(std::numeric_limits<int>::max()))));
     builder.SetMaxSendMessageSize(static_cast<int>(
         std::min<uint64_t>(mConfig.maxSendMessageBytes, static_cast<uint64_t>(std::numeric_limits<int>::max()))));
-    // Match frontend HTTP/2 keepalive probes (e.g. GenerationExecutorGrpcProxy 30s pings) while bounding
-    // adversarial PING floods with finite ping strikes and concurrent stream caps.
+    // Prevent a second server process from silently sharing a fixed TCP port via SO_REUSEPORT.
+    builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
+    // Match frontend HTTP/2 keepalive probes while bounding adversarial PING floods and concurrent streams.
     builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
-    builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, 5000);
+    builder.AddChannelArgument(
+        GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS, kKeepaliveMinRecvPingIntervalWithoutDataMs);
     builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA, 0);
-    builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PING_STRIKES, 16);
+    builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PING_STRIKES, kHttp2MaxPingStrikes);
     if (mConfig.maxSessions > 0U)
     {
-        int const maxStreams = static_cast<int>(std::min<uint64_t>(
-            static_cast<uint64_t>(mConfig.maxSessions) + 64U, static_cast<uint64_t>(std::numeric_limits<int>::max())));
+        int const maxStreams = static_cast<int>(
+            std::min<uint64_t>(static_cast<uint64_t>(mConfig.maxSessions) + kControlRpcStreamHeadroom,
+                static_cast<uint64_t>(std::numeric_limits<int>::max())));
         builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS, maxStreams);
     }
     int selectedPort = 0;
@@ -1169,33 +1315,65 @@ void DirectGrpcServer::start()
         throw std::runtime_error("Failed to bind and start DirectGrpcServer on '" + mConfig.bindAddress + "'");
     }
 
-    mBoundPort = selectedPort;
-    mBoundUdsPath = udsPath;
-    mBoundAddress = mConfig.bindAddress;
+#if defined(__linux__)
+    uint64_t boundUdsDev = 0U;
+    uint64_t boundUdsIno = 0U;
+    bool hasBoundUdsIdentity = false;
     if (!udsPath.empty())
     {
-#if defined(__linux__)
+        auto failBoundUds = [&](bool unlinkOwnedSocket, std::string msg) -> void
+        {
+            auto srv = std::move(mServer);
+            srv->Shutdown(std::chrono::system_clock::now() + kStartupAbortShutdownGrace);
+            srv->Wait();
+            if (unlinkOwnedSocket)
+            {
+                (void) ::unlink(udsPath.c_str());
+            }
+            throw std::runtime_error(std::move(msg));
+        };
+
         struct stat st
         {
         };
 
-        bool const isSock = (::lstat(udsPath.c_str(), &st) == 0 && !S_ISLNK(st.st_mode) && S_ISSOCK(st.st_mode)
-            && st.st_uid == ::geteuid());
-        if (!isSock || ::chmod(udsPath.c_str(), S_IRUSR | S_IWUSR) != 0)
+        if (::lstat(udsPath.c_str(), &st) != 0)
         {
-            auto srv = std::move(mServer);
-            mBoundUdsPath.clear();
-            srv->Shutdown(std::chrono::system_clock::now() + std::chrono::milliseconds(200));
-            srv->Wait();
-            if (isSock)
-            {
-                (void) ::unlink(udsPath.c_str());
-            }
-            throw std::runtime_error("Failed to verify and restrict permissions (0600) on UDS '" + udsPath + "'");
+            int const err = errno;
+            failBoundUds(false, "Failed to lstat bound UDS socket '" + udsPath + "': " + std::strerror(err));
         }
-#endif
+        if (S_ISLNK(st.st_mode))
+        {
+            failBoundUds(false, "Bound UDS path '" + udsPath + "' unexpectedly resolved to a symlink");
+        }
+        if (!S_ISSOCK(st.st_mode))
+        {
+            failBoundUds(false, "Bound UDS path '" + udsPath + "' is not a socket");
+        }
+        if (st.st_uid != ::geteuid())
+        {
+            failBoundUds(false, "Bound UDS socket '" + udsPath + "' is not owned by current user");
+        }
+        if (::chmod(udsPath.c_str(), S_IRUSR | S_IWUSR) != 0)
+        {
+            int const err = errno;
+            failBoundUds(true, "Failed to chmod(0600) bound UDS socket '" + udsPath + "': " + std::strerror(err));
+        }
+        boundUdsDev = static_cast<uint64_t>(st.st_dev);
+        boundUdsIno = static_cast<uint64_t>(st.st_ino);
+        hasBoundUdsIdentity = true;
     }
-    else if (!mConfig.bindAddress.starts_with("unix-abstract:") && selectedPort > 0)
+#endif
+
+    mBoundPort = selectedPort;
+    mBoundUdsPath = udsPath;
+#if defined(__linux__)
+    mBoundUdsDev = boundUdsDev;
+    mBoundUdsIno = boundUdsIno;
+    mHasBoundUdsIdentity = hasBoundUdsIdentity;
+#endif
+    mBoundAddress = mConfig.bindAddress;
+    if (udsPath.empty() && !mConfig.bindAddress.starts_with(kUnixAbstractPrefix) && selectedPort > 0)
     {
         size_t const colon = mConfig.bindAddress.rfind(':');
         if (colon != std::string::npos)
@@ -1206,7 +1384,7 @@ void DirectGrpcServer::start()
 
     mStartedAtUnixMs.store(unixClockMs(), std::memory_order_release);
     mRunning = true;
-    applyBuiltInHealthState(healthState());
+    applyBuiltInHealthState();
 
     {
         std::lock_guard<std::mutex> wLock(mWatchdogMu);
@@ -1219,6 +1397,11 @@ void DirectGrpcServer::stop(uint32_t graceMs)
 {
     std::unique_ptr<grpc::Server> serverToShutdown;
     std::string udsToUnlink;
+#if defined(__linux__)
+    uint64_t boundUdsDev = 0U;
+    uint64_t boundUdsIno = 0U;
+    bool hasBoundUdsIdentity = false;
+#endif
     {
         std::unique_lock<std::mutex> lock(mLifecycleMu);
         if (mStopped)
@@ -1232,8 +1415,16 @@ void DirectGrpcServer::stop(uint32_t graceMs)
         }
         mStopping = true;
         mRunning = false;
+        (void) transitionHealthStateLocked(
+            ServerHealthState::kNotServing, std::string(kShutdownNoticeMessage), /*drainingOverride=*/true);
         serverToShutdown = std::move(mServer);
         udsToUnlink = std::move(mBoundUdsPath);
+#if defined(__linux__)
+        boundUdsDev = mBoundUdsDev;
+        boundUdsIno = mBoundUdsIno;
+        hasBoundUdsIdentity = mHasBoundUdsIdentity;
+        mHasBoundUdsIdentity = false;
+#endif
     }
 
     struct StopDoneGuard
@@ -1250,8 +1441,6 @@ void DirectGrpcServer::stop(uint32_t graceMs)
         }
     } stopDoneGuard{*this};
 
-    mDraining.store(true, std::memory_order_release);
-    mHealthState.store(static_cast<int32_t>(ServerHealthState::kNotServing), std::memory_order_release);
     mRingBridge->close();
 
     {
@@ -1264,32 +1453,70 @@ void DirectGrpcServer::stop(uint32_t graceMs)
         mWatchdogThread.join();
     }
 
+    std::string const shutdownMsg(kShutdownNoticeMessage);
+    std::string const shutdownNoticeWire
+        = serializeNoticeServerMessage(pbv1::SESSION_NOTICE_KIND_DRAINING, shutdownMsg);
     for (auto const& rec : snapshotSessions())
     {
         std::shared_ptr<SessionOutbox> ob;
+        bool needDrive = false;
         {
             std::lock_guard<std::mutex> lock(rec->mu);
             ob = rec->outbox;
-            SessionBidiReactor::markForceCloseLocked(*rec, grpc::StatusCode::UNAVAILABLE, "server shutting down");
+            if (!rec->done && !rec->finishSent)
+            {
+                if (!rec->accepted)
+                {
+                    if (!rec->finishing)
+                    {
+                        SessionBidiReactor::markForceCloseLocked(*rec, grpc::StatusCode::UNAVAILABLE, shutdownMsg);
+                    }
+                }
+                else if (!rec->finishing)
+                {
+                    rec->priorityMessages.push_back(shutdownNoticeWire);
+                    rec->finishing = true;
+                    rec->forceImmediateClose = false;
+                    rec->closeReason = shutdownMsg;
+                    rec->pendingFinishStatus = grpc::Status(grpc::StatusCode::UNAVAILABLE, shutdownMsg);
+                }
+                needDrive = true;
+            }
         }
         if (ob != nullptr)
         {
             ob->close();
         }
-        SessionBidiReactor::driveWriteOrFinish(rec, *this);
+        if (needDrive)
+        {
+            SessionBidiReactor::driveWriteOrFinish(rec, *this);
+        }
     }
 
     if (serverToShutdown)
     {
-        auto const deadline = std::chrono::system_clock::now() + std::chrono::milliseconds(graceMs);
+        auto const now = std::chrono::system_clock::now();
+        auto const maxDuration
+            = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::time_point::max() - now);
+        auto const clampedMs
+            = std::min<int64_t>(static_cast<int64_t>(graceMs), std::max<int64_t>(0, maxDuration.count()));
+        auto const deadline = now + std::chrono::milliseconds(clampedMs);
         serverToShutdown->Shutdown(deadline);
         serverToShutdown->Wait();
     }
 
 #if defined(__linux__)
-    if (!udsToUnlink.empty())
+    if (!udsToUnlink.empty() && hasBoundUdsIdentity)
     {
-        (void) ::unlink(udsToUnlink.c_str());
+        struct stat st
+        {
+        };
+
+        if (::lstat(udsToUnlink.c_str(), &st) == 0 && !S_ISLNK(st.st_mode) && S_ISSOCK(st.st_mode)
+            && static_cast<uint64_t>(st.st_dev) == boundUdsDev && static_cast<uint64_t>(st.st_ino) == boundUdsIno)
+        {
+            (void) ::unlink(udsToUnlink.c_str());
+        }
     }
 #endif
     signalIngressEvent();
@@ -1318,7 +1545,7 @@ ServerHealthState DirectGrpcServer::healthState() const noexcept
     return static_cast<ServerHealthState>(mHealthState.load(std::memory_order_acquire));
 }
 
-void DirectGrpcServer::applyBuiltInHealthState(ServerHealthState state)
+void DirectGrpcServer::applyBuiltInHealthState()
 {
     if (!mServer)
     {
@@ -1329,6 +1556,7 @@ void DirectGrpcServer::applyBuiltInHealthState(ServerHealthState state)
     {
         return;
     }
+    ServerHealthState const state = healthState();
     bool const serving = (state == ServerHealthState::kServing) && !mDraining.load(std::memory_order_acquire);
     bool const alive = (state != ServerHealthState::kDead);
     health->SetServingStatus("", serving);
@@ -1339,45 +1567,113 @@ void DirectGrpcServer::applyBuiltInHealthState(ServerHealthState state)
     health->SetServingStatus("trtllm.engine.v1.ControlService", alive);
 }
 
-void DirectGrpcServer::setHealthState(ServerHealthState state, std::string detail)
+ServerHealthState DirectGrpcServer::transitionHealthStateLocked(
+    ServerHealthState desiredState, std::string detail, std::optional<bool> drainingOverride)
 {
-    if (state == ServerHealthState::kServing)
+    ServerHealthState const prev = healthState();
+    if (prev == ServerHealthState::kDead)
+    {
+        mDraining.store(true, std::memory_order_release);
+        applyBuiltInHealthState();
+        return prev;
+    }
+    if (drainingOverride.has_value())
+    {
+        mDraining.store(*drainingOverride, std::memory_order_release);
+    }
+    else if (desiredState == ServerHealthState::kDead)
+    {
+        mDraining.store(true, std::memory_order_release);
+    }
+    else if (desiredState == ServerHealthState::kServing)
     {
         mDraining.store(false, std::memory_order_release);
     }
-    mHealthState.store(static_cast<int32_t>(state), std::memory_order_release);
+    mHealthState.store(static_cast<int32_t>(desiredState), std::memory_order_release);
     if (!detail.empty())
     {
         std::lock_guard<std::mutex> lock(mSnapshotMu);
         mHealthDetail = std::move(detail);
     }
+    applyBuiltInHealthState();
+    return prev;
+}
+
+void DirectGrpcServer::setHealthState(ServerHealthState state, std::string detail)
+{
     std::lock_guard<std::mutex> lLock(mLifecycleMu);
-    applyBuiltInHealthState(state);
+    (void) transitionHealthStateLocked(state, std::move(detail));
 }
 
 void DirectGrpcServer::enterDraining(std::string message)
 {
-    mDraining.store(true, std::memory_order_release);
-    setHealthState(ServerHealthState::kNotServing, message.empty() ? "draining" : message);
+    ServerHealthState prev = ServerHealthState::kUnspecified;
+    {
+        std::lock_guard<std::mutex> lLock(mLifecycleMu);
+        prev = transitionHealthStateLocked(ServerHealthState::kNotServing,
+            message.empty() ? std::string("draining") : message, /*drainingOverride=*/true);
+    }
+    if (prev == ServerHealthState::kDead)
+    {
+        return;
+    }
     broadcastNotice(pbv1::SESSION_NOTICE_KIND_DRAINING, message, false);
 }
 
 void DirectGrpcServer::enterDead(std::string message)
 {
-    mDraining.store(true, std::memory_order_release);
-    auto const prev = static_cast<ServerHealthState>(
-        mHealthState.exchange(static_cast<int32_t>(ServerHealthState::kDead), std::memory_order_acq_rel));
+    std::string const effectiveMsg = message.empty() ? std::string("engine dead") : std::move(message);
+    ServerHealthState prev = ServerHealthState::kUnspecified;
+    {
+        std::lock_guard<std::mutex> lLock(mLifecycleMu);
+        prev = transitionHealthStateLocked(ServerHealthState::kDead, effectiveMsg, /*drainingOverride=*/true);
+    }
     if (prev == ServerHealthState::kDead)
     {
         return;
     }
-    setHealthState(ServerHealthState::kDead, message.empty() ? "engine dead" : message);
-    broadcastNotice(pbv1::SESSION_NOTICE_KIND_ENGINE_DEAD, message, true);
+    broadcastNotice(pbv1::SESSION_NOTICE_KIND_ENGINE_DEAD, effectiveMsg, true);
+}
+
+size_t DirectGrpcServer::cancelAllSessions(uint32_t reason)
+{
+    uint32_t const normalizedReason
+        = (reason > kMaxFrontendCancelReason) ? static_cast<uint32_t>(pbv1::CANCEL_REASON_UNSPECIFIED) : reason;
+    std::vector<IngressItem> cancels;
+    for (auto const& rec : snapshotSessions())
+    {
+        std::lock_guard<std::mutex> lock(rec->mu);
+        if (!rec->accepted || rec->done || rec->finishing || rec->activeHandles.empty())
+        {
+            continue;
+        }
+        std::string const watermark = std::to_string(mRingBridge->ingressEnqueuePos());
+        cancels.reserve(cancels.size() + rec->activeHandles.size());
+        for (uint64_t const h : rec->activeHandles)
+        {
+            if (rec->cancelledHandles.insert(h).second)
+            {
+                cancels.push_back(IngressItem{.kind = IngressKind::kCancel,
+                    .sessionId = rec->sessionId,
+                    .handle = h,
+                    .aux = normalizedReason,
+                    .payload = watermark});
+            }
+        }
+    }
+    size_t const count = cancels.size();
+    if (count > 0U)
+    {
+        pushCancelEvents(std::move(cancels));
+    }
+    return count;
 }
 
 void DirectGrpcServer::broadcastNotice(pbv1::SessionNoticeKind kind, std::string const& message, bool closeAfterNotice)
 {
     std::string const wire = serializeNoticeServerMessage(kind, message);
+    std::string const fallbackReason
+        = (kind == pbv1::SESSION_NOTICE_KIND_ENGINE_DEAD) ? "engine dead" : std::string(kShutdownNoticeMessage);
     for (auto const& rec : snapshotSessions())
     {
         {
@@ -1391,7 +1687,7 @@ void DirectGrpcServer::broadcastNotice(pbv1::SessionNoticeKind kind, std::string
             {
                 rec->finishing = true;
                 rec->forceImmediateClose = false;
-                rec->closeReason = message.empty() ? "engine dead" : message;
+                rec->closeReason = message.empty() ? fallbackReason : message;
                 rec->pendingFinishStatus = grpc::Status(grpc::StatusCode::UNAVAILABLE, rec->closeReason);
             }
         }
@@ -1401,10 +1697,9 @@ void DirectGrpcServer::broadcastNotice(pbv1::SessionNoticeKind kind, std::string
 
 void DirectGrpcServer::updateCapabilities(pbv1::Capabilities capabilities)
 {
-    {
-        std::lock_guard<std::mutex> lock(mSnapshotMu);
-        mValidator.setCapabilities(std::move(capabilities));
-    }
+    auto next = std::make_shared<ProtocolValidator const>(std::move(capabilities));
+    std::lock_guard<std::mutex> lock(mSnapshotMu);
+    mValidator = std::move(next);
 }
 
 void DirectGrpcServer::updateCapabilitiesBytes(std::string_view serializedCapabilities)
@@ -1417,10 +1712,15 @@ void DirectGrpcServer::updateCapabilitiesBytes(std::string_view serializedCapabi
     updateCapabilities(std::move(caps));
 }
 
-void DirectGrpcServer::updateLoadSnapshot(LoadSnapshot const& snapshot)
+void DirectGrpcServer::updateLoadInfoBytes(std::string const& payload)
 {
+    pbv1::LoadInfo info;
+    if (!info.ParseFromString(payload))
+    {
+        throw std::invalid_argument("Malformed trtllm.engine.v1.LoadInfo protobuf bytes");
+    }
     std::lock_guard<std::mutex> lock(mSnapshotMu);
-    mLoadSnapshot = snapshot;
+    mLoadInfo = std::move(info);
 }
 
 void DirectGrpcServer::updateKvCapacityBytes(std::string_view serializedKvCapacity)
@@ -1531,15 +1831,16 @@ void DirectGrpcServer::closeSessionSlowConsumer(uint64_t sessionId, std::string 
     {
         return;
     }
-    std::string const detail = (reason.find("slow") != std::string::npos || reason.find("consumer") != std::string::npos
-                                   || reason.find("stall") != std::string::npos)
-        ? std::move(reason)
-        : ("slow consumer backpressure: " + reason);
+    std::string detail = reason.empty() ? std::string("session closed") : std::move(reason);
     std::shared_ptr<SessionOutbox> ob;
     {
         std::lock_guard<std::mutex> lock(rec->mu);
+        if (rec->done || rec->finishSent || rec->finishing)
+        {
+            return;
+        }
         ob = rec->outbox;
-        SessionBidiReactor::markForceCloseLocked(*rec, grpc::StatusCode::UNAVAILABLE, detail);
+        SessionBidiReactor::markForceCloseLocked(*rec, grpc::StatusCode::UNAVAILABLE, std::move(detail));
     }
     if (ob != nullptr)
     {
@@ -1756,7 +2057,6 @@ void initDirectEngineServiceBindings(nb::module_& m)
 {
     m.attr("PROTOCOL_MAJOR") = kDirectProtocolMajor;
     m.attr("PROTOCOL_MINOR") = kDirectProtocolMinor;
-    m.def("grpc_cpp_version", []() { return grpc::Version(); });
     m.def(
         "is_loopback_or_uds_endpoint", [](std::string const& endpoint) { return isLoopbackOrUdsEndpoint(endpoint); },
         nb::arg("endpoint"));
@@ -1874,26 +2174,13 @@ void initDirectEngineServiceBindings(nb::module_& m)
             [](FrameCoalescer const& self, SessionOutbox const& outbox) { return self.isStalled(outbox); },
             nb::arg("outbox"))
         .def(
+            "drain_outbox_into_buffer",
+            [](FrameCoalescer& self, SessionOutbox& outbox) { self.drainOutboxIntoBuffer(outbox); }, nb::arg("outbox"))
+        .def(
             "build_next_message",
             [](FrameCoalescer& self, SessionOutbox& outbox) { return self.buildNextMessage(outbox); },
             nb::arg("outbox"))
         .def("stats", &FrameCoalescer::stats, nb::arg("outbox"));
-
-    nb::class_<LoadSnapshot>(m, "LoadSnapshot")
-        .def(nb::init<>())
-        .def_rw("running_requests", &LoadSnapshot::runningRequests)
-        .def_rw("queued_requests", &LoadSnapshot::queuedRequests)
-        .def_rw("kv_blocks_used", &LoadSnapshot::kvBlocksUsed)
-        .def_rw("kv_blocks_total", &LoadSnapshot::kvBlocksTotal)
-        .def_rw("kv_blocks_host_used", &LoadSnapshot::kvBlocksHostUsed)
-        .def_rw("kv_blocks_host_total", &LoadSnapshot::kvBlocksHostTotal)
-        .def_rw("running_tokens", &LoadSnapshot::runningTokens)
-        .def_rw("waiting_tokens", &LoadSnapshot::waitingTokens)
-        .def_rw("prefill_batch_size", &LoadSnapshot::prefillBatchSize)
-        .def_rw("decode_batch_size", &LoadSnapshot::decodeBatchSize)
-        .def_rw("dropped_rows", &LoadSnapshot::droppedRows)
-        .def_rw("has_kv_blocks_free", &LoadSnapshot::hasKvBlocksFree)
-        .def_rw("kv_blocks_free", &LoadSnapshot::kvBlocksFree);
 
     nb::class_<DirectServerConfig>(m, "DirectServerConfig")
         .def(nb::init<>())
@@ -1925,22 +2212,31 @@ void initDirectEngineServiceBindings(nb::module_& m)
     nb::class_<DirectGrpcServer>(m, "DirectGrpcServer")
         .def(nb::init<DirectServerConfig>(), nb::arg("config") = DirectServerConfig{})
         .def("start", &DirectGrpcServer::start, nb::call_guard<nb::gil_scoped_release>())
-        .def("stop", &DirectGrpcServer::stop, nb::arg("grace_ms") = 2000U, nb::call_guard<nb::gil_scoped_release>())
+        .def("stop", &DirectGrpcServer::stop, nb::arg("grace_ms") = kDefaultStopGraceMs,
+            nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("is_running", &DirectGrpcServer::isRunning)
         .def_prop_ro("bound_address", &DirectGrpcServer::boundAddress)
         .def_prop_ro("bound_port", &DirectGrpcServer::boundPort)
         .def_prop_ro("health_state", &DirectGrpcServer::healthState)
-        .def("set_health_state", &DirectGrpcServer::setHealthState, nb::arg("state"), nb::arg("detail") = "")
+        .def("set_health_state", &DirectGrpcServer::setHealthState, nb::arg("state"), nb::arg("detail") = "",
+            nb::call_guard<nb::gil_scoped_release>())
         .def("enter_draining", &DirectGrpcServer::enterDraining, nb::arg("message") = "host draining",
             nb::call_guard<nb::gil_scoped_release>())
         .def("enter_dead", &DirectGrpcServer::enterDead, nb::arg("message") = "engine dead",
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("cancel_all_sessions", &DirectGrpcServer::cancelAllSessions,
+            nb::arg("reason") = static_cast<uint32_t>(pbv1::CANCEL_REASON_SHUTDOWN),
             nb::call_guard<nb::gil_scoped_release>())
         .def(
             "update_capabilities_bytes",
             [](DirectGrpcServer& self, nb::bytes raw)
             { self.updateCapabilitiesBytes(std::string_view(raw.c_str(), raw.size())); },
             nb::arg("capabilities_bytes"))
-        .def("update_load_snapshot", &DirectGrpcServer::updateLoadSnapshot, nb::arg("snapshot"))
+        .def(
+            "update_load_info_bytes",
+            [](DirectGrpcServer& self, nb::bytes raw)
+            { self.updateLoadInfoBytes(std::string(raw.c_str(), raw.size())); },
+            nb::arg("payload"))
         .def(
             "update_kv_capacity_bytes",
             [](DirectGrpcServer& self, nb::bytes raw)

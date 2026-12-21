@@ -8,17 +8,27 @@ import asyncio
 import dataclasses
 import math
 import threading
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence, Sized
 from typing import Protocol
+
+from google.protobuf.message import DecodeError
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
 from tensorrt_llm.bindings import executor as tllm
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.executor.base_worker import BaseWorker
-from tensorrt_llm.executor.utils import ResponseWrapper
+from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.executor.utils import ResponseWrapper, is_context_length_exceeded_message
+from tensorrt_llm.executor.worker_metrics import read_kv_capacity_proto, read_load_info_proto
 from tensorrt_llm.logger import logger
 
-from .direct_adapter import CancelOutcome, DirectResponseItem, DirectWorkerAdapter
+from .direct_adapter import (
+    CancelOutcome,
+    DirectResponseItem,
+    DirectWorkerAdapter,
+    _worker_fatal_error,
+)
 from .request_mapper import RequestMappingMeta, map_request_bytes
 
 __all__ = [
@@ -75,6 +85,8 @@ class _NativeServerProto(Protocol):
     def notify_session_egress(self, session_id: int) -> None: ...
     def close_session_slow_consumer(self, session_id: int, reason: str = ...) -> None: ...
     def enter_dead(self, message: str = ...) -> None: ...
+    def update_kv_capacity_bytes(self, data: bytes) -> None: ...
+    def update_load_info_bytes(self, data: bytes) -> None: ...
     @property
     def ingress_event_fd(self) -> int: ...
     def ack_ingress_event(self) -> None: ...
@@ -100,11 +112,44 @@ class _ServiceModuleProto(Protocol):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class DirectRuntimeConfig:
-    """Tuning parameters for the rank-0 single-event-loop ingress/egress driver."""
+    """Tuning parameters for the rank-0 single-event-loop ingress/egress driver.
+
+    Args:
+        drain_batch_size: Maximum number of ingress items drained per
+            ``drain_once()`` pass. Must be greater than 0.
+        poll_interval_s: Fallback wake interval in seconds when waiting on the
+            ingress eventfd. Must be finite and non-negative.
+        metrics_refresh_interval_s: Interval in seconds between periodic
+            KV-capacity and load-info refreshes pushed to ControlService.
+            Must be finite and positive.
+    """
 
     drain_batch_size: int = 256
     poll_interval_s: float = 0.005
-    enable_intake_window: bool = True
+    metrics_refresh_interval_s: float = 0.5
+
+    def __post_init__(self) -> None:
+        if isinstance(self.drain_batch_size, bool) or self.drain_batch_size <= 0:
+            raise ValueError(
+                f"drain_batch_size must be a positive integer, got {self.drain_batch_size!r}"
+            )
+        if (
+            isinstance(self.poll_interval_s, bool)
+            or not math.isfinite(self.poll_interval_s)
+            or self.poll_interval_s < 0
+        ):
+            raise ValueError(
+                f"poll_interval_s must be finite and non-negative, got {self.poll_interval_s!r}"
+            )
+        if (
+            isinstance(self.metrics_refresh_interval_s, bool)
+            or not math.isfinite(self.metrics_refresh_interval_s)
+            or self.metrics_refresh_interval_s <= 0
+        ):
+            raise ValueError(
+                "metrics_refresh_interval_s must be finite and positive, "
+                f"got {self.metrics_refresh_interval_s!r}"
+            )
 
 
 @dataclasses.dataclass(slots=True)
@@ -112,6 +157,7 @@ class _RequestTrack:
     """Per-request state tracked inside a DirectSessionSink (guarded by the sink lock)."""
 
     meta: RequestMappingMeta
+    generation_request: GenerationRequest | None = None
     first_row_emitted: set[int] = dataclasses.field(default_factory=set)
     finished_seqs: set[int] = dataclasses.field(default_factory=set)
     emitted_tokens: dict[int, int] = dataclasses.field(default_factory=dict)
@@ -128,6 +174,7 @@ class _ResultMetrics:
     avg_decoded_tokens_per_iter: float | None = None
     log_probs: Sequence[object] | None = None
     is_sequence_final: bool = False
+    admitted_max_tokens: int = 0
 
 
 def _extract_result_metrics(raw_response: object) -> _ResultMetrics:
@@ -156,6 +203,12 @@ def _extract_result_metrics(raw_response: object) -> _ResultMetrics:
         else None
     )
     raw_lps = getattr(res, "log_probs", None)
+    raw_admitted = getattr(res, "admitted_max_tokens", None)
+    admitted_max_tokens = (
+        raw_admitted
+        if isinstance(raw_admitted, int) and not isinstance(raw_admitted, bool) and raw_admitted > 0
+        else 0
+    )
     return _ResultMetrics(
         cum_logprobs=tuple(cum_lps),
         decoding_iter=int(getattr(res, "decoding_iter", 0) or 0),
@@ -163,6 +216,7 @@ def _extract_result_metrics(raw_response: object) -> _ResultMetrics:
         avg_decoded_tokens_per_iter=avg_decoded,
         log_probs=raw_lps if isinstance(raw_lps, Sequence) else None,
         is_sequence_final=bool(getattr(res, "is_sequence_final", False)),
+        admitted_max_tokens=admitted_max_tokens,
     )
 
 
@@ -291,28 +345,57 @@ class DirectSessionSink:
         outbox: _SessionOutboxProto,
         ring_mod: _RingModuleProto,
         native_server: _NativeServerProto,
-        step_counter: Callable[[], int],
+        *,
+        egress_ring_capacity: int | None = None,
     ) -> None:
         self.session_id = int(session_id)
         self.stream_id = f"session-{self.session_id}"
         self._outbox = outbox
         self._ring_mod = ring_mod
         self._server = native_server
-        self._next_step_seq = step_counter
         # Per-session lock enforces strict SPSC producer serialization on SessionOutbox.
         self._lock = threading.Lock()
+        self._step_seq = 0
+        self._ok_status = getattr(ring_mod.PushStatus, "OK")
+        self._closed_status = getattr(ring_mod.PushStatus, "CLOSED")
+        cap_attr = getattr(outbox, "capacity", None)
+        if egress_ring_capacity is not None and egress_ring_capacity > 0:
+            ring_cap = int(egress_ring_capacity)
+        elif isinstance(cap_attr, int) and not isinstance(cap_attr, bool) and cap_attr > 0:
+            ring_cap = cap_attr
+        else:
+            ring_cap = 8192
+        self._max_push_chunk = max(1, ring_cap // 2)
         self._tracks: dict[int, _RequestTrack] = {}
         self._closed = False
+        self._closed_by_outbox = False
 
-    def register_request(self, meta: RequestMappingMeta) -> None:
+    def register_request(
+        self,
+        meta: RequestMappingMeta,
+        generation_request: GenerationRequest | None = None,
+    ) -> None:
         with self._lock:
-            self._tracks[meta.handle] = _RequestTrack(meta=meta)
+            self._tracks[meta.handle] = _RequestTrack(
+                meta=meta, generation_request=generation_request
+            )
 
     def note_cancel_reason(self, handle: int, reason: int) -> None:
         with self._lock:
             track = self._tracks.get(handle)
             if track is not None:
                 track.cancel_reason = int(reason)
+
+    def _push_rows_locked(self, rows: Sequence[object], *, step_seq: int) -> tuple[bool, bool]:
+        """Push ``rows`` under ``self._lock``; returns ``(ok, trigger_slow_close)``."""
+        pushed, status = self._outbox.push_step_rows(rows, step_seq=step_seq)
+        if status == self._ok_status and pushed == len(rows):
+            return True, False
+        self._closed = True
+        if status == self._closed_status:
+            self._closed_by_outbox = True
+            return False, False
+        return False, True
 
     def _push_direct_terminal_row(
         self, handle: int, finish_reason: int, extra: pb.output_pb2.RowExtra
@@ -333,21 +416,20 @@ class DirectSessionSink:
             replace_from=_NO_REPLACE_FROM,
             stop_index=_NO_STOP_INDEX,
         )
-        step_seq = self._next_step_seq()
         close_slow = False
+        pushed_ok = False
         with self._lock:
             if self._closed:
                 return
             self._tracks.pop(handle, None)
-            pushed, status = self._outbox.push_step_rows((step_row,), step_seq=step_seq)
-            if status != getattr(rm.PushStatus, "OK") or pushed != 1:
-                self._closed = True
-                close_slow = True
+            self._step_seq = (self._step_seq + 1) & 0xFFFFFFFF
+            pushed_ok, close_slow = self._push_rows_locked((step_row,), step_seq=self._step_seq)
         if close_slow:
             self._outbox.close()
             self._server.close_session_slow_consumer(self.session_id, "slow consumer backpressure")
             return
-        self._server.notify_session_egress(self.session_id)
+        if pushed_ok:
+            self._server.notify_session_egress(self.session_id)
 
     def push_direct_error(self, handle: int, code: int, message: str) -> None:
         """Emit an immediate terminal ERROR row for a request rejected after ring admission."""
@@ -398,19 +480,38 @@ class DirectSessionSink:
             )
         )
         flags = rm.ROW_FLAG_NONE
-        extra_msg = pb.output_pb2.RowExtra()
-        has_extra = False
+        extra_msg: pb.output_pb2.RowExtra | None = None
         if seq not in track.first_row_emitted:
             flags |= rm.ROW_FLAG_FIRST_ROW
             track.first_row_emitted.add(seq)
             if seq == 0:
+                extra_msg = pb.output_pb2.RowExtra()
                 extra_msg.prompt_info.engine_request_id = item.client_id
                 extra_msg.prompt_info.prompt_len = track.meta.prompt_len
-                extra_msg.prompt_info.max_tokens = track.meta.requested_max_tokens or 0
-                has_extra = True
+                admitted = metrics.admitted_max_tokens
+                wire_eff = getattr(track.generation_request, "_wire_effective_max_tokens", None)
+                wire_limit = (
+                    wire_eff
+                    if isinstance(wire_eff, int) and not isinstance(wire_eff, bool) and wire_eff > 0
+                    else 0
+                )
+                limit = admitted if admitted > 0 else wire_limit
+                requested = track.meta.requested_max_tokens
+                if limit > 0:
+                    extra_msg.prompt_info.max_tokens = limit
+                    sp = getattr(track.generation_request, "sampling_params", None)
+                    prefix = getattr(sp, "_decoder_output_token_prefix", ()) or ()
+                    prefix_len = len(prefix) if isinstance(prefix, Sized) else 0
+                    if requested is not None and (requested - prefix_len) > limit:
+                        extra_msg.prompt_info.max_tokens_clamped = True
+                else:
+                    extra_msg.prompt_info.max_tokens = requested or 0
+                track.generation_request = None
         if is_seq_final:
             flags |= rm.ROW_FLAG_SEQ_FINAL
             track.finished_seqs.add(seq)
+            if extra_msg is None:
+                extra_msg = pb.output_pb2.RowExtra()
             extra_msg.final_info.usage.prompt_tokens = track.meta.prompt_len
             extra_msg.final_info.usage.completion_tokens = completion_tokens
             extra_msg.final_info.usage.cached_tokens = metrics.cached_tokens
@@ -420,20 +521,34 @@ class DirectSessionSink:
                     metrics.avg_decoded_tokens_per_iter
                 )
             if item.is_error:
-                extra_msg.error.code = pb.common_pb2.ERROR_CODE_INTERNAL
-                extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_NONE
-                extra_msg.error.message = item.error_message or "Engine request failed"
+                err_msg = item.error_message or "Engine request failed"
+                if item.error_cause == "engine_dead":
+                    extra_msg.error.code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+                    extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+                    extra_msg.error.engine_fatal = True
+                elif item.error_cause == "rejected":
+                    extra_msg.error.code = (
+                        pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+                        if is_context_length_exceeded_message(err_msg)
+                        else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                    )
+                    extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_NONE
+                else:
+                    extra_msg.error.code = pb.common_pb2.ERROR_CODE_INTERNAL
+                    extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_NONE
+                extra_msg.error.message = err_msg
             elif item.is_cancelled:
                 extra_msg.final_info.cancel_reason = track.cancel_reason or int(
                     pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
                 )
-            has_extra = True
             if is_request_done:
                 flags |= rm.ROW_FLAG_REQUEST_DONE
                 track.request_done = True
-        row_extra_bytes = extra_msg.SerializeToString() if has_extra else b""
-        if has_extra:
+        if extra_msg is not None:
+            row_extra_bytes = extra_msg.SerializeToString()
             flags |= rm.ROW_FLAG_HAS_EXTRA
+        else:
+            row_extra_bytes = b""
         row_cum_lp = (
             metrics.cum_logprobs[lp_slot]
             if (
@@ -456,6 +571,19 @@ class DirectSessionSink:
         lp_s, lp_r, lp_off, lp_ids, lp_vals, omit_first = _extract_row_logprobs(row_lp_seq, toks)
         if omit_first:
             flags |= rm.ROW_FLAG_OMIT_FIRST_LOGPROB
+        row_decoding_iter = (
+            metrics.decoding_iter
+            if (is_seq_final and track.meta.want_decoding_stats and metrics.decoding_iter > 0)
+            else 0
+        )
+        row_cached_tokens = (
+            metrics.cached_tokens if (is_seq_final and metrics.cached_tokens > 0) else 0
+        )
+        row_avg_decoded = (
+            metrics.avg_decoded_tokens_per_iter
+            if (is_seq_final and track.meta.want_decoding_stats)
+            else None
+        )
         return rm.StepRow(
             handle=item.handle,
             tokens=toks,
@@ -466,9 +594,9 @@ class DirectSessionSink:
             replace_from=replace_from,
             stop_index=_NO_STOP_INDEX,
             cum_logprob=row_cum_lp,
-            decoding_iter=metrics.decoding_iter,
-            cached_tokens=metrics.cached_tokens,
-            avg_decoded_tokens_per_iter=metrics.avg_decoded_tokens_per_iter,
+            decoding_iter=row_decoding_iter,
+            cached_tokens=row_cached_tokens,
+            avg_decoded_tokens_per_iter=row_avg_decoded,
             lp_sampled=lp_s,
             lp_rank=lp_r,
             lp_topk_offsets=lp_off,
@@ -498,6 +626,13 @@ class DirectSessionSink:
         metrics = _extract_result_metrics(item.raw_response)
         if item.is_error:
             seq = item.sequence_index
+            if seq in track.finished_seqs:
+                open_seqs = set(range(track.meta.num_sequences)) - track.finished_seqs
+                if not open_seqs:
+                    track.request_done = True
+                    self._tracks.pop(item.handle, None)
+                    return []
+                seq = min(open_seqs)
             row = self._build_step_row_locked(
                 item,
                 track,
@@ -584,7 +719,7 @@ class DirectSessionSink:
         return rows
 
     def try_push_batch(self, items: Sequence[DirectResponseItem]) -> bool:
-        step_seq = self._next_step_seq()
+        chunk_size = self._max_push_chunk
         with self._lock:
             if self._closed:
                 return False
@@ -593,20 +728,29 @@ class DirectSessionSink:
                 rows.extend(self._build_rows_for_item_locked(item))
             if not rows:
                 return True
-            pushed, status = self._outbox.push_step_rows(rows, step_seq=step_seq)
-            ok_status = getattr(self._ring_mod.PushStatus, "OK")
-            if status != ok_status or pushed != len(rows):
-                self._closed = True
-                return False
+            self._step_seq = (self._step_seq + 1) & 0xFFFFFFFF
+            step_seq = self._step_seq
+            n_rows = len(rows)
+            # Hold _lock across chunks so concurrent terminal pushes cannot interleave
+            # ahead of remaining rows from this step batch.
+            for offset in range(0, n_rows, chunk_size):
+                chunk = rows if n_rows <= chunk_size else rows[offset : offset + chunk_size]
+                pushed_ok, _ = self._push_rows_locked(chunk, step_seq=step_seq)
+                if not pushed_ok:
+                    return False
+                if offset + chunk_size < n_rows:
+                    self._server.notify_session_egress(self.session_id)
         self._server.notify_session_egress(self.session_id)
         return True
 
     def on_backpressure_disconnect(self, reason: str) -> None:
         with self._lock:
+            closed_by_outbox = self._closed_by_outbox
             self._closed = True
             self._tracks.clear()
         self._outbox.close()
-        self._server.close_session_slow_consumer(self.session_id, reason)
+        if not closed_by_outbox:
+            self._server.close_session_slow_consumer(self.session_id, reason)
 
 
 class DirectRuntime:
@@ -621,19 +765,24 @@ class DirectRuntime:
         *,
         adapter: DirectWorkerAdapter | None = None,
         config: DirectRuntimeConfig | None = None,
+        egress_ring_capacity: int = 8192,
     ) -> None:
         self._worker = worker
         self._server = native_server
         self._ring_mod = ring_mod
         self._service_mod = service_mod
-        self._adapter = adapter if adapter is not None else DirectWorkerAdapter(worker)
+        self._adapter = (
+            adapter
+            if adapter is not None
+            else DirectWorkerAdapter(worker, on_fatal_error=native_server.enter_dead)
+        )
         self._config = config if config is not None else DirectRuntimeConfig()
+        self._egress_ring_capacity = int(egress_ring_capacity)
         self._ring = native_server.ring_bridge()
 
         self._sinks: dict[int, DirectSessionSink] = {}
         self._deferred_cancels: dict[int, dict[int, tuple[int, int]]] = {}
-        self._step_seq_lock = threading.Lock()
-        self._step_seq = 0
+        self._last_metrics_refresh_mono = 0.0
 
         self._stop_requested = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -658,15 +807,33 @@ class DirectRuntime:
     def run_error(self) -> BaseException | None:
         return self._run_error
 
-    def _next_step_seq(self) -> int:
-        with self._step_seq_lock:
-            self._step_seq += 1
-            return self._step_seq
+    def publish_metrics_once(self) -> None:
+        """Refresh KV capacity and load snapshots on the native ControlService.
+
+        Read failures are logged and leave the last published sample intact.
+        """
+        update_cap = getattr(self._server, "update_kv_capacity_bytes", None)
+        if callable(update_cap):
+            try:
+                cap = read_kv_capacity_proto(self._worker)
+                if cap.ListFields():
+                    update_cap(cap.SerializeToString())
+            except Exception as exc:
+                logger.warning(f"Failed to refresh direct gRPC KV capacity snapshot: {exc}")
+        update_load = getattr(self._server, "update_load_info_bytes", None)
+        if callable(update_load):
+            try:
+                load = read_load_info_proto(self._worker)
+                if load.ListFields():
+                    update_load(load.SerializeToString())
+            except Exception as exc:
+                logger.warning(f"Failed to refresh direct gRPC load snapshot: {exc}")
+        self._last_metrics_refresh_mono = time.monotonic()
 
     def _maybe_wait_intake_window(self) -> None:
-        if not self._config.enable_intake_window:
-            return
         engine = getattr(self._worker, "engine", None)
+        if not getattr(engine, "client_io_during_gpu_wait", False):
+            return
         wait_fn = getattr(engine, "wait_for_intake_window", None)
         if callable(wait_fn):
             wait_fn()
@@ -686,7 +853,7 @@ class DirectRuntime:
                     outbox=outbox,
                     ring_mod=self._ring_mod,
                     native_server=self._server,
-                    step_counter=self._next_step_seq,
+                    egress_ring_capacity=self._egress_ring_capacity,
                 )
                 try:
                     self._adapter.register_stream(sink.stream_id, sink)
@@ -738,13 +905,21 @@ class DirectRuntime:
         self._maybe_wait_intake_window()
         try:
             mapped = map_request_bytes(item.payload, prompt_tokens_override=item.prompt_tokens)
-        except Exception as exc:
+        except (DecodeError, ValueError) as exc:
             logger.warning(f"Direct submit mapping failed for handle={handle}: {exc}")
             sink.push_direct_error(
                 handle, int(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT), f"Invalid request: {exc}"
             )
             return
-        sink.register_request(mapped.meta)
+        except Exception as exc:
+            logger.error(f"Unexpected direct submit mapping failure for handle={handle}: {exc}")
+            sink.push_direct_error(
+                handle,
+                int(pb.common_pb2.ERROR_CODE_INTERNAL),
+                f"Internal request mapping error: {exc}",
+            )
+            return
+        sink.register_request(mapped.meta, mapped.generation_request)
         try:
             self._adapter.submit_request(
                 sink.stream_id, mapped.meta.handle, mapped.generation_request
@@ -756,6 +931,23 @@ class DirectRuntime:
             sink.push_direct_error(
                 mapped.meta.handle, int(pb.common_pb2.ERROR_CODE_INTERNAL), str(exc)
             )
+
+    def _check_fatal_error(self) -> None:
+        err = _worker_fatal_error(self._worker)
+        if err is not None:
+            self._adapter.handle_fatal_error(str(err))
+            return
+        pending = self._adapter.pending_fatal_message
+        if (
+            pending is not None
+            and not self._adapter.has_live_entries()
+            and not self._adapter.has_inflight_push()
+        ):
+            self._adapter.notify_fatal_error(pending)
+
+    def _maybe_publish_metrics(self, refresh_interval_s: float) -> None:
+        if (time.monotonic() - self._last_metrics_refresh_mono) >= refresh_interval_s:
+            self.publish_metrics_once()
 
     def drain_once(self) -> int:
         """Synchronously drain pending session/cancel events and one batch of ingress items."""
@@ -773,6 +965,7 @@ class DirectRuntime:
                     del per_sid[h]
                 if not per_sid:
                     del self._deferred_cancels[sid]
+        self._check_fatal_error()
         return handled + len(items)
 
     def _on_event_fd_ready(self) -> None:
@@ -794,16 +987,22 @@ class DirectRuntime:
                 reader_added = True
             except (OSError, NotImplementedError) as exc:
                 logger.debug(f"Falling back to timed polling for direct ingress eventfd: {exc}")
+        if self._last_metrics_refresh_mono == 0.0:
+            self.publish_metrics_once()
+        refresh_interval_s = float(self._config.metrics_refresh_interval_s)
         self._started_event.set()
+        loop_failed = False
         try:
             while not self._stop_requested.is_set():
                 wake_event.clear()
                 while not self._stop_requested.is_set():
                     if self.drain_once() == 0:
                         break
+                    self._maybe_publish_metrics(refresh_interval_s)
                     await asyncio.sleep(0)
                 if self._stop_requested.is_set():
                     break
+                self._maybe_publish_metrics(refresh_interval_s)
                 try:
                     await asyncio.wait_for(
                         wake_event.wait(),
@@ -811,6 +1010,9 @@ class DirectRuntime:
                     )
                 except asyncio.TimeoutError:
                     pass
+        except BaseException:
+            loop_failed = True
+            raise
         finally:
             if reader_added:
                 try:
@@ -818,7 +1020,7 @@ class DirectRuntime:
                 except OSError:
                     pass
             self._drain_session_events()
-            self._adapter.close()
+            self._adapter.close(error_cause="engine_dead" if loop_failed else "generic")
             self._sinks.clear()
             self._loop = None
             self._wake_event = None
@@ -837,6 +1039,8 @@ class DirectRuntime:
     def start(self, *, timeout_s: float = 10.0) -> None:
         """Launch the single-event-loop ingress driver on a dedicated rank-0 thread."""
         if self._thread is not None and self._thread.is_alive():
+            if self._stop_requested.is_set():
+                raise RuntimeError("DirectRuntime previous thread is still alive while stopping")
             return
         self._stop_requested.clear()
         self._started_event.clear()
@@ -861,16 +1065,25 @@ class DirectRuntime:
         )
         self._thread.start()
         if not self._started_event.wait(timeout=timeout_s):
+            self.request_stop()
             raise TimeoutError("DirectRuntime failed to start within timeout")
         if self._run_error is not None:
             raise RuntimeError(f"DirectRuntime failed during startup: {self._run_error}")
 
     def stop(self, *, timeout_s: float = 10.0) -> None:
-        """Stop the dedicated event-loop thread and close the worker adapter."""
+        """Stop the dedicated event-loop thread and close the worker adapter.
+
+        Raises:
+            TimeoutError: If the runtime thread does not exit within ``timeout_s``;
+                in that case the thread reference, adapter, and sinks are retained
+                so the live thread is not mutated underneath it.
+        """
         self.request_stop()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout_s)
+            if thread.is_alive():
+                raise TimeoutError(f"DirectRuntime thread did not exit within {timeout_s}s")
         self._thread = None
         self._adapter.close()
         self._sinks.clear()

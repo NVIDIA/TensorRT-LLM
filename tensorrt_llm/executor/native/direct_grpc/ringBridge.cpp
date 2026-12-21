@@ -206,12 +206,6 @@ size_t SessionOutbox::drainCore(size_t maxRows, AllocFn&& allocTargets)
     return count;
 }
 
-PushStatus SessionOutbox::tryPushRow(RowInput const& input)
-{
-    auto const guard = acquireBusy(mPushBusy);
-    return tryPushRowLocked(input);
-}
-
 std::pair<size_t, PushStatus> SessionOutbox::tryPushBatch(std::span<RowInput const> rows)
 {
     auto const guard = acquireBusy(mPushBusy);
@@ -652,7 +646,9 @@ void initDirectRingBindings(nb::module_& m)
     m.attr("ROW_FLAG_OMIT_FIRST_LOGPROB") = kRowFlagOmitFirstLogprob;
     m.attr("ROW_FLAG_HAS_CUM_LOGPROB") = kRowFlagHasCumLogprob;
 
-    nb::enum_<PushStatus>(m, "PushStatus", "Push status; retry FULL/BACKPRESSURE_HARD, stop on CLOSED/TOO_LARGE.")
+    nb::enum_<PushStatus>(m, "PushStatus",
+        "Non-blocking push status. FULL is retryable on RingBridge (ingress); on SessionOutbox (egress), FULL, "
+        "BACKPRESSURE_HARD, CLOSED, and TOO_LARGE are terminal for the session.")
         .value("OK", PushStatus::kOk)
         .value("FULL", PushStatus::kFull)
         .value("CLOSED", PushStatus::kClosed)
@@ -777,6 +773,7 @@ void initDirectRingBindings(nb::module_& m)
         .def(nb::init<size_t, uint64_t, uint64_t>(), nb::arg("egress_capacity") = kDefaultRingCapacity,
             nb::arg("soft_bytes") = kDefaultSoftBytes, nb::arg("hard_bytes") = kDefaultHardBytes)
         .def("close", &SessionOutbox::close, "Atomically fence write cursor so later pushes return CLOSED.")
+        .def_prop_ro("capacity", &SessionOutbox::capacity)
         .def_prop_ro("is_closed", &SessionOutbox::isClosed)
         .def_prop_ro("is_drained", &SessionOutbox::isDrained)
         .def("push_step_rows", &DirectRingBindingAccess::pushStepRowsPy, nb::arg("rows"), nb::arg("step_seq") = 0U,

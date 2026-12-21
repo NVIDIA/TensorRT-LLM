@@ -108,6 +108,9 @@ public:
     [[nodiscard]] bool isStalled(SessionOutbox const& outbox,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const noexcept;
 
+    //! Drain all currently available rows from outbox into mBufferedRows and update the stall anchor.
+    void drainOutboxIntoBuffer(SessionOutbox& outbox);
+
     //! Drain rows from outbox (plus any queued acks) and serialize the next ServerMessage without touching the GIL.
     [[nodiscard]] CoalescedMessage buildNextMessage(
         SessionOutbox& outbox, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
@@ -131,6 +134,7 @@ private:
         uint64_t wireBytes = 0U;
     };
 
+    size_t drainOutboxRows(SessionOutbox& outbox);
     uint64_t expandStepSeq(uint32_t stepSeq32) noexcept;
     void trackStallAnchor(bool active, std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] bool isBacklogged(SessionStats const& st) const noexcept;

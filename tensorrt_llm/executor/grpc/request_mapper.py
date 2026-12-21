@@ -51,6 +51,7 @@ class RequestMappingMeta:
     requested_max_tokens: int | None
     want_logprobs: bool
     want_cum_logprob: bool
+    want_decoding_stats: bool = False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -155,36 +156,25 @@ def _build_sampling_params(req: pb.request_pb2.Request) -> tuple[SamplingParams,
 
     # Output options
     logprob_rank = bool(out.logprob_rank) if out.HasField("logprob_rank") else True
-    prompt_logprob_rank = (
-        bool(out.prompt_logprob_rank) if out.HasField("prompt_logprob_rank") else logprob_rank
-    )
     if out.HasField("logprobs"):
         lp_k = int(out.logprobs)
         sp_kwargs["logprobs"] = lp_k
         if lp_k == 0 and not logprob_rank and not is_beam:
             sp_kwargs["logprobs_simple_format"] = True
     if out.HasField("prompt_logprobs"):
-        plp_k = int(out.prompt_logprobs)
-        sp_kwargs["prompt_logprobs"] = plp_k
-        if plp_k == 0 and not prompt_logprob_rank:
-            sp_kwargs["prompt_logprobs_simple_format"] = True
+        raise ValueError("OutputOptions.prompt_logprobs is not supported on direct rank-0 serving")
 
     if out.HasField("tensors"):
         t = out.tensors
-        if t.context_logits:
-            sp_kwargs["return_context_logits"] = True
-        if t.generation_logits:
-            sp_kwargs["return_generation_logits"] = True
-        if t.encoder_output:
-            sp_kwargs["return_encoder_output"] = True
-        if t.routed_experts:
-            sp_kwargs["return_routed_experts"] = True
-        additional_names: list[str] = []
-        for name in list(t.additional_generation) + list(t.additional_context):
-            if name not in additional_names:
-                additional_names.append(str(name))
-        if additional_names:
-            sp_kwargs["additional_model_outputs"] = additional_names
+        if (
+            t.context_logits
+            or t.generation_logits
+            or t.encoder_output
+            or t.routed_experts
+            or t.additional_generation
+            or t.additional_context
+        ):
+            raise ValueError("OutputOptions.tensors is not supported on direct rank-0 serving")
 
     if out.HasField("metrics"):
         m = out.metrics
@@ -322,6 +312,15 @@ def _build_kv_hints(hints: pb.request_pb2.KvHints) -> dict[str, object]:
     return env_dict
 
 
+def _materialize_token_ids(tokens: Sequence[int]) -> list[int]:
+    tolist = getattr(tokens, "tolist", None)
+    if callable(tolist):
+        converted = tolist()
+        if isinstance(converted, list):
+            return converted
+    return list(tokens)
+
+
 def map_request_proto(
     req: pb.request_pb2.Request,
     *,
@@ -334,10 +333,25 @@ def map_request_proto(
     """
     if not req.HasField("handle"):
         raise ValueError("Request missing required handle")
+    if req.phase != pb.common_pb2.PHASE_AGGREGATED:
+        raise ValueError(
+            f"Unsupported Request.phase={int(req.phase)}; "
+            "direct rank-0 supports aggregated mode only"
+        )
+    if req.HasField("disagg"):
+        raise ValueError("Disaggregated Request.disagg is not supported on direct rank-0 serving")
+    if req.HasField("mm") and (
+        req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE or bool(req.mm.ListFields())
+    ):
+        raise ValueError("Multimodal Request.mm is not supported on direct rank-0 serving")
+    if req.accepts_external_tensor_results:
+        raise ValueError(
+            "Request.accepts_external_tensor_results is not supported on direct rank-0 serving"
+        )
     if prompt_tokens_override is not None:
-        prompt_tokens = [int(t) for t in prompt_tokens_override]
+        prompt_tokens = _materialize_token_ids(prompt_tokens_override)
     else:
-        prompt_tokens = [int(t) for t in req.prompt_tokens]
+        prompt_tokens = list(req.prompt_tokens)
     if not prompt_tokens:
         raise ValueError("Request.prompt_tokens must not be empty")
 
@@ -392,7 +406,7 @@ def map_request_proto(
         "prompt_token_ids": prompt_tokens,
         "sampling_params": sp,
         "encoder_input_token_ids": (
-            [int(t) for t in req.encoder_input_tokens] if req.encoder_input_tokens else None
+            list(req.encoder_input_tokens) if req.encoder_input_tokens else None
         ),
         "lora_request": lora_req,
         "streaming": bool(req.streaming),
@@ -423,6 +437,7 @@ def map_request_proto(
     out_opts = req.output if req.HasField("output") else pb.request_pb2.OutputOptions()
     want_logprobs = out_opts.HasField("logprobs")
     want_cum_logprob = want_logprobs or is_beam or expected_sequences > 1
+    want_decoding_stats = bool(out_opts.HasField("metrics") and out_opts.metrics.decoding_stats)
     requested_max_tokens = (
         int(req.stop.max_tokens)
         if (req.HasField("stop") and req.stop.HasField("max_tokens"))
@@ -438,6 +453,7 @@ def map_request_proto(
         requested_max_tokens=requested_max_tokens,
         want_logprobs=want_logprobs,
         want_cum_logprob=want_cum_logprob,
+        want_decoding_stats=want_decoding_stats,
     )
     return MappedDirectRequest(generation_request=gen_req, meta=meta)
 

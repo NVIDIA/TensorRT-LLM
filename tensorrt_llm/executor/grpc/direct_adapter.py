@@ -20,9 +20,10 @@ from tensorrt_llm.logger import logger
 
 from ..base_worker import BaseWorker
 from ..request import GenerationRequest
-from ..utils import ErrorResponse, RequestError, ResponseWrapper
+from ..utils import ErrorResponse, RequestError, RequestRejectedError, ResponseWrapper
 
 _State = Literal["queued", "submitting", "in_flight", "retiring", "terminal"]
+_ErrorCause = Literal["generic", "engine_dead", "rejected"]
 
 
 class CancelOutcome(enum.Enum):
@@ -57,6 +58,7 @@ class DirectResponseItem(NamedTuple):
     finish_reasons: tuple[tllm.FinishReason, ...] = ()
     raw_response: object = None
     sequence_index: int = 0
+    error_cause: _ErrorCause = "generic"
 
 
 class SessionSink(Protocol):
@@ -166,59 +168,78 @@ def _base_worker_released_handles(worker: BaseWorker, exc: BaseException) -> boo
     return False
 
 
+def _worker_fatal_error(worker: object) -> object | None:
+    """Return the active fatal engine/worker error, or ``None`` if healthy."""
+    engine = getattr(worker, "engine", None)
+    if engine is not None:
+        err = getattr(engine, "execution_error", None)
+        if err is not None:
+            return err
+        err = getattr(engine, "_event_loop_error", None)
+        if err is not None:
+            return err
+        err = getattr(engine, "_fatal_error", None)
+        if err is not None:
+            return err
+    return getattr(worker, "_fatal_error", None)
+
+
+def _release_mp_handles(mp: object) -> bool:
+    if mp is None:
+        return False
+    release = getattr(mp, "release_handles", None)
+    if not callable(release):
+        return False
+    try:
+        release()
+        return True
+    except Exception as exc:
+        logger.warning(f"Failed to release request multimodal handles: {exc}")
+        return False
+
+
 def _release_request_handles(request: GenerationRequest | None) -> None:
     if request is None:
         return
     mp = getattr(request, "multimodal_params", None)
     dp = getattr(request, "disaggregated_params", None)
-    mm_handle_ids: set[int] = set()
-    use_verified_handles = bool(mp is not None and getattr(mp, "_require_verified_handles", False))
-    candidate_mm_ids: set[int] = set()
-    if dp is not None:
-        from ..zmq_wire.tensor_handles import (
-            _collect_external_tensor_handles,
-            iter_verified_tensor_handles,
-            release_external_tensor_handle,
-        )
+    if dp is None:
+        _release_mp_handles(mp)
+        return
 
-        collect_handles = (
-            iter_verified_tensor_handles
-            if use_verified_handles
-            else _collect_external_tensor_handles
-        )
-        if mp is not None:
-            try:
-                candidate_mm_ids.update(
-                    id(h) for h in collect_handles(getattr(mp, "multimodal_data", None))
-                )
-            except Exception as exc:
-                logger.warning(f"Failed to inspect multimodal handles before release: {exc}")
-    mp_released = False
+    from ..zmq_wire.tensor_handles import (
+        _collect_external_tensor_handles,
+        iter_verified_tensor_handles,
+        release_external_tensor_handle,
+    )
+
+    use_verified_handles = bool(mp is not None and getattr(mp, "_require_verified_handles", False))
+    collect_handles = (
+        iter_verified_tensor_handles if use_verified_handles else _collect_external_tensor_handles
+    )
+    candidate_mm_ids: set[int] = set()
     if mp is not None:
-        release = getattr(mp, "release_handles", None)
-        if callable(release):
-            try:
-                release()
-                mp_released = True
-            except Exception as exc:
-                logger.warning(f"Failed to release request multimodal handles: {exc}")
-    if mp_released:
-        mm_handle_ids.update(candidate_mm_ids)
-    if dp is not None:
-        handles_to_release = collect_handles(
-            getattr(dp, "multimodal_embedding_handles", None),
-            getattr(dp, "mrope_position_ids_handle", None),
-            getattr(dp, "mrope_position_deltas_handle", None),
-        )
-        for handle in handles_to_release:
-            if id(handle) in mm_handle_ids:
-                continue
-            mm_handle_ids.add(id(handle))
-            try:
-                release_external_tensor_handle(handle)
-            except Exception as exc:
-                logger.warning(f"Failed to release disaggregated tensor handle: {exc}")
-        _clear_disagg_handle_attrs(dp)
+        try:
+            candidate_mm_ids.update(
+                id(h) for h in collect_handles(getattr(mp, "multimodal_data", None))
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to inspect multimodal handles before release: {exc}")
+    mm_handle_ids: set[int] = set(candidate_mm_ids) if _release_mp_handles(mp) else set()
+    handles_to_release = collect_handles(
+        getattr(dp, "multimodal_embedding_handles", None),
+        getattr(dp, "mrope_position_ids_handle", None),
+        getattr(dp, "mrope_position_deltas_handle", None),
+    )
+    for handle in handles_to_release:
+        if id(handle) in mm_handle_ids:
+            continue
+        mm_handle_ids.add(id(handle))
+        try:
+            release_external_tensor_handle(handle)
+        except Exception as exc:
+            logger.warning(f"Failed to release disaggregated tensor handle: {exc}")
+    _clear_disagg_handle_attrs(dp)
 
 
 def _response_is_final(rsp: object) -> bool:
@@ -233,9 +254,26 @@ def _response_is_final(rsp: object) -> bool:
     return bool(getattr(res, "is_final", False)) if res is not None else False
 
 
-def _err(entry: _Entry, msg: str, raw: object = None) -> DirectResponseItem:
+def _err(
+    entry: _Entry,
+    msg: str,
+    raw: object = None,
+    *,
+    cause: _ErrorCause = "generic",
+) -> DirectResponseItem:
     return DirectResponseItem(
-        entry.stream.sid, entry.handle, entry.cid, True, True, False, msg, (), (), raw
+        entry.stream.sid,
+        entry.handle,
+        entry.cid,
+        True,
+        True,
+        False,
+        msg,
+        (),
+        (),
+        raw,
+        0,
+        cause,
     )
 
 
@@ -247,12 +285,17 @@ def _response_client_id(rsp: object) -> int | None:
 
 def _from_rsp(entry: _Entry, rsp: object) -> DirectResponseItem:
     if isinstance(rsp, ErrorResponse):
-        return _err(entry, str(rsp.error_msg), rsp)
+        cause: _ErrorCause = (
+            "rejected" if isinstance(rsp.error_msg, RequestRejectedError) else "generic"
+        )
+        return _err(entry, str(rsp.error_msg), rsp, cause=cause)
     inner = rsp._response if isinstance(rsp, ResponseWrapper) else rsp
     if not isinstance(inner, (LlmResponse, tllm.Response)):
         raise TypeError(f"Unsupported engine response type: {type(inner).__name__}")
     if inner.has_error():
-        return _err(entry, str(inner.error_msg), rsp)
+        raw_err = inner.error_msg
+        cause = "rejected" if isinstance(raw_err, RequestRejectedError) else "generic"
+        return _err(entry, str(raw_err), rsp, cause=cause)
     res = inner.result
     if res is None:
         raise ValueError(f"Engine response for client_id={entry.cid} has no result")
@@ -289,6 +332,8 @@ class DirectWorkerAdapter:
     Args:
         worker: Fresh rank-0 ``BaseWorker`` with no result, postprocess, or
             frontend queues registered.
+        on_fatal_error: Optional callback invoked at most once with a fatal
+            error message after pending terminal error rows have been pushed.
 
     Raises:
         RuntimeError: If ``worker`` already has a queue registered.
@@ -312,6 +357,8 @@ class DirectWorkerAdapter:
         self._worker = worker
         self._on_fatal_error = on_fatal_error
         self._fatal_notified = False
+        self._pending_fatal_msg: str | None = None
+        self._inflight_pushes = 0
         self._lock = threading.Lock()
         self._submit_cond = threading.Condition(self._lock)
         self._submitting_threads: dict[int, int] = {}
@@ -322,6 +369,44 @@ class DirectWorkerAdapter:
         self._queue_bridge = _DirectResultQueue(self._on_step_batch, self._on_crash_item)
         worker.set_result_queue(self._queue_bridge)
 
+    def _has_live_entries_locked(self) -> bool:
+        return any(
+            entry.state != "terminal"
+            for stream in self._streams.values()
+            for entry in stream.entries.values()
+        )
+
+    def has_live_entries(self) -> bool:
+        """Return ``True`` if any stream still tracks a non-terminal entry."""
+        with self._lock:
+            return self._has_live_entries_locked()
+
+    def has_inflight_push(self) -> bool:
+        """Return ``True`` if any ``SessionSink.try_push_batch`` call is in flight."""
+        with self._lock:
+            return self._inflight_pushes > 0
+
+    @property
+    def pending_fatal_message(self) -> str | None:
+        """Return any deferred fatal error message awaiting push/entry drain, or ``None``."""
+        with self._lock:
+            return None if self._fatal_notified else self._pending_fatal_msg
+
+    def notify_fatal_error(self, message: str) -> None:
+        """Invoke ``on_fatal_error(message)`` at most once across all fatal paths."""
+        notify: Callable[[str], None] | None = None
+        with self._lock:
+            if self._fatal_notified:
+                return
+            self._fatal_notified = True
+            self._pending_fatal_msg = None
+            notify = self._on_fatal_error
+        if notify is not None:
+            try:
+                notify(message)
+            except Exception as exc:
+                logger.warning(f"on_fatal_error callback failed: {exc}")
+
     def _live(self, stream: _Stream | None) -> bool:
         return stream is not None and not stream.closed and self._streams.get(stream.sid) is stream
 
@@ -329,6 +414,7 @@ class DirectWorkerAdapter:
         if not self._live(stream):
             return None
         stream.pushing += 1
+        self._inflight_pushes += 1
         return stream.sink
 
     def _begin_retire_locked(self, entry: _Entry) -> tuple[bool, GenerationRequest | None]:
@@ -352,6 +438,7 @@ class DirectWorkerAdapter:
         dropped_reqs: list[GenerationRequest],
         *,
         error_msg: str | None = None,
+        error_cause: _ErrorCause = "generic",
     ) -> list[DirectResponseItem]:
         stream.closed = True
         if self._streams.get(stream.sid) is stream:
@@ -370,7 +457,7 @@ class DirectWorkerAdapter:
                 entry.state = "terminal"
             self._by_cid.pop(entry.cid, None)
             if error_msg is not None:
-                items.append(_err(entry, error_msg))
+                items.append(_err(entry, error_msg, cause=error_cause))
         stream.entries.clear()
         return items
 
@@ -391,7 +478,7 @@ class DirectWorkerAdapter:
             reason = f"sink error: {exc}"
         self._notify_disconnect(stream, reason)
 
-    def close(self) -> None:
+    def close(self, *, error_cause: _ErrorCause = "generic") -> None:
         """Close the adapter, emit ``"adapter closed"`` to active entries, and abort in-flight work.
 
         Fences any concurrent ``_exec_submit()`` calls running on other threads so
@@ -400,6 +487,10 @@ class DirectWorkerAdapter:
         immediately after that push completes so terminal close items always arrive
         last; a stream whose in-flight push is refused by its sink receives
         ``on_backpressure_disconnect`` in place of ``"adapter closed"`` items.
+
+        Args:
+            error_cause: Cause tag attached to synthesized close error items
+                (``"engine_dead"`` on fatal loop exit; ``"generic"`` for planned stop).
         """
         to_notify: list[tuple[_Stream, list[DirectResponseItem]]] = []
         aborts: list[int] = []
@@ -415,7 +506,11 @@ class DirectWorkerAdapter:
             for stream in list(self._streams.values()):
                 if not stream.closed:
                     items = self._teardown_stream_locked(
-                        stream, aborts, dropped_reqs, error_msg="adapter closed"
+                        stream,
+                        aborts,
+                        dropped_reqs,
+                        error_msg="adapter closed",
+                        error_cause=error_cause,
                     )
                     if items:
                         if stream.pushing > 0:
@@ -442,20 +537,47 @@ class DirectWorkerAdapter:
             except Exception as exc:
                 logger.warning(f"Failed to abort direct client_id={cid}: {exc}")
 
-    def _finish(self, entry: _Entry, err_msg: str | None = None) -> None:
+    def _ready_pending_fatal_locked(self) -> str | None:
+        if (
+            self._pending_fatal_msg is not None
+            and not self._fatal_notified
+            and self._inflight_pushes == 0
+            and not self._has_live_entries_locked()
+        ):
+            return self._pending_fatal_msg
+        return None
+
+    def _finish(
+        self,
+        entry: _Entry,
+        err_msg: str | None = None,
+        *,
+        error_cause: _ErrorCause = "generic",
+    ) -> None:
         sink: SessionSink | None = None
+        pending_fatal: str | None = None
         with self._lock:
             if entry.state in ("retiring", "terminal"):
                 return
             if err_msg is None:
                 self._finalize_retire_locked(entry)
-                return
-            self._begin_retire_locked(entry)
-            sink = self._claim_sink_locked(entry.stream)
-            if sink is None:
-                self._finalize_retire_locked(entry)
-                return
-        self._push_with_sink(entry.stream, sink, (_err(entry, err_msg),), (entry,))
+                pending_fatal = self._ready_pending_fatal_locked()
+            else:
+                self._begin_retire_locked(entry)
+                sink = self._claim_sink_locked(entry.stream)
+                if sink is None:
+                    self._finalize_retire_locked(entry)
+                    pending_fatal = self._ready_pending_fatal_locked()
+        if pending_fatal is not None:
+            self.notify_fatal_error(pending_fatal)
+        if err_msg is None or sink is None:
+            return
+        self._push_with_sink(
+            entry.stream,
+            sink,
+            (_err(entry, err_msg, cause=error_cause),),
+            (entry,),
+        )
 
     def _detach_stream(self, stream: _Stream) -> None:
         aborts: list[int] = []
@@ -622,10 +744,14 @@ class DirectWorkerAdapter:
             if cancel_item is not None:
                 self._push_with_sink(entry.stream, cancel_sink, (cancel_item,), (entry,))
             return False
-        err = getattr(self._worker.engine, "_event_loop_error", None)
+        err = _worker_fatal_error(self._worker)
         if err is not None:
             _release_request_handles(request)
-            self._finish(entry, f"Event loop terminated with error: {err}")
+            self._finish(
+                entry,
+                f"Event loop terminated with error: {err}",
+                error_cause="engine_dead",
+            )
             return False
         try:
             self._worker.submit(request)
@@ -640,7 +766,10 @@ class DirectWorkerAdapter:
             else:
                 _release_request_handles(request)
             if isinstance(exc, RequestError):
-                self._finish(entry, str(exc))
+                cause: _ErrorCause = (
+                    "rejected" if isinstance(exc, RequestRejectedError) else "generic"
+                )
+                self._finish(entry, str(exc), error_cause=cause)
                 return False
             if isolate_errors:
                 logger.warning(
@@ -651,10 +780,14 @@ class DirectWorkerAdapter:
                 return False
             self._finish(entry)
             raise
-        err = getattr(self._worker.engine, "_event_loop_error", None)
+        err = _worker_fatal_error(self._worker)
         if err is not None and self._worker._pop_result(entry.cid) is not None:
             # The crash broadcast covers only requests already in worker._results.
-            self._finish(entry, f"Event loop terminated with error: {err}")
+            self._finish(
+                entry,
+                f"Event loop terminated with error: {err}",
+                error_cause="engine_dead",
+            )
             return True
         with self._lock:
             done = entry.state in ("retiring", "terminal")
@@ -785,20 +918,25 @@ class DirectWorkerAdapter:
         if aborts:
             self._abort_many(aborts)
 
-    def _on_crash_item(self, error_response: ErrorResponse) -> None:
-        msg = str(error_response.error_msg)
-        self._on_step_batch((error_response,))
-        self._fail_all_pending(msg)
-        notify: Callable[[str], None] | None = None
+    def handle_fatal_error(self, msg: str) -> None:
+        """Fail remaining queued/live entries with ENGINE_DEAD and notify DEAD once drained."""
         with self._lock:
-            if not self._fatal_notified and self._on_fatal_error is not None:
-                self._fatal_notified = True
-                notify = self._on_fatal_error
-        if notify is not None:
-            try:
-                notify(msg)
-            except Exception as exc:
-                logger.warning(f"on_fatal_error callback failed: {exc}")
+            if self._fatal_notified and not self._has_live_entries_locked():
+                return
+        self._fail_all_pending(msg)
+        notify_now = False
+        with self._lock:
+            if not self._fatal_notified:
+                if self._inflight_pushes > 0 or self._has_live_entries_locked():
+                    if self._pending_fatal_msg is None:
+                        self._pending_fatal_msg = msg
+                else:
+                    notify_now = True
+        if notify_now:
+            self.notify_fatal_error(msg)
+
+    def _on_crash_item(self, error_response: ErrorResponse) -> None:
+        self.handle_fatal_error(str(error_response.error_msg))
 
     def _fail_all_pending(self, msg: str) -> None:
         """Emit terminal ERROR rows for all remaining active entries across live streams before DEAD."""
@@ -822,7 +960,7 @@ class DirectWorkerAdapter:
                             assert sink is not None
                             bucket = (stream, sink, [], [])
                             buckets[id(stream)] = bucket
-                        bucket[2].append(_err(entry, msg))
+                        bucket[2].append(_err(entry, msg, cause="engine_dead"))
                         bucket[3].append(entry)
                     else:
                         self._finalize_retire_locked(entry)
@@ -852,6 +990,7 @@ class DirectWorkerAdapter:
         if sink is None:
             return refused, deferred_close, deferred_disconnect
         stream.pushing -= 1
+        self._inflight_pushes -= 1
         if not ok and reason is not None:
             refused = ([], [])
             if not stream.closed:
@@ -905,3 +1044,7 @@ class DirectWorkerAdapter:
                     self._notify_disconnect(stream, deferred_disconnect)
                 if refused is not None:
                     self._abort_many(refused[0])
+                with self._lock:
+                    pending_fatal = self._ready_pending_fatal_locked()
+                if pending_fatal is not None:
+                    self.notify_fatal_error(pending_fatal)

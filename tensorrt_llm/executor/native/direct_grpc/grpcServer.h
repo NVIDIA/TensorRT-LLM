@@ -29,6 +29,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -77,31 +78,19 @@ struct SessionEvent
     std::string closeReason{};
 };
 
-//! Atomic/snapshot load counters served zero-GIL by ControlService.GetLoad.
-struct LoadSnapshot
-{
-    uint32_t runningRequests = 0U;
-    uint32_t queuedRequests = 0U;
-    uint32_t kvBlocksUsed = 0U;
-    uint32_t kvBlocksTotal = 0U;
-    uint32_t kvBlocksHostUsed = 0U;
-    uint32_t kvBlocksHostTotal = 0U;
-    uint64_t runningTokens = 0U;
-    uint64_t waitingTokens = 0U;
-    uint32_t prefillBatchSize = 0U;
-    uint32_t decodeBatchSize = 0U;
-    uint64_t droppedRows = 0U;
-    bool hasKvBlocksFree = false;
-    uint32_t kvBlocksFree = 0U;
-};
+//! Default ring and session backpressure parameters for DirectServerConfig (single source of truth).
+constexpr size_t kDefaultServerRingCapacity = 8192U;
+constexpr uint64_t kDefaultSessionSoftUnconsumedBytes = uint64_t{16U} << 20U;
+constexpr uint64_t kDefaultSessionHardUnconsumedBytes = uint64_t{64U} << 20U;
+constexpr uint32_t kDefaultStopGraceMs = 2000U;
 
 //! Runtime configuration for DirectGrpcServer.
 struct DirectServerConfig
 {
     std::string bindAddress = "127.0.0.1:0"; //!< UDS ("unix:///...") or TCP ("host:port").
     bool allowNonLoopbackTcp = false;        //!< Must be explicitly true to bind non-loopback plaintext TCP.
-    size_t ingressRingCapacity = kDefaultRingCapacity;
-    size_t egressRingCapacity = kDefaultRingCapacity;
+    size_t ingressRingCapacity = kDefaultServerRingCapacity;
+    size_t egressRingCapacity = kDefaultServerRingCapacity;
     uint32_t maxRowsPerFrame = 256U;
     uint64_t maxFrameBytes = uint64_t{4U} << 20U;
     uint32_t maxInflightRequests = 4096U;
@@ -113,8 +102,8 @@ struct DirectServerConfig
     uint32_t progressIntervalMs = 250U;
     uint32_t mergeUnconsumedFrames = 16U;
     uint64_t mergeUnconsumedBytes = uint64_t{1U} << 20U;
-    uint64_t sessionSoftUnconsumedBytes = kDefaultSoftBytes;
-    uint64_t sessionHardUnconsumedBytes = kDefaultHardBytes;
+    uint64_t sessionSoftUnconsumedBytes = kDefaultSessionSoftUnconsumedBytes;
+    uint64_t sessionHardUnconsumedBytes = kDefaultSessionHardUnconsumedBytes;
     uint32_t sessionStallTimeoutMs = 30000U;
     uint32_t sessionHandshakeTimeoutMs = 10000U;
     uint32_t maxSessions = 256U;
@@ -138,8 +127,8 @@ public:
     //! Bind the configured UDS or TCP endpoint and start serving callbacks (0% GIL).
     void start();
 
-    //! Idempotently stop the server, drain/close active sessions, and join background threads.
-    void stop(uint32_t graceMs = 2000U);
+    //! Idempotently stop the server, gracefully close accepted sessions, and join background threads.
+    void stop(uint32_t graceMs = kDefaultStopGraceMs);
 
     [[nodiscard]] bool isRunning() const noexcept;
     [[nodiscard]] std::string boundAddress() const;
@@ -151,10 +140,13 @@ public:
     void enterDraining(std::string message = "host draining");
     void enterDead(std::string message = "engine dead");
 
+    //! Queue cancellation events for every active handle across all accepted sessions.
+    size_t cancelAllSessions(uint32_t reason = static_cast<uint32_t>(::trtllm::engine::v1::CANCEL_REASON_SHUTDOWN));
+
     //! Update zero-GIL snapshots published by ControlService and SessionAccepted.
     void updateCapabilities(::trtllm::engine::v1::Capabilities capabilities);
     void updateCapabilitiesBytes(std::string_view serializedCapabilities);
-    void updateLoadSnapshot(LoadSnapshot const& snapshot);
+    void updateLoadInfoBytes(std::string const& payload);
     void updateKvCapacityBytes(std::string_view serializedKvCapacity);
 
     //! Shared MPSC ingress ring fed by C++20 gRPC callbacks and drained by Python DirectRuntime.
@@ -169,10 +161,10 @@ public:
     //! Look up the per-session SPSC outbox (returns nullptr if session is closed/unknown).
     [[nodiscard]] std::shared_ptr<SessionOutbox> getSessionOutbox(uint64_t sessionId) const;
 
-    //! Wake C++20 callback transport to drain SessionOutbox and write columnar Frames (0% GIL).
+    //! Drain SessionOutbox on the caller's thread, build the next columnar Frame, and issue StartWrite (0% GIL).
     void notifySessionEgress(uint64_t sessionId);
 
-    //! Close a specific slow consumer session from Layer 2 without affecting other sessions.
+    //! Force-close a specific session with UNAVAILABLE and the given reason without affecting other sessions.
     void closeSessionSlowConsumer(uint64_t sessionId, std::string reason);
 
     //! Non-blocking eventfd signalled on new ingress items or session lifecycle events (-1 if unavailable).
@@ -188,7 +180,9 @@ private:
     class SessionBidiReactor;
     struct SessionRecord;
 
-    void applyBuiltInHealthState(ServerHealthState state);
+    void applyBuiltInHealthState();
+    ServerHealthState transitionHealthStateLocked(
+        ServerHealthState desiredState, std::string detail, std::optional<bool> drainingOverride = std::nullopt);
     void broadcastNotice(
         ::trtllm::engine::v1::SessionNoticeKind kind, std::string const& message, bool closeAfterNotice);
     void pushSessionEvent(SessionEvent event);
@@ -213,6 +207,9 @@ private:
     bool mStopped = false;
     std::string mBoundAddress;
     std::string mBoundUdsPath;
+    uint64_t mBoundUdsDev = 0U;
+    uint64_t mBoundUdsIno = 0U;
+    bool mHasBoundUdsIdentity = false;
     int mBoundPort = 0;
     std::atomic<uint64_t> mStartedAtUnixMs{0U};
 
@@ -222,9 +219,9 @@ private:
     std::atomic<uint64_t> mTotalInflight{0U};
 
     mutable std::mutex mSnapshotMu;
-    ProtocolValidator mValidator;
+    std::shared_ptr<ProtocolValidator const> mValidator;
     std::string mHealthDetail{"initializing"};
-    LoadSnapshot mLoadSnapshot{};
+    ::trtllm::engine::v1::LoadInfo mLoadInfo{};
     ::trtllm::engine::v1::KvCapacityResponse mKvCapacity{};
 
     mutable std::mutex mSessionsMu;

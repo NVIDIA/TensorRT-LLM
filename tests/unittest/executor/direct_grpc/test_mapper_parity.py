@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""DR-10=B dual-track parity tests: direct request_mapper vs zmq_wire.codec.request_from_proto."""
+"""Parity and validation tests for direct request_mapper vs zmq_wire request reconstruction."""
 
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 from pathlib import Path
 
@@ -14,8 +15,14 @@ from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.executor.grpc import request_mapper as direct_mapper
 from tensorrt_llm.executor.zmq_wire import codec as zmq_codec
 from tensorrt_llm.executor.zmq_wire import worker_bridge as zmq_worker_bridge
+from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
+
+# SamplingParams fields where the direct rank-0 mapper intentionally differs from zmq_wire:
+# - include_stop_str_in_output: direct path preserves matched stop tokens for frontend trimming.
+# - bad / stop: placeholder strings carry the engine.v1 label while _bad_word_ids/_stop_word_ids match.
+_INTENDED_SP_DIFF_FIELDS = frozenset({"include_stop_str_in_output", "bad", "stop"})
 
 
 def _build_rich_request(
@@ -25,6 +32,7 @@ def _build_rich_request(
     num_sequences: int = 1,
     logprobs_k: int | None = None,
     guided_kind: str | None = None,
+    multi_stop: bool = False,
 ) -> pb.request_pb2.Request:
     req = pb.request_pb2.Request(
         handle=handle,
@@ -58,7 +66,7 @@ def _build_rich_request(
     req.stop.pad_id = 0
     req.stop.ignore_eos = False
     seq1 = req.stop.sequences.add()
-    seq1.tokens.extend([99])
+    seq1.tokens.extend([99, 100] if multi_stop else [99])
     bseq = req.stop.bad_sequences.add()
     bseq.tokens.extend([88, 89])
 
@@ -110,26 +118,28 @@ def test_direct_mapper_has_zero_zmq_wire_dependency() -> None:
 
 
 @pytest.mark.parametrize(
-    ("use_beam", "num_sequences", "logprobs_k", "guided_kind"),
+    ("use_beam", "num_sequences", "logprobs_k", "guided_kind", "multi_stop"),
     [
-        (False, 1, None, None),
-        (False, 3, 5, "json_schema"),
-        (False, 1, 0, "regex"),
-        (False, 1, None, "choice"),
-        (True, 1, 2, None),
+        (False, 1, None, None, False),
+        (False, 3, 5, "json_schema", False),
+        (False, 1, 0, "regex", False),
+        (False, 1, None, "choice", True),
+        (True, 1, 2, None, False),
     ],
 )
-def test_direct_mapper_matches_zmq_wire_request_from_proto(
+def test_direct_mapper_matches_zmq_wire_request_reconstruction(
     use_beam: bool,
     num_sequences: int,
     logprobs_k: int | None,
     guided_kind: str | None,
+    multi_stop: bool,
 ) -> None:
     proto = _build_rich_request(
         use_beam=use_beam,
         num_sequences=num_sequences,
         logprobs_k=logprobs_k,
         guided_kind=guided_kind,
+        multi_stop=multi_stop,
     )
     mapped = direct_mapper.map_request_proto(proto)
     direct_req = mapped.generation_request
@@ -143,6 +153,8 @@ def test_direct_mapper_matches_zmq_wire_request_from_proto(
     assert direct_req.streaming == zmq_req.streaming
     assert direct_req.cache_salt == zmq_req.cache_salt
     assert direct_req.priority == pytest.approx(zmq_req.priority)
+    assert direct_req.arrival_time is not None
+    assert direct_req.arrival_time == zmq_req.arrival_time
     assert direct_req.trace_headers == zmq_req.trace_headers
     assert direct_req.kv_hints == zmq_req.kv_hints
 
@@ -150,31 +162,32 @@ def test_direct_mapper_matches_zmq_wire_request_from_proto(
     zsp = zmq_req.sampling_params
     assert dsp.detokenize is False
     assert dsp.include_stop_str_in_output is True
-    for attr in (
-        "n",
-        "best_of",
-        "use_beam_search",
-        "max_tokens",
-        "min_tokens",
-        "end_id",
-        "pad_id",
-        "ignore_eos",
-        "temperature",
-        "top_k",
-        "top_p",
-        "min_p",
-        "seed",
-        "repetition_penalty",
-        "presence_penalty",
-        "frequency_penalty",
-        "no_repeat_ngram_size",
-        "logprobs",
-        "stop_token_ids",
-        "embedding_bias",
-    ):
-        assert getattr(dsp, attr) == getattr(zsp, attr), f"SamplingParams.{attr} mismatch"
+    assert zsp.include_stop_str_in_output is False
+    assert dsp.logprobs_simple_format is (logprobs_k == 0 and not use_beam)
+    if guided_kind is not None:
+        assert dsp.guided_decoding is not None
+    if use_beam:
+        assert dsp.length_penalty == pytest.approx(1.2)
+    if multi_stop:
+        assert dsp._stop_word_ids == [[99, 100]]
+    else:
+        assert dsp.stop_token_ids == [99]
 
-    assert getattr(dsp, "_bad_word_ids", None) == getattr(zsp, "_bad_word_ids", None)
+    for sp_field in dataclasses.fields(SamplingParams):
+        name = sp_field.name
+        if name in _INTENDED_SP_DIFF_FIELDS:
+            if name in ("bad", "stop"):
+                d_val = getattr(dsp, name)
+                z_val = getattr(zsp, name)
+                assert (d_val is None) == (z_val is None), (
+                    f"SamplingParams.{name} presence mismatch"
+                )
+                if isinstance(d_val, list) and isinstance(z_val, list):
+                    assert len(d_val) == len(z_val)
+                    assert all(isinstance(s, str) and s for s in d_val)
+            continue
+        assert getattr(dsp, name) == getattr(zsp, name), f"SamplingParams.{name} mismatch"
+
     assert direct_req.lora_request is not None and zmq_req.lora_request is not None
     assert direct_req.lora_request.lora_int_id == zmq_req.lora_request.lora_int_id
     assert direct_req.lora_request.lora_name == zmq_req.lora_request.lora_name
@@ -186,10 +199,58 @@ def test_direct_mapper_prompt_tokens_override_and_bytes_entrypoint() -> None:
     proto = pb.request_pb2.Request(handle=99, prompt_tokens=[1, 2, 3], streaming=False)
     mapped = direct_mapper.map_request_bytes(
         proto.SerializeToString(),
-        prompt_tokens_override=[10, 20, 30, 40],
+        prompt_tokens_override=(10, 20, 30, 40),
     )
     assert mapped.meta.handle == 99
     assert mapped.meta.prompt_len == 4
     assert mapped.meta.streaming is False
     assert mapped.generation_request.prompt_token_ids == [10, 20, 30, 40]
     assert mapped.generation_request.id is None
+
+
+def test_direct_mapper_rejects_unsupported_mm_disagg_and_external_tensors() -> None:
+    """Direct aggregated mapper must reject multimodal, disaggregated, and external-tensor inputs."""
+    base_ok = pb.request_pb2.Request(
+        handle=1,
+        prompt_tokens=[10, 20],
+        streaming=True,
+        stop=pb.request_pb2.StopParams(end_id=2),
+    )
+    base_ok.mm.mode = pb.request_pb2.MULTIMODAL_MODE_NONE
+    assert direct_mapper.map_request_proto(base_ok).meta.handle == 1
+
+    req_mm = pb.request_pb2.Request(
+        handle=2,
+        prompt_tokens=[10, 20],
+        stop=pb.request_pb2.StopParams(end_id=2),
+    )
+    req_mm.mm.mode = pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    with pytest.raises(ValueError):
+        direct_mapper.map_request_proto(req_mm)
+
+    req_phase = pb.request_pb2.Request(
+        handle=3,
+        prompt_tokens=[10, 20],
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        stop=pb.request_pb2.StopParams(end_id=2),
+    )
+    with pytest.raises(ValueError):
+        direct_mapper.map_request_proto(req_phase)
+
+    req_disagg = pb.request_pb2.Request(
+        handle=4,
+        prompt_tokens=[10, 20],
+        stop=pb.request_pb2.StopParams(end_id=2),
+    )
+    req_disagg.disagg.request_id = 12345
+    with pytest.raises(ValueError):
+        direct_mapper.map_request_proto(req_disagg)
+
+    req_ext = pb.request_pb2.Request(
+        handle=5,
+        prompt_tokens=[10, 20],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        accepts_external_tensor_results=True,
+    )
+    with pytest.raises(ValueError):
+        direct_mapper.map_request_proto(req_ext)

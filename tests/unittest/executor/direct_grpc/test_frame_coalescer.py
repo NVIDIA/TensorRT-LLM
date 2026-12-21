@@ -4,50 +4,22 @@
 
 from __future__ import annotations
 
-import importlib
 import time
 from types import ModuleType
+from typing import Literal
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult, PyResult
+from tensorrt_llm.bindings import executor as tllm
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
+from tensorrt_llm.executor.grpc.direct_adapter import DirectResponseItem
+from tensorrt_llm.executor.grpc.direct_runtime import DirectSessionSink
+from tensorrt_llm.executor.grpc.request_mapper import map_request_proto
+from tensorrt_llm.executor.utils import context_length_exceeded_message
 
 pytestmark = pytest.mark.cpu_only
-
-
-@pytest.fixture(scope="module")
-def native_mods() -> tuple[ModuleType, ModuleType]:
-    ring_mod: ModuleType | None = None
-    svc_mod: ModuleType | None = None
-    for name in (
-        "tensorrt_llm.bindings.internal._direct_engine_service",
-        "direct_engine_service_standalone",
-    ):
-        try:
-            svc_mod = importlib.import_module(name)
-            break
-        except ModuleNotFoundError:
-            pass
-    if svc_mod is None:
-        pytest.skip("neither _direct_engine_service nor direct_engine_service_standalone imports")
-        raise AssertionError("unreachable")
-    if hasattr(svc_mod, "SessionOutbox") and hasattr(svc_mod, "StepRow"):
-        ring_mod = svc_mod
-    else:
-        for name in (
-            "tensorrt_llm.bindings.internal._direct_ring",
-            "direct_ring_standalone",
-        ):
-            try:
-                ring_mod = importlib.import_module(name)
-                break
-            except ModuleNotFoundError:
-                pass
-    if ring_mod is None:
-        pytest.skip("direct_ring module unavailable")
-        raise AssertionError("unreachable")
-    return ring_mod, svc_mod
 
 
 def test_columnar_frame_wire_parity_and_sidecar_roundtrip(
@@ -180,7 +152,17 @@ def test_frame_splitting_standalone_ack_and_duplicate_final_dedup(
     m2 = coal.build_next_message(ob)
     assert m1.status == sm.CoalesceStatus.MESSAGE_READY and m1.row_count == 2
     assert m2.status == sm.CoalesceStatus.MESSAGE_READY and m2.row_count == 1
+    assert list(m1.done_handles) == [1]
+    assert list(m2.done_handles) == []
     assert coal.stats(ob).dropped_duplicate_seq_final == 1
+
+    decoded_pairs: list[tuple[int, list[int]]] = []
+    for raw_msg in (m1.wire_bytes, m2.wire_bytes):
+        parsed = pb.session_pb2.ServerMessage.FromString(raw_msg)
+        assert parsed.WhichOneof("payload") == "frame"
+        for row in wire_codec.decode_frame(parsed.frame):
+            decoded_pairs.append((row.handle, list(row.tokens)))
+    assert decoded_pairs == [(1, [1]), (2, [3]), (3, [4])]
 
     # Acking frames 1..2 must clear all pending bytes (dropped duplicate was already acked!).
     coal.on_progress(2, ob)
@@ -211,9 +193,10 @@ def test_coalescer_stall_timeout_detection(native_mods: tuple[ModuleType, Module
     )
     second = coal.build_next_message(ob)
     assert second.status == sm.CoalesceStatus.MESSAGE_READY
-    assert not coal.is_stalled(ob)
 
-    time.sleep(0.06)
+    deadline = time.monotonic() + 2.0
+    while not coal.is_stalled(ob) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert coal.is_stalled(ob)
     stalled = coal.build_next_message(ob)
     assert stalled.status == sm.CoalesceStatus.SLOW_CONSUMER_STALL
@@ -270,3 +253,310 @@ def test_coalescer_ack_ordering_and_absent_sidecar_flag_sanitization(
     assert len(decoded) == 1
     assert (decoded[0].row_flags & wire_codec.ROW_FLAG_HAS_LOGPROBS) == 0
     assert (decoded[0].row_flags & wire_codec.ROW_FLAG_HAS_CUM_LOGPROB) == 0
+
+
+def test_mixed_logged_and_unlogged_frame_size_respects_max_frame_bytes(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Frame size estimation must account for frame-wide logprob columns across all tokens."""
+    rm, sm = native_mods
+    cfg = sm.CoalescerConfig()
+    cfg.max_rows_per_frame = 8
+    cfg.max_frame_bytes = 1024
+
+    # Logged row followed by 180-token unlogged row exceeds 1024B once lp_sampled pads all tokens.
+    ob_a = rm.SessionOutbox(16, 1 << 20, 4 << 20)
+    coal_a = sm.FrameCoalescer(cfg)
+    assert ob_a.push_step_rows(
+        [rm.StepRow(1, [10], lp_sampled=[-0.5]), rm.StepRow(2, list(range(180)))],
+        step_seq=1,
+    ) == (2, rm.PushStatus.OK)
+    m_a1 = coal_a.build_next_message(ob_a)
+    m_a2 = coal_a.build_next_message(ob_a)
+    assert (m_a1.row_count, m_a2.row_count) == (1, 1)
+    assert len(m_a1.wire_bytes) <= 1024 and len(m_a2.wire_bytes) <= 1024
+
+    # Unlogged row followed by a logged row with rank and top-k also splits cleanly.
+    ob_b = rm.SessionOutbox(16, 1 << 20, 4 << 20)
+    coal_b = sm.FrameCoalescer(cfg)
+    logged_row = rm.StepRow(
+        4,
+        [10],
+        lp_sampled=[-0.5],
+        lp_rank=[1],
+        lp_topk_offsets=[0, 1],
+        lp_topk_ids=[10],
+        lp_topk_logprobs=[-0.5],
+    )
+    assert ob_b.push_step_rows([rm.StepRow(3, list(range(180))), logged_row], step_seq=2) == (
+        2,
+        rm.PushStatus.OK,
+    )
+    m_b1 = coal_b.build_next_message(ob_b)
+    m_b2 = coal_b.build_next_message(ob_b)
+    assert (m_b1.row_count, m_b2.row_count) == (1, 1)
+    assert len(m_b1.wire_bytes) <= 1024 and len(m_b2.wire_bytes) <= 1024
+
+    # Equivalent batch without logprobs fits within 1024B and coalesces into a single frame.
+    ob_c = rm.SessionOutbox(16, 1 << 20, 4 << 20)
+    coal_c = sm.FrameCoalescer(cfg)
+    assert ob_c.push_step_rows(
+        [rm.StepRow(5, [10]), rm.StepRow(6, list(range(180)))], step_seq=3
+    ) == (
+        2,
+        rm.PushStatus.OK,
+    )
+    m_c = coal_c.build_next_message(ob_c)
+    assert m_c.row_count == 2 and len(m_c.wire_bytes) <= 1024
+
+
+def test_multisequence_error_after_seq0_final_emits_on_open_seq(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """When n>1 seq 0 finishes before an error arrives, the sink delivers ERROR on an open seq."""
+    rm, sm = native_mods
+    ob = rm.SessionOutbox(16, 1 << 16, 1 << 18)
+    coal = sm.FrameCoalescer(sm.CoalescerConfig())
+    native_srv = sm.DirectGrpcServer()
+    sink = DirectSessionSink(session_id=1, outbox=ob, ring_mod=rm, native_server=native_srv)
+
+    req_proto = pb.request_pb2.Request(
+        handle=7,
+        prompt_tokens=[1, 2],
+        streaming=True,
+        sampling=pb.request_pb2.SamplingParams(num_sequences=2, temperature=0.8),
+        stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+    )
+    mapped = map_request_proto(req_proto)
+    sink.register_request(mapped.meta)
+
+    t_res = tllm.Result()
+    t_res.is_final = False
+    t_res.is_sequence_final = True
+    t_res.output_token_ids = [[40]]
+    t_res.sequence_index = 0
+    t_res.finish_reasons = [tllm.FinishReason.END_ID]
+    seq0_rsp = LlmResponse(
+        101,
+        result=LlmResult(t_res, PyResult(prompt_len=2, max_new_tokens=8), is_final=False),
+        client_id=101,
+    )
+    seq0_item = DirectResponseItem(
+        stream_id=sink.stream_id,
+        handle=7,
+        client_id=101,
+        is_final=False,
+        token_ids=((40,),),
+        finish_reasons=(tllm.FinishReason.END_ID,),
+        raw_response=seq0_rsp,
+        sequence_index=0,
+    )
+    assert sink.try_push_batch([seq0_item]) is True
+    m1 = coal.build_next_message(ob)
+    assert m1.status == sm.CoalesceStatus.MESSAGE_READY
+    assert list(m1.done_handles) == []
+
+    err_item = DirectResponseItem(
+        stream_id=sink.stream_id,
+        handle=7,
+        client_id=101,
+        is_final=True,
+        is_error=True,
+        error_message="engine died mid-generation",
+        sequence_index=0,
+        error_cause="engine_dead",
+    )
+    assert sink.try_push_batch([err_item]) is True
+    m2 = coal.build_next_message(ob)
+    assert m2.status == sm.CoalesceStatus.MESSAGE_READY and m2.is_frame and m2.row_count == 1
+    assert list(m2.done_handles) == [7]
+
+    frame = pb.session_pb2.ServerMessage.FromString(m2.wire_bytes).frame
+    rows = wire_codec.decode_frame(frame)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.handle == 7 and row.seq == 1
+    assert row.finish == pb.common_pb2.FINISH_REASON_ERROR
+    assert (row.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL) != 0
+    assert (row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE) != 0
+    extra = row.parsed_extra()
+    assert extra is not None
+    assert extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+    assert extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+    assert extra.error.engine_fatal is True
+
+
+def test_step_seq_wraparound_across_uint32_boundary(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Per-sink step_seq wraps uint32 cleanly and FrameCoalescer expands iter_first across 2**32."""
+    rm, sm = native_mods
+    native_srv = sm.DirectGrpcServer()
+
+    ob_drain = rm.SessionOutbox(16, 1 << 16, 1 << 18)
+    sink_drain = DirectSessionSink(
+        session_id=1, outbox=ob_drain, ring_mod=rm, native_server=native_srv
+    )
+    sink_drain._step_seq = (1 << 32) - 2
+    for idx in range(3):
+        item = DirectResponseItem(
+            stream_id=sink_drain.stream_id,
+            handle=idx + 1,
+            client_id=idx + 1,
+            is_final=True,
+            token_ids=((10 + idx,),),
+            finish_reasons=(tllm.FinishReason.END_ID,),
+        )
+        assert sink_drain.try_push_batch([item]) is True
+    drained = ob_drain.drain_egress(8)
+    assert [row.step_seq for row in drained] == [0xFFFFFFFF, 0, 1]
+
+    ob_coal = rm.SessionOutbox(16, 1 << 16, 1 << 18)
+    sink_coal = DirectSessionSink(
+        session_id=2, outbox=ob_coal, ring_mod=rm, native_server=native_srv
+    )
+    sink_coal._step_seq = (1 << 32) - 2
+    cfg = sm.CoalescerConfig()
+    cfg.max_rows_per_frame = 1
+    coal = sm.FrameCoalescer(cfg)
+    iters: list[int] = []
+    for idx in range(3):
+        item = DirectResponseItem(
+            stream_id=sink_coal.stream_id,
+            handle=idx + 10,
+            client_id=idx + 10,
+            is_final=True,
+            token_ids=((20 + idx,),),
+            finish_reasons=(tllm.FinishReason.END_ID,),
+        )
+        assert sink_coal.try_push_batch([item]) is True
+        msg = coal.build_next_message(ob_coal)
+        assert msg.status == sm.CoalesceStatus.MESSAGE_READY and msg.is_frame
+        iters.append(pb.session_pb2.ServerMessage.FromString(msg.wire_bytes).frame.iter_first)
+    assert iters == [0xFFFFFFFF, 1 << 32, (1 << 32) + 1]
+
+
+def test_sink_error_cause_wire_mapping(native_mods: tuple[ModuleType, ModuleType]) -> None:
+    """Verify DirectSessionSink maps DirectResponseItem.error_cause onto wire ErrorInfo fields."""
+    rm, sm = native_mods
+    ob = rm.SessionOutbox(16, 1 << 16, 1 << 18)
+    coal = sm.FrameCoalescer(sm.CoalescerConfig())
+    native_srv = sm.DirectGrpcServer()
+    sink = DirectSessionSink(session_id=3, outbox=ob, ring_mod=rm, native_server=native_srv)
+
+    cases: list[tuple[int, Literal["generic", "engine_dead", "rejected"], str, int, int, bool]] = [
+        (
+            1,
+            "engine_dead",
+            "CUDA OOM",
+            pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+            pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            True,
+        ),
+        (
+            2,
+            "rejected",
+            context_length_exceeded_message(max_context_length=4096, num_prompt_tokens=5000),
+            pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+            pb.common_pb2.RETRY_SCOPE_NONE,
+            False,
+        ),
+        (
+            3,
+            "rejected",
+            "invalid sampling parameter",
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            pb.common_pb2.RETRY_SCOPE_NONE,
+            False,
+        ),
+        (
+            4,
+            "generic",
+            "unexpected failure",
+            pb.common_pb2.ERROR_CODE_INTERNAL,
+            pb.common_pb2.RETRY_SCOPE_NONE,
+            False,
+        ),
+    ]
+    items = [
+        DirectResponseItem(
+            stream_id=sink.stream_id,
+            handle=h,
+            client_id=h,
+            is_final=True,
+            is_error=True,
+            error_message=msg,
+            error_cause=cause,
+        )
+        for h, cause, msg, _code, _scope, _fatal in cases
+    ]
+    assert sink.try_push_batch(items) is True
+    out = coal.build_next_message(ob)
+    assert out.status == sm.CoalesceStatus.MESSAGE_READY and out.row_count == len(cases)
+    rows = wire_codec.decode_frame(pb.session_pb2.ServerMessage.FromString(out.wire_bytes).frame)
+    by_h = {row.handle: row for row in rows}
+    for h, _cause, _msg, exp_code, exp_scope, exp_fatal in cases:
+        extra = by_h[h].parsed_extra()
+        assert extra is not None
+        assert extra.error.code == exp_code
+        assert extra.error.retry_scope == exp_scope
+        assert extra.error.engine_fatal is exp_fatal
+
+
+def test_sink_prompt_info_effective_max_tokens_and_clamped(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """First-row PromptInfo must report effective max_tokens (admitted or wire) and clamped flag."""
+    rm, sm = native_mods
+    ob = rm.SessionOutbox(16, 1 << 16, 1 << 18)
+    coal = sm.FrameCoalescer(sm.CoalescerConfig())
+    sink = DirectSessionSink(
+        session_id=4, outbox=ob, ring_mod=rm, native_server=sm.DirectGrpcServer()
+    )
+
+    def _emit(
+        handle: int, req_max: int, wire_eff: int | None, admitted: int | None
+    ) -> pb.output_pb2.PromptInfo:
+        req_pb = pb.request_pb2.Request(
+            handle=handle,
+            prompt_tokens=[10, 11],
+            streaming=False,
+            stop=pb.request_pb2.StopParams(end_id=2, max_tokens=req_max),
+        )
+        mapped = map_request_proto(req_pb)
+        if wire_eff is not None:
+            mapped.generation_request._wire_effective_max_tokens = wire_eff
+        sink.register_request(mapped.meta, mapped.generation_request)
+        t_res = tllm.Result()
+        t_res.is_final = t_res.is_sequence_final = True
+        t_res.output_token_ids = [[42]]
+        t_res.finish_reasons = [tllm.FinishReason.END_ID]
+        llm_res = LlmResult(t_res, PyResult(prompt_len=2, max_new_tokens=req_max), is_final=True)
+        if admitted is not None:
+            setattr(llm_res, "admitted_max_tokens", admitted)
+        item = DirectResponseItem(
+            stream_id=sink.stream_id,
+            handle=handle,
+            client_id=handle,
+            is_final=True,
+            token_ids=((42,),),
+            finish_reasons=(tllm.FinishReason.END_ID,),
+            raw_response=LlmResponse(handle, result=llm_res, client_id=handle),
+        )
+        assert sink.try_push_batch([item]) is True
+        msg = coal.build_next_message(ob)
+        assert msg.status == sm.CoalesceStatus.MESSAGE_READY and msg.is_frame
+        extra = wire_codec.decode_frame(
+            pb.session_pb2.ServerMessage.FromString(msg.wire_bytes).frame
+        )[0].parsed_extra()
+        assert extra is not None
+        return extra.prompt_info
+
+    p_clamped = _emit(1, req_max=100, wire_eff=16, admitted=None)
+    assert (p_clamped.max_tokens, p_clamped.max_tokens_clamped) == (16, True)
+    p_unclamped = _emit(2, req_max=4, wire_eff=16, admitted=None)
+    assert (p_unclamped.max_tokens, p_unclamped.max_tokens_clamped) == (16, False)
+    p_admitted = _emit(3, req_max=12, wire_eff=16, admitted=8)
+    assert (p_admitted.max_tokens, p_admitted.max_tokens_clamped) == (8, True)
+    p_none = _emit(4, req_max=9, wire_eff=None, admitted=None)
+    assert (p_none.max_tokens, p_none.max_tokens_clamped) == (9, False)

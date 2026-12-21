@@ -5,8 +5,6 @@
 from __future__ import annotations
 
 import gc
-import importlib
-import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -17,35 +15,6 @@ import numpy as np
 import pytest
 
 pytestmark = pytest.mark.cpu_only
-
-
-@pytest.fixture(scope="module")
-def ring_mod() -> ModuleType:
-    absent = (
-        "tensorrt_llm",
-        "tensorrt_llm.bindings",
-        "tensorrt_llm.bindings.internal",
-        "tensorrt_llm.bindings.internal._direct_ring",
-        "direct_ring_standalone",
-    )
-    loaded_svc = sys.modules.get("direct_engine_service_standalone")
-    if loaded_svc is not None and hasattr(loaded_svc, "RingBridge"):
-        return loaded_svc
-    for mod in ("tensorrt_llm.bindings.internal._direct_ring", "direct_ring_standalone"):
-        try:
-            return importlib.import_module(mod)
-        except ModuleNotFoundError as exc:
-            if exc.name not in absent:
-                raise
-    try:
-        import tensorrt_llm.bindings  # noqa: F401
-    except ModuleNotFoundError as exc:
-        if exc.name not in absent:
-            raise
-        pytest.skip("neither tensorrt_llm.bindings nor direct_ring_standalone imports")
-        raise AssertionError("unreachable")
-    pytest.fail("tensorrt_llm.bindings imports but has no internal._direct_ring")
-    raise AssertionError("unreachable")
 
 
 def test_layout_constants_and_invalid_parameters(ring_mod: ModuleType) -> None:
@@ -523,13 +492,13 @@ def test_push_step_rows_retains_python_references(ring_mod: ModuleType) -> None:
             assert ob_mt.ack_bytes(row.accounted_bytes)
 
 
-def test_pr0b_followups_empty_extra_flag_and_row_sidecar(ring_mod: ModuleType) -> None:
-    """Regression coverage for PR-0b K2 (HAS_EXTRA cleared on empty) and K5 (RowSidecar)."""
+def test_empty_extra_clears_flag_and_row_sidecar_roundtrip(ring_mod: ModuleType) -> None:
+    """Verify empty row_extra clears HAS_EXTRA and RowSidecar scalars survive the ring round trip."""
     m, st = ring_mod, ring_mod.PushStatus
     assert (m.FRAME_ROW_SIZE, m.FRAME_ROW_ALIGN) == (64, 64)
 
     ob = m.SessionOutbox(16, 1 << 16, 1 << 18)
-    # K2: passing ROW_FLAG_HAS_EXTRA with empty row_extra must clear the bit.
+    # Passing ROW_FLAG_HAS_EXTRA with empty row_extra must clear the bit.
     row_empty_extra = m.StepRow(
         handle=11,
         tokens=[101, 102],
@@ -538,7 +507,7 @@ def test_pr0b_followups_empty_extra_flag_and_row_sidecar(ring_mod: ModuleType) -
         row_flags=m.ROW_FLAG_FIRST_ROW | m.ROW_FLAG_HAS_EXTRA,
         row_extra=b"",
     )
-    # K5: sidecar populates cum_logprob/logprobs/decoding_iter/cached_tokens without growing FrameRow.
+    # Sidecar populates cum_logprob, logprobs, decoding_iter, and cached_tokens without growing FrameRow.
     row_sidecar = m.StepRow(
         handle=12,
         tokens=[201, 202],
@@ -563,9 +532,15 @@ def test_pr0b_followups_empty_extra_flag_and_row_sidecar(ring_mod: ModuleType) -
     assert (d0.row_flags & m.ROW_FLAG_HAS_EXTRA) == 0
     assert (d0.row_flags & m.ROW_FLAG_FIRST_ROW) != 0
     assert d0.accounted_bytes == m.FRAME_ROW_SIZE
+    assert d0.cum_logprob is None
+    assert d0.decoding_iter == 0
+    assert d0.cached_tokens == 0
 
     assert (d1.row_flags & m.ROW_FLAG_HAS_CUM_LOGPROB) != 0
     assert (d1.row_flags & m.ROW_FLAG_HAS_LOGPROBS) != 0
+    assert d1.cum_logprob == pytest.approx(-1.25)
+    assert d1.decoding_iter == 7
+    assert d1.cached_tokens == 64
     assert d1.accounted_bytes > m.FRAME_ROW_SIZE
     assert ob.ack_bytes(d0.accounted_bytes + d1.accounted_bytes)
     assert ob.stats().pending_bytes == 0

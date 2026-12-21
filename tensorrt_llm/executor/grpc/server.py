@@ -7,12 +7,14 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import threading
+import time
 from collections.abc import Callable
 from typing import Protocol, cast
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.logger import logger
+from tensorrt_llm.version import __version__
 
 from .direct_adapter import DirectWorkerAdapter
 from .direct_runtime import (
@@ -31,6 +33,13 @@ __all__ = [
     "make_direct_leader_runner",
 ]
 
+_NATIVE_CONFIG_RENAMES: dict[str, str] = {
+    "endpoint": "bind_address",
+}
+_PYTHON_ONLY_CONFIG_FIELDS: frozenset[str] = frozenset({"runtime_config"})
+_STOP_FLUSH_SLICE_MS = 400
+_STOP_POLL_STEP_S = 0.005
+
 
 class _FullNativeServerProto(_NativeServerProto, Protocol):
     def start(self) -> None: ...
@@ -46,8 +55,9 @@ class _FullNativeServerProto(_NativeServerProto, Protocol):
     def set_health_state(self, state: object, detail: str = "") -> None: ...
     def enter_draining(self, message: str = "host draining") -> None: ...
     def enter_dead(self, message: str = "engine dead") -> None: ...
+    def cancel_all_sessions(self, reason: int = 5) -> int: ...
     def update_capabilities_bytes(self, data: bytes) -> None: ...
-    def update_load_snapshot(self, snapshot: object) -> None: ...
+    def update_load_info_bytes(self, data: bytes) -> None: ...
     def update_kv_capacity_bytes(self, data: bytes) -> None: ...
     @property
     def active_session_count(self) -> int: ...
@@ -58,38 +68,83 @@ class _FullNativeServerProto(_NativeServerProto, Protocol):
 class _FullServiceModuleProto(_ServiceModuleProto, Protocol):
     ServerHealthState: object
     DirectServerConfig: Callable[[], object]
-    LoadSnapshot: Callable[[], object]
     DirectGrpcServer: Callable[[object], _FullNativeServerProto]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class DirectGrpcServerConfig:
-    """Configuration for a rank-0 direct gRPC engine server (Agg mode)."""
+    """Configuration for a rank-0 direct gRPC engine server (aggregated mode).
 
-    endpoint: str = "127.0.0.1:0"
-    allow_non_loopback_tcp: bool = False
-    host_build: str = ""
-    ingress_ring_capacity: int = 8192
-    egress_ring_capacity: int = 8192
-    max_rows_per_frame: int = 256
-    max_frame_bytes: int = 4 << 20
-    max_inflight_requests: int = 4096
-    max_submit_batch: int = 256
-    max_submit_bytes: int = 16 << 20
-    max_request_bytes: int = 8 << 20
-    max_inline_tensor_bytes: int = 256 << 10
-    progress_interval_frames: int = 8
-    progress_interval_ms: int = 250
-    merge_unconsumed_frames: int = 16
-    merge_unconsumed_bytes: int = 1 << 20
-    session_soft_unconsumed_bytes: int = 16 << 20
-    session_hard_unconsumed_bytes: int = 64 << 20
-    session_stall_timeout_ms: int = 30000
-    session_handshake_timeout_ms: int = 10000
-    max_sessions: int = 256
-    session_blob_quota_bytes: int = 64 << 20
-    max_receive_message_bytes: int = 64 << 20
-    max_send_message_bytes: int = 64 << 20
+    Fields defaulting to ``None`` inherit the native C++ ``DirectServerConfig``
+    defaults so limits have a single source of truth.
+
+    Security note:
+        This server binds plaintext ``grpc++_unsecure`` and trusts any client
+        able to reach the bound endpoint. For Unix domain sockets, place the
+        socket inside a ``0700`` directory owned by the server's user so other
+        local accounts cannot connect before socket permissions are narrowed.
+        Enable ``allow_non_loopback_tcp`` only on an isolated, trusted network.
+
+    Args:
+        endpoint: Bind target: UDS (``unix:///abs/path`` or ``unix:rel/path``)
+            or TCP (``host:port``). ``None`` uses C++ default ``"127.0.0.1:0"``.
+        allow_non_loopback_tcp: Permit binding plaintext TCP on non-loopback
+            interfaces when ``True``.
+        host_build: Host build version string reported by ``ControlService.GetInfo``.
+            Defaults to ``tensorrt_llm.__version__``.
+        ingress_ring_capacity: MPSC ingress ring slot count (power of 2, >= 2).
+        egress_ring_capacity: Per-session SPSC egress ring slot count (power of 2, >= 2).
+        max_rows_per_frame: Maximum rows coalesced into one ``Frame`` (> 0).
+        max_frame_bytes: Target maximum serialized ``Frame`` payload size in bytes (> 0).
+        max_inflight_requests: Maximum concurrent in-flight requests per session;
+            ``0`` means unlimited.
+        max_submit_batch: Maximum requests accepted per ``SubmitBatch`` (> 0).
+        max_submit_bytes: Maximum serialized bytes per ``SubmitBatch``;
+            ``0`` disables the extra cap beyond gRPC receive limits.
+        max_request_bytes: Maximum serialized bytes per ``Request``;
+            ``0`` disables the per-request size cap.
+        max_inline_tensor_bytes: Maximum inline tensor payload size in bytes.
+        progress_interval_frames: Frontend progress ack cadence in frames.
+        progress_interval_ms: Frontend progress ack cadence in milliseconds.
+        merge_unconsumed_frames: Unconsumed frame threshold enabling coalescing.
+        merge_unconsumed_bytes: Unconsumed byte threshold enabling coalescing.
+        session_soft_unconsumed_bytes: Soft unconsumed byte watermark (> 0).
+        session_hard_unconsumed_bytes: Hard unconsumed byte watermark (> soft and > 64).
+        session_stall_timeout_ms: Slow-consumer stall close timeout in milliseconds;
+            ``0`` disables the stall watchdog.
+        session_handshake_timeout_ms: Handshake deadline in milliseconds;
+            ``0`` disables the handshake timeout.
+        max_sessions: Maximum concurrent sessions accepted; ``0`` means unlimited.
+        session_blob_quota_bytes: Per-session blob quota advertised in ``SessionLimits``.
+        max_receive_message_bytes: gRPC maximum inbound message size in bytes.
+        max_send_message_bytes: gRPC maximum outbound message size in bytes.
+        runtime_config: Tuning parameters for the Python ``DirectRuntime`` event loop.
+    """
+
+    endpoint: str | None = None
+    allow_non_loopback_tcp: bool | None = None
+    host_build: str = __version__
+    ingress_ring_capacity: int | None = None
+    egress_ring_capacity: int | None = None
+    max_rows_per_frame: int | None = None
+    max_frame_bytes: int | None = None
+    max_inflight_requests: int | None = None
+    max_submit_batch: int | None = None
+    max_submit_bytes: int | None = None
+    max_request_bytes: int | None = None
+    max_inline_tensor_bytes: int | None = None
+    progress_interval_frames: int | None = None
+    progress_interval_ms: int | None = None
+    merge_unconsumed_frames: int | None = None
+    merge_unconsumed_bytes: int | None = None
+    session_soft_unconsumed_bytes: int | None = None
+    session_hard_unconsumed_bytes: int | None = None
+    session_stall_timeout_ms: int | None = None
+    session_handshake_timeout_ms: int | None = None
+    max_sessions: int | None = None
+    session_blob_quota_bytes: int | None = None
+    max_receive_message_bytes: int | None = None
+    max_send_message_bytes: int | None = None
     runtime_config: DirectRuntimeConfig = dataclasses.field(default_factory=DirectRuntimeConfig)
 
 
@@ -128,18 +183,24 @@ def build_default_capabilities(
     *,
     model_name: str = "trtllm-direct",
     architecture: str = "",
-    vocab_size: int = 32000,
-    max_seq_len: int = 4096,
-    max_num_tokens: int = 4096,
-    max_batch_size: int = 256,
-    max_beam_width: int = 1,
+    vocab_size: int = 0,
+    max_seq_len: int = 0,
+    max_num_tokens: int = 0,
+    max_batch_size: int = 0,
+    max_beam_width: int = 0,
     max_num_sequences: int = 16,
     max_logprobs_top_k: int | None = 20,
     max_inline_tensor_bytes: int = 256 << 10,
     tp_size: int = 1,
     pp_size: int = 1,
 ) -> pb.capabilities_pb2.Capabilities:
-    """Build a protocol-valid trtllm.engine.v1.Capabilities snapshot for rank-0 Agg serving."""
+    """Build a protocol-valid trtllm.engine.v1.Capabilities snapshot for rank-0 Agg serving.
+
+    Model and beam limits (``vocab_size``, ``max_seq_len``, ``max_num_tokens``,
+    ``max_batch_size``, ``max_beam_width``) default to ``0`` (unset) so
+    ``DirectGrpcEngineServer`` populates real limits from the worker rather
+    than enforcing placeholders.
+    """
     any_float = pb.capabilities_pb2.FloatParamDomain(kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_ANY)
     any_u32 = pb.capabilities_pb2.Uint32ParamDomain(kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_ANY)
     any_i32 = pb.capabilities_pb2.Int32ParamDomain(kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_ANY)
@@ -149,10 +210,10 @@ def build_default_capabilities(
             name=model_name,
             architecture=architecture,
             engine_name="trtllm-direct-rank0",
-            vocab_size=max(1, int(vocab_size)),
-            max_seq_len=max(1, int(max_seq_len)),
-            max_num_tokens=max(1, int(max_num_tokens)),
-            max_batch_size=max(1, int(max_batch_size)),
+            vocab_size=max(0, int(vocab_size)),
+            max_seq_len=max(0, int(max_seq_len)),
+            max_num_tokens=max(0, int(max_num_tokens)),
+            max_batch_size=max(0, int(max_batch_size)),
             chunked_prefill=True,
             stream_interval=1,
         ),
@@ -175,7 +236,7 @@ def build_default_capabilities(
             logit_bias=pb.capabilities_pb2.LogitBiasCapability(supported=True),
         ),
         beam=pb.capabilities_pb2.BeamCapabilities(
-            max_beam_width=max(1, int(max_beam_width)),
+            max_beam_width=max(0, int(max_beam_width)),
             beam_width=(
                 pb.capabilities_pb2.Uint32ParamDomain(
                     kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES,
@@ -223,40 +284,101 @@ def build_default_capabilities(
     return caps
 
 
+def _pos_int(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _merge_limit(caller_val: int, worker_val: int) -> int:
+    if worker_val > 0:
+        return min(caller_val, worker_val) if caller_val > 0 else worker_val
+    return caller_val if caller_val > 0 else 0
+
+
+def _apply_worker_capabilities(
+    worker: object,
+    capabilities: pb.capabilities_pb2.Capabilities,
+) -> pb.capabilities_pb2.Capabilities:
+    """Copy ``capabilities`` and overlay the worker's real model, beam, and prefill limits."""
+    out = pb.capabilities_pb2.Capabilities()
+    out.CopyFrom(capabilities)
+
+    engine = getattr(worker, "engine", None)
+    llm_args = getattr(worker, "llm_args", None)
+    model_engine = getattr(engine, "model_engine", None)
+    model = getattr(model_engine, "model", None)
+
+    worker_vocab = (
+        _pos_int(getattr(engine, "_num_embeddings", None))
+        or _pos_int(getattr(model, "embedding_bias_vocab_size", None))
+        or _pos_int(getattr(worker, "vocab_size", None))
+    )
+    out.model.vocab_size = _merge_limit(int(out.model.vocab_size), worker_vocab)
+
+    worker_max_seq_len = _pos_int(getattr(worker, "max_seq_len", None))
+    out.model.max_seq_len = _merge_limit(int(out.model.max_seq_len), worker_max_seq_len)
+
+    worker_max_num_tokens = _pos_int(getattr(llm_args, "max_num_tokens", None))
+    out.model.max_num_tokens = _merge_limit(int(out.model.max_num_tokens), worker_max_num_tokens)
+
+    worker_max_batch_size = _pos_int(getattr(llm_args, "max_batch_size", None))
+    out.model.max_batch_size = _merge_limit(int(out.model.max_batch_size), worker_max_batch_size)
+
+    attn_features = getattr(model_engine, "attn_runtime_features", None)
+    engine_chunked = getattr(attn_features, "chunked_prefill", None)
+    if isinstance(engine_chunked, bool):
+        out.model.chunked_prefill = engine_chunked
+
+    worker_beam_width = _pos_int(getattr(llm_args, "max_beam_width", None))
+    eff_beam_width = _merge_limit(int(out.beam.max_beam_width), worker_beam_width)
+    if eff_beam_width == 0:
+        eff_beam_width = 1
+    out.beam.max_beam_width = eff_beam_width
+    if eff_beam_width > 1:
+        out.beam.beam_width.CopyFrom(
+            pb.capabilities_pb2.Uint32ParamDomain(
+                kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES,
+                values=[eff_beam_width],
+            )
+        )
+    else:
+        out.beam.beam_width.CopyFrom(
+            pb.capabilities_pb2.Uint32ParamDomain(
+                kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED,
+            )
+        )
+    return out
+
+
 def _to_native_config(
     config: DirectGrpcServerConfig,
     service_mod: _FullServiceModuleProto,
 ) -> object:
     native_cfg = service_mod.DirectServerConfig()
-    setattr(native_cfg, "bind_address", config.endpoint)
-    setattr(native_cfg, "allow_non_loopback_tcp", bool(config.allow_non_loopback_tcp))
-    setattr(native_cfg, "ingress_ring_capacity", int(config.ingress_ring_capacity))
-    setattr(native_cfg, "egress_ring_capacity", int(config.egress_ring_capacity))
-    setattr(native_cfg, "max_rows_per_frame", int(config.max_rows_per_frame))
-    setattr(native_cfg, "max_frame_bytes", int(config.max_frame_bytes))
-    setattr(native_cfg, "max_inflight_requests", int(config.max_inflight_requests))
-    setattr(native_cfg, "max_submit_batch", int(config.max_submit_batch))
-    setattr(native_cfg, "max_submit_bytes", int(config.max_submit_bytes))
-    setattr(native_cfg, "max_request_bytes", int(config.max_request_bytes))
-    setattr(native_cfg, "max_inline_tensor_bytes", int(config.max_inline_tensor_bytes))
-    setattr(native_cfg, "progress_interval_frames", int(config.progress_interval_frames))
-    setattr(native_cfg, "progress_interval_ms", int(config.progress_interval_ms))
-    setattr(native_cfg, "merge_unconsumed_frames", int(config.merge_unconsumed_frames))
-    setattr(native_cfg, "merge_unconsumed_bytes", int(config.merge_unconsumed_bytes))
-    setattr(native_cfg, "session_soft_unconsumed_bytes", int(config.session_soft_unconsumed_bytes))
-    setattr(native_cfg, "session_hard_unconsumed_bytes", int(config.session_hard_unconsumed_bytes))
-    setattr(native_cfg, "session_stall_timeout_ms", int(config.session_stall_timeout_ms))
-    setattr(native_cfg, "session_handshake_timeout_ms", int(config.session_handshake_timeout_ms))
-    setattr(native_cfg, "max_sessions", int(config.max_sessions))
-    setattr(native_cfg, "session_blob_quota_bytes", int(config.session_blob_quota_bytes))
-    setattr(native_cfg, "max_receive_message_bytes", int(config.max_receive_message_bytes))
-    setattr(native_cfg, "max_send_message_bytes", int(config.max_send_message_bytes))
-    setattr(native_cfg, "host_build", str(config.host_build))
+    for cfg_field in dataclasses.fields(config):
+        if cfg_field.name in _PYTHON_ONLY_CONFIG_FIELDS:
+            continue
+        value = getattr(config, cfg_field.name)
+        if value is None:
+            continue
+        native_attr = _NATIVE_CONFIG_RENAMES.get(cfg_field.name, cfg_field.name)
+        setattr(native_cfg, native_attr, value)
     return native_cfg
 
 
 class DirectGrpcEngineServer:
-    """Thin rank-0 direct gRPC engine server combining Layer 1 (C++) and Layer 2 (Python)."""
+    """Thin rank-0 direct gRPC engine server combining Layer 1 (C++) and Layer 2 (Python).
+
+    Args:
+        worker: Fresh rank-0 ``BaseWorker`` without a registered result queue.
+        config: Optional ``DirectGrpcServerConfig`` overriding native defaults.
+        capabilities: Optional ``trtllm.engine.v1.Capabilities`` snapshot;
+            worker model, beam, and chunked-prefill limits are overlaid onto a
+            copy without mutating the caller's message.
+        ring_module: Optional preloaded ``_direct_ring`` extension module.
+        service_module: Optional preloaded ``_direct_engine_service`` module.
+    """
 
     def __init__(
         self,
@@ -267,6 +389,7 @@ class DirectGrpcEngineServer:
         ring_module: object | None = None,
         service_module: object | None = None,
     ) -> None:
+        self._worker = worker
         self._config = config if config is not None else DirectGrpcServerConfig()
         self._ring_mod, self._service_mod = load_direct_grpc_native_modules(
             ring_module=ring_module,
@@ -274,14 +397,19 @@ class DirectGrpcEngineServer:
         )
         native_cfg = _to_native_config(self._config, self._service_mod)
         self._native = self._service_mod.DirectGrpcServer(native_cfg)
-        caps = (
+        effective_max_inline = _pos_int(getattr(native_cfg, "max_inline_tensor_bytes", None)) or (
+            256 << 10
+        )
+        effective_egress_cap = _pos_int(getattr(native_cfg, "egress_ring_capacity", None)) or 8192
+        base_caps = (
             capabilities
             if capabilities is not None
             else build_default_capabilities(
-                max_inline_tensor_bytes=self._config.max_inline_tensor_bytes
+                max_inline_tensor_bytes=effective_max_inline,
             )
         )
-        self._native.update_capabilities_bytes(caps.SerializeToString())
+        merged_caps = _apply_worker_capabilities(worker, base_caps)
+        self._native.update_capabilities_bytes(merged_caps.SerializeToString())
         self._adapter = DirectWorkerAdapter(worker, on_fatal_error=self.enter_dead)
         self._runtime = DirectRuntime(
             worker=worker,
@@ -290,8 +418,10 @@ class DirectGrpcEngineServer:
             service_mod=self._service_mod,
             adapter=self._adapter,
             config=self._config.runtime_config,
+            egress_ring_capacity=effective_egress_cap,
         )
         self._started = False
+        self._draining = False
 
     @property
     def native_server(self) -> _FullNativeServerProto:
@@ -326,75 +456,109 @@ class DirectGrpcEngineServer:
         return self._native.total_inflight_handles
 
     def update_capabilities(self, capabilities: pb.capabilities_pb2.Capabilities) -> None:
-        self._native.update_capabilities_bytes(capabilities.SerializeToString())
+        merged = _apply_worker_capabilities(self._worker, capabilities)
+        self._native.update_capabilities_bytes(merged.SerializeToString())
 
     def update_kv_capacity(self, response: pb.control_pb2.KvCapacityResponse) -> None:
         self._native.update_kv_capacity_bytes(response.SerializeToString())
 
-    def update_load_snapshot(
-        self,
-        *,
-        running_requests: int = 0,
-        queued_requests: int = 0,
-        kv_blocks_used: int = 0,
-        kv_blocks_total: int = 0,
-        kv_blocks_host_used: int = 0,
-        kv_blocks_host_total: int = 0,
-        running_tokens: int = 0,
-        waiting_tokens: int = 0,
-        prefill_batch_size: int = 0,
-        decode_batch_size: int = 0,
-        dropped_rows: int = 0,
-        kv_blocks_free: int | None = None,
-    ) -> None:
-        snap = self._service_mod.LoadSnapshot()
-        setattr(snap, "running_requests", int(running_requests))
-        setattr(snap, "queued_requests", int(queued_requests))
-        setattr(snap, "kv_blocks_used", int(kv_blocks_used))
-        setattr(snap, "kv_blocks_total", int(kv_blocks_total))
-        setattr(snap, "kv_blocks_host_used", int(kv_blocks_host_used))
-        setattr(snap, "kv_blocks_host_total", int(kv_blocks_host_total))
-        setattr(snap, "running_tokens", int(running_tokens))
-        setattr(snap, "waiting_tokens", int(waiting_tokens))
-        setattr(snap, "prefill_batch_size", int(prefill_batch_size))
-        setattr(snap, "decode_batch_size", int(decode_batch_size))
-        setattr(snap, "dropped_rows", int(dropped_rows))
-        if kv_blocks_free is not None:
-            setattr(snap, "has_kv_blocks_free", True)
-            setattr(snap, "kv_blocks_free", int(kv_blocks_free))
-        self._native.update_load_snapshot(snap)
+    def update_load_info_bytes(self, payload: bytes) -> None:
+        """Publish a serialized ``trtllm.engine.v1.LoadInfo`` snapshot for ``GetLoad``."""
+        self._native.update_load_info_bytes(payload)
 
     def start(self, *, mark_serving: bool = True, startup_timeout_s: float = 10.0) -> str:
         """Start the C++ gRPC transport and Python ingress loop; returns bound address."""
         if self._started:
             return self.bound_address
+        self._draining = False
         self._native.start()
         try:
             self._runtime.start(timeout_s=startup_timeout_s)
+            if mark_serving:
+                serving_state = getattr(self._service_mod.ServerHealthState, "SERVING")
+                self._native.set_health_state(serving_state, "serving")
         except BaseException:
-            self._native.stop(500)
+            try:
+                self._native.stop(500)
+            except Exception as stop_exc:
+                logger.warning(f"Failed to stop native server during startup rollback: {stop_exc}")
+            try:
+                self._runtime.stop(timeout_s=min(5.0, max(0.1, float(startup_timeout_s))))
+            except Exception as rt_exc:
+                logger.warning(f"Failed to stop DirectRuntime during startup rollback: {rt_exc}")
             raise
-        if mark_serving:
-            serving_state = getattr(self._service_mod.ServerHealthState, "SERVING")
-            self._native.set_health_state(serving_state, "serving")
         self._started = True
         logger.info(f"DirectGrpcEngineServer listening on {self.bound_address}")
         return self.bound_address
 
     def enter_draining(self, message: str = "host draining") -> None:
+        self._draining = True
         self._native.enter_draining(message)
 
     def enter_dead(self, message: str = "engine dead") -> None:
         self._native.enter_dead(message)
 
+    def _poll_inflight_zero(self, deadline: float, dead_state: object) -> bool:
+        while self._native.total_inflight_handles > 0:
+            if self._native.health_state == dead_state or not self._runtime.is_alive:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            time.sleep(min(_STOP_POLL_STEP_S, remaining))
+        return True
+
     def stop(self, *, grace_ms: int = 2000, runtime_timeout_s: float = 10.0) -> None:
-        """Idempotently drain and stop both Layer 1 and Layer 2."""
+        """Idempotently drain in-flight requests and stop both Layer 1 and Layer 2.
+
+        Args:
+            grace_ms: Total drain and shutdown grace budget in milliseconds.
+            runtime_timeout_s: Maximum seconds to wait for the Python runtime
+                thread to join after stopping the native transport.
+        """
         if not self._started and not self._native.is_running:
             self._runtime.stop(timeout_s=runtime_timeout_s)
             return
         self._started = False
+        dead_state = getattr(self._service_mod.ServerHealthState, "DEAD")
+        not_serving_state = getattr(self._service_mod.ServerHealthState, "NOT_SERVING")
+        effective_grace_ms = max(0, int(grace_ms))
+        flush_slice_ms = (
+            min(_STOP_FLUSH_SLICE_MS, max(1, effective_grace_ms // 2))
+            if effective_grace_ms > 0
+            else 0
+        )
+        drain_budget_ms = max(0, effective_grace_ms - flush_slice_ms)
+        native_grace_ms = flush_slice_ms
+
         try:
-            self._native.stop(int(grace_ms))
+            if not self._draining and self._native.health_state not in (
+                dead_state,
+                not_serving_state,
+            ):
+                self.enter_draining("server shutting down")
+
+            if self._native.health_state != dead_state and self._runtime.is_alive:
+                drain_deadline = time.monotonic() + (drain_budget_ms / 1000.0)
+                drained = self._poll_inflight_zero(drain_deadline, dead_state)
+                if (
+                    not drained
+                    and self._native.total_inflight_handles > 0
+                    and self._native.health_state != dead_state
+                    and self._runtime.is_alive
+                ):
+                    self._native.cancel_all_sessions(int(pb.common_pb2.CANCEL_REASON_SHUTDOWN))
+                    if flush_slice_ms > 0:
+                        slice_start = time.monotonic()
+                        cancel_wait_ms = max(1, flush_slice_ms // 2)
+                        self._poll_inflight_zero(
+                            slice_start + (cancel_wait_ms / 1000.0),
+                            dead_state,
+                        )
+                        elapsed_ms = int((time.monotonic() - slice_start) * 1000.0)
+                        native_grace_ms = max(1, flush_slice_ms - elapsed_ms)
+
+            self._native.stop(int(native_grace_ms))
         finally:
             self._runtime.stop(timeout_s=runtime_timeout_s)
 
@@ -415,7 +579,20 @@ def make_direct_leader_runner(
     ring_module: object | None = None,
     service_module: object | None = None,
 ) -> Callable[[BaseWorker], None]:
-    """Build a rank-0 ``leader_runner(worker)`` callable for ``run_direct_worker_main``."""
+    """Build a rank-0 ``leader_runner(worker)`` callable for ``direct_worker_main``.
+
+    Args:
+        config: Direct gRPC server configuration.
+        capabilities: Optional ``trtllm.engine.v1.Capabilities`` snapshot; when
+            ``None``, defaults are merged with the worker's model limits.
+        stop_event: Optional event signalling the leader runner to drain and exit.
+        on_ready: Optional callback invoked with the started server once serving.
+        ring_module: Optional preloaded ``_direct_ring`` extension module.
+        service_module: Optional preloaded ``_direct_engine_service`` module.
+
+    Returns:
+        Callable accepting the initialized rank-0 ``BaseWorker``.
+    """
     effective_stop = stop_event if stop_event is not None else threading.Event()
 
     def _leader_runner(worker: BaseWorker) -> None:
@@ -426,18 +603,13 @@ def make_direct_leader_runner(
             ring_module=ring_module,
             service_module=service_module,
         )
-        server.start(mark_serving=True)
         dead_state = getattr(server._service_mod.ServerHealthState, "DEAD")
         try:
+            server.start(mark_serving=True)
             if on_ready is not None:
                 on_ready(server)
-            while not effective_stop.wait(timeout=0.5):
+            while not effective_stop.wait(timeout=0.1):
                 if server.native_server.health_state == dead_state:
-                    break
-                engine = getattr(worker, "engine", None)
-                loop_err = getattr(engine, "_event_loop_error", None)
-                if loop_err is not None:
-                    server.enter_dead(f"Engine event loop error: {loop_err}")
                     break
                 if not server.runtime.is_alive:
                     err = server.runtime.run_error
@@ -450,7 +622,7 @@ def make_direct_leader_runner(
         except KeyboardInterrupt:
             pass
         finally:
-            if server.native_server.health_state != dead_state:
+            if server.is_running and server.native_server.health_state != dead_state:
                 server.enter_draining("rank-0 leader shutting down")
             server.stop()
 

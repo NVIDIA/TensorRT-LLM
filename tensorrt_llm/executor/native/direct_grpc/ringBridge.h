@@ -58,7 +58,8 @@ constexpr uint16_t kRowFlagHasLogprobs = 16U;
 constexpr uint16_t kRowFlagOmitFirstLogprob = 32U;
 constexpr uint16_t kRowFlagHasCumLogprob = 64U;
 
-//! Non-blocking push status; retry kFull/kBackpressureHard, treat kClosed/kTooLarge as terminal.
+//! Non-blocking push status. kFull is retryable on the MPSC ingress RingBridge; on SessionOutbox (egress),
+//! kFull (when a push exceeds available slots), kBackpressureHard, kClosed, and kTooLarge close the session.
 enum class PushStatus : uint8_t
 {
     kOk = 0,
@@ -132,7 +133,7 @@ struct RowSidecar
     std::vector<float> lpTopkLogprobs{};            //!< Candidate logprobs.
 };
 
-//! Non-owning row input passed to SessionOutbox::tryPushRow(); kRowFlagHasExtra is set iff rowExtra is non-empty.
+//! Non-owning row input passed to SessionOutbox::tryPushBatch(); kRowFlagHasExtra is set iff rowExtra is non-empty.
 struct RowInput
 {
     uint64_t handle = 0U;                  //!< Request handle.
@@ -154,7 +155,7 @@ struct EgressRow
     std::vector<int32_t> overflowTokens{}; //!< All tokens when frame.numTokens > 8; empty otherwise.
     std::vector<uint8_t> rowExtra{};       //!< Optional serialized trtllm.engine.v1.RowExtra bytes.
     uint64_t accountedBytes = 0U;          //!< Byte charge held in pendingBytes until ackBytes().
-    std::unique_ptr<RowSidecar> sidecar{}; //!< Optional out-of-line logprobs/metrics sidecar (null on hot path).
+    std::unique_ptr<RowSidecar> sidecar{}; //!< Optional out-of-line logprobs/metrics sidecar (null when absent).
 };
 
 static_assert(std::is_nothrow_default_constructible_v<EgressRow> && std::is_nothrow_move_constructible_v<EgressRow>
@@ -181,15 +182,21 @@ public:
     explicit SessionOutbox(size_t egressCap = kDefaultRingCapacity, uint64_t softBytes = kDefaultSoftBytes,
         uint64_t hardBytes = kDefaultHardBytes);
 
-    //! Atomically fence mWritePos so any later tryPushRow() returns PushStatus::kClosed.
+    //! Atomically fence mWritePos so any later tryPushBatch() returns PushStatus::kClosed.
     void close() noexcept;
+
+    //! Return configured power-of-two ring slot capacity.
+    [[nodiscard]] size_t capacity() const noexcept
+    {
+        return mCapacity;
+    }
+
     //! Return true once close() has been called.
     [[nodiscard]] bool isClosed() const noexcept;
     //! Return true once close() has been called and all published rows have been popped.
     [[nodiscard]] bool isDrained() const noexcept;
-    //! Single-producer push; returns kTooLarge without tripping slowConsumerTripped if rowBytes >= hardBytes.
-    [[nodiscard]] PushStatus tryPushRow(RowInput const& input);
     //! Single-producer batch push acquiring mPushBusy once; returns (pushedCount, finalStatus).
+    //! Returns kTooLarge without tripping slowConsumerTripped if a row's bytes >= hardBytes.
     [[nodiscard]] std::pair<size_t, PushStatus> tryPushBatch(std::span<RowInput const> rows);
     //! Single-consumer pop of one row; leaves pendingBytes charged until ackBytes().
     [[nodiscard]] bool tryPopRow(EgressRow& out);

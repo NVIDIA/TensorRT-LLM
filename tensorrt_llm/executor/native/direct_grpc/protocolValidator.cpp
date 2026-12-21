@@ -42,12 +42,18 @@ constexpr size_t kMaxRequestIdBytes = 128U;
 constexpr size_t kMaxCacheSaltBytes = 256U;
 constexpr size_t kDefaultMaxKvHintsBytes = 65536U;
 constexpr size_t kMaxUnknownWalkDepth = 32U;
+constexpr int32_t kNoStopTokenId = -1;
 constexpr double kFloatRelTol = 1e-6;
 constexpr double kFloatAbsTol = 1e-9;
 
 bool floatApproxEqual(double a, double b) noexcept
 {
     return std::fabs(a - b) <= std::max(kFloatAbsTol, kFloatRelTol * std::max(std::fabs(a), std::fabs(b)));
+}
+
+bool isStopTokenOutOfBounds(int32_t tokenId, uint32_t vocabSize) noexcept
+{
+    return tokenId < kNoStopTokenId || (tokenId >= 0 && vocabSize > 0U && static_cast<uint32_t>(tokenId) >= vocabSize);
 }
 
 pbv1::RetryScope retryScopeForPhase(pbv1::Phase phase, bool retryable) noexcept
@@ -521,12 +527,12 @@ std::optional<ValidationError> validateStop(
     auto const& st = req.stop();
     auto const& sc = caps.stop();
     uint32_t const vocabSize = caps.model().vocab_size();
-    if (st.end_id() < 0 || (vocabSize > 0U && static_cast<uint32_t>(st.end_id()) >= vocabSize))
+    if (isStopTokenOutOfBounds(st.end_id(), vocabSize))
     {
         return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "stop.end_id",
             "stop.end_id out of vocab bounds");
     }
-    if (st.has_pad_id() && (st.pad_id() < 0 || (vocabSize > 0U && static_cast<uint32_t>(st.pad_id()) >= vocabSize)))
+    if (st.has_pad_id() && isStopTokenOutOfBounds(st.pad_id(), vocabSize))
     {
         return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE, "stop.pad_id",
             "stop.pad_id out of vocab bounds");
