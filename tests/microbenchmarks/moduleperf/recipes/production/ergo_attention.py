@@ -13,24 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Amazon Ergo decode attention through the production ``_Target.forward`` attention sublayer.
+"""Amazon Ergo decode layer through the production ``_Target.forward``.
 
 Ergo's attention runs inline in ``ErgoMxfp4DefaultModelingV2._Target.forward`` of
 ``tensorrt_llm/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/modeling.py``; the
-family has no separate attention module or method.  ``chain()`` re-composes exactly the
-production attention sublayer of one layer -- the fused qkv GEMM (``ergo_mm``), the per-head
-q/k RMSNorm (``ergo_qk_norm``), the adjacent-pair RoPE on a local layer
-(``fused_qk_norm_rope``), the paged causal ``thop_attention`` over the 512-token window, the
-``o_proj`` (``ergo_mm``), the TP all-reduce (``_tp_sum``) and the gated residual join with the
-next pre-norm (``ergo_gated_residual``) -- with the production module's own op bindings and
-constants, never re-implemented ops.  ``check_composition`` reads ``_Target.forward`` and fails
-the build when the production call chain drifts.
+family has no separate attention module or method.  ``chain()`` calls the production
+``_Target.forward`` of one layer directly.  Because the production forward fuses the attention
+and the feed-forward in one loop, the measured boundary is the whole production decode layer:
+the input pre-norm (``ergo_prenorm``), the attention sublayer (the fused qkv GEMM ``ergo_mm``,
+the per-head q/k RMSNorm ``ergo_qk_norm``, the adjacent-pair RoPE on a local layer
+``fused_qk_norm_rope``, the paged causal ``thop_attention`` over the 512-token window, the
+``o_proj`` ``ergo_mm``, the TP all-reduce ``_tp_sum`` and the gated residual join
+``ergo_gated_residual``) and the dense feed-forward (``ergo_mm`` up, ``ergo_relu2``, ``ergo_mm``
+down, ``_tp_sum``, ``ergo_gated_residual``).
 
-Measurement scope: the whole production attention sublayer of one local (sliding) layer,
-including the TP all-reduce.  It does not include the shared expert, the routed experts or the
-feed-forward, which run after the attention in ``_Target.forward`` and belong to the MoE
-module.  The input pre-norm ``ergo_prenorm`` (the first sublayer's input) is outside the
-measured boundary: the recipe feeds the already-normalized residual ``x``.
+Measurement scope: the whole production ``_Target.forward`` of one local (sliding) dense layer,
+including both TP all-reduce collectives.  It does not include the shared expert or the routed
+experts: layer 0 is the dense leading layer, whose feed-forward is the dense block, and the MoE
+feed-forward belongs to the MoE module.
 
 The holder is the production core ``ErgoMxfp4DefaultModelingV2`` (via the shell
 ``ModelingV2ErgoMxfp4Sm103Default``) built from a one-layer truncation of the checkpoint's
@@ -39,18 +39,18 @@ The holder is the production core ``ErgoMxfp4DefaultModelingV2`` (via the shell
 checkpoint's key names, dtypes and shapes go through the production loader
 ``MODEL_WEIGHTS.load`` (the qkv head shard, the ``wo`` column shard, the fp32 norms and the
 dense feed-forward), then ``post_load_weights`` builds the ``_Target``.  The vocabulary is
-truncated (the embedding and LM head are never read by attention).  The KV cache is the
+truncated (the embedding and LM head are never read by the forward).  The KV cache is the
 engine's ``KVCacheManagerV2`` (BF16, 2 kv heads of 128 per rank, 32 tokens per block) holding
 the measured layer, filled with ``add_dummy_requests`` decode requests; the metadata is
 ``TrtllmAttentionMetadata`` after its own ``prepare()``, and the step dict is the target's
 ``step_args``.  The run is real TP4: four ranks, one ``Mapping`` each, the production
 all-reduce over the TP group.
 
-``stages()`` splits the same sublayer on prestaged intermediates, calling the production
-``modeling`` module's own op bindings with the layer's constants: ``projection`` (the qkv
-GEMM), ``norm`` (``ergo_qk_norm``), ``rope`` (``fused_qk_norm_rope``), ``attention``
-(``thop_attention``), ``output`` (``o_proj`` and the TP all-reduce) and ``residual``
-(``ergo_gated_residual``).
+``stages()`` splits the same forward on prestaged intermediates, calling the production
+``modeling`` module's own op bindings with the layer's constants: ``prenorm``
+(``ergo_prenorm``), ``projection`` (the qkv GEMM), ``norm`` (``ergo_qk_norm``), ``rope``
+(``fused_qk_norm_rope``), ``attention`` (``thop_attention``), ``output`` (``o_proj`` and the TP
+all-reduce), ``residual`` (the attention gated residual) and ``ffn`` (the dense feed-forward).
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ RECIPE = register(
         module="attention",
         model_core="ergo",
         import_path="moduleperf.recipes.production.ergo_attention",
-        stages=("projection", "norm", "rope", "attention", "output", "residual"),
+        stages=("prenorm", "projection", "norm", "rope", "attention", "output", "residual", "ffn"),
         weight_layout_source=(
             "tensorrt_llm/_torch/modeling_v2/models/ergo/"
             "ergo_mxfp4__sm_103__default/weights.py:MODEL_WEIGHTS.load (checkpoint keys, TP4 "
@@ -109,10 +109,11 @@ _EXACT = {
     "tokens_per_block": GEOMETRY["tokens_per_block"],
 }
 
-#: The attention calls of ``_Target.forward`` in source order that ``stages()`` re-composes.
-#: ``ergo_mm`` (the projections) and ``ergo_gated_residual`` (the residual join) also run in the
-#: feed-forward, so only the attention-only calls are checked here.
-ATTENTION_CALLS = ("ergo_qk_norm", "fused_qk_norm_rope", "thop_attention")
+#: The calls of ``_Target.forward`` in source order that ``stages()`` re-composes.  ``ergo_mm``
+#: (the projections) and ``ergo_gated_residual`` (the residual joins) run more than once --
+#: in the attention and in the feed-forward -- so only the calls unique to one sublayer are
+#: checked here, in their source order.
+FORWARD_CALLS = ("ergo_prenorm", "ergo_qk_norm", "fused_qk_norm_rope", "thop_attention", "ergo_relu2")
 
 
 def validate(case: Any) -> None:
@@ -172,7 +173,7 @@ def config_fields() -> dict[str, Any]:
 
     Inlined from the production config test so the CPU tests can read it without importing
     ``tensorrt_llm``; the core's ``dims`` re-derives every width from it at build time.  The
-    vocabulary is truncated: the embedding and LM head are never read by attention.
+    vocabulary is truncated: the embedding and LM head are never read by the forward.
     """
     return {
         "architectures": ["ErgoForCausalLM"],
@@ -200,9 +201,9 @@ def config_fields() -> dict[str, Any]:
 
 
 def check_composition(source: str) -> None:
-    """Raise when ``_Target.forward`` no longer runs the attention calls ``stages()`` re-composes."""
+    """Raise when ``_Target.forward`` no longer runs the calls ``stages()`` re-composes."""
     _composition.check_composition(
-        RECIPE.name, "ErgoMxfp4DefaultModelingV2._Target.forward", source, ATTENTION_CALLS
+        RECIPE.name, "ErgoMxfp4DefaultModelingV2._Target.forward", source, FORWARD_CALLS
     )
 
 
@@ -317,6 +318,8 @@ def build(run: Any, ctx: Any) -> Any:
     layer_weights = target._layers[LAYER]
     if not layer_weights.is_local:
         raise RuntimeError(f"{RECIPE.name}: holder layer {LAYER} is not a local (sliding) layer")
+    if layer_weights.dense_up is None:
+        raise RuntimeError(f"{RECIPE.name}: holder layer {LAYER} is not the dense leading layer")
     torch.cuda.synchronize(device)
     return ModuleHandle(
         module=core,
@@ -409,11 +412,9 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     step = s["target"].step_args(metadata)
     captured = bool(case_value(run.case, "cuda_graph"))
     pos = torch.full((plan["batch"],), plan["cached"], dtype=torch.int32, device=device)
-    x = torch.randn(plan["batch"], GEOMETRY["hidden_size"], generator=g, device=device).to(
+    # The forward reads the residual stream as the embedding output (``inputs_embeds``).
+    embeds = torch.randn(plan["batch"], GEOMETRY["hidden_size"], generator=g, device=device).to(
         torch.bfloat16
-    )
-    h = torch.randn(plan["batch"], GEOMETRY["hidden_size"], generator=g, device=device).to(
-        torch.float32
     )
     s.update(
         metadata=metadata,
@@ -423,17 +424,19 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     )
     torch.cuda.synchronize(device)
     return InputPack(
-        tensors={"x": x, "h": h},
+        tensors={"inputs_embeds": embeds},
         metadata={"rows": plan["batch"], "input_seed": seed},
         seed=seed,
     )
 
 
-def _stage_fns(state: Mapping[str, Any], x: Any, h: Any, pos: Any) -> tuple:
-    """``_Target.forward``'s attention cut at its production sub-steps, each on the previous output.
+def _stage_fns(state: Mapping[str, Any], embeds: Any, pos: Any) -> tuple:
+    """``_Target.forward`` cut at its production sub-steps, each on the previous output.
 
     The calls, their arguments and order are those of ``_Target.forward``, the ops read from the
     production ``modeling`` module and the layer's constants from the target's ``_LayerWeights``.
+    ``chain()`` does not use these: it calls ``_Target.forward`` itself.  These re-compose the
+    same boundary for per-stage timing only.
     """
     import torch
 
@@ -453,8 +456,14 @@ def _stage_fns(state: Mapping[str, Any], x: Any, h: Any, pos: Any) -> tuple:
     pdl = target._enable_pdl
     small_rows = modeling._SMALL_GEMM_ROWS
     window = core.window if L.is_local else step["max_seq_len"]
+    next_norm = target._next_norm[LAYER]
 
-    def projection(_: Any = None) -> Any:
+    h = embeds.float()
+
+    def prenorm(_: Any = None) -> Any:
+        return modeling.ergo_prenorm(h, L.norm1, eps, dtype)
+
+    def projection(x: Any) -> Any:
         return modeling.ergo_mm(x, L.qkv, small_rows, captured, pdl)
 
     def norm(qkv: Any) -> Any:
@@ -506,25 +515,27 @@ def _stage_fns(state: Mapping[str, Any], x: Any, h: Any, pos: Any) -> tuple:
             o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2, eps, dtype
         )
 
-    return projection, norm, rope, attention, output, residual
+    def ffn(res: Any) -> Any:
+        h_out, x = res
+        up = modeling.ergo_relu2(modeling.ergo_mm(x, L.dense_up, small_rows, captured, pdl))
+        f = tp_sum(modeling.ergo_mm(up, L.dense_down, small_rows, captured, pdl))
+        return modeling.ergo_gated_residual(
+            f, h_out, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm, eps, dtype
+        )
 
-
-def _compose(fns: tuple) -> Any:
-    out = None
-    for fn in fns:
-        out = fn(out)
-    return out
+    return prenorm, projection, norm, rope, attention, output, residual, ffn
 
 
 def chain(handle: Any, inputs: Any) -> Any:
-    """The production attention sublayer of layer ``LAYER`` on one decode step."""
+    """The production ``_Target.forward`` of layer ``LAYER`` on one decode step."""
     s = handle.state
-    x, h = inputs.tensors["x"], inputs.tensors["h"]
+    target = s["target"]
+    md = s["metadata"]
     pos = s["pos"]
-    fns = _stage_fns(s, x, h, pos)
+    embeds = inputs.tensors["inputs_embeds"]
 
     def call() -> Any:
-        return _compose(fns)
+        return target.forward(md, inputs_embeds=embeds, position_ids=pos)
 
     return call
 
@@ -532,8 +543,8 @@ def chain(handle: Any, inputs: Any) -> Any:
 def stages(handle: Any, inputs: Any) -> tuple[ChainStage, ...]:
     """Each production sub-step on the previous one's output, computed once here."""
     s = handle.state
-    x, h = inputs.tensors["x"], inputs.tensors["h"]
-    fns = _stage_fns(s, x, h, s["pos"])
+    embeds = inputs.tensors["inputs_embeds"]
+    fns = _stage_fns(s, embeds, s["pos"])
     staged: list[ChainStage] = []
     out = None
     for name, fn in zip(RECIPE.stages, fns):

@@ -117,6 +117,7 @@ def test_config_fields_state_production_schedule():
 
 _ATTENTION_SOURCE = """
 def forward(self, attn_metadata, input_ids=None, position_ids=None, inputs_embeds=None):
+    x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype)
     qkv = ergo_qk_norm(
         ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
         self._qk_weight[i], eps, d.heads_q, d.heads_kv, head_dim,
@@ -126,6 +127,9 @@ def forward(self, attn_metadata, input_ids=None, position_ids=None, inputs_embed
     attn_out = thop_attention(q=qkv, output=attn_out, local_layer_idx=i, num_heads=d.heads_q)
     o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured, pdl))
     h, x = ergo_gated_residual(o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2)
+    up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl))
+    f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl))
+    h, x = ergo_gated_residual(f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm)
 """
 
 
@@ -136,9 +140,11 @@ def test_check_composition_accepts_production_shape():
 @pytest.mark.parametrize(
     "old, new, match",
     [
+        ("ergo_prenorm(", "prenorm(", "ergo_prenorm"),
         ("ergo_qk_norm(", "ergo_norm(", "ergo_qk_norm"),
         ("fused_qk_norm_rope(", "fused_rope(", "fused_qk_norm_rope"),
         ("thop_attention(", "paged_attention(", "thop_attention"),
+        ("ergo_relu2(", "relu2(", "ergo_relu2"),
     ],
 )
 def test_check_composition_fails_on_renamed_production_call(old, new, match):
@@ -150,6 +156,10 @@ def _fake_modeling(torch, calls):
     def ergo_mm(x, w, small_rows, captured, pdl):
         calls.append("ergo_mm")
         return torch.mm(x, w)
+
+    def ergo_prenorm(h, norm1, eps, dtype):
+        calls.append("ergo_prenorm")
+        return h
 
     def ergo_qk_norm(qkv, qk_weight, eps, heads_q, heads_kv, head_dim):
         calls.append("ergo_qk_norm")
@@ -163,15 +173,21 @@ def _fake_modeling(torch, calls):
         calls.append("thop_attention")
         return kwargs["output"]
 
+    def ergo_relu2(x):
+        calls.append("ergo_relu2")
+        return x
+
     def ergo_gated_residual(o, h, *args):
         calls.append("ergo_gated_residual")
         return o, h
 
     return SimpleNamespace(
         ergo_mm=ergo_mm,
+        ergo_prenorm=ergo_prenorm,
         ergo_qk_norm=ergo_qk_norm,
         fused_qk_norm_rope=fused_qk_norm_rope,
         thop_attention=thop_attention,
+        ergo_relu2=ergo_relu2,
         ergo_gated_residual=ergo_gated_residual,
         _SMALL_GEMM_ROWS=16,
         _CALL_CONSTANTS={},
@@ -187,6 +203,10 @@ def _state(torch, calls):
         _enable_pdl=False,
         _kv_scale_orig_quant=None,
         _kv_scale_quant_orig=None,
+        _next_norm={recipe.LAYER: torch.ones(8)},
+    )
+    target.forward = lambda md, inputs_embeds=None, position_ids=None, **kw: (
+        calls.append("target.forward") or inputs_embeds
     )
     core = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -199,12 +219,18 @@ def _state(torch, calls):
     )
     layer = SimpleNamespace(
         is_local=True,
+        norm1=torch.ones(8),
         qkv=torch.ones(8, 8),
         o=torch.ones(8, 8),
         post_attn_norm=torch.ones(8),
         attn_branch=torch.ones(8),
         attn_residual=torch.ones(8),
         norm2=torch.ones(8),
+        post_ffn_norm=torch.ones(8),
+        ffn_branch=torch.ones(8),
+        ffn_residual=torch.ones(8),
+        dense_up=torch.ones(8, 8),
+        dense_down=torch.ones(8, 8),
     )
     state = {
         "recipe": recipe.RECIPE.name,
@@ -215,14 +241,17 @@ def _state(torch, calls):
         "step": {"max_seq_len": 8192},
         "captured": False,
         "pos": torch.full((3,), 8191, dtype=torch.int32),
+        "metadata": object(),
     }
-    x = torch.ones(3, 8)
-    h = torch.ones(3, 8)
-    inputs = InputPack(tensors={"x": x, "h": h}, metadata={}, seed=0)
+    embeds = torch.ones(3, 8)
+    inputs = InputPack(tensors={"inputs_embeds": embeds}, metadata={}, seed=0)
     return state, inputs
 
 
+#: The production calls ``stages()`` re-composes, in source order (``chain()`` makes none of
+#: them: it calls ``_Target.forward``).
 _EXPECTED_CALLS = [
+    "ergo_prenorm",
     "ergo_mm",
     "ergo_qk_norm",
     "fused_qk_norm_rope",
@@ -230,10 +259,15 @@ _EXPECTED_CALLS = [
     "ergo_mm",
     "tp_sum",
     "ergo_gated_residual",
+    "ergo_mm",
+    "ergo_relu2",
+    "ergo_mm",
+    "tp_sum",
+    "ergo_gated_residual",
 ]
 
 
-def test_chain_composes_the_production_attention_sublayer():
+def test_chain_calls_the_production_forward():
     torch = pytest.importorskip("torch")
     calls: list = []
     state, inputs = _state(torch, calls)
@@ -241,7 +275,7 @@ def test_chain_composes_the_production_attention_sublayer():
     call = recipe.chain(handle, inputs)
     assert calls == []
     assert call() is not None
-    assert calls == _EXPECTED_CALLS
+    assert calls == ["target.forward"]
 
 
 def test_stages_cut_the_production_calls_in_order():
