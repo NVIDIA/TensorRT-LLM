@@ -518,22 +518,27 @@ def test_tpsum_lamport_op_routes():
 
 @pytest.mark.cpu_only
 def test_tpsum_lamport_bind_survives_a_rebuilt_stock_sum():
-    """`post_load_weights` rebuilds `tp_sum` / `expert_sum` at every pass: the built launch is
-    bound again over the new stock sum, and binding twice wraps once."""
+    """`post_load_weights` rebuilds `tp_sum` / `expert_sum` at every pass: binding the same launch
+    twice wraps once, binding a replacement launch (e.g. `nvls_tpsum`) swaps `.op` while keeping
+    the stock fallback, and rebinding over a fresh stock sum wraps again."""
     rebuilt = []
 
     def stock(x):
         return x
 
+    op = object()
+    nvls_op = object()
     core = SimpleNamespace(tp_sum=stock, _expert_sum_op=lambda: rebuilt.append(1) or "window")
-    M._tep_tpsum_bind(core, object())
+    M._tep_tpsum_bind(core, op)
     assert isinstance(core.tp_sum, M._TepTpSumOp) and core.tp_sum.stock is stock
-    assert core.expert_sum == "window"
-    M._tep_tpsum_bind(core, object())
-    assert core.tp_sum.stock is stock and len(rebuilt) == 1
+    assert core.tp_sum.op is op and core.expert_sum == "window"
+    M._tep_tpsum_bind(core, op)
+    assert core.tp_sum.stock is stock and core.tp_sum.op is op and len(rebuilt) == 1
+    M._tep_tpsum_bind(core, nvls_op)
+    assert core.tp_sum.stock is stock and core.tp_sum.op is nvls_op and len(rebuilt) == 2
     core.tp_sum = stock  # the next pass's stock sum
-    M._tep_tpsum_bind(core, object())
-    assert isinstance(core.tp_sum, M._TepTpSumOp) and len(rebuilt) == 2
+    M._tep_tpsum_bind(core, op)
+    assert isinstance(core.tp_sum, M._TepTpSumOp) and core.tp_sum.op is op and len(rebuilt) == 3
 
 
 @_GPU
