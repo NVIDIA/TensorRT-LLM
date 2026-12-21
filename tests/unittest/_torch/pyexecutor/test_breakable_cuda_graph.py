@@ -560,6 +560,7 @@ def test_runner_capture_promotes_window_releases_before_warmup(monkeypatch):
 def test_runner_clear_releases_memory_pool_after_graph_reset(monkeypatch):
     runner = BreakableCUDAGraphRunner(_Body().cuda())
     pool = (12345, 67890)
+    break_pool = (54321, 98765)
     events = []
 
     class Graph:
@@ -569,16 +570,64 @@ def test_runner_clear_releases_memory_pool_after_graph_reset(monkeypatch):
 
     runner._graphs[4] = Graph()
     runner._memory_pool = pool
+    runner._break_graph_pool = break_pool
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner."
         "release_nccl_window_graph_owner",
         lambda released_pool: events.append(("release", released_pool)),
     )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
 
     runner.clear()
 
-    assert events == ["reset", ("release", pool)]
+    assert events == ["reset", ("release", pool), ("release", break_pool), "empty_cache"]
     assert runner._memory_pool is None
+    assert runner._break_graph_pool is None
+
+
+def test_graphed_break_capture_binds_nccl_window_graph_owner(monkeypatch):
+    events = []
+    pool = (777, 1)
+
+    @contextlib.contextmanager
+    def _record_owner(bound_pool):
+        events.append(("owner_enter", bound_pool))
+        try:
+            yield
+        finally:
+            events.append(("owner_exit", bound_pool))
+
+    class _FakeGraph:
+        def capture_begin(self, *, pool):
+            events.append(("capture_begin", pool))
+
+        def capture_end(self):
+            events.append("capture_end")
+
+        def reset(self):
+            events.append("reset")
+
+    monkeypatch.setattr(bcg, "nccl_window_graph_owner", _record_owner)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+
+    calls = {"n": 0}
+
+    def _body():
+        calls["n"] += 1
+        events.append(("body", calls["n"]))
+
+    graphed_break = bcg._GraphedBreak(_body, _body, lambda: "key")
+    graphed_break(capture_pool=pool)
+
+    assert events == [
+        ("body", 1),
+        ("owner_enter", pool),
+        ("capture_begin", pool),
+        ("body", 2),
+        "capture_end",
+        ("owner_exit", pool),
+    ]
+    assert "key" in graphed_break.graphs
 
 
 def test_runner_graph_miss_nested_execute_and_exception_recovery():

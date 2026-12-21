@@ -1986,10 +1986,16 @@ def test_capture_failure_rollback_in_encoder_and_breakable_runners(
     assert mm_runner._memory_pool is None
 
     # 3. BreakableCUDAGraphRunner.capture_break_graphs() rolls back partial break graphs
-    #    captured during a failing attempt before clearing the newly created break pool.
-    bcg_cleared: list[object] = []
+    #    captured during a failing attempt before abandoning the newly created break pool.
+    bcg_abandoned: list[object] = []
     bcg_resets: list[str] = []
-    monkeypatch.setattr(bcg_runner_mod, "clear_memory_buffers_for_pool", bcg_cleared.append)
+    bcg_promoted: list[str] = []
+    monkeypatch.setattr(bcg_runner_mod, "abandon_nccl_window_graph_owner", bcg_abandoned.append)
+    monkeypatch.setattr(
+        bcg_runner_mod,
+        "promote_synchronized_nccl_window_releases",
+        lambda: bcg_promoted.append("promote"),
+    )
     monkeypatch.setattr(
         bcg_runner_mod,
         "discard_nccl_window_tensor_outputs",
@@ -2017,9 +2023,34 @@ def test_capture_failure_rollback_in_encoder_and_breakable_runners(
 
     with pytest.raises(RuntimeError, match="second break failed"):
         bcg_runner.capture_break_graphs(_failing_engine_forward)
+    assert bcg_promoted == ["promote"]
     assert bcg_resets == ["new_break"]
     assert list(break_fn.graphs.keys()) == ["existing"]
-    assert bcg_cleared == [(51, 1)]
+    assert bcg_abandoned == [(51, 1)]
+    assert bcg_runner._break_graph_pool is None
+
+    # 4. BreakableCUDAGraphRunner.clear() releases both _memory_pool and _break_graph_pool
+    #    NCCL window owners and calls torch.cuda.empty_cache() when GPU state was held.
+    clear_events: list[object] = []
+    monkeypatch.setattr(
+        bcg_runner_mod,
+        "release_nccl_window_graph_owner",
+        lambda pool: clear_events.append(("release", pool)),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: clear_events.append("empty_cache"))
+    bcg_runner._graphs = {1: SimpleNamespace(reset=lambda: clear_events.append("reset"))}
+    bcg_runner._captured_num_tokens = [1]
+    bcg_runner._outputs = {}
+    bcg_runner._inputs = {}
+    bcg_runner._buffer_inputs = {}
+    bcg_runner._shared_output = None
+    bcg_runner._memory_pool = (52, 1)
+    bcg_runner._break_graph_pool = (53, 1)
+    bcg_runner._capture_on_current_stream = False
+    bcg_runner.clear()
+    assert clear_events == ["reset", ("release", (52, 1)), ("release", (53, 1)), "empty_cache"]
+    assert bcg_runner._memory_pool is None
     assert bcg_runner._break_graph_pool is None
 
 
