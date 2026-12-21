@@ -782,3 +782,20 @@ Qwen/Qwen4-35B-A3B:
   - kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 95.94
+  # The ModelOpt NVFP4 checkpoint (MIXED_PRECISION: 40 trunk layers NVFP4 routed experts,
+  # per-tensor FP8 PLE table, BF16 MTP experts and attention/GDN; nvidia/Qwen4-35B-A3B-NVFP4
+  # @ 00b1f612ea8c), measured on GB300 under the same short-reasoning chat-template protocol,
+  # 1319 questions.
+  - quant_algo: MIXED_PRECISION
+    accuracy: 95.49
+  - quant_algo: MIXED_PRECISION
+    spec_dec_algo: MTP
+    accuracy: 95.49
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: MTP
+    accuracy: 95.72
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: MTP
+    accuracy: 95.45

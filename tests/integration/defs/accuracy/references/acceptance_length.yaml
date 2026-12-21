@@ -381,6 +381,24 @@ ModelingV2Qwen435bA3bFp8Sm103Default::tp1_mtp3_nvfp4_kv:
 ModelingV2Qwen435bA3bBf16Sm103Default::tp1_mtp3:
   ref_al: 2.801
   min_al: 2.661
+# Read by TestModelingV2Qwen435bA3bNvfp4Sm10xDefault (qwen4_35b_a3b_nvfp4__sm_10x__default):
+# measured on GB300 (nvidia/Qwen4-35B-A3B-NVFP4 @ 00b1f612ea8c, chat-template GSM8K protocol),
+# min_al is 95% of ref_al.
+ModelingV2Qwen435bA3bNvfp4Sm10xDefault::tp1_mtp3:
+  ref_al: 3.418
+  min_al: 3.247
+ModelingV2Qwen435bA3bNvfp4Sm10xDefault::tp1_mtp3_long_context:
+  ref_al: 3.954
+  min_al: 3.756
+ModelingV2Qwen435bA3bNvfp4Sm10xDefault::tp4_mtp3:
+  ref_al: 3.414
+  min_al: 3.243
+ModelingV2Qwen435bA3bNvfp4Sm10xDefault::tp4_mtp3_long_context:
+  ref_al: 3.857
+  min_al: 3.664
+ModelingV2Qwen435bA3bNvfp4Sm10xDefault::tp1_mtp3_nvfp4_kv:
+  ref_al: 3.410
+  min_al: 3.240
 
 # Read by TestModelingV2Glm53FlashNvfp4Sm10xTp4::test_gsm8k_identity_vs_mtp3_and_acceptance at
 # both of its tp4 layouts. Keyed by target and variant for the same reason as the
