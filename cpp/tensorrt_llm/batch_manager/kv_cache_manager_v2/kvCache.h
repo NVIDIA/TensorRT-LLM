@@ -334,8 +334,9 @@ public:
     //! before an asynchronous transfer completes.
     void recordConnectorReuse(int tokenBegin, int tokenEnd);
 
-    // Best-effort prefetch active pages to the target cache level.
-    bool prefetch(CacheLevel target);
+    // Best-effort prefetch active pages to the target cache level. The optional output reports whether
+    // any page needed migration, including when the attempt ran out of space.
+    bool prefetch(CacheLevel target, bool* attempted = nullptr);
 
     // ---- Capacity / history ------------------------------------------------
 

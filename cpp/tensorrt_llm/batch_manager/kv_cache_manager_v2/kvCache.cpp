@@ -1063,7 +1063,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     return true;
 }
 
-bool KvCache::prefetch(CacheLevel target)
+bool KvCache::prefetch(CacheLevel target, bool* attempted)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
@@ -1079,6 +1079,7 @@ bool KvCache::prefetch(CacheLevel target)
     LifeCycleId const numLifeCycles = storageMgr.numLifeCycles();
     TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> pagesByDestination(numTiers);
     std::set<Page*> seen;
+    bool hasColdPages = false;
     for (auto const& activePage : _activePages())
     {
         auto page = _page(activePage.ordinal, activePage.beamIdx, activePage.lcId);
@@ -1090,7 +1091,23 @@ bool KvCache::prefetch(CacheLevel target)
         {
             continue;
         }
+        hasColdPages = hasColdPages || page->cacheLevel > target;
         pagesByDestination.at(target).push_back(std::move(page));
+    }
+
+    if (attempted != nullptr)
+    {
+        *attempted = hasColdPages;
+    }
+    if (!hasColdPages && (attempted != nullptr || (target == kHotLevel && mManager->numLocalityDomains() > 1)))
+    {
+        return true;
+    }
+    if (hasColdPages && target == kHotLevel && mManager->numLocalityDomains() > 1)
+    {
+        TLLM_CHECK_WITH_INFO(
+            mLocalityDomainId && *mLocalityDomainId >= 0 && *mLocalityDomainId < mManager->numLocalityDomains(),
+            "GPU prefetch requires a valid locality_domain_id for a localized tier");
     }
 
     try

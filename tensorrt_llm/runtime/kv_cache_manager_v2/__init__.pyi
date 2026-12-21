@@ -328,6 +328,7 @@ class DiskCacheTierConfig:
     keep_copy_after_restore: bool = False
     write_through: bool = False
     protected_copy_fraction: float = 1.0
+    write_behind_bytes: int = 0
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -2063,9 +2064,20 @@ class KVCacheManager:
         ...
     def refresh_retention(self) -> None: ...
     def prefetch_reuse(
-        self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt], target: CacheLevel
+        self,
+        reuse_scope: ReuseScope,
+        input_tokens: Sequence[TokenIdExt],
+        target: CacheLevel,
+        locality_domain_id: int | None = None,
     ) -> bool:
         """Prefetch matched storage while preserving request retention policies and deadlines."""
+    def _prefetch_reuse_to_gpu(
+        self,
+        reuse_scope: ReuseScope,
+        input_tokens: Sequence[TokenIdExt],
+        locality_domain_id: int | None = None,
+    ) -> bool:
+        """Return whether the match needed migration, even if the migration later failed."""
     def probe_reuse(
         self,
         reuse_scope: ReuseScope | None = None,

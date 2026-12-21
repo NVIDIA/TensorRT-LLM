@@ -6518,6 +6518,52 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "disables it."),
         status="prototype")
 
+    gen_handoff_seat: bool = Field(
+        default=False,
+        description=(
+            "On a disaggregated generation server (KV cache manager V2, no "
+            "pipeline parallelism, no attention DP, max_batch_size >= 2): a "
+            "forward runs at most max_batch_size - 1 requests, so the last "
+            "seat only takes the next request's KV transfer, which then runs "
+            "beside the decoding requests instead of holding one of their "
+            "places. Decoding requests are scheduled ahead of received ones. "
+            "Set it on generation servers only: a context server would lose a "
+            "forward place. Changes batch composition only."),
+        status="prototype")
+
+    gen_init_pause_after_release: bool = Field(
+        default=False,
+        description=
+        ("On a disaggregated generation server, skip new generation admissions "
+         "for one pass after terminal cleanup detaches a primary KV cache. "
+         "Requires V2 and independently scheduled ranks (no PP, CP, or TP "
+         "without attention DP). Consecutive releases can delay a handoff "
+         "repeatedly. The admission limit does not cap releases."),
+        status="prototype")
+
+    context_prefetch_hold: bool = Field(
+        default=False,
+        description=(
+            "On context servers, select waiting first context chunks that the "
+            "next pass is expected to admit as GPU-tier prefetch candidates "
+            "without reordering arrivals. Requires effective "
+            "context_prefetch_blocks > 0, V2, FCFS, chunked prefill and "
+            "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0. "
+            "torch.compile disables prefetch and candidate selection."),
+        status="prototype")
+
+    context_demote_no_walk: bool = Field(
+        default=False,
+        description=
+        ("Skip the demotion probe when a previous conversation prompt proves "
+         "the remaining prefill short. V2 checks the remainder at preparation. "
+         "Requires FCFS, chunked prefill, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0 "
+         "and independently scheduled disaggregated context ranks without "
+         "attention DP. Only dense full attention with zero reuse backoff is "
+         "eligible. Sliding windows, recurrent snapshots, sparse offload, shared "
+         "draft blocks and draft lookahead use live probes."),
+        status="prototype")
+
     @model_validator(mode="after")
     def validate_waiting_queue_max_wait_s(self) -> 'SchedulerConfig':
         if (self.waiting_queue_max_wait_s is not None
@@ -7475,6 +7521,15 @@ class MixedPrecisionKV(NamedTuple):
     last_n: int
 
 
+# KvCacheConfig fields of the overlap loop's deferred releases and KV cache host helper.
+_KV_CACHE_HOST_HELPER_FIELDS = (
+    "defer_generation_only_release",
+    "defer_context_only_release",
+    "deferred_release_thread",
+    "context_prefetch_blocks",
+)
+
+
 @PybindMirror.mirror_pybind_fields(_KvCacheConfig)
 class KvCacheConfig(StrictBaseModel, PybindMirror):
     """Configuration for the KV cache."""
@@ -7546,7 +7601,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "that sets a nonzero value starts it for the life of the process, and later values, including 0, do not "
         "change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, "
         "and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV "
-        "cache manager v2 with a disk cache.")
+        "cache manager v2 with a disk cache. Workers prioritize required staging copies before reads, then "
+        "required writes and background copies. Aging promotes overdue writes.")
     disk_keep_copy_after_restore: bool = Field(
         default=False,
         status="prototype",
@@ -7572,6 +7628,20 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "before any of those blocks, and write-through makes no copy beyond it. 1.0 keeps copies ahead of all of "
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
+    )
+    disk_write_behind_mib: NonNegativeInt = Field(
+        default=0,
+        le=1 << 20,
+        status="prototype",
+        description=
+        "Host memory, in MiB, for write-behind of required host-to-disk KV cache eviction writes (0: off, at most "
+        "1048576 MiB). A block's write completes once its bytes are copied there, so the host memory it came from can "
+        "be reused without waiting for the disk; a disk I/O thread writes the file afterwards, and reads of the block "
+        "are served from that memory until then. Writes that do not fit, and background write-through copies, bypass "
+        "staging and write directly. Workers stage required writes ahead of reads, then flush at required-write "
+        "priority. Requires `disk_io_threads` > 0 and an explicit `host_cache_size` (0 disables the "
+        "host tier). Process-wide, like the disk I/O pool: the first "
+        "nonzero value sets it for the life of the process. Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
@@ -7775,6 +7845,43 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "are published one iteration later too, "
         "or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler "
         "without pipeline parallelism.")
+
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    defer_context_only_release: bool = Field(
+        default=False,
+        status="prototype",
+        description="Release the KV cache of a finished context-only request "
+        "(disaggregated context server) late, as defer_generation_only_release does for "
+        "generation-only requests. Its blocks were committed for reuse while it ran, so "
+        "later requests can match them before the release. Requires KV cache manager v2 and "
+        "the overlap scheduler without pipeline parallelism.")
+
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    deferred_release_thread: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Run the deferred releases of defer_generation_only_release and "
+        "defer_context_only_release on a background thread instead of the executor thread: "
+        "a release starts only while the executor waits for the previous step's GPU work, or "
+        "inside the forward call of a context-only batch, which captures no CUDA graph. The "
+        "scheduler and the idle path still release on the executor thread when they need the "
+        "pages. Requires one of the two options.")
+
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    context_prefetch_blocks: NonNegativeInt = Field(
+        default=0,
+        le=(1 << 31) - 1,
+        status="prototype",
+        description=
+        "Bring the reusable prefix of waiting first context chunks to the GPU "
+        "tier on a background thread, inside the forward call of a context-only batch, while "
+        "at most this many prefetched blocks wait for their request's KV cache. Prefetched "
+        "pages stay droppable at the tail of the GPU eviction queue, so running requests can "
+        "always reclaim them without blocking. 0 disables it. Requires KV cache manager v2 "
+        "with block reuse, a lower tier and the overlap scheduler without pipeline parallelism. "
+        "torch.compile and ranks scheduling in lock step disable prefetch and context_prefetch_hold."
+    )
 
     enable_kv_pool_rebalance: bool = Field(
         default=False,
@@ -8080,6 +8187,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_through requires disk_io_threads > 0"
             )
+        if self.disk_write_behind_mib > 0:
+            if self.disk_io_threads == 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires disk_io_threads > 0"
+                )
+            if self.host_cache_size is None or self.host_cache_size < 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires an explicit host_cache_size >= 0 "
+                    "(0 disables the host tier)")
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),
@@ -8088,6 +8204,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 ("disk_write_through", self.disk_write_through),
                 ("disk_protected_copy_fraction",
                  self.disk_protected_copy_fraction != 1.0),
+                ("disk_write_behind_mib", self.disk_write_behind_mib > 0),
             ) if value
         ]
         if disk_options:
@@ -8137,11 +8254,20 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
 
     @model_validator(mode='after')
     def validate_defer_generation_only_release(self) -> 'KvCacheConfig':
-        if (self.defer_generation_only_release
-                and self.use_kv_cache_manager_v2 is False):
+        for name in _KV_CACHE_HOST_HELPER_FIELDS:
+            if getattr(self, name) and self.use_kv_cache_manager_v2 is False:
+                raise ValueError(
+                    f"kv_cache_config.{name} requires "
+                    "kv_cache_config.use_kv_cache_manager_v2=True.")
+        if self.deferred_release_thread and not (
+                self.defer_generation_only_release
+                or self.defer_context_only_release):
             raise ValueError(
-                "kv_cache_config.defer_generation_only_release requires "
-                "kv_cache_config.use_kv_cache_manager_v2=True.")
+                "kv_cache_config.deferred_release_thread needs "
+                "defer_generation_only_release or defer_context_only_release.")
+        if self.context_prefetch_blocks and not self.enable_block_reuse:
+            raise ValueError("kv_cache_config.context_prefetch_blocks requires "
+                             "enable_block_reuse=True.")
         return self
 
     @model_validator(mode='after')
@@ -10447,13 +10573,15 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_defer_generation_only_release(self) -> 'TorchLlmArgs':
-        if self.kv_cache_config.defer_generation_only_release and (
-                self.disable_overlap_scheduler
-                or self.pipeline_parallel_size > 1):
-            raise ValueError(
-                "kv_cache_config.defer_generation_only_release is used only "
-                "by the overlap scheduler loop, which needs "
-                "disable_overlap_scheduler=False and pipeline_parallel_size=1.")
+        for name in _KV_CACHE_HOST_HELPER_FIELDS:
+            if getattr(self.kv_cache_config,
+                       name) and (self.disable_overlap_scheduler
+                                  or self.pipeline_parallel_size > 1):
+                raise ValueError(
+                    f"kv_cache_config.{name} is used only "
+                    "by the overlap scheduler loop, which needs "
+                    "disable_overlap_scheduler=False and pipeline_parallel_size=1."
+                )
         return self
 
     @model_validator(mode="after")

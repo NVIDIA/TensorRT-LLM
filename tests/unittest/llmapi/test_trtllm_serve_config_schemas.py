@@ -3592,3 +3592,124 @@ def test_dwdp_launch_rules_leave_unset_fields_to_runtime(
         TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         assert Draft202012Validator(schemas[filename]).is_valid(launch), filename
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_config", "loop", "valid"),
+    [
+        *(
+            (kv, loop, valid)
+            for kv in (
+                {"defer_context_only_release": True},
+                {"defer_generation_only_release": True, "deferred_release_thread": True},
+                {"context_prefetch_blocks": 24000},
+            )
+            for loop, valid in (
+                ({}, True),
+                ({"disable_overlap_scheduler": True}, False),
+                ({"pipeline_parallel_size": 2}, False),
+            )
+        ),
+        ({"context_prefetch_blocks": 0}, {"disable_overlap_scheduler": True}, True),
+        ({"context_prefetch_blocks": 0}, {"pipeline_parallel_size": 2}, True),
+        ({"context_prefetch_blocks": 8}, {"pipeline_parallel_size": 1}, True),
+        ({"deferred_release_thread": True}, {}, False),
+        ({"context_prefetch_blocks": 8, "enable_block_reuse": False}, {}, False),
+        ({"defer_context_only_release": True, "use_kv_cache_manager_v2": False}, {}, False),
+    ],
+)
+def test_host_helper_rules_match_runtime(
+    schemas: dict[str, dict], kv_cache_config: dict, loop: dict, valid: bool
+) -> None:
+    """Both schemas accept the KV cache host helper fields exactly when KvCacheConfig and TorchLlmArgs do."""
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
+
+    def runtime_accepts() -> bool:
+        try:
+            args = SimpleNamespace(
+                kv_cache_config=KvCacheConfig(**kv_cache_config),
+                disable_overlap_scheduler=loop.get("disable_overlap_scheduler", False),
+                pipeline_parallel_size=loop.get("pipeline_parallel_size", 1),
+            )
+            TorchLlmArgs.validate_defer_generation_only_release(args)
+        except (ValidationError, ValueError):
+            return False
+        return True
+
+    assert runtime_accepts() == valid
+    config = {"kv_cache_config": kv_cache_config, **loop}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            # The worker sections carry the same rules as the root.
+            for section in ("context_servers", "generation_servers"):
+                assert validator.is_valid({section: config}) == valid, section
+                if loop:
+                    helper = {"kv_cache_config": kv_cache_config}
+                    assert validator.is_valid({**loop, section: helper}) == valid, section
+                    assert validator.is_valid({**helper, section: loop}) == valid, section
+
+
+@pytest.mark.parametrize(
+    ("write_behind_mib", "disk_io_threads", "host_cache_size", "disk", "v2", "valid"),
+    [
+        # disk_write_behind_mib > 0 needs positive disk_io_threads, explicit host_cache_size >= 0,
+        # and a disk tier on V2.
+        (64, None, None, False, None, False),
+        (64, 0, 4096, True, True, False),
+        (64, 4, None, True, True, False),
+        (64, 4, -1, True, True, False),
+        (64, 4, 4096, False, True, False),
+        (64, 4, 4096, True, False, False),
+        (64, 4, 4096, True, True, True),
+        (64, 4, 0, True, None, True),
+        (0, None, None, False, None, True),
+        (0, None, None, False, False, True),
+    ],
+)
+def test_disk_write_behind_rule_matches_runtime(
+    schemas: dict[str, dict],
+    tmp_path,
+    write_behind_mib: int,
+    disk_io_threads,
+    host_cache_size,
+    disk: bool,
+    v2,
+    valid: bool,
+) -> None:
+    """Both schemas refuse disk_write_behind_mib > 0 where KvCacheConfig does.
+
+    That is without positive disk_io_threads, without an explicit host_cache_size, without a disk
+    tier, or with an explicit KVCacheManager V1.
+    """
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    kv_cache_config: dict = {"disk_write_behind_mib": write_behind_mib}
+    if disk_io_threads is not None:
+        kv_cache_config["disk_io_threads"] = disk_io_threads
+    if host_cache_size is not None:
+        kv_cache_config["host_cache_size"] = host_cache_size
+    if v2 is not None:
+        kv_cache_config["use_kv_cache_manager_v2"] = v2
+    if disk:
+        kv_cache_config.update(disk_cache_size=2048, disk_cache_path=str(tmp_path))
+    try:
+        KvCacheConfig(**kv_cache_config)
+        runtime_accepts = True
+    except ValidationError:
+        runtime_accepts = False
+    assert runtime_accepts == valid
+    config = {"kv_cache_config": kv_cache_config}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            for section in ("context_servers", "generation_servers"):
+                assert validator.is_valid({section: config}) == valid, section

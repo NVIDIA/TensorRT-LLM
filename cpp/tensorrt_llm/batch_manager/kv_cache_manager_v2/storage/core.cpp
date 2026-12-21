@@ -594,6 +594,7 @@ void DiskSlotPool::destroy()
         // are recorded after each transfer's completion wait, before destroying them. The wait guards the descriptor
         // against any piece still in flight. It is process-wide, so it also waits for other managers' disk I/O.
         waitForDiskIo();
+        discardDiskWriteBehind(mFd, 0); // a page whose flush failed stays in staging; the descriptor may be reused
         ::close(mFd);
         mFd = kBadFileDescriptor;
     }
@@ -602,6 +603,11 @@ void DiskSlotPool::destroy()
 
 void DiskSlotPool::resize(SlotCount newNumSlots)
 {
+    if (newNumSlots < mNumSlots)
+    {
+        // A pending write-behind flush past the new end would grow the file again.
+        discardDiskWriteBehind(mFd, static_cast<ssize_t>(slotCountToSizeT(newNumSlots) * mSlotSize));
+    }
     // Recorded only once the file really changed size: resizeFile throws without resizing.
     resizeFile(mFd, slotCountToSizeT(newNumSlots) * mSlotSize);
     mNumSlots = newNumSlots;
@@ -1117,6 +1123,20 @@ DiskPoolGroup::DiskPoolGroup(
     for (size_t sz : slotSizeList)
     {
         mPools.push_back(std::make_unique<DiskSlotPool>(directory, sz, numSlots));
+    }
+}
+
+void DiskPoolGroup::discardUnusedStaging()
+{
+    if (slotAllocator().shrinkInProgress() || slotAllocator().numOccupiedSlots() != 0)
+    {
+        return;
+    }
+    // Recycled slots can still have stream-ordered readers or a callback about to publish a page.
+    slotAllocator().synchronize();
+    for (auto const& pool : mPools)
+    {
+        discardDiskWriteBehind(static_cast<DiskSlotPool const&>(*pool).fd(), 0);
     }
 }
 
