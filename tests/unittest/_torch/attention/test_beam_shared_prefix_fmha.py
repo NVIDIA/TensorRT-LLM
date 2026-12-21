@@ -41,6 +41,7 @@ from tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix import (
     _float_workspace,
     _get_float_workspace,
     _HostPlan,
+    _native_prefix,
     _plan_wrapper,
     _PlanKey,
     _step_indices,
@@ -91,38 +92,27 @@ def _reference_prefix_state(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="Native paged context requires SM10x",
 )
-def test_native_prefix_output_and_lse_match_dense_attention():
+@pytest.mark.parametrize("beams", [4, 9], ids=["decode", "context"])
+def test_native_prefix_output_and_lse_match_dense_attention(beams):
     """A beam group shares one prompt. The tail merge requires its base-2 LSE."""
-    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
-        trtllm_gen_paged_context,
-    )
-
     gen = torch.Generator(device="cuda").manual_seed(1234)
     # Each slot has three layers. Read the last layer in reverse page order.
     pages = torch.randn(2, 3, 2, 2, 32, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
     pool = pages[:, -1]
-    q = torch.randn(4, 8, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
-    out = torch.empty_like(q)
-    lse = torch.empty(q.shape[:2], dtype=torch.float32, device="cuda")
-    cu_kv = torch.tensor([0, 37], dtype=torch.int32, device="cuda")
-    trtllm_gen_paged_context(
+    q = torch.randn(beams, 8, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    scale = 1.0 / (1.5 * math.sqrt(128))
+    out, lse = _native_prefix(
         q,
         pool,
         torch.tensor([[1, 0]], dtype=torch.int32, device="cuda"),
-        cu_kv[1:],
-        torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
-        cu_kv,
-        4,
-        64,
-        out,
-        causal=False,
-        q_scaling=1.5,
-        lse=lse,
-        shared_page_ids=True,
+        torch.tensor([37], dtype=torch.int32, device="cuda"),
+        torch.empty(0, dtype=torch.uint8, device="cuda"),
+        beams,
+        scale,
     )
     k, v = pool.flip(0).permute(1, 0, 3, 2, 4).reshape(2, 64, 2, 128)[:, :37]
     ref, ref_lse = _reference_prefix_state(
-        q, k.expand(4, -1, -1, -1), v.expand(4, -1, -1, -1), 2, 1.0 / (1.5 * math.sqrt(128))
+        q, k.expand(beams, -1, -1, -1), v.expand(beams, -1, -1, -1), 2, scale
     )
     torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(lse, ref_lse, atol=2e-2, rtol=0)

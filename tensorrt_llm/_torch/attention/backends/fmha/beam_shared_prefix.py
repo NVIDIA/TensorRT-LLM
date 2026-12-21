@@ -679,6 +679,66 @@ def _create_wrapper(
     )
 
 
+def _native_prefix(
+    q: torch.Tensor,
+    pool: torch.Tensor,
+    pages: torch.Tensor,
+    lengths: torch.Tensor,
+    workspace: torch.Tensor,
+    beam_width: int,
+    sm_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read beam zero's prompt and return the prefix output and base-2 LSE in beam order."""
+    from .trtllm_gen_prepared_decode import trtllm_gen_gqa_decode, trtllm_gen_paged_context
+
+    rows, heads, dim = q.shape
+    batch = rows // beam_width
+    kv_heads = pool.size(2)
+    group = heads // kv_heads
+    bound = pages.size(1) * pool.size(3)
+    # A single query per request sees the complete prompt. Fold beams into each KV
+    # head's query group when the result fits the native decode probe's 32:1 limit.
+    if beam_width * group <= 32:
+        folded = q.view(batch, beam_width, kv_heads, group, dim).transpose(1, 2)
+        result = trtllm_gen_gqa_decode(
+            folded.reshape(batch, beam_width * heads, dim),
+            pool,
+            workspace,
+            pages,
+            lengths,
+            bound,
+            bmm1_scale=sm_scale,
+            return_lse=True,
+        )
+        assert isinstance(result, tuple)
+        out, lse = result
+        out = out.view(batch, kv_heads, beam_width, group, dim).transpose(1, 2)
+        lse = lse.view(batch, kv_heads, beam_width, group).transpose(1, 2)
+        return out.reshape_as(q).contiguous(), lse.reshape(rows, heads).contiguous()
+
+    # Wider groups use a dense context launch with one query per beam.
+    cu_q = torch.arange(0, rows + 1, beam_width, dtype=torch.int32, device=q.device)
+    cu_kv = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+    out = torch.empty_like(q)
+    lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+    trtllm_gen_paged_context(
+        q,
+        pool,
+        pages,
+        lengths,
+        cu_q,
+        cu_kv,
+        beam_width,
+        bound,
+        out,
+        causal=False,
+        q_scaling=1.0 / (sm_scale * math.sqrt(dim)),
+        lse=lse,
+        shared_page_ids=True,
+    )
+    return out, lse
+
+
 def _step_indices(
     state: _BeamStepState, metadata: "TrtllmAttentionMetadata", num_pages: int
 ) -> _StepIndices:
@@ -1043,8 +1103,6 @@ class BeamSharedPrefixFmha(PhasedFmha):
 
         # Shared prefix: all beams of a request against the prompt KV.
         if native:
-            from .trtllm_gen_prepared_decode import trtllm_gen_paged_context
-
             # All beams share beam zero's prompt. Derive lengths and page IDs on device
             # so replay reads the current step, including empty prompt placeholders.
             prompt = slice(metadata.num_contexts, metadata.num_contexts + rows, plan.beam_width)
@@ -1059,25 +1117,9 @@ class BeamSharedPrefixFmha(PhasedFmha):
             pages = (
                 metadata.kv_cache_block_offsets[state.pool_index, prompt, 0, :] // state.page_stride
             )
-            cu_q = torch.arange(0, rows + 1, plan.beam_width, dtype=torch.int32, device=q.device)
-            cu_kv = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
             q_contig = q.contiguous()
-            prefix_out = torch.empty_like(q_contig)
-            prefix_lse = torch.empty((rows, num_heads), dtype=torch.float32, device=q.device)
-            trtllm_gen_paged_context(
-                q_contig,
-                pool,
-                pages,
-                lengths,
-                cu_q,
-                cu_kv,
-                plan.beam_width,
-                pages.shape[1] * int(metadata.tokens_per_block),
-                prefix_out,
-                causal=False,
-                q_scaling=attn.q_scaling,
-                lse=prefix_lse,
-                shared_page_ids=True,
+            prefix_out, prefix_lse = _native_prefix(
+                q_contig, pool, pages, lengths, params.workspace, plan.beam_width, sm_scale
             )
             lse_scale = 1.0
         elif use_fa4:

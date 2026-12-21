@@ -59,7 +59,7 @@ workload.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TLLM_BEAM_SHARED_PREFIX_BACKEND` | `fa2` | Select native `trtllm-gen` on SM10x, FlashInfer `fa2`, `fa3` or `auto`, or `fa4` for the FlashAttention-4 kernels shared with the n-sample shared-prefix library (SM90, bf16, head size 64 or 128; otherwise the library declines with a warning). |
+| `TLLM_BEAM_SHARED_PREFIX_BACKEND` | `fa2` | Select FlashInfer with `fa2`, `fa3` or `auto`. Use `trtllm-gen` for native TRTLLM-Gen on SM10x. Use `fa4` for FlashAttention-4 on SM90 with BF16 and head size 64 or 128. The library declines unsupported FA4 configurations with a warning. |
 | `TLLM_BEAM_SHARED_PREFIX_MAX_TAIL` | `8` | Most generated tokens per beam under CUDA graphs, where the length of each beam's own part must be fixed when the graph is captured. A step in which a beam has generated more tokens runs without CUDA graphs. Raise it for longer outputs to keep graphs for them; the per-step cost grows with it, so keep it close to the real output length. |
 | `TLLM_BEAM_SHARED_PREFIX_FUSED_TAIL` | `1` | Set to `0` to run the tail attention and merge as separate PyTorch ops (the numerical reference). |
 | `TLLM_BEAM_SHARED_PREFIX_CHECK` | `0` | Set to `1` to synchronize after every stage and compare the page table and prefix attention with dense references. Debugging aid; do not use for measurements. |
