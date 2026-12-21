@@ -2130,7 +2130,7 @@ class BaseLLM:
                 # 1 + draft_len rows per request while the post-processor
                 # walk steps by beam width, so it would hand the processor
                 # another request's rows.
-                raise RequestError(
+                raise RequestRejectedError(
                     "`sampling_params.apply_batched_logits_processor=True` is "
                     "not supported with speculative decoding on the PyTorch "
                     "backend. Drop the flag or disable speculative decoding.")
