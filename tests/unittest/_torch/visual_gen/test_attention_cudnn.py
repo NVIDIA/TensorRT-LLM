@@ -357,18 +357,28 @@ def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch):
         s1, s2, s3, s4 = _Shape("s1"), _Shape("s2"), _Shape("s3"), _Shape("s4")
         b1 = CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
         b2 = CuDNNAttention._get_or_build_graph(None, s2, False, 1.0, torch.bfloat16, False, dev)
-        # Touch s1 while capturing so s1 is both refreshed and capture-protected (cache hit).
+        # First verify eager LRU refresh independently of capture protection:
+        # touch s1 eagerly so s2 becomes LRU, then insert s3 and confirm s2 is evicted.
+        assert (
+            CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
+            is b1
+        )
+        b3 = CuDNNAttention._get_or_build_graph(None, s3, False, 1.0, torch.bfloat16, False, dev)
+        assert b2 == "bundle:s2" and b3 == "bundle:s3"
+        assert len(CuDNNAttention._graph_cache) == 2
+        assert {k[2].tag for k in CuDNNAttention._graph_cache} == {"s1", "s3"}
+        # Now capture s1 (cache hit) and refresh s3 eagerly so s1 is the oldest (LRU) entry
+        # while capture-protected; inserting s4 under capture (cache miss) must evict s3.
         capturing[0] = True
         assert (
             CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
             is b1
         )
         capturing[0] = False
-        b3 = CuDNNAttention._get_or_build_graph(None, s3, False, 1.0, torch.bfloat16, False, dev)
-        assert b2 == "bundle:s2" and b3 == "bundle:s3"
-        assert len(CuDNNAttention._graph_cache) == 2
-        assert {k[2].tag for k in CuDNNAttention._graph_cache} == {"s1", "s3"}
-        # Now s1 is oldest (LRU) but capture-protected; inserting s4 (capture miss) must evict s3.
+        assert (
+            CuDNNAttention._get_or_build_graph(None, s3, False, 1.0, torch.bfloat16, False, dev)
+            is b3
+        )
         capturing[0] = True
         b4 = CuDNNAttention._get_or_build_graph(None, s4, False, 1.0, torch.bfloat16, False, dev)
         capturing[0] = False
