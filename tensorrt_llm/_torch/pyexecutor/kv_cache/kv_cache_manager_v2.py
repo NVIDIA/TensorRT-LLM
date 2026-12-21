@@ -4792,11 +4792,11 @@ class KVCacheManagerV2(BaseResourceManager):
     def _partial_layer_specs(self) -> dict[int, KVCacheLayerSpec]:
         """Storage overrides for managers that define their own layer order."""
         # Some managers append draft layers while building their cache config.
-        if not self._target_attention_layer_specs:
-            return self._appended_draft_layer_specs
-        if not self._appended_draft_layer_specs:
-            return self._target_attention_layer_specs
-        return self._target_attention_layer_specs | self._appended_draft_layer_specs
+        target = self._target_attention_layer_specs
+        draft = self._appended_draft_layer_specs
+        if target and draft:
+            return target | draft
+        return target or draft
 
     def _explicit_layer_spec(self, local_layer_id: int) -> Optional[KVCacheLayerSpec]:
         """Explicitly supplied storage of a local layer, or None."""
@@ -7562,7 +7562,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def get_layer_cache_spec(self, global_layer_id: int) -> KVCacheLayerSpec:
         """Return an explicitly supplied rank-local layer specification."""
-        if not self.has_per_layer_kv_dtype:
+        if self.layer_specs is None and not self._partial_layer_specs:
             raise RuntimeError("this manager was not constructed with explicit layer specs")
         try:
             local_layer_id = self.layer_offsets[global_layer_id]
@@ -7584,11 +7584,6 @@ class KVCacheManagerV2(BaseResourceManager):
         if local_layer_id is None:
             raise KeyError(f"global layer {global_layer_id} is not local to this rank")
         return KVCacheLayerOwner.TARGET
-
-    @property
-    def has_per_layer_kv_dtype(self) -> bool:
-        """Whether the manager supplies explicit storage formats for any layer."""
-        return bool(self.layer_specs or self._partial_layer_specs)
 
     def get_layer_dtype(self, global_layer_id: int) -> DataType:
         local_layer_id = self.layer_offsets.get(global_layer_id)
