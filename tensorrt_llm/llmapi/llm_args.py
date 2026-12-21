@@ -9078,7 +9078,7 @@ class BaseLlmArgs(StrictBaseModel):
             'kimi_k2', 'kimi_k25', 'k-exaone', 'beam_harmony_text',
             'deepseek_v4', 'deepseek_v41', 'glm', 'glm45', 'glm47',
             'glm_moe_dsa', 'inkling', 'kimi_k3', 'kimi_k31', 'minimax_m3',
-            'mistral_large_4', 'musespark', 'nemotron-v3', 'qwen4'))
+            'mistral_large_4', 'musespark', 'nemotron-v3', 'qwen4', 'ergo'))
 
     # TODO[Superjomn]: To deprecate this config.
     decoding_config: Optional[object] = Field(
