@@ -53,16 +53,15 @@ from .common import (
     TILE,
     _copy_packed_kv,
     _pack_float8_codes,
-    _select_f32,
-    _select_i32,
-    _tile_max_f32x3,
     _tmem_acquire,
     _tmem_release,
     make_aligned_tensor,
     make_thread_cooperative_group,
     offset_pipeline,
+    select_ternary,
     subgroup_sync,
     tcgen05_mma_f8f6f4,
+    thread_fmax,
 )
 from .tail_plan import TailLimits
 
@@ -139,8 +138,8 @@ def _load_scores_f16(taddr: Int32):
 
 def _mask_pair(pair: Int32, first_key: int, last_keys: Int32) -> Int32:
     """Scores of keys at or past `last_keys` set to -inf (FP16)."""
-    lo = _select_i32(first_key < last_keys, pair & Int32(0xFFFF), Int32(0xFC00))
-    hi = _select_i32(first_key + 1 < last_keys, pair & Int32(-65536), Int32(-67108864))
+    lo = select_ternary(first_key < last_keys, pair & Int32(0xFFFF), Int32(0xFC00), Int32)
+    hi = select_ternary(first_key + 1 < last_keys, pair & Int32(-65536), Int32(-67108864), Int32)
     return lo | hi
 
 
@@ -158,7 +157,12 @@ def _max_three_f16x2(a, b, c):
     )
 
 
-def _tile_max_f16(pairs) -> Float32:
+def thread_fmax_f16(pairs) -> Float32:
+    """The largest of the FP16 values that one thread holds in registers, as FP32.
+
+    `pairs` is a Python list of 32-bit register values. Each one holds two FP16 values. The
+    function emits a tree of three-input maximum instructions on the pairs.
+    """
     while len(pairs) > 2:
         groups = len(pairs) // 3
         pairs = [_max_three_f16x2(*pairs[i * 3 : i * 3 + 3]) for i in range(groups)] + pairs[
@@ -754,13 +758,14 @@ class _BlackwellRotatedAttention:
                 else:
                     split = (slot - 1) // tail_ctas
                     output_cluster = ((slot - 1) % tail_ctas) // 2
-                    middle = _select_i32(
+                    middle = select_ternary(
                         output_cluster < single_helpers,
                         (all_kv_tiles + 1) // 2,
                         (2 * all_kv_tiles + 2) // 3,
+                        Int32,
                     )
-                    first = _select_i32(split == 0, 0, middle)
-                    end = _select_i32(split == 0, middle, all_kv_tiles)
+                    first = select_ternary(split == 0, 0, middle, Int32)
+                    end = select_ternary(split == 0, middle, all_kv_tiles, Int32)
         return first, end - first
 
     @cute.jit
@@ -953,7 +958,7 @@ class _BlackwellRotatedAttention:
                 if cutlass.const_expr(phases is not None and block >= self.last_pv_phases):
                     issue = block < phases
                 if issue:
-                    acc = _select_i32(accumulate, 1, 0) if block == 0 else Int32(1)
+                    acc = select_ternary(accumulate, 1, 0, Int32) if block == 0 else Int32(1)
                     tcgen05_mma_f8f6f4(
                         o_addr, p_addr + 8 * block, v_desc + block_step * block, idesc, acc
                     )
@@ -989,7 +994,7 @@ class _BlackwellRotatedAttention:
             out_writer.advance()
         while work.is_valid_tile:
             first, count = self.key_tile_range(work.tile_idx[1][0], self.key_tiles)
-            has_next = _select_i32(count > 1, 1, 0)
+            has_next = select_ternary(count > 1, 1, 0, Int32)
             if cutlass.const_expr(stage == 0):
                 q_handle = q_reader.wait_and_advance()
                 q_reader.advance()
@@ -1041,8 +1046,8 @@ class _BlackwellRotatedAttention:
                 previous.release()
             phases = None
             if cutlass.const_expr(self.last_pv_phases < self.key_tile // 32):
-                phases = _select_i32(
-                    first + count == self.key_tiles, self.last_pv_phases, self.key_tile // 32
+                phases = select_ternary(
+                    first + count == self.key_tiles, self.last_pv_phases, self.key_tile // 32, Int32
                 )
             p_reader = self.issue_pv(
                 p_addr,
@@ -1121,7 +1126,9 @@ class _BlackwellRotatedAttention:
         while work.is_valid_tile:
             tile, (split, _), head = work.tile_idx
             first, count = self.key_tile_range(split, self.key_tiles)
-            last_keys = _select_i32(first + count == self.key_tiles, full_last_keys, self.key_tile)
+            last_keys = select_ternary(
+                first + count == self.key_tiles, full_last_keys, self.key_tile, Int32
+            )
             row = (2 * tile + stage) * TILE + query_in_tile
             if cutlass.const_expr(not self.full_queries):
                 row = cutlass.min(row, self.queries - 1)
@@ -1270,15 +1277,17 @@ class _BlackwellRotatedAttention:
             if cutlass.const_expr(relative):
                 for i in cutlass.range_constexpr(self.key_tile // 2):
                     rscore[2 * i], rscore[2 * i + 1] = _unpack_f16x2(pairs[i])
-                tile_max = _tile_max_f32x3([rscore[i] for i in range(self.key_tile)])
+                tile_max = thread_fmax([rscore[i] for i in range(self.key_tile)])
             else:
-                tile_max = _tile_max_f16([pairs[i] for i in range(self.key_tile // 2)])
+                tile_max = thread_fmax_f16([pairs[i] for i in range(self.key_tile // 2)])
         else:
             if cutlass.const_expr(phase == 2):
                 if last_keys < self.key_tile:
                     for i in cutlass.range_constexpr(self.key_tile):
-                        rscore[i] = _select_f32(i < last_keys, rscore[i], Float32(-3.402823466e38))
-            tile_max = _tile_max_f32x3([rscore[i] for i in range(self.key_tile)])
+                        rscore[i] = select_ternary(
+                            i < last_keys, rscore[i], Float32(-3.402823466e38), Float32
+                        )
+            tile_max = thread_fmax([rscore[i] for i in range(self.key_tile)])
         peak = cute.arch.fmax(peak, tile_max)
         previous_anchor = anchor
         refresh = True
@@ -1292,7 +1301,7 @@ class _BlackwellRotatedAttention:
                 refresh = cute.arch.vote_ballot_sync(changed) != 0
                 if refresh:
                     changed = peak > anchor
-                    anchor = _select_f32(changed, peak, anchor)
+                    anchor = select_ternary(changed, peak, anchor, Float32)
             shift = (Float32(0.0) - anchor, Float32(0.0) - anchor)
             intercept = Float32(
                 (LOG2_P8_SCALE_SPLIT + PROBABILITY_EXPONENT_BIAS - ROW_HEADROOM_OCTAVES)
@@ -1342,7 +1351,9 @@ class _BlackwellRotatedAttention:
         if cutlass.const_expr(phase != 0):
             if (cutlass.const_expr(phase == 1) or tile != 0) and refresh:
                 if cutlass.const_expr(relative):
-                    rescale = _select_f32(changed, -raw_delta * to_octaves, Float32(0.0))
+                    rescale = select_ternary(
+                        changed, -raw_delta * to_octaves, Float32(0.0), Float32
+                    )
                 else:
                     rescale = (previous_anchor - anchor) * Float32(
                         1.0 / PROBABILITY_CODES_PER_OCTAVE

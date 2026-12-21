@@ -117,14 +117,13 @@ from cutlass.cute.typing import Int32, Int64, Float32
 from ....helpers import fmha_helpers as fmha_utils
 from . import tile_scheduler
 from .common import (
+    select_ternary,
     PACKED_QUERY_ROWS_PER_HEAD,
     PARTIAL_ROW_PITCH,
     TILE,
     _copy_packed_kv,
     _pack_float8_codes,
-    _select_f32,
-    _select_i32,
-    _tile_max_f32x3,
+    thread_fmax,
     _tmem_acquire,
     _tmem_release,
     make_aligned_tensor,
@@ -2322,7 +2321,7 @@ class BlackwellPlpAttentionForward:
                     prime = [key_priority[i, sf_l_k] for i in range(self.priority_tiles)]
                 else:
                     best = Int32(0xFFFFFF) - (head_bounds[sf_l_k] & Int32(0xFFFFFF))
-                    prime = (_select_i32(best < seqlen_k // TILE, best, 0),)
+                    prime = (select_ternary(best < seqlen_k // TILE, best, 0, Int32),)
                 first_slot = self.key_tile_slot(first_kv, prime)
 
                 q0_coord = 2 * curr_block_coord[0]
@@ -2676,10 +2675,10 @@ class BlackwellPlpAttentionForward:
                 if cutlass.const_expr(not self.full_query_tiles):
                     valid0 = row0 < seqlen_q
                     valid1 = row1 < seqlen_q
-                    clamp0 = _select_i32(valid0, 0, row0 - seqlen_q + 1)
-                    clamp1 = _select_i32(valid1, 0, row1 - seqlen_q + 1)
-                    row0 = _select_i32(valid0, row0, seqlen_q - 1)
-                    row1 = _select_i32(valid1, row1, seqlen_q - 1)
+                    clamp0 = select_ternary(valid0, 0, row0 - seqlen_q + 1, Int32)
+                    clamp1 = select_ternary(valid1, 0, row1 - seqlen_q + 1, Int32)
+                    row0 = select_ternary(valid0, row0, seqlen_q - 1, Int32)
+                    row1 = select_ternary(valid1, row1, seqlen_q - 1, Int32)
                 q_shift0 = Float32(0.0)
                 q_shift1 = Float32(0.0)
                 scale_head = head_coord[1] * heads_k + head_coord[0] // (query_heads // heads_k)
@@ -2818,13 +2817,14 @@ class BlackwellPlpAttentionForward:
                 else:
                     split = (slot - 1) // tail_ctas
                     output_cluster = ((slot - 1) % tail_ctas) // 2
-                    middle = _select_i32(
+                    middle = select_ternary(
                         output_cluster < single_helpers,
                         (all_kv_tiles + 1) // 2,
                         (2 * all_kv_tiles + 2) // 3,
+                        Int32,
                     )
-                    first = _select_i32(split == 0, 0, middle)
-                    end = _select_i32(split == 0, middle, all_kv_tiles)
+                    first = select_ternary(split == 0, 0, middle, Int32)
+                    end = select_ternary(split == 0, middle, all_kv_tiles, Int32)
         return first, end - first
 
     @cute.jit
@@ -2842,7 +2842,9 @@ class BlackwellPlpAttentionForward:
             if index < tiles:
                 local = ksf_bounds[head * tiles + index]
             rank = max(rank, local)
-            candidates[group] = _select_i32(index < length // TILE, local & Int32(0xFFFFFF), 0)
+            candidates[group] = select_ternary(
+                index < length // TILE, local & Int32(0xFFFFFF), 0, Int32
+            )
         rank = cute.arch.warp_redux_sync(rank, "max")
         if lane == 0:
             head_bounds[head] = rank
@@ -2860,12 +2862,14 @@ class BlackwellPlpAttentionForward:
             if lane == 0:
                 priority[selected, head] = position
             for group in cutlass.range_constexpr(groups):
-                candidates[group] = _select_i32(candidates[group] == best, 0, candidates[group])
+                candidates[group] = select_ternary(
+                    candidates[group] == best, 0, candidates[group], Int32
+                )
 
     @cute.jit
     def swap_key_tile(self, logical, first, second):
-        moved = _select_i32(logical == second, first, logical)
-        return _select_i32(logical == first, second, moved)
+        moved = select_ternary(logical == second, first, logical, Int32)
+        return select_ternary(logical == first, second, moved, Int32)
 
     @cute.jit
     def key_tile_slot(self, logical_tile, prime):
@@ -2881,8 +2885,8 @@ class BlackwellPlpAttentionForward:
             packed = packed_head > 0
             tail_row = seqlen_q // (2 * TILE) * (2 * TILE) + lane % PACKED_QUERY_ROWS_PER_HEAD
             tail_head = head[0] + (stage * TILE + lane) // PACKED_QUERY_ROWS_PER_HEAD
-            row = _select_i32(packed, tail_row, row)
-            head = (_select_i32(packed, tail_head, head[0]), head[1])
+            row = select_ternary(packed, tail_row, row, Int32)
+            head = (select_ternary(packed, tail_head, head[0], Int32), head[1])
         return row, head
 
     @cute.jit
@@ -3033,7 +3037,7 @@ class BlackwellPlpAttentionForward:
             mma_corr_producer.advance()
         while work_tile.is_valid_tile:
             first_kv, kv_tiles = self.key_tile_range(work_tile.tile_idx[1][0], all_kv_tiles)
-            more = _select_i32(kv_tiles > 1, 1, 0)
+            more = select_ternary(kv_tiles > 1, 1, 0, Int32)
             # The two query stages of a work tile: each product warp takes its own.
             if cutlass.const_expr(stage == 0):
                 q_handle = load_q_consumer.wait_and_advance()
@@ -3153,8 +3157,8 @@ class BlackwellPlpAttentionForward:
                 v_handle = load_kv_consumer.wait_and_advance()
             terminal_phases = None
             if cutlass.const_expr(self.kv_paired and self.last_pv_phases < 4):
-                terminal_phases = _select_i32(
-                    first_kv + kv_tiles == all_kv_tiles, self.last_pv_phases, 4
+                terminal_phases = select_ternary(
+                    first_kv + kv_tiles == all_kv_tiles, self.last_pv_phases, 4, Int32
                 )
             mma_corr_producer, p_mma_consumer = self.mma_pv_stage(
                 pv_tiled_mma,
@@ -3310,7 +3314,7 @@ class BlackwellPlpAttentionForward:
             v_addr = stages_addr + v_index * (
                 PACKED_KV_SLOT if self.kv_paired else self.v_rows * TILE
             )
-            first = _select_i32(whether_acc, 1, 0)
+            first = select_ternary(whether_acc, 1, 0, Int32)
             if cutlass.const_expr(self.kv_paired and (keys != 32 or num_kphases != 4)):
                 raise ValueError("Packed V requires four 32-key PV phases")
             if cutlass.const_expr(self.wide_qk and not self.split_p and terminal_phases is None):
@@ -3354,7 +3358,7 @@ class BlackwellPlpAttentionForward:
                 | ((1 << 29) if keys == 64 else 0)
             )
             v_addr = stages_addr + v_index * (TILE * self.head_dim)
-            first = _select_i32(whether_acc, 1, 0)
+            first = select_ternary(whether_acc, 1, 0, Int32)
             for kphase_idx in cutlass.range_constexpr(num_kphases):
                 _pv_with_sums(
                     o_addr,
@@ -3606,7 +3610,9 @@ class BlackwellPlpAttentionForward:
         if cutlass.const_expr(self.bias_in_values and prepared_step not in (0, 1)):
             if (cutlass.const_expr(prepared_step == 2) or is_last_iter) and last_valid_keys < TILE:
                 for idx in cutlass.range_constexpr(TILE):
-                    rS[idx] = _select_f32(idx < last_valid_keys, rS[idx], Float32(-3.402823466e38))
+                    rS[idx] = select_ternary(
+                        idx < last_valid_keys, rS[idx], Float32(-3.402823466e38), Float32
+                    )
         if cutlass.const_expr(self.inplace_p):
             inplace_producer.commit()
             inplace_producer.advance()
@@ -3675,17 +3681,19 @@ class BlackwellPlpAttentionForward:
                 best = cute.arch.fmax(best, first_max[blk])
             best_blk = Int32(0)
             for blk in cutlass.range_constexpr(blocks - 1, -1, -1):
-                best_blk = _select_i32(first_max[blk] == best, blk, best_blk)
+                best_blk = select_ternary(first_max[blk] == best, blk, best_blk, Int32)
             if cutlass.const_expr(not self.lite):
                 for pos in cutlass.range_constexpr(SF_VEC):
                     column_max.append(rS[pos])
                 for blk in cutlass.range_constexpr(1, blocks):
                     here = best_blk == blk
                     for pos in cutlass.range_constexpr(SF_VEC):
-                        column_max[pos] = _select_f32(here, rS[blk * SF_VEC + pos], column_max[pos])
+                        column_max[pos] = select_ternary(
+                            here, rS[blk * SF_VEC + pos], column_max[pos], Float32
+                        )
             best_pos = Int32(0)
             for pos in cutlass.range_constexpr(SF_VEC - 1, -1, -1):
-                best_pos = _select_i32(column_max[pos] == best, pos, best_pos)
+                best_pos = select_ternary(column_max[pos] == best, pos, best_pos, Int32)
             # That one score is pushed out of P or, with exact_score_only, replaced by its
             # exact value: block indicator times the change at its position.
             change = Float32(-REMOVED_SCORE)
@@ -3695,9 +3703,12 @@ class BlackwellPlpAttentionForward:
                 # key's block or outside its column, so the block and column maxima
                 # without those two cover exactly the others.
                 others = _max_tree(
-                    [_select_f32(best_blk == blk, neg_inf, first_max[blk]) for blk in range(blocks)]
+                    [
+                        select_ternary(best_blk == blk, neg_inf, first_max[blk], Float32)
+                        for blk in range(blocks)
+                    ]
                     + [
-                        _select_f32(best_pos == pos, neg_inf, column_max[pos])
+                        select_ternary(best_pos == pos, neg_inf, column_max[pos], Float32)
                         for pos in range(SF_VEC)
                     ]
                 )
@@ -3707,9 +3718,9 @@ class BlackwellPlpAttentionForward:
                 rVec_i32[2] = best_blk * SF_VEC + best_pos
             penalty = []
             for pos in cutlass.range_constexpr(SF_VEC):
-                penalty.append(_select_f32(best_pos == pos, change, 0.0))
+                penalty.append(select_ternary(best_pos == pos, change, 0.0, Float32))
             for blk in cutlass.range_constexpr(blocks):
-                in_blk = _select_f32(best_blk == blk, 1.0, 0.0)
+                in_blk = select_ternary(best_blk == blk, 1.0, 0.0, Float32)
                 for pos in cutlass.range_constexpr(0, SF_VEC, 2):
                     e = blk * SF_VEC + pos
                     rS[e], rS[e + 1] = cute.arch.fma_packed_f32x2(
@@ -3721,10 +3732,10 @@ class BlackwellPlpAttentionForward:
                 best_idx = Int32(-1)
                 for j in cutlass.range_constexpr(TILE):
                     better = rS[j] > best
-                    best_idx = _select_i32(better, j, best_idx)
+                    best_idx = select_ternary(better, j, best_idx, Int32)
                     best = cute.arch.fmax(best, rS[j])
                 for j in cutlass.range_constexpr(TILE):
-                    rS[j] = _select_f32(best_idx == j, neg_inf, rS[j])
+                    rS[j] = select_ternary(best_idx == j, neg_inf, rS[j], Float32)
                 rVec_i32[2 + k] = best_idx
 
         # Maxima per 16 keys of the scores that stay in P: the row maximum (0 with no score
@@ -3735,7 +3746,7 @@ class BlackwellPlpAttentionForward:
         if cutlass.const_expr(self.wide_qk and prepared_step == 1):
             tile_max = reduced_score_max
         elif cutlass.const_expr(self.local_pv_carry):
-            tile_max = _tile_max_f32x3([rS[index] for index in range(TILE)])
+            tile_max = thread_fmax([rS[index] for index in range(TILE)])
         elif cutlass.const_expr(not self.lite):
             for blk in cutlass.range_constexpr(TILE // SF_VEC):
                 base = blk * SF_VEC
@@ -3758,7 +3769,7 @@ class BlackwellPlpAttentionForward:
             tile_max = cute.arch.fmax(tile_max_a, tile_max_b)
         if cutlass.const_expr(n == 1 and not self.lite):
             # A tile whose only key was removed has no score left.
-            tile_max = _select_f32(tile_max < -0.5 * REMOVED_SCORE, neg_inf, tile_max)
+            tile_max = select_ternary(tile_max < -0.5 * REMOVED_SCORE, neg_inf, tile_max, Float32)
         row_peak = cute.arch.fmax(row_peak, tile_max)
         # When one row exceeds its reference, the whole warp rescales. Update
         # eligible references in the same step to reduce later rescaling.
@@ -3802,21 +3813,25 @@ class BlackwellPlpAttentionForward:
                 any_row_advanced = cute.arch.vote_ballot_sync(row_advanced) != 0
                 if any_row_advanced:
                     row_advanced = row_peak > row_max
-                    row_max = _select_f32(row_advanced, row_peak, row_max)
+                    row_max = select_ternary(row_advanced, row_peak, row_max, Float32)
                     top = _reference_top(raw_headroom, code_mult)
                     candidate_offset = cute.arch.fma_packed_f32x2(
                         (-row_max, -row_max), (code_mult, code_mult), (top, top)
                     )[0]
-                    row_code_offset = _select_f32(row_advanced, candidate_offset, row_code_offset)
+                    row_code_offset = select_ternary(
+                        row_advanced, candidate_offset, row_code_offset, Float32
+                    )
             offset = row_code_offset
             relative = abs(offset) >= Float32(2.0**-126)
             if cute.arch.vote_ballot_sync(relative) != 0:
-                shift = _select_f32(relative, -row_max, Float32(0.0))
+                shift = select_ternary(relative, -row_max, Float32(0.0), Float32)
                 for index in cutlass.range_constexpr(0, TILE, 2):
                     rS[index], rS[index + 1] = cute.arch.add_packed_f32x2(
                         (rS[index], rS[index + 1]), (shift, shift)
                     )
-                offset = _select_f32(relative, _reference_top(raw_headroom, code_mult), offset)
+                offset = select_ternary(
+                    relative, _reference_top(raw_headroom, code_mult), offset, Float32
+                )
             new_row_max = Float32(0.0)
         elif cutlass.const_expr(self.exp_free_p):
             # The reference is kept in steps (subnormals, so every operation on it is a packed
@@ -3829,9 +3844,9 @@ class BlackwellPlpAttentionForward:
                 row_max = moved_max
             else:
                 row_advanced = tile_steps > row_max
-                row_max = _select_f32(row_advanced, moved_max, row_max)
+                row_max = select_ternary(row_advanced, moved_max, row_max, Float32)
                 if cutlass.const_expr(prepared_step != 1):
-                    row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
+                    row_max = select_ternary(row_max == neg_inf, 0.0, row_max, Float32)
             # The E4M3 convert rounds the weights when the tensor core sums them.
             top = Float32(
                 (
@@ -3854,8 +3869,8 @@ class BlackwellPlpAttentionForward:
                 old_row_max, new_row_max = _score_units(old_row_max, row_max)
         else:
             moved_max = tile_max + Float32(self.row_reference_margin)
-            row_max = _select_f32(tile_max > row_max, moved_max, row_max)
-            row_max = _select_f32(row_max == neg_inf, 0.0, row_max)
+            row_max = select_ternary(tile_max > row_max, moved_max, row_max, Float32)
+            row_max = select_ternary(row_max == neg_inf, 0.0, row_max, Float32)
             new_row_max = row_max
         if cutlass.const_expr(not self.local_pv_carry):
             vec_i_handle = si_corr_producer.acquire_and_advance()
@@ -3988,8 +4003,8 @@ class BlackwellPlpAttentionForward:
                     elif cutlass.const_expr(self.direct_p_bytes and not range_path):
                         carry_octaves = (old_row_max - row_max) * octave_mult
                     elif cutlass.const_expr(range_path):
-                        carry_octaves = _select_f32(
-                            row_advanced, -delta_raw * octave_mult, Float32(0.0)
+                        carry_octaves = select_ternary(
+                            row_advanced, -delta_raw * octave_mult, Float32(0.0), Float32
                         )
                     else:
                         carry_octaves = _carry_octaves(old_row_max, row_max)
@@ -4456,14 +4471,14 @@ class BlackwellPlpAttentionForward:
         while work_tile.is_valid_tile:
             curr_block_coord = work_tile.tile_idx
             first_kv, kv_tiles = self.key_tile_range(curr_block_coord[1][0], all_kv_tiles)
-            last_valid_keys = _select_i32(
-                first_kv + kv_tiles == all_kv_tiles, global_last_keys, TILE
+            last_valid_keys = select_ternary(
+                first_kv + kv_tiles == all_kv_tiles, global_last_keys, TILE, Int32
             )
             row, query_coordinate = self.scheduled_query_row(
                 curr_block_coord, stage, lane, seqlen_q
             )
             if cutlass.const_expr(not self.full_query_tiles):
-                row = _select_i32(row < seqlen_q, row, seqlen_q - 1)
+                row = select_ternary(row < seqlen_q, row, seqlen_q - 1, Int32)
             row_mult = mQMult[row, query_coordinate]
             reverse_score = row_mult < Float32(0.0)
             if cutlass.const_expr(self.bias_in_values):
@@ -4726,7 +4741,7 @@ class BlackwellPlpAttentionForward:
         for k in range(n):
             idx = rVec_i32[2 + k]
             valid = idx >= 0
-            key = _select_i32(valid, idx, 0)
+            key = select_ternary(valid, idx, 0, Int32)
             # Eight partial sums taken in turn, as in exact_score.
             sums = [Float32(0.0)] * 8
             for c in range(0, d, 16):
@@ -4743,7 +4758,7 @@ class BlackwellPlpAttentionForward:
             exact = dot * scale - q_shift
             excess = cute.arch.fmin(exact - new_max, Float32(EXACT_LOGIT_CAP))
             weight = cute.math.exp2(excess * LOG2_E, fastmath=True)
-            weight = _select_f32(valid, weight, 0.0)
+            weight = select_ternary(valid, weight, 0.0, Float32)
             # The value row is multiplied by the weight rounded to BF16; the denominator
             # takes the same rounded weight.
             weight = cutlass.BFloat16(weight * Float32(self.pv_unit))

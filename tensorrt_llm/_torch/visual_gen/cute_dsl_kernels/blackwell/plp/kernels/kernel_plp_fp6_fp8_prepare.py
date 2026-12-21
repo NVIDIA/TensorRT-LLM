@@ -30,6 +30,7 @@ import cutlass.utils as utils
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64
 
+from .common import select_ternary
 from .kernel_plp_fp6_fp8 import BlackwellRotatedFp6Attention, BlackwellRotatedFp8Attention
 
 SCAN_ROWS = 256
@@ -166,10 +167,6 @@ def _lane_butterflies(values, lane, stages):
             )
         values = nxt
     return values
-
-
-def _select_f32(cond, a, b):
-    return Float32(cutlass.select_(cond, Float32(a), Float32(b)))
 
 
 @cute.jit
@@ -327,9 +324,9 @@ def scan_peaks(
             for c in cutlass.range_constexpr(8):
                 top = cute.arch.fmax(top, abs(rotated[c]))
                 value_peak = cute.arch.fmax(
-                    value_peak, _select_f32(valid, abs(values[c] - vc[c]), Float32(0.0))
+                    value_peak, select_ternary(valid, abs(values[c] - vc[c]), Float32(0.0), Float32)
                 )
-            key_peak = cute.arch.fmax(key_peak, _select_f32(valid, top, Float32(0.0)))
+            key_peak = cute.arch.fmax(key_peak, select_ternary(valid, top, Float32(0.0), Float32))
         else:
             if row < rows:
                 at = Int64(row) * (kv_heads * DIM) + index
@@ -470,7 +467,7 @@ def prefetch_value_rows(v, staging, first, rows, head, thread, kv_heads: cutlass
     for iteration in cutlass.range_constexpr(4):
         row = first + lane // 4 + 8 * iteration
         start = Int64(cutlass.min(row, rows - 1)) * (kv_heads * DIM) + head * DIM + channel
-        size = _select_i32(row < rows, 16, 0)
+        size = select_ternary(row < rows, 16, 0, Int32)
         cute.arch.inline_ptx(
             "cp.async.cg.shared.global [{$r0}], [{$r1}], 16, {$r2};",
             read_only_args=[
@@ -494,10 +491,6 @@ def staged_value_rows(staging, thread):
             ).load()
         )
     return cute.recast_tensor(words, dtype=cutlass.BFloat16)
-
-
-def _select_i32(cond, a, b):
-    return Int32(cutlass.select_(cond, Int32(a), Int32(b)))
 
 
 @cute.jit

@@ -86,19 +86,23 @@ def _copy_packed_kv(dst, src, size: int, barrier):
         )
 
 
-def _select_f32(cond, if_value, else_value) -> Float32:
+def select_ternary(cond, if_value, else_value, dtype):
+    """`if_value` when `cond` is true, `else_value` when it is not, as `dtype`, without a branch.
+
+    `cond` can be a run-time value or a Python `bool`. The library function `cutlass.select_`
+    accepts only a run-time condition, thus a Python `bool` selects the value at compile time.
+    """
     if isinstance(cond, bool):
-        return Float32(if_value if cond else else_value)
-    return Float32(cutlass.select_(cond, Float32(if_value), Float32(else_value)))
+        return dtype(if_value if cond else else_value)
+    return dtype(cutlass.select_(cond, dtype(if_value), dtype(else_value)))
 
 
-def _select_i32(cond, if_value, else_value) -> Int32:
-    if isinstance(cond, bool):
-        return Int32(if_value if cond else else_value)
-    return Int32(cutlass.select_(cond, Int32(if_value), Int32(else_value)))
+def thread_fmax(values) -> Float32:
+    """The largest of the FP32 values that one thread holds in registers.
 
-
-def _tile_max_f32x3(values) -> Float32:
+    `values` is a Python list of register values. The function emits a tree of three-input
+    `max.f32` instructions, which is half the instruction count of a tree of two-input ones.
+    """
     while len(values) > 2:
         groups = len(values) // 3
         values = [
