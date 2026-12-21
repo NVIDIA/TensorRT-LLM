@@ -15,7 +15,8 @@
 # rejects their random draft tokens otherwise.
 #
 # Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random KV
-# cache and KDA state. Prefill cases run eagerly after kv_len cached tokens, as the servers run their
+# cache and KDA state. Each decode case runs 4 input sets (samples: 4), each with its own seeds. Its
+# time is their mean. Prefill cases run eagerly after kv_len cached tokens, as the servers run their
 # prefill. Under attention DP, each rank runs the batch of the case. KV block reuse and KDA state
 # snapshots stay off. No engine has a cache transceiver. Thus the DFlash2 drafter keeps its context
 # in a ring of 1056 rows for each request. A disaggregated server keeps it in KV cache pages.
@@ -84,10 +85,12 @@ server_configs:
     batch_size: 8
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: decode_b1_kv8704
     batch_size: 1
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: prefill_b1_8k
     batch_size: 1
     input_len: 8192
@@ -186,6 +189,7 @@ server_configs:
     input_len: 1
     kv_len: 220160
     sampling: {temperature: 1.0, top_p: 1.0}
+    samples: 4
 
 # TEP32 disaggregated generation server with MoE TP4 x EP8 and DFlash2 verify width 8
 # (kimi_k31_pro_mxfp4__sm_103__tep): of the AgentX con1 case.
@@ -229,6 +233,7 @@ server_configs:
     input_len: 1
     kv_len: 220160
     sampling: {temperature: 1.0, top_p: 1.0}
+    samples: 4
 
 # DEP16 aggregated (kimi_k31_pro_mxfp4__sm_103__dep): the 8k1k con128/con16 servers (8 and 1
 # requests per rank) and the AgentX con64 server (4 sessions per rank). The config has the
@@ -274,10 +279,12 @@ server_configs:
     batch_size: 8
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: decode_b1_kv8704
     batch_size: 1
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: prefill_b1_8k
     batch_size: 1
     input_len: 8192
@@ -286,6 +293,7 @@ server_configs:
     input_len: 1
     kv_len: 220160
     sampling: {temperature: 1.0, top_p: 1.0}
+    samples: 4
   - name: prefill_b1_8k_on_96256
     batch_size: 1
     input_len: 8192
@@ -335,11 +343,13 @@ server_configs:
     batch_size: 8
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: decode_b16_kv220160
     batch_size: 16
     input_len: 1
     kv_len: 220160
     sampling: {temperature: 1.0, top_p: 1.0}
+    samples: 4
 
 # DEP16 disaggregated generation server of the AgentX con540 case (kimi_k31_pro_mxfp4__sm_103__dep).
 # It has the static expert placement of that case (its EPLB file, 896 slots), its draft sampling
@@ -389,6 +399,7 @@ server_configs:
     input_len: 1
     kv_len: 172736
     sampling: {temperature: 1.0, top_p: 1.0}
+    samples: 4
 
 # DEP16 disaggregated context server (kimi_k31_pro_mxfp4__sm_103__dep): of the AgentX con540 case.
 - name: kimi_k31_pro_mxfp4_dep16_ctx_dflash2w5_breakdown

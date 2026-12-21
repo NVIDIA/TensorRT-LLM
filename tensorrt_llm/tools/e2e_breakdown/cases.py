@@ -15,11 +15,29 @@ from tensorrt_llm.sampling_params import SamplingParams
 
 _NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 _REQUIRED = ("name", "batch_size", "input_len")
-_FIELDS = _REQUIRED + ("kv_len", "iterations", "sampling", "cache_fill")
+_FIELDS = _REQUIRED + (
+    "kv_len",
+    "iterations",
+    "samples",
+    "sampling",
+    "cache_fill",
+    "decode_inputs",
+    "prompt_ids",
+)
 #: The sampling params a case's requests can set (``BreakdownCase.sampling``).
 SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "min_p")
 #: What the cache pools of a case hold (``BreakdownCase.cache_fill``).
-CACHE_FILLS = ("random", "zeros")
+CACHE_FILLS = ("random", "zeros", "prefill")
+#: The cache fill in which the model writes the caches with its own prefill.
+PREFILL_FILL = "prefill"
+#: The token ids of a decode step (``BreakdownCase.decode_inputs``).
+DECODE_INPUTS = ("random", "model")
+#: The decode inputs that the model makes in the replay before.
+MODEL_INPUTS = "model"
+#: The token ids of the prompts that a case's forwards run (``BreakdownCase.prompt_ids``).
+PROMPT_IDS = ("random", "consecutive")
+#: The prompt ids that count up from a random start, as the serving benchmark's random dataset makes them.
+CONSECUTIVE_IDS = "consecutive"
 
 #: The environment variable that pins the draft tokens a speculative decoding step accepts.
 FORCE_ACCEPTED_TOKENS_ENV = "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
@@ -64,14 +82,26 @@ class BreakdownCase:
     Each request has ``kv_len`` tokens already in the KV cache. ``input_len == 1`` is a decode
     step: a CUDA graph replay, with the speculative decoding draft tokens the engine verifies per
     step riding along. ``input_len > 1`` is a prefill chunk, run eagerly; with ``kv_len > 0`` it
-    continues a ``kv_len``-token prefix. Every cached token is synthesized, not the KV of an
-    earlier forward. With ``cache_fill`` ``random``, the default, the cache pools hold seeded
-    random values. With ``zeros``, they hold zeros. A generation server that receives no KV cache
-    from a context server decodes on prompt tokens whose KV cache no forward wrote. ``zeros`` stands
-    for this KV cache. ``iterations`` overrides the tool's timed iterations for this case. ``sampling`` holds
-    the requests' sampling params, (name, value) pairs of :data:`SAMPLING_FIELDS`: those of the
-    requests whose steps the case stands for. Without them the requests decode greedily;
-    :attr:`decodes_greedily` resolves them as the server does.
+    continues a ``kv_len``-token prefix. ``cache_fill`` sets what the caches hold for the cached
+    tokens. With ``random``, the default, the cache pools hold seeded random values. With ``zeros``,
+    they hold zeros. A generation server that receives no KV cache from a context server decodes on
+    prompt tokens whose KV cache no forward wrote. ``zeros`` stands for this KV cache. With
+    ``prefill``, the model writes the caches itself: the tool runs the prefill of a seeded random
+    prompt over the cached tokens, as a server does for a prompt of random token ids. This fill
+    needs checkpoint weights. ``decode_inputs`` sets the token ids of a decode step. With
+    ``random``, the default, they are seeded random ids. With ``model``, each untimed warmup replay
+    feeds the tokens that the model made in the replay before: the last token that the target
+    accepted, and the drafts of the drafter. The timed replays then run the tokens of the last
+    warmup replay. These tokens also need checkpoint weights. ``prompt_ids`` sets the token ids of
+    the prompts that the forwards run: the prompts of a prefill case, and the prompts of the
+    ``prefill`` fill. With ``random``, the default, each id is a seeded random id. With
+    ``consecutive``, each prompt counts up by one from a seeded random id, modulo the vocabulary.
+    The random dataset of the serving benchmark (``--random-ids``) makes its prompts in this way.
+    ``samples`` is the number of input sets of the case. Each set has its own token ids, prompts
+    and cache contents. ``iterations`` overrides the tool's timed iterations of each set.
+    ``sampling`` holds the requests' sampling params, (name, value) pairs of
+    :data:`SAMPLING_FIELDS`: those of the requests whose steps the case stands for. Without them the
+    requests decode greedily; :attr:`decodes_greedily` resolves them as the server does.
     """
 
     name: str
@@ -79,8 +109,11 @@ class BreakdownCase:
     input_len: int
     kv_len: int = 0
     iterations: Optional[int] = None
+    samples: int = 1
     sampling: Tuple[Tuple[str, float], ...] = ()
     cache_fill: str = "random"
+    decode_inputs: str = "random"
+    prompt_ids: str = "random"
 
     @property
     def is_decode(self) -> bool:
@@ -169,6 +202,22 @@ def parse_cases(entries: Any) -> List[BreakdownCase]:
         cache_fill = entry.get("cache_fill", "random")
         if cache_fill not in CACHE_FILLS:
             raise ValueError(f"breakdown case {name}: cache_fill must be one of {CACHE_FILLS}")
+        decode_inputs = entry.get("decode_inputs", "random")
+        if decode_inputs not in DECODE_INPUTS:
+            raise ValueError(f"breakdown case {name}: decode_inputs must be one of {DECODE_INPUTS}")
+        if decode_inputs == MODEL_INPUTS and integer("input_len", 1) != 1:
+            raise ValueError(
+                f"breakdown case {name}: decode_inputs {MODEL_INPUTS} applies to a decode case "
+                "(input_len 1) only"
+            )
+        prompt_ids = entry.get("prompt_ids", "random")
+        if prompt_ids not in PROMPT_IDS:
+            raise ValueError(f"breakdown case {name}: prompt_ids must be one of {PROMPT_IDS}")
+        if prompt_ids != "random" and integer("input_len", 1) == 1 and cache_fill != PREFILL_FILL:
+            raise ValueError(
+                f"breakdown case {name}: prompt_ids {prompt_ids} needs prompts that a forward "
+                f"runs: a prefill case, or a decode case with cache_fill {PREFILL_FILL}"
+            )
         cases.append(
             BreakdownCase(
                 name=name,
@@ -177,8 +226,11 @@ def parse_cases(entries: Any) -> List[BreakdownCase]:
                 kv_len=integer("kv_len", 0, 0),
                 # Without one, the case runs the tool's iteration count.
                 iterations=None if entry.get("iterations") is None else integer("iterations", 1),
+                samples=integer("samples", 1, 1),
                 sampling=_parse_sampling(name, entry.get("sampling")),
                 cache_fill=cache_fill,
+                decode_inputs=decode_inputs,
+                prompt_ids=prompt_ids,
             )
         )
     names = [case.name for case in cases]
@@ -233,6 +285,26 @@ def check_pinned_acceptance(
         raise ValueError(
             "the decode cases of speculative decoding verify random draft tokens: pin the "
             f"acceptance of their steps with {FORCE_ACCEPTED_TOKENS_ENV}"
+        )
+
+
+def check_model_data(cases: Sequence[BreakdownCase], *, load_format: str) -> None:
+    """Raise if a case uses data that the model makes, and the weights are dummy weights.
+
+    These are the caches that the model's prefill writes (``cache_fill: prefill``) and the decode
+    tokens that the model makes (``decode_inputs: model``). Dummy weights make data that no
+    checkpoint makes.
+    """
+    made = [
+        case.name
+        for case in cases
+        if case.cache_fill == PREFILL_FILL or case.decode_inputs == MODEL_INPUTS
+    ]
+    if made and str(load_format).lower() == "dummy":
+        raise ValueError(
+            f"cases {made} use caches or decode tokens that the model makes (cache_fill: "
+            f"{PREFILL_FILL}, decode_inputs: {MODEL_INPUTS}), which need the checkpoint's "
+            "weights: use load_format auto"
         )
 
 

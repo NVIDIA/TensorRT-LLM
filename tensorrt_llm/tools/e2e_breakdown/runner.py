@@ -28,17 +28,23 @@ barrier just before the replay, outside the graph. Thus the work of the graph be
 probe still spreads the starts of the ranks. On each rank, the barrier and the full replay are
 queued behind a hold of its GPU. The ranks release their holds together.
 
-Each case starts from the cache contents that its ``cache_fill`` sets and feeds seeded random token
-ids. With ``random``, the cache contents are seeded random bytes in each cache pool, then seeded
+A case runs ``samples`` input sets, one after the other, with different seeds. Each set starts from
+the cache contents that the ``cache_fill`` of the case sets, and feeds seeded random token ids.
+With ``decode_inputs: model``, each warmup replay of a decode set feeds the tokens that the model
+made in the replay before (``_feed_model_tokens``). Thus the timed replays run the token that the
+target accepted and the drafts of the drafter, as in serving.
+With ``random``, the cache contents are seeded random bytes in each cache pool, then seeded
 Gaussian DSA index keys. The tool quantizes these keys as the indexer quantizes its keys. With
-``zeros``, the pools and the index keys hold zeros. Then the tool sets the accepted-draft counts
-of the recurrent state slots as the forced acceptance sets them (``_AcceptedDrafts``).
-Thus the data-dependent kernels (MoE routing, sparse attention selection) see different inputs.
-The tool checks that each forward ran those ids. The ranks of a tensor-parallel group run the
-same ids. Under attention DP, each rank runs the batch of the case as its own batch, with ids of
-its own. Thus the experts see the tokens of all the ranks, as in serving. A DFlash2 drafter maps
-each dummy request to its dummy slot, whose history is zero. Thus the drafter part of a step costs
-less than in serving.
+``zeros``, the pools and the index keys hold zeros. With ``prefill``, they first hold zeros. Then
+the model writes the caches of the cached tokens with its prefill of seeded random prompts
+(``BreakdownRunner._model_fill``). Then the tool sets the accepted-draft counts of the recurrent
+state slots as the forced acceptance sets them (``_AcceptedDrafts``). Thus the data-dependent
+kernels (MoE routing, sparse attention selection) see different inputs in each set. The timed
+values of a case are those of all its sets. The tool checks that each forward ran the seeded ids.
+The ranks of a tensor-parallel group run the same ids. Under attention DP, each rank runs the
+batch of the case as its own batch, with ids of its own. Thus the experts see the tokens of all the
+ranks, as in serving. A DFlash2 drafter maps each dummy request to its dummy slot, whose history is
+zero. Thus the drafter part of a step costs less than in serving.
 
 Under one-engine speculative decoding, the random draft tokens match none of the tokens of the
 target. Thus the decode cases need a pinned acceptance of their steps
@@ -58,6 +64,7 @@ import inspect
 import os
 import threading
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -72,6 +79,7 @@ from tensorrt_llm._torch.pyexecutor import model_loader
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import AutotunerWarmupMode
 from tensorrt_llm._torch.pyexecutor.hang_detector import distributed_warmup_guard
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import create_py_executor
@@ -96,9 +104,13 @@ from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tools.layer_wise_benchmarks.engine_runner import cache_regions, fill_random_
 
 from .cases import (
+    CONSECUTIVE_IDS,
     DEFAULT_MODULE_LAYERS_PER_KIND,
     FORCE_ACCEPTED_TOKENS_ENV,
+    MODEL_INPUTS,
+    PREFILL_FILL,
     BreakdownCase,
+    check_model_data,
     check_pinned_acceptance,
     engine_llm_args,
     forced_acceptance,
@@ -169,6 +181,7 @@ def build_llm_args(
         one_engine_spec_decode=one_engine,
         forced=forced_acceptance(environment),
     )
+    check_model_data(cases, load_format=load_format)
     # One-engine speculative decoding captures a decode graph per sampling variant, unless the
     # graphs are planned before the variant is known (confidence scheduling).
     greedy_graphs_only = one_engine and not getattr(
@@ -428,6 +441,11 @@ _HOLD_TIMEOUT_S = 10.0
 #: How many more times a decode case's reference is timed while it took longer than its probed
 #: forwards (``BreakdownRunner.measure``).
 _REFERENCE_RETRIES = 2
+
+#: The step between the seeds of two input sets of a case. Set 0 has the seeds of the tool's seed.
+_SET_SEED_STEP = 1 << 16
+#: The offset of the seeds of the prompts that the model prefills for the decode cases.
+_PROMPT_SEED_OFFSET = 1 << 15
 
 
 def _check_cu(error: Any, call: str) -> None:
@@ -764,7 +782,8 @@ class BreakdownRunner:
         mapping = self.model_engine.mapping
         self._start_barrier = _StartBarrier(mapping)
         # An attention-DP rank's own requests: the seed of its token ids is its own.
-        self._ids_seed = seed + (mapping.tp_rank if mapping.enable_attention_dp else 0)
+        self._attention_dp = bool(mapping.enable_attention_dp)
+        self._ids_seed = seed + (mapping.tp_rank if self._attention_dp else 0)
         runner: Any = self.model_engine._runner
         self._decoder = runner
         self._factory = runner._dummy_requests
@@ -790,6 +809,10 @@ class BreakdownRunner:
         self._cache_regions = cache_regions(self.kv_cache_manager)
         self._index_keys = _IndexKeys(self.kv_cache_manager)
         self._accepted_drafts = _AcceptedDrafts(self.kv_cache_manager)
+        # The chunks of the model's prefill end on the pages of the KV cache.
+        self._tokens_per_block = int(getattr(self.kv_cache_manager, "tokens_per_block", 1) or 1)
+        # The seconds of each case's model fills on this rank (``cache_fill: prefill``).
+        self._fill_seconds: Dict[str, float] = defaultdict(float)
         self._batch_stack = contextlib.ExitStack()
         self._unchecked_input_ids = False
         # The segments of the ModelCore's forward and the calls where they start.
@@ -835,39 +858,56 @@ class BreakdownRunner:
         On some rank, the reference forwards of a decode case can take longer than its probed
         forwards. Then the tool times the reference forwards again, on new bracket graphs. It does
         this a maximum of ``_REFERENCE_RETRIES`` times. Each value is the value of one timed
-        iteration. The result is ``{case: {"forward_ms": [...], "probed_forward_ms": [...],
-        "segments": [{"name", "layer", "ms": [...]}]}}``. Under one-engine speculative decoding, a
-        decode case also has ``"tokens_per_step": [...]``: the mean tokens that its requests emitted
-        in each step without probes.
+        iteration. The values of the input sets of a case follow each other, the same number for
+        each set. The result is ``{case: {"samples": n, "forward_ms": [...], "probed_forward_ms":
+        [...], "segments": [{"name", "layer", "ms": [...]}]}}``. Under one-engine speculative
+        decoding, a decode case also has ``"tokens_per_step": [...]``: the mean tokens that its
+        requests emitted in each step without probes. A case of ``cache_fill: prefill`` also has
+        ``"cache_fill_s"``: the time of its model fills on this rank.
         """
+        self._check_model_data(cases, warmup)
         self.warm_up(cases)
+        # The time of the model fills of the timed input sets, without those of the warmup.
+        self._fill_seconds.clear()
         start = time.perf_counter()
         reference: Dict[str, List[Forward]] = {}
         probed: Dict[str, List[Forward]] = {}
         tokens: Dict[str, List[float]] = {}
         decode = [case for case in cases if case.is_decode]
+
+        def replays(case: BreakdownCase, recording: Recording) -> Tuple[List[Forward], List[float]]:
+            forwards: List[Forward] = []
+            emitted: List[float] = []
+            for sample in range(case.samples):
+                timed, counts = self._replays(
+                    case, recording, case.iterations or iterations, warmup, sample
+                )
+                forwards += timed
+                emitted += counts
+            return forwards, emitted
+
         with _without_gc():
             for case in decode:
                 assert self._graph_recording is not None
                 logger.info(f"E2E breakdown: {case.name}, unprobed graph replays")
-                reference[case.name], tokens[case.name] = self._replays(
-                    case, self._graph_recording, case.iterations or iterations, warmup
-                )
+                reference[case.name], tokens[case.name] = replays(case, self._graph_recording)
             for case in cases:
                 if not case.is_decode:
                     logger.info(f"E2E breakdown: {case.name}, eager forwards")
-                    count = case.iterations or iterations
-                    reference[case.name] = self._eager_forwards(case, True, count, warmup)
-                    probed[case.name] = self._eager_forwards(case, False, count, warmup)
+                    reference[case.name], probed[case.name] = [], []
+                    for sample in range(case.samples):
+                        bracketed, timed = self._eager_forwards(
+                            case, case.iterations or iterations, warmup, sample
+                        )
+                        reference[case.name] += bracketed
+                        probed[case.name] += timed
                     self._check_segments(case, probed[case.name])
             if decode:
                 logger.info("E2E breakdown: capturing the decode graphs with the probes")
                 recording = self._capture_decode_graphs(bracket=False)
                 for case in decode:
                     logger.info(f"E2E breakdown: {case.name}, probed graph replays")
-                    probed[case.name], _ = self._replays(
-                        case, recording, case.iterations or iterations, warmup
-                    )
+                    probed[case.name], _ = replays(case, recording)
                     self._check_segments(case, probed[case.name])
                 slower = _slower_references(decode, reference, probed)
                 for _ in range(_REFERENCE_RETRIES):
@@ -881,9 +921,7 @@ class BreakdownRunner:
                     recording = self._capture_decode_graphs(bracket=True)
                     for case in slower:
                         logger.info(f"E2E breakdown: {case.name}, unprobed graph replays again")
-                        reference[case.name], tokens[case.name] = self._replays(
-                            case, recording, case.iterations or iterations, warmup
-                        )
+                        reference[case.name], tokens[case.name] = replays(case, recording)
                     slower = _slower_references(slower, reference, probed)
                 if slower:
                     logger.warning(
@@ -893,7 +931,13 @@ class BreakdownRunner:
                     )
         logger.info(f"E2E breakdown: measured the cases in {time.perf_counter() - start:.1f} s")
         return {
-            case.name: _case_result(reference[case.name], probed[case.name], tokens.get(case.name))
+            case.name: _case_result(
+                case.samples,
+                reference[case.name],
+                probed[case.name],
+                tokens.get(case.name),
+                self._fill_seconds.get(case.name),
+            )
             for case in cases
         }
 
@@ -903,8 +947,11 @@ class BreakdownRunner:
         The batch of each case runs one time eagerly, as in the startup warmup, with the autotuner
         in tuning mode. Here the autotuner profiles only the tuning buckets of the shapes that the
         forward reaches, not each bucket up to the token bound. Thus the timed forwards dispatch the
-        tactics that a server tuned for their shapes. The engine captures the decode graphs with only
-        the start and end probes of the forward.
+        tactics that a server tuned for their shapes. The batch is that of the first input set, with
+        the cache fill of the case. Thus a model fill (``cache_fill: prefill``) runs and tunes its
+        chunks before the engine captures the decode graphs, as the startup warmup runs the largest
+        forwards first. The engine captures the decode graphs with only the start and end probes of
+        the forward.
 
         The autotuner pass of the startup warmup also chooses the backends of MXFP8 GEMMs and tunes
         them. Thus a model with MXFP8 GEMMs runs that pass, and its cases then run without tuning.
@@ -940,7 +987,7 @@ class BreakdownRunner:
                     logger.info(f"E2E breakdown: {case.name}, warmup forward")
                     try:
                         batch, _ = (self._decode_batch if case.is_decode else self._prefill_batch)(
-                            case
+                            case, 0
                         )
                         self._forward(batch)
                         torch.cuda.synchronize()
@@ -1003,15 +1050,20 @@ class BreakdownRunner:
         recording: Recording,
         iterations: int,
         warmup: int,
+        sample: int,
     ) -> Tuple[List[Forward], List[float]]:
-        """Replay ``case``'s decode graph; the segments and the tokens per step of each timed replay.
+        """Replay ``case``'s decode graph on input set ``sample``.
 
-        The GPUs of the ranks start every replay together (``_HeldStart``, then ``_StartBarrier``).
-        The tokens per step (``_tokens_per_step``) are those of one-engine speculative decoding, and
-        none without it.
+        The result is the segments and the tokens per step of each timed replay. The GPUs of the
+        ranks start every replay together (``_HeldStart``, then ``_StartBarrier``). The tokens per
+        step (``_tokens_per_step``) are those of one-engine speculative decoding, and none without
+        it.
         """
-        batch, fed_ids = self._decode_batch(case)
+        batch, fed_ids = self._decode_batch(case, sample)
         expected = (case.batch_size, 0, case.num_tokens(self.tokens_per_decode_step))
+        # With the model's decode tokens, each warmup replay feeds the tokens it made to the next.
+        feeds = case.decode_inputs == MODEL_INPUTS
+        check_inputs = True
         try:
             forwards: List[Forward] = []
             tokens: List[float] = []
@@ -1036,12 +1088,17 @@ class BreakdownRunner:
                             f"case {case.name}: {len(replayed)} captured forwards ran, not one "
                             "CUDA graph; a decode case replays the graph of its batch size"
                         )
-                    self._check(case, replayed[0], expected, recording, fed_ids, iteration == 0)
+                    self._check(case, replayed[0], expected, recording, fed_ids, check_inputs)
                     # Under attention DP each rank checks its own requests' tokens.
                     emitted = self._tokens_per_step(case, outputs)
                 except RuntimeError as failure:
                     error = failure
                 _raise_on_every_rank(error)
+                check_inputs = feeds and iteration < warmup
+                if check_inputs:
+                    fed_ids = self._feed_model_tokens(
+                        case, batch.generation_requests, outputs, sample, iteration == warmup - 1
+                    )
                 if iteration >= warmup:
                     forwards.append(recording.segments(replayed[0]))
                     if emitted is not None:
@@ -1086,58 +1143,176 @@ class BreakdownRunner:
             )
         return sum(emitted) / len(emitted)
 
+    def _check_model_data(self, cases: Sequence[BreakdownCase], warmup: int) -> None:
+        """Raise if this engine or the warmup cannot give the model data of a case.
+
+        A model fill of a decode case writes the history of its requests. With SWA scratch reuse,
+        the KV cache manager backs only the window of that history, as in a served decode step.
+        Then the model's prefill has no pages to write. The model's decode tokens are the tokens
+        that a one-engine speculative decoding step makes in its forward, in the warmup replays.
+        """
+        fills = [
+            case.name
+            for case in cases
+            if case.is_decode and case.cache_fill == PREFILL_FILL and case.kv_len > 0
+        ]
+        if fills and getattr(self.kv_cache_manager, "enable_swa_scratch_reuse", False):
+            raise ValueError(
+                f"cases {fills}: the model's prefill cannot fill the caches of a decode case "
+                f"(cache_fill: {PREFILL_FILL}). The KV cache manager reuses SWA scratch pages, so "
+                "it backs only the window of a decode request's history"
+            )
+        made = [case.name for case in cases if case.decode_inputs == MODEL_INPUTS]
+        if made and not self._samples_in_forward:
+            raise ValueError(
+                f"cases {made}: the model's decode tokens (decode_inputs: {MODEL_INPUTS}) are the "
+                "tokens that a one-engine speculative decoding step makes in its forward"
+            )
+        if made and warmup < 1:
+            raise ValueError(
+                f"cases {made}: the model's decode tokens (decode_inputs: {MODEL_INPUTS}) come "
+                "from the warmup replays: run at least one (--warmup)"
+            )
+
+    def _feed_model_tokens(
+        self,
+        case: BreakdownCase,
+        requests: Sequence[LlmRequest],
+        outputs: Any,
+        sample: int,
+        last: bool,
+    ) -> torch.Tensor:
+        """Give ``requests`` the tokens that the step of ``outputs`` made, as their next inputs.
+
+        The next inputs of a request are the last token that the step accepted and the drafts that
+        the drafter made after it (``next_new_tokens``). The ranks of a tensor-parallel group run
+        the same tokens: they feed the tokens of rank 0. The result is the ids that the requests
+        feed. With ``last``, the tool logs the tokens of the first request.
+        """
+        rows: Optional[List[List[int]]] = None
+        error: Optional[RuntimeError] = None
+        try:
+            rows = self._next_tokens(outputs, len(requests))
+        except RuntimeError as failure:
+            error = RuntimeError(f"case {case.name}: {failure}")
+        _raise_on_every_rank(error)
+        if not self._attention_dp:
+            rows = _gather_ranks({"rows": rows})[0]["rows"]
+        assert rows is not None
+        fed: List[int] = []
+        for request, row in zip(requests, rows):
+            request.get_last_tokens = lambda beam=0, token=row[0]: token
+            request.py_draft_tokens = row[1 : 1 + len(request.py_draft_tokens or [])]
+            fed += [row[0], *request.py_draft_tokens]
+        if last:
+            logger.info(
+                f"E2E breakdown: {case.name}, input set {sample}: the timed replays run the "
+                f"model's decode tokens, {len(set(fed))} distinct of {len(fed)}; request 0: "
+                f"{fed[: self.tokens_per_decode_step]}"
+            )
+        return torch.tensor(fed, dtype=torch.int32)
+
+    def _next_tokens(self, outputs: Any, size: int) -> List[List[int]]:
+        """The next input tokens of the ``size`` requests of a step: each request's row of ids.
+
+        A row is the last token that the step accepted, then the drafts after it. They are the
+        ``next_new_tokens`` of the step, or else its ``new_tokens`` and ``next_draft_tokens``.
+        """
+        width = self.tokens_per_decode_step
+        get = outputs.get if isinstance(outputs, Mapping) else (lambda key: None)
+        if get("next_new_tokens") is not None:
+            rows = get("next_new_tokens")[:size, :width]
+        elif all(
+            get(key) is not None for key in ("new_tokens", "new_tokens_lens", "next_draft_tokens")
+        ):
+            lens = get("new_tokens_lens")[:size].long().clamp(min=1)
+            accepted = get("new_tokens")[:size].gather(1, (lens - 1).unsqueeze(1))
+            rows = torch.cat([accepted, get("next_draft_tokens")[:size, : width - 1]], dim=1)
+        else:
+            raise RuntimeError(
+                "the forward returned neither next_new_tokens nor new_tokens and "
+                "next_draft_tokens, the tokens that the step made"
+            )
+        rows = rows.to("cpu", torch.int64)
+        if tuple(rows.shape) != (size, width):
+            raise RuntimeError(
+                f"the step made next tokens of the shape {tuple(rows.shape)}, not ({size}, {width})"
+            )
+        if size and (int(rows.min()) < 0 or int(rows.max()) >= self._vocab_size):
+            raise RuntimeError(
+                f"the step made next tokens outside the vocabulary of {self._vocab_size} ids"
+            )
+        return rows.tolist()
+
     def _eager_forwards(
-        self, case: BreakdownCase, bracket: bool, iterations: int, warmup: int
+        self, case: BreakdownCase, iterations: int, warmup: int, sample: int
+    ) -> Tuple[List[Forward], List[Forward]]:
+        """Run ``case``'s prefill chunk of input set ``sample`` eagerly, in the two probe modes.
+
+        The batch runs with the bracket probes, then with all the probes. The result is the
+        segments of each timed forward of the two modes.
+        """
+        batch, fed_ids = self._prefill_batch(case, sample)
+        try:
+            bracketed = self._timed_forwards(case, batch, fed_ids, True, iterations, warmup)
+            return bracketed, self._timed_forwards(case, batch, fed_ids, False, iterations, warmup)
+        finally:
+            self.release_batch()
+
+    def _timed_forwards(
+        self,
+        case: BreakdownCase,
+        batch: ScheduledRequests,
+        fed_ids: torch.Tensor,
+        bracket: bool,
+        iterations: int,
+        warmup: int,
     ) -> List[Forward]:
-        """Run ``case``'s prefill chunk eagerly; the segments of each timed forward.
+        """Run the prefill ``batch`` of ``case`` eagerly; the segments of each timed forward.
 
         The timed forwards must not make the caching allocator release memory or retry.
         """
-        batch, fed_ids = self._prefill_batch(case)
         expected = (
             case.batch_size,
             case.batch_size,
             case.num_tokens(self.tokens_per_decode_step),
         )
-        try:
-            forwards = []
-            releases: Mapping[str, int] = {}
-            for iteration in range(warmup + iterations):
-                if iteration == warmup:
-                    releases = allocator_releases()
-                # On the forward's stream, which then clears the timestamp slots before its probes.
-                with (
-                    torch.cuda.stream(self.executor.execution_stream),
-                    instrument(
-                        self.model_engine.model,
-                        self.spec,
-                        captured=False,
-                        bracket=bracket,
-                        module_layers=self.module_layers,
-                        start_barrier=self._start_barrier,
-                    ) as recording,
-                ):
-                    # Aligned once the calls are wrapped, so that no rank starts its forward late.
-                    _align_ranks()
-                    self._forward(batch)
-                ran = recording.forwards()
-                error: Optional[RuntimeError] = None
-                try:
-                    if len(ran) != 1:
-                        raise RuntimeError(
-                            f"case {case.name}: {len(ran)} eager forwards recorded, not one; a "
-                            "prefill case runs without CUDA graphs"
-                        )
-                    self._check(case, ran[0], expected, recording, fed_ids, iteration == 0)
-                except RuntimeError as failure:
-                    error = failure
-                _raise_on_every_rank(error)
-                if iteration >= warmup:
-                    forwards.append(recording.segments(ran[0]))
-            check_no_allocator_release(case.name, releases)
-            return forwards
-        finally:
-            self.release_batch()
+        forwards = []
+        releases: Mapping[str, int] = {}
+        for iteration in range(warmup + iterations):
+            if iteration == warmup:
+                releases = allocator_releases()
+            # On the forward's stream, which then clears the timestamp slots before its probes.
+            with (
+                torch.cuda.stream(self.executor.execution_stream),
+                instrument(
+                    self.model_engine.model,
+                    self.spec,
+                    captured=False,
+                    bracket=bracket,
+                    module_layers=self.module_layers,
+                    start_barrier=self._start_barrier,
+                ) as recording,
+            ):
+                # Aligned once the calls are wrapped, so that no rank starts its forward late.
+                _align_ranks()
+                self._forward(batch)
+            ran = recording.forwards()
+            error: Optional[RuntimeError] = None
+            try:
+                if len(ran) != 1:
+                    raise RuntimeError(
+                        f"case {case.name}: {len(ran)} eager forwards recorded, not one; a "
+                        "prefill case runs without CUDA graphs"
+                    )
+                self._check(case, ran[0], expected, recording, fed_ids, iteration == 0)
+            except RuntimeError as failure:
+                error = failure
+            _raise_on_every_rank(error)
+            if iteration >= warmup:
+                forwards.append(recording.segments(ran[0]))
+        check_no_allocator_release(case.name, releases)
+        return forwards
 
     def _check(
         self,
@@ -1189,18 +1364,38 @@ class BreakdownRunner:
                 "requests; the engine's input path no longer reads them from the requests"
             )
 
-    def _random_ids(self, rows: int, columns: int) -> torch.Tensor:
+    def _random_ids(
+        self,
+        rows: int,
+        columns: int,
+        sample: int,
+        *,
+        prompt: bool = False,
+        consecutive: bool = False,
+    ) -> torch.Tensor:
+        """Seeded random token ids of input set ``sample``.
+
+        They are the ids of a forward, or with ``prompt`` the ids of the prompts of a decode case.
+        With ``consecutive``, each row counts up by one from a seeded random id, modulo the
+        vocabulary (``prompt_ids: consecutive``).
+        """
         # The ranks of a tensor-parallel group draw the same ids: they run the same tokens.
-        generator = torch.Generator().manual_seed(self._ids_seed)
+        seed = self._ids_seed + sample * _SET_SEED_STEP + (_PROMPT_SEED_OFFSET if prompt else 0)
+        generator = torch.Generator().manual_seed(seed)
+        if consecutive:
+            starts = torch.randint(0, self._vocab_size, (rows, 1), generator=generator)
+            return ((starts + torch.arange(columns)) % self._vocab_size).to(torch.int32)
         return torch.randint(
             0, self._vocab_size, (rows, columns), dtype=torch.int32, generator=generator
         )
 
-    def _decode_batch(self, case: BreakdownCase) -> Tuple[ScheduledRequests, torch.Tensor]:
-        """``case``'s generation requests and the token ids they feed.
+    def _decode_batch(
+        self, case: BreakdownCase, sample: int
+    ) -> Tuple[ScheduledRequests, torch.Tensor]:
+        """``case``'s generation requests of input set ``sample``, and the token ids they feed.
 
         The requests are built as the decoder's CUDA graph warmup builds them, with ``kv_len``
-        cached tokens each.
+        cached tokens each. Then the tool fills the caches of these tokens (``_fill_caches``).
         """
         factory, config, rm = self._factory, self._config, self.resource_manager
         size = case.batch_size
@@ -1237,8 +1432,10 @@ class BreakdownRunner:
         if batch is None:
             raise RuntimeError(f"case {case.name}: the dummy requests' other resources do not fit")
         batch = self._batch_stack.enter_context(factory.release_batch_context(batch, rm))
+        # A model fill runs the requests as context requests: the decode fields come after it.
+        self._fill_caches(case, sample, batch.generation_requests)
         # The engine reads a generation request's input from its last token and draft tokens.
-        ids = self._random_ids(size, self.tokens_per_decode_step)
+        ids = self._random_ids(size, self.tokens_per_decode_step, sample)
         fed = []
         for request, row in zip(batch.generation_requests, ids.tolist()):
             request.get_last_tokens = lambda beam=0, token=row[0]: token
@@ -1247,14 +1444,16 @@ class BreakdownRunner:
             # The engine forces the acceptance only of a request with such drafts.
             request.py_real_draft_len = self.draft_len
             fed += [row[0], *request.py_draft_tokens]
-        self._fill_caches(case)
         return batch, torch.tensor(fed, dtype=torch.int32)
 
-    def _prefill_batch(self, case: BreakdownCase) -> Tuple[ScheduledRequests, torch.Tensor]:
-        """``case``'s context requests and the token ids they feed.
+    def _prefill_batch(
+        self, case: BreakdownCase, sample: int
+    ) -> Tuple[ScheduledRequests, torch.Tensor]:
+        """``case``'s context requests of input set ``sample``, and the token ids they feed.
 
         The requests are built as the engine's general warmup builds them, each computing prompt
-        tokens ``[kv_len, kv_len + input_len)``.
+        tokens ``[kv_len, kv_len + input_len)``. Then the tool fills the caches of the first
+        ``kv_len`` tokens (``_fill_caches``).
         """
         config, rm = self._config, self.resource_manager
         size = case.batch_size
@@ -1274,12 +1473,16 @@ class BreakdownRunner:
                 f"case {case.name}: no KV cache for {size} requests of {prompt_len} tokens; "
                 "raise kv_cache_config"
             )
-        # The engine reads a context chunk's input from the request's prompt tokens.
-        ids = self._random_ids(size, prompt_len)
+        # The engine reads a context chunk's input from the request's prompt tokens, and the token
+        # after a chunk that is not the last.
+        ids = self._random_ids(
+            size, prompt_len, sample, consecutive=case.prompt_ids == CONSECUTIVE_IDS
+        )
         for request, row in zip(requests, ids.tolist()):
             request.context_current_position = case.kv_len
             request.context_chunk_size = case.input_len
             request.get_tokens_range = lambda beam, begin, end, tokens=row: tokens[begin:end]
+            request.get_token = lambda beam, position, tokens=row: tokens[position]
         batch = ScheduledRequests()
         batch.reset_context_requests(requests)
         batch = self._batch_stack.enter_context(self._factory.release_batch_context(batch, rm))
@@ -1294,31 +1497,125 @@ class BreakdownRunner:
             static_draft_len=static_draft_len,
             draft_len=static_draft_len,
         )
-        self._fill_caches(case)
+        self._fill_caches(case, sample, requests)
         return batch, ids[:, case.kv_len :].reshape(-1)
 
-    def _fill_caches(self, case: BreakdownCase) -> None:
-        """Fill the cache pools and index keys as ``case.cache_fill`` sets, then the draft counts.
+    def _fill_caches(
+        self, case: BreakdownCase, sample: int, requests: Sequence[LlmRequest]
+    ) -> None:
+        """Fill the caches of input set ``sample`` as ``case.cache_fill`` sets, then the draft counts.
 
         With ``random``, the pools hold seeded random bytes, and the index keys are seeded keys as
         the indexer writes them (``_IndexKeys``). With ``zeros``, the pools and the index keys hold
-        zeros. The accepted-draft counts of the recurrent state slots are those of the forced
-        acceptance (``_AcceptedDrafts``). The fills run on the stream of the forwards that read the
-        caches. That stream first waits for the stream of the caller, where the requests of the
-        batch set up their resources.
+        zeros. With ``prefill``, they hold zeros, and then the model writes the caches of the
+        ``kv_len`` cached tokens of ``requests`` (``_model_fill``). Thus the caches that no prefill
+        writes, such as the cached draft updates of a recurrent layer, hold zeros, not random bytes.
+        A decode case prefills seeded random prompts. A prefill case prefills the start of the
+        prompts of its requests. The accepted-draft counts of the recurrent state slots are those of
+        the forced acceptance (``_AcceptedDrafts``). The fills run on the stream of the forwards
+        that read the caches. That stream first waits for the stream of the caller, where the
+        requests of the batch set up their resources.
         """
+        seed = self.seed + sample * _SET_SEED_STEP
         stream = self.executor.execution_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            if case.cache_fill == "zeros":
+            if case.cache_fill == "random":
+                fill_random_(self._cache_regions, seed)
+                self._index_keys.fill_(seed)
+            else:
                 for region in self._cache_regions:
                     region.zero_()
                 for pages in self._index_keys.pages:
                     pages.zero_()
-            else:
-                fill_random_(self._cache_regions, self.seed)
-                self._index_keys.fill_(self.seed)
-            self._accepted_drafts.fill_(self.seed, self.forced_acceptance, self.draft_len)
+        if case.cache_fill == PREFILL_FILL and case.kv_len > 0:
+            prompts = None
+            if case.is_decode:
+                prompts = self._random_ids(
+                    len(requests),
+                    case.kv_len,
+                    sample,
+                    prompt=True,
+                    consecutive=case.prompt_ids == CONSECUTIVE_IDS,
+                ).tolist()
+            start = time.perf_counter()
+            forwards = self._model_fill(requests, case.kv_len, prompts)
+            torch.cuda.synchronize()
+            seconds = time.perf_counter() - start
+            self._fill_seconds[case.name] += seconds
+            logger.info(
+                f"E2E breakdown: {case.name}, input set {sample}: the model wrote the caches of "
+                f"{len(requests)} x {case.kv_len} tokens in {forwards} forwards, {seconds:.1f} s"
+            )
+        with torch.cuda.stream(stream):
+            self._accepted_drafts.fill_(seed, self.forced_acceptance, self.draft_len)
+
+    def _model_fill(
+        self,
+        requests: Sequence[LlmRequest],
+        length: int,
+        prompts: Optional[List[List[int]]] = None,
+    ) -> int:
+        """Write the caches of the first ``length`` tokens of ``requests`` with the model's prefill.
+
+        The requests run as context requests over the tokens ``[0, length)`` of their prompts. The
+        prompts are ``prompts``, or without them the prompts that the requests read. The forwards
+        are those of a serving scheduler with chunked prefill and the engine's ``max_num_tokens``. A
+        forward runs the whole prompts of as many requests as fit. A longer prompt runs in chunks
+        of one request, and each chunk but the last ends on a page of the KV cache. Every rank runs
+        the same forwards, which the collectives of the model need. Then each request gets back its
+        state, its draft tokens and its context chunk. The result is the number of forwards.
+        """
+        block = self._tokens_per_block
+        budget = int(self._config.max_num_tokens)
+        chunk = max(block, budget // block * block)
+        plan: List[Tuple[List[LlmRequest], int, int]] = []
+        if length <= chunk:
+            per_forward = max(1, budget // length)
+            for first in range(0, len(requests), per_forward):
+                plan.append((list(requests[first : first + per_forward]), 0, length))
+        else:
+            for request in requests:
+                for begin in range(0, length, chunk):
+                    plan.append(([request], begin, min(begin + chunk, length)))
+        # A context request's chunk size is readable; a generation request's is not.
+        saved = [
+            (
+                request.state,
+                request.py_draft_tokens,
+                request.context_current_position,
+                request.context_chunk_size
+                if request.state == LlmRequestState.CONTEXT_INIT
+                else None,
+            )
+            for request in requests
+        ]
+        try:
+            if prompts is not None:
+                for request, prompt in zip(requests, prompts):
+                    request.get_tokens_range = lambda beam, begin, end, tokens=prompt: tokens[
+                        begin:end
+                    ]
+                    request.get_token = lambda beam, position, tokens=prompt: tokens[position]
+            for members, begin, end in plan:
+                for request in members:
+                    request.state = LlmRequestState.CONTEXT_INIT
+                    request.py_draft_tokens = []
+                    request.context_current_position = begin
+                    request.context_chunk_size = end - begin
+                batch = ScheduledRequests()
+                batch.reset_context_requests(members)
+                self._forward(batch)
+        finally:
+            for request, (state, drafts, position, chunk_size) in zip(requests, saved):
+                request.state = state
+                request.py_draft_tokens = drafts
+                request.context_current_position = position
+                if chunk_size is not None:
+                    request.context_chunk_size = chunk_size
+                if prompts is not None:
+                    del request.get_tokens_range, request.get_token
+        return len(plan)
 
     def _capture_decode_graphs(self, *, bracket: bool) -> Recording:
         """Capture the decode cases' CUDA graphs in place of any captured before.
@@ -1369,13 +1666,18 @@ class BreakdownRunner:
 
 
 def _case_result(
-    reference: List[Forward], probed: List[Forward], tokens_per_step: Optional[List[float]] = None
+    samples: int,
+    reference: List[Forward],
+    probed: List[Forward],
+    tokens_per_step: Optional[List[float]] = None,
+    cache_fill_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     layout = [(segment.name, segment.layer) for segment in probed[0]]
     for forward in probed[1:]:
         if [(segment.name, segment.layer) for segment in forward] != layout:
             raise RuntimeError("the probed forwards of a case fired different probes")
     result: Dict[str, Any] = {
+        "samples": samples,
         "forward_ms": [sum(segment.ms for segment in forward) for forward in reference],
         "probed_forward_ms": [sum(segment.ms for segment in forward) for forward in probed],
         "segments": [
@@ -1385,4 +1687,6 @@ def _case_result(
     }
     if tokens_per_step:
         result["tokens_per_step"] = tokens_per_step
+    if cache_fill_s is not None:
+        result["cache_fill_s"] = cache_fill_s
     return result

@@ -3265,9 +3265,16 @@ class BreakdownCaseConfig:
     tool's (``tensorrt_llm/tools/e2e_breakdown/cases.py``), which checks them:
     ``batch_size`` requests of ``input_len`` new tokens on ``kv_len`` cached ones (default 0). An
     ``input_len`` of 1 is a decode step, replayed from its CUDA graph; more is a prefill chunk,
-    run eagerly. ``iterations`` optionally overrides the tool's number of timed forwards. The
-    requests decode greedily, or sample with ``sampling``, a mapping of temperature, top_k,
-    top_p and min_p. The caches hold seeded random values, or zeros with ``cache_fill: zeros``.
+    run eagerly. ``samples`` (default 1) is the number of input sets, each with its own seeded
+    token ids and cache contents; the times are the means over the sets. ``iterations``
+    optionally overrides the tool's number of timed forwards of each set. The requests decode
+    greedily, or sample with ``sampling``, a mapping of temperature, top_k, top_p and min_p. The
+    caches hold seeded random values, zeros with ``cache_fill: zeros``, or what the model's
+    prefill of random prompts writes with ``cache_fill: prefill`` (checkpoint weights only).
+    A decode step runs seeded random tokens, or the tokens that the model made in the step
+    before with ``decode_inputs: model`` (checkpoint weights only). The prompts hold seeded random
+    ids, or with ``prompt_ids: consecutive`` ids that count up from a random id, as the random
+    dataset of the serving benchmark makes them.
     """
 
     def __init__(self, case_data: dict):
@@ -3276,6 +3283,7 @@ class BreakdownCaseConfig:
         self.batch_size = case_data["batch_size"]
         self.input_len = case_data["input_len"]
         self.kv_len = case_data.get("kv_len", 0)
+        self.samples = case_data.get("samples", 1)
         self.sampling = dict(case_data.get("sampling") or {})
 
     def to_db_data(self) -> dict:
@@ -3285,11 +3293,14 @@ class BreakdownCaseConfig:
             "l_breakdown_batch_size": self.batch_size,
             "l_breakdown_input_len": self.input_len,
             "l_breakdown_kv_len": self.kv_len,
+            "l_breakdown_samples": self.samples,
             "s_breakdown_sampling": ",".join(
                 f"{key}={value}" for key, value in sorted(self.sampling.items())
             )
             or "greedy",
             "s_breakdown_cache_fill": self.data.get("cache_fill", "random"),
+            "s_breakdown_decode_inputs": self.data.get("decode_inputs", "random"),
+            "s_breakdown_prompt_ids": self.data.get("prompt_ids", "random"),
         }
 
 

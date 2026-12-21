@@ -51,7 +51,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--cases",
         required=True,
         help="YAML or JSON list of cases: name, batch_size, input_len, and optionally kv_len, "
-        "iterations and sampling",
+        "iterations, samples, sampling, cache_fill, decode_inputs and prompt_ids",
     )
     parser.add_argument(
         "--breakdown-dir",
@@ -59,7 +59,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "without one for the target, the tool times only whole forwards",
     )
     parser.add_argument(
-        "--iterations", type=int, default=10, help="timed forwards per case and probe mode"
+        "--iterations",
+        type=int,
+        default=10,
+        help="timed forwards per case, input set and probe mode",
     )
     parser.add_argument("--warmup", type=int, default=3, help="untimed forwards before them")
     parser.add_argument(

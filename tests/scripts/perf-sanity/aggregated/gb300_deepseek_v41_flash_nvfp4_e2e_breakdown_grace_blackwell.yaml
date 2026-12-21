@@ -22,6 +22,7 @@
 # tool requires this for decode cases, because it rejects their random draft tokens otherwise.
 #
 # Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random KV cache.
+# Each decode case runs 4 input sets (samples: 4), each with its own seeds. Its time is their mean.
 # Prefill cases run eagerly. Under attention DP, each rank runs the batch of the case. KV block reuse stays off.
 #
 # The tool sets the size of the KV cache pool from its memory fraction, without an estimate. Without the
@@ -80,6 +81,7 @@ server_configs:
     batch_size: 8
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: prefill_b1_8k
     batch_size: 1
     input_len: 8192
@@ -129,6 +131,7 @@ server_configs:
     batch_size: 64
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: prefill_b1_8k
     batch_size: 1
     input_len: 8192

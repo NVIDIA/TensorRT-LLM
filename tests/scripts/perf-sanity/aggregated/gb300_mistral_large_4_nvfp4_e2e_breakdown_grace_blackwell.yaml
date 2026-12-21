@@ -16,7 +16,8 @@
 # rejects their random draft tokens otherwise.
 #
 # Decode cases (input_len 1) replay their CUDA graph on kv_len cached tokens of seeded random KV
-# cache. Prefill cases run eagerly after kv_len cached tokens, as the servers run their prefill.
+# cache. Each decode case runs 4 input sets (samples: 4), each with its own seeds. Its time is their
+# mean. Prefill cases run eagerly after kv_len cached tokens, as the servers run their prefill.
 # Under attention DP, each rank runs the batch of the case. KV block reuse stays off. No engine has a
 # cache transceiver. Thus a prefill case of the context server also drafts.
 #
@@ -75,10 +76,12 @@ server_configs:
     batch_size: 16
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: decode_b1_kv8704
     batch_size: 1
     input_len: 1
     kv_len: 8704
+    samples: 4
   - name: prefill_b2_8k
     batch_size: 2
     input_len: 8192
@@ -162,6 +165,7 @@ server_configs:
     input_len: 1
     kv_len: 8704
     cache_fill: zeros
+    samples: 4
 
 # DEP4 disaggregated generation server (mistral_large_4_nvfp4__sm_103__dep): of the 8k1k con1024
 # case. A decode case replays the CUDA graph of its own batch size, so the case is the batch of 48,
@@ -202,3 +206,4 @@ server_configs:
     input_len: 1
     kv_len: 8704
     cache_fill: zeros
+    samples: 4

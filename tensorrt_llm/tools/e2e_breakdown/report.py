@@ -24,6 +24,10 @@ the kinds whose modules were probed. A kind in the ``whole_kinds`` of the spec h
 The model segments are the segments that the model marks of the spec name. :data:`OTHER` holds the
 other work outside the layers, which includes the segment that ends the forward. It has no summary
 metric.
+
+A case of more than one input set (``samples``) times the same number of iterations in each set.
+Thus its times are the means over its sets, and the modules still add up to the layers. The
+summary metrics of each set, and their median, minimum and maximum, show the spread of the sets.
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
-from .cases import FORCE_ACCEPTED_TOKENS_ENV, BreakdownCase
+from .cases import FORCE_ACCEPTED_TOKENS_ENV, MODEL_INPUTS, BreakdownCase
 from .spec import FORWARD_END, OTHER
 
 #: The kind of the layers that have no kind in the breakdown spec of the ModelCore.
@@ -151,12 +155,20 @@ def _aggregate_case(
     module_layers: Optional[Sequence[int]],
 ) -> Dict[str, Any]:
     layout = [(segment["name"], segment["layer"]) for segment in measured[0]["segments"]]
-    iterations = len(measured[0]["probed_forward_ms"])
+    timed = len(measured[0]["probed_forward_ms"])
+    samples = int(measured[0].get("samples", 1))
     for result in measured[1:]:
         if [(segment["name"], segment["layer"]) for segment in result["segments"]] != layout:
             raise RuntimeError(f"case {case.name}: the ranks fired different probes")
-        if len(result["probed_forward_ms"]) != iterations:
+        if len(result["probed_forward_ms"]) != timed:
             raise RuntimeError(f"case {case.name}: the ranks timed different numbers of forwards")
+        if int(result.get("samples", 1)) != samples:
+            raise RuntimeError(f"case {case.name}: the ranks ran different numbers of input sets")
+    if timed % samples or len(measured[0]["forward_ms"]) % samples:
+        raise RuntimeError(
+            f"case {case.name}: the timed forwards are not the same number for each of the "
+            f"{samples} input sets"
+        )
     forward = _mean([_mean(result["forward_ms"]) for result in measured])
     probed = _mean([_mean(result["probed_forward_ms"]) for result in measured])
     segment_ms = _critical_path_ms(measured)
@@ -230,6 +242,15 @@ def _aggregate_case(
         for entry, result in zip(ranks, measured):
             entry["tokens_per_step"] = _mean(result["tokens_per_step"])
         tokens["tokens_per_step"] = _mean([entry["tokens_per_step"] for entry in ranks])
+    extra: Dict[str, Any] = {}
+    # The time of the model fills of the slowest rank (cache_fill: prefill).
+    fills = [result["cache_fill_s"] for result in measured if "cache_fill_s" in result]
+    if fills:
+        extra["cache_fill_s"] = max(fills)
+    if samples > 1:
+        extra["input_sets"] = _input_set_spread(
+            case, rank_ids, measured, kinds, tokens_per_decode_step, module_layers, samples
+        )
     return {
         "phase": case.phase,
         "batch_size": case.batch_size,
@@ -237,8 +258,13 @@ def _aggregate_case(
         "kv_len": case.kv_len,
         # The requests' sampling params as the case sets them; none when it sets none.
         "sampling": dict(case.sampling),
+        "cache_fill": case.cache_fill,
+        "decode_inputs": case.decode_inputs,
+        "prompt_ids": case.prompt_ids,
         "num_tokens": case.num_tokens(tokens_per_decode_step),
-        "iterations": iterations,
+        "samples": samples,
+        # The timed forwards of each input set.
+        "iterations": timed // samples,
         **tokens,
         "forward_ms": forward,
         "probed_forward_ms": probed,
@@ -257,6 +283,61 @@ def _aggregate_case(
             for layer in sorted(layers)
         ],
         "ranks": ranks,
+        **extra,
+    }
+
+
+def _input_set(result: Mapping[str, Any], index: int, samples: int) -> Dict[str, Any]:
+    """Input set ``index`` of the ``samples`` sets of a rank's case result, as a result of one set."""
+
+    def part(values: Sequence[Any]) -> List[Any]:
+        size = len(values) // samples
+        return list(values[index * size : (index + 1) * size])
+
+    one = {
+        **result,
+        "samples": 1,
+        "forward_ms": part(result["forward_ms"]),
+        "probed_forward_ms": part(result["probed_forward_ms"]),
+        "segments": [{**segment, "ms": part(segment["ms"])} for segment in result["segments"]],
+    }
+    if result.get("tokens_per_step"):
+        one["tokens_per_step"] = part(result["tokens_per_step"])
+    return one
+
+
+def _input_set_spread(
+    case: BreakdownCase,
+    rank_ids: Sequence[int],
+    measured: Sequence[Mapping[str, Any]],
+    kinds: Mapping[int, str],
+    tokens_per_decode_step: int,
+    module_layers: Optional[Sequence[int]],
+    samples: int,
+) -> Dict[str, Any]:
+    """The summary metrics of each input set of a case, and their median, minimum and maximum.
+
+    Each set's breakdown comes from the iterations of that set on every rank.
+    """
+    per_set = [
+        summary_metrics(
+            _aggregate_case(
+                case,
+                rank_ids,
+                [_input_set(result, index, samples) for result in measured],
+                kinds,
+                tokens_per_decode_step,
+                module_layers,
+            )
+        )
+        for index in range(samples)
+    ]
+    names = list(per_set[0])
+    return {
+        "metrics": per_set,
+        "median": {name: float(np.median([m[name] for m in per_set])) for name in names},
+        "min": {name: min(m[name] for m in per_set) for name in names},
+        "max": {name: max(m[name] for m in per_set) for name in names},
     }
 
 
@@ -324,6 +405,10 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
             continue
         forward = case_result["forward_ms"]
         sampling = case_result.get("sampling")
+        samples = case_result.get("samples", 1)
+        fill = case_result.get("cache_fill", "random")
+        if "cache_fill_s" in case_result:
+            fill += f" ({case_result['cache_fill_s']:.1f} s of model fills)"
         lines.append(
             f"{name}: {case_result['phase']}, {case_result['batch_size']} requests x "
             f"{case_result['input_len']} new tokens on {case_result['kv_len']} cached, "
@@ -332,12 +417,32 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
                 if sampling
                 else "greedy"
             )
-            + f", {case_result['iterations']} iterations x {result['world_size']} ranks"
+            + f", cache fill {fill}, "
+            + (
+                "the model's decode tokens, "
+                if case_result.get("decode_inputs") == MODEL_INPUTS
+                else ""
+            )
+            + (f"{samples} input sets x " if samples > 1 else "")
+            + f"{case_result['iterations']} iterations x {result['world_size']} ranks"
         )
-        lines.append(f"  {'forward (unprobed)':<28}{forward:>10.3f} ms")
+        sets = case_result.get("input_sets")
+
+        def spread(metric: str) -> str:
+            """The range and the median of ``metric`` over the input sets, or nothing."""
+            if sets is None or metric not in sets["median"]:
+                return ""
+            return (
+                f"  sets {sets['min'][metric]:.3f}..{sets['max'][metric]:.3f}, "
+                f"median {sets['median'][metric]:.3f}"
+            )
+
+        if sets is not None:
+            lines.append(f"  times: the means over the {samples} input sets")
+        lines.append(f"  {'forward (unprobed)':<28}{forward:>10.3f} ms{spread('forward')}")
         lines.append(
             f"  {'forward (probed)':<28}{case_result['probed_forward_ms']:>10.3f} ms"
-            f"  (+{case_result['probe_overhead_ms']:.3f})"
+            f"  (+{case_result['probe_overhead_ms']:.3f}){spread('probed_forward')}"
         )
         if "tokens_per_step" in case_result:
             lines.append(
@@ -347,12 +452,19 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
         probed = case_result["probed_forward_ms"] or 1.0
         for segment, ms in case_result["model_segments_ms"].items():
             label = "other, not split" if segment == OTHER else segment
-            lines.append(f"  {label:<28}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+            metric = "" if segment == OTHER else _metric_name(segment)
+            lines.append(f"  {label:<28}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%{spread(metric)}")
         layers_ms = case_result["layers_ms"]
-        lines.append(f"  {'layers':<28}{layers_ms:>10.3f} ms {100 * layers_ms / probed:>6.1f}%")
+        lines.append(
+            f"  {'layers':<28}{layers_ms:>10.3f} ms {100 * layers_ms / probed:>6.1f}%"
+            f"{spread('layers')}"
+        )
         lines.append("  layers, by module: each kind's time split by its probed modules' shares")
         for segment, ms in case_result["modules_ms"].items():
-            lines.append(f"    {segment:<26}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%")
+            lines.append(
+                f"    {segment:<26}{ms:>10.3f} ms {100 * ms / probed:>6.1f}%"
+                f"{spread(_metric_name(f'layers_{segment}'))}"
+            )
         whole_ms = sum(
             summary["total_ms"]
             for summary in case_result["layer_kinds"].values()
@@ -372,7 +484,7 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
             )
             lines.append(
                 f"    {kind + ' x' + str(summary['layers']):<26}{summary['layer_ms']:>10.3f} ms "
-                f"{share:>6.1f}%{slowest}"
+                f"{share:>6.1f}%{slowest}{spread(_metric_name(kind))}"
             )
             if not summary["module_layers"]:
                 continue
@@ -383,5 +495,6 @@ def format_table(result: Mapping[str, Any], case: Optional[str] = None) -> str:
             for segment, ms in summary["segments_ms"].items():
                 lines.append(
                     f"      {segment:<24}{ms:>10.3f} ms {100 * ms / (probed_layer_ms or 1.0):>6.1f}%"
+                    f"{spread(_metric_name(f'{kind}_{segment}'))}"
                 )
     return "\n".join(lines)
