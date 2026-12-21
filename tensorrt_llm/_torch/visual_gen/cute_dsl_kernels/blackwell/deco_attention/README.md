@@ -215,7 +215,7 @@ basis rows the directions that hold most of the energy of Q and K, and appends r
 rounding residual of one operand, projected on the directions of its term, against the projection of the other
 operand. The QK is then one block-scaled product over 192 or 256 channels in NVFP4 and over 128, 160 or 192 channels
 in MXFP8. With `qk_smoothing=True` the preparation first safely centers K (mean bounded by the midrange toward zero)
-and equalizes the per-channel Row-L0.5 relative peaks of Q and K over a deterministic stratified 512-row draw with a
+and equalizes the per-channel token-normalized peaks of Q and K over a deterministic stratified 512-row draw with a
 factor clamped to [1/32, 32].
 
 The attention runs the online softmax over tiles of 128 keys. It forms P without an exponential instruction: a fused

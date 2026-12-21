@@ -356,7 +356,7 @@ def publish_diag_and_sum(st, acc, gq, k_sum, has_rows: cutlass.Constexpr):
 
 @cute.jit
 def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
-    """Compute safe K-centering and Row-L0.5 relative-peak smoothing factors over deterministic stratified 512-row
+    """Compute safe K-centering and token-normalized peak equalization factors over deterministic stratified 512-row
     draws of Q and K, publish (d_q, d_k, m_safe, m_safe * d_k) into FACT_*, and write (d, 1/d) BF16 bits to `record`
     when `write != 0`."""
     nv_q = SQ

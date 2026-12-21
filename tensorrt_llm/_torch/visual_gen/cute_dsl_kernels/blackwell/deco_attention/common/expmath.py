@@ -206,7 +206,7 @@ def safe_k_center(mu, hi, lo):
 
 
 def smoothing_factors(s_q, s_k, live):
-    """Return (d_bits, d_q, inv_bits, d_k) for one channel from its Row-L0.5 relative peaks `s_q` and `s_k`
+    """Return (d_bits, d_q, inv_bits, d_k) for one channel from its token-normalized peaks `s_q` and `s_k`
     (constants.py); d_q and d_k are the exact FP32 values of the rounded BF16 bits d_bits and inv_bits."""
     one = Float32(1.0)
     zero = Float32(0.0)

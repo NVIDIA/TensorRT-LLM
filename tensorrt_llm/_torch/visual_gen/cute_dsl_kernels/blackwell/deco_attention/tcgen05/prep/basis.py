@@ -256,7 +256,7 @@ def _smooth_ht512(
     hadamard: cute.Tensor,
     write_record: Int32,
 ):
-    """Compute safe K-centering and Row-L0.5 relative-peak smoothing factors for (batch, head) `bh`, publish
+    """Compute safe K-centering and token-normalized peak equalization factors for (batch, head) `bh`, publish
     (d_q, d_k, m_safe) into (sTau, sD, sE) for Gram centering/scaling, and write (d, 1/d, c = (m_safe / d) Hd) to
     `record` when `write_record != 0`. Uses dm (64 KB) to stream Q chunks and stages the two 256-row K chunks in
     zb (64 KB) and vh (64 KB) so the centered K rescan reads exclusively from shared memory."""
