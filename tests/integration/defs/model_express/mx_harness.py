@@ -708,8 +708,15 @@ def wait_for_donor(
     ready_file: Path,
     log_path: Path,
     timeout_s: int,
+    started_at: float | None = None,
 ) -> None:
-    deadline = time.monotonic() + timeout_s
+    """Wait until the donor publishes, and fail when it exits, logs a failure, or runs out of time.
+
+    `started_at` is the `time.monotonic()` value at the donor's start, so that
+    the time limit also counts the time before this call. Without it, the time
+    limit starts now.
+    """
+    deadline = (time.monotonic() if started_at is None else started_at) + timeout_s
     log_offset = 0
     failure_window = b""
     while not ready_file.exists():
@@ -732,10 +739,15 @@ def wait_for_donor(
 
 
 def stop_donor(process: subprocess.Popen[bytes] | RemoteWorker, stop_file: Path) -> int:
+    """Stop the donor through its stop file, kill it if it does not exit in time, and return its status.
+
+    The stop file comes before any check of the process, because the check of a
+    remote worker can fail while the donor still runs.
+    """
+    stop_file.write_text("stop\n", encoding="utf-8")
     returncode = process.poll()
     if returncode is not None:
         return returncode
-    stop_file.write_text("stop\n", encoding="utf-8")
     try:
         return process.wait(timeout=120)
     except subprocess.TimeoutExpired:
@@ -748,10 +760,14 @@ def stop_donor(process: subprocess.Popen[bytes] | RemoteWorker, stop_file: Path)
 
 @dataclass
 class DonorHandle:
-    """The running donor process; `returncode` is filled in when the session ends."""
+    """The running donor process; `returncode` is filled in when the session ends.
+
+    `started_at` is the `time.monotonic()` value at the donor's start.
+    """
 
     process: subprocess.Popen[bytes] | RemoteWorker
     returncode: int | None = None
+    started_at: float = field(default_factory=time.monotonic)
 
 
 @contextmanager
@@ -909,7 +925,8 @@ class RemoteWorker:
     """A worker that the `mx_peer_agent.py` of the peer node runs.
 
     It has the `subprocess.Popen` calls that the donor helpers use: `poll`,
-    `wait`, `kill` and `returncode`. A lost agent fails the test.
+    `wait`, `kill` and `returncode`. A lost agent fails the test, after a
+    request to stop the worker that the agent carries out if it recovers.
     """
 
     def __init__(
@@ -941,7 +958,12 @@ class RemoteWorker:
             return self.returncode
         exit_path = self._status_path("exit")
         if not exit_path.is_file():
-            self._heartbeat.check()
+            try:
+                self._heartbeat.check()
+            except pytest.fail.Exception:
+                # The agent can recover, so the worker's end is requested before the test fails.
+                self._request_kill()
+                raise
             return None
         status = json.loads(exit_path.read_text(encoding="utf-8"))
         if status["error"] is not None:
@@ -960,9 +982,16 @@ class RemoteWorker:
             time.sleep(0.5)
         return returncode
 
+    def _request_kill(self) -> None:
+        """Ask the agent to stop the worker's session, or to cancel a request that it has not started."""
+        try:
+            write_atomic(self._status_path("kill"), "kill\n")
+        except OSError as error:
+            print(f"MX E2E could not request the end of {self.request_id}: {error}")
+
     def kill(self) -> None:
         """Stop every process of the worker's session, and wait until the agent reports it."""
-        write_atomic(self._status_path("kill"), "kill\n")
+        self._request_kill()
         try:
             self.wait(timeout=PEER_KILL_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -986,8 +1015,9 @@ def remote_donor(
 
     Unlike `donor_session`, this does not wait for the donor to publish, so
     other work, such as the HF baseline, can run while the donor loads. Call
-    `wait_for_donor` before the receiver starts. `environment` holds the
-    variables of `worker_environment_overrides`.
+    `wait_for_donor` with the handle's `started_at` before the receiver starts,
+    so that the donor's time limit counts from its start. `environment` holds
+    the variables of `worker_environment_overrides`.
     """
     process = RemoteWorker(agent, request_name, args, environment, log_path)
     handle = DonorHandle(process)

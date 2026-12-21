@@ -20,7 +20,9 @@ writes a launch request into the spool. The agent starts the worker that it
 was given at startup with the arguments of the request, and it reports the
 exit status of the worker through files. A request cannot change the program,
 and it can set only the environment variables that `ENVIRONMENT_KEY_PATTERN`
-admits.
+admits. The agent runs one worker at a time: a request waits until the running
+worker has ended, so a worker that a failed row leaves behind cannot share the
+GPUs or ports of the next row's worker.
 
 Spool layout:
 
@@ -30,8 +32,9 @@ Spool layout:
   The log path must be in the spool.
 - `status/<id>.started`: the pid of the worker.
 - `status/<id>.exit`: `{"returncode": <int>, "error": <str or null>}`, written when the worker
-  ends or the agent rejects the request.
-- `status/<id>.kill`: written by pytest to stop the worker and every process of its session.
+  ends or the agent rejects or cancels the request.
+- `status/<id>.kill`: written by pytest to stop the worker and every process of its session, or
+  to cancel the request before the worker starts.
 - `shutdown`: written by the job to stop every worker and the agent.
 - `agent.exit`: written when the agent stops.
 
@@ -63,6 +66,8 @@ ENVIRONMENT_KEY_PATTERN = re.compile(
 )
 # The exit status in `status/<id>.exit` of a request that the agent did not start.
 REJECTED_EXIT_CODE = 127
+# The exit status in `status/<id>.exit` of a request whose kill request came before its start.
+CANCELLED_EXIT_CODE = 125
 HEARTBEAT_INTERVAL_S = 5.0
 POLL_INTERVAL_S = 0.5
 # Time between SIGTERM and SIGKILL when a worker is stopped.
@@ -137,6 +142,14 @@ def signal_session(session_id: int, signal_number: int) -> None:
             pass
 
 
+def _modification_time(path: Path) -> float:
+    """Order requests by the time that pytest wrote them; a removed file sorts first."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 @dataclass
 class RunningWorker:
     """A worker that the agent started, and the state of a requested stop."""
@@ -202,10 +215,18 @@ class PeerAgent:
         self.next_heartbeat = now + HEARTBEAT_INTERVAL_S
 
     def start_new_requests(self) -> None:
-        for request_path in sorted(self.requests.glob("*.json")):
+        for request_path in sorted(self.requests.glob("*.json"), key=_modification_time):
             request_id = request_path.stem
             if request_id in self.seen:
                 continue
+            if (self.status / f"{request_id}.kill").exists():
+                self.seen.add(request_id)
+                self.finish(request_id, CANCELLED_EXIT_CODE, None)
+                print(f"mx_peer_agent: cancelled {request_id} before its start", flush=True)
+                continue
+            if self.running:
+                # One worker at a time: the next request waits for the running worker's end.
+                return
             self.seen.add(request_id)
             try:
                 args, environment, log_path = self.parse_request(request_path)

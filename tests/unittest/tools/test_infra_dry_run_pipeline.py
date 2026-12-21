@@ -263,6 +263,23 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         two_node = sbatch[two_node_start : sbatch.index("def scriptContent", two_node_start)]
         self.assertIn('export MX_E2E_PEER_DIR="${jobWorkspace}/mx_peer_spool"', two_node)
         self.assertIn('mx_peer_start ${srunArgs.join(" ")} ${scriptMxPeerPathNode}', two_node)
+        # The emitted script runs the services, then the peer step, then pytest. The peer
+        # launch follows the services launch, and the script runs both before the test step.
+        services_launch = sbatch.index('mxServicesLaunch = """')
+        launch_order = [
+            services_launch,
+            sbatch.index("mx_services_start", services_launch),
+            sbatch.index('mxServicesLaunch += """', services_launch),
+            sbatch.index("mx_peer_start ${srunArgs", services_launch),
+            sbatch.index('def scriptContent = """', services_launch),
+        ]
+        self.assertEqual(launch_order, sorted(launch_order))
+        script_start = launch_order[-1]
+        script = sbatch[script_start : sbatch.index('""".replaceAll', script_start)]
+        self.assertLess(
+            script.index("${mxServicesLaunch}"),
+            script.index('srun --kill-on-bad-exit=1 ${testStepArgs.join(" ")}'),
+        )
         self.assertIn(
             'testStepArgs = ["--nodes=1", "--ntasks=1", "--nodelist=\\${SLURMD_NODENAME}"]',
             two_node,

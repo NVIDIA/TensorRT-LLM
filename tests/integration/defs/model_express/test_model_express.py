@@ -581,7 +581,14 @@ def _run_donor_receiver(
                 run_worker(
                     baseline_command, baseline_environment, layout.log("baseline"), timeout_s
                 )
-                wait_for_donor(donor.process, layout.donor_ready, layout.log("donor"), timeout_s)
+                # The donor's time limit counts from its start, not from the baseline's end.
+                wait_for_donor(
+                    donor.process,
+                    layout.donor_ready,
+                    layout.log("donor"),
+                    timeout_s,
+                    started_at=donor.started_at,
+                )
             run_worker(
                 worker_command(
                     role="receiver",

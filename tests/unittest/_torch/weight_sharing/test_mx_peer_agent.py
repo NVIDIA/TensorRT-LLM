@@ -18,7 +18,9 @@ A cross-node MX row runs its donor through the `mx_peer_agent.py` of the peer
 node. These tests run a real agent process on this node with a stub worker
 and check the spool protocol from the harness side: a worker's exit status
 and log, a stop request, the requests that the agent rejects, the end of the
-agent, a lost heartbeat, and the remote donor's ready/stop sequence.
+agent, a lost heartbeat, and the remote donor's ready/stop sequence. They also
+check that the agent runs one worker at a time, and that a donor gets its stop
+and kill requests even when its agent stops reporting.
 """
 
 from __future__ import annotations
@@ -42,8 +44,10 @@ from defs.model_express.mx_harness import (  # noqa: E402
     RemoteWorker,
     connect_peer_agent,
     remote_donor,
+    stop_donor,
     wait_for_donor,
 )
+from defs.trt_test_alternative import cleanup_process_tree  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -91,7 +95,9 @@ def agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[PeerAgent
         try:
             process.wait(timeout=60)
         except subprocess.TimeoutExpired:
-            process.kill()
+            # The workers run in their own sessions, so they outlive a killed agent unless
+            # the cleanup also kills the agent's process tree.
+            cleanup_process_tree(process)
             process.wait()
 
 
@@ -235,3 +241,78 @@ def test_peer_without_enough_gpus_fails_when_required(
 
     with pytest.raises(pytest.fail.Exception, match="requires 4 GPUs on the peer node"):
         connect_peer_agent(required_gpus=4)
+
+
+def _wait_for(path: Path, timeout_s: float = 60) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} did not appear"
+        time.sleep(0.1)
+
+
+def test_agent_starts_a_request_only_after_the_running_worker_ends(agent: PeerAgentInfo) -> None:
+    first = RemoteWorker(agent, "first", ["sleep"], {}, agent.new_run_dir("first") / "w.log")
+    _wait_for(_status(agent, first, "started"))
+    second = RemoteWorker(agent, "second", ["exit", "0"], {}, agent.new_run_dir("second") / "w.log")
+
+    # The agent polls every half second, so three seconds give it several chances to start it.
+    time.sleep(3)
+    assert not _status(agent, second, "started").exists()
+    first.kill()
+
+    assert second.wait(timeout=60) == 0
+
+
+def test_kill_request_cancels_a_request_before_its_start(agent: PeerAgentInfo) -> None:
+    first = RemoteWorker(agent, "first", ["sleep"], {}, agent.new_run_dir("first") / "w.log")
+    _wait_for(_status(agent, first, "started"))
+    pending = RemoteWorker(agent, "pending", ["exit", "0"], {}, agent.new_run_dir("pend") / "w.log")
+
+    pending.kill()
+
+    # The agent cancels the request while the first worker still runs.
+    assert pending.returncode == mx_peer_agent.CANCELLED_EXIT_CODE
+    assert not _status(agent, pending, "started").exists()
+    assert first.poll() is None
+    first.kill()
+
+
+def test_stop_donor_requests_the_stop_and_the_kill_of_a_donor_whose_agent_is_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost agent fails the test, after the stop file and a kill request for the live donor."""
+    spool = tmp_path / "spool"
+    (spool / "requests").mkdir(parents=True)
+    (spool / "status").mkdir()
+    # The agent started the donor and then stopped reporting: its heartbeat stays the same.
+    (spool / "agent.heartbeat").write_text("7\n", encoding="utf-8")
+    agent = PeerAgentInfo(spool=spool, host="peer", gpu_ids=("0",))
+    monkeypatch.setattr(mx_harness, "PEER_HEARTBEAT_STALE_S", 0.2)
+    donor = RemoteWorker(agent, "donor", ["sleep"], {}, spool / "donor.log")
+    (spool / "status" / f"{donor.request_id}.started").write_text("123\n", encoding="utf-8")
+    stop_file = spool / "donor.stop"
+
+    with pytest.raises(pytest.fail.Exception, match="sent no heartbeat"):
+        stop_donor(donor, stop_file)
+
+    assert stop_file.is_file()
+    assert (spool / "status" / f"{donor.request_id}.kill").is_file()
+
+
+def test_donor_time_limit_counts_from_the_donor_start(tmp_path: Path) -> None:
+    """A donor that started before the wait has only the rest of its time limit."""
+
+    class _RunningDonor:
+        def poll(self) -> None:
+            return None
+
+    started = time.monotonic()
+    with pytest.raises(pytest.fail.Exception, match="did not become ready within 5s"):
+        wait_for_donor(
+            _RunningDonor(),
+            tmp_path / "donor.ready",
+            tmp_path / "donor.log",
+            timeout_s=5,
+            started_at=started - 10,
+        )
+    assert time.monotonic() - started < 3

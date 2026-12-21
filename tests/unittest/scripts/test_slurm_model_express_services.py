@@ -56,6 +56,16 @@ while args and args[0].startswith("--"):
 if args[0].endswith("peer.sh"):
     with open(os.environ["FAKE_SERVICE_LOG"], "a") as log:
         log.write(f"peer 0 {os.getpid()}\\n")
+    netrc = os.environ.get("ARTIFACTORY_NETRC") or None
+    with open(os.environ["FAKE_PEER_NETRC_LOG"], "w") as log:
+        json.dump(
+            {
+                "path": netrc,
+                "content": open(netrc).read() if netrc else None,
+                "mode": os.stat(netrc).st_mode & 0o777 if netrc else None,
+            },
+            log,
+        )
     shutdown = os.path.join(os.environ["MX_E2E_PEER_DIR"], "shutdown")
     while os.environ.get("FAKE_PEER_IGNORES_SHUTDOWN") or not os.path.exists(shutdown):
         time.sleep(0.1)
@@ -177,6 +187,7 @@ def launch(tmp_path: Path):
             "MX_READY_SETTLE_SECONDS": "0.5",
             "FAKE_SERVICE_LOG": str(tmp_path / "services.log"),
             "FAKE_SRUN_ARGV_LOG": str(tmp_path / "srun-argv.log"),
+            "FAKE_PEER_NETRC_LOG": str(tmp_path / "peer-netrc.json"),
             **environment,
         }
         env.pop("BASH_ENV", None)
@@ -329,6 +340,7 @@ def _two_node_environment(tmp_path: Path, **environment: str) -> dict[str, str]:
         "MX_SERVER_BIND": "0.0.0.0",
         "MX_E2E_PEER_DIR": str(tmp_path / "workspace" / "mx_peer_spool"),
         "PEER_SCRIPT": str(tmp_path / "slurm_model_express_peer.sh"),
+        "ARTIFACTORY_NETRC": "",
         **environment,
     }
 
@@ -410,3 +422,24 @@ def test_peer_start_without_another_node_fails_the_job(launch, tmp_path: Path) -
     assert "no node besides nodea" in result.stdout + result.stderr
     for name, _, pid in _started_services(tmp_path):
         assert not _is_running(pid), f"the {name} step outlived the job"
+
+
+def test_peer_step_downloads_with_its_own_copy_of_the_netrc(launch, tmp_path: Path) -> None:
+    """Each step deletes the netrc that it used after its download, so the peer step gets a copy."""
+    netrc = tmp_path / "workspace" / "artifactory.netrc"
+    netrc.parent.mkdir(parents=True, exist_ok=True)
+    netrc.write_text("machine artifactory login user password secret\n", encoding="utf-8")
+    netrc.chmod(0o600)
+
+    result = launch(
+        _TWO_NODE_LAUNCH, **_two_node_environment(tmp_path, ARTIFACTORY_NETRC=str(netrc))
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    peer_netrc = json.loads((tmp_path / "peer-netrc.json").read_text())
+    assert peer_netrc["path"] != str(netrc)
+    assert peer_netrc["content"] == netrc.read_text(encoding="utf-8")
+    assert peer_netrc["mode"] == 0o600
+    # The test step keeps the job's netrc, and the peer step's copy ends with the job.
+    assert netrc.is_file()
+    assert not Path(peer_netrc["path"]).exists()

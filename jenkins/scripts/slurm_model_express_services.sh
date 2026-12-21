@@ -59,6 +59,7 @@
 mxRedisPid=""
 mxServerPid=""
 mxPeerPid=""
+mxPeerNetrc=""
 mxPortLockDir="${MX_PORT_LOCK_DIR:-/tmp/trtllm-model-express-$(id -u)}"
 
 # A connection to the port succeeds only while something listens on it.
@@ -361,9 +362,14 @@ mx_services_start() {
 # mx_services_start and MX_E2E_PEER_DIR. Call it after mx_services_start, whose EXIT trap stops
 # the step with mx_peer_stop. When the step ends, `peer_step.exit` in the spool holds its exit
 # status, so that pytest stops waiting for an agent that cannot start.
+#
+# The peer step and the test step both download the package. slurm_install.sh deletes the netrc
+# of a one-node step after its download. So the peer step gets its own copy of the netrc, which
+# this function makes before the test step starts.
 mx_peer_start() {
     local logDir="$jobWorkspace/model_express_services"
     local peerNode
+    local peerEnv=()
     : "${MX_E2E_PEER_DIR:?MX_E2E_PEER_DIR is required}"
     peerNode=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | { grep -vxF "$SLURMD_NODENAME" || true; } | head -n 1)
     if [ -z "$peerNode" ]; then
@@ -372,9 +378,15 @@ mx_peer_start() {
     fi
     mkdir -p "$logDir" "$MX_E2E_PEER_DIR"
     rm -f "$logDir/peer_srun.pid"
+    if [ -n "${ARTIFACTORY_NETRC:-}" ] && [ -f "$ARTIFACTORY_NETRC" ]; then
+        mxPeerNetrc="$ARTIFACTORY_NETRC.peer"
+        (umask 077 && cp "$ARTIFACTORY_NETRC" "$mxPeerNetrc") || return 1
+        peerEnv=(ARTIFACTORY_NETRC="$mxPeerNetrc")
+    fi
     echo "Starting the ModelExpress peer agent on $peerNode, spool $MX_E2E_PEER_DIR"
     (
-        env -u BASH_ENV srun --nodes=1 --ntasks=1 --nodelist="$peerNode" "$@" \
+        env -u BASH_ENV ${peerEnv[@]+"${peerEnv[@]}"} \
+            srun --nodes=1 --ntasks=1 --nodelist="$peerNode" "$@" \
             > "$logDir/peer.log" 2>&1 &
         echo $! > "$logDir/peer_srun.pid"
         status=0
@@ -386,7 +398,8 @@ mx_peer_start() {
 
 # Stops the peer step: the agent stops its workers and exits once the spool's shutdown file
 # appears. A step that still runs after MX_PEER_STOP_TIMEOUT seconds gets SIGTERM, which srun
-# sends on to the agent, and SIGKILL after MX_STOP_TIMEOUT more seconds.
+# sends on to the agent, and SIGKILL after MX_STOP_TIMEOUT more seconds. The peer step's netrc
+# copy goes too, if the step ended before its download deleted it.
 mx_peer_stop() {
     local deadline srunPid
     if [ -z "$mxPeerPid" ]; then
@@ -409,4 +422,7 @@ mx_peer_stop() {
     fi
     wait "$mxPeerPid" 2> /dev/null || true
     mxPeerPid=""
+    if [ -n "$mxPeerNetrc" ]; then
+        rm -f "$mxPeerNetrc"
+    fi
 }
