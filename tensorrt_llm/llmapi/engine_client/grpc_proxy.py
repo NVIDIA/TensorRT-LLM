@@ -2901,6 +2901,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                 field="prompt_embeds",
             )
+        if request.attention_block_prefix_len is not None:
+            raise EngineValidationError(
+                "attention_block_prefix_len is not supported on this engine gRPC client",
+                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                field="attention_block_prefix_len",
+            )
 
         prompt_ids = apply_prompt_truncation(request.prompt_token_ids, request.sampling_params)
         enc_ids = (

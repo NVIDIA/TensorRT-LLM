@@ -45,7 +45,9 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
+from ..attention.backends.flashinfer import FlashInferAttention
 from ..attention.backends.interface import PredefinedAttentionMask
+from ..attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from ..autotuner import AutoTuner
 from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
                            MoEAllReduceParams, allgather)
@@ -2086,6 +2088,104 @@ ALL_DECODER_LAYER_TYPES = {
 }
 
 
+def get_qwen3_next_full_attention_mask_mode(pretrained_config: Any) -> str:
+    """Return the configured full-attention mask mode from ``modeling_overrides``."""
+    if pretrained_config is None:
+        return "causal"
+    text_cfg = getattr(pretrained_config, "text_config", None)
+    overrides = (getattr(text_cfg, "modeling_overrides", None)
+                 if text_cfg is not None else None)
+    if not isinstance(overrides, dict):
+        overrides = getattr(pretrained_config, "modeling_overrides", None)
+    if not isinstance(overrides, dict):
+        return "causal"
+    attn = overrides.get("attention")
+    if not isinstance(attn, dict):
+        return "causal"
+    linear_mode = attn.get("linear_attention", "causal")
+    if linear_mode != "causal":
+        raise ValueError(
+            f"Unsupported modeling_overrides.attention.linear_attention={linear_mode!r}; "
+            "only 'causal' is supported.")
+    full_mode = attn.get("full_attention", "causal")
+    if full_mode not in ("causal", "block_bidirectional"):
+        raise ValueError(
+            f"Unsupported modeling_overrides.attention.full_attention={full_mode!r}; "
+            "expected 'causal' or 'block_bidirectional'.")
+    return full_mode
+
+
+_resolve_full_attention_mask_mode = get_qwen3_next_full_attention_mask_mode
+
+
+def build_block_bidirectional_variable_window(
+    context_lens: Sequence[int],
+    cached_token_lens: Sequence[int],
+    block_prefix_lens: Optional[Sequence[Optional[int]]],
+    device: torch.device,
+    *,
+    orig_prompt_lens: Optional[Sequence[Optional[int]]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build packed inclusive [start, end] KV bounds for two-block bidirectional full attention.
+
+    For each context sequence with original prompt length ``L0`` (defaulting to
+    ``cached_len + ctx_len`` when omitted) and prefix block length ``P``:
+    - tokens at absolute position ``pos < min(P, L0)`` attend over ``[0, min(P, L0) - 1]``;
+    - tokens at ``min(P, L0) <= pos < L0`` (or all ``pos < L0`` when ``P`` is ``None``)
+      attend over ``[0, L0 - 1]``;
+    - tokens at ``pos >= L0`` (replayed generated tokens after recompute, or trailing
+      speculative verification rows marked with ``L0 = 0``) attend causally over ``[0, pos]``.
+    """
+    total_tokens = sum(context_lens)
+    starts = torch.zeros(total_tokens, dtype=torch.int32, device=device)
+    ends = torch.empty(total_tokens, dtype=torch.int32, device=device)
+    prefix_iter: Sequence[Optional[int]] = (
+        block_prefix_lens if block_prefix_lens is not None else [None] *
+        len(context_lens))
+    orig_iter: Sequence[Optional[int]] = (orig_prompt_lens if orig_prompt_lens
+                                          is not None else [None] *
+                                          len(context_lens))
+    offset = 0
+    for ctx_len, cached_len, block_prefix_len, orig_len in zip(
+            context_lens, cached_token_lens, prefix_iter, orig_iter,
+            strict=True):
+        if ctx_len <= 0:
+            continue
+        total_len = cached_len + ctx_len
+        bidir_end = total_len if orig_len is None else max(
+            0, min(orig_len, total_len))
+        # Clamp split point P into [0, bidir_end].
+        eff_prefix = (min(block_prefix_len, bidir_end)
+                      if block_prefix_len is not None and block_prefix_len > 0
+                      else 0)
+        cursor = offset
+        pos = cached_len
+        # Segment 1: Block 0 [pos, eff_prefix) -> end = eff_prefix - 1.
+        if pos < eff_prefix:
+            seg = min(eff_prefix, total_len) - pos
+            ends[cursor:cursor + seg].fill_(eff_prefix - 1)
+            cursor += seg
+            pos += seg
+        # Segment 2: Block 1 (or single bidirectional prompt when P is None)
+        # [pos, bidir_end) -> end = bidir_end - 1.
+        if pos < bidir_end:
+            seg = min(bidir_end, total_len) - pos
+            ends[cursor:cursor + seg].fill_(bidir_end - 1)
+            cursor += seg
+            pos += seg
+        # Segment 3: Causal tail [pos, total_len) (recomputed generated tokens or
+        # trailing speculative verification rows with orig_len=0) -> end = pos.
+        if pos < total_len:
+            seg = total_len - pos
+            ends[cursor:cursor + seg] = torch.arange(pos,
+                                                     total_len,
+                                                     dtype=torch.int32,
+                                                     device=device)
+            cursor += seg
+        offset += ctx_len
+    return starts, ends
+
+
 class Qwen3NextModel(DecoderModel):
 
     # TP decode kernels: the Lamport FC2 buffer its MoE layers share.
@@ -2152,6 +2252,19 @@ class Qwen3NextModel(DecoderModel):
             for layer_idx in range(pretrained_config.num_hidden_layers)
         ])
         self.num_hidden_layers = pretrained_config.num_hidden_layers
+        self._full_attention_mask_mode = get_qwen3_next_full_attention_mask_mode(
+            pretrained_config)
+        if self._full_attention_mask_mode == "block_bidirectional":
+            for layer in self.layers[:self.num_hidden_layers]:
+                if isinstance(layer, Qwen3NextFullAttentionDecoderLayer):
+                    backend = layer.self_attn.attn
+                    if not isinstance(backend,
+                                      (FlashInferAttention, TrtllmAttention)):
+                        raise ValueError(
+                            "block_bidirectional full attention is not supported with "
+                            f"attention backend {type(backend).__name__} "
+                            f"(attn_backend={model_config.attn_backend!r}); "
+                            "use attn_backend='FLASHINFER' or 'TRTLLM'.")
         if _uses_tp_decode_kernels(model_config):
             # Dense (GatedMLP) models have no routed experts to prefetch.
             if any(
@@ -2290,8 +2403,44 @@ class Qwen3NextModel(DecoderModel):
                 if dispatcher is not None:
                     dispatcher.limit_rows(projection, min_rows - 1)
 
+    @property
+    def is_block_bidirectional_attention(self) -> bool:
+        return self._full_attention_mask_mode == "block_bidirectional"
+
+    @property
+    def supports_prefill_cuda_graph(self) -> bool:
+        return not self.is_block_bidirectional_attention
+
     def post_load_weights(self) -> None:
         self.cache_derived_state()
+
+    def _supports_variable_window_attention(
+            self, attn_metadata: AttentionMetadata) -> bool:
+        full_layer = next(
+            (layer for layer in self.layers[:self.num_hidden_layers]
+             if isinstance(layer, Qwen3NextFullAttentionDecoderLayer)),
+            None,
+        )
+        if full_layer is None:
+            return False
+        attention = full_layer.self_attn
+        backend = attention.attn
+        if isinstance(backend, TrtllmAttention):
+            if not isinstance(attn_metadata, TrtllmAttentionMetadata):
+                return False
+            dtype = self.model_config.pretrained_config.torch_dtype
+            output_dtype = dtype
+            if attention._use_quantize_output():
+                use_nvfp4_output = backend.use_nvfp4_output(
+                    attn_metadata, PredefinedAttentionMask.CAUSAL)
+                output_dtype = backend.get_quantize_output_dtype(
+                    use_nvfp4_output) or output_dtype
+            return backend._is_variable_window_kernel_available(
+                dtype=dtype,
+                output_dtype=output_dtype,
+                metadata=attn_metadata,
+            )
+        return bool(backend.supports_variable_window(attn_metadata))
 
     def forward(
         self,
@@ -2301,6 +2450,9 @@ class Qwen3NextModel(DecoderModel):
         inputs_embeds: Optional[torch.FloatTensor] = None,
         spec_metadata: Optional[SpecMetadata] = None,
         lora_params: Optional[dict] = None,
+        attention_block_prefix_lens: Optional[Sequence[Optional[int]]] = None,
+        attention_block_orig_prompt_lens: Optional[Sequence[
+            Optional[int]]] = None,
         **kwargs,
     ) -> torch.Tensor:
         if (input_ids is None) ^ (inputs_embeds is not None):
@@ -2313,9 +2465,65 @@ class Qwen3NextModel(DecoderModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        variable_window_token_starts: Optional[torch.Tensor] = None
+        variable_window_token_ends: Optional[torch.Tensor] = None
+        num_chunked_ctx = int(
+            getattr(attn_metadata, "num_chunked_ctx_requests", 0) or 0)
+        num_real_ctx = attn_metadata.num_contexts - num_chunked_ctx
+        if (self._full_attention_mask_mode == "block_bidirectional"
+                and num_real_ctx > 0):
+            if attn_metadata.is_cuda_graph or not self._supports_variable_window_attention(
+                    attn_metadata):
+                raise RuntimeError(
+                    "block_bidirectional full attention requires attn_backend='FLASHINFER' "
+                    "or a TRTLLM backend with variable-window FMHA support.")
+            num_contexts = attn_metadata.num_contexts
+            context_lens = attn_metadata.context_lens.tolist()
+            if (attn_metadata.kv_cache_params is not None
+                    and attn_metadata.kv_cache_params.num_cached_tokens_per_seq
+                    is not None):
+                cached_token_lens = (attn_metadata.kv_cache_params.
+                                     num_cached_tokens_per_seq[:num_contexts])
+            else:
+                cached_token_lens = [0] * num_contexts
+            # Align optional per-context prefix and original-prompt lengths with
+            # all attention context rows; trailing extend/verification rows stay causal (L0=0).
+            aligned_prefix_lens: Optional[List[Optional[int]]] = None
+            if attention_block_prefix_lens is not None:
+                aligned_prefix_lens = list(attention_block_prefix_lens)
+                if len(aligned_prefix_lens
+                       ) == num_real_ctx and num_chunked_ctx > 0:
+                    aligned_prefix_lens.extend([None] * num_chunked_ctx)
+            aligned_orig_lens: Optional[List[Optional[int]]] = None
+            if attention_block_orig_prompt_lens is not None:
+                aligned_orig_lens = list(attention_block_orig_prompt_lens)
+                if len(aligned_orig_lens
+                       ) == num_real_ctx and num_chunked_ctx > 0:
+                    aligned_orig_lens.extend([0] * num_chunked_ctx)
+            elif num_chunked_ctx > 0:
+                aligned_orig_lens = ([None] * num_real_ctx) + ([0] *
+                                                               num_chunked_ctx)
+            (
+                variable_window_token_starts,
+                variable_window_token_ends,
+            ) = build_block_bidirectional_variable_window(
+                context_lens=context_lens,
+                cached_token_lens=cached_token_lens,
+                block_prefix_lens=aligned_prefix_lens,
+                orig_prompt_lens=aligned_orig_lens,
+                device=inputs_embeds.device,
+            )
+
         hidden_states = inputs_embeds
         residual = None
         for decoder_layer in self.layers[:self.num_hidden_layers]:
+            layer_kwargs: Dict[str, Any] = {}
+            if (variable_window_token_starts is not None and isinstance(
+                    decoder_layer, Qwen3NextFullAttentionDecoderLayer)):
+                layer_kwargs["variable_window_token_starts"] = (
+                    variable_window_token_starts)
+                layer_kwargs["variable_window_token_ends"] = (
+                    variable_window_token_ends)
             hidden_states, residual = decoder_layer(
                 position_ids=position_ids,
                 hidden_states=hidden_states,
@@ -2323,7 +2531,9 @@ class Qwen3NextModel(DecoderModel):
                 residual=residual,
                 spec_metadata=spec_metadata,
                 mamba_metadata=mamba_metadata,
-                lora_params=lora_params)
+                lora_params=lora_params,
+                **layer_kwargs,
+            )
         self.after_decoder_layers()
         return hidden_states
 
@@ -2454,6 +2664,17 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
                                                | None = None) -> Literal["V2"]:
         """Prefer KV cache manager V2 for the hybrid state layout."""
         return "V2"
+
+    @classmethod
+    def requires_kv_cache_manager_v2(cls,
+                                     pretrained_config: Any = None) -> bool:
+        """Require V2 KV cache manager/scheduler for block-bidirectional checkpoints."""
+        return get_qwen3_next_full_attention_mask_mode(
+            pretrained_config) == "block_bidirectional"
+
+    @property
+    def is_block_bidirectional_attention(self) -> bool:
+        return self.model._full_attention_mask_mode == "block_bidirectional"
 
     @classmethod
     def get_preferred_transceiver_runtime(cls,

@@ -368,6 +368,10 @@ class HostLists:
     prompt_embeds_src_rows: list[tuple[PromptEmbeds, int, int]] = field(default_factory=list)
     # Per context chunk with step-0 draft rows.
     prompt_embeds_draft_chunks: list[DraftChunkRows] = field(default_factory=list)
+    # Per context request: optional prefix block length P and immutable original
+    # prompt length L0 for two-block bidirectional full-attention models.
+    attention_block_prefix_lens: list[int | None] = field(default_factory=list)
+    attention_block_orig_prompt_lens: list[int | None] = field(default_factory=list)
     # (start_idx, end_idx, (3,1,L) mrope_pos_ids) per multimodal request
     mrope_position_ids: list[tuple[int, int, torch.Tensor]] = field(default_factory=list)
     mrope_delta_write_seq_slots: list[int] = field(default_factory=list)
@@ -1867,6 +1871,11 @@ class DecoderInputPreparer:
                 self._pack_context_prompt_embeds(
                     host, request, begin_compute, len(prompt_tokens), context_start_idx
                 )
+            host.lists.attention_block_prefix_lens.append(request.py_attention_block_prefix_len)
+            orig_len = getattr(request, "orig_prompt_len", None)
+            host.lists.attention_block_orig_prompt_lens.append(
+                int(orig_len) if orig_len is not None else None
+            )
 
             gather_ids.append(len(input_ids) - 1)
             sequence_lengths.append(len(prompt_tokens))
@@ -3490,6 +3499,17 @@ class DecoderInputPreparer:
         attn_metadata.locality_domain_num_ctx_tokens = per_locality_domain_ctx_tokens
         attn_metadata.locality_domain_num_gen_tokens = per_locality_domain_gen_tokens
 
+    def _is_block_bidirectional_model(self) -> bool:
+        raw_model = getattr(self, "model", None)
+        if raw_model is None:
+            return False
+        outer_model = getattr(raw_model, "_orig_mod", raw_model)
+        top_model = get_top_level_model(raw_model)
+        return bool(
+            getattr(outer_model, "is_block_bidirectional_attention", False)
+            or getattr(top_model, "is_block_bidirectional_attention", False)
+        )
+
     def _pad_inputs(
         self,
         host: HostInputs,
@@ -3573,10 +3593,12 @@ class DecoderInputPreparer:
                 host.lists.mrope_delta_read_seq_slots
                 and not isinstance(self.model, DecoderModelForCausalLM)
             )
+            is_block_bidir_model = self._is_block_bidirectional_model()
             breakable_eligible = (
                 replay_plan is None
                 and (not needs_fresh_inputs or breakable_runner.stages_inputs)
                 and not host.lists.prompt_embeds_src_rows
+                and not is_block_bidir_model
                 and (
                     not host.remote_tail_modes
                     or (supports_mixed_breakable and host.remote_tail_modes == {"destination"})
@@ -3593,6 +3615,9 @@ class DecoderInputPreparer:
                     "compact decoder replay rows; using eager forward."
                 )
         unpadded_all_rank_num_tokens = attn_all_rank_num_tokens
+        # Keep the model-level gate rank-invariant across attention-DP ranks so
+        # prefill-only and decode-only ranks never diverge on collective order.
+        is_block_bidir_model = self._is_block_bidirectional_model()
         virtual_num_tokens = self.pad_tokens(
             attn_metadata,
             total_num_tokens,
@@ -3601,6 +3626,7 @@ class DecoderInputPreparer:
             # Prefill graphs replay the embedding lookup from input ids. The
             # drafter runs outside them, so draft rows alone keep them.
             allow_prefill_cuda_graph=not host.lists.prompt_embeds_src_rows
+            and not is_block_bidir_model
             and (
                 breakable_prefill
                 or (
@@ -3725,6 +3751,13 @@ class DecoderInputPreparer:
                 set_spec_metadata_all_rank_num_tokens(spec_metadata, *host.spec_all_rank_counts)
 
         self._attach_prompt_embeds(host, inputs, spec_metadata)
+
+        is_block_bidir_model = self._is_block_bidirectional_model()
+        has_block_prefix = any(p is not None for p in host.lists.attention_block_prefix_lens)
+        if has_block_prefix:
+            inputs["attention_block_prefix_lens"] = host.lists.attention_block_prefix_lens
+        if host.num_ctx_requests > 0 and (has_block_prefix or is_block_bidir_model):
+            inputs["attention_block_orig_prompt_lens"] = host.lists.attention_block_orig_prompt_lens
 
         if host.mm_token_indices is not None:
             ship_multimodal_indices(

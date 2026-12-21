@@ -16,6 +16,7 @@ import dataclasses
 import datetime
 import enum
 import gc
+import hashlib
 import json
 import os
 import pickle  # nosec B403
@@ -480,11 +481,60 @@ class BaseWorker(GenerationExecutor):
 
     def _effective_cache_salt(self,
                               request: GenerationRequest) -> Optional[str]:
-        """Fold the embedding identity into the salt unless block keys carry it."""
-        if request.prompt_embeds is None or self._kv_cache_keys_prompt_embeds():
-            return plain_cache_salt(request.cache_salt)
-        return prompt_embeds_cache_salt(request.cache_salt,
-                                        request.prompt_embeds.digest)
+        """Fold embedding and block-bidirectional prefix identity into cache_salt."""
+        engine = getattr(self, "engine", None)
+        model = getattr(getattr(engine, "model_engine", None), "model", None)
+        is_block_bidir = bool(
+            getattr(model, "is_block_bidirectional_attention", False))
+        # Trimmed disaggregated generation-only requests carry only the prompt
+        # tail (block reuse is disabled for them); never read full prompt ids.
+        if getattr(request, "_prompt_trimmed_prefix",
+                   0) > 0 or not is_block_bidir:
+            if request.prompt_embeds is None or self._kv_cache_keys_prompt_embeds(
+            ):
+                return plain_cache_salt(request.cache_salt)
+            return prompt_embeds_cache_salt(request.cache_salt,
+                                            request.prompt_embeds.digest)
+
+        prompt_ids = request.prompt_token_ids or []
+        prefix_len = request.attention_block_prefix_len
+        has_explicit_prefix = (isinstance(prefix_len, int)
+                               and not isinstance(prefix_len, bool)
+                               and 0 < prefix_len < len(prompt_ids))
+        eff_prefix_len = prefix_len if has_explicit_prefix else len(prompt_ids)
+
+        if request.prompt_embeds is None:
+            salt = plain_cache_salt(request.cache_salt)
+        elif has_explicit_prefix:
+            # Block 0 [0, P) attends only within [0, P) and KV/GDN reuse is
+            # capped at P, so scope embedding identity to rows in [0, P).
+            lo, hi = request.prompt_embeds.chunk_rows(0, eff_prefix_len)
+            if lo == hi:
+                salt = plain_cache_salt(request.cache_salt)
+            else:
+                eh = hashlib.sha256(b"block_bidir.embeds.v1|")
+                eh.update(
+                    f"{request.prompt_embeds.dtype}|{request.prompt_embeds.hidden_size}|"
+                    .encode("ascii"))
+                pos_slice = request.prompt_embeds.positions[lo:hi].tolist()
+                eh.update(",".join(str(p) for p in pos_slice).encode("ascii"))
+                eh.update(b"|")
+                eh.update(request.prompt_embeds.row_digests[lo * 32:hi * 32])
+                salt = prompt_embeds_cache_salt(request.cache_salt,
+                                                eh.hexdigest())
+        else:
+            # Single-block prompt: every token attends to all embedding rows.
+            salt = prompt_embeds_cache_salt(request.cache_salt,
+                                            request.prompt_embeds.digest)
+
+        h = hashlib.sha256(b"block_bidir.v1|")
+        h.update(f"{eff_prefix_len}|".encode("ascii"))
+        h.update(",".join(str(t)
+                          for t in prompt_ids[:eff_prefix_len]).encode("ascii"))
+        if salt is not None:
+            h.update(b"|salt|")
+            h.update(salt.encode("utf-8"))
+        return f"block_bidir.v1:{h.hexdigest()}"
 
     def _kv_cache_keys_prompt_embeds(self) -> bool:
         """Whether block keys carry the rows; KV connectors key by ids and salt."""
@@ -877,6 +927,8 @@ class BaseWorker(GenerationExecutor):
                     watermarking=request.sampling_params.watermarking,
                     prompt_trimmed_prefix=trimmed_prefix,
                     prompt_embeds=request.prompt_embeds,
+                    attention_block_prefix_len=request.
+                    attention_block_prefix_len,
                 ),
             )
 

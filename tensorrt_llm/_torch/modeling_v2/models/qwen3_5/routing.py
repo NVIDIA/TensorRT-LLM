@@ -261,15 +261,35 @@ def route(
     constructor would refuse.
     """
     pretrained_config = model_config.pretrained_config
-    mapping = model_config.mapping
-    spec_config = model_config.spec_config
-    kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     text = getattr(pretrained_config, "text_config", None)
     if text is None:
         raise NoTarget(
             f"{type(pretrained_config).__name__} carries no text_config; the qwen3_5 target "
             "reads the composite checkpoint's text tower"
         )
+    # Match V1 precedence: effective text_config overrides (including model_kwargs.text_config)
+    # take priority over outer mirrored modeling_overrides.
+    overrides = getattr(text, "modeling_overrides", None)
+    if not isinstance(overrides, dict):
+        overrides = getattr(pretrained_config, "modeling_overrides", None)
+    if isinstance(overrides, dict):
+        attn_overrides = overrides.get("attention")
+        if isinstance(attn_overrides, dict):
+            if attn_overrides.get("linear_attention", "causal") != "causal":
+                raise NoTarget(
+                    "checkpoint declares unsupported modeling_overrides.attention.linear_attention="
+                    f"{attn_overrides.get('linear_attention')!r}; the qwen3_5 Modeling V2 targets "
+                    "run causal linear attention only"
+                )
+            if attn_overrides.get("full_attention", "causal") != "causal":
+                raise NoTarget(
+                    "checkpoint declares non-causal modeling_overrides.attention.full_attention="
+                    f"{attn_overrides.get('full_attention')!r}; the qwen3_5 Modeling V2 targets "
+                    "run causal full attention only"
+                )
+    mapping = model_config.mapping
+    spec_config = model_config.spec_config
+    kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     shape = (
         text.num_hidden_layers,
         text.hidden_size,

@@ -141,6 +141,12 @@ class TokensPrompt(TypedDict):
     example with ``truncate_prompt_tokens``) is refused; pass the final ids.
     """
 
+    attention_block_prefix_len: NotRequired[int]
+    """Optional prefix block length ``P`` (in tokens) for models with two-block
+    bidirectional full-attention layers: tokens ``[0, P)`` attend bidirectionally
+    within the prefix block and tokens ``[P, L)`` attend to ``[0, L)``.
+    """
+
 
 class EmbedsPrompt(TypedDict):
     """Schema for a prompt given entirely as precomputed input embeddings (prototype)."""

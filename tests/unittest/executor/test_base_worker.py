@@ -1822,6 +1822,7 @@ def test_prompt_embeds_cache_salt(v2: bool, connector: object | None,
     params = SamplingParams(max_tokens=1)
     worker = SimpleNamespace(
         llm_args=SimpleNamespace(kv_connector_config=connector),
+        engine=SimpleNamespace(),
         _cache_manager_keys_rows=lambda: v2,
     )
     worker._kv_cache_keys_prompt_embeds = lambda: BaseWorker._kv_cache_keys_prompt_embeds(

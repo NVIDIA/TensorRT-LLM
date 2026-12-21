@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import re
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
@@ -42,7 +45,7 @@ from ..utils import is_nvfp4_marlin_supported_sm
 from .checkpoints.base_weight_loader import ConsumableWeightsDict
 from .checkpoints.base_weight_mapper import BaseWeightMapper
 from .checkpoints.hf.qwen3_5_weight_mapper import Qwen3_5MoeHfWeightMapper
-from .modeling_qwen3_next import Qwen3NextForCausalLM
+from .modeling_qwen3_next import Qwen3NextForCausalLM, get_qwen3_next_full_attention_mask_mode
 from .modeling_qwen3vl import (
     Qwen3VisionModel,
     Qwen3VisionModelBase,
@@ -78,12 +81,34 @@ def _use_nvfp4_marlin(llm_args: "TorchLlmArgs") -> bool:
     ) and is_nvfp4_marlin_supported_sm(get_sm_version())
 
 
+get_qwen35_full_attention_mask_mode = get_qwen3_next_full_attention_mask_mode
+
+
+def _is_block_bidirectional_checkpoint(model: Any) -> bool:
+    if not model:
+        return False
+    config_path = Path(str(model)) / "config.json"
+    if not config_path.is_file():
+        return False
+    try:
+        data = json.loads(config_path.read_text())
+    except (OSError, ValueError):
+        return False
+    overrides = data.get("modeling_overrides") if isinstance(data, dict) else None
+    if not isinstance(overrides, dict):
+        return False
+    attn = overrides.get("attention")
+    return isinstance(attn, dict) and attn.get("full_attention") == "block_bidirectional"
+
+
 def _get_qwen35_dense_model_defaults(llm_args: "TorchLlmArgs") -> dict:
     """Return Marlin defaults for dense Qwen3.5 with NVFP4 linears on Ada/Hopper."""
     defaults = Qwen3NextForCausalLM.get_model_defaults(llm_args)
     if _use_nvfp4_marlin(llm_args):
         # CUTLASS W4A4 requires Blackwell; use Marlin's W4A16 path instead.
         defaults["nvfp4_gemm_config"] = {"allowed_backends": ["marlin"]}
+    if _is_block_bidirectional_checkpoint(getattr(llm_args, "model", None)):
+        defaults["attn_backend"] = "FLASHINFER"
     return defaults
 
 
@@ -206,6 +231,8 @@ class Qwen35ConfigCompat:
             text_config.setdefault("num_experts_per_tok", 0)
             text_config.setdefault("moe_intermediate_size", 0)
             text_config.setdefault("shared_expert_intermediate_size", 0)
+        if "modeling_overrides" in config_dict and "modeling_overrides" not in text_config:
+            text_config["modeling_overrides"] = config_dict["modeling_overrides"]
         return text_config
 
     _VLM_ARCHITECTURES = {
@@ -430,8 +457,27 @@ def _normalize_qwen35_vl_config(model_config, inner_arch: str) -> None:
         raise ValueError("Qwen3.5 VLM config is missing text_config")
 
     text_config.architectures = [inner_arch]
+    modeling_overrides = getattr(model_config, "modeling_overrides", None)
+    if (
+        isinstance(modeling_overrides, dict)
+        and getattr(text_config, "modeling_overrides", None) is None
+    ):
+        text_config.modeling_overrides = modeling_overrides
     _normalize_qwen35_qwen3next_text_aliases(text_config)
     _normalize_qwen35_mrope_config(text_config)
+
+    vision_config = getattr(model_config, "vision_config", None)
+    if vision_config is not None:
+        vision_rope = getattr(vision_config, "rope_parameters", None)
+        if isinstance(vision_rope, dict) and vision_rope.get("rope_type") == "axial":
+            normalized_vision_rope = dict(vision_rope)
+            normalized_vision_rope["rope_type"] = "default"
+            vision_config.rope_parameters = normalized_vision_rope
+            if (
+                "rope_theta" in normalized_vision_rope
+                and getattr(vision_config, "rope_theta", None) is None
+            ):
+                vision_config.rope_theta = normalized_vision_rope["rope_theta"]
 
     model_config.get_text_config = lambda decoder=False: text_config
     _normalize_qwen35_quantization_config(model_config)
@@ -741,9 +787,17 @@ class Qwen3_5ForCausalLM(Qwen3NextForCausalLM):
     decode_kernels = True
 
     def __init__(self, model_config):
-        keep_lm_head_quant = _lm_head_nvfp4_enabled(model_config)
+        needs_fp32_lm_head = (
+            get_qwen35_full_attention_mask_mode(model_config.pretrained_config)
+            == "block_bidirectional"
+            and model_config.lm_head_output_dtype is None
+        )
+        # LMHead forbids FP32 output with a quantized weight, so dequantize lm_head when FP32 is required.
+        keep_lm_head_quant = not needs_fp32_lm_head and _lm_head_nvfp4_enabled(model_config)
         _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=keep_lm_head_quant)
         _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep_lm_head_quant)
+        if needs_fp32_lm_head:
+            model_config = replace(model_config, lm_head_output_dtype=torch.float32)
         super().__init__(model_config)
 
     @classmethod
@@ -797,6 +851,19 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
     ) -> Literal["V2"]:
         """Match the hybrid text decoder's KV cache manager preference."""
         return "V2"
+
+    @classmethod
+    def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
+        """Require V2 KV cache manager/scheduler for block-bidirectional checkpoints."""
+        return get_qwen35_full_attention_mask_mode(pretrained_config) == "block_bidirectional"
+
+    @property
+    def is_block_bidirectional_attention(self) -> bool:
+        return getattr(self.llm, "is_block_bidirectional_attention", False)
+
+    @property
+    def supports_prefill_cuda_graph(self) -> bool:
+        return not self.is_block_bidirectional_attention
 
     @classmethod
     def get_preferred_transceiver_runtime(
@@ -855,6 +922,16 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
         prepared_inputs.pop("mrope_config", None)
         prepared_inputs.pop("orig_input_ids", None)
         return prepared_inputs
+
+    def get_language_model_extra_forward_kwargs(self, **forward_kwargs: Any) -> Dict[str, Any]:
+        extra = super().get_language_model_extra_forward_kwargs(**forward_kwargs)
+        prefix_lens = forward_kwargs.get("attention_block_prefix_lens")
+        if prefix_lens is not None:
+            extra["attention_block_prefix_lens"] = prefix_lens
+        orig_prompt_lens = forward_kwargs.get("attention_block_orig_prompt_lens")
+        if orig_prompt_lens is not None:
+            extra["attention_block_orig_prompt_lens"] = orig_prompt_lens
+        return extra
 
     def load_weights(
         self,

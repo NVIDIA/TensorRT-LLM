@@ -171,6 +171,21 @@ def _validate_and_adjust_mamba_snapshot_config(
     has_periodic_snapshots = state_config.periodic_snapshot_interval > 0
     if (kv_cache_config.enable_block_reuse and not has_periodic_snapshots
             and not has_additional_snapshots):
+        text_cfg = getattr(config.pretrained_config, "text_config", None)
+        overrides = (getattr(text_cfg, "modeling_overrides", None)
+                     if text_cfg is not None else None)
+        if not isinstance(overrides, dict):
+            overrides = getattr(config.pretrained_config, "modeling_overrides",
+                                None)
+        attn_overrides = (overrides.get("attention") if isinstance(
+            overrides, dict) else None)
+        if (isinstance(attn_overrides, dict) and
+                attn_overrides.get("full_attention") == "block_bidirectional"):
+            # Block-bidirectional checkpoints snapshot recurrent state at each
+            # request's Block 0 boundary P at runtime; declare one retained
+            # snapshot slot so validation and SSM state pool sizing account for it.
+            state_config.additional_snapshot_offsets_from_end = [0]
+            return
         logger.warning(
             "Disabling KV cache block reuse for the hybrid Mamba model "
             "because no Mamba state snapshot policy is configured. Set "
@@ -1594,14 +1609,26 @@ class ModelLoader:
         # model_cls is None when the architecture is unknown/unsupported.
         model_defaults = {}
         if model_cls and hasattr(model_cls, 'get_model_defaults'):
-            model_defaults = model_cls.get_model_defaults(llm_args) or {}
-            if model_defaults:
-                applied_defaults = apply_model_defaults_to_llm_args(
-                    llm_args, model_defaults)
-                if applied_defaults:
-                    logger.info(
-                        f"Applied model defaults for {model_cls.__name__}: {applied_defaults}"
-                    )
+            model_defaults = dict(model_cls.get_model_defaults(llm_args) or {})
+        text_cfg = getattr(config.pretrained_config, 'text_config', None)
+        overrides = (getattr(text_cfg, 'modeling_overrides', None)
+                     if text_cfg is not None else None)
+        if not isinstance(overrides, dict):
+            overrides = getattr(config.pretrained_config, 'modeling_overrides',
+                                None)
+        if (isinstance(overrides, dict)
+                and isinstance(overrides.get('attention'), dict)
+                and overrides['attention'].get('full_attention')
+                == 'block_bidirectional'
+                and 'attn_backend' not in model_defaults):
+            model_defaults['attn_backend'] = 'FLASHINFER'
+        if model_defaults:
+            applied_defaults = apply_model_defaults_to_llm_args(
+                llm_args, model_defaults)
+            if applied_defaults:
+                logger.info(
+                    f"Applied model defaults for {model_cls.__name__ if model_cls else 'model'}: "
+                    f"{applied_defaults}")
 
         if llm_args.speculative_config is not None:
             from tensorrt_llm._torch.speculative import \
