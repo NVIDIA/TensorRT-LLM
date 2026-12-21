@@ -122,6 +122,220 @@ def test_cuda_graph_warmup_request_split():
     assert "locality_domain_ids" not in long_call.kwargs
 
 
+@pytest.mark.cpu_only
+def test_longest_dummy_request_raise_frees_fillers():
+    model = DummyModel(torch.half)
+    requests = DummyRequestFactory(
+        config=decoder_config(),
+        model=model,
+        get_runtime_tokens_per_gen_step=lambda draft_len: draft_len + 1,
+        release_request_state=None,
+    )
+    manager = Mock()
+    manager.max_seq_len = 2048
+    manager.get_num_available_tokens = Mock(return_value=100)
+    manager.add_dummy_requests = Mock(
+        side_effect=RuntimeError("Can't allocate new blocks. No free blocks left.")
+    )
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    fillers = [Mock(), Mock(), Mock()]
+    with pytest.raises(RuntimeError, match="No free blocks left"):
+        requests.add_longest_dummy_requests(
+            resource_manager,
+            fillers,
+            batch_size=4,
+            max_seq_len=512,
+            runtime_draft_token_buffer_width=0,
+            capture_sampling_params=None,
+        )
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == fillers
+
+
+@pytest.mark.cpu_only
+def test_filler_dummy_request_raise_frees_context_requests():
+    model = DummyModel(torch.half)
+    requests = DummyRequestFactory(
+        config=decoder_config(),
+        model=model,
+        get_runtime_tokens_per_gen_step=lambda draft_len: draft_len + 1,
+        release_request_state=None,
+    )
+    manager = Mock()
+    manager.context_swa_layer_limit = None
+    manager.is_context_only_cache = False
+    manager.get_num_free_blocks = Mock(return_value=8)
+    context_request = Mock()
+    manager.add_dummy_requests = Mock(
+        side_effect=[[context_request], RuntimeError("Can't allocate new blocks.")]
+    )
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    with pytest.raises(RuntimeError, match="Can't allocate new blocks"):
+        requests.create_cuda_graph_warmup_request(
+            resource_manager,
+            batch_size=4,
+            draft_len=0,
+            max_seq_len=512,
+            context_token_nums=(8,),
+        )
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == [context_request]
+
+
+@pytest.mark.cpu_only
+def test_filler_dummy_request_raise_attempts_every_context_release():
+    model = DummyModel(torch.half)
+    requests = DummyRequestFactory(
+        config=decoder_config(),
+        model=model,
+        get_runtime_tokens_per_gen_step=lambda draft_len: draft_len + 1,
+        release_request_state=None,
+    )
+    manager = Mock()
+    manager.context_swa_layer_limit = None
+    manager.is_context_only_cache = False
+    manager.get_num_free_blocks = Mock(return_value=8)
+    context_requests = [Mock(), Mock()]
+    manager.add_dummy_requests = Mock(
+        side_effect=[context_requests, RuntimeError("Can't allocate new blocks.")]
+    )
+    manager.free_resources = Mock(side_effect=[RuntimeError("target release failed"), None])
+    draft_manager = Mock()
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    with (
+        patch(
+            f"{DummyRequestFactory.__module__}.get_draft_kv_cache_manager",
+            return_value=draft_manager,
+        ),
+        pytest.raises(RuntimeError, match="Can't allocate new blocks") as exc_info,
+    ):
+        requests.create_cuda_graph_warmup_request(
+            resource_manager,
+            batch_size=4,
+            draft_len=0,
+            max_seq_len=512,
+            context_token_nums=(8, 8),
+        )
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == context_requests
+    assert [
+        call.args[0] for call in draft_manager.free_resources.call_args_list
+    ] == context_requests
+    assert any("target release failed" in note for note in getattr(exc_info.value, "__notes__", []))
+
+
+@pytest.mark.cpu_only
+def test_longest_dummy_request_raise_attempts_every_filler_release():
+    model = DummyModel(torch.half)
+    requests = DummyRequestFactory(
+        config=decoder_config(),
+        model=model,
+        get_runtime_tokens_per_gen_step=lambda draft_len: draft_len + 1,
+        release_request_state=None,
+    )
+    manager = Mock()
+    manager.max_seq_len = 2048
+    manager.get_num_available_tokens = Mock(return_value=100)
+    manager.add_dummy_requests = Mock(
+        side_effect=RuntimeError("Can't allocate new blocks. No free blocks left.")
+    )
+    manager.free_resources = Mock(side_effect=[RuntimeError("target release failed"), None, None])
+    draft_manager = Mock()
+    draft_manager.get_num_available_tokens = Mock(return_value=100)
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    fillers = [Mock(), Mock(), Mock()]
+    with (
+        patch(
+            f"{DummyRequestFactory.__module__}.get_draft_kv_cache_manager",
+            return_value=draft_manager,
+        ),
+        pytest.raises(RuntimeError, match="No free blocks left") as exc_info,
+    ):
+        requests.add_longest_dummy_requests(
+            resource_manager,
+            fillers,
+            batch_size=4,
+            max_seq_len=512,
+            runtime_draft_token_buffer_width=0,
+            capture_sampling_params=None,
+        )
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == fillers
+    assert [call.args[0] for call in draft_manager.free_resources.call_args_list] == fillers
+    assert any("target release failed" in note for note in getattr(exc_info.value, "__notes__", []))
+
+
+def _uniform_decode_factory_and_manager(**config_changes):
+    model = DummyModel(torch.half)
+    requests = DummyRequestFactory(
+        config=decoder_config(**config_changes),
+        model=model,
+        get_runtime_tokens_per_gen_step=lambda draft_len: draft_len + 1,
+        release_request_state=None,
+    )
+    requests._dummy_position_limit = lambda: None
+    manager = Mock()
+    manager.context_swa_layer_limit = None
+    manager.is_context_only_cache = False
+    manager.max_seq_len = 2048
+    manager.add_dummy_requests = Mock(
+        side_effect=lambda request_ids, **kwargs: [
+            Mock(py_draft_tokens=[], py_needs_onehot_draft_probs=False) for _ in request_ids
+        ]
+    )
+    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    return requests, manager, resource_manager
+
+
+@pytest.mark.cpu_only
+def test_uniform_decode_warmup_request_gives_every_row_the_same_context():
+    requests, manager, resource_manager = _uniform_decode_factory_and_manager()
+    batch = requests.create_uniform_decode_warmup_request(
+        resource_manager, batch_size=4, draft_len=0, token_num=512
+    )
+    assert batch is not None
+    assert len(batch.generation_requests) == 4
+    call = manager.add_dummy_requests.call_args
+    assert call.kwargs["request_ids"] == [0, 1, 2, 3]
+    assert call.kwargs["token_nums"] == [512] * 4
+    assert call.kwargs["is_gen"] is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("runner_limit, manager_limit", [(1024, 2048), (2048, 1024)])
+def test_uniform_decode_warmup_request_caps_at_lower_seq_len_limit(runner_limit, manager_limit):
+    requests, manager, resource_manager = _uniform_decode_factory_and_manager(
+        max_seq_len=runner_limit
+    )
+    manager.max_seq_len = manager_limit
+    requests.create_uniform_decode_warmup_request(
+        resource_manager, batch_size=2, draft_len=0, token_num=1 << 20
+    )
+    assert manager.add_dummy_requests.call_args.kwargs["token_nums"] == [1023] * 2
+
+
+@pytest.mark.cpu_only
+def test_uniform_decode_warmup_request_frees_rows_when_finish_raises():
+    requests, manager, resource_manager = _uniform_decode_factory_and_manager()
+    rows = [Mock(py_draft_tokens=[], py_needs_onehot_draft_probs=False) for _ in range(3)]
+    manager.add_dummy_requests = Mock(return_value=rows)
+    manager.free_resources = Mock(side_effect=[RuntimeError("cleanup boom"), None, None])
+    requests._add_dummy_request_resources = Mock(side_effect=RuntimeError("no cross KV"))
+    with pytest.raises(RuntimeError, match="no cross KV") as exc_info:
+        requests.create_uniform_decode_warmup_request(
+            resource_manager, batch_size=3, draft_len=0, token_num=64
+        )
+    assert [call.args[0] for call in manager.free_resources.call_args_list] == rows
+    assert any("cleanup boom" in note for note in getattr(exc_info.value, "__notes__", ()))
+
+
+@pytest.mark.cpu_only
+def test_uniform_decode_warmup_request_spreads_rows_across_locality_domains():
+    requests, manager, resource_manager = _uniform_decode_factory_and_manager()
+    manager.__class__ = KVCacheManagerV2
+    manager.num_locality_domains = 2
+    requests.create_uniform_decode_warmup_request(
+        resource_manager, batch_size=4, draft_len=0, token_num=64
+    )
+    assert manager.add_dummy_requests.call_args.kwargs["locality_domain_ids"] == [0, 1, 0, 1]
+
+
 def test_cuda_graph_warmup_request_split_per_locality_domain():
     # One longest request per domain, short requests dealt from domain 0.
     short_call, long_call = _warmup_request_split(2)
