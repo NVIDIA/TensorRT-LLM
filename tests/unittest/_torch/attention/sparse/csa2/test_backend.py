@@ -2968,7 +2968,10 @@ def test_native_fp8_quantized_attention(
 ):
     from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
     from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
-    from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
+    from tensorrt_llm._torch.attention.backends.interface import (
+        AttentionForwardArgs,
+        AttentionInputType,
+    )
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
     from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import unpack_rows
@@ -3021,11 +3024,12 @@ def test_native_fp8_quantized_attention(
         metadata = source.get_query_tile_metadata(
             q, extra_width, query_start=0, staging_dtype=attn.staging_dtype
         )
-    args.attention_input_type = (
+    input_type = (
         AttentionInputType.context_only
         if metadata.num_contexts
         else AttentionInputType.generation_only
     )
+    backend_args = args.sparse_backend_args
     assert metadata.num_contexts == (2 if phase == "context" else 0)
     calls = []
     seen = []
@@ -3038,8 +3042,6 @@ def test_native_fp8_quantized_attention(
         if meta.num_contexts:
             assert forward_args.quant_q_buffer is None
             assert forward_args.quant_scale_qkv is forward_args.kv_scale_orig_quant
-            # Context runs on a copy of the caller's args, so the scales it was
-            # handed are observable only from in here.
             seen.append((forward_args.kv_scale_orig_quant, forward_args.kv_scale_quant_orig))
         if not meta.num_contexts:
             assert forward_args.quant_q_buffer.dtype == torch.float8_e4m3fn
@@ -3050,18 +3052,18 @@ def test_native_fp8_quantized_attention(
         monkeypatch.setattr(native_cls, "forward", observe)
 
     def run():
+        nonlocal args
         if phase == "captured_context":
             captured = source.get_query_tile_metadata(
                 q, extra_width, query_start=0, staging_dtype=attn.staging_dtype
             )
             assert captured is metadata
-        result = attn.forward(q.flatten(1), None, None, metadata, forward_args=args).view_as(q)
-        if phase == "context":
-            # The native-only context multiplier must not leak into caller args:
-            # the next inherited forward rejects an unpaired multiplier.
-            assert args.quant_scale_qkv is None
-            assert args.quant_q_buffer is None
-        return result
+        args = AttentionForwardArgs(
+            attention_input_type=input_type,
+            attention_sinks=sink,
+            sparse_backend_args=backend_args,
+        )
+        return attn.forward(q.flatten(1), None, None, metadata, forward_args=args).view_as(q)
 
     # As in the graph runner, captured generation warms up and captures with multi-stream
     # work on, so it quantizes Q on a stream of its own.

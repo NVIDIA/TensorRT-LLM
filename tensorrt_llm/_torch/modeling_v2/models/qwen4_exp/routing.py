@@ -2,23 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Routing for Qwen4ExpForConditionalGeneration.
 
-The family has four ModelCores, picked by the checkpoint's weight quantization and, for FP8 and
-unquantized weights, by its shape (`common/deployment.is_qwen4_35b_a3b`):
+The family has five ModelCores, picked by the checkpoint's weight quantization and by its shape
+(`common/deployment.is_qwen4_35b_a3b`):
 
-* `qwen3_8_flash_next_nvfp4__sm_10x__default`: Qwen3.8-Flash-Next-NVFP4, and every checkpoint
-  quantized other than FP8_BLOCK_SCALES.
+* `qwen3_8_flash_next_nvfp4__sm_10x__default`: Qwen3.8-Flash-Next-NVFP4, and every non-Qwen4-35B-A3B
+  checkpoint quantized other than FP8_BLOCK_SCALES.
 * `qwen3_8_flash_next_fp8__sm_10x__default`: Qwen3.8-Flash-Next-FP8 (FP8_BLOCK_SCALES), and
   every FP8_BLOCK_SCALES checkpoint not of Qwen4-35B-A3B's shape.
+* `qwen4_35b_a3b_nvfp4__sm_10x__default`: Qwen4-35B-A3B-NVFP4 (ModelOpt MIXED_PRECISION), on
+  `archs.SERVED` (`sm_103` and `sm_107`).
 * `qwen4_35b_a3b_fp8__sm_103__default`: Qwen4-35B-A3B-FP8 (FP8_BLOCK_SCALES).
 * `qwen4_35b_a3b_bf16__sm_103__default`: Qwen4-35B-A3B with unquantized (BF16) weights.
 
 The Qwen3.8 ModelCores run on the GPUs in `archs.SERVED`, at one of the layouts in `_LAYOUTS` or,
 across nodes, at dep8, and return composite vision-language models. The Qwen4-35B-A3B ModelCores
-run on sm_103 only, at the seven layouts in `_LAYOUTS` within one node: dep8 and sm_107 are
-declined. Every ModelCore runs one-model MTP-Eagle or no speculative decoding. An unquantized
-checkpoint of another shape has no ModelCore. The picked ModelCore's `check_deployment` then
-declines the checkpoints and engine choices it does not run, so `auto` falls back to the built-in
-implementation instead of failing in the build.
+run at the seven layouts in `_LAYOUTS` within one node (dep8 is declined): NVFP4 serves
+`archs.SERVED` (`sm_103` and `sm_107`), while BF16 and FP8 serve `sm_103` only. Every ModelCore
+runs one-model MTP-Eagle or no speculative decoding. An unquantized checkpoint of another shape has
+no ModelCore. The picked ModelCore's `check_deployment` then declines the checkpoints and engine
+choices it does not run, so `auto` falls back to the built-in implementation instead of failing in
+the build.
 """
 
 from __future__ import annotations
@@ -141,6 +144,17 @@ def route(
 
         ModelingV2Qwen38FlashNextFp8Sm10xDefault.check_deployment(model_config, llm_args, member)
         return Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2
+    from .common.deployment import is_qwen4_35b_a3b
+
+    if is_qwen4_35b_a3b(model_config.pretrained_config):
+        from .qwen4_35b_a3b_nvfp4__sm_10x__default.modeling import (
+            ModelingV2Qwen435bA3bNvfp4Sm10xDefault,
+        )
+
+        ModelingV2Qwen435bA3bNvfp4Sm10xDefault.check_deployment(
+            model_config, llm_args, member, compute_capability
+        )
+        return ModelingV2Qwen435bA3bNvfp4Sm10xDefault
     from .qwen3_8_flash_next_nvfp4__sm_10x__default.modeling import (
         ModelingV2Qwen38FlashNextNvfp4Sm10xDefault,
         Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2,

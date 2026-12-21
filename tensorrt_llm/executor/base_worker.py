@@ -63,13 +63,15 @@ from .logprobs import (LogProbsResult, compute_prompt_logprobs,
 from .request import GenerationRequest, LoRARequest, PostprocParams
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
-                    RequestError, ResponseWrapper, bucket_responses_by_frontend,
+                    RequestError, RequestRejectedError, ResponseWrapper,
+                    bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
                     get_metrics_dict, is_llm_response)
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
     from .._torch.pyexecutor.checkpoint import NativeCheckpoint
+    from .._torch.pyexecutor.py_executor import PyExecutor
     from ..disaggregated_params import DisaggregatedParams
 
 __all__ = [
@@ -100,7 +102,51 @@ def _init_hf_modules():
 _init_hf_modules()
 
 
+def _speculative_prompt_embeds_unsupported_reason(
+        llm_args: BaseLlmArgs, engine: "PyExecutor") -> Optional[str]:
+    """Why this engine's speculative decoding cannot take prompt_embeds, or None.
+
+    Only one-model MTP-Eagle whose MTP layer declares ``takes_prompt_embeds_rows``
+    gives the drafter the rows; every other drafter would read placeholder ids.
+    """
+    from .._torch.pyexecutor.engine.runners.common import get_speculative_model
+    from ..llmapi.llm_args import MTPDecodingConfig
+    spec_config = llm_args.speculative_config
+    mode = spec_config.spec_dec_mode
+    if not (isinstance(spec_config, MTPDecodingConfig)
+            and mode.is_mtp_eagle_one_model()):
+        return f"decoding mode {mode.name}; only one-model MTP-Eagle is supported"
+    if spec_config.use_dynamic_tree:
+        return "MTP-Eagle with a dynamic tree"
+    if spec_config.sa_config is not None:
+        return "MTP-Eagle with the suffix automaton enhancer"
+    if spec_config.use_relaxed_acceptance_for_thinking:
+        return "MTP-Eagle with relaxed acceptance"
+    if spec_config._use_shared_kv_cache:
+        return "MTP-Eagle drafting over the target KV cache"
+    if llm_args.parallel_config.pp_size > 1:
+        return "pipeline parallelism"
+    draft_model = getattr(get_speculative_model(engine.model_engine.model),
+                          "draft_model", None)
+    if getattr(draft_model, "takes_prompt_embeds_rows", False) is not True:
+        return "an MTP drafter that does not read prompt-embedding rows"
+    target_keys_rows = getattr(getattr(engine, "kv_cache_manager", None),
+                               "keys_prompt_embeds_rows", False)
+    draft_manager = getattr(engine, "draft_kv_cache_manager", None)
+    if (target_keys_rows and draft_manager is not None
+            and not getattr(draft_manager, "keys_prompt_embeds_rows", False)):
+        # The salt drops the row digest when the target keys blocks by rows.
+        return (f"a draft KV cache manager ({type(draft_manager).__name__}) "
+                "that keys blocks by token ids alone")
+    return None
+
+
 class BaseWorker(GenerationExecutor):
+
+    # Why speculative decoding refuses prompt_embeds; setup_engine replaces it
+    # with the built engine's verdict (None when it takes them).
+    _speculative_prompt_embeds_reason: Optional[
+        str] = "the engine is not set up"
 
     class WorkerExit(GeneratorExit):
         pass
@@ -232,6 +278,10 @@ class BaseWorker(GenerationExecutor):
 
         self.max_seq_len = self.llm_args.max_seq_len
         self.engine = create_py_executor(**args)
+        if self.llm_args.speculative_config is not None:
+            self._speculative_prompt_embeds_reason = (
+                _speculative_prompt_embeds_unsupported_reason(
+                    self.llm_args, self.engine))
         # Model construction may update the maximum sequence length.
         if self.engine.max_seq_len is not None:
             self.max_seq_len = self.engine.max_seq_len
@@ -463,7 +513,7 @@ class BaseWorker(GenerationExecutor):
         spec_config = getattr(self.llm_args, "speculative_config", None)
         if spec_config is not None and spec_config.spec_dec_mode.use_one_engine(
         ):
-            raise RequestError(
+            raise RequestRejectedError(
                 "logprobs are not supported with one-model speculative decoding and disaggregated "
                 "schedule_style generation_first: the first token's logprob is not handed to the "
                 "generation worker. Use schedule_style context_first, or drop logprobs."
@@ -477,30 +527,33 @@ class BaseWorker(GenerationExecutor):
         request_type = (request.disaggregated_params.request_type
                         if request.disaggregated_params is not None else None)
         if prompt_embeds.embeds is None and request_type != "generation_only":
-            raise RequestError("prompt_embeds carries no rows.")
+            raise RequestRejectedError("prompt_embeds carries no rows.")
         if self.llm_args is None:
-            raise RequestError("prompt_embeds requires the PyTorch backend.")
+            raise RequestRejectedError(
+                "prompt_embeds requires the PyTorch backend.")
         unsupported = []
-        if self.llm_args.speculative_config is not None:
-            unsupported.append("speculative decoding")
+        if (self.llm_args.speculative_config is not None
+                and self._speculative_prompt_embeds_reason is not None):
+            unsupported.append("speculative decoding (" +
+                               self._speculative_prompt_embeds_reason + ")")
         parallel_config = self.llm_args.parallel_config
         if parallel_config.enable_attention_dp:
             unsupported.append("attention data parallelism")
         if parallel_config.cp_size > 1:
             unsupported.append("context parallelism")
         if unsupported:
-            raise RequestError("prompt_embeds is not supported with " +
-                               ", ".join(unsupported) + ".")
+            raise RequestRejectedError("prompt_embeds is not supported with " +
+                                       ", ".join(unsupported) + ".")
         from .._torch.models.modeling_utils import \
             prompt_embeds_unsupported_reason
         model_engine = getattr(self.engine, "model_engine", None)
         if model_engine is None:
-            raise RequestError(
+            raise RequestRejectedError(
                 "prompt_embeds requires a decoder-only generation model.")
         model = model_engine.model
         reason = prompt_embeds_unsupported_reason(model)
         if reason is not None:
-            raise RequestError(
+            raise RequestRejectedError(
                 f"prompt_embeds is not supported by {type(model).__name__}: "
                 f"{reason}.")
         config = model.config
@@ -508,7 +561,7 @@ class BaseWorker(GenerationExecutor):
             config = config.text_config
         hidden_size = config.hidden_size
         if prompt_embeds.hidden_size != hidden_size:
-            raise RequestError(
+            raise RequestRejectedError(
                 f"prompt_embeds hidden size ({prompt_embeds.hidden_size}) "
                 f"does not match the model hidden size ({hidden_size}).")
         # The dtype the weights load in: bfloat16 when the checkpoint names none.
@@ -524,12 +577,12 @@ class BaseWorker(GenerationExecutor):
                 and prompt_embeds.dtype != model_dtype
                 and max(abs(v) for v in value_range(prompt_embeds.embeds))
                 > torch.finfo(model_dtype).max):
-            raise RequestError(
+            raise RequestRejectedError(
                 f"prompt_embeds holds values outside the "
                 f"{str(model_dtype).removeprefix('torch.')} range of this "
                 "model.")
         if int(prompt_embeds.positions[-1]) >= request.prompt_len:
-            raise RequestError(
+            raise RequestRejectedError(
                 "prompt_embeds positions exceed the prompt length.")
         if (request_type in ("context_only", "generation_only")
                 and request.disaggregated_params.schedule_style
@@ -539,14 +592,14 @@ class BaseWorker(GenerationExecutor):
                 ]) > 1):
             # Child candidates share the parent's id and only it receives KV;
             # the handoff carries no per-beam first-token log probs.
-            raise RequestError(
+            raise RequestRejectedError(
                 "prompt_embeds with disaggregated schedule_style "
                 "generation_first supports only n=1 and best_of=1.")
         if (request_type in ("context_only", "generation_only")
                 and not self._cache_manager_keys_rows()):
             # The V1 transceiver looks up transferred blocks without the
             # request salt that carries the embedding identity.
-            raise RequestError(
+            raise RequestRejectedError(
                 "prompt_embeds with disaggregated serving requires "
                 "kv_cache_config.use_kv_cache_manager_v2=True.")
 
@@ -573,7 +626,7 @@ class BaseWorker(GenerationExecutor):
                          result_wait_queue=None) -> int:
         assert request.id is not None
         if request.prompt_adapter_request is not None:
-            raise RequestError(
+            raise RequestRejectedError(
                 "Prompt adapters are not supported by the PyTorch executor.")
         self._check_prompt_embeds(request)
         self._check_generation_first_logprobs(request)
@@ -646,7 +699,7 @@ class BaseWorker(GenerationExecutor):
                     and not self.llm_args.enable_chunked_prefill):
                 limit = self.llm_args.max_num_tokens
                 if limit and prompt_len > limit:
-                    raise RequestError(
+                    raise RequestRejectedError(
                         f"The prompt length ({prompt_len}) should not exceed "
                         f"max_num_tokens ({limit})")
             max_seq_len = getattr(self, "max_seq_len", None)
@@ -671,7 +724,7 @@ class BaseWorker(GenerationExecutor):
                 # it may fill max_seq_len; max_tokens=1 has the request
                 # complete with that forward in every executor loop.
                 if prompt_len > max_context_length:
-                    raise ValueError(
+                    raise RequestRejectedError(
                         context_length_exceeded_message(
                             max_context_length=max_context_length,
                             num_prompt_tokens=prompt_len))
@@ -681,7 +734,7 @@ class BaseWorker(GenerationExecutor):
                 # Reject (never truncate): the prompt leaves no room for even
                 # one generated token. The message reports the request-level
                 # context limit, not the per-CP-rank arithmetic.
-                raise ValueError(
+                raise RequestRejectedError(
                     context_length_exceeded_message(
                         max_context_length=max_context_length,
                         num_prompt_tokens=prompt_len))
@@ -715,7 +768,7 @@ class BaseWorker(GenerationExecutor):
                         and request.sampling_params.return_generation_logits):
                     # The auxiliary transfer carries the first token's logprobs
                     # but not its vocabulary-sized logits.
-                    raise RequestError(
+                    raise RequestRejectedError(
                         "return_generation_logits is not supported with "
                         "disaggregated schedule_style generation_first.")
                 request_type = request.disaggregated_params.get_request_type()
@@ -835,6 +888,8 @@ class BaseWorker(GenerationExecutor):
             # The input envelope now owns the restored media tensors.
             request.multimodal_params = None
             return req_id
+        except RequestError:
+            raise
         except Exception as e:
             raise RequestError(str(e)) from e
 
@@ -847,6 +902,11 @@ class BaseWorker(GenerationExecutor):
     def _is_checkpoint_leader(self) -> bool:
         """Keep rank-zero response and cancellation handling alive while admission is closed."""
         return self.rank == 0 and self._native_checkpoint() is not None
+
+    def _is_forward_hot_reload_leader(self) -> bool:
+        """Keep rank-zero IPC response delivery alive while hot-reload admission is closed."""
+        return (self.rank == 0 and getattr(self.engine, "_forward_hot_reload",
+                                           None) is not None)
 
     def _require_native_checkpoint(self) -> "NativeCheckpoint":
         """Return enabled native controls, or reject unsupported worker RPCs."""
@@ -1015,6 +1075,63 @@ class BaseWorker(GenerationExecutor):
         self._handle_background_error()
 
         return result
+
+    def _get_forward_hot_reload_control(self):
+        control = getattr(self.engine, "_forward_hot_reload", None)
+        if control is None:
+            raise RuntimeError(
+                "Forward hot reload is disabled; install a trusted startup adapter with "
+                "TLLM_FORWARD_HOT_RELOAD_ADAPTER")
+        return control
+
+    def forward_hot_reload_install(
+            self,
+            source: bytes,
+            sha256: str,
+            operation_id: str,
+            transaction_id: Optional[str] = None) -> dict:
+        """Install trusted source on every worker through authenticated RPC."""
+        return self._get_forward_hot_reload_control().submit(
+            "install",
+            operation_id,
+            source=source,
+            sha256=sha256,
+            transaction_id=transaction_id)
+
+    def forward_hot_reload_restore(
+            self,
+            operation_id: str,
+            transaction_id: Optional[str] = None) -> dict:
+        """Restore the startup forward and recapture graphs on every rank."""
+        return self._get_forward_hot_reload_control().submit(
+            "restore", operation_id, transaction_id=transaction_id)
+
+    def forward_hot_reload_hold(self, operation_id: str) -> dict:
+        """Drain and hold admission for a coordinated PD experiment."""
+        return self._get_forward_hot_reload_control().hold(operation_id)
+
+    def forward_hot_reload_release(self, transaction_id: str,
+                                   expected_version: str) -> dict:
+        """Release a held group only at the coordinator's confirmed version."""
+        return self._get_forward_hot_reload_control().release(
+            transaction_id, expected_version)
+
+    def forward_hot_reload_fence(
+        self,
+        reason: str,
+        expected_transaction_id: Optional[str] = None,
+    ) -> dict:
+        """Fail closed after an ambiguous cross-group transaction outcome."""
+        control = self._get_forward_hot_reload_control()
+        control.fence(
+            RuntimeError(reason),
+            expected_transaction_id=expected_transaction_id,
+        )
+        return control.status()
+
+    def forward_hot_reload_status(self) -> dict:
+        """Read rank-zero state without waiting for an in-flight control action."""
+        return self._get_forward_hot_reload_control().status()
 
     def _check_sleep_wakeup_preconditions(self, method: str) -> None:
         """Validate preconditions shared by sleep() and wakeup().

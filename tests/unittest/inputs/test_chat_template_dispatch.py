@@ -918,7 +918,7 @@ class TestServingChatTemplateGather:
         """Raw-media Responses requests use native IDs only when prefers_native_mm_token_ids."""
         from types import SimpleNamespace
 
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         class _NativeTokenizer:
             chat_template = None

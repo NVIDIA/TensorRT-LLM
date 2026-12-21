@@ -78,7 +78,7 @@ Among these Nemotron models, ``--tool_parser auto`` selects ``qwen3_coder`` only
 for Nemotron 3.5 Super VL (``nemotron_h_omni``). For Nemotron 3 Nano, Super, and
 Ultra (``nemotron_h``), specify ``--tool_parser qwen3_coder`` explicitly.
 
-The module ``tensorrt_llm/serve/tool_parser/qwen3_coder_parser.py`` implements this
+The module ``tensorrt_llm/serve/parsers/tool/qwen3_coder_parser.py`` implements this
 shared format. ``--reasoning_parser`` separately controls reasoning extraction;
 ``nemotron-v3`` and ``nano-v3`` are aliases for the same Nemotron reasoning parser.
 

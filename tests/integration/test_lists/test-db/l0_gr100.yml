@@ -113,6 +113,8 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default TIMEOUT (30)
+  # MV2-EXCEPTION(accuracy-test): pre-merge l0_b300 runs this case on sm_103; this post-merge entry runs it on sm_107.
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen435bA3bNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_mmmu_long_context TIMEOUT (60)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_spcompress_attention[uses_spcompress=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_spcompress_attention[uses_spcompress=True]
@@ -153,8 +155,8 @@ l0_gr100:
   - unittest/_torch/moe/test_moe_lowm_fc2.py::test_runner_forward_dispatch
   - unittest/_torch/moe/test_moe_lowm_fc2.py::test_sm107_fc2_selector_rejects_incompatible_operands_and_cubin
   - unittest/_torch/moe/test_moe_lowm_fc2.py::test_cute_fc2_opt_in_matches_the_fc2_cubin
-  - unittest/_torch/attention/test_flashinfer_trtllm_gen_sm107_p128.py
   - unittest/_torch/attention/sparse/qsa/test_qsa_prims_ts_core.py::test_auto_gates_small_decode_batches
+  - unittest/_torch/attention/test_attention_backends.py::test_trtllm_native_page_sizes_outside_cubin_table
   - unittest/_torch/kernels/parallel/test_nvfp4_quant.py
   # Runs two child processes; the kernels/parallel directory entries of the other lists ignore it.
   - unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
@@ -193,7 +195,7 @@ l0_gr100:
   - unittest/_torch/kernels/parallel/test_kimi_k3_fp8_weight_read_linear.py::test_fine_grained_mxfp8_tactics_match_reference[256]
   - unittest/_torch/kernels/parallel/test_kimi_k3_fp8_weight_read_linear.py::test_fine_grained_mxfp8_bounds_cached_workspace
   - unittest/_torch/kernels/parallel/test_kimi_k3_fp8_weight_read_linear.py::test_forward_nvfp4_matches_gemm_then_fp4_quantize
-  - unittest/_torch/moe/test_kimi_k3_route_sort.py
+  - unittest/_torch/moe/models/kimi_k3/sm10x/test_noaux_tc_route_sort.py
   - unittest/_torch/moe/test_moe_sorted_routing.py::test_backend_runs_on_sorted_routing[1-CUTEDSL_FC12]
   - unittest/_torch/moe/test_moe_sorted_routing.py::test_backend_runs_on_sorted_routing[8-CUTEDSL_FC12]
   - unittest/_torch/moe/test_moe_sorted_routing.py::test_backend_runs_on_sorted_routing[64-CUTEDSL_FC12]
