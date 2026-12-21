@@ -16623,8 +16623,9 @@ class PyExecutor:
         """Return the first generated token of newly received disagg requests.
 
         With ``ride_transfer_flush`` the caller's ``_flush_pending_transfer_responses``
-        later in this iteration, before any later token of these requests, delivers
-        them: under multi-rank attention DP that spares a response gather.
+        later in this iteration, after ``_forward_step`` has queued the first decode
+        step on the GPU and before any later token of these requests, delivers them;
+        under multi-rank attention DP that also spares a response gather.
         """
         new_responses = []
         for req in scheduled_batch.generation_requests:
@@ -16639,9 +16640,10 @@ class PyExecutor:
                     continue
                 new_responses.append((req.py_request_id, response))
 
-        if (ride_transfer_flush and self.enable_attention_dp
-                and self.dist.world_size != 1):
-            self._pending_transfer_responses.extend(new_responses)
+        pending = getattr(self, "_pending_transfer_responses", None)
+        if ride_transfer_flush and pending is not None:
+            if new_responses:
+                pending.extend(new_responses)
             return
         self._enqueue_responses(new_responses)
 

@@ -699,6 +699,39 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         super().update_for_spec_dec()
         self.on_update_kv_lens()
 
+    def advance_spec_decode_step(self, batch_size: int, *, refresh_mapping: bool = True) -> None:
+        """Advance ``kv_lens_cuda[:batch_size]`` by 1 and optionally rebuild the QSA row mapping."""
+        can_fuse = (
+            self.qsa_has_local_layers
+            and self.num_contexts == 0
+            and self.num_seqs == batch_size
+            and self.num_tokens == batch_size
+            and batch_size > 0
+        )
+        if can_fuse:
+            from .kernels import triton_qsa_add_kv_lens, triton_qsa_decode_token_mapping
+
+            if refresh_mapping:
+                triton_qsa_decode_token_mapping(
+                    kv_lens=self.kv_lens_cuda[:batch_size],
+                    seq_lens=self.seq_lens_cuda[:batch_size],
+                    request_indices=self.qsa_req_idx_per_token[:batch_size],
+                    logical_positions=self.qsa_logical_positions[:batch_size],
+                    sequence_lengths=self.qsa_sequence_lengths[:batch_size],
+                    visible_blocks=self.qsa_visible_blocks[:batch_size],
+                    compress_ratio=self.sparse_metadata_params.compress_ratio,
+                    kv_delta=1,
+                    write_kv=True,
+                )
+            else:
+                triton_qsa_add_kv_lens(self.kv_lens_cuda[:batch_size], 1)
+        else:
+            self.kv_lens_cuda[:batch_size] += 1
+        super().update_for_spec_dec()
+        super().on_update_kv_lens()
+        if not can_fuse and self.qsa_has_local_layers and refresh_mapping:
+            self._refresh_qsa_token_mapping()
+
 
 def _plain_block_offsets_copy(manager: object, block_offsets: Optional[torch.Tensor]) -> bool:
     """Require an explicit capability from the manager that owns the destination."""

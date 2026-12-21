@@ -1337,14 +1337,19 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata.use_spec_decoding = False
                 else:
                     if hasattr(attn_metadata, 'kv_lens_cuda'):
-                        if (step0 is not None and i + 1 < runtime_draft_len
+                        more_draft = i + 1 < runtime_draft_len
+                        if (step0 is not None and more_draft
                                 and self._draft_folds_kv_lens_increment):
                             # The next MTP pass applies it (in its fused
                             # input launch when it takes one).
                             inputs["kv_lens_increment"] = batch_size
+                            attn_metadata.update_for_spec_dec()
+                        elif hasattr(attn_metadata, "advance_spec_decode_step"):
+                            attn_metadata.advance_spec_decode_step(
+                                batch_size, refresh_mapping=more_draft)
                         else:
                             attn_metadata.kv_lens_cuda[:batch_size] += 1
-                        attn_metadata.update_for_spec_dec()
+                            attn_metadata.update_for_spec_dec()
         next_new_tokens = None
         if token_buffer is not None:
             next_draft_tokens = token_buffer[1:].t()

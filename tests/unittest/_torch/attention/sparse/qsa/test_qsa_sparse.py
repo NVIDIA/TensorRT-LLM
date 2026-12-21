@@ -2581,3 +2581,36 @@ def test_qsa_draft_table_replays_the_refreshed_draft_pages(monkeypatch) -> None:
 
     torch.testing.assert_close(target_seen, target_slots)
     torch.testing.assert_close(draft_seen, draft_slots)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_qsa_advance_spec_decode_step_mapping_and_final_skip(monkeypatch) -> None:
+    """``advance_spec_decode_step`` fuses ``kv_lens_cuda += 1`` with mapping or skips it on final."""
+    md = _qsa_metadata_with_draft(monkeypatch, draft_layout=None)
+    monkeypatch.setattr(TrtllmAttentionMetadata, "update_for_spec_dec", lambda self: None)
+    monkeypatch.setattr(TrtllmAttentionMetadata, "on_update_kv_lens", lambda self: None)
+    num_seqs = 3
+    md.num_contexts = 0
+    md.num_seqs = num_seqs
+    md.num_tokens = num_seqs
+    md.seq_lens_cuda = torch.ones(num_seqs, dtype=torch.int32, device="cuda")
+    md.kv_lens_cuda = torch.tensor([32, 40, 48], dtype=torch.int32, device="cuda")
+
+    md.advance_spec_decode_step(num_seqs, refresh_mapping=True)
+    torch.cuda.synchronize()
+    expected_kv = torch.tensor([33, 41, 49], dtype=torch.int32, device="cuda")
+    torch.testing.assert_close(md.kv_lens_cuda, expected_kv)
+    torch.testing.assert_close(
+        md.qsa_logical_positions[:num_seqs], (expected_kv - 1).to(torch.int64)
+    )
+    torch.testing.assert_close(md.qsa_sequence_lengths[:num_seqs], expected_kv)
+    torch.testing.assert_close(md.qsa_visible_blocks[:num_seqs], expected_kv // 4)
+
+    md.qsa_sequence_lengths[:num_seqs].fill_(-77)
+    md.advance_spec_decode_step(num_seqs, refresh_mapping=False)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(md.kv_lens_cuda, expected_kv + 1)
+    torch.testing.assert_close(
+        md.qsa_sequence_lengths[:num_seqs],
+        torch.full((num_seqs,), -77, dtype=torch.int32, device="cuda"),
+    )

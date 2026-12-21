@@ -7692,6 +7692,48 @@ def test_first_token_response_carries_the_prefill_logits(monkeypatch, overlap):
         assert torch.equal(response.result.generation_logits, first_logits.transpose(0, 1))
 
 
+def test_first_token_response_rides_transfer_flush_without_adp():
+    """``ride_transfer_flush=True`` defers admitted first-token responses even without ADP."""
+    executor = _first_token_executor(overlap=True)
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
+    executor._merged_transfer_flush = None
+
+    def new_req(req_id: int):
+        res = PyResult(
+            prompt_len=4,
+            max_new_tokens=4,
+            use_device_memory=False,
+            streaming=True,
+            use_chunked_generation_logits=False,
+        )
+        return _prepared_gen_request(req_id, res)
+
+    req = new_req(11)
+    executor._handle_first_token_response(
+        types.SimpleNamespace(generation_requests=[req]), ride_transfer_flush=True
+    )
+    assert 11 not in executor._response_channel.responses
+    assert len(executor._pending_transfer_responses) == 1
+
+    # Steady pass (already admitted) queues nothing new; flush publishes req 11.
+    req.py_batch_idx = 0
+    executor._handle_first_token_response(
+        types.SimpleNamespace(generation_requests=[req]), ride_transfer_flush=True
+    )
+    assert len(executor._pending_transfer_responses) == 1
+    executor._flush_pending_transfer_responses(merge=True)
+    assert not executor._pending_transfer_responses
+    assert len(executor._response_channel.responses[11]) == 1
+
+    # Direct calls without ride_transfer_flush still enqueue immediately.
+    executor._handle_first_token_response(
+        types.SimpleNamespace(generation_requests=[new_req(12)]), ride_transfer_flush=False
+    )
+    assert not executor._pending_transfer_responses
+    assert len(executor._response_channel.responses[12]) == 1
+
+
 def _make_gen_only_stream_request(request_id, decoding_iter):
     request = MagicMock()
     request.py_request_id = request_id
