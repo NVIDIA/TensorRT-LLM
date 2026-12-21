@@ -92,6 +92,11 @@ def reset(monkeypatch):
     monkeypatch.delenv(shd.DISABLE_ENV, raising=False)
     monkeypatch.delenv(shd.MASTER_ENV, raising=False)
     monkeypatch.delenv(shd.CONFIG_PATH_ENV, raising=False)
+    # The EGM switch is read from the environment, and its latch writes MC_*
+    # variables; setenv first, so teardown restores keys the latch creates.
+    for name in (shd.STORE_EGM_ENV, *shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     yield
     shd._ACTIVE = None
 
@@ -1780,8 +1785,6 @@ def test_fleet_vote_and_late_phase():
         wait_startup=lambda: calls.append("wait"),
         register_late=lambda: calls.append("late"),
         late_delay_seconds=0.0,
-        hbm_lend=None,
-        lend_hbm=lambda: calls.append("hbm"),
     )
     executor = SimpleNamespace()
     creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
@@ -1792,18 +1795,32 @@ def test_fleet_vote_and_late_phase():
     creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
     assert calls == ["wait"]
 
-    # The GPU memory lend runs after warmup even when the host late size waits.
-    calls.clear()
-    donor.hbm_lend = object()
-    creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
-    assert calls == ["wait", "hbm"]
+    # Over EGM, a peer on this node whose segment the job cgroup missed stops
+    # lending here too, before the late shares; a peer elsewhere does not.
+    import platform
 
-    # Another rank's failed lend fails this rank too.
-    calls.clear()
-    votes = ScriptedDist([[None, None], [None, "rank 1: lend failed"]])
-    with pytest.raises(RuntimeError, match="rank 1: lend failed"):
+    stopped = []
+    for host, expect in ((platform.node(), ["egm_uncharged"]), ("other-host", [])):
+        calls.clear()
+        stopped.clear()
+        donor = SimpleNamespace(
+            wait_startup=lambda: calls.append("wait"),
+            register_late=lambda: calls.append("late"),
+            late_delay_seconds=0.0,
+            egm=True,
+            egm_stop=None,
+            stop_lending=stopped.append,
+        )
+        votes = ScriptedDist(
+            [
+                [None, None],
+                [None, (host, "egm_uncharged")],
+                [None, None],
+                [None, (host, None)],
+            ]
+        )
         creator._register_store_host_donor_late(executor, donor, votes)
-    assert calls == ["wait", "hbm"]
+        assert stopped == expect and calls == ["wait", "late"]
 
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)

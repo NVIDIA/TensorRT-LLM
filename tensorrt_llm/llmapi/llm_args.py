@@ -4116,7 +4116,7 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
 
 
 class StoreHostDonorConfig(StrictBaseModel):
-    """Plain host memory this server lends to a Mooncake store pool.
+    """Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.
 
     The worker itself registers the memory with the pool's master, so no KV
     connector and no helper process is needed; a server that also runs the
@@ -4126,7 +4126,8 @@ class StoreHostDonorConfig(StrictBaseModel):
     bound there (in a container this needs --cap-add SYS_NICE). Every server
     on a node lends the sizes, and in a disaggregated config a top-level
     store_host_donor is copied into every server section.
-    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
+    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off. With
+    TLLM_MOONCAKE_STORE_EGM=1, it lends the host memory as EGM over NVLink.
     """
     master: Optional[str] = Field(
         None,
@@ -4139,9 +4140,10 @@ class StoreHostDonorConfig(StrictBaseModel):
         "rdma",
         status="prototype",
         telemetry=False,
-        description="Transport the pool reaches this memory over. Only rdma: "
-        "a tcp segment is committed only when the pool writes it, so the "
-        "room checks before registration could not hold.")
+        description="Transport the pool reaches this memory over. Only rdma "
+        "can be set: the pool commits a tcp segment only when it writes it, so "
+        "room checks could not hold. TLLM_MOONCAKE_STORE_EGM=1 lends over nvlink "
+        "instead.")
     device_name: Optional[str] = Field(
         None,
         status="prototype",
@@ -4216,10 +4218,10 @@ class StoreHostDonorConfig(StrictBaseModel):
         status="prototype",
         telemetry=False,
         description="GPU memory each rank lends to the pool, as a binary size "
-        "('64GiB') or a byte count. It is allocated after warmup and CUDA "
-        "graph capture, from memory the KV cache left free, and needs a "
-        "Mooncake release with MooncakeDistributedStore.mount_buffer; with an "
-        "older release nothing is lent.")
+        "('64GiB') or a byte count. The rank allocates it after CUDA graph "
+        "capture, from memory the KV cache leaves free. It needs a Mooncake "
+        "binding whose mount_segment takes caller memory; startup refuses the "
+        "setting otherwise.")
 
     @field_validator("startup_size_per_node",
                      "late_size_per_node",

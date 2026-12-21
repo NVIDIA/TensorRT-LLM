@@ -76,10 +76,11 @@ after a get, so the store never touches the KV pools themselves.
 Under ``TLLM_MOONCAKE_STORE_EGM=1`` the store runs over NVLink with EGM
 segments that the store host donor provides (see
 `MooncakeStoreConnectorConfig.with_store_transport`). Pages then move between
-EGM and the KV pool by NVLink copy, with no registration and no staging: each
-call is grouped by segment, an asynchronous load is spread over
-`EGM_LOAD_STREAMS` copy threads, and the executor loop is asked to leave the
-legacy default stream.
+EGM and the KV pool by NVLink copy, with no registration and no staging. Each
+load groups its copies by source segment, an asynchronous load of at least
+`EGM_LOAD_STREAMS` x `FANOUT_MIN_PAGES` pages is spread over that many copy
+threads, saves keep the store's placement, and the executor loop is asked to
+leave the legacy default stream.
 """
 
 import dataclasses
@@ -89,7 +90,7 @@ import traceback
 from collections import defaultdict
 from contextlib import contextmanager
 from queue import Queue
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -97,7 +98,12 @@ from tensorrt_llm._utils import mpi_allgather, mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
-from ...store_host_donor import EGM_PROTOCOL, adopt_store_segment, egm_wheel_check
+from ...store_host_donor import (
+    EGM_PROTOCOL,
+    adopt_store_segment,
+    egm_lending_stopped,
+    egm_wheel_check,
+)
 from ..kv_cache_connector import (
     AllocationFence,
     KvCacheConnectorShutdownIncomplete,
@@ -217,27 +223,35 @@ def _open_store(config: MooncakeStoreConnectorConfig):
     setup_kwargs = {}
     if config.tenant_id:
         setup_kwargs["tenant_id"] = config.tenant_id
-    status = store.setup(
-        hostname,
-        config.metadata_server,
-        config.global_segment_size,
-        config.local_buffer_size,
-        config.protocol,
-        config.device_name,
-        config.master_server_address,
-        **setup_kwargs,
-    )
-    if status != 0:
-        raise RuntimeError(
-            f"MooncakeDistributedStore.setup failed with status {status} "
-            f"(master={config.master_server_address!r}, "
-            f"metadata={config.metadata_server!r}, protocol={config.protocol!r}, "
-            f"global_segment_size={config.global_segment_size}). The master "
-            "must already be accepting connections; the protocol and device "
-            "must be usable from this host; and this node must have the "
-            "segment's worth of memory to spare once every rank on it has "
-            f"claimed one. Check the config named by {CONFIG_PATH_ENV}."
+    try:
+        status = store.setup(
+            hostname,
+            config.metadata_server,
+            config.global_segment_size,
+            config.local_buffer_size,
+            config.protocol,
+            config.device_name,
+            config.master_server_address,
+            **setup_kwargs,
         )
+        if status != 0:
+            raise RuntimeError(
+                f"MooncakeDistributedStore.setup failed with status {status} "
+                f"(master={config.master_server_address!r}, "
+                f"metadata={config.metadata_server!r}, protocol={config.protocol!r}, "
+                f"global_segment_size={config.global_segment_size}). The master "
+                "must already be accepting connections; the protocol and device "
+                "must be usable from this host; and this node must have the "
+                "segment's worth of memory to spare once every rank on it has "
+                f"claimed one. Check the config named by {CONFIG_PATH_ENV}."
+            )
+    except BaseException:
+        # The caller never receives this client, so close it here.
+        try:
+            store.close()
+        except Exception as exc:  # noqa: BLE001 - the setup failure is the one to report
+            logger.warning(f"mooncake-store close after a failed setup failed: {exc}")
+        raise
     return store, hostname
 
 
@@ -256,7 +270,7 @@ EGM_LOAD_STREAMS = 2
 FANOUT_MIN_PAGES = 32
 
 
-def _fanout_ranges(count: int, ways: int):
+def _fanout_ranges(count: int, ways: int) -> Iterator[Tuple[int, int]]:
     """Split `count` pages into at most `ways` contiguous ranges of near-equal size."""
     parts = max(1, min(ways, count // max(1, FANOUT_MIN_PAGES)))
     base, extra = divmod(count, parts)
@@ -323,23 +337,6 @@ def _wait_event(event: Optional[torch.cuda.Event]) -> None:
         wait_event(event)
 
 
-def _store_statuses(count: int, call, *args) -> List[Optional[int]]:
-    """Per-key integer statuses of a batched store call, None where unknown.
-
-    A call that raises or answers in the wrong shape leaves every status unknown.
-    """
-    try:
-        result = call(*args)
-    except Exception:  # noqa: BLE001 - the store boundary; an unknown status is retried
-        return [None] * count
-    if not isinstance(result, (list, tuple)) or len(result) != count:
-        return [None] * count
-    return [
-        value if isinstance(value, int) and not isinstance(value, bool) else None
-        for value in result
-    ]
-
-
 def _exchange_startup_outcome(
     world_size: int, value: Any, error: Optional[BaseException], step: str
 ) -> List[Any]:
@@ -397,20 +394,12 @@ def _agreed_store_transport(
     return resolved
 
 
-def _replicate_config(
-    soft_pin_ttl_ms: Optional[int],
-    group_ids: Optional[Sequence[str]] = None,
-    same_node: bool = False,
-):
+def _replicate_config(soft_pin_ttl_ms: Optional[int], group_ids: Optional[Sequence[str]] = None):
     """The Mooncake `ReplicateConfig` for one put call, or None for the store's defaults.
 
     Args:
         soft_pin_ttl_ms: Soft-pin every page of the call for this long, if set.
         group_ids: One eviction group per key of the call, if set.
-        same_node: Set ``prefer_alloc_in_same_node``, the only put option that
-            makes Mooncake submit one transfer per target segment instead of
-            one per page; it also places new pages on the writer's own node
-            first. Used for EGM saves.
 
     Returns:
         A `mooncake.store.ReplicateConfig`, or None when no option is set, in
@@ -419,7 +408,7 @@ def _replicate_config(
     Raises:
         ImportError: When the installed bindings predate either option.
     """
-    if soft_pin_ttl_ms is None and group_ids is None and not same_node:
+    if soft_pin_ttl_ms is None and group_ids is None:
         return None
     try:
         import mooncake.store as mooncake_store
@@ -430,8 +419,6 @@ def _replicate_config(
             config.soft_pin_ttl_ms = soft_pin_ttl_ms
         if group_ids is not None:
             config.group_ids = list(group_ids)
-        if same_node:
-            config.prefer_alloc_in_same_node = True
     except (ImportError, AttributeError) as exc:
         raise ImportError(
             "mooncake_store.soft_pin_ttl_ms and group_blocks need "
@@ -687,9 +674,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: chosen only after the final batch, so on a disaggregated server the
     #: pages each admitted request needs to finish have to stay free.
     requires_completion_reservation = True
-    #: Read by the executor when its loop starts: True keeps the loop off the
-    #: legacy default stream (EGM copies; see `_open_egm_direct`).
-    wants_private_loop_stream = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -901,12 +885,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         host_tier_bytes = (
             llm_args.kv_cache_config.host_cache_size if self.accepts_cache_tiers_below_gpu else None
         )
-        # Every rank joins one exchange after this setup (under EGM, after its
-        # segment adoption), so a rank that fails anywhere in it fails every
-        # rank instead of leaving the others in a later startup collective.
+        # Every rank joins one exchange after this setup, under EGM after its
+        # segment adoption. A rank that fails anywhere in it then fails every
+        # rank, instead of leaving the others in a later startup collective.
         egm = self._config.protocol == EGM_PROTOCOL
+        # Every NVLink copy submit host-waits on the calling thread's
+        # per-thread default stream, which is ordered behind the legacy
+        # default stream; ask the executor to keep its loop off the latter.
+        self.wants_private_loop_stream = egm
         setup_error: Optional[BaseException] = None
         try:
+            if egm and egm_lending_stopped():
+                # The donor adopts nothing once lending stopped, so the node
+                # budget counts no segment for this rank.
+                store_bytes = 0
             self._node_available_bytes = validate_node_budget(
                 dataclasses.replace(self._config, global_segment_size=store_bytes),
                 may_encode_pages=may_encode_pages,
@@ -948,13 +940,22 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     store_bytes,
                     self._config.master_server_address,
                     self._config.metadata_server,
+                    # The address `_open_store` registers this rank under, so
+                    # the ledger and the master name the segment alike.
+                    hostname=self._config.local_hostname
+                    or local_address(self._config.master_server_address),
                 )
         except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
             setup_error = exc
         _exchange_startup_outcome(self._world_size, None, setup_error, "setup")
 
-        self._store, self._segment_host = _open_store(self._config)
+        # Opening the store connects this rank (under EGM it also installs the
+        # NVLink transport), which can fail on one rank alone, so it is voted
+        # too. Every rank closes what it opened when any rank failed.
+        self._store = None
+        open_error: Optional[BaseException] = None
         try:
+            self._store, self._segment_host = _open_store(self._config)
             record_segment(
                 self._run_dir,
                 host=self._segment_host,
@@ -963,16 +964,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 role=self._config.role.value,
                 model_key=self._model_key,
             )
+        except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
+            open_error = exc
+        try:
+            _exchange_startup_outcome(self._world_size, None, open_error, "open")
         except BaseException:
-            # The store is all this worker holds yet, and a worker that failed to build is never shut down.
-            try:
-                self._store.close()
-            except Exception as exc:  # noqa: BLE001 - the original error is the one to report
-                logger.warning(
-                    f"mooncake-store close after a failed start failed: {type(exc).__name__}: {exc}"
-                )
-            # Not closed again by `shutdown`.
-            self._store = None
+            self._close_store_after_failed_start()
             raise
 
         global _LOCAL_WORKER
@@ -984,7 +981,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"(attention shard {self._attention_rank}/{self._attention_world_size}, "
             f"role={self._config.role.value}, model_key={self._model_key}, "
             f"master={self._config.master_server_address}, "
-            f"segment={self._config.global_segment_size / (1 << 30):.1f} GiB "
+            f"segment={store_bytes / (1 << 30):.1f} GiB "
             f"on {self._segment_host}"
             f"{f', soft_pin_ttl_ms={self._soft_pin_ttl_ms}' if self._soft_pin_ttl_ms is not None else ''}"
             f"{', group_blocks=1' if self._group_blocks else ''}"
@@ -1434,17 +1431,25 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "staging_buffer_bytes or lower transfer_batch_size."
             )
 
+    def _close_store_after_failed_start(self) -> None:
+        """Close the store of a worker whose start failed, which is never shut down."""
+        if self._store is None:
+            return
+        try:
+            status = self._store.close()
+        except Exception as exc:  # noqa: BLE001 - the original error is the one to report
+            status = f"{type(exc).__name__}: {exc}"
+        if status not in (0, None):
+            # Kept, as `shutdown` keeps a store whose close failed: what it
+            # registered may still be in use.
+            logger.warning(f"mooncake-store close after a failed start failed: {status}")
+            return
+        self._store = None
+
     def _open_egm_direct(self) -> None:
         """Arm the EGM path: copies go straight into the KV pages, grouped by
         segment, with nothing registered and nothing staged."""
         self._egm_direct = True
-        # Every NVLink copy submit host-waits on the calling thread's
-        # per-thread default stream, which is ordered behind the legacy
-        # default stream; ask the executor to keep its loop off the latter.
-        self.wants_private_loop_stream = True
-        if self._config.role.saves and not self._group_blocks:
-            # The shared put config; with block groups `_put` builds one per call.
-            self._put_config = _replicate_config(self._soft_pin_ttl_ms, same_node=True)
 
     def _warn_raised_to_one_page(
         self, labels: List[str], budget: int, page_bytes: int, *, split: bool = False
@@ -2805,11 +2810,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
             if self._group_blocks:
                 # One group per key that survived the existence filter.
-                page_groups = [batch_groups[i] for i in pending]
                 put_args += (
-                    _replicate_config(
-                        self._soft_pin_ttl_ms, page_groups, same_node=self._egm_direct
-                    ),
+                    _replicate_config(self._soft_pin_ttl_ms, [batch_groups[i] for i in pending]),
                 )
             elif self._put_config is not None:
                 put_args += (self._put_config,)
@@ -2862,9 +2864,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Filtered first, so a page already in the pool costs no encode.
         pending: List[Tuple[str, int, int]] = []
         for chunk in _batched(items, self._batch_size):
-            present = _store_statuses(
-                len(chunk), self._store.batch_is_exist, [key for key, _, _ in chunk]
-            )
+            present = self._store.batch_is_exist([key for key, _, _ in chunk])
+            if len(present) != len(chunk):
+                # Unreadable as an answer per page: write them all.
+                pending.extend(chunk)
+                continue
             pending.extend(
                 item
                 for item, status in zip(chunk, present)

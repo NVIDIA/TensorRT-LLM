@@ -36,22 +36,28 @@ class LendStore:
 
     instances = []
 
-    def __init__(self, *, mount_ret=0, journal=None):
+    def __init__(self, *, mount_ret=0, mount_ids=None, setup_ret=0, journal=None):
         self.calls = [] if journal is None else journal
-        self.mount_ret = mount_ret
+        self.mount_ret, self.mount_ids, self.setup_ret = mount_ret, mount_ids, setup_ret
         self.unmount_status = 0
         LendStore.instances.append(self)
 
     def setup(self, *args):
         self.calls.append(("setup", *args))
-        return 0
+        return self.setup_ret
 
     def get_hostname(self):
         return "10.0.0.2:12345"
 
-    def mount_buffer(self, pointer, size, protocol="tcp", location="*"):
-        self.calls.append(("mount_buffer", pointer, size, protocol, location))
-        return {"ret": self.mount_ret, "segment_ids": [] if self.mount_ret else ["seg-a"]}
+    def mount_segment(self, buffer_ptr, size, protocol="tcp", location=""):
+        """mount_segment(self: Store, buffer_ptr: int, size: int, protocol: str = 'tcp', location: str = '') -> dict"""
+        self.calls.append(("mount_segment", buffer_ptr, size, protocol))
+        if self.mount_ret == "raise":
+            raise RuntimeError("transport error")
+        ids = (
+            self.mount_ids if self.mount_ids is not None else ([] if self.mount_ret else ["seg-a"])
+        )
+        return {"ret": self.mount_ret, "segment_ids": ids}
 
     def unmount_segment(self, ids, grace):
         self.calls.append(("unmount_segment", list(ids), grace))
@@ -60,6 +66,19 @@ class LendStore:
     def close(self):
         self.calls.append(("close",))
         return 0
+
+
+class _Returning(LendStore):
+    """A client whose mount returns ``result`` as is."""
+
+    def __init__(self, result, journal):
+        super().__init__(journal=journal)
+        self.result = result
+
+    def mount_segment(self, buffer_ptr, size, protocol="tcp", location=""):
+        """mount_segment(self: Store, buffer_ptr: int, size: int) -> dict"""
+        self.calls.append(("mount_segment", buffer_ptr, size, protocol))
+        return self.result
 
 
 class Buffer:
@@ -118,11 +137,11 @@ def make_lend(journal, *, store=None, free=80 * GIB):
 def test_mount_then_retire_in_order(logs):
     journal = []
     lend = make_lend(journal)
-    assert lend.mount("10.0.0.2")
+    lend.mount("10.0.0.2")
     assert journal == [
         ("setup", "10.0.0.2", "P2PHANDSHAKE", 0, 0, "rdma", "mlx5_0", MASTER),
         ("allocate", 16 * GIB, 1, "rdma"),
-        ("mount_buffer", POINTER, 16 * GIB, "rdma", "*"),
+        ("mount_segment", POINTER, 16 * GIB, "rdma"),
     ]
     (record,) = tagged(logs, "MOUNTED")
     assert record["bytes"] == 16 * GIB and record["segment"] == "10.0.0.2:12345"
@@ -138,17 +157,34 @@ def test_mount_then_retire_in_order(logs):
     assert lend.close()
 
 
-def test_a_release_without_mount_buffer_lends_nothing(logs):
-    journal = []
-
+def test_a_binding_that_cannot_mount_caller_memory_is_refused_at_start(monkeypatch):
     class Old:
-        def setup(self, *args):
-            raise AssertionError("no client may be set up")
+        def mount_segment(self, size, protocol="tcp"):
+            """mount_segment(self: Store, size: int, protocol: str = 'tcp') -> int"""
 
-    lend = make_lend(journal, store=Old)
-    assert lend.mount("10.0.0.2") is False and journal == []
-    (record,) = tagged(logs, "UNSUPPORTED")
-    assert "mount_buffer" in record["reason"]
+    monkeypatch.setattr(gpudirect, "select_registration_path", lambda *a, **kw: None)
+    with pytest.raises(ValueError, match="hbm_lend_size_per_gpu"):
+        shd.start_store_host_donor(
+            config(),
+            rank=0,
+            local_rank=0,
+            local_size=4,
+            environ={},
+            numa_nodes=[0, 1],
+            store_factory=Old,
+            bind_thread=lambda node: None,
+        )
+    with pytest.raises(ValueError, match="buffer_ptr"):
+        lend_mod.hbm_lend_binding_check(Old)
+    lend_mod.hbm_lend_binding_check(LendStore)
+
+
+def test_a_buffer_that_cannot_be_freed_fails_retirement():
+    journal = []
+    lend = make_lend(journal)
+    lend.mount("10.0.0.2")
+    lend.buffer.free = lambda: False
+    assert not lend.close() and lend.buffer is not None and lend.store is not None
 
 
 def test_the_protocol_picks_the_buffer_kind(monkeypatch):
@@ -172,6 +208,62 @@ def test_failures_take_nothing_or_release_what_they_took():
         lend.mount("10.0.0.2")
     assert journal[-2:] == [("free", POINTER), ("close",)]
     assert lend.store is None and lend.buffer is None
+
+    # A failed setup closes its client and allocates nothing.
+    journal.clear()
+    lend = make_lend(journal, store=functools.partial(LendStore, setup_ret=-1, journal=journal))
+    with pytest.raises(RuntimeError, match="setup failed"):
+        lend.mount("10.0.0.2")
+    assert [call[0] for call in journal] == ["setup", "close"] and lend.store is None
+
+    # A failed mount that still returned segments unmounts them before freeing.
+    journal.clear()
+    store = functools.partial(LendStore, mount_ret=-1, mount_ids=["seg-b"], journal=journal)
+    lend = make_lend(journal, store=store)
+    with pytest.raises(RuntimeError, match="status -1"):
+        lend.mount("10.0.0.2")
+    assert journal[-3:] == [("unmount_segment", ["seg-b"], 0), ("free", POINTER), ("close",)]
+
+    # A success without segment ids cannot be unmounted: the buffer is kept.
+    journal.clear()
+    store = functools.partial(LendStore, mount_ret=0, mount_ids=[], journal=journal)
+    lend = make_lend(journal, store=store)
+    with pytest.raises(RuntimeError, match="without segment ids"):
+        lend.mount("10.0.0.2")
+    assert not lend.close() and ("free", POINTER) not in journal
+
+    # Segments unmount one at a time; a retry names only those still mounted.
+    journal.clear()
+    store = functools.partial(LendStore, mount_ids=["a", "b"], journal=journal)
+    lend = make_lend(journal, store=store)
+    lend.mount("10.0.0.2")
+    failing = lend.store
+    real = failing.unmount_segment
+    failing.unmount_segment = lambda ids, grace: -1 if ids == ["b"] else real(ids, grace)
+    assert not lend.close() and lend.segment_ids == ["b"]
+    failing.unmount_segment = real
+    assert lend.close()
+    unmounts = [call[1] for call in journal if call[0] == "unmount_segment"]
+    assert unmounts == [["a"], ["b"]]
+
+    # A result that is not a status and a list of ids keeps the buffer.
+    for bad in ({"ret": "0", "segment_ids": None}, {"ret": 0, "segment_ids": "abc"}, None):
+        journal.clear()
+        store = functools.partial(LendStore, journal=journal)
+        lend = make_lend(journal, store=store)
+        lend._store_factory = lambda bad=bad: _Returning(bad, journal)
+        with pytest.raises(RuntimeError, match="not a status"):
+            lend.mount("10.0.0.2")
+        assert not lend.close() and ("free", POINTER) not in journal
+
+    # A mount that raised may have mounted the buffer: it is kept.
+    journal.clear()
+    lend = make_lend(
+        journal, store=functools.partial(LendStore, mount_ret="raise", journal=journal)
+    )
+    with pytest.raises(RuntimeError, match="transport error"):
+        lend.mount("10.0.0.2")
+    assert not lend.close() and lend.buffer is not None and ("free", POINTER) not in journal
 
 
 def config(**fields):

@@ -259,6 +259,13 @@ class KvCacheConnectorWorker(ABC):
     #: `__init__`, since the manager is built after the connector. Must be the
     #: same on every rank.
     requires_completion_reservation: bool = False
+    #: Ask the executor to run its loop on a private CUDA stream instead of
+    #: the legacy default stream. Set it when the connector's transfer engine
+    #: host-waits on its own thread's per-thread default stream, which the
+    #: legacy default stream would order behind every forward. Only an
+    #: explicit True counts, and a `capacity_only` worker's is ignored. May be
+    #: set per instance in `__init__`. Must be the same on every rank.
+    wants_private_loop_stream: bool = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -990,6 +997,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
     requires_block_aligned_reuse: bool = False
     drops_reuse_match_backoff: bool = False
     requires_completion_reservation: bool = False
+    wants_private_loop_stream: bool = False
 
     def __init__(
         self,
@@ -1056,6 +1064,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         )
         self.requires_completion_reservation = (
             worker.requires_completion_reservation is True and not self.capacity_only
+        )
+        #: See `KvCacheConnectorWorker.wants_private_loop_stream`.
+        self.wants_private_loop_stream = (
+            getattr(worker, "wants_private_loop_stream", False) is True and not self.capacity_only
         )
         if self.reports_failed_loads:
             self._validate_failed_load_reporting(worker)
@@ -1208,6 +1220,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 self.drops_reuse_match_backoff,
                 self.requires_completion_reservation,
                 self.reports_failed_loads,
+                self.wants_private_loop_stream,
             )
             # Attention-DP owners check only their own probe, since their
             # connector callbacks are owner-local.
@@ -1235,6 +1248,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 "reports_failed_loads": (
                     "Some ranks would poll for failed loads and restart the request "
                     "while the others raise on the same failure."
+                ),
+                "wants_private_loop_stream": (
+                    "Ranks would run their executor loops on different CUDA streams, so "
+                    "the transfer engine's waits would order differently on each rank."
                 ),
             }
             for index, (declaration, consequence) in enumerate(split_consequences.items(), start=1):

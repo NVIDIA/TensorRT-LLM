@@ -341,6 +341,7 @@ def test_ranks_that_disagree_about_capacity_only_are_rejected(
         (3, "drops_reuse_match_backoff", "prefixes of different lengths"),
         (4, "requires_completion_reservation", "admit different requests"),
         (5, "reports_failed_loads", "poll for failed loads"),
+        (6, "wants_private_loop_stream", "different CUDA streams"),
     ],
 )
 def test_a_split_declaration_names_its_own_consequence(

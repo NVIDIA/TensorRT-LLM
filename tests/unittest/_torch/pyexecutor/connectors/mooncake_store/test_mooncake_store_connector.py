@@ -1432,13 +1432,12 @@ def _record_put_configs(monkeypatch):
     """Replace the `ReplicateConfig` factory; each call returns a namespace of its arguments."""
     built = []
 
-    def fake_config(soft_pin_ttl_ms, group_ids=None, same_node=False):
-        if soft_pin_ttl_ms is None and group_ids is None and not same_node:
+    def fake_config(soft_pin_ttl_ms, group_ids=None):
+        if soft_pin_ttl_ms is None and group_ids is None:
             return None
         config = SimpleNamespace(
             soft_pin_ttl_ms=soft_pin_ttl_ms,
             group_ids=None if group_ids is None else list(group_ids),
-            same_node=same_node,
         )
         built.append(config)
         return config
@@ -1466,20 +1465,6 @@ def test_worker_save_soft_pins_every_page_when_configured(store_config, fake_sto
     assert built[0].group_ids is None
     assert len(fake_store.put_calls) == 2
     assert fake_store.put_options == [((built[0],), {}), ((built[0],), {})]
-
-
-def test_worker_grouped_put_keeps_egm_placement(store_config, fake_store, monkeypatch):
-    """Over EGM a grouped put still asks for a same-node replica."""
-    built = _record_put_configs(monkeypatch)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        worker._egm_direct = True
-        hashes = [bytes([index]) * 16 for index in range(2)]
-        _save_two_pages(worker)
-        groups = [worker._namespaces[0].group(digest) for digest in hashes]
-    assert built[-1].group_ids == groups
-    assert built[-1].same_node is True
-    assert fake_store.put_options == [((built[-1],), {})]
 
 
 @pytest.mark.parametrize("role", ["consumer", "capacity"])
@@ -5563,7 +5548,7 @@ def egm_env(monkeypatch):
     _fake_mooncake_store(
         monkeypatch, ReplicateConfig=_ReplicateConfig, SoftPinAction=_SoftPinAction
     )
-    monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size, *pool: size)
+    monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size, *pool, **_kw: size)
     monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
 
 
@@ -5582,35 +5567,6 @@ def test_store_transport_must_agree_across_ranks(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="rank 1: half-switched"):
         worker_module._agreed_store_transport(resolve("rdma"), 2)
-    # The failing rank itself joins before it raises its own error, whatever
-    # its type and wherever preparation failed: an environment latch refusal
-    # or a manifest this rank cannot read.
-    gathered = []
-    monkeypatch.setattr(
-        worker_module, "mpi_allgather", lambda answer: gathered.append(answer) or [answer]
-    )
-
-    def fails(exc):
-        def prepare():
-            raise exc
-
-        return prepare
-
-    with pytest.raises(RuntimeError, match="latched"):
-        worker_module._agreed_store_transport(fails(RuntimeError("latched")), 2)
-    with pytest.raises(FileNotFoundError):
-        worker_module._agreed_store_transport(fails(FileNotFoundError("store.json")), 2)
-    assert gathered == [
-        (None, "RuntimeError: latched"),
-        (None, "FileNotFoundError: store.json"),
-    ]
-    # Segment adoption reports through the same exchange, so a rank whose donor
-    # cannot provide its segment fails the healthy ranks too.
-    monkeypatch.setattr(
-        worker_module, "mpi_allgather", lambda answer: [answer, (None, "MemoryError: no room")]
-    )
-    with pytest.raises(RuntimeError, match="EGM store setup failed on other ranks"):
-        worker_module._exchange_startup_outcome(2, None, None, "EGM store setup")
 
 
 @contextlib.contextmanager
@@ -5675,6 +5631,48 @@ def test_worker_over_egm_shares_a_failed_setup_before_raising(
     assert sent[-1] == (None, None)
 
 
+def test_worker_over_egm_counts_no_segment_once_lending_stopped(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    budgets, adopted = [], []
+    monkeypatch.setattr(worker_module, "egm_lending_stopped", lambda: True)
+    monkeypatch.setattr(
+        worker_module,
+        "validate_node_budget",
+        lambda config, **_kw: budgets.append(config.global_segment_size),
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "adopt_store_segment",
+        lambda size, *pool, **_kw: adopted.append(size) or size,
+    )
+    with make_worker(fake_store):
+        pass
+    assert budgets == [0] and adopted == []
+
+
+def test_worker_over_egm_shares_a_failed_adoption_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A rank whose donor cannot provide its segment joins the setup exchange
+    # before raising, so its peers fail with it.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def no_room(size, *pool, **_kw):
+        raise MemoryError("no room for the segment")
+
+    monkeypatch.setattr(worker_module, "adopt_store_segment", no_room)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+    with pytest.raises(MemoryError, match="no room"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "MemoryError: no room for the segment")
+
+
 def test_a_worker_off_egm_shares_its_setup_outcome_too(store_config, fake_store, monkeypatch):
     # Off EGM a failed setup still joins the exchange, and a healthy rank
     # fails with a peer instead of continuing into later startup collectives.
@@ -5708,6 +5706,65 @@ def test_a_worker_off_egm_shares_its_setup_outcome_too(store_config, fake_store,
         with make_worker(fake_store):
             pass
     assert sent[-1] == (None, None)
+
+
+def test_open_store_closes_a_client_whose_setup_failed(monkeypatch):
+    closed = []
+
+    class Store:
+        def setup(self, *args, **kwargs):
+            return -1
+
+        def close(self):
+            closed.append(True)
+
+    _fake_mooncake_store(monkeypatch, MooncakeDistributedStore=Store)
+    config = SimpleNamespace(
+        protocol="tcp",
+        local_hostname="10.0.0.2",
+        tenant_id=None,
+        metadata_server="P2PHANDSHAKE",
+        global_segment_size=1 << 30,
+        local_buffer_size=0,
+        device_name="",
+        master_server_address="10.0.0.1:50051",
+    )
+    with pytest.raises(RuntimeError, match="status -1"):
+        worker_module._open_store(config)
+    assert closed == [True]
+
+
+def test_a_rank_whose_store_open_fails_still_joins_the_open_exchange(
+    store_config, fake_store, monkeypatch
+):
+    # Connecting can fail on one rank alone; that rank joins the exchange
+    # before raising, and a healthy rank closes its store and fails with it.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def refuse(config):
+        raise RuntimeError("setup failed with status -1")
+
+    monkeypatch.setattr(worker_module, "_open_store", refuse)
+    with pytest.raises(RuntimeError, match="status -1"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "RuntimeError: setup failed with status -1")
+
+    sent.clear()
+    monkeypatch.setattr(worker_module, "_open_store", lambda _config: (fake_store, "10.0.0.1"))
+    monkeypatch.setattr(
+        worker_module,
+        "mpi_allgather",
+        lambda answer: sent.append(answer) or [answer, answer if len(sent) < 3 else (None, "x")],
+    )
+    with pytest.raises(RuntimeError, match="open failed on other ranks: rank 1: x"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None) and fake_store.closed
 
 
 @pytest.mark.parametrize("broken", ["no_model_key", "unreadable_manifest"])
@@ -5744,7 +5801,7 @@ def test_worker_over_egm_moves_its_segment_to_the_donor(
     monkeypatch.setattr(
         worker_module,
         "adopt_store_segment",
-        lambda size, *pool: adopted.append(size) or size - (1 << 20),
+        lambda size, *pool, hostname=None: adopted.append((size, hostname)) or size - (1 << 20),
     )
     monkeypatch.setattr(
         worker_module, "validate_node_budget", lambda config, **_kw: budgets.append(config)
@@ -5759,7 +5816,9 @@ def test_worker_over_egm_moves_its_segment_to_the_donor(
     assert not config.stage_through_host and os.environ["MC_USE_TENT"] == "0"
     # The donor provides the segment; the ledger records what it mounted and
     # the node budget still counts the store bytes this rank stands for.
-    assert adopted == [1 << 30] and recorded == [(1 << 30) - (1 << 20)]
+    # Adopted under the address the worker registers and records this rank by.
+    assert adopted == [(1 << 30, worker_module.local_address(config.master_server_address))]
+    assert recorded == [(1 << 30) - (1 << 20)]
     assert budgets[0].global_segment_size == 1 << 30
 
 
@@ -5780,8 +5839,9 @@ def test_egm_copies_go_straight_to_the_kv_pages_grouped_by_segment(
     assert [a for _, addresses, _ in fake_store.get_calls for a in addresses] == loaded
     assert fake_store.get_grouped == [(True,), (True,)]
     ((_, addresses, _),) = fake_store.put_calls
-    ((args, kwargs),) = fake_store.put_options
-    assert addresses == [saved] and args[0].prefer_alloc_in_same_node is True and kwargs == {}
+    # Saves keep the store's placement: no same-node preference, which would
+    # make every writer that sorts next to a node write into it at once.
+    assert addresses == [saved] and fake_store.put_options == [((), {})]
 
 
 def test_off_egm_loads_and_saves_are_unchanged(store_config, fake_store):
@@ -5799,6 +5859,31 @@ def test_fanout_ranges_split_evenly_and_keep_small_loads_whole(monkeypatch):
     assert list(worker_module._fanout_ranges(64, 4)) == [(0, 32), (32, 64)]
     monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
     assert list(worker_module._fanout_ranges(7, 3)) == [(0, 3), (3, 5), (5, 7)]
+
+
+def test_egm_fanout_merges_both_ranges(store_config, fake_store, monkeypatch, egm_env):
+    # Two ranges, each grouped; the page missing from the second range fails
+    # the request, which a merge that kept one range's result would miss.
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    with make_async_worker(fake_store, store_config, transfer_batch_size=8) as worker:
+        _put_pages(worker, fake_store, hashes[:3])
+        queue_async(
+            worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+        )
+        wait_async_idle(worker)
+        assert worker.get_finished([], [7]) == ([], [7])
+        assert worker.take_failed_async_load_requests() == {7}
+    assert sorted(len(keys) for keys, _, _ in fake_store.get_calls) == [2, 2]
+    assert fake_store.get_grouped == [(True,), (True,)]
+
+
+def test_egm_refuses_a_cold_page_codec(store_config, fake_store, egm_env):
+    # Over EGM the store copies straight into the KV pages, so a codec is
+    # refused even without async_load, before any encoded staging opens.
+    with pytest.raises(NotImplementedError, match="EGM"):
+        with make_worker(fake_store, layout=codec_layout(FakeCodec({0: 24}))):
+            pass
 
 
 def test_egm_fanout_retires_every_range_before_raising(

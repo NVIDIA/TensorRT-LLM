@@ -25,9 +25,9 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 
 
 def _executor(wants, connector=True):
-    worker = types.SimpleNamespace(wants_private_loop_stream=wants)
+    manager = types.SimpleNamespace(wants_private_loop_stream=wants)
     ex = types.SimpleNamespace(
-        kv_connector_manager=types.SimpleNamespace(worker=worker) if connector else None,
+        kv_connector_manager=manager if connector else None,
         _execution_stream_loop_armed=False,
         drafter=None,
         draft_model_engine=None,

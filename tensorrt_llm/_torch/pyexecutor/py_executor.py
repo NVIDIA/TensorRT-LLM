@@ -10250,18 +10250,18 @@ class PyExecutor:
                 self._loop_on_execution_stream = False
 
     @contextmanager
-    def _private_loop_stream_scope(self):
+    def _private_loop_stream_scope(self) -> Iterator[None]:
         """Run the executor loop on a private stream instead of the legacy default stream.
 
-        Taken only when the KV connector worker sets ``wants_private_loop_stream``.
+        Taken only when the KV connector declares ``wants_private_loop_stream``.
         Every other thread's per-thread default stream is ordered behind the
         legacy default stream, so a transfer engine that host-waits on its own
         per-thread stream would otherwise wait for the forward in flight. The
         private stream carries the same work and waits in the same order.
         """
-        worker = getattr(getattr(self, "kv_connector_manager", None), "worker",
-                         None)
-        if getattr(worker, "wants_private_loop_stream", False) is not True:
+        # Read with a default: stand-in managers predate the declaration.
+        if getattr(self.kv_connector_manager, "wants_private_loop_stream",
+                   False) is not True:
             yield
             return
         outer = torch.cuda.current_stream()

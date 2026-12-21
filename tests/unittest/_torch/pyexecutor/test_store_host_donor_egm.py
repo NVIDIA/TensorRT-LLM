@@ -106,6 +106,9 @@ class Driver:
                     int(config["egm_numa_nodes"]), int(config["global_segment_size"])
                 )
 
+            def batch_get_into_multi_buffers(self, keys, addresses, sizes, grouped=False):
+                """batch_get_into_multi_buffers(self: S, k: list, p: list, s: list, g: bool) -> list"""
+
             def get_hostname(self):
                 return f"10.0.0.2:{13000 + len(driver.stores)}"
 
@@ -199,6 +202,38 @@ def test_wheel_without_egm_is_refused():
         make_donor([], Node(), factory=Old)
 
 
+def test_wheel_whose_loads_cannot_group_is_refused():
+    class Ungrouped:
+        def setup(self, config):
+            """setup(config) -> int; keys include enable_egm_store_pool and egm_numa_nodes."""
+
+        def batch_get_into_multi_buffers(self, keys, addresses, sizes):
+            """batch_get_into_multi_buffers(self: S, k: list[str], p: list[int], s: list[int]) -> list[int]"""
+
+    with pytest.raises(RuntimeError, match="grouping argument"):
+        make_donor([], Node(), factory=Ungrouped)
+
+    class PositionalOnly(Ungrouped):
+        def batch_get_into_multi_buffers(self, keys, addresses, sizes):
+            """batch_get_into_multi_buffers(self: S, k: list, p: list, s: list, /) -> list"""
+
+    with pytest.raises(RuntimeError, match="grouping argument"):
+        make_donor([], Node(), factory=PositionalOnly)
+
+    class Missing:
+        def setup(self, config):
+            """setup(config) -> int; keys include enable_egm_store_pool and egm_numa_nodes."""
+
+    with pytest.raises(RuntimeError, match="grouping argument"):
+        make_donor([], Node(), factory=Missing)
+
+    class Grouped(Ungrouped):
+        def batch_get_into_multi_buffers(self, keys, addresses, sizes, grouped=False):
+            """batch_get_into_multi_buffers(self: S, k: list[str], p: list[int], s: list[int], g: bool) -> list[int]"""
+
+    make_donor([], Node(), factory=Grouped)
+
+
 def test_usable_bytes_count_only_blocks_an_egm_allocation_can_use(tmp_path):
     path = tmp_path / "buddyinfo"
     path.write_text(
@@ -262,40 +297,90 @@ def test_home_that_keeps_failing_does_not_let_spill_exceed_the_plan(logs):
     assert records(logs, f"{shd.EGM_TAG}_KEPT")
 
 
-def test_auto_lend_keeps_the_job_bound(logs):
-    # The plan fit once; by the (retried) lend the job has only 50 GiB of room
-    # left under its configured limit, so lending 100 GiB is refused, not taken.
-    node = Node(usage=200 * GIB, limit=None)
-    node.job_memory = lambda: {"limit": None, "nonfile": node.usage, "host_used": node.usage}
-    auto = shd.LateAuto(
+def _late_auto(margin_per_gpu=0, job_memory_limit=None):
+    return shd.LateAuto(
         host_budget_per_gpu=0,
         store_per_gpu=0,
         process_peak_per_gpu=0,
         head_process_peak_per_gpu=0,
-        margin_per_gpu=0,
+        margin_per_gpu=margin_per_gpu,
         granularity=GIB,
         head_hosts=["head"],
-        job_memory_limit=250 * GIB,
+        job_memory_limit=job_memory_limit,
     )
-    donor = make_donor([], node, late_auto=auto)
+
+
+def test_auto_lend_shrinks_to_the_job_bound(logs):
+    # The plan fit once; by the (retried) lend the job has only 50 GiB of room
+    # left under its configured limit, so a 100 GiB AUTO lend shrinks to fit.
+    node = Node(usage=200 * GIB, limit=None)
+    node.job_memory = lambda: {"limit": None, "nonfile": node.usage, "host_used": node.usage}
+    donor = make_donor([], node, late_auto=_late_auto(job_memory_limit=250 * GIB))
     summary = donor._lend_egm_locked("late_retry1", 0, 100 * GIB, auto=True)
-    assert summary["lent"] == 0 and summary["refused"] and node.usage == 200 * GIB
-    assert donor._lend_egm_locked("late_retry2", 0, 40 * GIB, auto=True)["lent"] == 40 * GIB
+    assert not summary["refused"] and 0 < summary["lent"] <= 50 * GIB
+    assert node.usage + donor.local_buffer_size <= 250 * GIB
+
+
+def test_auto_lend_keeps_the_socket_margin(logs):
+    # Only 40 GiB is free: an AUTO lend sized to it would be refused for the
+    # socket margin, so it shrinks to keep the margin and the headroom instead.
+    node = Node(numa_free=40 * GIB)
+    driver = Driver(node, {0: 10**15, 1: 0})
+    donor = make_donor([], node, driver, late_auto=_late_auto(margin_per_gpu=2 * GIB))
+    summary = donor._lend_egm_locked("late", 0, 100 * GIB, auto=True)
+    assert not summary["refused"] and summary["lent"] > 0
+    assert node.numa_free >= shd.NODE_HEADROOM_BYTES + donor._socket_margin()
+
+
+def test_a_raising_setup_counts_as_a_failed_setup(logs):
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    real, raised = driver.allocate, []
+
+    def allocate(numa, size):
+        if not raised:
+            raised.append(size)
+            raise RuntimeError("transport lost")
+        return real(numa, size)
+
+    driver.allocate = allocate
+    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 8 * GIB)
+    assert summary["failures"] == 1 and summary["lent"] == 8 * GIB
+
+
+def test_a_changed_binding_cgroup_leaves_a_failure_unmeasured(logs):
+    # Usage read from two cgroups is not comparable: lending stops rather than
+    # count a retry's growth against the wrong reading.
+    node = Node()
+    node.path = "/job"
+    node.job_memory = lambda: {"limit": node.limit, "nonfile": node.usage, "path": node.path}
+    driver = Driver(node, {0: 10**15, 1: 10**15}, refuse={0: 1})
+    real = driver.allocate
+
+    def allocate(numa, size):
+        node.path = "/job/child"
+        return real(numa, size)
+
+    driver.allocate = allocate
+    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 8 * GIB)
+    assert summary["lent"] == 0 and summary["egm_stop"] == "egm_unmeasured"
 
 
 def test_uncharged_segment_stops_lending(logs):
     node = Node()
-    donor = make_donor(
-        [shd.DonorShare(0, 8 * GIB, 0)], node, Driver(node, {0: 10**15}, charge=0.25)
-    )
+    driver = Driver(node, {0: 10**15}, charge=0.25)
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], node, driver)
     donor.start_startup()
     donor.wait_startup()
     assert donor._egm_stop == "egm_uncharged"
     (record,) = records(logs, f"{shd.EGM_TAG}_UNCHARGED")
     assert record["cgroup_delta"] == 2 * GIB
+    # Lending stops; startup does not fail, and no late setup runs.
     donor.shares = [shd.DonorShare(0, 8 * GIB, 2 * GIB)]
-    with pytest.raises(RuntimeError, match="not charged"):
-        donor.register_late()
+    setups = len(driver.calls)
+    donor.register_late()
+    assert len(driver.calls) == setups
+    assert any("lending stopped (egm_uncharged)" in line for line in logs)
 
 
 def test_client_cap_stops_late_lends(monkeypatch):

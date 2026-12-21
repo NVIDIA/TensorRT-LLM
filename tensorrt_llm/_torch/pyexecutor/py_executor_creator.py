@@ -1667,6 +1667,8 @@ def _create_py_executor(
         # donation is still taking.
         with _startup_timer.phase("store_host_donor_startup"):
             _fleet_vote(dist, store_host_donor.wait_startup)
+            # Before the connector adopts its segment from the donor.
+            _share_egm_stop(store_host_donor, dist)
 
     if kv_connector_config is not None:
         logger.info(
@@ -2064,6 +2066,16 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
+    if store_host_donor is not None and store_host_donor.hbm_lend is not None:
+        # Before PyTorch's memory cap is set, so the cap counts the lent buffer.
+        try:
+            with _startup_timer.phase("store_hbm_lend"):
+                _fleet_vote(dist, store_host_donor.lend_hbm)
+        except BaseException:
+            # The final executor already runs its connector; stop it.
+            py_executor.shutdown()
+            raise
+
     torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
     if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
@@ -2248,16 +2260,32 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
 
     The startup registrations were joined before KV sizing; joining again is
     a no-op whose vote holds every rank until all have finished warmup. Then
-    (with no late delay) the late ones run, then the GPU memory lend, each
-    step followed by a vote so that one rank's failure fails all ranks
-    instead of leaving them in a collective.
+    (with no late delay) the late ones run, each step followed by a vote so
+    that one rank's failure fails all ranks instead of leaving them in a
+    collective. The GPU memory lend runs earlier, before PyTorch's memory cap.
     """
     py_executor.store_host_donor = donor
     _fleet_vote(dist, donor.wait_startup)
+    _share_egm_stop(donor, dist)
     if donor.late_delay_seconds == 0:
         _fleet_vote(dist, donor.register_late)
-    if donor.hbm_lend is not None:
-        _fleet_vote(dist, donor.lend_hbm)
+        # Also stops the background retries a late share left behind.
+        _share_egm_stop(donor, dist)
+
+
+def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
+    """Stop EGM lending on every rank of a node where any rank stopped it.
+
+    Ranks on one node lend from one memory budget, so a segment the job
+    cgroup missed on any of them makes the accounting of all of them unsafe.
+    A collective: every rank calls it, and it is a no-op off EGM.
+    """
+    if not getattr(donor, "egm", False):
+        return
+    stops = dist.allgather((platform.node(), donor.egm_stop))
+    if any(host == platform.node() and stop == "egm_uncharged"
+           for host, stop in stops):
+        donor.stop_lending("egm_uncharged")
 
 
 def _start_worker(py_executor: PyExecutor, donor: Optional[StoreHostDonor],
