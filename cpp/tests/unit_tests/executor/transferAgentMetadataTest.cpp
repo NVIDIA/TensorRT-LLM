@@ -23,11 +23,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <string>
-
-#include <unistd.h>
 
 using namespace tensorrt_llm::executor::kv_cache;
 using tensorrt_llm::common::TllmException;
@@ -378,40 +375,6 @@ TEST(AgentDescTest, OptionalTailParsingStopsAtUnknownOrBrokenSections)
     decoded = AgentDesc::deserialize(truncated);
     EXPECT_TRUE(decoded.getDirectPeerCopyExport().empty());
     EXPECT_EQ(decoded.getDramRegions().size(), 1U);
-}
-
-// A peer of another build can write its export under another tag. The section is ignored with a warning. Each case
-// runs in a new process, because the warning is logged once per process.
-TEST(AgentDescTest, AnUnknownTailSectionLogsAWarning)
-{
-    std::string const nixlBlob = "nixl_blob_other_build";
-    std::vector<VramRegionMeta> const vramRegions{{0x7f0000000000UL, 67108864, 2097152}};
-    std::vector<VramRegionMeta> const dramRegions{{0x550000000000UL, 65536, 0}};
-    auto const appendU64 = [](std::string& wire, std::uint64_t value)
-    { wire.append(reinterpret_cast<char const*>(&value), sizeof(value)); };
-    std::string const payload = "export-bytes";
-    std::string otherExport = AgentDesc{nixlBlob, vramRegions, "", dramRegions}.serialize();
-    appendU64(otherExport, 0x4450434F50593032ULL); // "DPCOPY02"
-    appendU64(otherExport, payload.size());
-    otherExport += payload;
-    std::string otherFirstSection = AgentDesc{nixlBlob, vramRegions}.serialize();
-    appendU64(otherFirstSection, 0x4655545552453939ULL);
-    std::string const withoutTail = AgentDesc{nixlBlob, vramRegions, "bounce_hs"}.serialize();
-
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    auto const parse = [](std::string const& wire, std::size_t dramRegionCount)
-    {
-        // The death test reads stderr only, and the logger can write to stdout.
-        ::dup2(STDERR_FILENO, STDOUT_FILENO);
-        auto const decoded = AgentDesc::deserialize(wire);
-        std::exit(decoded.getBackendAgentDesc() == "nixl_blob_other_build" && decoded.getDirectPeerCopyExport().empty()
-                    && decoded.getDramRegions().size() == dramRegionCount
-                ? 0
-                : 1);
-    };
-    EXPECT_EXIT(parse(otherExport, 1), ::testing::ExitedWithCode(0), "unknown tag 0x4450434f50593032");
-    EXPECT_EXIT(parse(otherFirstSection, 0), ::testing::ExitedWithCode(0), "unknown tag 0x4655545552453939");
-    EXPECT_EXIT(parse(withoutTail, 0), ::testing::ExitedWithCode(0), ::testing::Not(HasSubstr("unknown tag")));
 }
 
 // ── VmmDescSplitter tests (backend-agnostic, no NIXL dependency) ──

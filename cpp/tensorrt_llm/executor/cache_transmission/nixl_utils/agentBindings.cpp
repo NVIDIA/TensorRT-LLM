@@ -389,6 +389,10 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
             nb::call_guard<nb::gil_scoped_release>(),
             "Stop direct peer copy for good. It waits a bounded time for the copies in flight. True when it is off, "
             "or when every copy is proven complete and every peer is unmapped.")
+        .def("direct_peer_copy_retire_mapping", &kvc::NixlTransferAgent::retireDirectPeerCopyMapping, nb::arg("name"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Retire the direct peer copy mapping of remote agent `name`, and keep its NIXL metadata. Later writes to "
+            "`name` use bounce or NIXL until load_remote_agent loads `name` again.")
         .def("direct_peer_copy_stats",
             [](kvc::NixlTransferAgent const& self)
             {

@@ -37,7 +37,8 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 
-//! The server closes a connection that sends nothing for this long, so a stalled client cannot hold it.
+//! The server closes a connection that sends nothing for this long, so a stalled client cannot hold it. A reply that
+//! the server cannot send in this time also closes the connection.
 constexpr std::chrono::milliseconds kServerTimeout{2000};
 constexpr std::chrono::milliseconds kClientTimeout{5000};
 constexpr std::size_t kControlBytes = CMSG_SPACE(sizeof(int) * kMaxFdsPerFetch);
@@ -102,29 +103,20 @@ bool peerIsThisUser(int socket)
     return ::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 && credentials.uid == ::geteuid();
 }
 
-//! Runs the blocking call `call` on `socket` until `deadline`. A signal makes a socket call with a timeout fail with
-//! EINTR, so the call runs again then. Returns the result of the last call, or -1 with errno ETIMEDOUT after the
-//! deadline.
+//! Runs the blocking call `call` on `socket` with a timeout that ends at `deadline`. Returns the result of the call, or
+//! -1 after the deadline.
 template <typename Call>
-ssize_t callUntil(int socket, Clock::time_point deadline, Call const& call)
+ssize_t callBefore(int socket, Clock::time_point deadline, Call const& call)
 {
-    while (true)
+    auto const left = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now()).count();
+    if (left <= 0)
     {
-        auto const left = std::chrono::ceil<std::chrono::microseconds>(deadline - Clock::now()).count();
-        if (left <= 0)
-        {
-            errno = ETIMEDOUT;
-            return -1;
-        }
-        timeval const timeout{static_cast<time_t>(left / 1000000), static_cast<suseconds_t>(left % 1000000)};
-        (void) ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-        (void) ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        ssize_t const result = call();
-        if (result >= 0 || errno != EINTR)
-        {
-            return result;
-        }
+        return -1;
     }
+    timeval const timeout{static_cast<time_t>(left / 1000000), static_cast<suseconds_t>(left % 1000000)};
+    (void) ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    (void) ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    return call();
 }
 
 void closeAll(std::vector<int>& fds)
@@ -154,7 +146,7 @@ void sendReply(int connection, Clock::time_point deadline, ExportSecret const& s
         rights->cmsg_len = CMSG_LEN(sizeof(int) * message.count);
         std::memcpy(CMSG_DATA(rights), fds.data(), sizeof(int) * message.count);
     }
-    (void) callUntil(connection, deadline, [&] { return ::sendmsg(connection, &header, MSG_NOSIGNAL); });
+    (void) callBefore(connection, deadline, [&] { return ::sendmsg(connection, &header, MSG_NOSIGNAL); });
 }
 
 } // namespace
@@ -223,19 +215,16 @@ void HandleServer::serve()
             {
                 return;
             }
-            if (errno != EINTR)
-            {
-                // For example EMFILE: wait a little, because the listen socket stays readable.
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
+            // For example EMFILE: wait a little, because the listen socket stays readable.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
-        auto const deadline = Clock::now() + kServerTimeout;
+        auto const requestDeadline = Clock::now() + kServerTimeout;
         RequestMessage message{};
         std::vector<int> fds;
         // A client without the secret gets no reply, so it does not learn the proof of the server.
         if (peerIsThisUser(connection)
-            && callUntil(connection, deadline, [&] { return ::recv(connection, &message, sizeof(message), 0); })
+            && callBefore(connection, requestDeadline, [&] { return ::recv(connection, &message, sizeof(message), 0); })
                 == static_cast<ssize_t>(sizeof(message))
             && sameProof(message.proof, clientProof(mSecret)) && message.request.count > 0
             && message.request.count <= kMaxFdsPerFetch)
@@ -248,7 +237,8 @@ void HandleServer::serve()
             {
                 // The empty reply refuses the request.
             }
-            sendReply(connection, deadline, mSecret, fds);
+            // The export can take long, so the reply has a deadline of its own.
+            sendReply(connection, Clock::now() + kServerTimeout, mSecret, fds);
         }
         closeAll(fds);
         ::close(connection);
@@ -275,14 +265,14 @@ bool fetchFds(std::uint64_t exporterId, ExportSecret const& secret, FdRequest co
     message.msg_iovlen = 1;
     message.msg_control = control;
     message.msg_controllen = sizeof(control);
-    bool const requested = callUntil(socket, deadline,
+    bool const requested = callBefore(socket, deadline,
                                [&] { return ::connect(socket, reinterpret_cast<sockaddr const*>(&address), length); })
             == 0
         && peerIsThisUser(socket)
-        && callUntil(socket, deadline, [&] { return ::send(socket, &sent, sizeof(sent), MSG_NOSIGNAL); })
+        && callBefore(socket, deadline, [&] { return ::send(socket, &sent, sizeof(sent), MSG_NOSIGNAL); })
             == static_cast<ssize_t>(sizeof(sent));
     ssize_t const received
-        = requested ? callUntil(socket, deadline, [&] { return ::recvmsg(socket, &message, MSG_CMSG_CLOEXEC); }) : -1;
+        = requested ? callBefore(socket, deadline, [&] { return ::recvmsg(socket, &message, MSG_CMSG_CLOEXEC); }) : -1;
     ::close(socket);
     // Take every received file descriptor first, so that each one is closed when the reply is not valid.
     for (cmsghdr* header = received >= 0 ? CMSG_FIRSTHDR(&message) : nullptr; header != nullptr;

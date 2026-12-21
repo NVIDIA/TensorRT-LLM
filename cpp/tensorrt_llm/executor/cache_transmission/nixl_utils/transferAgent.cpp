@@ -1978,6 +1978,15 @@ bool NixlTransferAgent::stopDirectPeerCopy()
     return !mDirectPeerCopy || mDirectPeerCopy->stop();
 }
 
+void NixlTransferAgent::retireDirectPeerCopyMapping(std::string const& name)
+{
+    std::unique_lock<std::shared_mutex> lock(mLock);
+    if (mRawAgent && mDirectPeerCopy)
+    {
+        mDirectPeerCopy->onInvalidateRemoteAgent(name);
+    }
+}
+
 direct::DirectPeerCopyStats NixlTransferAgent::getDirectPeerCopyStats() const
 {
     return mDirectPeerCopy ? mDirectPeerCopy->stats() : direct::DirectPeerCopyStats{};

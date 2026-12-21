@@ -134,4 +134,10 @@ TEST(DirectPeerCopyExportBlobTest, DeclaredCountsBeyondTheBlobAreRefused)
     auto manyChunks = blob;
     std::memcpy(manyChunks.data() + kHeaderBytes + kRegionBytes - 4, &huge, sizeof(huge));
     EXPECT_FALSE(decodeExport(manyChunks).has_value());
+    // A FABRIC region with a valid layout but one handle less than its chunks. The export ends after a full handle.
+    auto fabricOnly = sampleExport();
+    fabricOnly.regions.pop_back();
+    auto const fabricBlob = encodeExport(fabricOnly);
+    ASSERT_TRUE(decodeExport(fabricBlob).has_value());
+    EXPECT_FALSE(decodeExport(fabricBlob.substr(0, fabricBlob.size() - sizeof(FabricHandle))).has_value());
 }

@@ -147,6 +147,12 @@ if(TARGET tensorrt_llm_ucx_wrapper)
   target_link_libraries(ucxCommTest PRIVATE tensorrt_llm_ucx_wrapper)
 endif()
 
+# NIXL::nixl is visible only in the directory that finds NIXL and below it. With
+# ENABLE_UCX off, only nixl_utils finds NIXL, so the NIXL tests find it here.
+if(NIXL_ROOT)
+  find_package(NIXL REQUIRED)
+endif()
+
 # NIXL bounce-buffer v2 KV-cache transfer tests live in their own subdirectory
 # (mirrors the source layout under nixl_utils/bounce/). It self-gates on zmq and
 # NIXL_ROOT, so it is safe to descend unconditionally.

@@ -32,14 +32,9 @@ std::shared_ptr<NVMLWrapper> NVMLWrapper::getInstance()
 {
     static std::mutex mutex;
     static std::weak_ptr<NVMLWrapper> instance;
-    std::shared_ptr<NVMLWrapper> result = instance.lock();
-    if (result)
-    {
-        return result;
-    }
-
+    // Every access to `instance` holds the mutex: another thread can assign it after the last wrapper is released.
     std::lock_guard<std::mutex> const lock(mutex);
-    result = instance.lock();
+    std::shared_ptr<NVMLWrapper> result = instance.lock();
     if (!result)
     {
         result = std::shared_ptr<NVMLWrapper>(new NVMLWrapper());

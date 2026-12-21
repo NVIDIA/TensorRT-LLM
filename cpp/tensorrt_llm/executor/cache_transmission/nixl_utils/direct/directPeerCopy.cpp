@@ -41,6 +41,8 @@ using Clock = std::chrono::steady_clock;
 
 //! The worker waits this long for work, and looks for idle peers this often.
 constexpr std::chrono::milliseconds kWorkerPeriod{1000};
+//! While the worker waits for the copies before an unmap, it polls them this often.
+constexpr std::chrono::milliseconds kCopyPollPeriod{1};
 //! An import checks every this many chunks that it is still current.
 constexpr std::uint32_t kChunksPerCheck = 64;
 //! A waiting status first yields this many times, then sleeps kWaitSleep between polls.
@@ -59,9 +61,6 @@ std::string errorName(CUresult result)
         : "CUresult(" + std::to_string(static_cast<int>(result)) + ")";
 }
 
-//! The error of a region whose POSIX_FD handles do not arrive.
-constexpr char kFetchFailed[] = "fetching POSIX_FD handles from the handle server of the peer failed";
-
 std::int64_t nowNanos()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -71,20 +70,12 @@ std::int64_t nowNanos()
 template <typename T>
 T randomValue()
 {
+    // A request of at most 256 bytes gets all of them or fails.
+    static_assert(sizeof(T) <= 256);
     T value{};
-    auto* out = reinterpret_cast<std::uint8_t*>(&value);
-    for (std::size_t left = sizeof(T); left > 0;)
+    if (::getrandom(&value, sizeof(T), 0) != static_cast<ssize_t>(sizeof(T)))
     {
-        ssize_t const received = ::getrandom(out, left, 0);
-        if (received < 0 && errno != EINTR)
-        {
-            throw std::system_error(errno, std::generic_category(), "getrandom");
-        }
-        if (received > 0)
-        {
-            out += received;
-            left -= static_cast<std::size_t>(received);
-        }
+        throw std::system_error(errno, std::generic_category(), "getrandom");
     }
     return value;
 }
@@ -200,8 +191,10 @@ public:
     DirectStatus& operator=(DirectStatus const&) = delete;
 
     //! Take the result of the stream operations of the write: `failedCall` names the one that failed, or is nullptr.
-    //! Record `event` on `stream` behind them. Without the event, only a drain of the stream proves that the write is
-    //! over. Call it once, with the context current and in relaxed capture mode, before the status is shared.
+    //! Record `event` on `stream` behind them. Without the event, nothing proves that the write is over, so the status
+    //! reports an unquiesced failure. The status does not drain the stream: the caller holds the submission locks, and
+    //! a stalled copy would then block shutdown. Call it once, with the context current and in relaxed capture mode,
+    //! before the status is shared.
     void arm(CUevent event, CUstream stream, char const* failedCall, CUresult failedResult) noexcept
     {
         CUresult const recorded = cuEventRecord(event, stream);
@@ -214,7 +207,7 @@ public:
         else
         {
             (void) cuEventDestroy(event);
-            mDrained = cuStreamSynchronize(stream);
+            mUnrecorded = recorded;
         }
         if (mFailedCall != nullptr)
         {
@@ -278,7 +271,7 @@ private:
         {
             return mState;
         }
-        CUresult result = mDrained;
+        CUresult result = mUnrecorded;
         if (mEvent != nullptr)
         {
             ScopedContext scope(mContext.get());
@@ -308,7 +301,8 @@ private:
     std::shared_ptr<std::atomic<bool>> mPeerFailed;
     std::string mWhat;
     CUevent mEvent{nullptr};
-    CUresult mDrained{CUDA_SUCCESS};
+    //! The error of cuEventRecord when the event is not recorded.
+    CUresult mUnrecorded{CUDA_SUCCESS};
     char const* mFailedCall{nullptr};
     CUresult mFailedResult{CUDA_SUCCESS};
 
@@ -991,14 +985,46 @@ void DirectPeerCopy::runWorker()
     }
 }
 
-void DirectPeerCopy::unmapAfterCopies(std::vector<MappedRegion> const& regions) const
+CUresult DirectPeerCopy::waitQueuedCopies()
 {
-    // A copy that uses a retired region was enqueued before the retirement, so before this synchronization.
+    std::array<CUevent, kStreams> events{};
     CUresult result = CUDA_SUCCESS;
     for (std::size_t i = 0; i < kStreams && result == CUDA_SUCCESS; ++i)
     {
-        result = cuStreamSynchronize(mStreams[i]);
+        result = cuEventCreate(&events[i], CU_EVENT_DISABLE_TIMING);
+        result = result == CUDA_SUCCESS ? cuEventRecord(events[i], mStreams[i]) : result;
     }
+    auto const toldToKeepMappings = [this]
+    {
+        std::unique_lock<std::mutex> lock(mWorkerMutex);
+        return mWorkerCv.wait_for(lock, kCopyPollPeriod, [this] { return mWorkerExit == WorkerExit::kKeepMappings; });
+    };
+    for (std::size_t done = 0; result == CUDA_SUCCESS && done < kStreams;)
+    {
+        CUresult const queried = cuEventQuery(events[done]);
+        if (queried == CUDA_SUCCESS)
+        {
+            ++done;
+        }
+        else if (queried != CUDA_ERROR_NOT_READY || toldToKeepMappings())
+        {
+            result = queried;
+        }
+    }
+    for (CUevent event : events)
+    {
+        if (event != nullptr)
+        {
+            (void) cuEventDestroy(event);
+        }
+    }
+    return result;
+}
+
+void DirectPeerCopy::unmapAfterCopies(std::vector<MappedRegion> const& regions)
+{
+    // A copy that uses a retired region was enqueued before the retirement, so before this wait.
+    CUresult const result = waitQueuedCopies();
     if (result != CUDA_SUCCESS)
     {
         TLLM_LOG_WARNING(
@@ -1026,8 +1052,8 @@ void DirectPeerCopy::importPeer(ImportJob const& job)
     auto const started = Clock::now();
     PeerExport const& exported = *job.exported;
 
-    //! The regions that the import mapped. No copy used a region that is not published, so the regions that stay
-    //! here are unmapped at once, also when the import throws.
+    //! The regions that the import mapped. No copy used a mapping that is not published, so the regions that stay
+    //! here are unmapped at once, also when the import fails or throws.
     struct Mapping
     {
         std::vector<MappedRegion> regions;
@@ -1039,99 +1065,57 @@ void DirectPeerCopy::importPeer(ImportJob const& job)
     } mapping;
 
     std::uint64_t chunks = 0;
-    HandleKind mappedKind{};
-    // Why regions are not mapped. Writes to them use bounce or NIXL.
+    // Why the peer is not mapped, or empty.
     std::string error;
-    bool threw = false;
     try
     {
         bool const posixFd = std::any_of(exported.regions.begin(), exported.regions.end(),
             [](ExportedRegion const& region) { return region.kind == HandleKind::kPosixFd; });
-        // Why the import does not try the POSIX_FD regions, or empty. A POSIX_FD region is on this host. Over PCIe, a
-        // direct copy gains nothing and risks IOMMU faults.
-        std::string posixFdError
-            = posixFd && exported.pciBusId != mPciBusId ? nvlinkPathError(mPciBusId, exported.pciBusId) : std::string{};
-        for (auto const& region : exported.regions)
+        // A POSIX_FD peer runs on this host. Over PCIe, a direct copy gains nothing and risks IOMMU faults.
+        if (posixFd && exported.pciBusId != mPciBusId)
         {
-            if (!isCurrent(job))
-            {
-                // stop() or a newer import replaced this import.
-                return;
-            }
-            std::string regionError = region.kind == HandleKind::kPosixFd ? posixFdError : std::string{};
-            if (regionError.empty())
-            {
-                regionError = mapRegion(job, region, mapping.regions.emplace_back());
-                if (!regionError.empty())
-                {
-                    unmap(mapping.regions.back());
-                    mapping.regions.pop_back();
-                }
-                if (regionError == kFetchFailed)
-                {
-                    // A handle server that stalls makes each fetch wait until its deadline. Meanwhile the worker does
-                    // no other work.
-                    posixFdError = "not fetched after a failed fetch from the handle server of the peer";
-                }
-            }
-            if (regionError.empty())
-            {
-                chunks += region.chunkCount;
-                mappedKind = region.kind;
-            }
-            else
-            {
-                error += tensorrt_llm::common::fmtstr("%sregion 0x%llx: %s", error.empty() ? "" : "; ",
-                    static_cast<unsigned long long>(region.base), regionError.c_str());
-            }
+            error = nvlinkPathError(mPciBusId, exported.pciBusId);
+        }
+        for (auto region = exported.regions.begin(); error.empty() && region != exported.regions.end(); ++region)
+        {
+            error = mapRegion(job, *region, mapping.regions.emplace_back());
+            chunks += region->chunkCount;
         }
     }
     catch (std::exception const& e)
     {
-        threw = true;
         error = std::string("the import threw: ") + e.what();
     }
+    std::unique_lock<std::shared_mutex> lock(mMutex);
+    auto const it = mPeers.find(job.peer);
+    if (mStopped || it == mPeers.end() || it->second.generation != job.generation)
     {
-        std::unique_lock<std::shared_mutex> lock(mMutex);
-        auto const it = mPeers.find(job.peer);
-        if (!mStopped && it != mPeers.end() && it->second.generation == job.generation)
-        {
-            Peer& peer = it->second;
-            bool const ready = !threw && !mapping.regions.empty();
-            peer.state = ready ? PeerState::kReady : PeerState::kFailed;
-            if (ready)
-            {
-                // The peer had no mapping while it imported, so `mapping` becomes empty.
-                peer.mapping.swap(mapping.regions);
-                peer.lastWriteNs.store(nowNanos(), std::memory_order_relaxed);
-                std::uint64_t bytes = 0;
-                for (auto const& region : peer.mapping)
-                {
-                    bytes += region.mappedBytes;
-                }
-                TLLM_LOG_INFO(
-                    "DirectPeerCopy(%s): peer %s mapped via %s: %zu regions, %llu chunks, %.2f GiB in %.0f ms",
-                    mAgentName.c_str(), job.peer.c_str(), handleKindName(mappedKind), peer.mapping.size(),
-                    static_cast<unsigned long long>(chunks),
-                    static_cast<double>(bytes) / static_cast<double>(1ULL << 30),
-                    std::chrono::duration<double, std::milli>(Clock::now() - started).count());
-                if (!error.empty())
-                {
-                    TLLM_LOG_WARNING(
-                        "DirectPeerCopy(%s): some regions of peer %s are not mapped (%s); writes to them use bounce or "
-                        "NIXL until the peer loads a new export",
-                        mAgentName.c_str(), job.peer.c_str(), error.c_str());
-                }
-            }
-            else
-            {
-                TLLM_LOG_WARNING(
-                    "DirectPeerCopy(%s): mapping peer %s failed (%s); its writes use bounce or NIXL until it loads a "
-                    "new export",
-                    mAgentName.c_str(), job.peer.c_str(), error.c_str());
-            }
-        }
+        // stop() or a newer import replaced this import.
+        return;
     }
+    Peer& peer = it->second;
+    if (!error.empty())
+    {
+        peer.state = PeerState::kFailed;
+        TLLM_LOG_WARNING(
+            "DirectPeerCopy(%s): mapping peer %s failed (%s); its writes use bounce or NIXL until it loads a new "
+            "export",
+            mAgentName.c_str(), job.peer.c_str(), error.c_str());
+        return;
+    }
+    peer.state = PeerState::kReady;
+    // The peer had no mapping while it imported, so `mapping` becomes empty.
+    peer.mapping.swap(mapping.regions);
+    peer.lastWriteNs.store(nowNanos(), std::memory_order_relaxed);
+    std::uint64_t bytes = 0;
+    for (auto const& region : peer.mapping)
+    {
+        bytes += region.mappedBytes;
+    }
+    TLLM_LOG_INFO("DirectPeerCopy(%s): peer %s mapped via %s: %zu regions, %llu chunks, %.2f GiB in %.0f ms",
+        mAgentName.c_str(), job.peer.c_str(), handleKindName(exported.regions.front().kind), peer.mapping.size(),
+        static_cast<unsigned long long>(chunks), static_cast<double>(bytes) / static_cast<double>(1ULL << 30),
+        std::chrono::duration<double, std::milli>(Clock::now() - started).count());
 }
 
 std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const& region, MappedRegion& mapped) const
@@ -1164,7 +1148,7 @@ std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const
 
     for (std::uint32_t i = 0; i < region.chunkCount; ++i)
     {
-        if (i > 0 && i % kChunksPerCheck == 0 && !isCurrent(job))
+        if (i % kChunksPerCheck == 0 && !isCurrent(job))
         {
             return "stop() or a newer import replaced it";
         }
@@ -1182,7 +1166,7 @@ std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const
                 FdRequest const request{region.base, region.epoch, i, std::min(kMaxFdsPerFetch, region.chunkCount - i)};
                 if (!fetchFds(job.exported->exporterId, job.exported->secret, request, fds.open))
                 {
-                    return kFetchFailed;
+                    return "fetching POSIX_FD handles from the handle server of the peer failed";
                 }
                 std::reverse(fds.open.begin(), fds.open.end());
             }

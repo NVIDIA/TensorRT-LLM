@@ -262,6 +262,11 @@ public:
     /// freed.
     [[nodiscard]] bool stopDirectPeerCopy();
 
+    /// Retire the direct peer copy mapping of remote agent `name`, and keep the NIXL metadata of `name`. Later writes
+    /// to `name` use bounce or NIXL until loadRemoteAgent loads `name` again. The DirectPeerCopy worker unmaps the
+    /// mapping after the copies in flight complete. Does nothing when direct peer copy is off or after shutdown().
+    void retireDirectPeerCopyMapping(std::string const& name);
+
     /// Direct peer copy counters (all zero when it is off).
     [[nodiscard]] direct::DirectPeerCopyStats getDirectPeerCopyStats() const;
 

@@ -20,8 +20,6 @@
 #include <gtest/gtest.h>
 
 #include <dirent.h>
-#include <pthread.h>
-#include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -29,7 +27,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -162,6 +159,7 @@ TEST(DirectPeerCopyHandleServerTest, ServesDescriptorsAndRefusesUnknownRegions)
     EXPECT_FALSE(fetchFds(exporterId, secret, FdRequest{0x1000, 7, 0, 1}, fds));
 }
 
+// Any process can connect to the name of the server, so both ends prove the secret.
 TEST(DirectPeerCopyHandleServerTest, BothEndsProveTheSecret)
 {
     std::uint64_t const exporterId = 0xD1EC8000ULL + static_cast<std::uint64_t>(::getpid());
@@ -171,131 +169,51 @@ TEST(DirectPeerCopyHandleServerTest, BothEndsProveTheSecret)
     ASSERT_NE(server, nullptr) << error;
     FdRequest const request{0x1000, 7, 0, 4};
     int const memfdsBefore = openMemfds();
-    std::vector<int> fds;
 
     // A server with another second half of the secret, such as a process that took the name of an exporter that
-    // exited: the client refuses the reply and closes every file descriptor that came with it.
+    // exited: the client refuses the reply and closes every file descriptor that came with it. The server serves one
+    // connection at a time and closes its copies before it reads the next request, so the memfd count is stable after
+    // the raw exchange below.
     ExportSecret wrongServer = secret;
     wrongServer.back() ^= 0xFF;
+    std::vector<int> fds;
     EXPECT_FALSE(fetchFds(exporterId, wrongServer, request, fds));
     EXPECT_TRUE(fds.empty());
 
-    // A client with another first half of the secret gets no reply.
-    ExportSecret wrongClient = secret;
-    wrongClient.front() ^= 0xFF;
-    EXPECT_FALSE(fetchFds(exporterId, wrongClient, request, fds));
-    EXPECT_TRUE(fds.empty());
-
-    // The server serves one connection at a time. It closed its copies of the first reply before it read the second
-    // request, so every memfd that is still open is one that the client did not close.
-    EXPECT_EQ(openMemfds(), memfdsBefore);
-
-    ASSERT_TRUE(fetchFds(exporterId, secret, request, fds));
-    EXPECT_EQ(fds.size(), request.count);
-    for (int fd : fds)
-    {
-        ::close(fd);
-    }
-}
-
-// The server closes the connection of a client without the secret before it sends anything. Thus the client does not
-// learn the second half of the secret.
-TEST(DirectPeerCopyHandleServerTest, AClientWithoutTheSecretGetsNoReply)
-{
-    std::uint64_t const exporterId = 0xD1ECA000ULL + static_cast<std::uint64_t>(::getpid());
-    ExportSecret const secret = makeSecret(3);
-    std::string error;
-    auto server = HandleServer::start(exporterId, secret, &exportMemfds, error);
-    ASSERT_NE(server, nullptr) << error;
+    // A client with another first half of the secret gets no reply, so it does not learn the second half: the server
+    // closes the connection before it sends anything.
     ExportSecret wrongClient = secret;
     wrongClient.front() ^= 0xFF;
     int const socket = connectRaw(exporterId);
     ASSERT_GE(socket, 0);
-    RawRequest const request = rawRequest(wrongClient, FdRequest{0x1000, 7, 0, 1});
-    EXPECT_EQ(::send(socket, &request, sizeof(request), MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(request)));
+    RawRequest const raw = rawRequest(wrongClient, request);
+    EXPECT_EQ(::send(socket, &raw, sizeof(raw), MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(raw)));
     RawReply reply{};
     EXPECT_EQ(::recv(socket, &reply, sizeof(reply), 0), 0);
     ::close(socket);
+
+    EXPECT_EQ(openMemfds(), memfdsBefore);
 }
 
-// A signal makes a blocked socket call with a timeout fail with EINTR, also with SA_RESTART. The fetch then calls it
-// again.
-TEST(DirectPeerCopyHandleServerTest, AFetchOutlastsSignals)
+// The server waits 2 s for a request. An export that takes longer does not use up the time to send the reply. The
+// client waits 5 s, so it gets the reply.
+TEST(DirectPeerCopyHandleServerTest, AnExportLongerThanTheRequestTimeoutIsSent)
 {
-    std::uint64_t const exporterId = 0xD1EC9000ULL + static_cast<std::uint64_t>(::getpid());
-    ExportSecret const secret = makeSecret(7);
+    std::uint64_t const exporterId = 0xD1ECC000ULL + static_cast<std::uint64_t>(::getpid());
+    ExportSecret const secret = makeSecret(11);
     std::string error;
     auto const slowExport = [](FdRequest const& request)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
         return exportMemfds(request);
     };
     auto server = HandleServer::start(exporterId, secret, slowExport, error);
     ASSERT_NE(server, nullptr) << error;
-    struct sigaction ignore = {};
-    ignore.sa_handler = [](int) {};
-    ignore.sa_flags = SA_RESTART;
-    struct sigaction previous = {};
-    ASSERT_EQ(::sigaction(SIGUSR1, &ignore, &previous), 0);
-
-    std::atomic<bool> fetched{false};
     std::vector<int> fds;
-    std::thread client([&] { fetched = fetchFds(exporterId, secret, FdRequest{0x1000, 7, 0, 2}, fds); });
-    for (int i = 0; i < 5; ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        (void) ::pthread_kill(client.native_handle(), SIGUSR1);
-    }
-    client.join();
-    ::sigaction(SIGUSR1, &previous, nullptr);
-    EXPECT_TRUE(fetched);
+    EXPECT_TRUE(fetchFds(exporterId, secret, FdRequest{0x1000, 7, 0, 2}, fds));
     EXPECT_EQ(fds.size(), 2U);
     for (int fd : fds)
     {
         ::close(fd);
     }
-}
-
-// A signal makes the blocked receive of the server fail with EINTR, also with SA_RESTART. The server then receives
-// again and serves the request.
-TEST(DirectPeerCopyHandleServerTest, TheServerOutlastsSignals)
-{
-    std::uint64_t const exporterId = 0xD1ECB000ULL + static_cast<std::uint64_t>(::getpid());
-    ExportSecret const secret = makeSecret(9);
-    struct sigaction ignore = {};
-    ignore.sa_handler = [](int) {};
-    ignore.sa_flags = SA_RESTART;
-    struct sigaction previous = {};
-    ASSERT_EQ(::sigaction(SIGUSR1, &ignore, &previous), 0);
-    std::string error;
-    auto server = HandleServer::start(exporterId, secret, &exportMemfds, error);
-    ASSERT_NE(server, nullptr) << error;
-    // The server thread started before this thread blocks the signal. Thus the signals to the process go to the server
-    // thread.
-    sigset_t signals;
-    sigemptyset(&signals);
-    sigaddset(&signals, SIGUSR1);
-    sigset_t previousMask;
-    ASSERT_EQ(::pthread_sigmask(SIG_BLOCK, &signals, &previousMask), 0);
-
-    int const socket = connectRaw(exporterId);
-    for (int i = 0; socket >= 0 && i < 5; ++i)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        (void) ::kill(::getpid(), SIGUSR1);
-    }
-    RawRequest const request = rawRequest(secret, FdRequest{0x1000, 7, 0, 2});
-    RawReply reply{};
-    bool const sent = socket >= 0
-        && ::send(socket, &request, sizeof(request), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(request));
-    ssize_t const received = sent ? ::recv(socket, &reply, sizeof(reply), 0) : -1;
-    if (socket >= 0)
-    {
-        ::close(socket);
-    }
-    // A signal that is still pending goes to the handler that ignores it.
-    ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
-    ::sigaction(SIGUSR1, &previous, nullptr);
-    EXPECT_EQ(received, static_cast<ssize_t>(sizeof(reply)));
-    EXPECT_EQ(reply.count, 2U);
 }

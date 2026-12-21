@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
@@ -151,7 +152,7 @@ __device__ __forceinline__ void fenceBarrierInit()
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 }
 
-//! Orders the earlier reads of shared memory by this warp before the next bulk load into it.
+//! Orders the earlier reads of shared memory by this lane before the next bulk load into it.
 __device__ __forceinline__ void fenceProxyAsync()
 {
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -337,11 +338,11 @@ __global__ void __launch_bounds__(kRingThreads) ringCopyKernel(CopyUnit const* _
                 dst[i] = data[i];
             }
         }
-        // Every lane has read the slot and its part.
+        // Every lane has read the slot and its part. Each lane orders its reads before the next bulk load.
+        fenceProxyAsync();
         __syncwarp();
         if (lane == 0)
         {
-            fenceProxyAsync();
             loadNext(walk, ring, slot, loaded);
         }
     }
@@ -359,24 +360,6 @@ __global__ void __launch_bounds__(kRingThreads) ringCopyKernel(CopyUnit const* _
         }
     }
 #endif
-}
-
-//! How the plan splits a copy: `head` bytes, then `body` bytes in 16-byte vectors, then the rest. A copy whose source
-//! and destination differ in their offsets from a 16-byte boundary has no body.
-struct VectorSplit
-{
-    std::uint64_t head;
-    std::uint64_t body;
-};
-
-VectorSplit splitForVectors(std::uint64_t src, std::uint64_t dst, std::uint64_t size)
-{
-    if ((src - dst) % kVectorBytes != 0)
-    {
-        return {size, 0};
-    }
-    std::uint64_t const head = std::min(size, (kVectorBytes - src % kVectorBytes) % kVectorBytes);
-    return {head, (size - head) / kVectorBytes * kVectorBytes};
 }
 
 std::string driverErrorName(CUresult result)
@@ -470,40 +453,20 @@ CopyPath chooseCopyPath(DirectPeerCopyMethod method, std::uint64_t copyEngineMin
     {
         return CopyPath::kSmKernel;
     }
-    std::uint64_t total = 0;
-    std::uint64_t bytewise = 0;
-    for (std::size_t i = 0; i < segments.sizes.size(); ++i)
-    {
-        total += segments.sizes[i];
-        bytewise += segments.sizes[i] - splitForVectors(segments.srcs[i], segments.dsts[i], segments.sizes[i]).body;
-    }
-    // The SM kernel copies the bytes outside a body one at a time, far slower than the copy engine.
-    if (bytewise > total / 2)
-    {
-        return CopyPath::kCopyEngine;
-    }
+    std::uint64_t const total = std::accumulate(segments.sizes.begin(), segments.sizes.end(), std::uint64_t{0});
     return total / segments.sizes.size() >= copyEngineMinBytes ? CopyPath::kCopyEngine : CopyPath::kSmKernel;
 }
 
 KernelPlan buildKernelPlan(CopySegments const& segments)
 {
     KernelPlan plan;
-    auto const addUnits = [&plan](std::uint64_t src, std::uint64_t dst, std::uint64_t size)
-    {
-        for (std::uint64_t offset = 0; offset < size; offset += kCopyKernelMaxUnitBytes)
-        {
-            plan.push_back(
-                CopyUnit{src + offset, dst + offset, std::min<std::uint64_t>(kCopyKernelMaxUnitBytes, size - offset)});
-        }
-    };
     for (std::size_t i = 0; i < segments.sizes.size(); ++i)
     {
-        std::uint64_t const src = segments.srcs[i];
-        std::uint64_t const dst = segments.dsts[i];
-        auto const [head, body] = splitForVectors(src, dst, segments.sizes[i]);
-        addUnits(src, dst, head);
-        addUnits(src + head, dst + head, body);
-        addUnits(src + head + body, dst + head + body, segments.sizes[i] - head - body);
+        for (std::uint64_t offset = 0; offset < segments.sizes[i]; offset += kCopyKernelMaxUnitBytes)
+        {
+            plan.push_back(CopyUnit{segments.srcs[i] + offset, segments.dsts[i] + offset,
+                std::min<std::uint64_t>(kCopyKernelMaxUnitBytes, segments.sizes[i] - offset)});
+        }
     }
     return plan;
 }

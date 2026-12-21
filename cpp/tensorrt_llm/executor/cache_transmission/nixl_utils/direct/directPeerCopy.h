@@ -61,13 +61,13 @@ struct DirectPeerCopyStats
 //! VRAM that peers export. It writes eligible requests with an SM kernel or the copy engine. All methods are
 //! thread-safe.
 //!
-//! Each peer has one mapping of the regions that it exports. onLoadRemoteAgent queues the import, and one worker
-//! thread maps the regions and publishes the mapping. A region that does not map is left out, and writes to it use
-//! bounce or NIXL. After a failed fetch of POSIX_FD handles, the import also leaves out the later POSIX_FD regions of
-//! the peer. A changed export, onInvalidateRemoteAgent, idle time and stop() retire the mapping under the exclusive
-//! lock. trySubmit holds the shared lock from the lookup to its last stream operation. Thus each copy that uses a
-//! retired mapping is on a copy stream before the retirement. The worker unmaps the mapping after it synchronizes each
-//! copy stream. When a synchronization fails, the mapping stays.
+//! Each peer has one mapping of all the regions that it exports. onLoadRemoteAgent queues the import, and one worker
+//! thread maps the regions and publishes the mapping. When a region does not map, the import unmaps the other regions,
+//! and the writes to the peer use bounce or NIXL. A changed export, onInvalidateRemoteAgent, idle time and stop()
+//! retire the mapping under the exclusive lock. trySubmit holds the shared lock from the lookup to its last stream
+//! operation. Thus each copy that uses a retired mapping is on a copy stream before the retirement. The worker unmaps
+//! the mapping after the copy streams complete the work that is on them at that time. When that is not proven, the
+//! mapping stays.
 class DirectPeerCopy
 {
 public:
@@ -151,7 +151,8 @@ private:
         kReady,
         //! Unmapped after idle time. The next write starts a new import.
         kIdle,
-        //! No region mapped, or the import threw. The peer stays on bounce or NIXL until it loads a different export.
+        //! A region did not map, or the import threw. The peer stays on bounce or NIXL until it loads a different
+        //! export.
         kFailed,
     };
 
@@ -213,7 +214,10 @@ private:
 
     // The worker thread.
     void runWorker();
-    void unmapAfterCopies(std::vector<MappedRegion> const& regions) const;
+    //! Wait until the copy streams complete the work that is on them now. Returns CUDA_SUCCESS, or the error that
+    //! prevents the proof. Returns CUDA_ERROR_NOT_READY when the destructor tells the worker to keep the mappings.
+    [[nodiscard]] CUresult waitQueuedCopies();
+    void unmapAfterCopies(std::vector<MappedRegion> const& regions);
     void importPeer(ImportJob const& job);
     //! Map every chunk of `region`. Returns an empty string, or what failed. `mapped` tells what to undo.
     [[nodiscard]] std::string mapRegion(ImportJob const& job, ExportedRegion const& region, MappedRegion& mapped) const;
