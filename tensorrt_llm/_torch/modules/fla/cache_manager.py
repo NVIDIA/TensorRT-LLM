@@ -525,6 +525,7 @@ class GDNCachedReplayState(GDNReplayState):
     @override
     def __init__(self, tokens_per_gen_step: int) -> None:
         super().__init__(tokens_per_gen_step)
+        self.tune_small_batch_commit = False
         # Stacked [layer, slot, ...] tensors, or per-layer views of pool
         # buffers that are not evenly spaced across layers.
         self.old_x: torch.Tensor | list[torch.Tensor] | None = None
@@ -730,6 +731,7 @@ class GDNCachedReplayState(GDNReplayState):
             n_writes=mamba_metadata.replay_n_writes,
             history_size=self.replay_history_size,
             history_descriptors=self._history_descriptors,
+            tune_small_batch_commit=self.tune_small_batch_commit,
         )
 
     @override
@@ -1140,13 +1142,19 @@ def _gdn_mtp_layer_addressing(
     return None, descriptors
 
 
+def _conv1d_has_bias(conv1d: object | None) -> bool:
+    """Return whether ``conv1d`` uses a bias, including Linear layers without a bias parameter."""
+    if conv1d is None:
+        return False
+    return bool(getattr(conv1d, "has_bias", False)) or getattr(conv1d, "bias", None) is not None
+
+
 def gdn_mtp_replay_layer_unsupported_reason(layer: torch.nn.Module) -> Optional[str]:
     """Why one GDN mixer layer cannot run GDN MTP replay, or None when eligible."""
     norm = getattr(layer, "norm", None)
     if getattr(layer, "fused_verify", False) and getattr(norm, "fp8_scale", None) is not None:
         return "uses fused FP8 verify kernels that keep the cached replay history"
-    conv1d = getattr(layer, "conv1d", None)
-    if conv1d is not None and conv1d.bias is not None:
+    if _conv1d_has_bias(getattr(layer, "conv1d", None)):
         return "requires a bias-free SiLU Conv4"
     if getattr(layer, "activation", "silu") not in ("silu", "swish"):
         return "requires a bias-free SiLU Conv4"

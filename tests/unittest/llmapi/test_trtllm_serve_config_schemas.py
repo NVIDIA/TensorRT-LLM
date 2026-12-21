@@ -100,6 +100,21 @@ _COLD_PAGE_FORMAT_CASES = [
             True,
         ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "CUTLASS"}}, True),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": True}},
+            True,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": False}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"attention_dp_config": {"enable_cuda_graph_bucket_routing": "yes"}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend_typo": "CUTLASS"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "not-a-backend"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"load_balancer": "eplb.yaml"}}, True),
@@ -239,6 +254,7 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"checkpoint_loader": {}}, False),
         (generator.SERVE_SCHEMA, {"tokenizer": 42}, False),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "rank_striped_read_ahead"}, True),
+        (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "model_streamer"}, True),
         (generator.SERVE_SCHEMA, {"checkpoint_io_policy": "unknown"}, False),
         (
             generator.SERVE_SCHEMA,
@@ -410,6 +426,11 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.DISAGG_SCHEMA, {"schedule_style": "invalid"}, False),
         (generator.DISAGG_SCHEMA, {"num_workers": 2, "server_keep_alive_timeout": 20}, True),
         (generator.DISAGG_SCHEMA, {"checkpoint_io_policy": "native"}, True),
+        (
+            generator.DISAGG_SCHEMA,
+            {"context_servers": {"checkpoint_io_policy": "model_streamer"}},
+            True,
+        ),
         (generator.DISAGG_SCHEMA, {"context_servers": {"checkpoint_io_policy": "unknown"}}, False),
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 2**64 - 1}}, True),
         (
@@ -430,6 +451,26 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"watermark_config": {"key": 1, "algorithm": "synthid"}}, False),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": 7}}}, True),
         (generator.DISAGG_SCHEMA, {"context_servers": {"watermark_config": {"key": -1}}}, False),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "1, rest"}},
+            True,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "rest"}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "0, rest"}},
+            False,
+        ),
+        (
+            generator.VISUAL_GEN_SCHEMA,
+            {"parallel_config": {"ulysses_size": 2, "ulysses_head_plan": "rest,rest"}},
+            False,
+        ),
         (generator.VISUAL_GEN_SCHEMA, {"parallel_config": {"cfg_size": 1}}, True),
         (
             generator.VISUAL_GEN_SCHEMA,
@@ -807,6 +848,32 @@ def test_config_validation(
 ) -> None:
     errors = list(Draft202012Validator(schemas[filename]).iter_errors(config))
     assert (not errors) == valid, [error.message for error in errors]
+
+
+@pytest.mark.parametrize(
+    ("parallel_config", "valid"),
+    [
+        ({}, True),
+        ({"ulysses_head_plan": "auto"}, False),
+        ({"ulysses_size": 2, "ulysses_head_plan": "auto"}, True),
+        ({"ulysses_size": 2, "async_ulysses": True}, True),
+        ({"async_ulysses": True}, False),
+        ({"ulysses_size": 2, "async_ulysses": True, "ulysses_head_plan": "whole"}, False),
+        ({"ulysses_size": 2, "async_ulysses": True, "ring_size": 2}, False),
+    ],
+)
+def test_visual_gen_ulysses_mode_schema_matches_runtime(
+    schemas: dict[str, dict], parallel_config: dict, valid: bool
+) -> None:
+    from tensorrt_llm.visual_gen.args import VisualGenArgs
+
+    config = {"parallel_config": parallel_config}
+    assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
+    if valid:
+        VisualGenArgs.model_validate(config)
+    else:
+        with pytest.raises(ValueError):
+            VisualGenArgs.model_validate(config)
 
 
 _DECO_FIELD_CASES = [
@@ -3010,12 +3077,25 @@ _LB = "load_balancing"
         ("context_servers", {"type": _LB, "max_requests_per_server": None}, True),
         ("context_servers", {"type": _LB, "max_requests_per_server": 64}, False),
         ("context_servers", {"type": _LB, "max_queue_wait_s": 30}, False),
+        (
+            "context_servers",
+            {"type": "conversation", "active_kv_ttl_s": 30.5, "active_kv_inflight_weight": 0},
+            True,
+        ),
+        ("generation_servers", {"type": "Conversation", "active_kv_inflight_weight": 0}, True),
+        ("context_servers", {"active_kv_ttl_s": 10}, False),
+        ("generation_servers", {"type": "round_robin", "active_kv_ttl_s": 0}, False),
+        ("generation_servers", {"type": _LB, "active_kv_inflight_weight": 0.25}, False),
+        ("generation_servers", {"type": "conversation", "active_kv_ttl_s": -1}, False),
+        ("context_servers", {"type": "conversation", "active_kv_ttl_s": True}, False),
+        ("generation_servers", {"type": "conversation", "active_kv_inflight_weight": -1}, False),
+        ("context_servers", {"type": "conversation", "args": {"active_kv_ttl_s": 60}}, False),
     ],
 )
 def test_pooled_router_keys_match_runtime(
     schemas: dict[str, dict], section: str, router: dict, valid: bool
 ) -> None:
-    """The disagg schema accepts the pooled generation dispatch keys exactly when startup does."""
+    """The disaggregated schema and router startup accept the same router options."""
     from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
     from tensorrt_llm.serve.router import create_router
 

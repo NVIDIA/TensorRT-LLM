@@ -44,6 +44,37 @@ MOE_BACKENDS = frozenset({"AUTO", MOE_BACKEND})
 ALLREDUCE_STRATEGIES = ("AUTO", "MNNVL")
 
 
+def cutedsl_nvfp4_inter_part(
+    hidden_size: int, intermediate_size: int, tp_size: int, *, sm: int, fc12: bool
+) -> int:
+    """Return the padded local expert width used by K3 grouped GEMM or Helix8 FC12."""
+    if not isinstance(hidden_size, int) or hidden_size <= 0:
+        raise ValueError(f"expected a positive routed_expert_hidden_size, got {hidden_size}")
+    if not isinstance(intermediate_size, int) or intermediate_size <= 0 or tp_size <= 0:
+        raise ValueError(
+            f"expected positive moe_intermediate_size and MoE TP, got {intermediate_size}, {tp_size}"
+        )
+    # Shard the checkpoint before padding. Each group of 16 values shares one scale byte.
+    if intermediate_size % (16 * tp_size):
+        raise ValueError(
+            f"moe_intermediate_size={intermediate_size} must be divisible by 16 * MoE TP ({tp_size})"
+        )
+    # A 128-row FC1 tile spans the two gated projections.
+    padded = ((intermediate_size // tp_size + 63) // 64) * 64
+    if fc12:
+        from tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4 import FC12_MMA_TILE_K
+
+        if hidden_size % FC12_MMA_TILE_K or padded % FC12_MMA_TILE_K:
+            raise ValueError(
+                f"Kimi FC12 requires {FC12_MMA_TILE_K}-aligned K for both GEMMs, "
+                f"got hidden_size={hidden_size} and padded intermediate={padded}"
+            )
+    # The Rubin gather reads the activation scales in 16-byte groups per row.
+    if sm == 107 and hidden_size % 256:
+        raise ValueError(f"SM107 grouped NVFP4 needs 256-aligned hidden_size, got {hidden_size}")
+    return padded
+
+
 def dtype_declines(torch_dtype: torch.dtype) -> str | None:
     """Why the model config's compute dtype does not fit, or None for bf16."""
     import torch

@@ -319,6 +319,7 @@ def test_an_engine_record_that_fails_is_a_warning_and_the_load_completes(monkeyp
         default_generation_params={},
         extra_param_specs={},
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
     )
 
@@ -336,7 +337,10 @@ def test_an_engine_record_that_fails_is_a_warning_and_the_load_completes(monkeyp
     executor.rank = 0
     executor.device_id = 0
     executor.memory_monitor = SimpleNamespace(
-        startup=contextlib.nullcontext, claim_weights=lambda pipeline: None, arm=lambda: None
+        startup=contextlib.nullcontext,
+        claim_weights=lambda pipeline: None,
+        arm=lambda: None,
+        release=lambda: None,
     )
     executor.visual_gen_args = VisualGenArgs()
     executor.response_queue = queue.Queue()
