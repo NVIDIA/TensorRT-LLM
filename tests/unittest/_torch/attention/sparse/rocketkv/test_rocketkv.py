@@ -236,7 +236,11 @@ def create_test_metadata(
         (6, 3),  # bs=6, mixed (3 contexts + 3 generations)
     ],
 )
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True],
+    ids=["v1", "v2"],
+)
 def test_sparse_kv_predict(
     batch_size, num_contexts, use_kv_cache_manager_v2, make_rocket_kv_cache_manager
 ):
@@ -476,7 +480,11 @@ def test_sparse_kv_predict(
         (6, 2),  # bs=6, mixed (2 ctx + 4 gen)
     ],
 )
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2",
+    [pytest.param(False, marks=pytest.mark.post_merge), True],
+    ids=["v1", "v2"],
+)
 def test_sparse_attn_predict(
     batch_size, num_contexts, use_kv_cache_manager_v2, make_rocket_kv_cache_manager
 ):

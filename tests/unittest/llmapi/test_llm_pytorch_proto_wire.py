@@ -445,6 +445,7 @@ def test_engine_proto_strict_batch_sender_and_multi_frontend(
         reset_global_wire_stats()
 
 
+@pytest.mark.post_merge
 @skip_ray
 @pytest.mark.threadleak(enabled=False)
 def test_engine_proto_strict_ngram_speculative(

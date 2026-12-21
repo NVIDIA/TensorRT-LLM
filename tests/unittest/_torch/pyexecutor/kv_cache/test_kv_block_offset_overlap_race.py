@@ -102,6 +102,7 @@ def _reference_offsets(mgr, ids):
     return dst[:, : len(ids)].clone()
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 def test_copy_batch_block_offsets_max_blocks_staging_width():
     """``max_blocks`` bounds the staged H2D width; ``None`` stages the full
@@ -149,6 +150,7 @@ def test_copy_batch_block_offsets_max_blocks_staging_width():
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 def test_copy_batch_block_offsets_survives_overlap_overwrite():
     mgr = _build_manager()

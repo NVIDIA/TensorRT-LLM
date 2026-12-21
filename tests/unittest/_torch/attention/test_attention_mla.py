@@ -545,22 +545,23 @@ def test_mla_helix_fp4_rejected_before_context_dispatch(cached_tokens) -> None:
     backend.append_fp4_mla_context_cache.assert_not_called()
 
 
-# Pre-merge cells cover both KV cache managers, both KV cache dtypes, single
-# and multi-layer caches, standard and MTP decode (q=1, 4), and short/long/
-# large-batch/random prompt shapes while marking the remaining cross-product
-# post_merge. Partial-dict cells let pre_merge_cells.py fail collection if a
-# referenced parameter value drifts.
+# Pre-merge cells cover both KV cache dtypes, single and multi-layer caches,
+# standard and MTP decode (q=1, 4), and short/long/large-batch/random prompt
+# shapes while marking the remaining cross-product post_merge. The cases of
+# KV cache manager V1 run only in post-merge (see the v2_kv_cache parameter).
+# Partial-dict cells let pre_merge_cells.py fail collection if a referenced
+# parameter value drifts.
 # (kv_cache_dtype, num_layers, generation_seq_len_q, context_sequence_lengths index, v2_kv_cache or None for both)
 _MLA_PRE_MERGE = [
     (torch.bfloat16, 1, 1, 0, None),
     (torch.bfloat16, 2, 4, 1, None),
     (torch.bfloat16, 1, 1, 4, True),
     (torch.bfloat16, 1, 4, 2, True),
-    (torch.bfloat16, 2, 1, 3, False),
+    (torch.bfloat16, 2, 1, 3, True),
     (torch.bfloat16, 1, 1, 5, True),
     (torch.float8_e4m3fn, 1, 1, 0, None),
     (torch.float8_e4m3fn, 2, 4, 3, True),
-    (torch.float8_e4m3fn, 1, 4, 1, False),
+    (torch.float8_e4m3fn, 1, 4, 1, True),
     (torch.float8_e4m3fn, 2, 1, 5, True),
 ]
 
@@ -593,8 +594,10 @@ PRE_MERGE_CELLS = {
 @pytest.mark.parametrize("num_generation_steps",
                          num_generation_steps,
                          ids=lambda x: f"num_generation_steps: {x}")
-@pytest.mark.parametrize("v2_kv_cache", [True, False],
-                         ids=["v2_kv_cache", "v1_kv_cache"])
+@pytest.mark.parametrize(
+    "v2_kv_cache",
+    [True, pytest.param(False, marks=pytest.mark.post_merge)],
+    ids=["v2_kv_cache", "v1_kv_cache"])
 def test_attention_mla(scenario: Scenario, context_sequence_lengths: List[int],
                        generation_seq_len_q: int,
                        num_generation_steps: List[int], v2_kv_cache: bool):
@@ -722,8 +725,10 @@ flashinfer_context_sequence_lengths = [
                          ids=lambda x: f"generation_seq_len_q: {x}")
 @pytest.mark.parametrize("num_generation_steps", [10],
                          ids=lambda x: f"num_generation_steps: {x}")
-@pytest.mark.parametrize("v2_kv_cache", [True, False],
-                         ids=["v2_kv_cache", "v1_kv_cache"])
+@pytest.mark.parametrize(
+    "v2_kv_cache",
+    [True, pytest.param(False, marks=pytest.mark.post_merge)],
+    ids=["v2_kv_cache", "v1_kv_cache"])
 def test_attention_mla_flashinfer(scenario: Scenario,
                                   context_sequence_lengths: List[int],
                                   generation_seq_len_q: int,
@@ -774,8 +779,10 @@ def test_attention_mla_flashinfer(scenario: Scenario,
                           v2_kv_cache)
 
 
-@pytest.mark.parametrize("v2_kv_cache", [True, False],
-                         ids=["v2_kv_cache", "v1_kv_cache"])
+@pytest.mark.parametrize(
+    "v2_kv_cache",
+    [True, pytest.param(False, marks=pytest.mark.post_merge)],
+    ids=["v2_kv_cache", "v1_kv_cache"])
 def test_attention_mla_cute_dsl_autotune(
         v2_kv_cache: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Cover the CuTe DSL MLA decode AutoTuner path.
