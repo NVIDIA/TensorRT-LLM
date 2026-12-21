@@ -234,7 +234,11 @@ class RpcWorkerMixin:
             # Use num_workers if set on the instance, otherwise use class default
             num_workers = getattr(self, "num_workers", RpcWorkerMixin.NUM_WORKERS)
             self.rpc_server = RPCServer(self, num_workers=num_workers, hmac_key=self.hmac_key)
-            self.rpc_server.bind(self.rpc_addr)
+            force_router = bool(getattr(self, "_offload_force_router_rpc", False))
+            if force_router:
+                self.rpc_server.bind(self.rpc_addr, force_router=True)
+            else:
+                self.rpc_server.bind(self.rpc_addr)
             self.rpc_server.start()
 
     def submit(self, request: GenerationRequest):

@@ -10145,6 +10145,29 @@
     },
     {
       "$ref": "#/$defs/DynamicEplbPrefill"
+    },
+    {
+      "if": {
+        "properties": {
+          "offload_generation_frontend_instance_idx": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "offload_generation_frontend_instance_idx"
+        ]
+      },
+      "then": {
+        "properties": {
+          "offload_generation_frontend_disagg_config": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "offload_generation_frontend_disagg_config"
+        ]
+      }
     }
   ],
   "description": "Static YAML checks only; runtime validation remains authoritative.",
@@ -11214,6 +11237,30 @@
       "$ref": "#/$defs/Nvfp4GemmConfig",
       "description": "NVFP4 GEMM backend config.",
       "status": "beta"
+    },
+    "offload_generation_frontend_disagg_config": {
+      "anyOf": [
+        {
+          "description": "Path to the shared disaggregated config YAML enabling offload_generation_frontend for a standalone generation worker.",
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "offload_generation_frontend_instance_idx": {
+      "anyOf": [
+        {
+          "description": "Optional 0-based generation_servers index matching this standalone generation worker when offload_generation_frontend_disagg_config is set.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "orchestrator_type": {
       "anyOf": [

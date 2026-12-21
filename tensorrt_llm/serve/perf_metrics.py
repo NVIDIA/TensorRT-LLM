@@ -250,6 +250,8 @@ def build_request_metrics_record(
     raw_request: Any = None,
     phase: str = "server",
     adjusted_clock: Optional[AdjustedSteadyClock] = None,
+    *,
+    omit_uncalibrated_engine_times: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Convert a completed RequestOutput metrics snapshot to JSON-safe data."""
     if not result or not getattr(result, "outputs", None):
@@ -260,10 +262,13 @@ def build_request_metrics_record(
         return None
 
     timing = metrics.timing_metrics
-    timing_metrics = {
-        name: _to_reference_time(_as_seconds(getattr(timing, name)), adjusted_clock)
-        for name in _TIMING_FIELDS
-    }
+    raw_timings = {name: _as_seconds(getattr(timing, name)) for name in _TIMING_FIELDS}
+    if omit_uncalibrated_engine_times:
+        timing_metrics: Dict[str, Any] = {name: None for name in _TIMING_FIELDS}
+    else:
+        timing_metrics = {
+            name: _to_reference_time(raw_timings[name], adjusted_clock) for name in _TIMING_FIELDS
+        }
     timing_metrics["kv_cache_size"] = timing.kv_cache_size
     if raw_request is not None:
         # Frontend timestamps are captured from this same adjusted clock.
@@ -277,6 +282,19 @@ def build_request_metrics_record(
         "timing_metrics": timing_metrics,
         "kv_cache_metrics": {name: getattr(metrics.kv_cache_metrics, name) for name in _KV_FIELDS},
     }
+    if omit_uncalibrated_engine_times:
+        local_durations: Dict[str, float] = {}
+        for name, start, end in (
+            ("queue", "arrival_time", "first_scheduled_time"),
+            ("ttft", "arrival_time", "first_token_time"),
+            ("e2e", "arrival_time", "last_token_time"),
+            ("kv_transfer", "kv_cache_transfer_start", "kv_cache_transfer_end"),
+        ):
+            dur = _elapsed_ms(raw_timings, start, end)
+            if dur is not None:
+                local_durations[name] = dur
+        if local_durations:
+            phase_record["local_durations_ms"] = local_durations
     if raw_request is not None:
         input_metrics = getattr(raw_request.state, "input_processing_metrics", None)
         if input_metrics:
@@ -357,8 +375,17 @@ def build_metrics_headers(records: List[Dict[str, Any]]) -> Dict[str, str]:
                     ("kv_transfer", "kv_cache_transfer_start", "kv_cache_transfer_end"),
                 )
             )
+            local_durations = phase_record.get("local_durations_ms") or {}
             for name, start, end in timing_ranges:
                 duration = _elapsed_ms(timing, start, end)
+                if duration is None and name in local_durations:
+                    raw_dur = local_durations[name]
+                    if (
+                        isinstance(raw_dur, (int, float))
+                        and raw_dur >= 0
+                        and math.isfinite(raw_dur)
+                    ):
+                        duration = float(raw_dur)
                 if duration is not None:
                     values[SERVER_TIMING_HEADER].append(f"{phase}_{name};dur={duration:.6f}")
 

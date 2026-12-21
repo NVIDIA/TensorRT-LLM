@@ -8808,6 +8808,7 @@ class BaseLlmArgs(StrictBaseModel):
     _enable_routing_load: bool = PrivateAttr(default=False)
     _openengine_discovery: dict[str, str | int] | None = PrivateAttr(
         default=None)
+    _configured_tokenizer: Optional[str] = PrivateAttr(default=None)
 
     # Explicit arguments
     model: Union[str, Path] = Field(
@@ -9286,6 +9287,8 @@ class BaseLlmArgs(StrictBaseModel):
     @model_validator(mode="after")
     def validate_and_init_tokenizer(self):
         """Initialize tokenizer based on configuration."""
+        if isinstance(self.tokenizer, (str, Path)):
+            self._configured_tokenizer = str(self.tokenizer)
         if self.skip_tokenizer_init:
             # The post-processing hook is a text-based guardrail
             # and needs detokenized text to inspect; without a tokenizer it could

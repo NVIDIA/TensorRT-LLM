@@ -63,6 +63,73 @@ from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, KvCacheAwareR
 # Finish reasons for which a GEN handoff is still pending; any other reason means
 # the CTX request already completed and the disagg KV-cache handoff was never set up.
 _GEN_PENDING_FINISH_REASONS = ("length", "not_finished")
+_RAW_MEDIA_PART_TYPES = frozenset(
+    (
+        "image_url",
+        "input_image",
+        "video_url",
+        "input_video",
+        "audio_url",
+        "input_audio",
+        "image",
+        "video",
+        "audio",
+    )
+)
+_RAW_MEDIA_PART_KEYS = frozenset(
+    (
+        "image_url",
+        "video_url",
+        "audio_url",
+        "input_audio",
+        "image",
+        "video",
+        "audio",
+    )
+)
+
+
+def _obj_has_raw_media(obj: object) -> bool:
+    """Return True if a request content tree carries raw multimodal media parts."""
+    if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
+        return False
+    if isinstance(obj, dict):
+        ptype = obj.get("type")
+        if isinstance(ptype, str) and ptype in _RAW_MEDIA_PART_TYPES:
+            return True
+        for key in _RAW_MEDIA_PART_KEYS:
+            if obj.get(key) is not None:
+                return True
+        if "content" in obj and _obj_has_raw_media(obj["content"]):
+            return True
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_obj_has_raw_media(item) for item in obj)
+    ptype = getattr(obj, "type", None)
+    if isinstance(ptype, str) and ptype in _RAW_MEDIA_PART_TYPES:
+        return True
+    for key in _RAW_MEDIA_PART_KEYS:
+        if getattr(obj, key, None) is not None:
+            return True
+    content = getattr(obj, "content", None)
+    if content is not None and _obj_has_raw_media(content):
+        return True
+    return False
+
+
+def _request_has_raw_media(request: UCompletionRequest) -> bool:
+    """Return True if an OpenAI/Responses request carries raw multimodal media."""
+    if getattr(request, "multi_modal_data", None):
+        return True
+    if getattr(request, "media", None):
+        return True
+    messages = getattr(request, "messages", None)
+    if messages and _obj_has_raw_media(messages):
+        return True
+    inp = getattr(request, "input", None)
+    if inp is not None and not isinstance(inp, str) and _obj_has_raw_media(inp):
+        return True
+    return False
 
 
 def _declares_message_tools(message) -> bool:
@@ -333,6 +400,23 @@ class OpenAIDisaggregatedService(OpenAIService):
         self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
         # ctx_response contains a http response with ContextPhaseParams attached after prefill compute is done
+        if (
+            self._config.offload_generation_frontend
+            and _request_has_raw_media(request)
+            and (
+                os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
+                or self.conditional_disagg_config is not None
+            )
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Raw multimodal media with GEN-local prefill or gen-only bypass "
+                    "is not supported when offload_generation_frontend=True; disable "
+                    "conditional_disagg_config / gen-only bypass so context workers "
+                    "prefill raw media."
+                ),
+            )
 
         arrival_time = self._get_arrival_time(hooks)
         if hooks:
@@ -724,6 +808,14 @@ class OpenAIDisaggregatedService(OpenAIService):
     async def _send_disagg_request_gen_first(
         self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
+        if self._config.offload_generation_frontend and _request_has_raw_media(request):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Raw multimodal media on generation_first requests is not supported "
+                    "when offload_generation_frontend=True; use context_first disaggregation."
+                ),
+            )
         if hooks:
             hooks.on_req_begin(request)
         # empty server means client decides which server to use

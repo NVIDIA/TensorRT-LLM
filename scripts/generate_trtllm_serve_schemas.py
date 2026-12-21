@@ -548,6 +548,42 @@ def _dynamic_eplb_prefill_schema(inline_dynamic: dict) -> dict:
 def generate_serve_schema() -> dict:
     """Describe the YAML fragment merged with ordinary serving CLI arguments."""
     schema = _serve_schema()
+    schema["properties"].update(
+        offload_generation_frontend_disagg_config=_nullable(
+            {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Path to the shared disaggregated config YAML enabling "
+                    "offload_generation_frontend for a standalone generation worker."
+                ),
+            }
+        ),
+        offload_generation_frontend_instance_idx=_nullable(
+            {
+                "type": "integer",
+                "minimum": 0,
+                "description": (
+                    "Optional 0-based generation_servers index matching this standalone "
+                    "generation worker when offload_generation_frontend_disagg_config is set."
+                ),
+            }
+        ),
+    )
+    schema.setdefault("allOf", []).append(
+        {
+            "if": _is_set_to("offload_generation_frontend_instance_idx", {"type": "integer"}),
+            "then": {
+                "properties": {
+                    "offload_generation_frontend_disagg_config": {
+                        "type": "string",
+                        "minLength": 1,
+                    }
+                },
+                "required": ["offload_generation_frontend_disagg_config"],
+            },
+        }
+    )
     _cross_field_rules(schema["$defs"])
     return schema
 
@@ -919,12 +955,147 @@ def generate_disagg_schema() -> dict:
         "minimum": 0,
         "maximum": (1 << DISAGG_NODE_ID_BITS) - 1,
     }
+    orchestrator["offload_generation_frontend"] = {
+        "type": "boolean",
+        "default": False,
+        "description": (
+            "Relocate generation HTTP frontends and PostprocWorkers onto the disaggregated "
+            "coordinator node and enable per-ADP direct response push when eligible."
+        ),
+    }
+    orchestrator["offload_generation_frontend_bind_interface"] = _nullable(
+        {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "Optional network interface name (e.g. 'eth0' or 'ib0') used to resolve the "
+                "non-wildcard IPv4 bind address for cross-node offload TCP endpoints."
+            ),
+        }
+    )
+    orchestrator["offload_generation_frontend_port"] = {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "default": 18677,
+        "description": (
+            "Coordinator loopback (127.0.0.1) port hosting the offloaded generation HTTP frontends."
+        ),
+    }
     properties.update(orchestrator)
     # Mirror extract_disagg_cfg(): output-length prediction needs the context-first schedule.
     schema.setdefault("allOf", []).append(
         {
             "if": _is_set_to("output_length_prediction", {"type": "object"}),
             "then": {"properties": {"schedule_style": {"not": {"const": "generation_first"}}}},
+        }
+    )
+    non_empty_str = {"type": "string", "minLength": 1}
+    schema["allOf"].append(
+        {
+            "if": _is_set_to("offload_generation_frontend", {"const": True}),
+            "then": {
+                "properties": {
+                    "disagg_coordinator_url": {"type": "null"},
+                    "disagg_cluster": {"type": "null"},
+                    "generation_servers": {
+                        "type": "object",
+                        "properties": {
+                            "urls": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                            },
+                            "orchestrator_type": {"not": {"enum": ["ray", "rpc"]}},
+                            "serve_frontend_affinity_port_stride": {"type": "null"},
+                            "num_serve_frontends": {"type": "integer", "minimum": 2},
+                            "num_postprocess_workers": {"type": "integer", "minimum": 1},
+                        },
+                        "required": ["urls"],
+                    },
+                },
+                "required": ["generation_servers"],
+                "allOf": [
+                    {
+                        "anyOf": [
+                            {
+                                "properties": {"internal_request_auth_key": non_empty_str},
+                                "required": ["internal_request_auth_key"],
+                            },
+                            {
+                                "properties": {
+                                    "context_servers": {
+                                        "type": "object",
+                                        "properties": {"internal_request_auth_key": non_empty_str},
+                                        "required": ["internal_request_auth_key"],
+                                    }
+                                },
+                                "required": ["context_servers"],
+                            },
+                            {
+                                "properties": {
+                                    "generation_servers": {
+                                        "type": "object",
+                                        "properties": {"internal_request_auth_key": non_empty_str},
+                                        "required": ["internal_request_auth_key"],
+                                    }
+                                },
+                                "required": ["generation_servers"],
+                            },
+                        ]
+                    },
+                    {
+                        "anyOf": [
+                            {
+                                "properties": {
+                                    "num_serve_frontends": {"type": "integer", "minimum": 2}
+                                },
+                                "required": ["num_serve_frontends"],
+                            },
+                            {
+                                "properties": {
+                                    "generation_servers": {
+                                        "type": "object",
+                                        "properties": {
+                                            "num_serve_frontends": {
+                                                "type": "integer",
+                                                "minimum": 2,
+                                            }
+                                        },
+                                        "required": ["num_serve_frontends"],
+                                    }
+                                },
+                                "required": ["generation_servers"],
+                            },
+                        ]
+                    },
+                    {
+                        "anyOf": [
+                            {
+                                "properties": {
+                                    "num_postprocess_workers": {"type": "integer", "minimum": 1}
+                                },
+                                "required": ["num_postprocess_workers"],
+                            },
+                            {
+                                "properties": {
+                                    "generation_servers": {
+                                        "type": "object",
+                                        "properties": {
+                                            "num_postprocess_workers": {
+                                                "type": "integer",
+                                                "minimum": 1,
+                                            }
+                                        },
+                                        "required": ["num_postprocess_workers"],
+                                    }
+                                },
+                                "required": ["generation_servers"],
+                            },
+                        ]
+                    },
+                ],
+            },
         }
     )
     _cross_field_rules(schema["$defs"])

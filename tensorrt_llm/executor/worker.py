@@ -45,7 +45,11 @@ from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
 from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
                                 uses_collective_shutdown)
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
-from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
+from .direct_postproc import (OFFLOAD_REMOTE_ZMQ_HWM, Rank0DirectControlServer,
+                              assert_non_wildcard_tcp_endpoint,
+                              write_offload_gen_error)
+from .ipc import (FusedIpcQueue, HmacVerificationError, IpcQueue,
+                  RawServeEngineFrame)
 from .mpi_session import set_mpi_session_cpp
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
@@ -90,6 +94,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         llm_args: Optional[BaseLlmArgs] = None,
         rpc_addr: Optional[str] = None,
         hmac_key: bytes = b"",
+        defer_start_worker: bool = False,
+        offload_force_router_rpc: bool = False,
     ) -> None:
         super().__init__(
             postproc_worker_config=postproc_worker_config,
@@ -97,8 +103,14 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             hf_model_dir=hf_model_dir,
             tokenizer=tokenizer,
             llm_args=llm_args,
+            defer_start_worker=defer_start_worker,
         )
         self.rpc_server = None
+        self._offload_force_router_rpc = bool(offload_force_router_rpc)
+        self._offload_session_identity: Optional[dict] = None
+        self._offload_attach_epoch_lock = threading.Lock()
+        self._offload_attach_epoch: int = 0
+        self._offload_session_fatal_callback = None
 
         if (self.llm_args is not None
                 and getattr(self.llm_args, "enable_resource_governor", False)):
@@ -118,6 +130,32 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             self.await_response_task,
             error_queue=self._error_queue,
             name="await_response_thread")
+
+    def get_offload_session_identity(self) -> Optional[dict]:
+        """Authenticated session identity probed by the coordinator before attach."""
+        return self._offload_session_identity
+
+    def claim_offload_attach_epoch(self, session_nonce: str) -> dict:
+        """Verify live GEN session identity and mint a monotonically increasing attach epoch."""
+        import hmac as _hmac
+
+        ident = self._offload_session_identity
+        if not isinstance(ident, dict):
+            return {"matched": False}
+        expected_nonce = str(ident.get("session_nonce", ""))
+        if not expected_nonce or not _hmac.compare_digest(
+                expected_nonce, str(session_nonce)):
+            return {"matched": False}
+        with self._offload_attach_epoch_lock:
+            self._offload_attach_epoch += 1
+            epoch = self._offload_attach_epoch
+        return {
+            "matched": True,
+            "session_nonce": expected_nonce,
+            "req_addr": ident.get("req_addr"),
+            "deployment_id": ident.get("deployment_id"),
+            "attach_epoch": epoch,
+        }
 
     def collective_rpc(
         self,
@@ -316,6 +354,15 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             if torch.distributed.is_initialized():
                 torch.distributed.destroy_process_group()
 
+            # Forward any direct-sender / engine drain error recorded during
+            # engine.shutdown() into _error_queue before dropping self.engine
+            # without masking an earlier background error.
+            if self.engine is not None:
+                eng_err = getattr(self.engine, "_event_loop_error", None)
+                err_q = getattr(self, "_error_queue", None)
+                if eng_err is not None and err_q is not None and err_q.empty():
+                    err_q.put(eng_err)
+
             # Every step a retry would repeat has succeeded, so drop the engine
             # now: the gc.collect() below can free it only once nothing
             # references it.
@@ -363,6 +410,10 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 thread.join()
 
             self.engine.shutdown()
+            eng_err = getattr(self.engine, "_event_loop_error", None)
+            err_q = getattr(self, "_error_queue", None)
+            if eng_err is not None and err_q is not None and err_q.empty():
+                err_q.put(eng_err)
             # Call the hook without binding it to a local: a bound method
             # would keep the engine reachable through the gc.collect() below,
             # so its reference cycles, and the GPU memory they hold, would
@@ -499,6 +550,9 @@ def _incoming_requests(
     request_queue: IpcQueue,
     worker: BaseWorker | None = None,
     serve_engine_wire_mode: str = "off",
+    *,
+    ignore_hmac_errors: bool = False,
+    fatal_check: Optional[Callable[[], Optional[Exception]]] = None,
 ) -> Iterator[object]:
     """Yield the proxy's requests until its shutdown sentinel arrives.
 
@@ -513,7 +567,31 @@ def _incoming_requests(
     as the ErrorResponse that fails only that request.
     """
     strict = serve_engine_wire_mode == "strict"
-    while (msg := request_queue.get()) is not None:
+    auth_errs: tuple[type[Exception], ...] = (HmacVerificationError, )
+    if ignore_hmac_errors:
+        from .zmq_wire.transport import FrameAuthError, FrameFormatError
+        auth_errs = (HmacVerificationError, FrameAuthError, FrameFormatError)
+    while True:
+        if fatal_check is not None:
+            fatal_err = fatal_check()
+            if fatal_err is not None:
+                raise fatal_err
+        try:
+            msg = request_queue.get()
+        except zmq.Again:
+            if fatal_check is not None:
+                fatal_err = fatal_check()
+                if fatal_err is not None:
+                    raise fatal_err
+            continue
+        except auth_errs as exc:
+            if ignore_hmac_errors:
+                logger.warning(
+                    f"Rank 0 dropped unauthenticated request frame: {exc}")
+                continue
+            raise
+        if msg is None:
+            break
         if isinstance(msg, RawServeEngineFrame):
             from .zmq_wire.worker_bridge import worker_decode_raw_frame
             for item in worker_decode_raw_frame(msg.data,
@@ -646,6 +724,16 @@ def _postproc_pool_context() -> Optional[multiprocessing.context.BaseContext]:
     return None
 
 
+def _start_deferred_worker(engine: object) -> None:
+    """Start a deferred PyExecutor worker, preserving delayed store_host_donor registration."""
+    if (hasattr(engine, "start_worker")
+            and not getattr(engine, "worker_started", True)):
+        donor = getattr(engine, "store_host_donor", None)
+        if donor is not None and getattr(donor, "late_delay_seconds", 0) > 0:
+            donor.schedule_late()
+        engine.start_worker()
+
+
 @print_traceback_on_error
 def worker_main(
     worker_queues: WorkerCommIpcAddrs,
@@ -706,12 +794,18 @@ def worker_main(
         entry_name="worker_main",
     )
 
+    request_queue: Optional[IpcQueue] = None
     result_queue: Optional[IpcQueue] = None
     result_queues: Optional[List[IpcQueue]] = None
     resource_governor_queue: Optional[IpcQueue] = None
+    postproc_worker_pool: Optional[ProcessPoolExecutor] = None
+    rank0_ctrl_server: Optional[Rank0DirectControlServer] = None
 
     postproc_worker_config = postproc_worker_config or PostprocWorkerConfig()
 
+    raw_offload = getattr(worker_queues, "offload_config", None)
+    offload_cfg = (raw_offload
+                   if isinstance(raw_offload, OffloadWorkerConfig) else None)
     # Multi-frontend serving: the worker binds the request ingress (PULL)
     # and pushes responses to per-frontend result lanes.
     multi_frontend_addrs = worker_queues.frontend_result_queue_addrs
@@ -787,12 +881,22 @@ def worker_main(
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
         logger.set_level(log_level)
     if is_leader and supervised is None:
+        if offload_cfg is not None:
+            req_bind = f"tcp://{offload_cfg.bind_ip}:*"
+            assert_non_wildcard_tcp_endpoint(req_bind)
+            req_addr = (req_bind, worker_queues.request_queue_addr[1])
+        else:
+            req_addr = worker_queues.request_queue_addr
         request_queue = IpcQueue(
-            worker_queues.request_queue_addr,
+            req_addr,
             is_server=multi_frontend_addrs is not None,
             socket_type=zmq.PULL
             if multi_frontend_addrs is not None else zmq.PAIR,
             name="worker_request_queue",
+            recv_timeout=0.5 if offload_cfg is not None else None,
+            socket_options=({
+                zmq.RCVHWM: OFFLOAD_REMOTE_ZMQ_HWM,
+            } if offload_cfg is not None else None),
             serve_engine_wire_enabled=serve_engine_wire_mode != "off",
             serve_engine_wire_strict=serve_engine_wire_mode == "strict")
         worker_init_status_queue = IpcQueue(
@@ -808,12 +912,29 @@ def worker_main(
         if postproc_worker_config.enabled:
             # IPC queues for sending inputs to the postprocess parallel
             # processes, each one is a PAIR zmq socket
-            result_queues = [
-                FusedIpcQueue(is_server=True,
-                              fuse_message=False,
-                              name=f"postprocess_{i}_feedin_queue")
-                for i in range(postproc_worker_config.num_postprocess_workers)
-            ]
+            if offload_cfg is not None:
+                ppw_bind = f"tcp://{offload_cfg.bind_ip}:*"
+                assert_non_wildcard_tcp_endpoint(ppw_bind)
+                result_queues = [
+                    FusedIpcQueue(address=(ppw_bind,
+                                           offload_cfg.ppw_feedin_hmacs[i]),
+                                  is_server=True,
+                                  fuse_message=False,
+                                  socket_options={
+                                      zmq.SNDHWM: OFFLOAD_REMOTE_ZMQ_HWM,
+                                      zmq.RCVHWM: OFFLOAD_REMOTE_ZMQ_HWM,
+                                      zmq.SNDTIMEO: 5000,
+                                  },
+                                  name=f"postprocess_{i}_feedin_queue") for i in
+                    range(postproc_worker_config.num_postprocess_workers)
+                ]
+            else:
+                result_queues = [
+                    FusedIpcQueue(is_server=True,
+                                  fuse_message=False,
+                                  name=f"postprocess_{i}_feedin_queue") for i in
+                    range(postproc_worker_config.num_postprocess_workers)
+                ]
         elif multi_frontend_addrs is not None:
             # One PUSH lane per frontend (see base_worker._send_rsp).
             frontend_result_queues = [
@@ -988,11 +1109,51 @@ def worker_main(
                 q.put(None)
         else:
             assert result_queues is not None
-            for q in result_queues:
-                q.put(None)
+            if offload_cfg is not None:
+                # Stop and join await_response_thread before mutating SNDTIMEO
+                # or sending shutdown sentinels from worker_main so libzmq
+                # never observes concurrent cross-thread PAIR socket access.
+                publisher_stopped = True
+                if worker is not None:
+                    resp_thread = getattr(worker, "await_response_thread", None)
+                    if resp_thread is not None and resp_thread.is_alive():
+                        try:
+                            resp_thread.stop()
+                            resp_thread.join(
+                                timeout=_AWAIT_RESPONSE_STOP_TIMEOUT_S)
+                        except Exception as stop_err:
+                            logger.warning(
+                                "Failed to stop await_response_thread before "
+                                f"offload PPW sentinel send: {stop_err}")
+                        publisher_stopped = not resp_thread.is_alive()
+                worker_publisher_stopped = publisher_stopped
+                if not publisher_stopped:
+                    logger.error(
+                        "await_response_thread did not stop within shutdown "
+                        "timeout; skipping offload PPW shutdown sentinels to "
+                        "avoid concurrent ZMQ socket access")
+                    return
+                for idx, q in enumerate(result_queues):
+                    raw_q = getattr(q, "queue", q)
+                    transfer = getattr(raw_q, "transfer_thread_ownership", None)
+                    if callable(transfer):
+                        transfer()
+                    sock = getattr(raw_q, "socket", None)
+                    if sock is not None:
+                        sock.setsockopt(zmq.SNDTIMEO, 500)
+                    try:
+                        q.put(None)
+                    except zmq.Again:
+                        logger.warning(
+                            f"Timed out sending shutdown sentinel to offloaded "
+                            f"postproc feed-in queue {idx} (peer likely exited)"
+                        )
+            else:
+                for q in result_queues:
+                    q.put(None)
 
     postprocess_worker_futures = []
-    if is_leader and postproc_worker_config.enabled:
+    if is_leader and postproc_worker_config.enabled and offload_cfg is None:
         logger_debug(f"initiate postprocess workers...", "yellow")
 
         # Each postproc worker pushes to every frontend result lane (a
@@ -1096,17 +1257,42 @@ def worker_main(
             raise RuntimeError(
                 "Failed to deliver worker process identities to proxy")
 
+    ctrl_addr_pair = None
+    if offload_cfg is not None and mpi_comm().Get_size() > 1:
+        ctrl_err: Optional[str] = None
+        if is_leader:
+            try:
+                rank0_ctrl_server = Rank0DirectControlServer(
+                    offload_cfg.bind_ip)
+                ctrl_addr_pair = (rank0_ctrl_server.address,
+                                  rank0_ctrl_server.hmac_key)
+            except Exception as exc:
+                ctrl_err = f"{type(exc).__name__}: {exc}"
+        ctrl_addr_pair, ctrl_err = mpi_comm().bcast((ctrl_addr_pair, ctrl_err),
+                                                    root=0)
+        if ctrl_err is not None:
+            raise RuntimeError(
+                f"Rank 0 failed starting Rank0DirectControlServer: {ctrl_err}")
+
     logger_debug(f"Worker {mpi_rank()} ready to setup backend...\n", "green")
 
     try:
+        worker_extra_kwargs = ({
+            "defer_start_worker": True,
+            "offload_force_router_rpc": True,
+        } if offload_cfg is not None else {})
         worker = worker_cls(postproc_worker_config=postproc_worker_config,
                             is_llm_executor=is_llm_executor,
                             hf_model_dir=hf_model_dir,
                             tokenizer=tokenizer,
                             llm_args=llm_args,
                             rpc_addr=rpc_addr,
-                            hmac_key=hmac_key)
+                            hmac_key=hmac_key,
+                            **worker_extra_kwargs)
     except Exception as e:
+        if rank0_ctrl_server is not None:
+            rank0_ctrl_server.close()
+            rank0_ctrl_server = None
         # Classify here: the cause chain and traceback are lost once the
         # exception is pickled to the proxy.
         info = _classify_and_log_startup_error(e)
@@ -1140,9 +1326,126 @@ def worker_main(
 
     _maybe_disable_worker_gc()
 
+    offload_fatal_lock = threading.Lock()
+    offload_fatal_error: list[Optional[Exception]] = [None]
+
+    def _record_offload_fatal(exc: Exception) -> None:
+        with offload_fatal_lock:
+            if offload_fatal_error[0] is not None:
+                return
+            offload_fatal_error[0] = exc
+        if worker is not None:
+            eng = getattr(worker, "engine", None)
+            if eng is not None and getattr(eng, "_event_loop_error",
+                                           None) is None:
+                eng._event_loop_error = exc
+            if worker._error_queue.empty():
+                worker._error_queue.put(exc)
+        if offload_cfg is not None:
+            offload_dir = os.path.dirname(offload_cfg.direct_ppw_endpoints_file)
+            write_offload_gen_error(
+                offload_dir,
+                auth_key=offload_cfg.auth_key,
+                session_nonce=offload_cfg.session_nonce,
+                deployment_id=offload_cfg.deployment_id,
+                error_msg=str(exc),
+            )
+
+    def _check_offload_fatal() -> Optional[Exception]:
+        if offload_fatal_error[0] is not None:
+            return offload_fatal_error[0]
+        if worker is not None:
+            eng = getattr(worker, "engine", None)
+            if eng is not None:
+                eng_err = getattr(eng, "_event_loop_error", None)
+                if eng_err is not None:
+                    return eng_err
+            if worker._has_background_error():
+                try:
+                    return worker._error_queue.get_nowait()
+                except Exception:
+                    return RuntimeError("Worker background error")
+        if rank0_ctrl_server is not None and rank0_ctrl_server.fatal_error is not None:
+            return rank0_ctrl_server.fatal_error
+        return None
+
     control_server = None
     try:
         with worker:
+            if offload_cfg is not None and worker.engine is not None:
+                worker._offload_session_fatal_callback = _record_offload_fatal
+                supports_direct_fn = getattr(worker.engine,
+                                             "supports_direct_postproc", None)
+                if callable(supports_direct_fn):
+                    can_direct = bool(supports_direct_fn() and hasattr(
+                        worker.engine, "set_direct_postproc_config"))
+                else:
+                    dist = getattr(worker.engine, "dist", None)
+                    mapping = getattr(dist, "mapping", None)
+                    can_direct = bool(
+                        getattr(worker.engine, "enable_attention_dp", False)
+                        and getattr(dist, "world_size", 1) != 1
+                        and getattr(dist, "pp_size", 1) == 1
+                        and getattr(dist, "cp_size", 1) == 1 and
+                        not getattr(mapping, "tp_group_shares_requests", False)
+                        and not getattr(worker.engine, "gather_all_responses",
+                                        False) and
+                        hasattr(worker.engine, "set_direct_postproc_config"))
+                setup_err: Optional[str] = None
+                setup_exc: Optional[BaseException] = None
+                if can_direct:
+
+                    def _safe_on_fallback(
+                            rsps: List[tuple[int, object]]) -> None:
+                        eng = getattr(worker, "engine", None)
+                        if eng is None:
+                            return
+                        eng._deliver_remote_fallback_responses(rsps)
+
+                    try:
+                        if is_leader and rank0_ctrl_server is not None:
+                            rank0_ctrl_server.set_handlers(
+                                worker._retire_direct_client_ids,
+                                _safe_on_fallback,
+                                on_fatal=_record_offload_fatal)
+                        worker.engine.set_direct_postproc_config(
+                            offload_cfg,
+                            on_retire_client_ids=(
+                                worker._retire_direct_client_ids
+                                if is_leader else None),
+                            rank0_control_addr=None
+                            if is_leader else ctrl_addr_pair,
+                            on_error=_record_offload_fatal)
+                        if is_leader:
+                            worker._direct_postproc_enabled = bool(
+                                getattr(worker.engine, "uses_direct_postproc",
+                                        False))
+                    except BaseException as exc:
+                        setup_exc = exc
+                        setup_err = f"rank {mpi_rank()}: {type(exc).__name__}: {exc}"
+                elif rank0_ctrl_server is not None:
+                    rank0_ctrl_server.close()
+                    rank0_ctrl_server = None
+                if mpi_comm().Get_size() > 1:
+                    all_errs = [
+                        e for e in mpi_comm().allgather(setup_err)
+                        if e is not None
+                    ]
+                    if all_errs:
+                        if setup_exc is not None and not isinstance(
+                                setup_exc, Exception):
+                            raise setup_exc
+                        raise RuntimeError(
+                            "Direct postproc setup failed across ranks: " +
+                            "; ".join(all_errs))
+                elif setup_err is not None:
+                    if setup_exc is not None and not isinstance(
+                            setup_exc, Exception):
+                        raise setup_exc
+                    raise RuntimeError(
+                        f"Direct postproc setup failed: {setup_err}")
+                _start_deferred_worker(worker.engine)
+
             try:
                 worker.block_subordinates()
 
@@ -1194,9 +1497,35 @@ def worker_main(
                         if supervised is not None:
                             control_server.prepare_metadata()
                         control_server.start()
+                    offload_ready_ep: Optional[dict] = None
+                    if offload_cfg is not None:
+                        assert request_queue is not None and worker.rpc_server is not None
+                        worker._offload_session_identity = {
+                            "session_nonce": offload_cfg.session_nonce,
+                            "req_addr": request_queue.address[0],
+                            "deployment_id": offload_cfg.deployment_id,
+                        }
+                        offload_ready_ep = {
+                            "gen_ip":
+                            offload_cfg.bind_ip,
+                            "request_addr":
+                            request_queue.address[0],
+                            "rpc_addr":
+                            worker.rpc_server.address,
+                            "ppw_feedin_addrs":
+                            [q.address[0] for q in (result_queues or [])],
+                            "direct_postproc_active":
+                            bool(
+                                getattr(worker, "_direct_postproc_enabled",
+                                        False)),
+                        }
 
                     # Send ready signal with confirmation
-                    if response_shm_token is not None:
+                    if offload_ready_ep is not None:
+                        ready_msg = (ready_signal, None,
+                                     worker_process_identities,
+                                     response_shm_token, offload_ready_ep)
+                    elif response_shm_token is not None:
                         ready_msg = (ready_signal, None,
                                      worker_process_identities,
                                      response_shm_token)
@@ -1228,7 +1557,12 @@ def worker_main(
                     requests = (
                         _supervised_requests(request_queue, owner_queue, worker)
                         if owner_queue is not None else _incoming_requests(
-                            request_queue, worker, serve_engine_wire_mode))
+                            request_queue,
+                            worker,
+                            serve_engine_wire_mode,
+                            ignore_hmac_errors=offload_cfg is not None,
+                            fatal_check=(_check_offload_fatal
+                                         if offload_cfg is not None else None)))
                     for req in requests:
                         if isinstance(req, CancellingRequest):
                             worker.abort_request(req.id)
@@ -1270,6 +1604,10 @@ def worker_main(
                             worker._await_response_helper.temp_error_responses.put(
                                 req)
                         elif isinstance(req, GenerationRequest):
+                            if (offload_cfg is not None and getattr(
+                                    req, "arrival_time", None) is not None):
+                                from ..bindings import steady_clock_now
+                                req.arrival_time = steady_clock_now()
                             try:
                                 worker.submit(req)
                             except RequestError as e:
@@ -1320,6 +1658,8 @@ def worker_main(
         publisher_stopped = worker_publisher_stopped or (
             resp_thread is None or not resp_thread.is_alive())
         close_supervised_queues(publisher_stopped=publisher_stopped)
+        if rank0_ctrl_server is not None:
+            rank0_ctrl_server.close()
         if is_leader and response_shm_token is not None:
             if publisher_stopped:
                 # Sweep rank 0's response SHM token only when no proxy consumer
