@@ -156,8 +156,7 @@ modes.
 * Occurrence penalties are supported: `repetition_penalty`, `presence_penalty` and
   `frequency_penalty` discourage (or encourage) the model from reusing tokens it has
   already seen. All three rewrite the logits before temperature scaling. They are driven
-  by the occurrence history of the prompt plus everything generated so far, with one
-  exception under Helix context parallelism, below. Writing `c` for the
+  by the occurrence history of the prompt plus everything generated so far. Writing `c` for the
   number of times a token has occurred in that history:
 
   * `repetition_penalty` (default `1.0`) rescales the logit of every token with `c > 0`:
@@ -192,10 +191,7 @@ modes.
     rejected even when the flag is on. Only the
     target distribution is penalized; the draft model proposes from its unpenalized
     distribution, which leaves the sampled result unchanged but can lower the
-    acceptance rate as the penalty grows. The exception: on a disaggregated generation
-    server with Helix context parallelism, each rank holds only its slice of the prompt.
-    Its history therefore holds only the tokens generated after the prompt. A penalized
-    request can then produce different tokens there than without Helix.
+    acceptance rate as the penalty grows.
 
 * An embedding bias (`embedding_bias`, or `logit_bias` of `/v1/completions` and
   `/v1/chat/completions`) is added to the logits before the penalties. Bad words (`bad`,
@@ -216,10 +212,7 @@ modes.
     exact-match verification and rejection sampling verify against the edited target
     distribution, so the sampled result is the one of non-speculative decoding. The
     draft model proposes from its unedited distribution, which can lower the acceptance
-    rate: a draft token that is a bad word is never accepted. On a disaggregated generation
-    server with Helix context parallelism, each rank matches a multi-token bad word against
-    its own slice of the prompt. The ranks can then disagree on a word that starts in the
-    prompt.
+    rate: a draft token that is a bad word is never accepted.
 
 * If `no_repeat_ngram_size = n` is specified, any token that would recreate an `n`-gram already
   present in the sequence (prompt included) is excluded from sampling. `None` or `0` disables
