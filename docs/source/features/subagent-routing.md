@@ -73,7 +73,15 @@ environment variable `TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` schedules a request
 estimated above that many tokens after the other context requests of each
 iteration, and `TLLM_V2_CTX_DEMOTE_MAX_ITERS` bounds how many consecutive
 iterations a request is demoted before it keeps its arrival order (0, the
-default, means no limit). Both default to off.
+default, means no limit). Both default to off. On a disaggregated context server
+without attention DP, a request without the router's estimate is measured by the
+scheduler's prefix-reuse probe once while it waits and demoted when more than
+the threshold is uncached. `scheduler_config.context_demote_no_walk: true` skips
+that probe for a request whose conversation's earlier prompt, as the scheduler
+recorded it, already proves it short. The scheduler verifies the remaining work
+when it prepares the request. This optimization requires FCFS order, independent
+ranks and dense full attention with zero reuse backoff. Sliding windows, sparse
+offload, recurrent snapshots, shared draft blocks and draft lookahead use live probes.
 
 Use `/v1/chat/completions` for both instance and ADP-rank affinity. The
 `/v1/completions` endpoint supports instance affinity only.

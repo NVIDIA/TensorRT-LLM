@@ -16,6 +16,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
+from functools import partial
 from queue import Queue
 from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
                     Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
@@ -4493,11 +4494,15 @@ class PyExecutor:
             released = []
             route_capture = getattr(getattr(self, "model_engine", None),
                                     "route_capture", None)
+            on_target_cleared = self._build_v2_reuse_clear_callback(
+                getattr(route_capture, "clear_shared", None))
             try:
                 for manager in self._kv_memory_resources():
-                    if route_capture is not None and manager is self.kv_cache_manager:
-                        manager.release_memory(
-                            mode, on_cleared=route_capture.clear_shared)
+                    if (on_target_cleared is not None
+                            and manager is self.kv_cache_manager
+                            and isinstance(manager, KVCacheManagerV2)):
+                        manager.release_memory(mode,
+                                               on_cleared=on_target_cleared)
                     else:
                         manager.release_memory(mode)
                     released.append(manager)
@@ -7539,6 +7544,10 @@ class PyExecutor:
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Update self, draft, and cross caches after a context forward."""
         self.kv_cache_manager.update_context_resources(scheduled_batch)
+        v2_scheduler = self._inner_v2_scheduler()
+        if v2_scheduler is not None:
+            v2_scheduler.record_completed_prefills(
+                scheduled_batch.context_requests)
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
                 scheduled_batch)
@@ -14784,6 +14793,30 @@ class PyExecutor:
                 f"Cross-iter MM encoder prefetch failed; falling back to "
                 f"in-iter encode.\n{traceback.format_exc()}")
 
+    def _inner_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:
+        """Unwrap any multimodal scheduler wrapper to reach KVCacheV2Scheduler, or None."""
+        sched = self.scheduler
+        if isinstance(sched, MultimodalScheduler):
+            sched = sched.scheduler
+        return sched if isinstance(sched, KVCacheV2Scheduler) else None
+
+    def _build_v2_reuse_clear_callback(self, clear_routes):
+        """Return an ``on_cleared`` callback for V2 prefix-cache resets, or None when unneeded."""
+        v2_scheduler = self._inner_v2_scheduler()
+        clear_records = (
+            v2_scheduler.clear_demote_prompt_records if v2_scheduler is not None
+            and v2_scheduler._ctx_prompt_records is not None else None)
+        if clear_records is None:
+            return clear_routes
+        if clear_routes is None:
+            return clear_records
+
+        def _on_cleared() -> None:
+            clear_records()
+            clear_routes()
+
+        return _on_cleared
+
     @record_workflow_scope("trtllm::forward",
                            metadata_factory=_forward_workflow_metadata)
     def _forward_step(
@@ -17014,22 +17047,27 @@ class PyExecutor:
         scheduled_requests.added_inflight_req_ids = []
 
     def reset_prefix_cache(self):
-        # Invalidate routes after the native V2 clear returns, even when a
-        # later reset step fails. A precondition rejection keeps them intact.
+        # Invalidate routes and scheduler prompt records after the native V2
+        # clear returns, even when a later reset step fails. A precondition
+        # rejection keeps them intact.
         route_capture = getattr(getattr(self, "model_engine", None),
                                 "route_capture", None)
-        clear_routes_in_manager = (route_capture is not None and isinstance(
-            self.kv_cache_manager, KVCacheManagerV2))
-        if clear_routes_in_manager:
-            open_ids = list(getattr(self.kv_cache_manager, "kv_cache_map", ()))
-            self.kv_cache_manager.reset_reuse_state(
-                on_cleared=lambda: route_capture.clear_shared(open_request_ids=
-                                                              open_ids))
+        on_cleared = None
+        if isinstance(self.kv_cache_manager, KVCacheManagerV2):
+            clear_routes = None
+            if route_capture is not None:
+                open_ids = list(
+                    getattr(self.kv_cache_manager, "kv_cache_map", ()))
+                clear_routes = partial(route_capture.clear_shared,
+                                       open_request_ids=open_ids)
+            on_cleared = self._build_v2_reuse_clear_callback(clear_routes)
+        if on_cleared is not None:
+            self.kv_cache_manager.reset_reuse_state(on_cleared=on_cleared)
         else:
             self.kv_cache_manager.reset_reuse_state()
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.reset_reuse_state()
-        if route_capture is not None and not clear_routes_in_manager:
+        if route_capture is not None and on_cleared is None:
             route_capture.clear_shared()
 
     def invalidate_v1_prefix_cache_for_sleep(
