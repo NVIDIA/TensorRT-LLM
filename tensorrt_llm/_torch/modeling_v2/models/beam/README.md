@@ -39,8 +39,10 @@ configuration of the NVFP4 target with the DFlash2 drafter and FP8 target KV
 and BF16 draft KV (`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`). The
 [deployment guide](../../../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md)
 gives the inputs, limits, launch, request, verification and shutdown steps, and
-the equivalent `LLM()` example. Aggregated, after replacing `<DRAFTER_CHECKPOINT>`
-in a copy of the recipe and placing the bundled JSON beside it:
+the equivalent `LLM()` example.
+
+For aggregated serving, copy the recipe and replace `<DRAFTER_CHECKPOINT>` with
+the path to the drafter checkpoint. Start the server with the updated recipe.
 
 ```bash
 trtllm-serve /path/to/checkpoint \
