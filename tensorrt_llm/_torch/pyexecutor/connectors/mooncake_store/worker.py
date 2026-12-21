@@ -291,22 +291,19 @@ def _wait_event(event: Optional[torch.cuda.Event]) -> None:
 
 #: A save puts a page at most this many times, retrying only refused pages.
 MAX_PUT_ATTEMPTS = 3
-#: A retry may start only this long after the first put of its batch.
+#: Retries start only within this long of the first put's answer.
 SAVE_RETRY_WINDOW_SECONDS = 0.1
+#: The pause before each retry, which gives an evicting master time to free space.
+SAVE_RETRY_PAUSE_SECONDS = 0.02
 
 
-def _store_statuses(count: int, call, *args) -> List[Optional[int]]:
-    """Per-key integer statuses of a batched store call, None where unknown.
+def _store_statuses(result: object, count: int) -> List[Optional[int]]:
+    """Read per-key integer statuses from a batched store answer; None marks an unknown status.
 
-    A call that raises or answers in the wrong shape leaves every status unknown.
-    The exception is logged, so a persistent error does not pass for a refusal.
+    An answer in the wrong shape leaves every status unknown. This helper
+    catches nothing: a store call that raises ends the save pass, and
+    `_drain_saves` logs it.
     """
-    try:
-        result = call(*args)
-    except Exception as exc:  # noqa: BLE001 - the store boundary; an unknown status is retried
-        name = getattr(call, "__name__", "store call")
-        logger.warning(f"mooncake-store {name} raised {type(exc).__name__}: {exc}")
-        return [None] * count
     if not isinstance(result, (list, tuple)) or len(result) != count:
         return [None] * count
     return [
@@ -592,7 +589,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: drafter whose KV lives anywhere else.
     supports_speculative_prefill = True
     #: Registering pages drops the automatic host tier, and a prefix restore is
-    #: chosen only after the final batch, so on a disaggregated server the
+    #: chosen only once a first chunk has pages (at admission with early
+    #: admission, else after the final batch), so on a disaggregated server the
     #: pages each admitted request needs to finish have to stay free.
     requires_completion_reservation = True
 
@@ -2551,26 +2549,39 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         addresses: Sequence[Sequence[int]],
         sizes: Sequence[Sequence[int]],
         groups: Optional[Sequence[str]],
-    ) -> int:
-        """Put `keys`, retrying refused ones; returns how many stay unsaved.
+    ) -> Tuple[int, int]:
+        """Put `keys` and retry the refused ones.
 
         Pools refuse puts in bursts while the master evicts, and each refused
-        page is a prefix hole for later requests. The call is synchronous, so
-        the source pages and staging slots stay owned until it returns.
+        page is a prefix hole for later requests. Each retry waits
+        `SAVE_RETRY_PAUSE_SECONDS` first. The call is synchronous, so the
+        source pages and staging slots stay owned until it returns. A store
+        call that raises propagates and ends the save pass.
+
+        Returns:
+            How many pages stay unsaved, and how many of them the pool refused
+            with a negative status. The rest got an unreadable answer.
         """
         unresolved = list(range(len(keys)))
-        deadline = time.monotonic() + SAVE_RETRY_WINDOW_SECONDS
+        status: Dict[int, Optional[int]] = {}
+        deadline = 0.0
         for attempt in range(MAX_PUT_ATTEMPTS):
             if attempt:
-                if time.monotonic() >= deadline:
+                if time.monotonic() + SAVE_RETRY_PAUSE_SECONDS > deadline:
                     break
-                # A put that raised may still have landed.
-                present = _store_statuses(
-                    len(unresolved), self._store.batch_is_exist, [keys[i] for i in unresolved]
-                )
-                unresolved = [i for i, status in zip(unresolved, present) if status != 1]
-                if not unresolved or time.monotonic() >= deadline:
+                time.sleep(SAVE_RETRY_PAUSE_SECONDS)
+                if time.monotonic() > deadline:
                     break
+                unknown = [i for i in unresolved if status[i] is None]
+                if unknown:
+                    # A put whose answer was unreadable may still have landed.
+                    present = _store_statuses(
+                        self._store.batch_is_exist([keys[i] for i in unknown]), len(unknown)
+                    )
+                    landed = {i for i, answer in zip(unknown, present) if answer == 1}
+                    unresolved = [i for i in unresolved if i not in landed]
+                    if not unresolved:
+                        break
             put_args = (
                 [keys[i] for i in unresolved],
                 [addresses[i] for i in unresolved],
@@ -2583,15 +2594,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
             elif self._put_config is not None:
                 put_args += (self._put_config,)
-            results = _store_statuses(
-                len(unresolved), self._store.batch_put_from_multi_buffers, *put_args
-            )
-            unresolved = [
-                i for i, status in zip(unresolved, results) if status is None or status < 0
-            ]
+            if attempt and time.monotonic() > deadline:
+                # The pause, the probe or building the put ran past the window.
+                break
+            answer = self._store.batch_put_from_multi_buffers(*put_args)
+            if not attempt:
+                deadline = time.monotonic() + SAVE_RETRY_WINDOW_SECONDS
+            results = _store_statuses(answer, len(unresolved))
+            status.update(zip(unresolved, results))
+            unresolved = [i for i in unresolved if status[i] is None or status[i] < 0]
             if not unresolved:
                 break
-        return len(unresolved)
+        return len(unresolved), sum(1 for i in unresolved if status[i] is not None)
 
     def _put(self, transfers: Sequence[RequestTransfers]) -> None:
         if self._codec is not None:
@@ -2615,7 +2629,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # Skip pages another rank or another instance already wrote. The
             # scheduler holds no store handle, and the answer changes between
             # the time it builds metadata and now.
-            present = _store_statuses(len(batch_keys), self._store.batch_is_exist, list(batch_keys))
+            present = _store_statuses(self._store.batch_is_exist(list(batch_keys)), len(batch_keys))
             pending = [
                 index
                 for index, status in enumerate(present)
@@ -2633,7 +2647,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
                 # The store reads the slots on this thread, so fill them first.
                 _sync_stream(handle)
-            failures = self._put_with_retries(
+            failures, refused = self._put_with_retries(
                 [batch_keys[i] for i in pending],
                 source_addresses,
                 source_sizes,
@@ -2646,7 +2660,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} failed to save {failures} of "
                     f"{len(pending)} pages"
                 )
-                if self._soft_pin_ttl_ms is not None and failures == len(pending):
+                if self._soft_pin_ttl_ms is not None and refused == len(pending):
                     self._warn_soft_pin_refused()
 
     def _warn_soft_pin_refused(self) -> None:
@@ -2745,7 +2759,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             base: Host address of the arena half holding the batch.
             groups: Eviction group by key under `group_blocks`, else None.
         """
-        failures = self._put_with_retries(
+        failures, refused = self._put_with_retries(
             batch.keys,
             [[base + address] for address in batch.addresses],
             [[size] for size in batch.sizes],
@@ -2756,7 +2770,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"mooncake-store rank {self._rank} failed to save {failures} of "
                 f"{len(batch.keys)} encoded pages"
             )
-            if self._soft_pin_ttl_ms is not None and failures == len(batch.keys):
+            if self._soft_pin_ttl_ms is not None and refused == len(batch.keys):
                 self._warn_soft_pin_refused()
 
     # ---- shared ----

@@ -550,10 +550,10 @@ class KvCacheConnectorScheduler(ABC):
     #: independent block-key hits do not prove that. Save only blocks this pass
     #: computed, since allocated draft slots can extend past the computed range.
     supports_speculative_prefill: bool = False
-    #: Offered prefixes load asynchronously and `dispatch_async_loads` can start
-    #: them outside a batch, so the runtime may park a request at admission
-    #: while its load runs.
-    loads_async: bool = False
+    #: Whether offered prefixes load asynchronously; None leaves it undeclared.
+    #: An explicit True also lets the runtime park a request at admission, which
+    #: needs `dispatch_async_loads`.
+    loads_async: Optional[bool] = None
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -627,14 +627,18 @@ class KvCacheConnectorScheduler(ABC):
     def dispatch_async_loads(self, fence: AllocationFence) -> None:
         """Hand the asynchronous loads queued since the last metadata build to this rank's worker.
 
-        Required when `loads_async` is True. Called on the rank that owns the
-        pages, for a request parked at admission: no metadata carries its load
-        in an iteration with nothing to run.
+        Needed for early admission when `loads_async` is True; without it the
+        runtime keeps the final-batch query. The runtime calls it on the rank
+        that owns the pages, for a request parked at admission. An iteration
+        with nothing to run builds no metadata to carry that load.
 
         Args:
             fence: The KV cache manager's allocation fence covering the pages.
         """
-        raise NotImplementedError
+        raise NotImplementedError(
+            f"{type(self).__name__} declares loads_async=True but does not implement "
+            "dispatch_async_loads"
+        )
 
     def reserve_prefix(
         self, request: LlmRequest, num_computed_tokens: int, reservation_id: int
@@ -946,8 +950,9 @@ class KvCacheConnectorSchedulerOutputManager:
             )
 
             # Don't include the connector matched tokens in the initial scheduler output.
-            if req.request_id in self.external_loads:
-                request_data.computed_position -= self.external_loads[req.request_id]
+            matched = self.external_loads.pop(req.request_id, None)
+            if matched is not None:
+                request_data.computed_position -= matched
 
             if is_new:
                 scheduler_output.new_requests.append(request_data)
@@ -963,7 +968,12 @@ class KvCacheConnectorSchedulerOutputManager:
 
             scheduler_output.cached_requests.append(request_data)
 
-        self.external_loads = dict()
+        # A loading request's adjustment is spent: its load runs outside any
+        # batch. An entry of a request the executor dropped from this batch
+        # after its allocation was reported (early admission) waits for the
+        # batch that runs it, or for `reset_request`.
+        for request_id in new_async_requests.loading_ids:
+            self.external_loads.pop(request_id, None)
 
         return scheduler_output
 
@@ -1159,6 +1169,16 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             getattr(cls, "supports_speculative_prefill", False) is True
             for cls in (worker_cls, scheduler_cls)
             if cls is not None
+        )
+
+    @staticmethod
+    def _dispatches_async_loads(scheduler: KvCacheConnectorScheduler) -> bool:
+        """Whether `scheduler` overrides `dispatch_async_loads`."""
+        method = getattr(scheduler, "dispatch_async_loads", None)
+        implementation = getattr(method, "__func__", method)
+        return (
+            callable(method)
+            and implementation is not KvCacheConnectorScheduler.dispatch_async_loads
         )
 
     @staticmethod
@@ -1424,31 +1444,44 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
     def can_park_async_loads(self) -> bool:
         """Whether a first chunk whose load is asynchronous may be parked at admission.
 
-        Parking runs the query inside a scheduling pass whose call order differs
-        between ranks, so the query must run on the request's owner alone
-        (attention DP or a single rank; see `_run_on_leader`). The scheduler
-        must also start loads outside a batch (`loads_async`).
+        Parking queries the connector inside the scheduling pass, and ranks call
+        it in different orders there. So only the request's owner may run the
+        query: attention DP or a single rank (see `_run_on_leader`). The
+        scheduler must also declare `loads_async` and implement
+        `dispatch_async_loads`; without the method it keeps the final-batch
+        query and logs a warning.
         """
-        return (
-            self.scheduler is not None
-            and self.scheduler.loads_async is True
-            and (bool(self.enable_attention_dp) or mpi_world_size() == 1)
-        )
+        if (
+            self.scheduler is None
+            or getattr(self.scheduler, "loads_async", None) is not True
+            or not (bool(self.enable_attention_dp) or mpi_world_size() == 1)
+        ):
+            return False
+        if not self._dispatches_async_loads(self.scheduler):
+            logger.warning(
+                f"KV connector: {type(self.scheduler).__name__} declares loads_async=True "
+                "but does not implement dispatch_async_loads, so early admission stays off."
+            )
+            return False
+        return True
 
     def start_parked_load(self, request: LlmRequest, fence: AllocationFence) -> None:
         """Start the asynchronous load of a request parked at admission.
 
-        No scheduler output may be built this iteration, so the request's
-        matched-token adjustment is dropped here, as building one would for a
-        loading request. Never raises, so a scheduling pass cannot fail on one
-        attention-DP rank alone; a load that did not start is then reported by
-        `get_finished`.
+        This iteration may build no scheduler output, so this drops the
+        request's matched-token adjustment, as a built output would for a
+        loading request. It never raises, so a scheduling pass cannot fail on
+        one attention-DP rank alone. `get_finished` then reports a load that
+        did not start.
         """
         self.scheduler_output_manager.external_loads.pop(request.request_id, None)
         try:
             self.scheduler.dispatch_async_loads(fence)
-        except RuntimeError as exc:
-            logger.warning(f"KV connector: asynchronous load dispatch failed: {exc}")
+        except Exception as exc:  # noqa: BLE001 - the load's failure reaches get_finished
+            logger.warning(
+                f"KV connector: asynchronous load dispatch failed for request "
+                f"{request.request_id}: {type(exc).__name__}: {exc}"
+            )
 
     def has_pending_loads(self) -> bool:
         return bool(
@@ -1578,8 +1611,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         less than the offer; the unconsumed tail is recomputed locally and the
         connector releases the whole request at ``request_finished``. Must run
         in the iteration the request is scheduled, because every
-        ``build_scheduler_output`` consumes and clears ``external_loads`` and
-        reads ``new_async_requests.loading``.
+        ``build_scheduler_output`` consumes the ``external_loads`` of the requests it reports and
+        reads ``new_async_requests.loading``. Early admission also calls it in
+        the scheduling pass; ``start_parked_load`` then drops the entry of a
+        parked request, which no output reports. The entry of a chunk the
+        executor drops after this call stays until an output reports it.
 
         ``load_kv_async`` passes through unmodified even on a short honour, and
         even when nothing is honoured at all -- the one pair
@@ -1604,11 +1640,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         # TODO(jthomson04): This part is a bit ugly.
         # When the connector indicates that a request will be loaded
-        # asynchronously, we need to suspend its execution. This is
-        # problematic, since at the point when this function is called,
-        # the request has already been scheduled! Because of this, we
-        # need to remove it from our list of scheduled requests
-        # (see `take_scheduled_requests_pending_load`).
+        # asynchronously, we need to suspend its execution. On the
+        # final-batch path the request has already been scheduled, so it
+        # must leave the scheduled list (see
+        # `take_scheduled_requests_pending_load`). Early admission parks it
+        # before it joins the batch.
         if load_kv_async:
             self.new_async_requests.loading[request.request_id] = request
 

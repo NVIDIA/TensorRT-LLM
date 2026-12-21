@@ -193,8 +193,6 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     #: last block whose lookahead the prompt holds, and saves publish only the
     #: blocks a pass computed.
     supports_speculative_prefill = True
-    #: `request_finished` never reads its page indices.
-    uses_finished_block_ids = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -364,11 +362,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         iteration. An asynchronous offer parks the request, which
         `build_scheduler_output` then skips until its load lands, so its
         transfer is computed here from the lists, which hold every page of the
-        request by block ordinal. The queued transfer is handed to the workers
-        exactly once, by whichever runs first: `dispatch_async_loads`, which the
-        runtime calls when it parks requests at admission (an iteration that
-        parks every request may build no metadata), or the next
-        `build_connector_meta`. Either one drains the queue. An offer honoured
+        request by block ordinal. Whichever runs first hands the queued transfer
+        to the workers, exactly once, and drains the queue. One is
+        `dispatch_async_loads`, which the runtime calls when it parks a request
+        at admission. The other is the next `build_connector_meta`. An
+        iteration that parks every request may build no metadata. An offer honoured
         with no tokens still queues an empty transfer, because the runtime
         parks the request regardless and only the worker releases it.
 

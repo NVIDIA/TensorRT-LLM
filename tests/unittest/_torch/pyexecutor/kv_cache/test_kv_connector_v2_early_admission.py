@@ -19,11 +19,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from test_kv_cache_v2_scheduler import ids, make_ctx_request, make_kv_cache_manager, make_scheduler
-from test_kv_connector_v2_prefix import FakeKvCache, FakeRequest, make_manager
+from test_kv_connector_v2_prefix import PROMPT_LEN, FakeKvCache, FakeRequest, make_manager
 
-from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+    KvCacheConnectorManager,
+    KvCacheConnectorScheduler,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2
 from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -33,6 +37,13 @@ CONTEXT_INIT = LlmRequestState.CONTEXT_INIT.value
 LOADING = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS.value
 STEP = 1024
 UNIT = 64
+
+
+@pytest.fixture(autouse=True)
+def _early_admission_switch_unset(monkeypatch):
+    """Run every case with the production kill switch unset."""
+    monkeypatch.delenv("TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION", raising=False)
+
 
 # ---- scheduler ----
 
@@ -80,9 +91,8 @@ def test_parked_request_takes_no_slot_or_tokens_until_its_load_lands():
     assert ids(sched.schedule_request([warm, a], set()).context_requests) == [0, 1]
 
 
-@pytest.mark.parametrize("can_park", [False, MagicMock()])
-def test_scheduler_never_parks_unless_the_manager_allows_it(can_park):
-    mgr, sched = _scheduler(parks={0}, can_park=can_park)
+def test_scheduler_never_parks_unless_the_manager_allows_it():
+    mgr, sched = _scheduler(parks={0}, can_park=False)
     out = sched.schedule_request([make_ctx_request(0, 900), make_ctx_request(1, 600)], set())
     assert ids(out.context_requests) == [0, 1]
     mgr.park_for_async_connector_load.assert_not_called()
@@ -108,6 +118,29 @@ def test_parked_request_returns_its_snapshot_row():
     assert runs.py_mamba_inforward_snapshot_point == 4096
 
 
+def test_a_starved_request_is_not_parked():
+    # A starved request's slot is held for it; parking it would leave the slot unused.
+    mgr, sched = _scheduler(parks={0})
+    # The starvation split needs shortest-first ordering; force it here.
+    sched._ctx_starvation_iterations = 1
+    sched._starved_ctx_tokens = STEP // 4
+    split = []
+
+    def split_starved(reqs):
+        split.append(True)
+        return (
+            [req for req in reqs if req.py_request_id != 0],
+            [req for req in reqs if req.py_request_id == 0],
+        )
+
+    sched._split_starved_ctx = split_starved
+    starved, other = make_ctx_request(0, 400), make_ctx_request(1, 400)
+    out = sched.schedule_request([starved, other], set())
+    assert split
+    assert sorted(ids(out.context_requests)) == [0, 1]
+    assert all(c.args[0] is not starved for c in mgr.park_for_async_connector_load.call_args_list)
+
+
 @pytest.mark.parametrize("excluded", ["cross_kv_cache_manager", "peft_cache_manager", "helix"])
 def test_early_admission_stays_off_beside_an_excluded_feature(excluded):
     _, sched = _scheduler(parks={0})
@@ -119,16 +152,26 @@ def test_early_admission_stays_off_beside_an_excluded_feature(excluded):
     assert not sched._resolve_early_admission()
 
 
-def test_a_pass_that_only_parks_is_not_a_stall():
-    _, sched = _scheduler(parks={0, 1})
-    out = sched.schedule_request([make_ctx_request(0, 900), make_ctx_request(1, 100)], set())
-    assert out.context_requests == []
-    assert sched._stalled_schedules == 0
+def test_early_admission_has_a_kill_switch(monkeypatch):
+    monkeypatch.setenv("TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION", "1")
+    _, sched = _scheduler(parks={0})
+    assert not sched._resolve_early_admission()
+
+
+def test_a_pass_parks_at_most_its_bound(monkeypatch):
+    monkeypatch.setattr(scheduler_v2, "_MAX_PARKS_PER_PASS", 1)
+    mgr, sched = _scheduler(parks={0, 1})
+    first, second = make_ctx_request(0, 400), make_ctx_request(1, 400)
+    out = sched.schedule_request([first, second], set())
+    # The hit past the bound takes the final-batch path, with a slot and tokens.
+    assert first.state_value == LOADING
+    assert ids(out.context_requests) == [1]
+    assert mgr.park_for_async_connector_load.call_count == 1
 
 
 # ---- KV cache manager against a real connector manager ----
 
-PROMPT = 256  # test_kv_connector_v2_prefix.PROMPT_LEN
+PROMPT = PROMPT_LEN
 OFFERED = 192
 CHUNK = 32
 
@@ -166,13 +209,36 @@ def _forbid_collectives(*_args, **_kwargs):
 
 
 def test_can_park_needs_an_async_owner_local_connector():
-    assert make_manager(_connector()).can_park_for_connector_load()
-    assert not make_manager(_connector(load_async=False)).can_park_for_connector_load()
-    leader_broadcast = _connector()
-    leader_broadcast.enable_attention_dp = False
     with patch(f"{CONNECTOR_MODULE}.mpi_world_size", return_value=2):
+        # Attention DP: every rank owns its requests.
+        assert make_manager(_connector()).can_park_for_connector_load()
+        leader_broadcast = _connector()
+        leader_broadcast.enable_attention_dp = False
         assert not make_manager(leader_broadcast).can_park_for_connector_load()
+    single_rank = _connector()
+    single_rank.enable_attention_dp = False
+    with patch(f"{CONNECTOR_MODULE}.mpi_world_size", return_value=1):
+        assert make_manager(single_rank).can_park_for_connector_load()
+    assert not make_manager(_connector(load_async=False)).can_park_for_connector_load()
+    reserving = _connector()
+    reserving.prefix_reservations_enabled = True
+    assert not make_manager(reserving).can_park_for_connector_load()
     assert not make_manager(None).can_park_for_connector_load()
+
+
+class _NoDispatch(_AdpMock):
+    dispatch_async_loads = KvCacheConnectorScheduler.dispatch_async_loads
+
+
+def test_loads_async_without_a_dispatch_keeps_the_final_batch_query():
+    scheduler = _NoDispatch()
+    scheduler.loads_async = True
+    with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=0):
+        connector = KvCacheConnectorManager(_AdpMock(), scheduler, enable_attention_dp=True)
+    with patch(f"{CONNECTOR_MODULE}.logger") as logger:
+        assert not connector.can_park_async_loads()
+    (warning,) = [call.args[0] for call in logger.warning.call_args_list]
+    assert "dispatch_async_loads" in warning
 
 
 def test_park_serves_the_prefix_starts_the_load_and_queries_once():
@@ -200,23 +266,46 @@ def test_park_serves_the_prefix_starts_the_load_and_queries_once():
     assert connector.scheduler.get_num_new_matched_tokens.call_count == 1
 
 
-def test_a_miss_stays_in_the_batch_with_its_allocation_reported():
-    connector = _connector(offered=0)
+@pytest.mark.parametrize("answer", [(0, False), (OFFERED, False)], ids=["miss", "sync_hit"])
+def test_a_request_left_in_the_batch_keeps_its_reported_allocation(answer):
+    connector = _connector()
+    connector.scheduler.get_num_new_matched_tokens.return_value = answer
     manager, req = _admitted(connector)
+    manager._reserves_completion = False
+    req.py_ctx_pre_resize_cap = 0
 
     assert not manager.park_for_async_connector_load(req)
 
     assert req.state == LlmRequestState.CONTEXT_INIT
     assert req.py_connector_allocation_reported
     connector.scheduler.dispatch_async_loads.assert_not_called()
+    # The executor may still drop the chunk; the connector holds its pages, so
+    # a revert must not shrink them.
+    capacity = manager.kv_cache_map[0].capacity
+    manager.revert_unexecuted_context_chunk(req)
+    assert manager.kv_cache_map[0].capacity == capacity
+    # Another request's batch runs first: the dropped chunk keeps its
+    # matched-token adjustment for the batch that runs it.
+    output = connector.scheduler_output_manager
+    before = dict(output.external_loads)
+    other = SimpleNamespace(context_requests=[], generation_requests=[])
+    output.build_scheduler_output(other, connector.new_async_requests, manager)
+    assert output.external_loads == before
+    if answer[0]:
+        assert before.get(0)
 
 
 def test_pages_of_a_parked_request_are_held_until_its_load_lands():
     connector = _connector()
-    connector.scheduler.dispatch_async_loads.side_effect = RuntimeError("store down")
+    connector.scheduler.dispatch_async_loads.side_effect = ValueError("store unavailable")
     manager, req = _admitted(connector)
-    # A failed dispatch is not raised; `get_finished` reports the load.
-    assert manager.park_for_async_connector_load(req)
+    # A failed dispatch is not raised but logged with its cause; `get_finished`
+    # reports the load.
+    with patch(f"{CONNECTOR_MODULE}.logger") as logger:
+        assert manager.park_for_async_connector_load(req)
+    (warning,) = [call.args[0] for call in logger.warning.call_args_list]
+    assert "request 0" in warning
+    assert "ValueError: store unavailable" in warning
 
     with pytest.raises(RuntimeError, match="is loading"):
         manager.free_resources(req)
@@ -226,6 +315,10 @@ def test_pages_of_a_parked_request_are_held_until_its_load_lands():
     connector.get_finished()
     assert req.state == LlmRequestState.CONTEXT_INIT
     assert not connector.has_pending_load(req)
+    # Once the load lands, the pages can go.
+    kv_cache = manager.kv_cache_map[0]
+    manager.free_resources(req)
+    assert kv_cache.closed
 
 
 def test_park_moves_a_side_stream_cache_onto_the_execution_stream(monkeypatch):

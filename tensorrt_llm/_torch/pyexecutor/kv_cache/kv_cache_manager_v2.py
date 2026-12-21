@@ -7412,10 +7412,10 @@ class KVCacheManagerV2(BaseResourceManager):
     def can_park_for_connector_load(self) -> bool:
         """Whether `park_for_async_connector_load` may run in a scheduling pass.
 
-        It queries the connector there, so the query must enter no collective
-        (`KvCacheConnectorManager.can_park_async_loads`), and it needs the
-        final-batch query path, since source reservations accept their loads
-        only once the batch is final.
+        The park queries the connector there, so that query must enter no
+        collective (`KvCacheConnectorManager.can_park_async_loads`). Prefix
+        reservations accept their loads only once the batch is final, so they
+        keep the final-batch query.
         """
         connector = self.kv_connector_manager
         return (
@@ -7429,10 +7429,10 @@ class KVCacheManagerV2(BaseResourceManager):
     def park_for_async_connector_load(self, req: LlmRequest) -> bool:
         """Run the final-batch connector query for a just-allocated first chunk now.
 
-        When the connector loads its prefix asynchronously, the request keeps
-        its pages, moves to the loading state and its load starts at once; it
+        If the connector loads the prefix asynchronously, the request keeps its
+        pages and moves to the loading state, and its load starts at once. It
         re-enters scheduling when the load lands, as from the final-batch path.
-        Otherwise it stays in the batch with its allocation already reported.
+        Otherwise it stays in the batch with its allocation reported and kept.
 
         Returns:
             Whether the request was parked.
@@ -7442,6 +7442,11 @@ class KVCacheManagerV2(BaseResourceManager):
         self._report_connector_allocation(req)
         connector = self.kv_connector_manager
         if req.request_id not in connector.new_async_requests.loading:
+            if req.py_connector_allocation_reported:
+                # The executor can still drop this chunk after the pass. The
+                # connector holds its page IDs now, so a revert must not
+                # shrink them.
+                self.keep_context_allocation(req)
             return False
         # No batch reports this cache, so adopt it here: the load's allocation
         # fence then waits for its allocation alone.
@@ -8153,7 +8158,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
         The connector already holds its page IDs, and shrinking could free pages a
         retry then replaces unnoticed. `resize_context` never shrinks, so the retry
-        reuses or extends this allocation.
+        reuses or extends this allocation. Early admission also calls this for a
+        first chunk it reported, so a later drop of that chunk keeps its pages.
         """
         if self.is_draft:
             req.py_draft_ctx_pre_resize_cap = None

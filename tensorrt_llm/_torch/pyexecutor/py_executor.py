@@ -7448,16 +7448,25 @@ class PyExecutor:
                                              for req in reverted)
 
     def _revert_context_chunks(self, context_requests) -> None:
-        """Give back the KV growth the V2 scheduler made for context chunks that will not run."""
+        """Give back the KV growth the V2 scheduler made for context chunks that will not run.
+
+        A chunk already reported to the KV connector keeps its growth; see
+        `KVCacheManagerV2.keep_context_allocation`.
+        """
         if not self._is_kv_manager_v2:
             return
         managers = [self.kv_cache_manager]
         if self.enable_joint_kv_cache_reuse:
             managers.append(self.draft_kv_cache_manager)
         for req in context_requests:
+            # A first chunk early admission reported keeps its growth, so it
+            # gives nothing back.
+            kept = (req.is_first_context_chunk
+                    and getattr(req, "py_connector_allocation_reported", False)
+                    and getattr(req, "py_ctx_pre_resize_cap", None) is None)
             for manager in managers:
                 manager.revert_unexecuted_context_chunk(req)
-            if not PyExecutor._is_stats_dummy_request(req):
+            if not kept and not PyExecutor._is_stats_dummy_request(req):
                 self._num_dropped_ctx_chunks += 1
                 self._num_reverted_ctx_tokens += req.context_chunk_size
 
@@ -13140,7 +13149,8 @@ class PyExecutor:
         scheduled_context_requests = self._cap_context_by_total_kv_len(
             scheduled_context_requests)
         # Chunks the scheduler grew but that were dropped above (ADP balance, batch waiting, KV-length
-        # cap) give the growth back, so a different chunk next iteration resizes from history.
+        # cap) give the growth back, so a different chunk next iteration resizes from history. A chunk
+        # already reported to the KV connector at admission keeps it.
         if len(scheduled_context_requests) < len(
                 scheduler_output.context_requests):
             kept = {id(req) for req in scheduled_context_requests}
