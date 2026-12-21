@@ -26,6 +26,8 @@ breakable-prefill cases also send one image: GSM8K prompts are text only, and on
 with media hands the language model fused `inputs_embeds` instead of `input_ids`.
 """
 
+import re
+
 import pytest
 from PIL import Image
 
@@ -37,6 +39,7 @@ from tensorrt_llm.llmapi import (
     MoeConfig,
     SADecodingConfig,
 )
+from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
 
 from ..conftest import llm_models_root, skip_pre_blackwell
 from .accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length_for_llm
@@ -78,7 +81,7 @@ class TestMuseSparkOpen(LlmapiAccuracyTestHarness):
 
     @staticmethod
     def _assert_image_answer(llm: LLM) -> None:
-        """Ask for the color of a red square on a white image; the answer has to name it."""
+        """Ask for the color of a red square on a white image; the final answer has to name it."""
         image = Image.new("RGB", (448, 448), (255, 255, 255))
         image.paste((220, 20, 20), (112, 112, 336, 336))
         question = "What color is the square in the middle? Answer with one word."
@@ -95,8 +98,13 @@ class TestMuseSparkOpen(LlmapiAccuracyTestHarness):
             [{"prompt": prompt, "multi_modal_data": {"image": [image]}}],
             SamplingParams(max_tokens=768, temperature=0.0),
         )[0]
-        text = output.outputs[0].text
-        assert "red" in text.lower(), f"the answer does not name the square's color: {text!r}"
+        completion = output.outputs[0]
+        assert completion.finish_reason == "stop", f"the reply was cut off: {completion.text!r}"
+        # The LLM API runs no reasoning parser, so the text also holds the private reasoning.
+        answer = MuseSparkReasoningParser().parse(completion.text).content
+        assert re.search(r"\bred\b", answer, re.IGNORECASE), (
+            f"the answer does not name the square's color: {completion.text!r}"
+        )
 
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
@@ -124,7 +132,7 @@ class TestMuseSparkOpen(LlmapiAccuracyTestHarness):
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_less_device_memory(180000)
-    def test_nvfp4_4gpus_dflash2(self, monkeypatch):
+    def test_nvfp4_4gpus_dflash2(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """DFlash2 speculative decoding: GSM8K, the acceptance length, then an image."""
         # The evaluation also logs the acceptance length and rate over all requests.
         monkeypatch.setenv("TLLM_EVAL_SPEC_STATS", "1")
@@ -147,7 +155,7 @@ class TestMuseSparkOpen(LlmapiAccuracyTestHarness):
     @skip_pre_blackwell
     @pytest.mark.skip_less_device(4)
     @pytest.mark.skip_less_device_memory(180000)
-    def test_nvfp4_4gpus_breakable_prefill(self):
+    def test_nvfp4_4gpus_breakable_prefill(self) -> None:
         """Prefill steps replay breakable CUDA graphs: GSM8K, then an image."""
         llm_kwargs = self._llm_kwargs(cuda_graph=True)
         llm_kwargs.update(
