@@ -1359,7 +1359,7 @@ boolean isNonTerminalSlurmState(String state) {
     return state != null && SLURM_NON_TERMINAL_STATES.contains(state.toUpperCase(java.util.Locale.ROOT))
 }
 
-def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null)
+def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, skipInstallWheel=false, String postTag="", Map placementContext=null, Map retryContext=null)
 {
     SlurmPartition partition = SlurmConfig.resolvePlatform(platform)
     SlurmCluster cluster = SlurmConfig.clusterConfig[partition.clusterName]
@@ -1891,7 +1891,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",
                 "PHASE_TIMELINE_SLURM_JOB_ID=${slurmJobID ?: ''}",
             ]) {
-                executeLLMTestOnSlurm(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, slurmRunner, postTag, useClusterDurations, retryContext, classifySlurmFailure)
+                executeLLMTestOnSlurm(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, slurmRunner, postTag, retryContext, classifySlurmFailure)
             }
         } catch (InterruptedException e) {
             throw e
@@ -1948,13 +1948,13 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
     }
 }
 
-def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, runner, String postTag="", boolean useClusterDurations=false, Map retryContext=null, Closure classifySlurmFailure=null)
+def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, runner, String postTag="", Map retryContext=null, Closure classifySlurmFailure=null)
 {
     runner {
         // TODO: refactor the finallyRunner to reuse within slurm or nonslurm job.
         cacheErrorAndUploadResult(pipeline, stageName, {
             try {
-                runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, postTag, useClusterDurations, retryContext)
+                runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, postTag, retryContext)
             } catch (InterruptedException e) {
                 throw e
             } catch (Exception e) {
@@ -2435,7 +2435,7 @@ def boltedTarArtifactPath(pipeline, String config, String tarName)
     return "${ARTIFACT_PATH}/bolted-${tarName}"
 }
 
-def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null)
+def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", Map placementContext=null, Map retryContext=null)
 {
     SlurmPartition partition = SlurmConfig.resolvePlatform(platform)
     SlurmCluster cluster = SlurmConfig.clusterConfig[partition.clusterName]
@@ -2665,8 +2665,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // line is "Mako options:", maybe we can make it more generic, which
                 // if the line cannot be split by "=", just ignore that line.
                 def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
-                String clusterNameForDurations = useClusterDurations ? partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_') : null
-                def testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson, clusterNameForDurations)
+                def testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson)
                 if (splits.toString() == "1") {
                     unsplitTestListLocal = testListPathLocal
                 }
@@ -2716,11 +2715,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 }
                 def uploadPath = "${env.JOB_NAME}/${env.BUILD_NUMBER}"
 
-                def clusterDurationsPathNode = ""
-                if (useClusterDurations) {
-                    def clusterKey = partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_')
-                    clusterDurationsPathNode = "${llmSrcNode}/tests/integration/defs/.test_durations_${clusterKey}"
-                }
                 def extraArgs = []
                 if (!useRunTests) {
                     extraArgs += [
@@ -2729,9 +2723,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         "--splits $splits",
                         "--group $splitId",
                     ]
-                    if (clusterDurationsPathNode) {
-                        extraArgs += ["--durations-path=${clusterDurationsPathNode}"]
-                    }
                     if (fileExists("${testListPathLocal}.cbts")) {
                         extraArgs += ["--cbts-test-list=${testListPathNode}.cbts"]
                     }
@@ -2979,7 +2970,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export testGroup="$splitId"
                     export failSignaturesList="$failSignaturesList"
                     export pytestTargets="$pytestTargets"
-                    export testDurationsPath="$clusterDurationsPathNode"
                     # Keep xtrace off around the token exports so they are not echoed into the Slurm job log.
                     set +x
                     export HF_TOKEN=$HF_TOKEN
@@ -3883,7 +3873,7 @@ boolean isDispatcherPodFailure(Throwable e) {
     return ContextDeath.isContextDeath(e)
 }
 
-def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", boolean useClusterDurations=false, Integer infraRetryMax=null)
+def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", Integer infraRetryMax=null)
 {
   echo "Run Slurm job with native sbatch: $runWithSbatch"
   if (isModelExpressStage(stageName) && !runWithSbatch) {
@@ -3949,9 +3939,9 @@ def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
       def postTag = "${outerAttemptTag}${innerSuffix}"
 
       if (nodeCount > 1 || runWithSbatch) {
-        runLLMTestlistWithSbatch(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, nodeCount, skipInstallWheel, postTag, useClusterDurations, attemptPlacementContext, slurmRetryContext)
+        runLLMTestlistWithSbatch(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, nodeCount, skipInstallWheel, postTag, attemptPlacementContext, slurmRetryContext)
       } else {
-        runLLMTestlistWithAgent(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, skipInstallWheel, postTag, useClusterDurations, attemptPlacementContext, slurmRetryContext)
+        runLLMTestlistWithAgent(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, skipInstallWheel, postTag, attemptPlacementContext, slurmRetryContext)
       }
 
       // Job succeeded
@@ -6255,7 +6245,7 @@ def runPytestStage(String stageName, Closure body) {
     }
 }
 
-def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map retryContext=null, String prefetchedPackage="", Map prefetchedReads=null)
+def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, String postTag="", Map retryContext=null, String prefetchedPackage="", Map prefetchedReads=null)
 {
     // Step 1: create LLM_ROOT dir and clean up the workspace
     def llmRootConfig = "${LLM_ROOT}${config}"
@@ -6442,20 +6432,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             splits = 1
         }
 
-        // When useClusterDurations is set, use a per-cluster durations file keyed on
-        // partition.clusterName (e.g. "oci-hsg", "dlcluster").  This lets each cluster
-        // build its own timing baseline so sharding is not skewed by timings collected
-        // on different hardware.  Falls back to the shared .test_durations when unset.
-        String clusterNameForDurations = null
-        def clusterDurationsPath = ""
-        if (useClusterDurations) {
-            def partition = SlurmConfig.resolvePlatform(platform)
-            def clusterKey = partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_')
-            clusterNameForDurations = clusterKey
-            clusterDurationsPath = "${llmSrc}/tests/integration/defs/.test_durations_${clusterKey}"
-        }
-
-        def testDBList = renderTestDB(pipeline, testList, llmSrc, stageName, null, clusterNameForDurations, prefetchedReads)
+        def testDBList = renderTestDB(pipeline, testList, llmSrc, stageName, null, null, prefetchedReads)
         def waivesFilePath = infraDryRun
             ? "${llmSrc}/infra_dry_run_waives.txt"
             : "${llmSrc}/tests/integration/test_lists/waives.txt"
@@ -6583,8 +6560,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                                 --stage-name ${stageName} \\
                                 --output-dir ${WORKSPACE}/${stageName} \\
                                 --working-dir ${llmSrc}/tests/integration/defs \\
-                                --fail-signatures ${failSignaturesArg} \\
-                                ${clusterDurationsPath ? "--durations-path=${clusterDurationsPath}" : ''}
+                                --fail-signatures ${failSignaturesArg}
                             rc=\$?
                             touch "\$PROGRESS_DONE_FILE" || kill -s USR1 \$WATCHER_PID 2>/dev/null
                             wait \$WATCHER_PID
@@ -6705,7 +6681,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
 // composed with an attempt tag by the helper) and `isFinalAttempt` (so this
 // function's `cacheErrorAndUploadResult` can suppress synthetic stage-fail XML
 // and junit() for intermediate retryable failures).
-def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, postTag="", boolean isFinalAttempt=true, Map retryContext=null, boolean useClusterDurations=false, String prefetchedPackage="", Map prefetchedReads=null)
+def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, postTag="", boolean isFinalAttempt=true, Map retryContext=null, String prefetchedPackage="", Map prefetchedReads=null)
 {
     cacheErrorAndUploadResult(pipeline, stageName, {
         // PMIx builds a singleton ID, singleton.{hostname}.{pid}, that must fit a
@@ -6720,7 +6696,7 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
             "PMIX_HOSTNAME=mpi-node0",
         ]
         withEnv(testEnv) {
-            runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, postTag, useClusterDurations, retryContext, prefetchedPackage, prefetchedReads)
+            runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, postTag, retryContext, prefetchedPackage, prefetchedReads)
         }
     }, {
         if (testFilter[(DEBUG_MODE)]) {
@@ -7091,7 +7067,7 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
             CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)
             withEnv(libEnv) {
                 sh "env | sort"
-                runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, toStageName(values[0], key), 1, 1, true, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
+                runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, toStageName(values[0], key), 1, 1, true, sanityPostTag, isFinalAttempt, retryContext, packageFile, sanityReads)
             }
         })
     }
@@ -7684,13 +7660,13 @@ def stageKeyForSplit(stageName, k, splitCount) {
 
 // Expands a compact Slurm test config spec into the shard-keyed map format
 // consumed by launchTestJobs: "stageName-<k>": [platform, testlist, k,
-// splitCount, gpuCount, nodeCount, runWithSbatch, useClusterDurations] for
+// splitCount, gpuCount, nodeCount, runWithSbatch] for
 // k in 1..splitCount. Each named param applies identically to every shard.
 // A {split} placeholder allows names such as Stage-{split}_of_8 without empty test shards.
-def buildStageConfigs(stageName, platform, testlist, splitCount, gpuCount = 1, nodeCount = 1, runWithSbatch = false, useClusterDurations = false) {
+def buildStageConfigs(stageName, platform, testlist, splitCount, gpuCount = 1, nodeCount = 1, runWithSbatch = false) {
     def configs = [:]
     for (int k = 1; k <= splitCount; k++) {
-        configs[stageKeyForSplit(stageName, k, splitCount)] = [platform, testlist, k, splitCount, gpuCount, nodeCount, runWithSbatch, useClusterDurations]
+        configs[stageKeyForSplit(stageName, k, splitCount)] = [platform, testlist, k, splitCount, gpuCount, nodeCount, runWithSbatch]
     }
     return configs
 }
@@ -7747,7 +7723,7 @@ def loadStageConfigSpecs(pipeline, testFilter) {
 // Expands the loaded specs into the 5 stage maps launchTestJobs consumes.
 // Each spec: {name, arch ("x86"|"SBSA"), slurm (K8s dispatch if false),
 // platform, testDB, splits, and optionally gpuCount, nodeCount, runWithSbatch,
-// useClusterDurations (slurm only), modelExpressSidecar (K8s only)}.
+// modelExpressSidecar (K8s only)}.
 // Bucket is normally derived from (arch, slurm); an explicit "target" field
 // overrides that when a spec belongs to a differently-consumed map that
 // shares the same (arch, slurm) combo.
@@ -7763,7 +7739,7 @@ def buildStageConfigsFromSpecs(specs) {
         def expanded = spec.slurm ?
             buildStageConfigs(spec.name, spec.platform, spec.testDB, spec.splits,
                                spec.gpuCount ?: 1, spec.nodeCount ?: 1,
-                               spec.runWithSbatch ?: false, spec.useClusterDurations ?: false) :
+                               spec.runWithSbatch ?: false) :
             buildK8sStageConfigs(spec.name, spec.platform, spec.testDB, spec.splits,
                                   spec.gpuCount ?: 1, spec.modelExpressSidecar ?: false)
         grouped[bucket] += expanded
@@ -7807,7 +7783,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // buildStageConfigsFromSpecs). scripts/test_to_stage_mapping.py reads that
     // same JSON file directly -- any change to its schema (name, arch, slurm,
     // platform, testDB, splits, gpuCount, nodeCount, runWithSbatch,
-    // useClusterDurations, modelExpressSidecar) must be mirrored there.
+    // modelExpressSidecar) must be mirrored there.
     //
     // Other stage maps further below (e.g. multiNodesSBSAConfigs,
     // agentFlowTestConfigs, the sanity-check configs) are still literal
@@ -7860,7 +7836,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         if (key.contains("llvm")) {
             config = LLVM_CONFIG
         }
-        runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, false, retryContext?.infraRetryMax)
+        runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, retryContext?.infraRetryMax)
     }, [singleAttempt: true, slurmDispatcher: true]]]}
     // SLURM dispatcher pods run their own inner retry loop
     // (runLLMTestlistOnSlurm with SLURM_INFRA_RETRY_MAX). Disabling the outer
@@ -7903,7 +7879,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             if (key.contains("llvm")) {
                 config = LLVM_CONFIG
             }
-            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, values[7] ?: false, retryContext?.infraRetryMax)
+            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, retryContext?.infraRetryMax)
         }, [singleAttempt: true, slurmDispatcher: true]]]}
         parallelJobs += parallelSlurmJobs
 
@@ -7917,7 +7893,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             if (key.contains("llvm")) {
                 config = LLVM_CONFIG
             }
-            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 2, values[6] ?: false, false, attemptTag, values[7] ?: false, retryContext?.infraRetryMax)
+            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 2, values[6] ?: false, false, attemptTag, retryContext?.infraRetryMax)
         }, [singleAttempt: true, slurmDispatcher: true]]]}
 
         parallelJobs += parallelMultiNodesSBSAJobs
