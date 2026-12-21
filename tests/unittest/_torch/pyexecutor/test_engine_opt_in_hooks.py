@@ -141,6 +141,10 @@ def test_in_flight_sends_and_buffered_responses_count_only_with_the_opt_in(armed
     assert _num_inflight_kv_sends(_reap_executor(armed)) == expected
 
 
+def test_an_executor_stand_in_without_the_flag_counts_no_sends():
+    assert _num_inflight_kv_sends(SimpleNamespace(kv_cache_transceiver=object())) == 0
+
+
 # ---- spec_slot_ids_changed_only ------------------------------------------------------------------
 
 
