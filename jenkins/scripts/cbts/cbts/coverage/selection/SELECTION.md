@@ -123,6 +123,9 @@ This protects GPU stages that package sanity and CPU tests cannot exercise.
 Mixed edits can add fresh names from an existing import source, `typing`, or `collections.abc`.
 These names must occur only in supported function annotations or trusted `TYPE_CHECKING` guards.
 The previous module must neither bind nor reference these names.
+Outside `typing` and `collections.abc`, the provider must define the class directly without a module `__getattr__`.
+A shortened import can leave only unchanged names when the same function switches to a new helper.
+Removing an import solely for registration or deleting a module call next to the import requires a full run.
 Mixed edits can add new functions to a literal export list or add private fields with constant defaults and simple annotations.
 They retain runtime hits and package sanity.
 

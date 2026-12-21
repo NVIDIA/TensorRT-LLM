@@ -125,6 +125,19 @@ def setup_case(tmp_path: Path) -> Case:
     [
         ("VALUE = 1\n", "VALUE = opaque_registration()\n"),
         (
+            "import custom_ops\nfrom ops import old, stable\ndef read(): return old()\n",
+            "from ops import stable\nfrom helpers import new\ndef read(): return new()\n",
+        ),
+        (
+            "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING, List\n",
+            "from typing import TYPE_CHECKING\n",
+        ),
+        ("from ops import registrations, stable\n", "from ops import stable\n"),
+        (
+            "register()\nfrom ops import old, stable\n",
+            "from ops import stable, new\n",
+        ),
+        (
             "import old as backend\ndef read(): return backend.value\n",
             "import new as backend\ndef read(): return backend.value\n",
         ),
@@ -865,6 +878,33 @@ def test_helper_in_fixture_without_collection_hook_keeps_coverage(tmp_path: Path
         [path], {path: _diff("VALUE = factory(1)\n", source.read_text())}
     )
     assert result.ok, result.reason
+
+
+@pytest.mark.parametrize(
+    "provider, accepted",
+    [
+        ("class Params: pass\n", True),
+        ("def __getattr__(name): return load(name)\n", False),
+        ("", False),
+    ],
+)
+def test_annotation_import_requires_static_class(
+    setup_case: Case, tmp_path: Path, provider: str, accepted: bool
+) -> None:
+    path, source, index, stages = setup_case
+    package = source.parent / "lib"
+    package.mkdir()
+    (package / "__init__.py").write_text("class Base: pass\n" + provider)
+    if not provider:
+        (package / "Params.py").write_text("register()\n")
+    before = "from .lib import Base\ndef caller(): return 1\n"
+    after = "from .lib import Base, Params\ndef caller(x: Params): return 2\n"
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(before, after)})
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, _DB())
+    assert (tier is not None) == accepted, note
+    if tier is not None:
+        assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
 
 
 @pytest.mark.parametrize(

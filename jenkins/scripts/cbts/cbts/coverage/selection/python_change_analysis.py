@@ -67,6 +67,7 @@ class PythonExecutionImpact:
     limitation: str = ""
     changed_signature: bool = False
     changed_import_effects: bool = False
+    annotation_targets: set[ImportTarget] = field(default_factory=set)
     forwards_cache_methods: bool = False
     changed_local_classes: set[str] = field(default_factory=set)
     local_class_loads: dict[str, set[str]] = field(default_factory=dict)
@@ -539,13 +540,20 @@ def _cache_forwarding(node: ast.stmt, before: ast.Module, after: ast.Module) -> 
     return True
 
 
-def _new_annotation_imports(before: ast.Module, after: ast.Module) -> set[str]:
+def has_static_class(tree: ast.Module, name: str) -> bool:
+    """Require one direct class binding. Exclude dynamic module attributes."""
+    return isinstance(
+        _unique_binding(tree, name), ast.ClassDef
+    ) and "__getattr__" not in _direct_scope_bindings(tree.body)
+
+
+def _new_annotation_imports(before: ast.Module, after: ast.Module) -> dict[str, ImportTarget]:
     """Find fresh names used only in annotations or trusted type guards."""
     if not any(isinstance(n, ast.ImportFrom) for n in after.body):
-        return set()
+        return {}
     imports = _module_import_from_bindings(after)
     if not imports or "*" in _direct_scope_bindings(before.body):
-        return set()
+        return {}
     modules = {(n.level, n.module) for n in before.body if isinstance(n, ast.ImportFrom)}
     candidates = {
         name
@@ -560,7 +568,7 @@ def _new_annotation_imports(before: ast.Module, after: ast.Module) -> set[str]:
     candidates -= _direct_scope_bindings(before.body)
     candidates -= {n.id for n in ast.walk(before) if isinstance(n, ast.Name)}
     if not candidates:
-        return set()
+        return {}
     deferred = imports.get("annotations") == ImportTarget("__future__", 0, "annotations")
     allowed: set[int] = set()
     for node in after.body:
@@ -576,7 +584,8 @@ def _new_annotation_imports(before: ast.Module, after: ast.Module) -> set[str]:
                 _annotation_name_loads(node, candidates, set(), set(), future_annotations=deferred)
             )
     uses = [n for n in ast.walk(after) if isinstance(n, ast.Name) and n.id in candidates]
-    return {n.id for n in uses} - {n.id for n in uses if id(n) not in allowed}
+    names = {n.id for n in uses} - {n.id for n in uses if id(n) not in allowed}
+    return {name: imports[name] for name in names}
 
 
 def _import_effects(
@@ -687,7 +696,12 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
     forwards = [node for node in trees[1].body if _cache_forwarding(node, *trees)]
 
     # Inspect name loads before the declaration comparison removes function bodies.
-    annotation_imports = _new_annotation_imports(*trees) if result.import_qualnames else set()
+    annotation_imports = _new_annotation_imports(*trees) if result.import_qualnames else {}
+    result.annotation_targets = {
+        target
+        for target in annotation_imports.values()
+        if target.level or target.module not in {"typing", "collections.abc"}
+    }
 
     # Diff alignment can match a block that moved between two methods.
     # Compare bodies independently of headers and line positions.
@@ -721,7 +735,10 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
             trees[1].body = [node for node in trees[1].body if node not in forwards]
         added_exports = _added_exports(*trees)
         after = _import_effects(
-            trees[1], trees[0], added_exports=added_exports, annotation_imports=annotation_imports
+            trees[1],
+            trees[0],
+            added_exports=added_exports,
+            annotation_imports=set(annotation_imports),
         )
         result.changed_import_effects = after != _import_effects(
             trees[0], added_exports=added_exports
@@ -908,6 +925,45 @@ def _module_import_from_delta(
         {current[local] for local in changed_locals if local in current},
         current.keys() - previous.keys(),
     )
+
+
+def _module_effects(tree: ast.Module) -> list[str]:
+    """Keep module statements outside the named import and declaration checks."""
+    return [
+        ast.dump(node)
+        for node in tree.body
+        if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and (not isinstance(node, ast.ImportFrom) or node.module == "__future__")
+    ]
+
+
+def _split_import_replaces_call(
+    before: ast.Module, after: ast.Module, removed: set[str], added: set[str]
+) -> bool:
+    """Check that the same function switches from the removed name to the new helper."""
+    if len(removed) != 1 or len(added) != 1:
+        return False
+    old_name = next(iter(removed))
+    new_name = next(iter(added))
+    if old_name in _direct_scope_bindings(after.body) or new_name in _direct_scope_bindings(
+        before.body
+    ):
+        return False
+    previous = _recorded_functions(before)
+    for name, function in _recorded_functions(after).items():
+        if name not in previous:
+            continue
+        old = _FunctionNames(previous[name])
+        if old_name in old.bound or old_name not in old.calls | old.loaded:
+            continue
+        new = _FunctionNames(function)
+        if (
+            new_name in new.calls - new.bound
+            and new_name not in old.calls
+            and old_name not in new.calls | new.loaded
+        ):
+            return True
+    return False
 
 
 def _statically_bound_names(tree: ast.Module) -> set[str]:
@@ -2125,12 +2181,15 @@ def analyze_python_changes(
             continue
         if isinstance(node, ast.ImportFrom) and import_from_delta is not None:
             changed_locals, old_targets, new_targets, added_locals = import_from_delta
-            # A shortened import can retain only unchanged names. Check both images.
-            if not any(
-                (target.level, target.module) == (node.level, node.module)
-                for target in old_targets | new_targets
-            ):
+            current = _import_from_bindings(node)
+            if current is None or old_tree is None:
                 return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
+            if not current.keys() & changed_locals:
+                removed = changed_locals - added_locals
+                if not any(
+                    (t.level, t.module) == (node.level, node.module) for t in old_targets
+                ) or not _split_import_replaces_call(old_tree, tree, removed, added_locals):
+                    return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
             if not handled_import_from_delta:
                 binding_names.update(changed_locals)
                 old_import_targets.update(old_targets)
@@ -2196,6 +2255,10 @@ def analyze_python_changes(
             ):
                 return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
         binding_names.update(names)
+    # Deleted statements can share an import's diff anchor. Compare complete images.
+    if handled_import_from_delta and deleted_lines and old_tree is not None:
+        if _module_effects(old_tree) != _module_effects(tree):
+            return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
     binding_names.update(deleted_binding_names)
 
     facts = {
