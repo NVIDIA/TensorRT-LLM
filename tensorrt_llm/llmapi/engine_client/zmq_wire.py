@@ -1372,8 +1372,6 @@ def finalize_step_responses(
     return_perf_metrics_default: bool = False,
     preserve_prompt_logprobs_start: bool = False,
     preserve_logprobs_dict_format: bool = False,
-    clock_offset_ns: int | None = None,
-    clock_calibrated: bool = True,
 ) -> list[ZmqStepResponse | ErrorResponse | ResponseWrapper]:
     """Post-process decoded step responses into objects consumed by ``GenerationResult``."""
     if row_errors is None:
@@ -1569,21 +1567,7 @@ def finalize_step_responses(
                 base_s = 0.0
                 if isinstance(res.request_perf_metrics, dict):
                     timing_dict = res.request_perf_metrics
-                    raw_accept_ns = int(timing_dict.get("host_accept_ns", 0) or 0)
-                    suppress_absolute_clocks = False
-                    if not clock_calibrated:
-                        # Uncalibrated cross-host clocks must not masquerade as frontend T_F.
-                        base_s = 0.0
-                        suppress_absolute_clocks = True
-                    elif clock_offset_ns is not None and raw_accept_ns > 0:
-                        translated_ns = raw_accept_ns + clock_offset_ns
-                        if translated_ns > 0:
-                            base_s = float(translated_ns) * 1e-9
-                        else:
-                            base_s = 0.0
-                            suppress_absolute_clocks = True
-                    else:
-                        base_s = float(raw_accept_ns) * 1e-9
+                    base_s = float(timing_dict.get("host_accept_ns", 0)) * 1e-9
                     want_perf = return_perf_metrics_default or (
                         bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else True
                     )
@@ -1624,16 +1608,8 @@ def finalize_step_responses(
                             )
                         )
                         if has_perf or res.time_breakdown_metrics is None:
-                            perf_dict = _timing_dict_to_event_metrics(
-                                timing_dict,
-                                base_s=base_s,
-                                suppress_absolute_clocks=suppress_absolute_clocks,
-                            )
-                            res.request_perf_metrics = _build_native_perf_metrics(
-                                timing_dict,
-                                base_s=base_s,
-                                suppress_absolute_clocks=suppress_absolute_clocks,
-                            )
+                            perf_dict = _timing_dict_to_event_metrics(timing_dict)
+                            res.request_perf_metrics = _build_native_perf_metrics(timing_dict)
                         else:
                             res.request_perf_metrics = None
                 if isinstance(res.time_breakdown_metrics, dict):
@@ -1749,50 +1725,33 @@ def _extract_milestone(timing: Mapping[str, object], key: str) -> tuple[int, boo
     return int(raw), True
 
 
-def _resolve_timing_seconds(
-    timing: Mapping[str, object], *, base_s: float | None = None
-) -> tuple[float, float, float, float, float | None, float | None, bool]:
-    base = float(timing.get("host_accept_ns", 0)) * 1e-9 if base_s is None else float(base_s)
-    sched_us, sched_ok = _extract_milestone(timing, "first_scheduled_us")
-    ft_us, ft_ok = _extract_milestone(timing, "first_token_us")
-    lt_us, lt_ok = _extract_milestone(timing, "last_token_us")
-    kv_s = timing.get("kv_transfer_start_us")
-    kv_e = timing.get("kv_transfer_end_us")
-    return (
-        base,
-        _milestone_seconds(base, sched_us, reached=sched_ok),
-        _milestone_seconds(base, ft_us, reached=ft_ok),
-        _milestone_seconds(base, lt_us, reached=lt_ok),
-        None if kv_s is None else base + float(kv_s) * 1e-6,
-        None if kv_e is None else base + float(kv_e) * 1e-6,
-        lt_ok,
-    )
-
-
 def _timing_dict_to_event_metrics(
-    timing: Mapping[str, object],
-    *,
-    is_final: bool = False,
-    base_s: float | None = None,
-    suppress_absolute_clocks: bool = False,
+    timing: Mapping[str, object], *, is_final: bool = False
 ) -> dict[object, float | int]:
     """Convert decoded RequestTiming dict into native RequestEventTiming -> numeric metrics dict."""
     from tensorrt_llm.metrics.enums import RequestEventTiming
 
     del is_final
-    out: dict[object, float | int] = {}
-    if not suppress_absolute_clocks:
-        base, sched_s, ft_s, lt_s, kv_start_s, kv_end_s, _ = _resolve_timing_seconds(
-            timing, base_s=base_s
+    base_s = float(timing.get("host_accept_ns", 0)) * 1e-9
+    sched_us, sched_reached = _extract_milestone(timing, "first_scheduled_us")
+    ft_us, ft_reached = _extract_milestone(timing, "first_token_us")
+    lt_us, lt_reached = _extract_milestone(timing, "last_token_us")
+    out: dict[object, float | int] = {
+        RequestEventTiming.ARRIVAL_TIME: base_s,
+        RequestEventTiming.FIRST_SCHEDULED_TIME: _milestone_seconds(
+            base_s, sched_us, reached=sched_reached
+        ),
+        RequestEventTiming.FIRST_TOKEN_TIME: _milestone_seconds(base_s, ft_us, reached=ft_reached),
+        RequestEventTiming.LAST_TOKEN_TIME: _milestone_seconds(base_s, lt_us, reached=lt_reached),
+    }
+    if timing.get("kv_transfer_start_us") is not None:
+        out[RequestEventTiming.KV_CACHE_TRANSFER_START] = (
+            base_s + float(timing["kv_transfer_start_us"]) * 1e-6
         )
-        out[RequestEventTiming.ARRIVAL_TIME] = base
-        out[RequestEventTiming.FIRST_SCHEDULED_TIME] = sched_s
-        out[RequestEventTiming.FIRST_TOKEN_TIME] = ft_s
-        out[RequestEventTiming.LAST_TOKEN_TIME] = lt_s
-        if kv_start_s is not None:
-            out[RequestEventTiming.KV_CACHE_TRANSFER_START] = kv_start_s
-        if kv_end_s is not None:
-            out[RequestEventTiming.KV_CACHE_TRANSFER_END] = kv_end_s
+    if timing.get("kv_transfer_end_us") is not None:
+        out[RequestEventTiming.KV_CACHE_TRANSFER_END] = (
+            base_s + float(timing["kv_transfer_end_us"]) * 1e-6
+        )
     if timing.get("kv_transfer_bytes") is not None:
         out[RequestEventTiming.KV_CACHE_SIZE] = float(timing["kv_transfer_bytes"])
     if timing.get("kv_transfer_local_bytes") is not None:
@@ -1806,32 +1765,36 @@ def _timing_dict_to_event_metrics(
     return out
 
 
-def _build_native_perf_metrics(
-    timing: Mapping[str, object],
-    *,
-    is_final: bool = False,
-    base_s: float | None = None,
-    suppress_absolute_clocks: bool = False,
-) -> object:
+def _build_native_perf_metrics(timing: Mapping[str, object], *, is_final: bool = False) -> object:
     """Convert decoded RequestTiming dict into bindings.executor.RequestPerfMetrics if available."""
     from tensorrt_llm.bindings import executor as tllm
 
     del is_final
     rpm = tllm.RequestPerfMetrics()
-    base, sched_s, ft_s, lt_s, kv_start_s, kv_end_s, lt_reached = _resolve_timing_seconds(
-        timing, base_s=base_s
-    )
+    base_s = float(timing.get("host_accept_ns", 0)) * 1e-9
+    sched_us, sched_reached = _extract_milestone(timing, "first_scheduled_us")
+    ft_us, ft_reached = _extract_milestone(timing, "first_token_us")
+    lt_us, lt_reached = _extract_milestone(timing, "last_token_us")
     first_iter = int(timing.get("first_iter", 0) or 0)
     last_iter = int(timing.get("last_iter", 0) or 0)
-    if not suppress_absolute_clocks:
-        rpm.timing_metrics.arrival_time = datetime.timedelta(seconds=base)
-        rpm.timing_metrics.first_scheduled_time = datetime.timedelta(seconds=sched_s)
-        rpm.timing_metrics.first_token_time = datetime.timedelta(seconds=ft_s)
-        rpm.timing_metrics.last_token_time = datetime.timedelta(seconds=lt_s)
-        if kv_start_s is not None:
-            rpm.timing_metrics.kv_cache_transfer_start = datetime.timedelta(seconds=kv_start_s)
-        if kv_end_s is not None:
-            rpm.timing_metrics.kv_cache_transfer_end = datetime.timedelta(seconds=kv_end_s)
+    rpm.timing_metrics.arrival_time = datetime.timedelta(seconds=base_s)
+    rpm.timing_metrics.first_scheduled_time = datetime.timedelta(
+        seconds=_milestone_seconds(base_s, sched_us, reached=sched_reached)
+    )
+    rpm.timing_metrics.first_token_time = datetime.timedelta(
+        seconds=_milestone_seconds(base_s, ft_us, reached=ft_reached)
+    )
+    rpm.timing_metrics.last_token_time = datetime.timedelta(
+        seconds=_milestone_seconds(base_s, lt_us, reached=lt_reached)
+    )
+    if timing.get("kv_transfer_start_us") is not None:
+        rpm.timing_metrics.kv_cache_transfer_start = datetime.timedelta(
+            seconds=base_s + float(timing["kv_transfer_start_us"]) * 1e-6
+        )
+    if timing.get("kv_transfer_end_us") is not None:
+        rpm.timing_metrics.kv_cache_transfer_end = datetime.timedelta(
+            seconds=base_s + float(timing["kv_transfer_end_us"]) * 1e-6
+        )
     if timing.get("kv_transfer_bytes") is not None:
         rpm.timing_metrics.kv_cache_size = int(timing["kv_transfer_bytes"])
     if timing.get("kv_transfer_local_bytes") is not None:

@@ -406,6 +406,8 @@ class Router(ABC):
         self._health_check_timeout = metadata_server_cfg.health_check_timeout if metadata_server_cfg else None
         self._server_preparation_func = server_preparation_func
         self._prepared_ready_servers: set[str] = set()
+        self._server_reg_tokens: dict[str, int] = {}
+        self._next_server_reg_token: int = 0
 
     async def close(self):
         """Close the shared HTTP session."""
@@ -500,56 +502,79 @@ class Router(ABC):
     async def _prepare_server(self, server: str):
         if server in self._prepared_ready_servers:
             return
+        self._next_server_reg_token += 1
+        token = self._next_server_reg_token
+        self._server_reg_tokens[server] = token
         try:
             if self._server_preparation_func:
                 await self._server_preparation_func(server)
             server_info = await self._fetch_server_info(
                 server, self._health_check_timeout)
+            if self._server_reg_tokens.get(server) != token:
+                return
             self._server_info[server] = server_info
             logger.info(
                 f"server is ready with info: {self._server_info[server]}")
             self._prepared_ready_servers.add(server)
         except RuntimeError as e:
+            if self._server_reg_tokens.get(server) == token:
+                self._server_reg_tokens.pop(server, None)
             # swallow the error, if the server becomes ready or is added later, it will be prepared again
             logger.warning(f"Error preparing server {server}: {e}")
 
-    async def refresh_server_infos(self,
-                                   servers: Optional[List[str]] = None) -> None:
+    async def refresh_server_infos(self) -> None:
         """Refresh cached ``/server_info`` snapshots for already-prepared servers.
 
-        Used to pick up rotating ``GENERATION_FIRST`` rendezvous tickets or
-        updated ``kv_transfer_timeout_ms`` without removing healthy servers from
-        the routing pool. Failed refreshes retain the prior snapshot.
+        Merges only non-empty ``disaggregated_params`` dicts and present
+        ``kv_transfer_timeout_ms`` values into the cached snapshot (retaining
+        prior cached values when the refreshed payload omits a key or returns an
+        empty ``disaggregated_params`` dict during engine reconnect), without
+        removing healthy servers from the routing pool. Stale refreshes from a
+        removed and re-added server registration are ignored. Failed refreshes
+        retain the prior snapshot. Runs only in a ``ServerRole.CONTEXT`` router
+        that runs the metadata monitor.
         """
         async with self._lock:
-            targets = (
-                list(self._prepared_ready_servers) if servers is None else
-                [s for s in servers if s in self._prepared_ready_servers])
+            targets = [(s, self._server_reg_tokens.get(s))
+                       for s in self._prepared_ready_servers]
         if not targets:
             return
         timeout = (self._health_check_timeout
                    if self._health_check_timeout is not None else 5.0)
 
-        async def _refresh_one(server: str) -> tuple[str, Optional[dict]]:
+        async def _refresh_one(
+                server: str, token: Optional[int]
+        ) -> tuple[str, Optional[int], Optional[dict]]:
             try:
                 refreshed = await self._fetch_server_info(server, timeout)
             except RuntimeError as e:
                 logger.debug(
                     f"Skipping /server_info refresh for server {server}: {e}")
-                return server, None
+                return server, token, None
             if not isinstance(refreshed, dict):
                 logger.warning(
                     f"Ignoring non-dict /server_info response for server "
                     f"{server}: {type(refreshed).__name__}")
-                return server, None
-            return server, refreshed
+                return server, token, None
+            return server, token, refreshed
 
-        updates = await asyncio.gather(*(_refresh_one(s) for s in targets))
+        updates = await asyncio.gather(*(_refresh_one(s, tok)
+                                         for s, tok in targets))
         async with self._lock:
-            for server, refreshed in updates:
-                if (refreshed is not None
-                        and server in self._prepared_ready_servers):
-                    self._server_info[server] = refreshed
+            for server, token, refreshed in updates:
+                if (refreshed is None
+                        or server not in self._prepared_ready_servers
+                        or self._server_reg_tokens.get(server) != token):
+                    continue
+                prior = self._server_info.get(server)
+                merged = dict(prior) if isinstance(prior, dict) else {}
+                new_disagg = refreshed.get("disaggregated_params")
+                if isinstance(new_disagg, dict) and new_disagg:
+                    merged["disaggregated_params"] = new_disagg
+                if "kv_transfer_timeout_ms" in refreshed:
+                    merged["kv_transfer_timeout_ms"] = refreshed[
+                        "kv_transfer_timeout_ms"]
+                self._server_info[server] = merged
 
     async def prepare_servers(self, servers: Optional[List[str]] = None):
         targets = self._servers if servers is None else servers
@@ -602,8 +627,9 @@ class Router(ABC):
                 old_server for old_server in old_servers if old_server != server
             ]
             self._on_servers_updated(old_servers, self._servers)
-        self._prepared_ready_servers.discard(server)
-        self._server_info.pop(server, None)
+            self._prepared_ready_servers.discard(server)
+            self._server_info.pop(server, None)
+            self._server_reg_tokens.pop(server, None)
         logger.debug(
             f"Removed server {server}, current server list: {self._servers}")
 
@@ -626,6 +652,11 @@ class Router(ABC):
             self._server_info = {
                 server: info
                 for server, info in self._server_info.items()
+                if server in servers
+            }
+            self._server_reg_tokens = {
+                server: tok
+                for server, tok in self._server_reg_tokens.items()
                 if server in servers
             }
 
@@ -732,7 +763,6 @@ class Router(ABC):
                         "empty server list for this role")
 
                 # Update server list
-                ticket_servers: List[str] = []
                 async with self._lock:
                     if final_servers != self._servers:
                         old_servers = self._servers.copy()
@@ -746,6 +776,7 @@ class Router(ABC):
                             if server not in final_servers:
                                 self._prepared_ready_servers.discard(server)
                                 self._server_info.pop(server, None)
+                                self._server_reg_tokens.pop(server, None)
                                 logger.info(f"Server {server} is removed")
 
                         # Log added servers
@@ -757,19 +788,10 @@ class Router(ABC):
                         logger.debug(
                             f"No change in {self._server_role} server list: {len(self._servers)} servers"
                         )
-                        # Snapshot servers advertising disaggregated_params (e.g.
-                        # expiring GENERATION_FIRST rendezvous tickets) and
-                        # refresh them outside self._lock so routing is never
-                        # stalled on HTTP I/O.
-                        ticket_servers = [
-                            s for s in self._servers
-                            if s in self._prepared_ready_servers
-                            and isinstance(self._server_info.get(s), dict)
-                            and bool(self._server_info[s].get(
-                                "disaggregated_params"))
-                        ]
-                if ticket_servers:
-                    await self.refresh_server_infos(ticket_servers)
+                if self._server_role == ServerRole.CONTEXT:
+                    # Refresh prepared context servers outside self._lock so
+                    # routing is never stalled on HTTP I/O.
+                    await self.refresh_server_infos()
                 self._last_successful_poll = time.monotonic()
             except asyncio.CancelledError:
                 raise
@@ -2009,6 +2031,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             ``CONVERSATION_CONTENT_STRIDE`` blocks.  ``0`` disables
             following: new conversation_ids go to the least-loaded server
             and request content is never hashed for them.
+        use_tokens, max_batch_size, max_num_tokens: accepted for config
+            compatibility; ignored, because this router computes its own load.
     """
 
     CHAR_PER_TOKEN = 5  # approximately 4 characters per token + 1 space
@@ -2035,13 +2059,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  server_preparation_func: Optional[Callable[
                      [str], Awaitable[None]]] = None,
                  disagg_node_id: int = 0) -> None:
-        del max_batch_size, max_num_tokens
+        del max_batch_size, max_num_tokens, use_tokens
         super().__init__(server_role,
                          servers,
                          metadata_server_cfg,
                          metadata_server,
                          server_preparation_func=server_preparation_func)
-        self._init_load_balancing(servers, use_tokens=use_tokens)
+        self._init_load_balancing(servers)
         self._init_block_hashing(
             tokens_per_block,
             use_harmony=use_harmony,

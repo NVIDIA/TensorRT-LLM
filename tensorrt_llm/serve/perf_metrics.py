@@ -640,17 +640,21 @@ def build_metrics_record_from_headers(
         phase_record["timing_metrics"] = timing_metrics
     if parsed_engine_clock is not None:
         eng_calibrated, eng_err_s = parsed_engine_clock
-        combined_err_s: Optional[float] = None
-        if eng_calibrated and eng_err_s is not None:
-            http_bound = _finite_float(
-                http_error_bound_s, min_value=0.0, max_value=_MAX_CLOCK_SYNC_ERROR_BOUND_S
-            )
-            combined_err_s = min(eng_err_s + (http_bound or 0.0), _MAX_CLOCK_SYNC_ERROR_BOUND_S)
-        phase_record["clock_sync"] = _evaluate_cross_host_clock_sync(
+        http_bound = _finite_float(
+            http_error_bound_s, min_value=0.0, max_value=_MAX_CLOCK_SYNC_ERROR_BOUND_S
+        )
+        # Both timestamps of each intra-worker pair come from the same worker
+        # response and receive the same HTTP clock offset correction, so the
+        # HTTP hop cancels out in their difference. Evaluate ordering from the
+        # engine-to-frontend bound alone and report the HTTP hop separately.
+        clock_sync = _evaluate_cross_host_clock_sync(
             timing_metrics,
             calibrated=eng_calibrated,
-            error_bound_s=combined_err_s,
+            error_bound_s=eng_err_s,
         )
+        clock_sync["http_calibrated"] = http_bound is not None
+        clock_sync["http_error_bound_ms"] = None if http_bound is None else http_bound * 1000.0
+        phase_record["clock_sync"] = clock_sync
     return {
         "schema_version": _SCHEMA_VERSION,
         "request_id": request_id,
@@ -690,6 +694,11 @@ def _parse_clock_sync_timestamps(
     if not all(math.isfinite(timestamp) for timestamp in values):
         logger.warning("Ignoring non-finite clock sync header: %s", value)
         return None
+    client_elapsed = destination_time - originate_time
+    server_dwell = transmit_time - receive_time
+    if client_elapsed < 0.0 or server_dwell < 0.0 or server_dwell > client_elapsed:
+        logger.warning("Ignoring inconsistent clock sync header: %s", value)
+        return None
     return (receive_time, transmit_time)
 
 
@@ -703,9 +712,9 @@ def clock_sync_error_bound_from_headers(
     if parsed is None:
         return None
     receive_time, transmit_time = parsed
-    server_dwell = max(0.0, transmit_time - receive_time)
-    network_rtt = max(0.0, (destination_time - originate_time) - server_dwell)
-    return network_rtt / 2.0
+    client_elapsed = destination_time - originate_time
+    server_dwell = transmit_time - receive_time
+    return (client_elapsed - server_dwell) / 2.0
 
 
 def build_clock_sync_header(receive_time: float, transmit_time: float) -> str:

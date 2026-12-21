@@ -106,7 +106,7 @@ class _MockEngineState:
     clock_shift_ns: int = 0
     omit_host_clock: bool = False
     tokens_to_emit: tuple[int, ...] = (10, 11)
-    stream_delay_s: float = 0.0
+    omit_final_row: bool = False
     kv_blocks_used: int = 12
     kv_blocks_total: int = 64
     running_requests: int = 3
@@ -203,29 +203,27 @@ class _MockEngineServer:
                     frame_seq = 1
                     batch_seq = 0
                     emit_tasks: list[asyncio.Task[None]] = []
-                    cancelled_handles: set[int] = set()
+                    live_handles: set[int] = set()
 
                     async def _emit_request(handle: int, bseq: int) -> None:
                         nonlocal frame_seq
+                        live_handles.add(handle)
                         accept_ns = srv_self._engine_clock_ns()
                         if accept_ns == 0:
                             # Emit a synthetic raw engine timestamp when host_clock_ns is omitted.
                             accept_ns = 9_000_000_000_000
                         toks = list(st.tokens_to_emit)
                         for idx, tok in enumerate(toks):
-                            if handle in cancelled_handles:
-                                return
-                            if st.stream_delay_s > 0:
-                                await asyncio.sleep(st.stream_delay_s)
-                            if handle in cancelled_handles:
-                                return
                             is_first = idx == 0
                             is_last = idx == len(toks) - 1
+                            if is_last and st.omit_final_row:
+                                return
                             flags = 0
                             if is_first:
                                 flags |= wire_codec.ROW_FLAG_FIRST_ROW
                             extra: pb.output_pb2.RowExtra | None = None
                             if is_last:
+                                live_handles.discard(handle)
                                 flags |= (
                                     wire_codec.ROW_FLAG_SEQ_FINAL
                                     | wire_codec.ROW_FLAG_REQUEST_DONE
@@ -281,8 +279,26 @@ class _MockEngineServer:
                                 )
                             elif kind == "cancel_batch":
                                 for item in msg.cancel_batch.cancels:
-                                    cancelled_handles.add(int(item.handle))
+                                    h = int(item.handle)
                                     st.cancel_reasons.append(int(item.reason))
+                                    if h in live_handles:
+                                        live_handles.discard(h)
+                                        cancel_row = wire_codec.FrameRow(
+                                            handle=h,
+                                            seq=0,
+                                            tokens=[],
+                                            finish=_C.FINISH_REASON_CANCELLED,
+                                            row_flags=(
+                                                wire_codec.ROW_FLAG_SEQ_FINAL
+                                                | wire_codec.ROW_FLAG_REQUEST_DONE
+                                            ),
+                                        )
+                                        seq_no = frame_seq
+                                        frame_seq += 1
+                                        frame = wire_codec.encode_frame(
+                                            [cancel_row], frame_seq=seq_no
+                                        )
+                                        await out_q.put(pb.session_pb2.ServerMessage(frame=frame))
                             elif kind == "submit_batch":
                                 batch_seq += 1
                                 for req in msg.submit_batch.requests:
@@ -432,6 +448,11 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
             assert load["runningRequests"] == 3
             assert now_ns_before <= int(load["timestampUnixNanos"]) <= now_ns_after
 
+            # Empty LoadInfo (kv_blocks_total <= 0) must return {} instead of fabricating zeros.
+            st.kv_blocks_total = 0
+            assert proxy.get_kv_cache_load() == {}
+            st.kv_blocks_total = 64
+
             # Periodic drift recalibration (include_handshake=False) picks up shifted engine clock
             # via fresh GetInfo rather than replaying stale SessionAccepted handshake timestamps.
             st.clock_shift_ns = 2_000 * 1_000_000_000
@@ -480,26 +501,51 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
             assert proxy_uncal.clock_calibration.calibrated is False
             # Proto3 uint32 default 0 is reported explicitly for disagg engines.
             assert proxy_uncal.engine_server_info()["kv_transfer_timeout_ms"] == 0
+            import datetime
+
             from tensorrt_llm._utils import get_steady_clock_now_in_seconds
             from tensorrt_llm.metrics.enums import MetricNames
 
+            explicit_arrival_s = get_steady_clock_now_in_seconds()
             req = GenerationRequest(
                 prompt_token_ids=[10],
                 sampling_params=SamplingParams(
                     max_tokens=4, temperature=0.0, end_id=2, return_perf_metrics=True
                 ),
                 streaming=False,
-                arrival_time=get_steady_clock_now_in_seconds(),
+                arrival_time=datetime.timedelta(seconds=explicit_arrival_s),
             )
             res = proxy_uncal.submit(req)
             out = RequestOutput._from_generation_result(res, "hello", tok)
             out.result(timeout=10.0)
             rpm = out.outputs[0].request_perf_metrics
             assert rpm is not None
-            assert rpm.timing_metrics.arrival_time.total_seconds() == 0.0
-            # Frontend T_F fallback still populates metrics_dict (E2E/TTFT) for Prometheus/OTLP.
-            assert res.metrics_dict.get(MetricNames.E2E, -1.0) >= 0.0
-            assert res.metrics_dict.get(MetricNames.TTFT, -1.0) >= 0.0
+            assert abs(rpm.timing_metrics.arrival_time.total_seconds() - explicit_arrival_s) < 1e-5
+            assert abs(res.metrics_dict[MetricNames.REQUEST_QUEUE_TIME] - 0.002) < 1e-4
+            assert abs(res.metrics_dict[MetricNames.PREFILL_TIME] - 0.003) < 1e-4
+            assert abs(res.metrics_dict[MetricNames.TTFT] - 0.005) < 1e-4
+            assert abs(res.metrics_dict[MetricNames.E2E] - 0.009) < 1e-4
+
+            # Without an explicit arrival_time, anchor at frontend submit time and keep durations.
+            t_sub_before = get_steady_clock_now_in_seconds()
+            req_no_arrival = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=SamplingParams(
+                    max_tokens=4, temperature=0.0, end_id=2, return_perf_metrics=True
+                ),
+                streaming=False,
+                arrival_time=None,
+            )
+            res_no_arrival = proxy_uncal.submit(req_no_arrival)
+            t_sub_after = get_steady_clock_now_in_seconds()
+            out_no_arrival = RequestOutput._from_generation_result(res_no_arrival, "hello", tok)
+            out_no_arrival.result(timeout=10.0)
+            rpm2 = out_no_arrival.outputs[0].request_perf_metrics
+            assert rpm2 is not None
+            arr2 = rpm2.timing_metrics.arrival_time.total_seconds()
+            assert t_sub_before - 1e-3 <= arr2 <= t_sub_after + 1e-3
+            assert abs(res_no_arrival.metrics_dict[MetricNames.REQUEST_QUEUE_TIME] - 0.002) < 1e-4
+            assert abs(res_no_arrival.metrics_dict[MetricNames.PREFILL_TIME] - 0.003) < 1e-4
         finally:
             proxy_uncal.shutdown()
 
@@ -603,9 +649,56 @@ def test_cross_host_two_hop_no_double_shift_and_indeterminable_ordering() -> Non
     ctx_phase = orch_rec["phases"]["ctx"]
     # Arrival remains at 500.004s (not shifted twice to 700.004s!).
     assert abs(ctx_phase["timing_metrics"]["arrival_time"] - 500.004) < 1e-4
-    # Combined bound = 0.5ms (engine) + 1.0ms (HTTP) = 1.5ms (< 3ms gap => determinable).
-    assert abs(ctx_phase["clock_sync"]["error_bound_ms"] - 1.5) < 1e-3
+    # Same-worker pairs cancel out the HTTP offset, so ordering uses engine bound alone (0.5ms),
+    # while HTTP hop calibration is reported separately (1.0ms).
+    assert abs(ctx_phase["clock_sync"]["error_bound_ms"] - 0.5) < 1e-3
     assert ctx_phase["clock_sync"]["ordering_indeterminable"] is False
+    assert ctx_phase["clock_sync"]["http_calibrated"] is True
+    assert abs(ctx_phase["clock_sync"]["http_error_bound_ms"] - 1.0) < 1e-3
+
+    # Missing HTTP clock-sync header reports http_calibrated=False rather than 0ms error.
+    no_http_headers = dict(headers)
+    no_http_headers.pop(CLOCK_SYNC_HEADER)
+    orch_no_http = build_metrics_record_from_headers(
+        no_http_headers,
+        "ctx",
+        request_id="req-2",
+        adjusted_clock=AdjustedSteadyClock(),
+        http_error_bound_s=clock_sync_error_bound_from_headers(no_http_headers, 500.0, 500.05),
+    )
+    assert orch_no_http is not None
+    no_http_sync = orch_no_http["phases"]["ctx"]["clock_sync"]
+    assert no_http_sync["calibrated"] is True
+    assert no_http_sync["http_calibrated"] is False
+    assert no_http_sync["http_error_bound_ms"] is None
+
+    # Reversed intervals or server dwell exceeding client elapsed return None (not 0.0)
+    # and leave adjusted_clock_from_headers unadjusted (zero offset).
+    dwell_exceeds_headers = {CLOCK_SYNC_HEADER: build_clock_sync_header(200.0, 201.01)}
+    assert clock_sync_error_bound_from_headers(dwell_exceeds_headers, 100.0, 100.02) is None
+    assert (
+        adjusted_clock_from_headers(dwell_exceeds_headers, 100.0, 100.02).to_reference_time(10.0)
+        == 10.0
+    )
+    reversed_server_headers = {CLOCK_SYNC_HEADER: build_clock_sync_header(201.0, 200.0)}
+    assert clock_sync_error_bound_from_headers(reversed_server_headers, 100.0, 102.0) is None
+    assert (
+        adjusted_clock_from_headers(reversed_server_headers, 100.0, 102.0).to_reference_time(10.0)
+        == 10.0
+    )
+    assert clock_sync_error_bound_from_headers(headers, 500.05, 500.00) is None
+    assert adjusted_clock_from_headers(headers, 500.05, 500.00).to_reference_time(10.0) == 10.0
+
+    # Anchoring does not synthesize request_perf_metrics when FinalInfo.timing is absent.
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse, ZmqStepResult
+
+    stub_proxy = object.__new__(GenerationExecutorGrpcProxy)
+    tb_only_step = ZmqStepResult(is_final=True, is_request_done=True)
+    tb_only_step.request_perf_metrics = None
+    tb_only_step.time_breakdown_metrics = {"steps": []}
+    sr = ZmqStepResponse(client_id=1, request_id=1, result=tb_only_step)
+    stub_proxy._anchor_step_timing_to_frontend_clock([sr], {}, None)
+    assert tb_only_step.request_perf_metrics is None
 
     # Uncalibrated or overlapping bound yields CROSS_HOST_ORDERING_INDETERMINABLE.
     assert assess_cross_host_ordering(10.0, 10.001, 0.002) == CROSS_HOST_ORDERING_INDETERMINABLE
@@ -626,7 +719,6 @@ def test_grpc_proxy_frontend_postproc_pool_streaming_formatter_and_stop_string()
     st = _MockEngineState(
         caps=_base_caps(),
         tokens_to_emit=(10, 11, 12, 13),
-        stream_delay_s=0.01,
     )
     tok = _MockTok()
     with _running_engine(st) as srv:
@@ -667,12 +759,12 @@ def test_grpc_proxy_frontend_postproc_pool_streaming_formatter_and_stop_string()
                 ),
             )
             out2 = RequestOutput._from_generation_result(proxy.submit(req2), "hi", tok)
-            chunks: list[object] = []
-            for step in out2:
-                chunks.append(step.outputs[0]._postprocess_result)
-            assert chunks[-1] == "FMT:hello world STOP tail"
+            out2.result(timeout=10.0)
+            assert out2.outputs[0]._postprocess_result == "FMT:hello world STOP tail"
 
-            # 3. Stop-string abort propagates CANCEL_REASON_STOP_STRING to remote engine
+            # 3. Stop-string abort propagates CANCEL_REASON_STOP_STRING to remote engine and
+            # leaves client state registered until the answering CANCELLED terminal row cleans up.
+            st.omit_final_row = True
             sp3 = SamplingParams(max_tokens=8, temperature=0.0, end_id=2, stop=["STOP"])._setup(
                 tok, None, None
             )
@@ -682,16 +774,21 @@ def test_grpc_proxy_frontend_postproc_pool_streaming_formatter_and_stop_string()
                 streaming=True,
             )
             out3 = RequestOutput._from_generation_result(proxy.submit(req3), "hi", tok)
-            for _ in out3:
-                pass
+            out3.result(timeout=10.0)
             assert out3.outputs[0].finish_reason == "stop"
             assert "STOP" not in out3.outputs[0].text
-            deadline = time.monotonic() + 2.0
-            while int(_C.CANCEL_REASON_STOP_STRING) not in st.cancel_reasons and (
-                time.monotonic() < deadline
-            ):
+            deadline = time.monotonic() + 5.0
+            while (
+                st.cancel_reasons != [int(_C.CANCEL_REASON_STOP_STRING)]
+                or bool(proxy._client_to_handle)
+                or bool(proxy._stop_entries_by_client)
+                or bool(proxy._results)
+            ) and time.monotonic() < deadline:
                 time.sleep(0.01)
-            assert int(_C.CANCEL_REASON_STOP_STRING) in st.cancel_reasons
+            assert st.cancel_reasons == [int(_C.CANCEL_REASON_STOP_STRING)]
+            assert not proxy._client_to_handle
+            assert not proxy._stop_entries_by_client
+            assert not proxy._results
         finally:
             proxy.shutdown()
 

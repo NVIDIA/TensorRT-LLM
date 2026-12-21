@@ -155,8 +155,8 @@ def _parse_global_disagg_id(value: object, field_name: str) -> int:
     """Parse a global disaggregated request id in ``[MIN_GLOBAL_ID, 2**63 - 1]``.
 
     Accepts unsigned decimal strings (lossless for 63-bit IDs across protobuf Struct
-    doubles) or exact integers. Rejects float values above ``2**53`` because IEEE-754
-    float64 cannot represent them without silent low-bit truncation.
+    doubles) or exact integers. Rejects float values at or above ``2**53`` because
+    IEEE-754 float64 cannot represent them without silent low-bit rounding.
     """
     if isinstance(value, str):
         if not value or not value.isascii() or not value.isdigit():
@@ -165,7 +165,7 @@ def _parse_global_disagg_id(value: object, field_name: str) -> int:
             )
         parsed = int(value)
     elif isinstance(value, float):
-        if not value.is_integer() or abs(value) > _MAX_EXACT_FLOAT64_INT:
+        if not value.is_integer() or abs(value) >= _MAX_EXACT_FLOAT64_INT:
             raise ValueError(
                 f"{field_name} float exceeds exact 53-bit precision or is non-integer "
                 "(pass 64-bit IDs as a decimal string)"

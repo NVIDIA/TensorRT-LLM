@@ -680,9 +680,10 @@ def extract_router_config(server_cfg: dict) -> RouterConfig:
 
     args = server_cfg.pop("router", {})
     raw_router_type = args.pop("type", RouterConfig.type)
-    # Match built-in router names case-insensitively while preserving case for
-    # custom plugin import paths (e.g. ``pkg.mod:MyRouter``).
-    router_type_lower = raw_router_type.lower() if isinstance(
+    # Match built-in router names case-insensitively (ignoring surrounding whitespace,
+    # matching ``create_router``) while preserving spelling for custom plugin paths
+    # (e.g. ``pkg.mod:MyRouter``).
+    router_type_lower = raw_router_type.strip().lower() if isinstance(
         raw_router_type, str) else raw_router_type
     router_type = (router_type_lower if router_type_lower
                    in _BUILTIN_ROUTER_TYPES else raw_router_type)

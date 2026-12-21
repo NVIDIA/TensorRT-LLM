@@ -81,6 +81,8 @@ class ClockSyncMetrics(TypedDict):
     error_bound_ms: Optional[float]
     ordering_indeterminable: bool
     indeterminable_pairs: List[str]
+    http_calibrated: NotRequired[bool]
+    http_error_bound_ms: NotRequired[Optional[float]]
 
 
 class PerfMetrics(TypedDict):

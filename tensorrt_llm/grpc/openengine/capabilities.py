@@ -186,7 +186,9 @@ def resolve_engine_facts(llm: object) -> OpenEngineFacts:
         disagg_supported=(remote.supports_disagg if remote is not None else bool(transfer_backend)),
         disagg_transfer_backend=transfer_backend,
         supports_subagent_affinity=(
-            remote.supports_subagent_affinity if remote is not None else False
+            remote.supports_subagent_affinity and remote.supports_conversation_id
+            if remote is not None
+            else False
         ),
         supports_kv_events=remote.supports_kv_events if remote is not None else False,
         kv_hash_algo=(str(getattr(kv, "hash_algo", "") or "") if remote is not None else ""),

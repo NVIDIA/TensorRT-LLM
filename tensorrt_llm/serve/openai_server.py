@@ -1019,7 +1019,11 @@ class OpenAIServer:
             self._launcher_forwarder = LauncherForwarder(
                 multi_frontend_serving.launcher_uds)
             self._launcher_watchdog = AttachedFrontendWatchdog(
-                self._launcher_forwarder, launcher_pid, self._on_launcher_lost)
+                self._launcher_forwarder,
+                launcher_pid,
+                self._on_launcher_lost,
+                health_failures=None if self._is_external_grpc_engine() else 3,
+            )
         self._tokenization_owners: Optional[
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,

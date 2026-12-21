@@ -3532,10 +3532,12 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
         pending.result(timeout=0)
 
 
-@pytest.mark.parametrize("held_lock", ["none", "results", "queue"])
+@pytest.mark.parametrize("held_lock", ["none", "results", "queue", "pool"])
 def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     """Shutdown sweeps inline when locks are free and defers when either lock is held."""
+    from tensorrt_llm.executor import PostprocWorkerConfig
     from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
 
     writers: list[threading.Thread] = []
 
@@ -3545,13 +3547,25 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
             super().put(item, block, timeout)
 
     proxy = _make_stub_proxy()
+    pool: FrontendPostprocPool | None = None
+    if held_lock == "pool":
+        pool = FrontendPostprocPool(
+            PostprocWorkerConfig(num_postprocess_workers=1),
+            tokenizer=None,
+        )
+        proxy._frontend_postproc_pool = pool
+        proxy._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 0.05
     pending = _register(proxy, 1, 101)
     queue = _RecordingQueue()
     pending.queue = queue
     lock = (
         None
         if held_lock == "none"
-        else (proxy._results_lock if held_lock == "results" else queue.mutex)
+        else (
+            proxy._results_lock
+            if held_lock == "results"
+            else (pool._lock if held_lock == "pool" and pool is not None else queue.mutex)
+        )
     )
 
     def _shutdown_maybe_holding_lock() -> None:
@@ -3565,10 +3579,14 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     caller.start()
     caller.join(timeout=2.0)
     assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
+    if pool is not None:
+        for shard in pool._shards:
+            shard.thread.join(timeout=2.0)
+            assert not shard.thread.is_alive()
     with pytest.raises(EngineDeadError):
         pending.result(timeout=2.0)
     (sweeper,) = writers
-    if lock is None:
+    if held_lock in ("none", "pool"):
         assert sweeper is caller
     else:
         sweeper.join(timeout=2.0)
@@ -3577,38 +3595,117 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     assert not proxy._results
 
 
-def test_grpc_proxy_shutdown_can_retry_after_thread_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A refused sweep must not turn a later shutdown into a no-op."""
-    from tensorrt_llm.executor.utils import EngineDeadError
+def test_grpc_proxy_shutdown_from_postproc_formatter_shard_thread() -> None:
+    """Calling proxy.shutdown() from inside a formatter must not deadlock or join current thread."""
+    from tensorrt_llm.bindings import executor as tllm
+    from tensorrt_llm.executor import GenerationRequest, PostprocWorkerConfig
+    from tensorrt_llm.executor.postproc_worker import PostprocArgs, PostprocParams
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse, ZmqStepResult
+    from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
+    from tensorrt_llm.sampling_params import SamplingParams
 
     proxy = _make_stub_proxy()
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1),
+        tokenizer=None,
+    )
+    proxy._frontend_postproc_pool = pool
+    proxy._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 0.2
+    shutdown_done = threading.Event()
+    shutdown_errors: list[BaseException] = []
+
+    def _formatter(record: object, _args: object) -> str:
+        del record, _args
+        try:
+            proxy.shutdown()
+        except BaseException as exc:  # noqa: BLE001
+            shutdown_errors.append(exc)
+        finally:
+            shutdown_done.set()
+        return "ok"
+
+    req = GenerationRequest(
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=2),
+        postproc_params=PostprocParams(
+            post_processor=_formatter,
+            postproc_args=PostprocArgs(),
+        ),
+    )
+    result = _register(proxy, 1, 101, req)
+    step = ZmqStepResult(
+        is_final=True,
+        is_request_done=True,
+        output_token_ids=[[2]],
+        finish_reasons=[tllm.FinishReason.END_ID],
+    )
+    pool.submit(
+        ZmqStepResponse(client_id=1, request_id=1, result=step),
+        result,
+        proxy._retire_postprocessed_result,
+    )
+    assert shutdown_done.wait(timeout=2.0), "shutdown() hung inside postproc shard thread"
+    assert not shutdown_errors
+    pool._shards[0].thread.join(timeout=2.0)
+    assert not pool._shards[0].thread.is_alive()
+    assert not proxy._results
+
+
+@pytest.mark.parametrize("fail_target", ["sweep", "pool"])
+def test_grpc_proxy_shutdown_can_retry_after_thread_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_target: str,
+) -> None:
+    """A refused sweep or pool close must not turn a later shutdown into a no-op."""
+    from tensorrt_llm.executor import PostprocWorkerConfig
+    from tensorrt_llm.executor.utils import EngineDeadError
+    from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
+
+    proxy = _make_stub_proxy()
+    pool: FrontendPostprocPool | None = None
+    if fail_target == "pool":
+        pool = FrontendPostprocPool(
+            PostprocWorkerConfig(num_postprocess_workers=1),
+            tokenizer=None,
+        )
+        proxy._frontend_postproc_pool = pool
     pending = _register(proxy, 1, 101)
     real_start = threading.Thread.start
     errors: list[BaseException] = []
+    rejected_name = (
+        "grpc_proxy_postproc_shutdown" if fail_target == "pool" else "grpc_proxy_shutdown_sweep"
+    )
 
     def _reject_start(thread: threading.Thread) -> None:
-        if thread.name == "grpc_proxy_shutdown_sweep":
+        if thread.name == rejected_name:
             raise RuntimeError("cannot create thread")
         real_start(thread)
 
-    def _shutdown_holding_lock() -> None:
-        with proxy._results_lock:
-            try:
+    def _shutdown_maybe_holding_lock() -> None:
+        try:
+            if fail_target == "sweep":
+                with proxy._results_lock:
+                    proxy.shutdown()
+            else:
                 proxy.shutdown()
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
 
     with monkeypatch.context() as patch:
         patch.setattr(threading.Thread, "start", _reject_start)
-        caller = threading.Thread(target=_shutdown_holding_lock, daemon=True)
+        caller = threading.Thread(target=_shutdown_maybe_holding_lock, daemon=True)
         caller.start()
         caller.join(timeout=2.0)
     assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
     assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
     assert "cannot create thread" in str(errors[0])
+    if pool is not None:
+        assert proxy._frontend_postproc_pool is pool
+        assert proxy._results  # sweep did not run before pool retry
     proxy.shutdown()
+    if pool is not None:
+        pool._shards[0].thread.join(timeout=2.0)
+        assert not pool._shards[0].thread.is_alive()
     with pytest.raises(EngineDeadError):
         pending.result(timeout=0)
     assert not proxy._results

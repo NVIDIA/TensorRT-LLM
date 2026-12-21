@@ -1097,6 +1097,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     """
 
     is_external_grpc_engine: bool = True
+    _FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S: float = 5.0
     # Immutable class defaults keep bare ``__new__`` test stubs compatible with disagg/KV helpers.
     _is_launcher: bool = True
     _server_role: str | None = None
@@ -1376,9 +1377,11 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             shutil.rmtree(ipc_dir, ignore_errors=True)
 
     def _retire_postprocessed_result(self, client_id: int, result: GenerationResult) -> None:
-        with self._results_lock:
-            if self._results.get(client_id) is result:
-                self._results.pop(client_id, None)
+        # Leave request state registered for pool-local completions (stop-string,
+        # hook terminate, or formatter error) so the engine's answering CANCELLED
+        # terminal row reaches _deliver_responses and performs the single cleanup
+        # (_clear_client_state_locked + handoff release).
+        del client_id, result
 
     @property
     def disagg_transfer_backend(self) -> str:
@@ -2293,6 +2296,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             field=error.field,
             engine_fatal=error.engine_fatal,
             http_status=error.http_status,
+            accepted=error.accepted,
         )
 
     def _typed_row_errors(
@@ -2851,6 +2855,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
 
         calibrator = getattr(self, "_clock_calibrator", None)
         clock_snap = calibrator.snapshot() if calibrator is not None else None
+        self._anchor_step_timing_to_frontend_clock(step_rsps, results_snapshot, clock_snap)
         finalized = finalize_step_responses(
             step_rsps,
             results_map=results_snapshot,
@@ -2858,10 +2863,6 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return_perf_metrics_default=self._return_perf_metrics_default(),
             preserve_prompt_logprobs_start=True,
             preserve_logprobs_dict_format=True,
-            clock_offset_ns=(
-                None if (clock_snap is None or clock_snap.is_local) else clock_snap.offset_ns
-            ),
-            clock_calibrated=True if clock_snap is None else clock_snap.calibrated,
         )
         finalized = self._attach_frontend_perf_metrics(finalized, results_snapshot)
 
@@ -2926,6 +2927,58 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         if fatal_row is not None:
             self._mark_engine_fatal_row(fatal_row)
 
+    @staticmethod
+    def _resolve_frontend_timing_anchor_s(gen_res: GenerationResult | None) -> float:
+        """Resolve a positive frontend steady-clock anchor (seconds) for engine timing deltas."""
+        if gen_res is not None:
+            gen_req = getattr(gen_res, "_generation_request", None)
+            try:
+                arrival_s = _arrival_time_to_seconds(getattr(gen_req, "arrival_time", None))
+            except (TypeError, ValueError):
+                arrival_s = None
+            if arrival_s is not None and arrival_s > 0.0:
+                return arrival_s
+            submit_s = gen_res.__dict__.get("_grpc_submit_time_s")
+            if isinstance(submit_s, (int, float)) and submit_s > 0.0:
+                return float(submit_s)
+        return get_steady_clock_now_in_seconds()
+
+    def _anchor_step_timing_to_frontend_clock(
+        self,
+        step_rsps: Sequence[ZmqStepResponse],
+        results_snapshot: Mapping[int, GenerationResult],
+        clock_snap: ClockCalibration | None,
+    ) -> None:
+        """Rewrite each decoded ``host_accept_ns`` into the frontend steady-clock domain.
+
+        Calibrated remote engines translate ``host_accept_ns`` with the calibrated offset;
+        uncalibrated remote engines (or engines leaving ``host_accept_ns`` at 0, or a
+        non-positive translated timestamp) anchor engine-relative milestones at the request's
+        frontend arrival/submit time so engine durations remain intact while
+        ``clock_sync.calibrated=False`` still marks cross-host ordering as unknown.
+        """
+        is_local = clock_snap is None or clock_snap.is_local
+        calibrated = True if clock_snap is None else clock_snap.calibrated
+        offset_ns = 0 if (clock_snap is None or is_local) else clock_snap.offset_ns
+        for sr in step_rsps:
+            if sr.has_error() or sr.result is None:
+                continue
+            res = cast("_StepResultLike", sr.result)
+            timing_dict = res.request_perf_metrics
+            if isinstance(timing_dict, dict):
+                raw_accept_ns = int(timing_dict.get("host_accept_ns", 0) or 0)
+                if is_local and raw_accept_ns > 0:
+                    continue
+                if not is_local and calibrated and raw_accept_ns > 0:
+                    translated_ns = raw_accept_ns + offset_ns
+                    if translated_ns > 0:
+                        timing_dict["host_accept_ns"] = translated_ns
+                        continue
+                anchor_s = self._resolve_frontend_timing_anchor_s(
+                    results_snapshot.get(sr.client_id)
+                )
+                timing_dict["host_accept_ns"] = max(1, int(round(anchor_s * 1e9)))
+
     def _attach_frontend_perf_metrics(
         self,
         items: list[ZmqStepResponse | ErrorResponse | ResponseWrapper],
@@ -2951,11 +3004,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 inner = item
                 existing_lp = None
                 existing_perf = None
-            has_clock_metrics = isinstance(existing_perf, Mapping) and (
-                RequestEventTiming.ARRIVAL_TIME in existing_perf
-            )
             if (
-                has_clock_metrics
+                existing_perf
                 or not isinstance(inner, ZmqStepResponse)
                 or inner.has_error()
                 or inner.result is None
@@ -2991,11 +3041,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if not is_seq_final:
                 return item
 
-            synth: dict[object, float | int] = (
-                dict(existing_perf) if isinstance(existing_perf, Mapping) else {}
-            )
-            synth[RequestEventTiming.ARRIVAL_TIME] = arrival_s
-            synth[RequestEventTiming.LAST_TOKEN_TIME] = now_s
+            synth: dict[RequestEventTiming, float] = {
+                RequestEventTiming.ARRIVAL_TIME: arrival_s,
+                RequestEventTiming.LAST_TOKEN_TIME: now_s,
+            }
             if isinstance(ft_by_seq, dict) and seq_idx in ft_by_seq:
                 synth[RequestEventTiming.FIRST_TOKEN_TIME] = float(ft_by_seq[seq_idx])
             return ResponseWrapper(inner, existing_lp, synth)
@@ -3030,6 +3079,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     # SessionClient already translated ErrorInfo through the public error policy;
                     # only normalize ERROR_CODE_CONTEXT_TOO_LONG into standard context-length text.
                     error = self._normalize_request_error(client_id, exc)
+                    error.accepted = False
                 else:
                     logger.error(
                         "Unexpected wait_accepted error for request %d on %s: %r",
@@ -3040,6 +3090,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     error = EngineRequestError(
                         pb.common_pb2.ERROR_CODE_INTERNAL,
                         PUBLIC_INTERNAL_ERROR_MESSAGE,
+                        accepted=False,
                     )
                 self._deliver_responses([ErrorResponse(client_id, error, client_id)])
             elif still_pending:
@@ -3323,6 +3374,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         # shares the same dict reference when copying generation_result.__dict__, allowing
         # abort_request() to distinguish frontend stop-string aborts from client disconnects.
         result.__dict__.setdefault("_str_stopped_outputs", {})
+        result.__dict__["_grpc_submit_time_s"] = get_steady_clock_now_in_seconds()
         with self._results_lock:
             if self._engine_dead or self._fatal_error is not None:
                 raise EngineDeadError(self._fatal_error)
@@ -3935,9 +3987,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         Each call reads the latest rendezvous tickets from the live capability cache, so direct
         ``LLM.disaggregated_params`` reads and fresh ``/server_info`` fetches observe rotated
         tickets. ``context_first`` works end-to-end through the in-repo router because generation
-        legs carry per-request handoffs; ``generation_first`` through the in-repo router requires
-        periodic ``/server_info`` refresh (currently fetched once per prepared server in
-        ``router.py``) and is not supported for long-lived deployments until that refresh lands.
+        legs carry per-request handoffs; ``generation_first`` through the in-repo router relies on
+        ``Router.refresh_server_infos()``, which merges only non-empty ``disaggregated_params`` and
+        present ``kv_transfer_timeout_ms`` (retaining prior cached values when empty or absent) and
+        runs only in a ``ServerRole.CONTEXT`` router that runs the metadata monitor.
         """
         if (
             not self._verified_ready
@@ -4012,11 +4065,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             load = cast("_LoadInfoProto", raw_load)
             used_blocks = max(0, int(load.kv_blocks_used))
             total_blocks = max(0, int(load.kv_blocks_total))
+            if total_blocks <= 0:
+                return {}
             running = max(0, int(load.running_requests))
             queued = max(0, int(load.queued_requests))
-            if total_blocks <= 0:
-                cap = self.get_kv_cache_capacity()
-                total_blocks = int(cap.get("maxNumBlocks", 0) or 0)
             # Always stamp with the frontend wall clock so cross-host NTP skew
             # against the engine cannot make fresh RPC responses appear stale.
             sample_ts = time.time_ns()
@@ -4026,7 +4078,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     {
                         "rank": max(0, int(item.dp_rank)),
                         "usedKvBlocks": max(0, int(item.kv_blocks_used)),
-                        "totalKvBlocks": max(0, int(item.kv_blocks_total)) or total_blocks,
+                        "totalKvBlocks": max(0, int(item.kv_blocks_total)),
                         "runningRequests": max(0, int(item.running_requests)),
                     }
                     for item in per_rank
@@ -4338,21 +4390,24 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 pool = getattr(self, "_frontend_postproc_pool", None)
                 self._frontend_postproc_pool = None
             if pool is not None:
-                if reentrant:
-                    pool_closer = threading.Thread(
-                        target=pool.shutdown,
-                        kwargs={"timeout": 5.0, "error": shutdown_err},
-                        name="grpc_proxy_postproc_shutdown",
-                        daemon=True,
-                    )
-                    try:
-                        pool_closer.start()
-                    except RuntimeError:
-                        with self._shutdown_lock:
-                            self._frontend_postproc_pool = pool
-                            self._retry_shutdown_sweep = True
-                else:
-                    pool.shutdown(timeout=5.0, error=shutdown_err)
+                pool_closer = threading.Thread(
+                    target=pool.shutdown,
+                    kwargs={
+                        "timeout": self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
+                        "error": shutdown_err,
+                    },
+                    name="grpc_proxy_postproc_shutdown",
+                    daemon=True,
+                )
+                try:
+                    pool_closer.start()
+                except RuntimeError:
+                    with self._shutdown_lock:
+                        self._frontend_postproc_pool = pool
+                        self._retry_shutdown_sweep = True
+                    raise
+                if not reentrant and not pool.is_shard_thread():
+                    pool_closer.join(timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S)
             self._fail_pending_on_shutdown(shutdown_err)
         finally:
             self._cleanup_multi_frontend_ipc_dir()

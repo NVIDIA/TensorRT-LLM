@@ -223,6 +223,17 @@ class OpenEngineServer:
                     "KV events are configured but the loaded engine has no streaming publisher; "
                     "set kv_cache_config.use_kv_cache_manager_v2: true and use a supported model"
                 )
+        if (
+            remote_engine_capabilities(self._llm) is not None
+            and self._control._load_reporting_enabled
+        ):
+            load_snapshot = await asyncio.to_thread(self._llm._executor.get_kv_cache_load)
+            if not load_snapshot:
+                logger.warning(
+                    "Remote engine returned an empty KV-cache load snapshot at startup; "
+                    "Control.GetLoad (and Control.GetServerInfo for DP-targeting engines) "
+                    "will answer UNAVAILABLE until the engine reports KV cache totals."
+                )
         if self._metrics is not None:
             await self._metrics.start()
         await self._server.start()

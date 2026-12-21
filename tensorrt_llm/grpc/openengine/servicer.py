@@ -249,12 +249,15 @@ def _engine_error_map() -> dict[int, tuple[grpc.StatusCode, int, bool]]:
             True,
         ),
         int(c.ERROR_CODE_OVERLOADED): (sc.UNAVAILABLE, ec.ERROR_CODE_OVERLOADED, True),
-        int(c.ERROR_CODE_DRAINING): (sc.UNAVAILABLE, ec.ERROR_CODE_OVERLOADED, True),
+        int(c.ERROR_CODE_DRAINING): (sc.INTERNAL, ec.ERROR_CODE_OVERLOADED, True),
         int(c.ERROR_CODE_DISAGG_UNAVAILABLE): (sc.UNAVAILABLE, ec.ERROR_CODE_OVERLOADED, True),
+        int(c.ERROR_CODE_ENGINE_DEAD): (sc.INTERNAL, ec.ERROR_CODE_OVERLOADED, True),
+        int(c.ERROR_CODE_SLOW_CONSUMER): (sc.UNAVAILABLE, ec.ERROR_CODE_OVERLOADED, True),
     }
 
 
 def _classify_engine_error(error: BaseException) -> tuple[grpc.StatusCode, int, bool] | None:
+    from tensorrt_llm.contracts.engine.v1 import bindings as engine_pb
     from tensorrt_llm.executor.utils import EngineDeadError
     from tensorrt_llm.llmapi.engine_client.grpc.errors import (
         EngineRequestError,
@@ -264,11 +267,54 @@ def _classify_engine_error(error: BaseException) -> tuple[grpc.StatusCode, int, 
 
     if isinstance(error, EngineUnsupportedError):
         return (grpc.StatusCode.UNIMPLEMENTED, error_pb2.ERROR_CODE_UNSUPPORTED_FEATURE, False)
-    if isinstance(error, (EngineUnavailableError, EngineDeadError)):
+    if isinstance(error, EngineUnavailableError):
         return (grpc.StatusCode.UNAVAILABLE, error_pb2.ERROR_CODE_OVERLOADED, True)
+    if isinstance(error, EngineDeadError):
+        return (grpc.StatusCode.INTERNAL, error_pb2.ERROR_CODE_OVERLOADED, True)
     if isinstance(error, EngineRequestError):
-        return _engine_error_map().get(error.code)
+        entry = _engine_error_map().get(error.code)
+        if entry is None:
+            return None
+        status, err_code, retryable = entry
+        return (
+            status,
+            err_code,
+            retryable and error.retry_scope != int(engine_pb.common_pb2.RETRY_SCOPE_FROM_PREFILL),
+        )
     return None
+
+
+async def _abort_submit_error(
+    error: Exception,
+    request_id: str,
+    request_metrics: RequestMetrics | None,
+    context: grpc.aio.ServicerContext,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client.grpc.errors import (
+        EngineRequestError,
+        PublicErrorCategory,
+    )
+
+    if is_request_rejection(error):
+        await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+        return
+    classified = _classify_engine_error(error)
+    is_internal_engine_fault = isinstance(error, EngineRequestError) and (
+        error.engine_fatal or error.category == PublicErrorCategory.INTERNAL
+    )
+    if (
+        classified is not None
+        and classified[0] != grpc.StatusCode.INTERNAL
+        and not is_internal_engine_fault
+    ):
+        if classified[0] == grpc.StatusCode.UNAVAILABLE and request_metrics is not None:
+            request_metrics.engine_failed()
+        await context.abort(classified[0], str(error))
+        return
+    if request_metrics is not None:
+        request_metrics.engine_failed()
+    logger.error(f"Failed to submit OpenEngine request {request_id}: {error}")
+    await context.abort(grpc.StatusCode.INTERNAL, str(error))
 
 
 class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
@@ -593,6 +639,20 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 and not local_conversation_affinity
                 and not remote_subagent_affinity
             ):
+                if facts.remote is not None:
+                    missing: list[str] = []
+                    if not facts.remote.supports_subagent_affinity:
+                        missing.append("sched.subagent_affinity")
+                    if not facts.remote.supports_conversation_id:
+                        missing.append("sched.conversation_id")
+                    missing_desc = (
+                        " and ".join(missing)
+                        if missing
+                        else "sched.subagent_affinity and sched.conversation_id"
+                    )
+                    raise UnsupportedFeatureError(
+                        f"Subagent affinity requires remote engine capability {missing_desc}"
+                    )
                 raise UnsupportedFeatureError(
                     "Subagent affinity requires conversation-aware attention DP"
                 )
@@ -866,19 +926,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         # cannot enumerate here; translate known remote gRPC errors cleanly,
         # and map everything else to INTERNAL rather than crashing.
         except Exception as error:
-            if is_request_rejection(error):
-                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
-                return
-            classified = _classify_engine_error(error)
-            if classified is not None and classified[0] != grpc.StatusCode.INTERNAL:
-                if classified[0] == grpc.StatusCode.UNAVAILABLE and request_metrics is not None:
-                    request_metrics.engine_failed()
-                await context.abort(classified[0], str(error))
-                return
-            if request_metrics is not None:
-                request_metrics.engine_failed()
-            logger.error(f"Failed to submit OpenEngine request {request_id}: {error}")
-            await context.abort(grpc.StatusCode.INTERNAL, str(error))
+            await _abort_submit_error(error, request_id, request_metrics, context)
             return
 
         local_request.bind_engine(result_handle)
@@ -990,6 +1038,12 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         # failure after acceptance must be reported to the client as an error
         # event and must still trigger abort + cleanup in the finally below.
         except Exception as error:
+            from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError
+
+            if isinstance(error, EngineRequestError) and not error.accepted:
+                engine_terminal = True
+                await _abort_submit_error(error, request_id, request_metrics, context)
+                return
             classified = _classify_engine_error(error)
             err_code, retryable = (
                 (classified[1], classified[2])

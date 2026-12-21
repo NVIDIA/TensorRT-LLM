@@ -116,7 +116,7 @@ def _spawn_attached_frontends(
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
     executor = getattr(llm, "_executor", None)
-    is_remote_grpc = bool(getattr(executor, "is_external_grpc_engine", False))
+    is_remote_grpc = getattr(executor, "is_external_grpc_engine", False) is True
     attach_env: str | None = None
     remote_endpoint: str | None = None
     if is_remote_grpc:

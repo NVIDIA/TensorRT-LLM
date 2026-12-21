@@ -143,6 +143,7 @@ def _remote_caps(
     dp_size: int = 2,
     dp_targeting: bool = False,
     subagent_affinity: bool = True,
+    conversation_id: bool = True,
     kv_events: bool = True,
 ) -> engine_pb.capabilities_pb2.Capabilities:
     caps = engine_pb.capabilities_pb2.Capabilities(
@@ -155,6 +156,7 @@ def _remote_caps(
     )
     caps.sched.dp_targeting = dp_targeting
     caps.sched.subagent_affinity = subagent_affinity
+    caps.sched.conversation_id = conversation_id
     caps.kv.tokens_per_block = 64
     caps.kv.hash_algo = "v2_sha256_64"
     if kv_events:
@@ -181,7 +183,7 @@ async def test_remote_openengine_server_info_health_and_load_for_dsv4_disagg() -
         "timestampUnixNanos": time.time_ns(),
         "usedKvBlocks": 40,
         "totalKvBlocks": 256,
-        "ranks": [{"rank": 0, "usedKvBlocks": 40, "totalKvBlocks": 256, "runningRequests": 0}],
+        "ranks": [{"rank": 0, "usedKvBlocks": 40, "totalKvBlocks": 256, "runningRequests": 5}],
     }
     llm = _FakeRemoteLlm(caps, kv_load=load_snap, enable_routing_load=True)
     assert _kv_transfer_backend(llm) == "nvlink_fabric"
@@ -218,6 +220,77 @@ async def test_remote_openengine_server_info_health_and_load_for_dsv4_disagg() -
     assert load.total_kv_blocks == 256
     assert len(load.ranks) == 1
     assert load.ranks[0].used_kv_blocks == 40
+    # Remote single-rank GetLoad keeps engine's per-rank running_requests (5), not frontend count (0).
+    assert load.ranks[0].running_requests == 5
+
+    # Subagent affinity requires both sched.subagent_affinity and sched.conversation_id.
+    import hashlib
+    import hmac
+    import json
+
+    def _signed_subagent_req() -> tuple[generation_pb2.GenerateRequest, FakeServicerContext]:
+        req = generation_pb2.GenerateRequest(
+            request_id="sub-1", model="deepseek-v4.1-flash", prompt="hi"
+        )
+        req.extra.update({"conversation_id": "child-1", "request_type": "context_only"})
+        payload = {
+            "purpose": "x-trtllm-subagent-affinity-id",
+            "model": "deepseek-v4.1-flash",
+            "request_id": "sub-1",
+            "conversation_id": "child-1",
+            "subagent_affinity_id": "parent-1",
+            "request_type": "context_only",
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode()
+        sig = "sha256=" + hmac.new(b"secret", encoded, hashlib.sha256).hexdigest()
+        ctx = FakeServicerContext(
+            metadata=(
+                ("x-trtllm-subagent-affinity-id", "parent-1"),
+                ("x-trtllm-subagent-affinity-auth", sig),
+            )
+        )
+        return req, ctx
+
+    req_ok, ctx_ok = _signed_subagent_req()
+    _ = [r async for r in inference.Generate(req_ok, ctx_ok)]
+    assert llm.generate_kwargs is not None
+    assert llm.generate_kwargs["scheduling_params"].subagent_affinity_id == "parent-1"
+
+    # Dropping sched.conversation_id withdraws advertised support and rejects with UNIMPLEMENTED.
+    llm._executor.capabilities.update(
+        _remote_caps(
+            phases=[_C.PHASE_CONTEXT_ONLY],
+            transfer_backend="nvlink_fabric",
+            subagent_affinity=True,
+            conversation_id=False,
+        )
+    )
+    info_no_conv = await control.GetServerInfo(
+        server_pb2.GetServerInfoRequest(), FakeServicerContext()
+    )
+    assert info_no_conv.extra["trtllm_supports_subagent_affinity"] is False
+    req_bad, ctx_bad = _signed_subagent_req()
+    with pytest.raises(AbortError) as sub_err:
+        async for _ in inference.Generate(req_bad, ctx_bad):
+            pass
+    assert sub_err.value.code == grpc.StatusCode.UNIMPLEMENTED
+    assert "sched.conversation_id" in sub_err.value.details
+
+    # Remote engine listing phases with empty transfer_backend must NOT skip the health probe.
+    bad_disagg_caps = _remote_caps(phases=[], transfer_backend="")
+    bad_disagg_caps.disagg.phases.append(_C.PHASE_CONTEXT_ONLY)
+    bad_disagg_llm = _FakeRemoteLlm(
+        bad_disagg_caps,
+        submit_error=EngineRequestError(int(_C.ERROR_CODE_PHASE_NOT_SUPPORTED), "no backend"),
+    )
+    bad_inf = OpenEngineInferenceServicer(bad_disagg_llm, model="m")
+    bad_ctrl = OpenEngineControlServicer(bad_disagg_llm, "m", bad_inf)
+    bad_health = await bad_ctrl.Health(
+        lifecycle_pb2.HealthRequest(include_inference_probe=True), FakeServicerContext()
+    )
+    assert bad_health.state == lifecycle_pb2.HEALTH_STATE_DEGRADED
 
 
 @pytest.mark.asyncio
@@ -400,7 +473,62 @@ async def test_remote_openengine_maps_remote_engine_client_errors(
 
 
 @pytest.mark.asyncio
-async def test_remote_openengine_maps_streaming_engine_errors() -> None:
+@pytest.mark.parametrize(
+    ("phase", "request_type", "err_code", "expected_oe_code", "expected_retryable"),
+    [
+        (
+            int(_C.PHASE_CONTEXT_ONLY),
+            "context_only",
+            int(_C.ERROR_CODE_HANDOFF_NOT_FOUND),
+            error_pb2.ERROR_CODE_KV_SESSION_NOT_FOUND,
+            False,
+        ),
+        (
+            int(_C.PHASE_CONTEXT_ONLY),
+            "context_only",
+            int(_C.ERROR_CODE_KV_TRANSFER_FAILED),
+            error_pb2.ERROR_CODE_KV_TRANSFER_FAILED,
+            True,
+        ),
+        (
+            int(_C.PHASE_GENERATION_ONLY),
+            "generation_only",
+            int(_C.ERROR_CODE_KV_TRANSFER_FAILED),
+            error_pb2.ERROR_CODE_KV_TRANSFER_FAILED,
+            False,
+        ),
+        (
+            int(_C.PHASE_GENERATION_ONLY),
+            "generation_only",
+            int(_C.ERROR_CODE_ENGINE_DEAD),
+            error_pb2.ERROR_CODE_OVERLOADED,
+            False,
+        ),
+        (
+            int(_C.PHASE_AGGREGATED),
+            None,
+            int(_C.ERROR_CODE_ENGINE_DEAD),
+            error_pb2.ERROR_CODE_OVERLOADED,
+            True,
+        ),
+        (
+            int(_C.PHASE_AGGREGATED),
+            None,
+            int(_C.ERROR_CODE_SLOW_CONSUMER),
+            error_pb2.ERROR_CODE_OVERLOADED,
+            True,
+        ),
+    ],
+)
+async def test_remote_openengine_maps_streaming_engine_errors(
+    phase: int,
+    request_type: str | None,
+    err_code: int,
+    expected_oe_code: int,
+    expected_retryable: bool,
+) -> None:
+    from tensorrt_llm.llmapi.engine_client.grpc.session import retry_scope_for_phase
+
     class _FailingStream:
         prompt_token_ids = [1, 2]
         outputs: list[object] = []
@@ -410,23 +538,94 @@ async def test_remote_openengine_maps_streaming_engine_errors() -> None:
             return self
 
         async def __anext__(self) -> object:
-            raise EngineRequestError(int(_C.ERROR_CODE_HANDOFF_NOT_FOUND), "session expired")
+            raise EngineRequestError(
+                err_code,
+                "stream failure",
+                retry_scope=retry_scope_for_phase(phase),
+            )
 
         def abort(self) -> None:
             pass
 
     llm = _FakeRemoteLlm(
-        _remote_caps(phases=[_C.PHASE_CONTEXT_ONLY], transfer_backend="nvlink_fabric")
+        _remote_caps(
+            phases=[_C.PHASE_CONTEXT_ONLY, _C.PHASE_GENERATION_ONLY, _C.PHASE_AGGREGATED],
+            transfer_backend="nvlink_fabric",
+        )
     )
     llm.generate_async = lambda **kwargs: _FailingStream()  # type: ignore[method-assign]
     servicer = OpenEngineInferenceServicer(llm, model="m")
     req = generation_pb2.GenerateRequest(request_id="stream-err", model="m", prompt="hi")
-    req.extra.update({"request_type": "context_only"})
+    if request_type == "context_only":
+        req.extra.update({"request_type": "context_only"})
+    elif request_type == "generation_only":
+        req.kv.session.session_id = "12"
+        req.kv.session.attributes_struct.update(
+            {
+                "ctx_info_endpoint": "nvlink_fabric://rank0",
+                "opaque_state": base64.b64encode(SIGNED_HANDOFF_OPAQUE_MAGIC + b"payload").decode(
+                    "ascii"
+                ),
+            }
+        )
     responses = [resp async for resp in servicer.Generate(req, FakeServicerContext())]
     assert len(responses) == 1
     assert responses[0].WhichOneof("event") == "error"
-    assert responses[0].error.code == error_pb2.ERROR_CODE_KV_SESSION_NOT_FOUND
-    assert responses[0].error.retryable is False
+    assert responses[0].error.code == expected_oe_code
+    assert responses[0].error.retryable is expected_retryable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("err_code", "expected_grpc_status", "expected_outcome"),
+    [
+        (int(_C.ERROR_CODE_CONTEXT_TOO_LONG), grpc.StatusCode.INVALID_ARGUMENT, "rejected"),
+        (int(_C.ERROR_CODE_HANDOFF_INVALID), grpc.StatusCode.INVALID_ARGUMENT, "rejected"),
+        (int(_C.ERROR_CODE_PEER_INCOMPATIBLE), grpc.StatusCode.INTERNAL, "engine_error"),
+    ],
+)
+async def test_remote_openengine_aborts_unaccepted_submit_ack_rejections(
+    err_code: int,
+    expected_grpc_status: grpc.StatusCode,
+    expected_outcome: str,
+) -> None:
+    class _UnacceptedStream:
+        prompt_token_ids = [1, 2]
+        outputs: list[object] = []
+        cached_tokens = 0
+
+        def __aiter__(self) -> AsyncIterator[object]:
+            return self
+
+        async def __anext__(self) -> object:
+            raise EngineRequestError(err_code, "rejected before accept", accepted=False)
+
+        def abort(self) -> None:
+            pass
+
+    outcomes: list[tuple[str, str]] = []
+
+    class _FakeMetrics:
+        def start_request(self) -> RequestMetrics:
+            return RequestMetrics(cast(OpenEngineMetrics, self))
+
+        def record_outcome(self, phase: str, outcome: str) -> None:
+            outcomes.append((phase, outcome))
+
+    llm = _FakeRemoteLlm(
+        _remote_caps(phases=[_C.PHASE_CONTEXT_ONLY], transfer_backend="nvlink_fabric")
+    )
+    llm.generate_async = lambda **kwargs: _UnacceptedStream()  # type: ignore[method-assign]
+    servicer = OpenEngineInferenceServicer(
+        llm, model="m", metrics=cast(OpenEngineMetrics, _FakeMetrics())
+    )
+    req = generation_pb2.GenerateRequest(request_id="unaccepted-1", model="m", prompt="hi")
+    req.extra.update({"request_type": "context_only"})
+    with pytest.raises(AbortError) as err:
+        async for _ in servicer.Generate(req, FakeServicerContext()):
+            pass
+    assert err.value.code == expected_grpc_status
+    assert outcomes == [("prefill", expected_outcome)]
 
 
 def test_openengine_disagg_extra_schedule_style_and_early_stop_metrics() -> None:
@@ -444,12 +643,31 @@ def test_openengine_disagg_extra_schedule_style_and_early_stop_metrics() -> None
     assert params.disagg_request_id == global_id_63
     assert params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
 
-    # Reject local-range IDs (< MIN_GLOBAL_ID) and lossy float64 IDs (> 2**53).
-    for bad_id in (555, MIN_GLOBAL_ID - 1, float(global_id_63), "-123"):
+    # Reject local-range IDs (< MIN_GLOBAL_ID) and lossy float64 IDs (>= 2**53).
+    boundary_id = (1 << 53) + 1
+    for bad_id in (
+        555,
+        MIN_GLOBAL_ID - 1,
+        float(1 << 53),
+        float(boundary_id),
+        float(global_id_63),
+        "-123",
+    ):
         bad_id_req = generation_pb2.GenerateRequest(request_id="bad-id", model="m", prompt="hi")
         bad_id_req.extra.update({"request_type": "context_only", "disagg_request_id": bad_id})
         with pytest.raises(ValueError, match="disagg_request_id"):
             disaggregated_params_from_request(bad_id_req)
+
+    # Decimal-string representation at/above 2**53 is lossless and accepted.
+    str_boundary_req = generation_pb2.GenerateRequest(
+        request_id="str-boundary", model="m", prompt="hi"
+    )
+    str_boundary_req.extra.update(
+        {"request_type": "context_only", "disagg_request_id": str(boundary_id)}
+    )
+    decoded_boundary = disaggregated_params_from_request(str_boundary_req)
+    assert decoded_boundary is not None
+    assert decoded_boundary.disagg_request_id == boundary_id
 
     # Local mode rejects non-host:port endpoint even with SignedHandoff magic; remote accepts it.
     signed_req = generation_pb2.GenerateRequest(request_id="signed-ep", model="m", prompt="hi")

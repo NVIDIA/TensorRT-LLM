@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy, deepcopy
 from queue import Empty, SimpleQueue
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from time import monotonic
 from types import MappingProxyType
 from weakref import WeakKeyDictionary
@@ -197,10 +197,11 @@ def _clear_completion_state(state: dict[tuple[int, int], _CompletionState], clie
 
 
 class _DiscardRecord:
-    __slots__ = ("client_id",)
+    __slots__ = ("client_id", "reason")
 
-    def __init__(self, client_id: int) -> None:
+    def __init__(self, client_id: int, reason: str = "rollback") -> None:
         self.client_id = client_id
+        self.reason = reason
 
 
 class _Shard:
@@ -238,7 +239,7 @@ class _Shard:
             while (item := self.queue.get()) is not None:
                 if isinstance(item, _DiscardRecord):
                     _clear_completion_state(self.completion_state, item.client_id)
-                    self.processor.end_record(item.client_id, "rollback")
+                    self.processor.end_record(item.client_id, item.reason)
                 else:
                     process(self, *item)
         finally:
@@ -435,6 +436,11 @@ class FrontendPostprocPool:
             self._publish_terminal(result, shard_error, claimed_retire)
         release_undelivered_response(response)
 
+    def is_shard_thread(self, thread: Thread | None = None) -> bool:
+        """Whether ``thread`` (default: current thread) is one of this pool's shard threads."""
+        target = current_thread() if thread is None else thread
+        return any(shard.thread is target for shard in self._shards)
+
     def fail(
         self,
         result: GenerationResult,
@@ -444,8 +450,12 @@ class FrontendPostprocPool:
         reason: str = "error",
     ) -> None:
         """Deliver a terminal error even when this request's formatter is blocked."""
+        shard = self._shards[result.request_id % len(self._shards)]
         with self._lock:
+            was_pending = result in self._pending
             claimed_retire = self._claim_final_locked(result, retire, reason=reason)
+            if claimed_retire is not None and was_pending and not self._closed and not shard.dead:
+                shard.queue.put(_DiscardRecord(result.request_id, reason))
         if claimed_retire is not None:
             self._publish_terminal(result, error, claimed_retire)
 

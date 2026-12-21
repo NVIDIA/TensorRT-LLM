@@ -443,10 +443,13 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if isinstance(total_blocks, int) and total_blocks > 0:
             load.total_kv_blocks = total_blocks
         if request.include_per_rank:
+            is_remote = False
             try:
                 facts_for_load = resolve_engine_facts(self._llm)
+                is_remote = facts_for_load.remote is not None
                 logical_dp_size = facts_for_load.routable_dp_size or data_parallel_size(self._llm)
             except RemoteCapabilitiesUnavailable:
+                is_remote = True
                 logical_dp_size = data_parallel_size(self._llm)
             for rank in snapshot.get("ranks", []):
                 rank_load = load.ranks.add()
@@ -454,7 +457,7 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                 rank_used = rank.get("usedKvBlocks")
                 rank_total = rank.get("totalKvBlocks")
                 rank_running = rank.get("runningRequests")
-                if logical_dp_size == 1:
+                if not is_remote and logical_dp_size == 1:
                     rank_running = load.running_requests
                 if isinstance(rank_used, int) and rank_used >= 0:
                     rank_load.used_kv_blocks = rank_used
@@ -572,13 +575,14 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if (
             probe_facts is not None
             and probe_facts.remote is not None
+            and probe_facts.disagg_supported
             and not probe_facts.supports_disagg_request_type("context_and_generation")
         ):
             return lifecycle_pb2.HealthCheck(
                 name="inference_probe",
                 state=lifecycle_pb2.HEALTH_STATE_READY,
                 message=(
-                    "probe not applicable: single-phase disaggregated remote engine does not "
+                    "probe not applicable: remote disaggregated engine does not "
                     "accept aggregated requests; inference liveness was not tested"
                 ),
             )
@@ -627,7 +631,8 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                 message=str(error),
             )
         finally:
-            self._inference.untrack_request(probe_id, handle)
+            if handle is not None:
+                self._inference.untrack_request(probe_id, handle)
             if reservation is not None:
                 await asyncio.shield(reservation.release())
 
