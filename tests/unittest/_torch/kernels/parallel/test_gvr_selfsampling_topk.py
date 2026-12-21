@@ -5464,6 +5464,7 @@ _ADVERSARIAL_PATTERNS = [
     "prefix_sink_512",
     "neg_outlier",
     "dual_extreme",
+    "span_overflow",
     "relu_sparse_995",
     "tie_30pct",
     "odd_period_127",
@@ -5484,7 +5485,7 @@ def _fill_adversarial_logits(
 ) -> torch.Tensor:
     gen = torch.Generator(device=_DEV).manual_seed(seed)
     big = 1e4 if dtype is torch.float16 else 1e6
-    poison = 6e4 if dtype is torch.float16 else 3e38
+    poison = 6.5e4 if dtype is torch.float16 else 3.3e38
     x = torch.rand((rows, n_valid), generator=gen, dtype=torch.float32, device=_DEV) * 0.5
     if pattern == "attention_sink":
         x[:, :32] = 500.0 + torch.rand((rows, 32), generator=gen, device=_DEV) * 10.0
@@ -5495,6 +5496,10 @@ def _fill_adversarial_logits(
     elif pattern == "dual_extreme":
         x[:, :32] = big
         x[:, 32::16] = -big
+    elif pattern == "span_overflow":
+        hi = 4e4 if dtype is torch.float16 else 3e38
+        x[:, ::8] = -hi
+        x[:, 1::8] = hi
     elif pattern == "relu_sparse_995":
         x.zero_()
         pos_cnt = max(1, n_valid // 200)
@@ -5574,7 +5579,7 @@ def _check_adversarial_exact(
         pytest.param(16, 131079, 1024, torch.bfloat16, False, id="clus_bf16"),
         pytest.param(16, 131079, 1024, torch.float16, False, id="clus_fp16"),
         pytest.param(400, 40003, 2048, torch.float32, False, id="tall_ws_f32"),
-        pytest.param(400, 40003, 2048, torch.bfloat16, False, id="tall_ws_bf16"),
+        pytest.param(512, 65543, 2048, torch.bfloat16, False, id="tall_ws_bf16"),
     ],
 )
 def test_selfsampling_topk_varlen_adversarial_distributions(
@@ -5606,9 +5611,28 @@ def test_selfsampling_topk_varlen_adversarial_distributions(
         ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=deterministic)
         launches.append(out)
     torch.cuda.synchronize()
+    if not deterministic and _routes_as_picked():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        if ss_host._tallws_gate(
+            rows,
+            n_valid,
+            top_k,
+            props.multi_processor_count,
+            props.major * 10 + props.minor,
+            dtype,
+            False,
+        ):
+            if dtype is torch.float32:
+                key = _varlen_cache_key(rows, npad, top_k, n_valid, 1, 1)
+                family = str(ss_host._varlen_cache_for(dtype)[key][0])
+            else:
+                family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
+            assert family == "tallws", f"expected tallws routing, got {family}"
     if deterministic:
         assert torch.equal(launches[0], launches[1]), "deterministic replay mismatch"
-    check_rows = list(range(rows)) if rows <= 32 else [0, 1, 7, rows // 2, rows - 2, rows - 1]
+    check_rows = (
+        list(range(rows)) if rows <= 32 else list(range(8)) + [rows // 2, rows - 2, rows - 1]
+    )
     _check_adversarial_exact(
         logits[check_rows],
         launches[0][check_rows],
@@ -5724,3 +5748,151 @@ def test_selfsampling_topk_adversarial_cuda_graph_replay(
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(out, first), f"CUDA graph deterministic replay mismatch on {pat}"
+
+
+def test_selfsampling_topk_deterministic_signed_zero_par_tie() -> None:
+    """Deterministic parallel tie scans rank +0.0 strictly above -0.0 in prefill and varlen."""
+    # Exact 65,537-element window in a padded row: +0.0 sits at scalar tail index 65536.
+    top_k = 1024
+    pad_cols = 65600
+    tail_logits = torch.full((4, pad_cols), -0.0, dtype=torch.float32, device=_DEV)
+    tail_logits[:, 65536] = 0.0
+    tail_logits[:, 65537:] = 3.3e38
+    tail_ks = torch.zeros(4, dtype=torch.int32, device=_DEV)
+    tail_ke = torch.full((4,), 65537, dtype=torch.int32, device=_DEV)
+    tail_out = torch.full((4, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_prefill(tail_logits, tail_ks, tail_ke, tail_out, deterministic=True)
+    torch.cuda.synchronize()
+    want_tail = torch.cat(
+        [
+            torch.arange(top_k - 1, dtype=torch.int64, device=_DEV),
+            torch.tensor([65536], dtype=torch.int64, device=_DEV),
+        ]
+    )
+    for r in range(4):
+        assert torch.equal(torch.sort(tail_out[r].to(torch.int64)).values, want_tail), (
+            f"prefill scalar-tail signed-zero row {r}: expected 0..1022 and 65536"
+        )
+
+    rows, n_cols = 8, 65536
+    logits = torch.full((rows, n_cols), -0.0, dtype=torch.float32, device=_DEV)
+    ks = torch.tensor([(r * 137) % 1024 for r in range(rows)], dtype=torch.int32, device=_DEV)
+    ke = torch.tensor([n_cols - (r % 8) for r in range(rows)], dtype=torch.int32, device=_DEV)
+    for r in range(rows):
+        e = int(ke[r])
+        pos_cnt = 1 if r == 0 else (5 if r == 1 else (top_k // 2 if r < 5 else top_k - 3))
+        logits[r, e - pos_cnt : e] = 0.0
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    ss_host.run_prefill(logits, ks, ke, out, deterministic=True)
+    torch.cuda.synchronize()
+    for r in range(rows):
+        s, e = int(ks[r]), int(ke[r])
+        win = logits[r, s:e]
+        ref = torch.sort(-_order_keys(win), stable=True).indices[:top_k]
+        assert torch.equal(torch.sort(out[r].to(torch.int64)).values, torch.sort(ref).values), (
+            f"prefill row {r}: signed-zero deterministic mismatch"
+        )
+
+    for v_rows in (8, 64):
+        n_valid, v_k = 180231, 2048
+        npad = (n_valid + 63) // 64 * 64
+        row_lens = [n_valid - (r % 8) for r in range(v_rows)]
+        v_logits = torch.full((v_rows, npad), -0.0, dtype=torch.float32, device=_DEV)
+        for r, nr in enumerate(row_lens):
+            pos_cnt = 1 if r % 3 == 0 else (7 if r % 3 == 1 else v_k // 2)
+            v_logits[r, nr - pos_cnt : nr] = 0.0
+            v_logits[r, nr:] = 3.3e38
+        kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+        v_out = torch.full((v_rows, v_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(v_logits, kv_lens, v_out, max_seq_len=n_valid, deterministic=True)
+        torch.cuda.synchronize()
+        check_rows = list(range(min(v_rows, 8))) + [v_rows - 1]
+        _check_adversarial_exact(
+            v_logits[check_rows],
+            v_out[check_rows],
+            [row_lens[r] for r in check_rows],
+            deterministic=True,
+        )
+
+
+def test_selfsampling_topk_tie_barrier_stress() -> None:
+    """Exercise split T == SENT_LO tie-hint graph replay and tall-WS tie-fill barriers."""
+    assert ss_host._tallws_gate(512, 65543, 2048, 132, 90, torch.float32, False)
+    assert ss_host._tallws_gate(512, 65543, 2048, 132, 90, torch.bfloat16, False)
+
+    # Mixed-length split batch with length-9216 flat rows (SCPB=8192 < n <= 3*16384/4) under
+    # repeated CUDA graph replay exercises the late T == SENT_LO tie-hint promotion barrier.
+    for dtype, det in ((torch.float32, True), (torch.bfloat16, False)):
+        rows, n_env, top_k = 8, 180224, 2048
+        npad = (n_env + 63) // 64 * 64
+        row_lens = [9216 + r if r < 5 else n_env - (r % 4) for r in range(rows)]
+        logits = _fill_adversarial_logits(
+            rows, n_env, npad, dtype, "all_equal", seed=313, row_lens=row_lens
+        )
+        kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_env, deterministic=det)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_env, deterministic=det)
+
+        first_flat = None
+        for step in range(16):
+            pat = "all_equal" if step % 2 == 0 else "attention_sink"
+            fresh = _fill_adversarial_logits(
+                rows, n_env, npad, dtype, pat, seed=500 + step, row_lens=row_lens
+            )
+            logits.copy_(fresh)
+            out.fill_(-9)
+            graph.replay()
+            torch.cuda.synchronize()
+            _check_adversarial_exact(logits, out, row_lens, det)
+            if det and pat == "all_equal":
+                if first_flat is None:
+                    first_flat = out.clone()
+                else:
+                    assert torch.equal(out, first_flat), "split flat CUDA graph replay mismatch"
+
+    # Tall-WS FP32 and BF16 with 512 rows, K=2048, n=65543 (all 8 tail residues): plateau plus
+    # K-1 greater values near the end sets need_eq=1 and stresses consumer warp sync in fe_go.
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    rows, n_valid, top_k = 512, 65543, 2048
+    npad = (n_valid + 63) // 64 * 64
+    row_lens = [n_valid - (r % 8) for r in range(rows)]
+    kv_lens = torch.tensor(row_lens, dtype=torch.int32, device=_DEV)
+    check_rows = list(range(8)) + [rows // 2, rows - 2, rows - 1]
+    for dtype in (torch.float32, torch.bfloat16):
+        logits = torch.full((rows, npad), 0.0, dtype=dtype, device=_DEV)
+        hi_vals = torch.linspace(1.0, 2.0, top_k - 1, dtype=torch.float32, device=_DEV).to(dtype)
+        for r, nr in enumerate(row_lens):
+            logits[r, nr - (top_k - 1) : nr] = hi_vals
+            if nr < npad:
+                logits[r, nr:] = 3.3e38
+        out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+        for _ in range(4):
+            out.fill_(-7)
+            ss_host.run_varlen(logits, kv_lens, out, max_seq_len=n_valid, deterministic=False)
+        torch.cuda.synchronize()
+        if _routes_as_picked() and ss_host._tallws_gate(
+            rows,
+            n_valid,
+            top_k,
+            props.multi_processor_count,
+            props.major * 10 + props.minor,
+            dtype,
+            False,
+        ):
+            if dtype is torch.float32:
+                key = _varlen_cache_key(rows, npad, top_k, n_valid, 1, 1)
+                family = str(ss_host._varlen_cache_for(dtype)[key][0])
+            else:
+                family = _launcher_family(dtype, logits, top_k, n_valid, 1, 1)
+            assert family == "tallws", f"expected tallws routing, got {family}"
+        _check_adversarial_exact(
+            logits[check_rows],
+            out[check_rows],
+            [row_lens[r] for r in check_rows],
+            deterministic=False,
+        )

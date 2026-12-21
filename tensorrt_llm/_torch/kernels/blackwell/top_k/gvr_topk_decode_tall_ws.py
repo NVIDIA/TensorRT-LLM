@@ -1901,12 +1901,13 @@ class GvrTallWsKernel(GvrMainKernel):
                                 out_row[wt_c] = s_ti[wt_c]
                                 wt_c = wt_c + Int32(BLK)
                             need_eq = k - total_gt
+                            fe_have = Int32(0)
                             fe_base = Int32(0)
                             fe_go = Int32(1)
                             if cutlass.const_expr(self.dtype == cutlass.Float32):
                                 fe_fr = cute.make_rmem_tensor((4,), cutlass.Float32)
                                 while fe_go != Int32(0):
-                                    if s_scal[1] >= need_eq:
+                                    if fe_have >= need_eq:
                                         fe_go = Int32(0)
                                     elif fe_base >= n:
                                         fe_go = Int32(0)
@@ -1948,11 +1949,13 @@ class GvrTallWsKernel(GvrMainKernel):
                                                     fe_pos = fe_pos + Int32(1)
                                         fe_base = fe_base + Int32(BLK * 4)
                                         _bar_cons()
+                                        fe_have = s_scal[1]
+                                        _bar_cons()
                             else:
                                 fe_fa = cute.make_rmem_tensor((4,), cutlass.Float32)
                                 fe_fb = cute.make_rmem_tensor((4,), cutlass.Float32)
                                 while fe_go != Int32(0):
-                                    if s_scal[1] >= need_eq:
+                                    if fe_have >= need_eq:
                                         fe_go = Int32(0)
                                     elif fe_base >= n:
                                         fe_go = Int32(0)
@@ -2007,7 +2010,9 @@ class GvrTallWsKernel(GvrMainKernel):
                                                     fe_pos = fe_pos + Int32(1)
                                         fe_base = fe_base + Int32(BLK * 8)
                                         _bar_cons()
-                            if s_scal[1] >= need_eq:
+                                        fe_have = s_scal[1]
+                                        _bar_cons()
+                            if fe_have >= need_eq:
                                 ws_tie_done = Int32(1)
                         _bar_cons()
                 if ws_tie_done == Int32(0):

@@ -6334,20 +6334,21 @@ class GvrMainKernel:
         running = cutlass.Int32(1)
         if cutlass.const_expr(self.tie_fix):
             if n > cutlass.Int32(SCPB):
+                if T == cutlass.Float32(C.SENT_LO):
+                    if SMP > cutlass.Int32(0):
+                        if sok == cutlass.Int32(0):
+                            if tidx == cutlass.Int32(0):
+                                if s_res[6] == cutlass.Int32(0):
+                                    s_res[6] = cutlass.Int32(1)
+                                    s_res[7] = cutlass.Int32(C.fkey(SMIN))
+                            cute.arch.barrier()
                 if s_res[6] != cutlass.Int32(0):
                     running = cutlass.Int32(0)
                 elif T == cutlass.Float32(C.SENT_LO):
                     running = cutlass.Int32(0)
-                    if SMP > cutlass.Int32(0):
-                        if sok == cutlass.Int32(0):
-                            if tidx == cutlass.Int32(0):
-                                s_res[6] = cutlass.Int32(1)
-                                s_res[7] = cutlass.Int32(C.fkey(SMIN))
-                            cute.arch.barrier()
                     if cutlass.const_expr(self.split):
-                        if s_res[6] == cutlass.Int32(0):
-                            if part != cutlass.Int32(0):
-                                alive = cutlass.Int32(0)
+                        if part != cutlass.Int32(0):
+                            alive = cutlass.Int32(0)
                 elif cutlass.const_expr(self.shd):
                     if refined == cutlass.Int32(0):
                         if w_ok != cutlass.Int32(0):
@@ -9343,7 +9344,7 @@ class GvrMainKernel:
                     tie_done = cutlass.Int32(0)
                     if cutlass.const_expr(self.tie_fix):
                         if s_res[6] != cutlass.Int32(0):
-                            tie_val = C.invkey(cutlass.Uint32(s_res[7]))
+                            tie_key = cutlass.Uint32(s_res[7])
                             pt_lead = cutlass.Int32(0)
                             if cutlass.const_expr(self.prefill):
                                 pt_lead = s_lead[0]
@@ -9370,7 +9371,7 @@ class GvrMainKernel:
                                     if pt_vc < c1:
                                         C.ld_g_f32x4(atom128, x_addr, pt_vc, pt_fr)
                                         for q_ in cutlass.range_constexpr(4):
-                                            if pt_fr[q_] > tie_val:
+                                            if C.fkey(pt_fr[q_]) > tie_key:
                                                 if cutlass.const_expr(self.prefill):
                                                     if pt_e0 + cutlass.Int32(q_) >= pt_lead:
                                                         pt_mask = pt_mask | (
@@ -9418,7 +9419,7 @@ class GvrMainKernel:
                                             self.dtype, atom128, x_addr, pt_vc, pt_fa, pt_fb
                                         )
                                         for q_ in cutlass.range_constexpr(4):
-                                            if pt_fa[q_] > tie_val:
+                                            if C.fkey(pt_fa[q_]) > tie_key:
                                                 if cutlass.const_expr(self.prefill):
                                                     if pt_e0 + cutlass.Int32(q_) >= pt_lead:
                                                         pt_mask = pt_mask | (
@@ -9431,7 +9432,7 @@ class GvrMainKernel:
                                                     )
                                                     pt_cnt = pt_cnt + cutlass.Int32(1)
                                         for q_ in cutlass.range_constexpr(4):
-                                            if pt_fb[q_] > tie_val:
+                                            if C.fkey(pt_fb[q_]) > tie_key:
                                                 if cutlass.const_expr(self.prefill):
                                                     if pt_e0 + cutlass.Int32(q_ + 4) >= pt_lead:
                                                         pt_mask = pt_mask | (
@@ -9477,7 +9478,7 @@ class GvrMainKernel:
                                             pt_tv = C.ldg_f32(x_addr, tail0 + tidx)
                                         else:
                                             pt_tv = ldg_16(self.dtype, x_addr, tail0 + tidx)
-                                        if pt_tv > tie_val:
+                                        if C.fkey(pt_tv) > tie_key:
                                             pt_tp = C.atomic_add_cta(
                                                 s_scal.iterator + 0, cutlass.Int32(1)
                                             )
@@ -9582,7 +9583,7 @@ class GvrMainKernel:
                                                         fe_fr,
                                                     )
                                                     for q_ in cutlass.range_constexpr(4):
-                                                        if fe_fr[q_] == tie_val:
+                                                        if C.fkey(fe_fr[q_]) == tie_key:
                                                             if cutlass.const_expr(self.prefill):
                                                                 if (
                                                                     fe_e0 + cutlass.Int32(q_)
@@ -9606,11 +9607,14 @@ class GvrMainKernel:
                                                         if fe_e0 + cutlass.Int32(q_) < n:
                                                             if fe_e0 + cutlass.Int32(q_) >= pt_lead:
                                                                 if (
-                                                                    C.ldg_f32(
-                                                                        x_addr,
-                                                                        fe_e0 + cutlass.Int32(q_),
+                                                                    C.fkey(
+                                                                        C.ldg_f32(
+                                                                            x_addr,
+                                                                            fe_e0
+                                                                            + cutlass.Int32(q_),
+                                                                        )
                                                                     )
-                                                                    == tie_val
+                                                                    == tie_key
                                                                 ):
                                                                     fe_mask = fe_mask | (
                                                                         cutlass.Int32(1)
@@ -9681,7 +9685,7 @@ class GvrMainKernel:
                                                         fe_fb,
                                                     )
                                                     for q_ in cutlass.range_constexpr(4):
-                                                        if fe_fa[q_] == tie_val:
+                                                        if C.fkey(fe_fa[q_]) == tie_key:
                                                             if cutlass.const_expr(self.prefill):
                                                                 if (
                                                                     fe_e0 + cutlass.Int32(q_)
@@ -9701,7 +9705,7 @@ class GvrMainKernel:
                                                                 )
                                                                 fe_cnt = fe_cnt + cutlass.Int32(1)
                                                     for q_ in cutlass.range_constexpr(4):
-                                                        if fe_fb[q_] == tie_val:
+                                                        if C.fkey(fe_fb[q_]) == tie_key:
                                                             if cutlass.const_expr(self.prefill):
                                                                 if (
                                                                     fe_e0 + cutlass.Int32(q_ + 4)
@@ -9725,12 +9729,15 @@ class GvrMainKernel:
                                                         if fe_e0 + cutlass.Int32(q_) < n:
                                                             if fe_e0 + cutlass.Int32(q_) >= pt_lead:
                                                                 if (
-                                                                    ldg_16(
-                                                                        self.dtype,
-                                                                        x_addr,
-                                                                        fe_e0 + cutlass.Int32(q_),
+                                                                    C.fkey(
+                                                                        ldg_16(
+                                                                            self.dtype,
+                                                                            x_addr,
+                                                                            fe_e0
+                                                                            + cutlass.Int32(q_),
+                                                                        )
                                                                     )
-                                                                    == tie_val
+                                                                    == tie_key
                                                                 ):
                                                                     fe_mask = fe_mask | (
                                                                         cutlass.Int32(1)
