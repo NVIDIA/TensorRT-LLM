@@ -1304,6 +1304,25 @@ def test_disagg_prealloc_reclaims_across_multi_receiver_lazy_floor_and_resume_th
     mgr6._flush_deferred_state(6, kv6)
     assert kv6.capacity == 62 * tpb and pool6["used"] == 62 and shrunk_ids == [6]
 
+    # suspend_request skips kv_cache.capacity/history_length reads when a request has no deferred
+    # state (matching minimal slot-only cache doubles such as _SlotCache in KDA replay tests).
+    class _MinimalSlotCache:
+        def __init__(self) -> None:
+            self.is_active = True
+
+        def suspend(self) -> None:
+            self.is_active = False
+
+    slot_mgr = object.__new__(KVCacheManagerV2)
+    slot_mgr.kv_cache_map = {7: _MinimalSlotCache()}
+    slot_mgr.suspend_request(types.SimpleNamespace(py_request_id=7))
+    assert not slot_mgr.kv_cache_map[7].is_active
+
+    mgr6._disagg_prealloc_credit[99] = tpb
+    mgr6.kv_cache_map[8] = _MinimalSlotCache()
+    mgr6.suspend_request(types.SimpleNamespace(py_request_id=8))
+    assert not mgr6.kv_cache_map[8].is_active and mgr6._disagg_prealloc_credit[99] == tpb
+
     class _CustomPrepareCacheSubManager(KVCacheManagerV2):
         def _prepare_disagg_gen_init_cache(self, req):
             return super()._prepare_disagg_gen_init_cache(req)

@@ -8476,6 +8476,16 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disagg_prealloc_inflight_used.pop(request_id, None)
 
     def _flush_deferred_state(self, request_id: int, kv_cache: Optional[_KVCache]) -> None:
+        if (
+            not self._logical_cap
+            and not self._cpp_cap
+            and not self._deferred_hist_len
+            and not self._next_swa_sync_hist
+            and not self._disagg_prealloc_credit
+            and not self._disagg_prealloc_inflight_used
+            and not self._prealloc_floor_cpp
+        ):
+            return
         lcap = self._logical_cap.pop(request_id, None)
         ccap = self._cpp_cap.pop(request_id, None)
         self._prealloc_floor_cpp.pop(request_id, None)
@@ -8483,6 +8493,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._next_swa_sync_hist.pop(request_id, None)
         credit = self._disagg_prealloc_credit.pop(request_id, 0)
         self._disagg_prealloc_inflight_used.pop(request_id, None)
+        if (lcap is None or lcap == ccap) and hist is None and credit <= 0:
+            return
         if kv_cache is not None and kv_cache.is_active:
             pre_cap = kv_cache.capacity
             min_cap = hist if hist is not None else kv_cache.history_length
