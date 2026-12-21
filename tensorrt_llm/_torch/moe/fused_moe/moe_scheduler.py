@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 
@@ -130,6 +131,11 @@ def _record_backend_slots(moe: "ConfigurableMoE", expert_ids: torch.Tensor) -> t
     return expert_ids if recorded is slots else moe.backend.experts_of_slots(recorded)
 
 
+def _routes_recorded() -> bool:
+    """Whether ``_record_routes`` reads or replaces the slots (expert statistics, the calibrator)."""
+    return ExpertStatistic.get() is not None or get_calibrator().mode.name != "NONE"
+
+
 def _wait_input_ready(event: Optional[torch.cuda.Event]) -> None:
     """Join a pending ``input_ready_event`` before the first read of ``x``.
 
@@ -212,24 +218,132 @@ class MoEScheduler(ABC):
     def __init__(self, moe: "ConfigurableMoE") -> None:
         self.moe = moe
 
+    def _route_quant_eligible(
+        self, routing_aux: Optional[torch.Tensor], *, staged_routes: bool = False
+    ) -> bool:
+        moe = self.moe
+        return (
+            routing_aux is None
+            and not moe.apply_router_weight_on_input
+            and not moe._using_dynamic_load_balancer()
+            and bool(getattr(moe.layer_load_balancer, "stages_routes", False)) == staged_routes
+            and moe.backend.fused_route_quant_enabled
+        )
+
+    def _partials_route(
+        self, routing_aux: Optional[torch.Tensor]
+    ) -> Optional[Callable[[RouterLogitPartials], Tuple[torch.Tensor, torch.Tensor]]]:
+        """A route-only consumer leaves adaptive mapping, quantization and statistics deferred."""
+        if (
+            self._route_quant_eligible(routing_aux, staged_routes=True)
+            and not self.moe._load_balancer_uses_replica_plan()
+        ):
+            if self.moe.backend.takes_router_logit_partials():
+                route = getattr(self.moe.backend, "route_from_logit_partials", None)
+                return route if callable(route) else None
+        return None
+
+    def _route_only(
+        self,
+        router_logits: Union[torch.Tensor, RouterLogitPartials],
+        routing_aux: Optional[torch.Tensor],
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """The routes of the backend's route-only launch, or None to route with ``routing_method.apply``.
+
+        Partial logits have no other consumer. Whole logits (the small-batch router GEMM's) take the
+        same launch wherever partials would, as the FP32 rows ``apply`` reads: it returns ``apply``'s
+        experts and weights bit for bit, in place of the separate ``gate_forward`` kernel.
+        """
+        route = self._partials_route(routing_aux)
+        if isinstance(router_logits, RouterLogitPartials):
+            if route is None:
+                raise RuntimeError(
+                    "router logit partials reached a routing path that does not sum them"
+                )
+            return route(router_logits)
+        if route is None:
+            return None
+        return route(router_logits.to(torch.float32).contiguous())
+
+    def _router_route(self, x, routing_aux, route_counters, first: bool) -> Optional[tuple]:
+        """An adaptive balancer's route for a backend whose dispatch router maps and counts the
+        routes (``routes_adaptive_in_router``), so the routing keeps the model's own one-launch
+        route and quantization; or None where the separate launches are needed (a routing aux, a
+        router weight on the input, a dynamic balancer or replica plan, a quantized input, warmup
+        counters, a slot recorder, or a launch bucket the router does not take)."""
+        moe = self.moe
+        balancer = moe.layer_load_balancer
+        router_route = getattr(balancer, "router_route", None)
+        takes = getattr(moe.backend, "routes_adaptive_in_router", None)
+        if (
+            router_route is None
+            or takes is None
+            or routing_aux is not None
+            or moe.apply_router_weight_on_input
+            or moe._using_dynamic_load_balancer()
+            or moe._load_balancer_uses_replica_plan()
+            or not moe.backend.fused_route_quant_enabled
+            or isinstance(x, Fp4QuantizedTensor)
+            or route_counters is not None
+            or _routes_recorded()
+            or not takes(x.shape[0])
+        ):
+            return None
+        if getattr(balancer, "records_routed_rows", False):
+            # The forward passes the routed ids to record_routed_rows (FusedCommMoEScheduler), so a
+            # batch with context requests keeps this launch and the decode steps' kernel.
+            return router_route(first, records_rows=True)
+        return router_route(first)
+
+    def _staged_router_route(self, x, routing_aux, route_counters, first: bool) -> Optional[tuple]:
+        """An adaptive balancer's route for a launch whose routes came from a separate routing
+        launch, where the launch bucket's dispatch router maps and counts the staged expert ids
+        (``routes_adaptive_in_router_staged``) and the route op is skipped; or None, and the route
+        op stages the slots. Same guards as :meth:`_router_route` except the fused route+quant."""
+        moe = self.moe
+        balancer = moe.layer_load_balancer
+        router_route = getattr(balancer, "router_route", None)
+        takes = getattr(moe.backend, "routes_adaptive_in_router_staged", None)
+        if (
+            router_route is None
+            or takes is None
+            or routing_aux is not None
+            or moe.apply_router_weight_on_input
+            or moe._using_dynamic_load_balancer()
+            or moe._load_balancer_uses_replica_plan()
+            or isinstance(x, Fp4QuantizedTensor)
+            or route_counters is not None
+            or _routes_recorded()
+            or not takes(x.shape[0])
+        ):
+            return None
+        if getattr(balancer, "records_routed_rows", False):
+            # The forward passes the routed ids to record_routed_rows, as after a fused route.
+            return router_route(first, records_rows=True)
+        return router_route(first)
+
     def _try_fused_route_quant(
         self,
         x: Union[torch.Tensor, Fp4QuantizedTensor],
         router_logits: torch.Tensor,
         routing_aux: Optional[torch.Tensor],
         route_counters=None,
+        first: bool = True,
+        adaptive: bool = False,
     ) -> Optional[MoEFusedRouteQuant]:
         """The backend's one-launch routing and input quantization (only the routing for an input
         that arrives quantized), unless a routing aux, a router weight on the input, a dynamic
         balancer or a cleared ``fused_route_quant_enabled`` needs the separate launches. A backend
-        that ``counts_routes`` also adds the picks to the warmup placement's ``route_counters``."""
+        that ``counts_routes`` also adds the picks to the warmup placement's ``route_counters``.
+        With ``adaptive`` (a caller that handles ``routes_mapped``), an adaptive balancer's layer
+        keeps the same launch where the backend's dispatch router maps and counts its routes."""
         moe = self.moe
-        if (
-            routing_aux is not None
-            or moe.apply_router_weight_on_input
-            or moe._using_dynamic_load_balancer()
-            or not moe.backend.fused_route_quant_enabled
-        ):
+        router_route = (
+            self._router_route(x, routing_aux, route_counters, first) if adaptive else None
+        )
+        if router_route is not None:
+            return moe.backend.try_fused_route_quant(x, router_logits, adaptive_route=router_route)
+        if not self._route_quant_eligible(routing_aux):
             return None
         if isinstance(x, Fp4QuantizedTensor):
             if route_counters is not None:
@@ -264,6 +378,7 @@ class MoEScheduler(ABC):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows to route to no expert, where
         ``routes_padding_nowhere`` holds; elsewhere they route like the others."""
@@ -279,7 +394,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
     Steps:
 
-    1. Fill ``all_rank_num_tokens`` with local token count when missing.
+    1. Require complete DP token counts for cross-rank communication; otherwise
+       fill missing counts with the local token count.
     2. Apply DP padding metadata when requested.
     3. Compute ``num_chunks`` via ``moe.calculate_num_chunks``.
     4. Validate / fallback comm strategy via
@@ -323,15 +439,26 @@ class ExternalCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """``input_ready_event``: ``x`` is written on another stream. The join
         is deferred to the first kernel that reads ``x`` so routing overlaps it.
         ``prerouted``: the routing of ``x`` (single chunk, no communication).
         ``lamport_fc2_out``: see ``MoERunContext`` (single chunk).
+        ``dispatch_start_event``: recorded right before ``comm.dispatch`` on the
+        single-chunk path (after routing without ``comm``); the chunked path
+        records it at entry.
         """
         moe = self.moe
 
         # ========== Step 1: Handle padding ==========
+        if moe.use_dp and moe.comm is not None and moe.mapping.dp_size > 1:
+            count = 0 if all_rank_num_tokens is None else len(all_rank_num_tokens)
+            if count != moe.mapping.dp_size:
+                raise ValueError(
+                    "all_rank_num_tokens must contain one count per DP rank for MoE communication; "
+                    f"expected {moe.mapping.dp_size}, got {count}"
+                )
         if all_rank_num_tokens is None:
             all_rank_num_tokens = [x.shape[0]]
 
@@ -409,9 +536,12 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 unrouted_rows=unrouted_rows,
                 prerouted=prerouted,
                 lamport_fc2_out=lamport_fc2_out,
+                dispatch_start_event=dispatch_start_event,
             )
         else:
             input_ready_event = _wait_input_ready(input_ready_event)
+            if dispatch_start_event is not None:
+                dispatch_start_event.record()
             outputs = self._forward_multiple_chunks(
                 x,
                 router_logits,
@@ -524,9 +654,9 @@ class ExternalCommMoEScheduler(MoEScheduler):
         # Mirror ``_prepare_workspace_deepgemm``: DeepEPLowLatency dispatches
         # expert-major outputs sized ``num_slots * max_tokens_per_rank`` per
         # rank (one shard per slot), while other comms produce
-        # ``num_dp_ranks * max_tokens_per_rank``. Using the wrong formula
-        # under-allocates the workspace for DeepEPLowLatency multi-chunk
-        # runs and is caught by ``DeepGemmFusedMoE.run_moe``.
+        # ``num_dp_ranks * max_tokens_per_rank``. The workspace must cover
+        # every valid row for each local expert; the FP8 block-scale core
+        # bounds its views by the workspace size.
         if moe.use_dp and all_rank_num_tokens_list[0] is not None:
             max_tokens = max(all_rank_num_tokens_list[0])
             if isinstance(moe.comm, DeepEPLowLatency):
@@ -566,6 +696,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         moe = self.moe
         is_first_call = moe.repeat_idx == 0
@@ -591,6 +722,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             unrouted_rows=unrouted_rows,
             prerouted=prerouted,
             lamport_fc2_out=lamport_fc2_out,
+            dispatch_start_event=dispatch_start_event,
         )
 
     def _forward_chunk_impl(
@@ -613,6 +745,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """Unified per-chunk execution flow for all external-comm backends.
 
@@ -657,6 +790,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             or routing_aux is not None
         )
         supports_post_quant = moe.comm is None or moe.comm.supports_post_quant_dispatch()
+        x_sf = None
         used_fused_route_quant = False
         fused_result = None
         sort_tables = None
@@ -840,8 +974,6 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
         # ========== Step 4: Communication prepare phase (NVLINK two-sided only) ==========
         local_statistic_tensor_for_dispatch = None
-        eplb_dispatch_kwargs = {}
-        should_update_eplb_after_dispatch = False
         if self._is_using_nvlink_two_sided():
             local_statistic_tensor = None
             if is_last_call:
@@ -861,19 +993,20 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 local_statistic_tensor_for_dispatch = (
                     moe._load_balancer_get_local_statistic_tensor()
                 )
-            if local_statistic_tensor_for_dispatch is not None:
-                eplb_dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
-                should_update_eplb_after_dispatch = True
 
         # ========== Step 5: Quantization + dispatch (pre/post-quant adaptive ordering) ==========
         input_ready_event = _wait_input_ready(input_ready_event)
         use_deep_ep_direct_metadata = False
+        if dispatch_start_event is not None and moe.comm is None:
+            dispatch_start_event.record()
         if moe.comm is not None:
             # Debug: optional dummy AllReduce to break load-balancing artifacts
             if moe.enable_dummy_allreduce:
                 moe.dummy_allreduce()
 
-            dispatch_kwargs = dict(eplb_dispatch_kwargs)
+            dispatch_kwargs = {}
+            if local_statistic_tensor_for_dispatch is not None:
+                dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
             # Only DeepEP.dispatch reads this; every other strategy absorbs it
             # through **kwargs, so the request does not need a comm-side test.
             if moe.backend.input_requirement.requires_sanitized_expert_ids:
@@ -896,6 +1029,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 if hasattr(moe, "quant_scales") and moe.quant_scales is not None:
                     if hasattr(moe.quant_scales, "pre_quant_scale_1"):
                         dispatch_kwargs["pre_quant_scale"] = moe.quant_scales.pre_quant_scale_1
+                if dispatch_start_event is not None:
+                    dispatch_start_event.record()
                 x, x_sf, token_selected_slots, token_final_scales = moe.comm.dispatch(
                     hidden_states=x,
                     hidden_states_sf=x_sf,
@@ -905,11 +1040,13 @@ class ExternalCommMoEScheduler(MoEScheduler):
                     use_dp_padding=use_dp_padding,
                     **dispatch_kwargs,
                 )
-                if should_update_eplb_after_dispatch:
+                if local_statistic_tensor_for_dispatch is not None:
                     gathered_stats = moe.comm.get_eplb_gathered_statistics()
                     moe._load_balancer_update_statistic_with_gathered_statistic(gathered_stats)
             else:
                 # Dispatch -> Quantize
+                if dispatch_start_event is not None:
+                    dispatch_start_event.record()
                 x, x_sf, token_selected_slots, token_final_scales = moe.comm.dispatch(
                     hidden_states=x,
                     hidden_states_sf=None,  # not quantized yet
@@ -1111,6 +1248,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         moe = self.moe
 
         # ========== Chunk preparation ==========
+        all_rank_chunk_size_list = None
         if moe.use_dp:
             # DP: need all ranks' token counts for reducescatter
             all_rank_chunk_size_list = [
@@ -1486,18 +1624,14 @@ class FusedCommMoEScheduler(MoEScheduler):
     """
 
     def routes_from_logit_partials(self, routing_aux: Optional[torch.Tensor]) -> bool:
-        """The fused launch routes this forward whenever ``_try_fused_route_quant`` admits it: no
-        routing aux, router weight on the input, dynamic balancer or per-layer dynamic replica
-        plan, and a backend that fuses."""
+        """Accept partials only for a matching fused or adaptive route-only consumer; routing aux,
+        input weighting, host migration and replica plans need full logits."""
         moe = self.moe
+        if moe._load_balancer_uses_replica_plan():
+            return False
         return (
-            routing_aux is None
-            and not moe.apply_router_weight_on_input
-            and not moe._using_dynamic_load_balancer()
-            and not moe._load_balancer_uses_replica_plan()
-            and moe.backend.fused_route_quant_enabled
-            and moe.backend.takes_router_logit_partials()
-        )
+            self._route_quant_eligible(routing_aux) and moe.backend.takes_router_logit_partials()
+        ) or self._partials_route(routing_aux) is not None
 
     def forward(
         self,
@@ -1516,6 +1650,7 @@ class FusedCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """Sequential multi-chunk path for MegaMoE-style backends.
 
@@ -1532,6 +1667,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         if lamport_fc2_out is not None:
             raise ValueError("fused-comm MoE backends finalize in-kernel")
         _wait_input_ready(input_ready_event)
+        if dispatch_start_event is not None:
+            dispatch_start_event.record()
 
         # Fused-comm (MegaMoE) backends cannot carry LoRA adapters; routed-expert
         # MoE LoRA is supported only on the CUTLASS backend. Reject rather than
@@ -1897,28 +2034,33 @@ class FusedCommMoEScheduler(MoEScheduler):
         # remaps the routes after routing, so its layers route separately unless
         # the backend's fused launch hands the planner the expert IDs.
         fuses_route_quant = not uses_replica_plan or moe.backend.replica_plan_fuses_route_quant
+        # Read once, where the head reads it (only a chunk that routes in a fused launch).
+        route_counters = (
+            moe._warmup_placement_route_counters(row_offset)
+            if num_tokens > 0 and fuses_route_quant
+            else None
+        )
         fused_result = (
             self._try_fused_route_quant(
                 x_chunk_real,
                 router_logits_chunk_real,
                 routing_aux,
-                moe._warmup_placement_route_counters(row_offset),
+                route_counters,
+                first=is_first_call,
+                adaptive=True,
             )
             if num_tokens > 0 and fuses_route_quant
             else None
         )
-        if (
-            num_tokens > 0
-            and fused_result is None
-            and isinstance(router_logits_chunk_real, RouterLogitPartials)
-        ):
-            raise RuntimeError(
-                "router logit partials reached a routing path that does not sum them"
-            )
+        partial_routes = None
+        if num_tokens > 0 and fused_result is None:
+            partial_routes = self._route_only(router_logits_chunk_real, routing_aux)
         if num_tokens > 0:
             if fused_result is not None:
                 token_selected_experts = fused_result.token_selected_experts
                 token_final_scales = fused_result.token_final_scales
+            elif partial_routes is not None:
+                token_selected_experts, token_final_scales = partial_routes
             elif routing_aux is None:
                 token_selected_experts, token_final_scales = moe.routing_method.apply(
                     router_logits_chunk_real, input_ids_chunk_real
@@ -1952,6 +2094,20 @@ class FusedCommMoEScheduler(MoEScheduler):
                 device=device,
             )
 
+        # An adaptive layer whose routes a separate launch produced keeps the expert ids where the
+        # launch bucket's dispatch router maps and counts them, as a fused route+quant would leave
+        # them; a bucket without the adaptive route keeps the balancer's route op below.
+        staged_router_route = None
+        if (
+            num_tokens > 0
+            and fused_result is None
+            and not uses_replica_plan
+            and getattr(moe.layer_load_balancer, "router_route", None) is not None
+        ):
+            staged_router_route = self._staged_router_route(
+                x_chunk_real, routing_aux, route_counters, is_first_call
+            )
+
         # ----- EPLB: update stats + remap expert ids -> slot ids -----
         # Per-layer dynamic EPLB plans from the routes that the layer-wise
         # calibrator records or replays, so they are recorded before the route,
@@ -1960,6 +2116,7 @@ class FusedCommMoEScheduler(MoEScheduler):
         # drives both arms.
         statistic_allreduce_pending = False
         fused_prepare = getattr(moe.backend, "supports_fused_prepare", lambda: False)()
+        deferred_route = None
         if uses_replica_plan:
             token_selected_experts = _record_routes(moe, token_selected_experts, moe.num_experts)
             token_selected_slots = moe._load_balancer_route(token_selected_experts, moe.use_dp)
@@ -1971,7 +2128,25 @@ class FusedCommMoEScheduler(MoEScheduler):
                         token_selected_experts, router_logits_chunk_real, row_offset
                     )
             maps_expert_slots = getattr(moe.backend, "maps_expert_slots", False)
-            if moe.layer_load_balancer and not maps_expert_slots:
+            if fused_result is not None and fused_result.routes_mapped:
+                # The dispatch router maps the bucket's expert ids to slots and counts them; in a
+                # batch with context requests the balancer counts the generation rows apart.
+                moe._load_balancer_done_wait_gpu_stage(is_first_call)
+                record_routed_rows = getattr(moe.layer_load_balancer, "record_routed_rows", None)
+                if record_routed_rows is not None:
+                    record_routed_rows(token_selected_experts)
+                token_selected_slots = token_selected_experts
+            elif staged_router_route is not None:
+                # run_moe stages the expert ids into the launch bucket, whose dispatch router maps
+                # and counts them: no statistics update, route op or slot recording here; in a
+                # batch with context requests the balancer counts the generation rows apart.
+                moe._load_balancer_done_wait_gpu_stage(is_first_call)
+                moe.backend.set_adaptive_route_launch(staged_router_route, num_tokens)
+                record_routed_rows = getattr(moe.layer_load_balancer, "record_routed_rows", None)
+                if record_routed_rows is not None:
+                    record_routed_rows(token_selected_experts)
+                token_selected_slots = token_selected_experts
+            elif moe.layer_load_balancer and not maps_expert_slots:
                 statistic_allreduce_pending = True
                 moe._load_balancer_done_wait_gpu_stage(is_first_call)
                 # ignore_allreduce=False: the fused kernel has no side channel
@@ -1985,8 +2160,30 @@ class FusedCommMoEScheduler(MoEScheduler):
                     is_last_call,
                     ignore_allreduce=False,
                 )
-                token_selected_slots = moe._load_balancer_route(token_selected_experts, moe.use_dp)
-                token_selected_slots = _record_routes(moe, token_selected_slots, moe.num_slots)
+                if (
+                    fused_prepare
+                    and fused_result is None
+                    and moe.layer_load_balancer.stages_routes
+                    and not _routes_recorded()
+                ):
+                    # run_moe launches the route with its input staging; nothing reads the slots before.
+                    deferred_route = functools.partial(
+                        moe._load_balancer_route,
+                        token_selected_experts,
+                        moe.use_dp,
+                        token_final_scales=token_final_scales,
+                    )
+                    token_selected_slots = token_selected_experts
+                else:
+                    # A recorder that may replace the slots (expert statistics, the layer-wise
+                    # calibrator) gets them outside the launch bucket: run_moe then stages the
+                    # slots it returns together with the gate weights.
+                    token_selected_slots = moe._load_balancer_route(
+                        token_selected_experts,
+                        moe.use_dp,
+                        token_final_scales=None if _routes_recorded() else token_final_scales,
+                    )
+                    token_selected_slots = _record_routes(moe, token_selected_slots, moe.num_slots)
             elif maps_expert_slots:
                 # A static placement the backend applies itself (into the launch bucket when the
                 # routing launch wrote it): it takes expert IDs, recorded as the slots they go to.
@@ -2043,6 +2240,7 @@ class FusedCommMoEScheduler(MoEScheduler):
                 output_dtype=output_dtype,
                 replica_plan=replica_plan,
                 before_launch=before_launch,
+                route=deferred_route,
             )
         )
 

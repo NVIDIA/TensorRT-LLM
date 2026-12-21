@@ -32,6 +32,7 @@ def test_dynamic_fp8(cell):
 @pytest.mark.parametrize("cell", quantize_e4m3_per_tensor.CELLS, ids=lambda cell: cell.why)
 def test_tuned_fp8(cell, tactic, monkeypatch):
     x = torch.arange(1, 193, device="cuda", dtype=torch.bfloat16).reshape(cell.spec["shape"])
+    te = None
     if tactic == "te":
         quantizer = fp8_quantize._te_quantizer()
         if quantizer is None:
@@ -44,7 +45,7 @@ def test_tuned_fp8(cell, tactic, monkeypatch):
         lambda op, runners, config, inputs: (runners[0], tactic),
     )
     actual, scale = quantize_e4m3_per_tensor(x)
-    if tactic == "te":
+    if te is not None:
         te.quantize.assert_called_once()
     reference_codes, reference_scale = quantize_e4m3_per_tensor.reference(x)
     torch.testing.assert_close(

@@ -18,18 +18,37 @@ Lives under a ``visual_gen/`` path so that VisualGen-only pull requests, whose
 CI keeps only test entries containing ``visual_gen/``, still run it.
 """
 
+import inspect
+
 import pytest
+from test_common.serve.app_factory import isolated_serve_env
 from test_common.serve.routes import (
     VISUAL_GEN_CONFIGS,
     compare,
+    effective_routes,
     format_failure,
     read_reference,
     snapshot_config,
 )
 
+from tensorrt_llm.serve.api.visual_gen.serving_images import ImageServing
+from tensorrt_llm.serve.api.visual_gen.serving_videos import VideoServing
+
 pytestmark = pytest.mark.cpu_only
 
 _DOC_ROUTES = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+_VISUAL_GEN_OPENAPI_HANDLERS = {
+    ("/v1/images/generations", "post"): ImageServing.openai_image_generation,
+    ("/v1/images/edits", "post"): ImageServing.openai_image_edit,
+    ("/v1/images/{image_id}/content", "get"): ImageServing.get_image_content,
+    ("/v1/videos", "post"): VideoServing.openai_video_generation_async,
+    ("/v1/videos/sync", "post"): VideoServing.openai_video_generation_sync,
+    ("/v1/videos/generations", "post"): VideoServing.openai_video_generation_sync,
+    ("/v1/videos", "get"): VideoServing.list_videos,
+    ("/v1/videos/{video_id}", "get"): VideoServing.get_video_metadata,
+    ("/v1/videos/{video_id}/content", "get"): VideoServing.get_video_content,
+    ("/v1/videos/{video_id}", "delete"): VideoServing.delete_video,
+}
 
 
 @pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
@@ -54,3 +73,54 @@ def test_visual_gen_routes_keep_msgpack_route_class(config, tmp_path):
                 f"{record}: every VisualGen API route must keep the msgpack route class, "
                 "like every other aggregated-server route."
             )
+
+
+@pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
+def test_visual_gen_openapi_descriptions_match_handlers(config, tmp_path):
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(config.build)
+        paths = server.app.openapi()["paths"]
+
+    observed = {
+        (path, method)
+        for path, operations in paths.items()
+        if path.startswith(("/v1/images", "/v1/videos"))
+        for method in operations
+    }
+    assert observed == set(_VISUAL_GEN_OPENAPI_HANDLERS)
+
+    for (path, method), handler in _VISUAL_GEN_OPENAPI_HANDLERS.items():
+        expected = inspect.cleandoc(handler.__doc__ or "")
+        assert expected, f"{handler.__qualname__} must define a docstring"
+        assert paths[path][method].get("description") == expected
+
+    assert paths["/v1/videos"]["post"]["description"].startswith(
+        "Asynchronous video generation endpoint"
+    )
+    assert paths["/v1/videos/sync"]["post"]["description"].startswith(
+        "Synchronous video generation endpoint"
+    )
+
+
+def test_session_route_is_local_to_the_streaming_app(tmp_path, monkeypatch):
+    from test_common.serve import fakes_visual_gen
+
+    from tensorrt_llm.visual_gen.streaming import StreamingVisualGen
+
+    class FakeStreamingVisualGen(fakes_visual_gen.FakeVisualGen, StreamingVisualGen):
+        pass
+
+    def session_routes():
+        with isolated_serve_env(tmp_path) as env:
+            app = env.build_openai_server(VISUAL_GEN_CONFIGS[0].build).app
+            return [
+                type(route).__name__
+                for path, route in effective_routes(app)
+                if path == "/v1/sessions"
+            ]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fakes_visual_gen, "FakeVisualGen", FakeStreamingVisualGen)
+        assert session_routes() == ["APIWebSocketRoute"]
+    # Building one streaming app must leave the default router unchanged.
+    assert session_routes() == []

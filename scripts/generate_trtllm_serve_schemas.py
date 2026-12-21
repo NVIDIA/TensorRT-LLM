@@ -140,11 +140,17 @@ def _dwdp_launch_rules() -> list[dict]:
     to runtime validation, so no rule requires a field.
     """
 
-    def when(dwdp: dict, **then: dict) -> dict:
+    def when(
+        dwdp: dict,
+        *,
+        if_props: dict[str, dict] | None = None,
+        if_required: tuple[str, ...] = (),
+        **then: dict,
+    ) -> dict:
         return {
             "if": {
-                "properties": {"dwdp_config": {"type": "object", **dwdp}},
-                "required": ["dwdp_config"],
+                "properties": {"dwdp_config": {"type": "object", **dwdp}, **(if_props or {})},
+                "required": ["dwdp_config", *if_required],
             },
             "then": {"properties": then},
         }
@@ -156,6 +162,15 @@ def _dwdp_launch_rules() -> list[dict]:
         }
 
     unset = {"type": "null"}
+    standalone_dwdp = dwdp_fields(("enable_experts",), enable_experts=False)
+    dspark_context_kv_only = {
+        "type": "object",
+        "properties": {
+            "decoding_type": {"const": "DSpark"},
+            "context_kv_only": {"const": True},
+        },
+        "required": ["decoding_type", "context_kv_only"],
+    }
     return [
         # Expert DWDP (enable_experts, True by default): a DWDP group of complete model replicas,
         # no CUDA graphs.
@@ -174,10 +189,10 @@ def _dwdp_launch_rules() -> list[dict]:
             prefill_cuda_graph_backend={"const": "disabled"},
             sleep_config=unset,
             lora_config=unset,
-            speculative_config=unset,
+            speculative_config=_nullable(dspark_context_kv_only),
             enable_locality_domains={"const": False},
             pipeline_parallel_size={"const": 1},
-            context_parallel_size={"const": 1},
+            context_parallel_size={"minimum": 1},
         ),
         # Attached to expert DWDP: tensor parallel size 1, the overlap scheduler off.
         when(
@@ -185,10 +200,42 @@ def _dwdp_launch_rules() -> list[dict]:
             tensor_parallel_size={"const": 1},
             disable_overlap_scheduler={"const": True},
         ),
-        # Standalone on an attention-DP instance.
+        # Standalone on a Ulysses context-parallel instance (context_parallel_size > 1).
         when(
-            dwdp_fields(("enable_experts",), enable_experts=False),
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"minimum": 2}},
+            if_required=("context_parallel_size",),
+            cp_config={
+                "type": "object",
+                "properties": {"cp_type": {"const": "ULYSSES"}},
+            },
+            enable_attention_dp={"const": False},
+            tensor_parallel_size={"const": 1},
+        ),
+        # Standalone with context_parallel_size explicitly 1: attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"const": 1}},
+            if_required=("context_parallel_size",),
             tensor_parallel_size={"minimum": 2},
+            enable_attention_dp={"const": True},
+        ),
+        # Standalone with attention DP enabled (including when context_parallel_size is omitted
+        # or inherited in a disaggregated worker): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"enable_attention_dp": {"const": True}},
+            if_required=("enable_attention_dp",),
+            context_parallel_size={"const": 1},
+            tensor_parallel_size={"minimum": 2},
+        ),
+        # Standalone with tensor_parallel_size > 1 (including when context_parallel_size is
+        # omitted or inherited): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"tensor_parallel_size": {"minimum": 2}},
+            if_required=("tensor_parallel_size",),
+            context_parallel_size={"const": 1},
             enable_attention_dp={"const": True},
         ),
     ]
@@ -295,6 +342,16 @@ def _cross_field_rules(definitions: dict) -> None:
                     }
                 },
             ),
+            # validate_mamba_snapshot_offsets(): KDA 2FP4 replay.
+            when(
+                _is_set_to("mamba_state_config", _is_set_to("kda_2fp4_replay", {"const": True})),
+                {
+                    "properties": {
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
+                        "enable_kv_pool_rebalance": {"not": {"const": True}},
+                    }
+                },
+            ),
         ]
     )
     # BlockReuseConfig.validate_drop_extended_turns_policy().
@@ -317,6 +374,13 @@ def _cross_field_rules(definitions: dict) -> None:
                     }
                 },
             ),
+        ]
+    )
+    # MooncakeStoreConfig._check_host_tier_chain().
+    chain = _is_set_to("host_tier_chain", {"const": True})
+    definitions["MooncakeStoreConfig"].setdefault("allOf", []).extend(
+        [
+            when(_is_set_to("exclusive_pool", {"const": True}), chain),
         ]
     )
     # StoreHostDonorConfig._check_lends_something() and _check_numa_nodes().
@@ -499,6 +563,7 @@ def _serve_schema() -> dict:
         _NVFP4_COLD_PAGE_OPTIONS,
         _TURBOQUANT_COLD_PAGE_OPTIONS,
         SERVE_CONFIG_ALIASES,
+        MoeAdaptiveLoadBalancerConfig,
         MoeLoadBalancerConfig,
         MoePerLayerDynamicLoadBalancerConfig,
         TorchLlmArgs,
@@ -520,17 +585,31 @@ def _serve_schema() -> dict:
     # Serving treats null as unset before constructing the non-optional telemetry model.
     properties["telemetry_config"] = _nullable(properties["telemetry_config"])
     # Keep accepted forms aligned with TorchLlmArgs.validate_load_balancer(): a mapping
-    # without mode is standard EPLB, so only the per-layer dynamic form requires it.
-    standard, per_layer_dynamic = (
+    # without mode is standard EPLB, so only the other forms require it.
+    standard, per_layer_dynamic, adaptive = (
         {"$ref": f"#/$defs/{model.__name__}"}
-        for model in (MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig)
+        for model in (
+            MoeLoadBalancerConfig,
+            MoePerLayerDynamicLoadBalancerConfig,
+            MoeAdaptiveLoadBalancerConfig,
+        )
     )
     inline_dynamic = {**per_layer_dynamic, "required": ["mode"]}
     schema["$defs"]["MoeConfig"]["properties"]["load_balancer"]["anyOf"] = [
         standard,
         inline_dynamic,
+        {**adaptive, "required": ["mode"]},
         {"type": ["string", "null"]},
     ]
+    # Mirror MoeConfig._check_adaptive_backend(): an inline adaptive balancer needs the backend that
+    # supports it, or AUTO (which selects it); a tactic is left to the runtime.
+    inline_adaptive = _required_property("mode", {"const": "adaptive"})
+    schema["$defs"]["MoeConfig"].update(
+        {
+            "if": _required_property("load_balancer", inline_adaptive),
+            "then": {"properties": {"backend": {"enum": ["AUTO", "MEGAMOE_CUTEDSL"]}}},
+        }
+    )
     # Mirror MoePerLayerDynamicLoadBalancerConfig.validate_planner_auxiliary_sms(), including
     # the defaults that an unset auxiliary_sms and helper_slot_mode resolve to with halo_r.
     schema["$defs"][MoePerLayerDynamicLoadBalancerConfig.__name__].update(
@@ -713,19 +792,32 @@ def _serve_schema() -> dict:
 
 
 def _router_schema(router_type: dict) -> dict:
-    """A disaggregated server block's ``router`` mapping, with pooled generation dispatch's startup rules.
+    """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
     Mirrors extract_disagg_cfg() (``max_queue_wait_s`` needs ``max_requests_per_server``), create_router()
     (pooling needs the ``load_balancing`` type, matched case-insensitively), PooledLoadBalancingRouter (no
     ``use_tokens``) and SeatPool (seats an integer >= 1, wait > 0). A null value is unset, as at runtime.
     """
-    pooled_type = "load_balancing"
-    any_case = "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in pooled_type)
+    pooled_type = _any_case("load_balancing")
+    conversation_type = _any_case("conversation")
     falsy = [False, None, 0, "", [], {}]
     return {
         "type": "object",
         "properties": {
             "type": router_type,
+            "args": False,
+            "active_kv_ttl_s": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+            },
+            "active_kv_inflight_weight": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0.5,
+                "description": "Weight of normalized in-flight requests in the active KV score.",
+            },
             "max_requests_per_server": {
                 "type": ["integer", "null"],
                 "minimum": 1,
@@ -742,6 +834,15 @@ def _router_schema(router_type: dict) -> dict:
         "additionalProperties": True,
         "allOf": [
             {
+                "if": {
+                    "anyOf": [
+                        {"required": ["active_kv_ttl_s"]},
+                        {"required": ["active_kv_inflight_weight"]},
+                    ]
+                },
+                "then": _is_set_to("type", {"type": "string", "pattern": f"^{conversation_type}$"}),
+            },
+            {
                 "if": _is_set_to("max_queue_wait_s", {"type": "number"}),
                 "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
             },
@@ -749,7 +850,7 @@ def _router_schema(router_type: dict) -> dict:
                 "if": _is_set_to("max_requests_per_server", {"type": "integer"}),
                 "then": {
                     "properties": {
-                        "type": {"type": "string", "pattern": f"^{any_case}$"},
+                        "type": {"type": "string", "pattern": f"^{pooled_type}$"},
                         "use_tokens": {"enum": falsy},
                     },
                     "required": ["type"],
@@ -929,6 +1030,32 @@ def generate_visual_gen_schema() -> dict:
                 }
             },
         }
+    )
+    # Mirror ParallelConfig's Ulysses mode validation for YAML editor feedback.
+    schema["$defs"]["ParallelConfig"].setdefault("allOf", []).extend(
+        [
+            {
+                "if": _is_set_to("ulysses_head_plan", {"type": "string"}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "async_ulysses": {"const": False},
+                    },
+                },
+            },
+            {
+                "if": _is_set_to("async_ulysses", {"const": True}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "ulysses_head_plan": {"type": "null"},
+                        "ring_size": {"const": 1},
+                    },
+                },
+            },
+        ]
     )
     return schema
 

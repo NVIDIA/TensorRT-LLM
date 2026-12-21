@@ -69,8 +69,21 @@ def without_feature_checks() -> Iterator[None]:
 
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    class RecurrentStateDtypePolicy(Protocol):
+        def __call__(
+            self,
+            pretrained_config: Any,
+            requested_dtype: torch.dtype | None,
+            stochastic_rounding: bool,
+        ) -> torch.dtype | None: ...
+
 
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
@@ -153,20 +166,61 @@ def recurrent_state_specs(*architectures: str):
     return register
 
 
-def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
-    """The recurrent state a family declares for a checkpoint without a built-in model.
-
-    Returns ``None`` when no family declares one for ``architectures[0]``.
-    """
+def _get_recurrent_state_spec_provider(pretrained_config):
     architectures = getattr(pretrained_config, "architectures", None)
     if not architectures:
         return None
     from . import models  # noqa: F401
 
-    declare = _RECURRENT_STATE_SPECS.get(architectures[0])
+    return _RECURRENT_STATE_SPECS.get(architectures[0])
+
+
+def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
+    """The recurrent state a family declares for a checkpoint without a built-in model.
+
+    Returns ``None`` when no family declares one for ``architectures[0]``.
+    """
+    declare = _get_recurrent_state_spec_provider(pretrained_config)
     if declare is None:
         return None
     return declare(pretrained_config, quant_config=quant_config)
+
+
+# @recurrent_state_dtypes maps model_type to policy. Architecture aliases
+# serve custom configs that omit model_type.
+_RECURRENT_STATE_DTYPES: dict[str, RecurrentStateDtypePolicy] = {}
+_RECURRENT_STATE_DTYPES_BY_ARCH: dict[str, RecurrentStateDtypePolicy] = {}
+
+
+def recurrent_state_dtypes(
+    *model_types: str,
+    architectures: tuple[str, ...] = (),
+) -> Callable[[RecurrentStateDtypePolicy], RecurrentStateDtypePolicy]:
+    """Register a checkpoint family's policy for models without their own dtype override."""
+
+    def register(policy: RecurrentStateDtypePolicy) -> RecurrentStateDtypePolicy:
+        for model_type in model_types:
+            assert model_type not in _RECURRENT_STATE_DTYPES, f"Duplicate policy for {model_type}"
+            _RECURRENT_STATE_DTYPES[model_type] = policy
+        for arch in architectures:
+            assert arch not in _RECURRENT_STATE_DTYPES_BY_ARCH, f"Duplicate policy for {arch}"
+            _RECURRENT_STATE_DTYPES_BY_ARCH[arch] = policy
+        return policy
+
+    return register
+
+
+def get_recurrent_state_dtype_policy(pretrained_config: Any) -> RecurrentStateDtypePolicy | None:
+    """Find a family's policy before selecting a deployment target."""
+    model_type = getattr(pretrained_config, "model_type", None)
+    if model_type:
+        registered_routes()
+        return _RECURRENT_STATE_DTYPES.get(model_type)
+    architectures = getattr(pretrained_config, "architectures", None)
+    if not architectures:
+        return None
+    registered_routes()
+    return _RECURRENT_STATE_DTYPES_BY_ARCH.get(architectures[0])
 
 
 _RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}
@@ -433,10 +487,19 @@ def _refuse_unhonored_moe_tactic(
     )
 
 
+def require_checkpoint_router(llm_args: TorchLlmArgs) -> None:
+    """Decline a router override for a target that only runs the checkpoint router."""
+    name = "ENABLE_PERFECT_ROUTER"
+    overrides = getattr(llm_args, "env_overrides", None) or {}
+    value = str(overrides[name]) if name in overrides else os.environ.get(name)
+    if value in ("1", "expert_ids"):
+        raise NoTarget(f"The target requires the checkpoint router, got {name}={value!r}")
+
+
 def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
     """The EPLB mode the engine runs this deployment with, for a route to gate layouts on.
 
-    ``static``, ``online`` or ``per_layer_dynamic`` (see ``moe_load_balancer_mode``),
+    ``static``, ``online``, ``per_layer_dynamic`` or ``adaptive`` (see ``moe_load_balancer_mode``),
     or None when the engine creates no MoE load balancer. Which modes a target
     implements is not a route's check: the target declares them with
     ``@MoeLoadBalancer.supported`` (``_features``).
@@ -444,6 +507,68 @@ def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
     from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import moe_load_balancer_mode
 
     return moe_load_balancer_mode(config, config.mapping)
+
+
+def _check_encoder_features(config: "ModelConfig", target: type) -> None:
+    """Match the requested multimodal features to the routed encoder declarations."""
+    from ..models.modeling_multimodal_mixin import MultimodalModelMixin
+    from .multimodal import MultimodalModelForCausalLM
+
+    is_composite = issubclass(target, MultimodalModelForCausalLM)
+    if (
+        not is_composite and not issubclass(target, MultimodalModelMixin)
+    ) or config.mm_encoder_only:
+        return
+    mm_config = config.multimodal_config
+    if mm_config is None:
+        return
+    if (
+        mm_config.encoder_data_parallel_size is not None
+        and not target.supports_mm_encoder_data_parallel
+    ):
+        raise NoTarget(f"{target.__name__} does not support encoder_data_parallel_size")
+    if config.disable_mm_encoder:
+        return
+    if mm_config.encoder_cuda_graph:
+        supported_modalities = (
+            {
+                getattr(spec.cls, "encoder_cuda_graph_modality", None)
+                for name, spec in target.mm_encoder_specs.items()
+                if getattr(config.pretrained_config, f"{name}_config", config.pretrained_config)
+                is not None
+            }
+            if is_composite
+            else {getattr(target, "encoder_cuda_graph_modality", None)}
+        )
+        unsupported = mm_config.encoder_cuda_graph.keys() - supported_modalities
+        if unsupported:
+            raise NoTarget(
+                f"{target.__name__} does not support encoder_cuda_graph for {sorted(unsupported)}"
+            )
+    if mm_config.encoder_attention_backend:
+        from ..model_config import _validate_encoder_attention_backend_support
+
+        try:
+            _validate_encoder_attention_backend_support(target, mm_config)
+        except ValueError as error:
+            raise NoTarget(str(error)) from error
+    if mm_config.vision_gpu_normalize and not target.supports_vision_gpu_normalize:
+        raise NoTarget(f"{target.__name__} does not support multimodal_config.vision_gpu_normalize")
+    if mm_config.encoder_side_stream_max_ahead > 0:
+        missing_device_paths = (
+            any(
+                getattr(spec.cls, "multimodal_data_device_paths", None) is None
+                for spec in target.mm_encoder_specs.values()
+            )
+            if is_composite
+            else getattr(target, "multimodal_data_device_paths", None) is None
+        )
+        if missing_device_paths:
+            raise NoTarget(
+                "multimodal_config.encoder_side_stream_max_ahead="
+                f"{mm_config.encoder_side_stream_max_ahead}; {target.__name__} has an encoder without "
+                "multimodal_data_device_paths for side-stream prefetch"
+            )
 
 
 def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Optional[type]:
@@ -487,6 +612,7 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             return None
         if target is not None:
             _refuse_unhonored_moe_tactics(config, target, arch)
+            _check_encoder_features(config, target)
             if check_features:
                 unserved = BasicFeature.gaps(target, config, llm_args)
                 if unserved:

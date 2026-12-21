@@ -929,91 +929,102 @@ async def test_set_revokes_unused_leases_off_serving_client_across_rejections() 
         assert len(auth_clients) == 3
 
 
-@pytest.mark.asyncio
-async def test_slow_or_failing_revoke_does_not_block_or_invalidate_serving_client() -> None:
-    loop = asyncio.get_running_loop()
-    server = _FakeEtcdServer()
-    live_key = f"{PREFIX}/live"
-    other_key = f"{PREFIX}/other-worker"
-    contested = f"{PREFIX}/contested"
-    server.data[live_key] = "live-val"
-    server.data[contested] = "held"
+def test_slow_or_failing_revoke_does_not_block_or_invalidate_serving_client() -> None:
+    async def run() -> tuple[
+        Etcd3ClusterStorage, list[weakref.ReferenceType[_StatefulLeaseEtcdClient]]
+    ]:
+        loop = asyncio.get_running_loop()
+        server = _FakeEtcdServer()
+        live_key = f"{PREFIX}/live"
+        other_key = f"{PREFIX}/other-worker"
+        contested = f"{PREFIX}/contested"
+        server.data[live_key] = "live-val"
+        server.data[contested] = "held"
 
-    serving = _StatefulLeaseEtcdClient(server=server)
+        serving = _StatefulLeaseEtcdClient(server=server)
 
-    # First cleanup client blocks until released, then fails with timeout.
-    revoke_1_started = asyncio.Event()
-    release_1 = threading.Event()
-    cleanup_1 = _StatefulLeaseEtcdClient(server=server)
+        # First cleanup client blocks until released, then fails with timeout.
+        revoke_1_started = asyncio.Event()
+        release_1 = threading.Event()
+        cleanup_1 = _StatefulLeaseEtcdClient(server=server)
 
-    def slow_failing_revoke(lease_id: int) -> None:
-        loop.call_soon_threadsafe(revoke_1_started.set)
-        assert release_1.wait(timeout=5)
-        raise cluster_storage.etcd3.exceptions.ConnectionTimeoutError()
+        def slow_failing_revoke(lease_id: int) -> None:
+            loop.call_soon_threadsafe(revoke_1_started.set)
+            assert release_1.wait(timeout=5)
+            raise cluster_storage.etcd3.exceptions.ConnectionTimeoutError()
 
-    cleanup_1.revoke_hook = slow_failing_revoke
+        cleanup_1.revoke_hook = slow_failing_revoke
 
-    # Second cleanup client blocks while caller cancels set(), then fails and closes.
-    revoke_2_started = asyncio.Event()
-    cleanup_2_closed = asyncio.Event()
-    release_2 = threading.Event()
-    cleanup_2 = _StatefulLeaseEtcdClient(server=server)
+        # Second cleanup client blocks while caller cancels set(), then fails and closes.
+        revoke_2_started = asyncio.Event()
+        cleanup_2_closed = asyncio.Event()
+        release_2 = threading.Event()
+        cleanup_2 = _StatefulLeaseEtcdClient(server=server)
 
-    def cancel_failing_revoke(lease_id: int) -> None:
-        loop.call_soon_threadsafe(revoke_2_started.set)
-        assert release_2.wait(timeout=5)
-        raise cluster_storage.etcd3.exceptions.ConnectionFailedError()
+        def cancel_failing_revoke(lease_id: int) -> None:
+            loop.call_soon_threadsafe(revoke_2_started.set)
+            assert release_2.wait(timeout=5)
+            raise cluster_storage.etcd3.exceptions.ConnectionFailedError()
 
-    cleanup_2.revoke_hook = cancel_failing_revoke
-    cleanup_2.close_hook = lambda: loop.call_soon_threadsafe(cleanup_2_closed.set)
+        cleanup_2.revoke_hook = cancel_failing_revoke
+        cleanup_2.close_hook = lambda: loop.call_soon_threadsafe(cleanup_2_closed.set)
 
-    replacement = _StatefulLeaseEtcdClient(server=server)
+        replacement = _StatefulLeaseEtcdClient(server=server)
 
-    with _connect(serving, cleanup_1, cleanup_2, replacement):
-        storage = Etcd3ClusterStorage(ETCD_URI, "c")
-        assert await storage.set(other_key, "worker", overwrite_if_exists=True, ttl=2) is True
+        try:
+            with _connect(serving, cleanup_1, cleanup_2, replacement):
+                storage = Etcd3ClusterStorage(ETCD_URI, "c")
+                assert (
+                    await storage.set(other_key, "worker", overwrite_if_exists=True, ttl=2) is True
+                )
 
-        # Start slow revoke on contested key; another worker's expire() and get()
-        # must complete on the event loop while revoke is still blocked.
-        slow_set = asyncio.create_task(
-            storage.set(contested, "v", overwrite_if_exists=False, ttl=300)
-        )
-        await asyncio.wait_for(revoke_1_started.wait(), timeout=5)
-        assert not release_1.is_set()
-        assert await storage.expire(other_key, ttl=2) is True
-        assert await storage.get(live_key) == "live-val"
+                # Start slow revoke on contested key; another worker's expire() and get()
+                # must complete on the event loop while revoke is still blocked.
+                slow_set = asyncio.create_task(
+                    storage.set(contested, "v", overwrite_if_exists=False, ttl=300)
+                )
+                await asyncio.wait_for(revoke_1_started.wait(), timeout=5)
+                assert not release_1.is_set()
+                assert await storage.expire(other_key, ttl=2) is True
+                assert await storage.get(live_key) == "live-val"
 
-        release_1.set()
-        assert await slow_set is False
-        assert cleanup_1.closed is True
-        assert serving.closed is False
-        assert serving.revoke_calls == []
-        # Next read immediately succeeds on the untouched serving client.
-        assert await storage.get(live_key) == "live-val"
+                release_1.set()
+                assert await slow_set is False
+                assert cleanup_1.closed is True
+                assert serving.closed is False
+                assert serving.revoke_calls == []
+                # Next read immediately succeeds on the untouched serving client.
+                assert await storage.get(live_key) == "live-val"
 
-        # Cancel set() mid-revoke; cleanup still closes its own client and
-        # leaves the serving client intact.
-        cancelled_set = asyncio.create_task(
-            storage.set(contested, "v", overwrite_if_exists=False, ttl=300)
-        )
-        await asyncio.wait_for(revoke_2_started.wait(), timeout=5)
-        cancelled_set.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await cancelled_set
-        release_2.set()
-        await asyncio.wait_for(cleanup_2_closed.wait(), timeout=5)
-        assert cleanup_2.closed is True
-        assert serving.closed is False
-        assert await storage.get(live_key) == "live-val"
+                # Cancel set() mid-revoke; cleanup still closes its own client and
+                # leaves the serving client intact.
+                cancelled_set = asyncio.create_task(
+                    storage.set(contested, "v", overwrite_if_exists=False, ttl=300)
+                )
+                await asyncio.wait_for(revoke_2_started.wait(), timeout=5)
+                cancelled_set.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled_set
+                release_2.set()
+                await asyncio.wait_for(cleanup_2_closed.wait(), timeout=5)
+                assert cleanup_2.closed is True
+                assert serving.closed is False
+                assert await storage.get(live_key) == "live-val"
 
-        # After reconnect, no closed serving or cleanup client is retained.
-        refs = [weakref.ref(serving), weakref.ref(cleanup_1), weakref.ref(cleanup_2)]
-        storage.reconnect()
-        assert await storage.get(live_key) == "live-val"
+                # After reconnect, no closed serving or cleanup client is retained.
+                refs = [weakref.ref(serving), weakref.ref(cleanup_1), weakref.ref(cleanup_2)]
+                storage.reconnect()
+                assert await storage.get(live_key) == "live-val"
+        finally:
+            release_1.set()
+            release_2.set()
 
-    del serving, cleanup_1, cleanup_2, replacement
+        return storage, refs
+
+    storage, refs = asyncio.run(run())
     gc.collect()
     assert all(ref() is None for ref in refs)
+    assert storage.client is not None
 
 
 @pytest.mark.asyncio

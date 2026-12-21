@@ -853,6 +853,7 @@ class MTPWorker(SpecWorkerBase):
             logits = logits.unsqueeze(0)
 
         # The return buffer
+        accepted_tokens = num_accepted_tokens = None
         if self.spec_config.use_relaxed_acceptance_for_thinking or not self.is_thop:
             accepted_tokens = torch.ones((batch_size, (runtime_draft_len + 1)),
                                          dtype=torch.int,

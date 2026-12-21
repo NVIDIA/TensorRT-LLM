@@ -149,21 +149,17 @@ def test_prompts_with_other_modalities_are_refused():
         "kimi_k31_pro_mxfp4__sm_103__tep",
         "kimi_k31_pro_mxfp4__sm_103__dep",
         "kimi_k31_pro_mxfp4__sm_10x__default",
+        "kimi_k31_pro_nvfp4__sm_10x__default",
     ],
 )
-def test_generation_only_image_request_needs_no_local_tower(target: str) -> None:
+def test_only_context_media_need_a_local_tower(target: str) -> None:
     modeling = import_module(f"tensorrt_llm._torch.modeling_v2.models.kimi_k31.{target}.modeling")
     image = MultimodalParams(multimodal_data={"image": _payload((1, 2, 2))})
-    request = SimpleNamespace(
-        py_multimodal_data=image.multimodal_data, is_generation_only_request=True
-    )
-
-    modeling.validate_image_request(None, request)
+    positions = MultimodalParams(multimodal_data={"mrope_config": {}})
+    assert modeling.image_embeddings(None, [positions, image], num_contexts=1) == []
     assert modeling.image_embeddings(None, [image], num_contexts=0) == []
-
-    request.is_generation_only_request = False
-    with pytest.raises(ValueError, match="no vision tower"):
-        modeling.validate_image_request(None, request)
+    with pytest.raises(NotImplementedError, match="no vision tower"):
+        modeling.image_embeddings(None, [image], num_contexts=1)
 
 
 # ---------------------------------------------------------------------------
@@ -481,3 +477,518 @@ def test_tokenized_media_pad_with_transformers_tokenizer_wrapper():
         assert ids == expected_ids
         assert extra is not None
         assert tuple(extra["multimodal_data"]["image"]["image_grid_thw"].shape) == (2, 3)
+
+
+def _fake_kimi_tiktoken():
+    class TikTokenTokenizer:
+        do_lower_case = False
+        split_special_tokens = False
+
+        def __init__(self):
+            self.added = {"<|im_user|>": 1001, "<|im_end|>": 1002, "<|im_assistant|>": 1003}
+            self.all_special_tokens = list(self.added)
+            self.added_tokens_decoder = {
+                tid: SimpleNamespace(lstrip=False, rstrip=False, single_word=False)
+                for tid in self.added.values()
+            }
+            self.encode_calls = []
+
+        def get_added_vocab(self):
+            return dict(self.added)
+
+        def encode(self, piece: str):
+            self.encode_calls.append(piece)
+            return [ord(ch) for ch in piece]
+
+        def prepare_for_model(self, ids, add_special_tokens=True):
+            return {"input_ids": ([999] + list(ids)) if add_special_tokens else list(ids)}
+
+    TikTokenTokenizer.__module__ = "kimi_ckpt.tokenization_kimi"
+    return TikTokenTokenizer()
+
+
+def test_kimi_prompt_encoder_prefix_cache_exact_and_reuses_prefix(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import KimiPromptEncoder
+
+    tok = _fake_kimi_tiktoken()
+    enc = KimiPromptEncoder(tok)
+    enc_uncached = KimiPromptEncoder(_fake_kimi_tiktoken())
+
+    turn1 = "<|im_user|>" + ("alpha beta gamma " * 90) + "<|im_end|><|im_assistant|>"
+    turn2 = turn1 + "answer one<|im_end|><|im_user|>follow up<|im_end|><|im_assistant|>"
+    branch = turn1 + "branch alt<|im_end|><|im_assistant|>"
+
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "0")
+    ref1 = enc_uncached(turn1)
+    ref2 = enc_uncached(turn2)
+    ref_b = enc_uncached(branch)
+
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "1")
+    out1 = enc(turn1)
+    assert out1 == ref1
+    tok.encode_calls.clear()
+
+    # Multi-turn append encodes ONLY the new suffix pieces (zero re-encoding of turn1).
+    out2 = enc(turn2)
+    assert out2 == ref2
+    assert tok.encode_calls == ["answer one", "follow up"]
+
+    # Subagent branch off turn1 also hits cached turn1 prefix and stays bit-exact.
+    tok.encode_calls.clear()
+    out_b = enc(branch)
+    assert out_b == ref_b
+    assert tok.encode_calls == ["branch alt"]
+
+    # Mutating added vocab clears the prefix cache cleanly.
+    tok.added["<|im_sys|>"] = 1004
+    tok.all_special_tokens.append("<|im_sys|>")
+    tok.added_tokens_decoder[1004] = SimpleNamespace(lstrip=False, rstrip=False, single_word=False)
+    tok.encode_calls.clear()
+    assert enc(turn1) == ref1
+    assert len(tok.encode_calls) == 1
+
+
+def test_kimi_chat_segment_cache_bit_exact_and_reuses_segments(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import KimiPromptEncoder
+
+    class TikTokenTokenizer:
+        def __init__(self):
+            self.added = {"<|im_user|>": 1001, "<|im_end|>": 1002}
+            self.piece_calls = []
+
+        def get_added_vocab(self):
+            return dict(self.added)
+
+        def _encode_text_piece(self, text: str, *, allow_special_tokens: bool = False):
+            self.piece_calls.append((allow_special_tokens, text))
+            if allow_special_tokens and text in self.added:
+                return [self.added[text]]
+            return [ord(ch) for ch in text]
+
+        def _encode_chat_segments(self, segments):
+            out = []
+            for seg in segments:
+                out.extend(
+                    self._encode_text_piece(seg.text, allow_special_tokens=seg.allow_special)
+                )
+            return out
+
+    TikTokenTokenizer.__module__ = "kimi_ckpt.tokenization_kimi"
+    tok = TikTokenTokenizer()
+    KimiPromptEncoder(tok)
+
+    def _seg(text, allow_special=False):
+        return SimpleNamespace(text=text, allow_special=allow_special)
+
+    turn1 = [_seg("<|im_user|>", True), _seg("hello world " * 50), _seg("<|im_end|>", True)]
+    turn2 = turn1 + [_seg("<|im_user|>", True), _seg("new follow up"), _seg("<|im_end|>", True)]
+    # Same text with allow_special=False vs True must remain distinct keys!
+    literal_ctrl = [_seg("<|im_user|>", False)]
+
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "0")
+    ref1 = tok._encode_chat_segments(turn1)
+    ref2 = tok._encode_chat_segments(turn2)
+    ref_lit = tok._encode_chat_segments(literal_ctrl)
+
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "1")
+    tok.piece_calls.clear()
+    assert tok._encode_chat_segments(turn1) == ref1
+    assert len(tok.piece_calls) == 3
+
+    # Turn 2 reuses every turn1 segment and encodes ONLY the 1 new text segment!
+    tok.piece_calls.clear()
+    assert tok._encode_chat_segments(turn2) == ref2
+    assert tok.piece_calls == [(False, "new follow up")]
+
+    # Literal control string with allow_special=False does NOT collide with allow_special=True!
+    tok.piece_calls.clear()
+    assert tok._encode_chat_segments(literal_ctrl) == ref_lit
+    assert ref_lit != [1001]
+    assert tok.piece_calls == [(False, "<|im_user|>")]
+
+    # Added-vocab mutation invalidates cleanly.
+    tok.added["<|im_sys|>"] = 1003
+    tok.piece_calls.clear()
+    assert tok._encode_chat_segments(turn1) == ref1
+    assert len(tok.piece_calls) == 3
+
+
+def test_kimi_conversation_prefix_cache_exact_across_turns_branches_and_tools(monkeypatch):
+    import json
+
+    import numpy as np
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import KimiPromptEncoder
+
+    EOM_ID = 163586
+    OPEN_ID = 163587
+    CLOSE_ID = 163588
+    SEP_ID = 163589
+
+    class TikTokenTokenizer:
+        special_tokens = {
+            "<|end_of_msg|>": EOM_ID,
+            "<|open|>": OPEN_ID,
+            "<|close|>": CLOSE_ID,
+            "<|sep|>": SEP_ID,
+        }
+
+        def __init__(self):
+            self.added = dict(self.special_tokens)
+            self.apply_calls = []
+
+        def get_added_vocab(self):
+            return dict(self.added)
+
+        @staticmethod
+        def _split_whitespaces_or_nonwhitespaces(s: str, max_consecutive_slice_len: int):
+            cur_len = 0
+            cur_sp = s[0].isspace() if s else False
+            start = 0
+            for i, ch in enumerate(s):
+                now_sp = ch.isspace()
+                if cur_sp ^ now_sp:
+                    cur_len = 1
+                    cur_sp = now_sp
+                else:
+                    cur_len += 1
+                    if cur_len > max_consecutive_slice_len:
+                        yield s[start:i]
+                        start = i
+                        cur_len = 1
+            yield s[start:]
+
+        def _encode_text_piece(self, text: str, *, allow_special_tokens: bool = False):
+            out = []
+            for piece in self._split_whitespaces_or_nonwhitespaces(text, 25_000):
+                if allow_special_tokens and piece in self.added:
+                    out.append(self.added[piece])
+                else:
+                    out.extend(ord(ch) for ch in piece)
+            return out
+
+        def _encode_chat_segments(self, segments):
+            out = []
+            for seg in segments:
+                out.extend(
+                    self._encode_text_piece(seg.text, allow_special_tokens=seg.allow_special)
+                )
+            return out
+
+        def apply_chat_template(
+            self,
+            conversation,
+            tools=None,
+            tokenize=False,
+            add_generation_prompt=True,
+            thinking=True,
+            padding=False,
+            truncation=False,
+            max_length=None,
+            return_tensors=None,
+            return_dict=False,
+            **kwargs,
+        ):
+            self.apply_calls.append(len(conversation))
+            kwargs = dict(kwargs)
+            kwargs.setdefault("thinking_effort", "max")
+            segs = []
+            if tools:
+                segs.append(
+                    SimpleNamespace(text=json.dumps(tools, sort_keys=True), allow_special=False)
+                )
+                segs.append(SimpleNamespace(text="<|end_of_msg|>", allow_special=True))
+            if thinking and kwargs.get("thinking_effort") in {"low", "medium", "high", "max"}:
+                segs.append(
+                    SimpleNamespace(text=f"effort={kwargs['thinking_effort']}", allow_special=False)
+                )
+                segs.append(SimpleNamespace(text="<|end_of_msg|>", allow_special=True))
+            # Reorder consecutive tool runs against preceding assistant tool_calls by id.
+            last_tc = {}
+            i = 0
+            while i < len(conversation):
+                m = conversation[i]
+                role = m["role"]
+                if role == "assistant":
+                    last_tc = {
+                        tc["id"]: (idx, tc["function"]["name"])
+                        for idx, tc in enumerate(m.get("tool_calls") or (), start=1)
+                    }
+                    asst_txt = f"asst:{m.get('content', '')}:{m.get('reasoning_content', '')}"
+                    segs.append(SimpleNamespace(text=asst_txt, allow_special=False))
+                    segs.append(SimpleNamespace(text="<|end_of_msg|>", allow_special=True))
+                    i += 1
+                elif role == "tool":
+                    run = []
+                    while i < len(conversation) and conversation[i]["role"] == "tool":
+                        tm = conversation[i]
+                        pos, tname = last_tc.get(tm.get("tool_call_id"), (999, tm.get("name", "")))
+                        run.append((pos, len(run), tname, tm.get("content", "")))
+                        i += 1
+                    run.sort(key=lambda x: (x[0], x[1]))
+                    for _, _, tname, content in run:
+                        segs.append(
+                            SimpleNamespace(text=f"tool:{tname}:{content}", allow_special=False)
+                        )
+                        segs.append(SimpleNamespace(text="<|end_of_msg|>", allow_special=True))
+                else:
+                    segs.append(
+                        SimpleNamespace(text=f"{role}:{m.get('content', '')}", allow_special=False)
+                    )
+                    segs.append(SimpleNamespace(text="<|end_of_msg|>", allow_special=True))
+                    i += 1
+            if kwargs.get("tool_choice") in ("required", "none"):
+                segs.append(
+                    SimpleNamespace(text=f"tc={kwargs['tool_choice']}", allow_special=False)
+                )
+                segs.append(SimpleNamespace(text="<|end_of_msg|>", allow_special=True))
+            if add_generation_prompt:
+                segs.append(SimpleNamespace(text="<|open|>", allow_special=True))
+                segs.append(
+                    SimpleNamespace(text="think" if thinking else "response", allow_special=False)
+                )
+                segs.append(SimpleNamespace(text="<|sep|>", allow_special=True))
+            if not tokenize:
+                return "".join(s.text for s in segs)
+            return self._encode_chat_segments(segs)
+
+    TikTokenTokenizer.__module__ = "kimi_ckpt.tokenization_kimi"
+    tok = TikTokenTokenizer()
+    KimiPromptEncoder(tok)
+
+    tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+    base = [
+        {"role": "system", "content": "system prompt " * 20},
+        {"role": "user", "content": "check <|end_of_msg|> literally in user text"},
+        {
+            "role": "assistant",
+            "reasoning_content": "step 1",
+            "content": "",
+            "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+                {"id": "t2", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "t2", "name": "bash", "content": "out2"},
+    ]
+    # Turn 2 appends a second tool response that reorders BEFORE t2!
+    turn2_tool_append = base + [
+        {"role": "tool", "tool_call_id": "t1", "name": "bash", "content": "out1"}
+    ]
+    # Turn 3 extends normally with assistant + user
+    turn3 = turn2_tool_append + [
+        {"role": "assistant", "reasoning_content": "step 2", "content": "ans"},
+        {"role": "user", "content": "follow up"},
+    ]
+    # Branch from base with a different user message
+    branch = base[:2] + [{"role": "user", "content": "subagent branch"}]
+
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "0")
+    ref_base = tok.apply_chat_template(base, tools=tools, tokenize=True, add_generation_prompt=True)
+    ref_t2 = tok.apply_chat_template(
+        turn2_tool_append, tools=tools, tokenize=True, add_generation_prompt=True
+    )
+    ref_t3 = tok.apply_chat_template(
+        turn3, tools=tools, tokenize=True, add_generation_prompt=True, tool_choice="required"
+    )
+    ref_br = tok.apply_chat_template(branch, tools=tools, tokenize=True, add_generation_prompt=True)
+
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "1")
+    # Warm up cache on base
+    out_base_i32 = tok._apply_chat_template_i32(
+        base, tools=tools, tokenize=True, add_generation_prompt=True
+    )
+    assert isinstance(out_base_i32, np.ndarray) and out_base_i32.dtype == np.int32
+    assert out_base_i32.tolist() == ref_base
+
+    # Appending tool message backs cut up to the assistant message so tool reordering is exact!
+    tok.apply_calls.clear()
+    out_t2_i32 = tok._apply_chat_template_i32(
+        turn2_tool_append, tools=tools, tokenize=True, add_generation_prompt=True
+    )
+    assert out_t2_i32.tolist() == ref_t2
+    assert max(tok.apply_calls) == 3  # only assistant + 2 tool messages re-rendered
+
+    # Turn 3 renders ONLY the 2 new tail messages (and footer)!
+    tok.apply_calls.clear()
+    out_t3_i32 = tok._apply_chat_template_i32(
+        turn3, tools=tools, tokenize=True, add_generation_prompt=True, tool_choice="required"
+    )
+    assert out_t3_i32.tolist() == ref_t3
+    assert max(tok.apply_calls) == 2
+
+    # Mid-conversation branch renders ONLY the 1 new branched message!
+    tok.apply_calls.clear()
+    out_br = tok.apply_chat_template(branch, tools=tools, tokenize=True, add_generation_prompt=True)
+    assert isinstance(out_br, list) and out_br == ref_br
+    assert max(tok.apply_calls) == 1
+
+    # Fast whitespace splitter matches exact split behavior on both short and long runs.
+    assert list(tok._split_whitespaces_or_nonwhitespaces("a" * 100, 25_000)) == ["a" * 100]
+    long_blob = "x" * 30 + " " * 20 + "y" * 35
+    assert list(tok._split_whitespaces_or_nonwhitespaces(long_blob, 15)) == [
+        "x" * 15,
+        "x" * 15 + " " * 15,
+        " " * 5 + "y" * 15,
+        "y" * 15,
+        "y" * 5,
+    ]
+
+
+@pytest.mark.cpu_only
+def test_conv_cache_reordered_tool_run_shorter_prefix_no_wrong_result() -> None:
+    """Caching a reordered tool-result run must not substitute the wrong tool result on a shorter prefix."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import _safe_prefix_cut
+
+    cached = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "t2", "type": "function", "function": {"name": "g", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "t2", "content": "out2"},
+        {"role": "tool", "tool_call_id": "t1", "content": "out1"},
+    ]
+    shorter = cached[:3]
+    common = 3
+    # Incoming tail is empty so `_safe_prefix_cut(shorter, 3) == 3`, but cutting `cached` at 3
+    # splits a reordered tool-result run and must back up before the assistant turn (cut == 1).
+    assert _safe_prefix_cut(shorter, common) == 3
+    assert _safe_prefix_cut(cached, common) == 1
+    assert min(_safe_prefix_cut(shorter, common), _safe_prefix_cut(cached, common)) == 1
+
+
+@pytest.mark.cpu_only
+def test_fast_whitespace_splitter_linear_on_structured_and_prose_inputs(monkeypatch) -> None:
+    """Verify the installed whitespace splitter matches reference segmentation across prose,
+    long multiline structured records, boundary runs, mixed Unicode whitespace, empty strings,
+    and nonpositive limits (both with prefix caching enabled and disabled), while keeping the
+    long-run regex anchored to run starts so interior scans stay O(N)."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import (
+        KimiPromptEncoder,
+        _install_kimi_chat_segment_cache,
+        _long_run_pattern,
+    )
+
+    def _ref_split(s: str, max_consecutive_slice_len: int):
+        cur_len = 0
+        cur_sp = s[0].isspace() if s else False
+        start = 0
+        for i, ch in enumerate(s):
+            now_sp = ch.isspace()
+            if cur_sp ^ now_sp:
+                cur_len = 1
+                cur_sp = now_sp
+            else:
+                cur_len += 1
+                if cur_len > max_consecutive_slice_len:
+                    yield s[start:i]
+                    start = i
+                    cur_len = 1
+        yield s[start:]
+
+    class TikTokenTokenizer:
+        __module__ = "fake_kimi.tokenization_kimi"
+        _split_whitespaces_or_nonwhitespaces = staticmethod(_ref_split)
+
+        def _encode_chat_segments(self, segments):
+            return []
+
+        def _encode_text_piece(self, text, *, allow_special_tokens=False):
+            return []
+
+        def get_added_vocab(self):
+            return {}
+
+    tok = TikTokenTokenizer()
+    _install_kimi_chat_segment_cache(tok)
+    assert tok._split_whitespaces_or_nonwhitespaces is not _ref_split
+
+    # 96 KiB ordinary word-separated prose and 96 KiB multiline structured records with runs
+    # just below the 25,000-character split limit (previously triggered quadratic regex scanning).
+    prose_96k = ("The quick brown fox jumps over the lazy dog. " * 2200)[:98_304]
+    structured_96k = (("field=value;id=1234567890;" * 920 + "\n") * 5)[:98_304]
+    ws_96k = ((" " * 24_000 + "x") * 4 + " " * 2300)[:98_304]
+    mixed_unicode = "\u00a0" * 15 + "a" * 16 + "\u2003\t\r\n" + "b" * 15 + " " * 16 + "c" * 31
+
+    cases = [
+        (prose_96k, 25_000),
+        (structured_96k, 25_000),
+        (ws_96k, 25_000),
+        ("a" * 15, 15),
+        ("a" * 16, 15),
+        (" " * 15, 15),
+        (" " * 16, 15),
+        ("a" * 15 + " " * 15 + "b" * 15, 15),
+        ("a" * 15 + " " * 16 + "b" * 16, 15),
+        (mixed_unicode, 15),
+        ("", 15),
+        ("abc def", 0),
+        ("abc def", -1),
+    ]
+
+    for cache_flag in ("1", "0"):
+        monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", cache_flag)
+        assert KimiPromptEncoder._prefix_cache_enabled() is (cache_flag == "1")
+        for text, limit in cases:
+            got = list(tok._split_whitespaces_or_nonwhitespaces(text, limit))
+            ref = list(_ref_split(text, limit))
+            assert got == ref
+
+    # Deterministic O(N) anchoring check: `_long_run_pattern(limit)` must match ONLY at a run
+    # start and never from an interior position of a homogeneous run.
+    pat = _long_run_pattern(15)
+    assert pat.match("a" * 16, pos=0) is not None
+    assert pat.match("a" * 20, pos=1) is None
+    assert pat.match(" " * 16, pos=0) is not None
+    assert pat.match(" " * 20, pos=1) is None
+    assert pat.search("a" * 15 + "\n" + "b" * 15) is None
+    assert pat.search("a" * 15 + "\n" + "b" * 16) is not None
+
+
+@pytest.mark.cpu_only
+def test_conv_cache_distinguishes_explicit_none_footer_kwarg(monkeypatch) -> None:
+    """Explicit tool_choice=None must not collide in the footer cache with omitted tool_choice."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.input_processor import (
+        _install_kimi_chat_segment_cache,
+    )
+
+    class TikTokenTokenizer:
+        __module__ = "fake_kimi.tokenization_kimi"
+        special_tokens = {"<|end_of_msg|>": 163586}
+
+        def __init__(self):
+            self.calls = []
+
+        def get_added_vocab(self):
+            return dict(self.special_tokens)
+
+        def _encode_chat_segments(self, segments):
+            return []
+
+        def _encode_text_piece(self, text, *, allow_special_tokens=False):
+            return []
+
+        def apply_chat_template(self, conversation, **kwargs):
+            self.calls.append((len(conversation), dict(kwargs)))
+            base = [10, 163586] * len(conversation)
+            if not kwargs.get("add_generation_prompt", False):
+                return base
+            if "tool_choice" in kwargs:
+                return base + ([901] if kwargs["tool_choice"] is None else [902])
+            return base + [900]
+
+    tok = TikTokenTokenizer()
+    _install_kimi_chat_segment_cache(tok)
+    monkeypatch.setenv("TRTLLM_K31_PREFIX_TOKEN_CACHE", "1")
+    msgs = [{"role": "user", "content": "hi"}]
+    omitted = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+    explicit_none = tok.apply_chat_template(
+        msgs, tokenize=True, add_generation_prompt=True, tool_choice=None
+    )
+    assert omitted[-1] == 900
+    assert explicit_none[-1] == 901

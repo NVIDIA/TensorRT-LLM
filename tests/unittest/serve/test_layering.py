@@ -19,12 +19,14 @@ contract here. A contract forbids imports by module prefix; a baseline allowance
 records the imports that existed when the contract was written and only shrinks.
 """
 
+import ast
 import textwrap
 from pathlib import Path
 
 import pytest
 from test_common.serve.layering import (
     Contract,
+    ImportEdge,
     build_import_graph,
     check_contracts,
     stale_allowances,
@@ -35,6 +37,28 @@ pytestmark = pytest.mark.cpu_only
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 CONTRACTS = (
+    Contract(
+        name="reasoning parsers are shared by LLM and serving",
+        importers=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.llmapi._name_registry"),
+        forbidden=("tensorrt_llm.serve", "tensorrt_llm.commands"),
+        fix="Keep reasoning parsers independent of serving.",
+    ),
+    Contract(
+        name="protocol conversion receives the selected constraint builder",
+        importers=("tensorrt_llm.serve.openai_protocol",),
+        forbidden=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.serve.serving_extensions"),
+        fix="Resolve structured output in the serving layer.",
+    ),
+    Contract(
+        name="tool parsers do not depend on request handlers",
+        importers=("tensorrt_llm.serve.parsers",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.responses_utils",
+        ),
+        fix="Keep request handling outside the parser package.",
+    ),
     Contract(
         name="render core has no HTTP or executor dependency",
         importers=(
@@ -116,22 +140,66 @@ CONTRACTS = (
         ),
     ),
     Contract(
-        name="serve/grpc_frontend/ talks to the engine over trtllm.engine.v1, not local runtime internals",
-        importers=("tensorrt_llm.serve.grpc_frontend",),
+        name="serve/_base/ does not import serve/api/",
+        importers=("tensorrt_llm.serve._base",),
+        forbidden=("tensorrt_llm.serve.api",),
+        fix=(
+            "serve/_base/ is shared infrastructure and must not depend on endpoint "
+            "packages; pass what it needs in from the composition root."
+        ),
+    ),
+    Contract(
+        name="serve/api/ and serve/_base/ do not import the composition root",
+        importers=("tensorrt_llm.serve.api", "tensorrt_llm.serve._base"),
+        forbidden=("tensorrt_llm.serve.openai_server", "tensorrt_llm.serve.app"),
+        fix=(
+            "Endpoint packages and serve/_base/ must not import the composition root "
+            "(serve/openai_server.py or serve/app.py); the root imports them and injects "
+            "what they need. Move the shared helper to serve/_base/ instead."
+        ),
+    ),
+    Contract(
+        name="openai_protocol imports no handler module",
+        importers=("tensorrt_llm.serve.openai_protocol",),
         forbidden=(
-            "tensorrt_llm._torch",
-            "tensorrt_llm.grpc",
-            "tensorrt_llm.executor.grpc",
-            "tensorrt_llm.executor.zmq_wire",
-            "tensorrt_llm.llmapi.engine_client.proxy",
-            "zmq",
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.coordinator_server",
+            "tensorrt_llm.serve.openai_video_routes",
+            "tensorrt_llm.serve.responses_utils",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.harmony_adapter",
+            "tensorrt_llm.serve.anthropic_adapter",
+            "tensorrt_llm.serve.anthropic_batches",
+            "tensorrt_llm.serve.api",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.disagg",
+        ),
+        include_type_checking=True,
+        fix=(
+            "serve/openai_protocol/ holds request and response models and the helpers that turn "
+            "them into engine parameters; servers, handlers and routers import it, never the "
+            "reverse. Move the code that needs the handler module out of the "
+            "protocol package, or have the caller pass the value in."
+        ),
+    ),
+    Contract(
+        name="serve/_base depends on no server or endpoint module",
+        importers=("tensorrt_llm.serve._base",),
+        forbidden=(
+            "tensorrt_llm.serve.api",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.coordinator_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.perf_metrics",
         ),
         fix=(
-            "serve/grpc_frontend/ is a CPU-only OpenAI frontend adapter backed by "
-            "tensorrt_llm.llmapi.engine_client.grpc and tensorrt_llm.contracts.engine.v1. "
-            "Keep engine-side gRPC server code in tensorrt_llm.executor.grpc, local runtime code "
-            "in tensorrt_llm._torch, and ZMQ IPC code in tensorrt_llm.executor.zmq_wire / "
-            "tensorrt_llm.llmapi.engine_client.proxy."
+            "serve/_base is shared infrastructure: endpoint modules import it, never the reverse."
         ),
     ),
     Contract(
@@ -146,7 +214,7 @@ CONTRACTS = (
         ),
         fix=(
             "Keep tensorrt_llm.llmapi.engine_client.grpc free of serving, CLI, runtime, and "
-            "engine-server imports; place OpenAIServer adapters in tensorrt_llm.serve.grpc_frontend."
+            "engine-server imports; expose duck-typed metadata on engine exceptions/proxy instead."
         ),
     ),
     Contract(
@@ -179,6 +247,98 @@ def test_contracts_hold(edges):
 
 def test_no_stale_allowances(edges):
     assert stale_allowances(edges, CONTRACTS) == []
+
+
+_API_PREFIX = "tensorrt_llm.serve.api"
+
+
+def _api_package_of(module: str):
+    """The endpoint package of a module under ``tensorrt_llm.serve.api``.
+
+    The package is the first two components below ``api`` for ``openai`` and
+    ``ops`` (``openai.chat``, ``ops.system``) and the first one otherwise
+    (``anthropic``, ``visual_gen``).
+    """
+    below = module.split(".")[3:]
+    if below and below[0] in ("openai", "ops"):
+        return tuple(below[:2])
+    return tuple(below[:1])
+
+
+def _under_api(module: str) -> bool:
+    return module == _API_PREFIX or module.startswith(_API_PREFIX + ".")
+
+
+def _cross_package_imports(edges) -> list:
+    """Imports between endpoint packages, matched per imported name as check_contracts does.
+
+    ``from tensorrt_llm.serve import api`` names the api root package and
+    ``from tensorrt_llm.serve.api.ops import system`` names ``ops.system``: the
+    package is read off ``<module>.<name>``, not off the ``from`` module alone.
+    """
+    problems = []
+    for edge in edges:
+        if edge.type_checking or not _under_api(edge.importer):
+            continue
+        for name in edge.names or ("",):
+            target = f"{edge.imported}.{name}" if name else edge.imported
+            if not _under_api(target):
+                continue
+            if _api_package_of(target) != _api_package_of(edge.importer):
+                problems.append(
+                    f"serve/api/ packages do not import each other: {edge.importer} "
+                    f"(line {edge.lineno}) imports `{target}`. Share code through serve/_base/ "
+                    "or inject it from the composition root."
+                )
+    return problems
+
+
+def test_api_packages_do_not_import_each_other(edges):
+    assert _cross_package_imports(edges) == []
+
+
+def test_cross_package_classification_reads_the_imported_name():
+    def edge(importer, imported, names):
+        return ImportEdge(
+            importer=importer,
+            imported=imported,
+            names=names,
+            lineno=1,
+            in_function=False,
+            type_checking=False,
+        )
+
+    system = "tensorrt_llm.serve.api.ops.system.api_router"
+    # Parent-package forms resolve to the submodule they name: the same package.
+    assert _cross_package_imports([edge(system, "tensorrt_llm.serve.api.ops", ("system",))]) == []
+    assert (
+        _cross_package_imports([edge(system, "tensorrt_llm.serve.api.ops.system", ("serving",))])
+        == []
+    )
+    # The api root, a sibling package and another dialect are cross-package, whatever the form.
+    assert len(_cross_package_imports([edge(system, "tensorrt_llm.serve", ("api",))])) == 1
+    assert (
+        len(_cross_package_imports([edge(system, "tensorrt_llm.serve.api.ops", ("metrics",))])) == 1
+    )
+    anthropic = "tensorrt_llm.serve.api.anthropic.serving"
+    assert len(_cross_package_imports([edge(system, anthropic, ("AnthropicServing",))])) == 1
+    # Importers outside serve/api/ are not classified here.
+    root = "tensorrt_llm.serve.openai_server"
+    assert (
+        _cross_package_imports(
+            [edge(root, "tensorrt_llm.serve.api.ops.system.serving", ("SystemServing",))]
+        )
+        == []
+    )
+
+
+def test_api_init_imports_nothing():
+    tree = ast.parse((REPO_ROOT / "tensorrt_llm" / "serve" / "api" / "__init__.py").read_text())
+    imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    assert imports == [], (
+        "serve/api/__init__.py imports nothing: attach_routers imports routers by role; an "
+        "import here would load them for every role and break the VisualGen CI selection."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -317,3 +477,26 @@ def test_type_checking_imports_are_skipped_by_default(synthetic_package):
         fix="unused",
     )
     assert len(check_contracts(edges, [including])) == 1
+
+
+def test_serve_base_contract_rejects_server_and_endpoint_imports(tmp_path):
+    base_dir = tmp_path / "serve" / "_base"
+    base_dir.mkdir(parents=True)
+    (base_dir / "__init__.py").write_text("")
+    (base_dir / "bad.py").write_text(
+        textwrap.dedent(
+            """
+            import tensorrt_llm.serve.coordinator_server
+            import tensorrt_llm.serve.api.ops.system.serving
+            import tensorrt_llm.serve.perf_metrics
+            """
+        )
+    )
+    edges = build_import_graph(tmp_path, "tensorrt_llm")
+    problems = check_contracts(edges, CONTRACTS)
+    base_problems = [
+        problem
+        for problem in problems
+        if "serve/_base depends on no server or endpoint module" in problem
+    ]
+    assert len(base_problems) == 3

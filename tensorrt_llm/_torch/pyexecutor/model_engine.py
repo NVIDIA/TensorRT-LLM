@@ -346,7 +346,6 @@ class ModelEngine:
                 "parallel ranks and cannot be sampled in-graph."
             )
             self.enable_in_graph_sampling = False
-        pretrained_config = self.model.model_config.pretrained_config
         self.enable_overlap_headroom = should_enable_overlap_headroom(
             self.mapping,
             self.llm_args.disable_overlap_scheduler,
@@ -354,7 +353,7 @@ class ModelEngine:
                 self.llm_args.kv_cache_config,
                 self.max_beam_width,
             ),
-            is_hybrid=declares_recurrent_state(pretrained_config),
+            is_hybrid=declares_recurrent_state(self.model.model_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
         )
         # Seats for the generation-only requests a disaggregated worker admits
@@ -366,7 +365,7 @@ class ModelEngine:
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),
             enable_attention_dp=self.mapping.enable_attention_dp,
             has_pp=self.mapping.has_pp(),
-            is_hybrid=declares_recurrent_state(pretrained_config),
+            is_hybrid=declares_recurrent_state(self.model.model_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
             kv_cache_manager_is_v2=resolved_kv_cache_manager_is_v2(
                 self.llm_args.kv_cache_config,
@@ -713,6 +712,15 @@ class ModelEngine:
         return self._cuda_graph_batch_sizes
 
     @property
+    def decode_graph_token_rows(self) -> set[int]:
+        """Token rows of the decoder's pure-generation CUDA graph keys."""
+        return (
+            self._runner._graphs.generation_graph_rows()
+            if isinstance(self._runner, DecoderRunner)
+            else set()
+        )
+
+    @property
     def cuda_graph_padding_enabled(self) -> bool:
         """Return whether decode graph batches are padded to capture sizes."""
         return self._cuda_graph_padding_enabled
@@ -941,11 +949,15 @@ class ModelEngine:
             outputs["encoder_seq_lens"],
         )
 
+    def warmup_without_kv_cleanup(self, resource_manager: ResourceManager | None = None) -> None:
+        """Run model warmup without the full-pool KV cache scrub (for keep-cache reloads)."""
+        with self.warmup_scope():
+            self._warmup_impl(resource_manager)
+
     @warmup_with_kv_cache_cleanup
     def warmup(self, resource_manager: ResourceManager | None = None) -> None:
         """Run model warmup and record its total wall-clock duration."""
-        with self.warmup_scope():
-            self._warmup_impl(resource_manager)
+        self.warmup_without_kv_cleanup(resource_manager)
 
     def _configure_allreduce_tuning(self) -> None:
         """Configure profiling buckets from the resolved budget before runner warmup."""
@@ -979,7 +991,7 @@ class ModelEngine:
                 if layer is not None:
                     layer.validate_breakable_cuda_graph()
 
-        if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
+        if keeps_text_prefill_body(self.model):
             return
         decoder_model = getattr(self.model, "llm", None)
         if (

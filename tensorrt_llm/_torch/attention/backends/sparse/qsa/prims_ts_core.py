@@ -88,10 +88,10 @@ def prims_ts_available() -> bool:
 
 @functools.cache
 def _metadata_module_reason() -> str | None:
-    from ...prims_ts import q_token_kv_block_sparse_metadata as metadata
+    from ...prims_ts.variants.q_token_kv_block_sparse_metadata import metadata
 
     try:
-        module = metadata._get_prims_ts_q_token_kv_block_sparse_metadata_module()
+        module = metadata.get_metadata_module()
     except Exception as error:
         return f"the metadata module is unavailable: {error}"
     try:
@@ -270,6 +270,43 @@ class _PrimsTSSparseCore:
         # Workspace replacements that dropped prepared plans (see plan_drops()).
         self.plan_drops = 0
 
+    def clear(self, device_index: int | None = None) -> None:
+        """Release cached PrimTS plans, shared workspace, and route buffers.
+
+        Args:
+            device_index: CUDA device index to clear, or ``None`` to clear all devices.
+        """
+        with self._lock:
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                ws = self._workspace
+                if ws is not None and (device_index is None or ws.device.index == device_index):
+                    self._workspace = None
+                if device_index is None:
+                    if self._plans:
+                        self.plan_drops += 1
+                    self._plans.clear()
+                    self._qo_indptr.clear()
+                    self._qo_indptr_key = None
+                    self._qo_indptr_buffer_key = None
+                    self._host_route_offsets.clear()
+                    self._unmanaged_graph_resources.clear()
+                else:
+                    dropped_keys = [k for k in self._plans if k[0] == device_index]
+                    if dropped_keys:
+                        self.plan_drops += 1
+                    for key in dropped_keys:
+                        del self._plans[key]
+                    for key in [k for k in self._qo_indptr if k[0] == device_index]:
+                        del self._qo_indptr[key]
+                    if self._qo_indptr_key is not None and self._qo_indptr_key[0] == device_index:
+                        self._qo_indptr_key = None
+                        self._qo_indptr_buffer_key = None
+                    for key, (_, res_ws) in list(self._unmanaged_graph_resources.items()):
+                        if res_ws.device.index == device_index:
+                            del self._unmanaged_graph_resources[key]
+
     def _workspace_for(self, nbytes: int, device: torch.device) -> torch.Tensor:
         ws = self._workspace
         if ws is None or ws.device != device or ws.numel() < nbytes:
@@ -279,9 +316,9 @@ class _PrimsTSSparseCore:
                 stream = torch.cuda.current_stream(ws.device)
                 ws.record_stream(stream)
                 for plan in self._plans.values():
-                    prepared = plan.wrapper._prepared_plan
+                    prepared = plan.wrapper.prepared_plan
                     if prepared is not None:
-                        offsets = prepared._attention_plan._qo_indptr
+                        offsets = prepared.attention_plan.qo_indptr
                         if offsets is not None:
                             offsets.record_stream(stream)
             ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
@@ -484,7 +521,7 @@ class _PrimsTSSparseCore:
                 resources = _graph_resources.get()
                 if resources is not None or torch.cuda.is_current_stream_capturing():
                     # Retain the prepared state itself since the wrapper can replace it.
-                    prepared = plan.wrapper._prepared_plan
+                    prepared = plan.wrapper.prepared_plan
                     workspace = self._workspace
                     assert workspace is not None
                     if prepared is not None:
@@ -542,8 +579,21 @@ class _PrimsTSSparseCore:
 _CORE = _PrimsTSSparseCore()
 
 
+def clear_prims_ts_core(device_index: int | None = None) -> None:
+    """Release cached plans, workspace, and route buffers held by the process-wide QSA PrimTS core.
+
+    Call only after every CUDA graph that may replay a PrimTS launch is reset
+    and device work is synchronized. KV-cache sleep keeps its graphs; do not
+    call this function there or while another executor on the same device is live.
+
+    Args:
+        device_index: CUDA device index to clear, or ``None`` to clear all devices.
+    """
+    _CORE.clear(device_index=device_index)
+
+
 def plan_drops() -> int:
-    """How many times a new shared workspace has dropped the prepared plans of the process-wide core.
+    """How many times workspace growth or ``clear()`` dropped prepared plans of the process-wide core.
 
     The next eager run of each dropped shape prepares it again. A CUDA graph capture of that shape
     with no eager run first cannot, so a capture pass skips its eager forwards only when no plan
@@ -603,6 +653,8 @@ def prims_ts_sparse_gqa(
 __all__ = [
     "PrimsTSGraphResources",
     "capture_prims_ts_graph_resources",
+    "clear_prims_ts_core",
+    "plan_drops",
     "prims_ts_available",
     "prims_ts_sparse_gqa",
     "resolve_sparse_core_backend",

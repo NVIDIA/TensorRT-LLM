@@ -72,10 +72,12 @@ def test_image_loading_preserves_rgb_pixels(
         )
         for output in outputs:
             if output_format == "np":
+                assert isinstance(output, np.ndarray)
                 np.testing.assert_array_equal(output, expected)
                 assert output.flags.c_contiguous
             else:
                 torch.testing.assert_close(output, expected_tensor, rtol=0, atol=0)
+                assert isinstance(output, torch.Tensor)
                 assert output.is_contiguous()
 
 
@@ -111,6 +113,7 @@ def test_jpeg_decoder_error_falls_back_to_pillow(
 
     decoder.assert_called_once()
     if output_format == "np":
+        assert isinstance(output, np.ndarray)
         np.testing.assert_array_equal(output, expected)
         assert output.flags.c_contiguous
     else:
@@ -121,4 +124,5 @@ def test_jpeg_decoder_error_falls_back_to_pillow(
             .div_(255)
         )
         torch.testing.assert_close(output, expected_tensor, rtol=0, atol=0)
+        assert isinstance(output, torch.Tensor)
         assert output.is_contiguous()

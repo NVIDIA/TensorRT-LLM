@@ -45,7 +45,7 @@ class Csa2SwaSlots(OpWrapper):
     page), `writes[s, i]` that of `pos[i]` itself, `visible[l, i]` is `(pos[i] + 1) // ratio` (0 at ratio 0).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell(
             why="tep8 decode: one request, six rows (1 + 5 drafts), history inside the first page",

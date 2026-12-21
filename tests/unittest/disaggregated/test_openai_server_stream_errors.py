@@ -103,6 +103,7 @@ async def test_a_failed_request_ends_the_completion_stream_with_an_error_event()
     assert isinstance(response, StreamingResponse), getattr(response, "body", response)
     chunks = [chunk async for chunk in response.body_iterator]
     await asyncio.sleep(0)  # let the disconnect watcher task finish
+    assert isinstance(chunks[0], str)
     assert chunks[0].startswith("data: ")
     error = json.loads(chunks[0][len("data: ") :])["error"]
     assert error["message"] == _KV_ERROR

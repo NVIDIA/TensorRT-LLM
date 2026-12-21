@@ -269,8 +269,10 @@ def test_kda_mtp_replay_buffers_fit_the_gpu_byte_budget(manager_cls):
             max_gpu_total_bytes=byte_limit, enable_block_reuse=False, max_util_for_resume=1.0
         ),
     )
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     try:
-        assert mgr.use_kda_mtp_replay
+        assert mgr.kda_verify_mode is KDAVerifyMode.MTP_REPLAY
         native = mgr.impl.get_quota(GPU_LEVEL)
         assert mgr._get_external_cache_bytes(mgr.impl) == external
         assert native + external <= byte_limit
@@ -288,19 +290,22 @@ def test_v2_manager_selects_the_kda_mtp_replay(manager_cls, kda_mtp_replay):
     _requires_mtp_replay_kernels()
     num_spec = 2
     mgr = _manager(manager_cls, num_spec, kda_mtp_replay=kda_mtp_replay)
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     try:
-        assert mgr.use_kda_mtp_replay is kda_mtp_replay
+        assert mgr.kda_verify_mode is (
+            KDAVerifyMode.MTP_REPLAY if kda_mtp_replay else KDAVerifyMode.FUSED_REPLAY
+        )
         # The replay verifies one-token steps too, so they are committed after sampling.
         assert mgr.commits_every_generation_step is kda_mtp_replay
-        assert mgr.use_kda_replay_update
         assert mgr.replay_layer_group_id is not None
         layer_cache = mgr.mamba_layer_cache(mgr.mamba_pp_layers[0])
         if not kda_mtp_replay:
             assert type(mgr._kda_replay) is KDAReplayState
-            assert layer_cache.has_kda_replay_caches
+            assert layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
             return
         assert isinstance(layer_cache, KDAMtpReplayLayerCache)
-        assert layer_cache.has_kda_mtp_replay and not layer_cache.has_kda_replay_caches
+        assert layer_cache.kda_verify_mode is KDAVerifyMode.MTP_REPLAY
         capacity = KDA_MTP_REPLAY_HISTORY_SIZE + num_spec + 1
         replay_slots = layer_cache.history_k.shape[0]
         for history, dtype in (
@@ -526,6 +531,10 @@ def test_mixer_routes_single_token_generation_through_the_replay(monkeypatch):
             state_indices=state_indices,
             replay_state_indices=torch.tensor([2, 5], dtype=torch.int32, device="cuda"),
             query_start_loc_long=torch.zeros(1, dtype=torch.long, device="cuda"),
+            kda_cu_seqlens=None,
+            generation_state_indices=None,
+            generation_replay_state_indices=None,
+            generation_slot_pairs=None,
         ),
         num_contexts=0,
         num_ctx_tokens=0,
@@ -648,8 +657,13 @@ def _run_replay_rounds(accepted_per_round, suspend_after=None, slot_taken=False)
     mgr = _manager(num_spec=num_spec, kda_mtp_replay=True)
     others = []
     request = None
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
     try:
-        assert mgr.use_kda_mtp_replay and mgr.replay_layer_group_id is not None
+        assert (
+            mgr.kda_verify_mode is KDAVerifyMode.MTP_REPLAY
+            and mgr.replay_layer_group_id is not None
+        )
         (request,) = mgr.add_dummy_requests(
             [1], token_nums=[8], is_gen=True, max_num_draft_tokens=num_spec
         )
@@ -725,59 +739,81 @@ def test_kda_mtp_replay_history_follows_a_suspended_request(slot_taken):
         assert torch.equal(got, want), f"verify round {round_idx}"
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "commits", [True, False, "not_a_mamba_manager"], ids=["replay_state", "other_state", "other"]
+    "cache", ["replay_state", "other_state", "attention", "no_cache", "event_only"]
 )
 @pytest.mark.parametrize("num_contexts", [1, 3], ids=["mixed", "contexts_only"])
-def test_skip_drafting_commits_replay_states(commits, num_contexts):
-    """A step without drafts still commits its generation tokens to a replay state.
-
-    Only a recurrent-state manager is asked; another object with the same
-    attribute is not.
-    """
+def test_skip_drafting_commits_replay_states(cache, num_contexts):
+    """A step without drafts still commits its generation tokens through the acceptance event."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
         MambaHybridCacheManagerV2,
     )
-    from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+    from tensorrt_llm._torch.pyexecutor.resource_manager import (
+        SpeculativeAcceptance,
+        SpeculativeAcceptancePhase,
+    )
+    from tensorrt_llm._torch.speculative.mtp import MTPWorker
 
+    events = []
     calls = []
 
     class ReplayManager(MambaHybridCacheManagerV2):
-        commits_every_generation_step = commits is True
+        commits_every_generation_step = cache == "replay_state"
+
+        def on_speculative_acceptance(
+            self, acceptance: SpeculativeAcceptance, phase: SpeculativeAcceptancePhase
+        ) -> None:
+            events.append((acceptance, phase))
+            super().on_speculative_acceptance(acceptance, phase)
 
         def update_mamba_states(self, **kwargs):
             calls.append(kwargs)
 
-    if commits == "not_a_mamba_manager":
+    if cache == "no_cache":
+        manager = None
+    elif cache == "attention":
+        manager = object.__new__(KVCacheManagerV2)
+        manager.on_speculative_acceptance = lambda *args: events.append(args)
+    elif cache == "event_only":
         manager = SimpleNamespace(
             commits_every_generation_step=True,
-            update_mamba_states=lambda **kwargs: calls.append(kwargs),
+            on_speculative_acceptance=lambda *args: events.append(args),
         )
     else:
         manager = object.__new__(ReplayManager)
-    worker = SimpleNamespace(
-        _execute_guided_decoder_if_present=lambda logits: None,
-        _sample_tokens_for_batch=lambda logits, spec_metadata, nc, bs: torch.tensor(
-            [5, 6, 7], dtype=torch.int32
-        ),
-    )
-    state_indices = torch.tensor([4, 1, 2], dtype=torch.int32)
+    worker = MTPWorker(MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True))
+    worker._sample_tokens_for_batch = lambda *args: torch.tensor([5, 6, 7], dtype=torch.int32)
     attn_metadata = SimpleNamespace(
         num_seqs=3,
         num_contexts=num_contexts,
         kv_cache_manager=manager,
-        mamba_metadata=SimpleNamespace(state_indices=state_indices),
+    )
+    if isinstance(manager, ReplayManager):
+        attn_metadata.mamba_metadata = SimpleNamespace(
+            state_indices=torch.tensor([4, 1, 2], dtype=torch.int32)
+        )
+
+    out = worker.skip_drafting(
+        None, None, None, torch.zeros(3, 8), attn_metadata, SimpleNamespace(), None
     )
 
-    out = SpecWorkerBase.skip_drafting(
-        worker, None, None, None, torch.zeros(3, 8), attn_metadata, SimpleNamespace(), None
-    )
-
-    assert out["new_tokens"][:, 0].tolist() == [5, 6, 7]
-    if commits is not True or num_contexts == 3:
+    assert out["next_new_tokens"].tolist() == [[5], [6], [7]]
+    out["next_new_tokens"][0, 0] = 0
+    assert out["new_tokens"].tolist() == [[5], [6], [7]]
+    if cache not in ("replay_state", "event_only") or num_contexts == 3:
+        assert events == []
         assert calls == []
+        return
+    ((acceptance, phase),) = events
+    assert phase is SpeculativeAcceptancePhase.BASE_STATE
+    assert (acceptance.num_contexts, acceptance.num_gens) == (1, 2)
+    assert acceptance.num_accepted_tokens is out["new_tokens_lens"]
+    assert acceptance.leaf_positions is None
+    if cache == "event_only":
         return
     (call,) = calls
     assert call["attn_metadata"] is attn_metadata
     assert call["num_accepted_tokens"].tolist() == [1, 1, 1]
-    assert call["state_indices"] is state_indices
+    assert call["state_indices"] is attn_metadata.mamba_metadata.state_indices

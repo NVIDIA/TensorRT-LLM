@@ -33,6 +33,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     MultimodalEncoderRequestError,
     MultimodalEncoderRequestState,
+    executor_request_to_llm_request,
     get_mm_items_for_chunk,
     get_multimodal_encoder_token_lengths,
     initialize_multimodal_encoder_request,
@@ -40,6 +41,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     is_multimodal_encoder_ready,
     release_consumed_mm_items,
 )
+from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     MultimodalEagerEncoderScheduler,
@@ -52,7 +54,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Sched
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
 from tensorrt_llm.bindings import LlmRequestState
-from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.bindings.executor import ContextPhaseParams, FinishReason, Request, RequestType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalEncoderProgress,
@@ -1149,7 +1151,7 @@ def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tok
     return make_partial_executor(
         _mm_encoder_item_scheduling_enabled=True,
         max_num_active_requests=8,
-        scheduler=SimpleNamespace(context_chunk_unit_size=None, prepares_future_items=False),
+        scheduler=_scheduler(max_batch_size=max_batch_size, max_num_tokens=max_num_tokens),
         model_engine=SimpleNamespace(
             encoder_batch_size=max_batch_size,
             encoder_max_num_tokens=max_num_tokens,
@@ -1158,20 +1160,94 @@ def _executor_for_mm_admission(active_requests, *, max_batch_size=8, max_num_tok
     )
 
 
-def _waiting_item(request_id, costs=None):
+def _waiting_item(
+    request_id: int,
+    costs: list[int] | None = None,
+    *,
+    request_type: RequestType = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+) -> RequestQueueItem:
     multimodal_data = None
     if costs is not None:
         multimodal_data = {
+            "image": {"pixel_values": torch.empty(len(costs), 1)},
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 item_refs=[("image", item_idx) for item_idx in range(len(costs))],
                 encoder_token_lengths=costs,
                 output_embedding_lengths=[1] * len(costs),
             ),
         }
-    return RequestQueueItem(
-        request_id,
-        make_llm_request(request_id, multimodal_data=multimodal_data),
+    request = Request(
+        input_token_ids=[1, 2, 3],
+        max_tokens=2,
+        type=request_type,
+        context_phase_params=(
+            ContextPhaseParams([4], request_id, None, None, None, None)
+            if request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
+            else None
+        ),
     )
+    return RequestQueueItem(
+        request_id, ExecutorRequest(request, PythonRequestInputs(multimodal_data=multimodal_data))
+    )
+
+
+def test_mm_admission_generation_only_leaves_capacity_in_fcfs_order() -> None:
+    gen_only = RequestType.REQUEST_TYPE_GENERATION_ONLY
+    waiting = FCFSWaitingQueue(
+        [
+            _waiting_item(1, [4], request_type=gen_only),
+            _waiting_item(2, [4]),
+            _waiting_item(3, [1]),
+            _waiting_item(4, [1], request_type=gen_only),
+        ]
+    )
+    executor = _executor_for_mm_admission([], max_batch_size=1, max_num_tokens=4)
+
+    admitted, _ = executor._pop_from_waiting_queue(waiting, 0)
+
+    assert [item.id for item in admitted] == [1, 2]
+    assert [item.id for item in waiting] == [3, 4]
+
+
+@pytest.mark.parametrize(
+    ("state", "chunk_unit"),
+    [
+        (LlmRequestState.DISAGG_GENERATION_INIT, None),
+        (LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS, None),
+        (LlmRequestState.GENERATION_IN_PROGRESS, 4),
+        (LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER, None),
+        (LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER, 4),
+    ],
+)
+def test_mm_admission_charges_active_request_only_during_local_prefill(
+    state: LlmRequestState, chunk_unit: int | None
+) -> None:
+    parked_context = state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+    request_type = (
+        RequestType.REQUEST_TYPE_CONTEXT_ONLY
+        if parked_context
+        else RequestType.REQUEST_TYPE_GENERATION_ONLY
+    )
+    item = _waiting_item(1, [4], request_type=request_type)
+    assert item.request is not None
+    active = executor_request_to_llm_request(item.id, item.request, [], False)
+    initialize_multimodal_encoder_request(active, max_num_tokens=4)
+    active.state = state
+    if state == LlmRequestState.GENERATION_IN_PROGRESS:
+        active.context_current_position = active.prompt_len
+    executor = _executor_for_mm_admission([active], max_batch_size=1, max_num_tokens=4)
+    executor.scheduler.context_chunk_unit_size = chunk_unit
+    waiting = FCFSWaitingQueue([_waiting_item(2, [4])])
+
+    admitted, _ = executor._pop_from_waiting_queue(waiting, 1)
+    assert [entry.id for entry in admitted] == [2]
+
+    if parked_context:
+        active.state = LlmRequestState.CONTEXT_INIT
+        waiting = FCFSWaitingQueue([_waiting_item(3, [4])])
+        admitted, _ = executor._pop_from_waiting_queue(waiting, 1)
+        assert not admitted
+        assert [entry.id for entry in waiting] == [3]
 
 
 def test_mm_admission_does_not_charge_ready_active_request():
@@ -1255,12 +1331,16 @@ def test_mm_admission_passes_malformed_metadata_to_validation():
 
 
 def test_mm_admission_respects_encoder_batch_size():
-    waiting = FCFSWaitingQueue([_waiting_item(1, [1, 1]), _waiting_item(2, [1])])
+    generation = _waiting_item(3, [1], request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    waiting = FCFSWaitingQueue([generation, _waiting_item(1, [1, 1]), _waiting_item(2, [1])])
     executor = _executor_for_mm_admission([], max_batch_size=1)
+    executor._mm_encoder_work_possible = False
+    executor._open_mm_encoder_step_for([generation])
+    assert not executor._mm_encoder_work_possible
 
     admitted, _ = executor._pop_from_waiting_queue(waiting, 0)
 
-    assert [item.id for item in admitted] == [1]
+    assert [item.id for item in admitted] == [3, 1]
     assert [item.id for item in waiting] == [2]
 
 
@@ -1411,18 +1491,26 @@ def test_mrope_storage_is_retained_for_generation_and_released_at_termination() 
     request.py_mrope_position_delta = delta
     del delta
 
+    resource_manager = Mock(spec=["free_resources"])
+    sampler = Mock(spec=["release_request"])
     executor = make_partial_executor(
-        _free_request_resources=Mock(),
+        resource_manager=resource_manager,
+        sampler=sampler,
         previous_batch=SimpleNamespace(requests=[request]),
     )
-    executor._response_channel.register([request.py_request_id], Mock())
+    result_queue = Mock()
+    executor._response_channel.register([request.py_request_id], result_queue)
 
     executor._release_multimodal_resources(request)
     assert tensor_ref() is request.py_mrope_position_delta
     assert not storage_ref.expired()
     assert set(request.py_multimodal_data) == {"mrope_config"}
 
-    executor._do_terminate_request(request)
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor._free_request_resources(request)
+    assert request.py_request_resources_released
+    assert not request.py_request_terminated
+    assert executor._response_channel.result_wait_queues[request.py_request_id] is result_queue
     assert tensor_ref() is request.py_mrope_position_delta
     assert not storage_ref.expired()
     assert set(request.py_multimodal_data) == {"mrope_config"}
@@ -1433,11 +1521,15 @@ def test_mrope_storage_is_retained_for_generation_and_released_at_termination() 
     assert request.py_multimodal_data == {}
     assert tensor_ref() is None
     assert storage_ref.expired()
-    assert executor.previous_batch is not None
-    assert executor.previous_batch.requests == [request]
+    previous_batch = executor.previous_batch
+    assert isinstance(previous_batch, SimpleNamespace)
+    assert previous_batch.requests == [request]
     assert not executor._response_channel.result_wait_queues
+    assert request.py_request_terminated
 
     executor._do_terminate_request(request)
+    resource_manager.free_resources.assert_called_once_with(request)
+    sampler.release_request.assert_called_once_with(request)
     assert storage_ref.expired()
 
 
@@ -1563,7 +1655,10 @@ def _make_v2_multimodal_scheduler(
 ) -> tuple[MultimodalScheduler, dict[int, int]]:
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
+    manager.dkv = None
     manager.kv_connector_manager = None
+    manager.completion_admission_blocked.return_value = False
+    manager.reserve_context_completion.return_value = True
     manager.context_replay_tokens.return_value = None
     manager.can_share_inflight_prefix = False
     manager.tokens_per_block = 10
@@ -1614,6 +1709,12 @@ def _make_v2_multimodal_scheduler(
     return scheduler, kv_allocated
 
 
+def _inner_v2_scheduler(scheduler: MultimodalScheduler) -> KVCacheV2Scheduler:
+    inner = scheduler.scheduler
+    assert isinstance(inner, KVCacheV2Scheduler)
+    return inner
+
+
 def _make_v2_request(request_id, prompt_len, item_rows=()):
     if not item_rows:
         return make_llm_request(request_id, prompt_len=prompt_len)
@@ -1623,6 +1724,32 @@ def _make_v2_request(request_id, prompt_len, item_rows=()):
         embedding_lengths=item_rows,
         prompt_len=prompt_len,
     )
+
+
+def test_eager_scheduler_skips_request_loading_a_kv_prefix() -> None:
+    scheduler, _ = _make_v2_multimodal_scheduler(
+        kv_capacity=10,
+        max_num_tokens=10,
+        encoder_max_num_tokens=4,
+        encoder_batch_size=1,
+        scheduler_cls=MultimodalEagerEncoderScheduler,
+        context_chunk_unit_size=10,
+    )
+    active = make_mm_request(1, [4])
+    active.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+
+    output = scheduler.schedule_request([active], set())
+
+    assert output.context_requests == []
+    assert output.scheduled_mm_encoder_items is None
+    assert active.py_mm_encoder_state is not None
+    assert active.py_mm_encoder_state.item_cache_keys == [None]
+
+    executor = _executor_for_mm_admission([active], max_batch_size=1, max_num_tokens=4)
+    executor.scheduler = scheduler
+    waiting = FCFSWaitingQueue([_waiting_item(2, [4])])
+    admitted, _ = executor._pop_from_waiting_queue(waiting, 1)
+    assert [entry.id for entry in admitted] == [2]
 
 
 def test_default_wrapper_accepts_retiring_receive_probe_with_v1_scheduler() -> None:
@@ -1642,10 +1769,12 @@ def test_default_wrapper_forwards_live_retiring_receive_probe_to_v2() -> None:
         encoder_max_num_tokens=4,
         encoder_batch_size=1,
     )
-    inner = scheduler.scheduler
+    inner = _inner_v2_scheduler(scheduler)
     inner._DEADLOCK_STALL_ITERS = 2
-    inner.kv_cache_manager.kv_connector_manager = None
-    inner.kv_cache_manager.has_pending_preemption.return_value = False
+    cache_manager = inner.kv_cache_manager
+    assert isinstance(cache_manager, Mock)
+    cache_manager.kv_connector_manager = None
+    cache_manager.has_pending_preemption.return_value = False
     probe = Mock(return_value=True)
     scheduler.set_retiring_gen_receives_probe(probe)
     request = _make_v2_request(1, 10)
@@ -1682,10 +1811,12 @@ def test_wrapper_forwards_async_transfer_manager_to_v2(scheduler_cls) -> None:
         encoder_batch_size=1,
         scheduler_cls=scheduler_cls,
     )
-    inner = scheduler.scheduler
+    inner = _inner_v2_scheduler(scheduler)
     inner._DEADLOCK_STALL_ITERS = 2
-    inner.kv_cache_manager.kv_connector_manager = None
-    inner.kv_cache_manager.has_pending_preemption.return_value = False
+    cache_manager = inner.kv_cache_manager
+    assert isinstance(cache_manager, Mock)
+    cache_manager.kv_connector_manager = None
+    cache_manager.has_pending_preemption.return_value = False
     transfer_manager = Mock()
     transfer_manager.has_any_inflight_requests.return_value = True
     scheduler.set_async_transfer_manager(transfer_manager)
@@ -1710,7 +1841,7 @@ def test_wrapper_forwards_ctx_demote_threshold() -> None:
         encoder_max_num_tokens=4,
         encoder_batch_size=1,
     )
-    scheduler.scheduler._ctx_demote_uncached_tokens = 7
+    _inner_v2_scheduler(scheduler)._ctx_demote_uncached_tokens = 7
     # PyExecutor reads this to decide whether the router publishes uncached-prefill estimates.
     assert scheduler.ctx_demote_uncached_tokens == 7
 
@@ -1809,7 +1940,7 @@ def test_v2_prompt_windows_finish_when_whole_request_outputs_exceed_cache_budget
 
     assert request.context_remaining_length == 0
     assert state.item_cache_keys == [None, None, None]
-    scheduler.scheduler.kv_cache_manager.free_resources(request)
+    _inner_v2_scheduler(scheduler).kv_cache_manager.free_resources(request)
     assert kv_allocated == {}
 
 
@@ -1825,7 +1956,7 @@ def test_eager_item_behind_a_reused_prefix_does_not_block_the_first_chunk() -> N
         context_chunk_unit_size=10,
         scheduler_cls=MultimodalEagerEncoderScheduler,
     )
-    manager = scheduler.scheduler.kv_cache_manager
+    manager = _inner_v2_scheduler(scheduler).kv_cache_manager
     text_request = _make_v2_request(1, 10)
     request = _make_v2_request(2, 30, [1, 1])
     mask = torch.zeros(30, dtype=torch.int64)
@@ -1877,7 +2008,7 @@ def test_reused_prefix_item_of_a_later_chunk_does_not_hold_back_an_earlier_chunk
         context_chunk_unit_size=10,
         scheduler_cls=MultimodalEagerEncoderScheduler,
     )
-    manager = scheduler.scheduler.kv_cache_manager
+    manager = _inner_v2_scheduler(scheduler).kv_cache_manager
     text_requests = [_make_v2_request(1, 20), _make_v2_request(2, 20)]
     earlier = _make_v2_request(3, 10, [1])
     later = _make_v2_request(4, 30, [1, 1])
@@ -1959,7 +2090,7 @@ def test_v2_prompt_window_wait_releases_kv_only_when_output_capacity_blocks(
     for request in (first, waiting):
         for cache_key in request.py_mm_encoder_state.pop_all_cache_keys():
             scheduler.encoder_cache.release(cache_key)
-        scheduler.scheduler.kv_cache_manager.free_resources(request)
+        _inner_v2_scheduler(scheduler).kv_cache_manager.free_resources(request)
     assert kv_allocated == {}
 
 
@@ -1989,7 +2120,7 @@ def test_v2_whole_request_pass_does_not_rewind_a_started_window_context():
     # progress but holds no encoder outputs while it waits for its later items.
     started.context_current_position = 20
     kv_allocated[started.request_id] = 20
-    scheduler.scheduler.kv_cache_manager.kv_cache_map[started.request_id] = Mock()
+    _inner_v2_scheduler(scheduler).kv_cache_manager.kv_cache_map[started.request_id] = Mock()
 
     output = scheduler.schedule_request([first, started], set())
     assert output.scheduled_mm_encoder_items == {1: [0]}
@@ -2000,7 +2131,7 @@ def test_v2_whole_request_pass_does_not_rewind_a_started_window_context():
     for request in (first, started):
         for cache_key in request.py_mm_encoder_state.pop_all_cache_keys():
             scheduler.encoder_cache.release(cache_key)
-        scheduler.scheduler.kv_cache_manager.free_resources(request)
+        _inner_v2_scheduler(scheduler).kv_cache_manager.free_resources(request)
     assert kv_allocated == {}
 
 

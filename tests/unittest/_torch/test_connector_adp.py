@@ -357,11 +357,11 @@ def test_tp_still_waits_for_all_shards() -> None:
         req = _request(42)
         manager.request_finished(req, [5])
         worker.get_finished.return_value = ([42], [])
-        gather.return_value = [([42], []), ([], [])]
+        gather.return_value = [([42], [], False), ([], [], False)]
         assert manager.get_finished() == []
         assert manager.has_pending_transfers(42)
         worker.get_finished.return_value = ([], [])
-        gather.return_value = [([42], []), ([42], [])]
+        gather.return_value = [([42], [], False), ([42], [], False)]
         assert manager.get_finished() == [req]
 
 
@@ -1612,7 +1612,6 @@ def test_prefix_load_recovery_lifetime(
     executor._prepare_and_schedule_batch = MagicMock(return_value=(batch, None))
     executor.is_benchmark_disagg = False
     executor._check_benchmark_disagg_gate = MagicMock(return_value=(True, False))
-    executor._terminate_requests = MagicMock()
     executor._pause_requests = MagicMock()
     executor._can_queue = can_queue
     executor._finalize_adp_dummy_allocation = finalize

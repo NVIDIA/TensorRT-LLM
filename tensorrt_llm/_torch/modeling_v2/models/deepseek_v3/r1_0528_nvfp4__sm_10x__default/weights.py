@@ -92,7 +92,56 @@ from typing import Any, Callable, Iterable, Iterator
 import torch
 import torch.nn as nn
 
+from tensorrt_llm._torch.attention.weights.mla import (
+    MlaAttentionWeights,
+    bind_mla_attention_weights,
+    pack_mla_kv_b_proj,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_mode, eplb_slots
+from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
+    assert_mla_attention_weights_match_layout,
+    build_mla_attention_weight_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.attention.spec import MlaWeightLayout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import (
+    assert_cutlass_unquantized_weights_match_layout,
+    build_cutlass_unquantized_launch_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.gated_mlp import (
+    assert_nvfp4_gated_mlp_weights_match_layout,
+    assert_unquantized_gated_mlp_weights_match_layout,
+    build_nvfp4_gated_mlp_layout,
+    build_unquantized_gated_mlp_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEWeightLayout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+    build_trtllm_gen_nvfp4_launch_layout,
+)
+from tensorrt_llm._torch.moe.core.cutlass.unquantized import (
+    CutlassUnquantizedMoEWeights,
+    pack_cutlass_unquantized_fc1_weight,
+    validate_cutlass_unquantized_packed_layout,
+)
+from tensorrt_llm._torch.moe.core.gated_mlp import (
+    Nvfp4GatedMlpWeights,
+    UnquantizedGatedMlpWeights,
+    bind_unquantized_gated_mlp_weights,
+    pack_nvfp4_gated_mlp_fc1_scale,
+    pack_nvfp4_gated_mlp_fc1_weight,
+    pack_nvfp4_gated_mlp_fc2_scale,
+    pack_unquantized_gated_mlp_fc1_weight,
+    validate_nvfp4_gated_mlp_packed_layout,
+)
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
+    TrtllmGenNvfp4Weights,
+    pack_trtllm_gen_nvfp4_fc1_scale,
+    pack_trtllm_gen_nvfp4_fc1_weight,
+    pack_trtllm_gen_nvfp4_fc2_scale,
+    pack_trtllm_gen_nvfp4_fc2_weight,
+    validate_trtllm_gen_nvfp4_packed_layout,
+)
+from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
 #: `layers=ALL_LAYERS` is the common case and the default. A sentinel rather
 #: than a lambda so the table reads as data, and rather than `True` so the
@@ -197,130 +246,28 @@ def _read(entry, cut: Cut | None) -> torch.Tensor:
     return entry[cut[0]] if len(cut) == 1 else entry[cut]
 
 
-# --- relayouts, on the rank's cut ---
-
-
-def _block32_perm(rows: int, device) -> torch.Tensor:
-    """Gather index of the 32-row block shuffle: inside each aligned block of
-    32 rows, source row `4u + v` (0<=u<8, 0<=v<4) lands at destination row
-    `8v + u`."""
-    assert rows % 32 == 0, rows
-    src = torch.arange(32)
-    dst = (src % 4) * 8 + src // 4
-    idx = torch.empty(32, dtype=torch.long)
-    idx[dst] = src
-    blocks = rows // 32
-    return (idx.repeat(blocks) + torch.arange(blocks).repeat_interleave(32) * 32).to(device)
-
-
-def _interleave_perm(rows: int, device) -> torch.Tensor:
-    """Gather index that interleaves the `[up | gate]` halves of a `2*I` row
-    stack into up0, gate0, up1, gate1, ..."""
-    p = torch.empty(rows, dtype=torch.long)
-    p[0::2] = torch.arange(0, rows // 2)
-    p[1::2] = torch.arange(rows // 2, rows)
-    return p.to(device)
-
-
-def _fc1_perm(rows: int, device) -> torch.Tensor:
-    """Interleave then 32-row block shuffle, composed into one gather."""
-    return _interleave_perm(rows, device)[_block32_perm(rows, device)]
-
-
-def _swizzle(x: torch.Tensor) -> torch.Tensor:
-    """128x4 block-scale swizzle of a `[M, C]` uint8 scale matrix, returned
-    flat (`M % 128 == 0` and `C % 4 == 0` hold for every share `dims`
-    admits, so the result is exactly `M * C` bytes)."""
-    return torch.ops.trtllm.block_scale_interleave(x.contiguous())
-
-
-def _regroup_kv_b(t: torch.Tensor, core) -> torch.Tensor:
-    """This rank's `[Hr*(nope+v), C]` per-head-interleaved rows -> `[Hr*nope ; Hr*v]`,
-    at this rank's head count: the MLA context FMHA reads V as the column block
-    after every head's k_nope."""
-    d = core.dims
-    t3 = t.reshape(d.heads, d.nope + d.v_dim, d.kv_lora)
-    return torch.cat(
-        [
-            t3[:, : d.nope, :].reshape(d.heads * d.nope, d.kv_lora),
-            t3[:, d.nope :, :].reshape(d.heads * d.v_dim, d.kv_lora),
-        ],
-        dim=0,
-    ).contiguous()
-
-
-def _cat_rows(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
-    """Fused `gate_up` weight bytes: gate rows first (the half order
-    `flashinfer_silu_and_mul` reads)."""
-    return torch.cat(t, dim=0).contiguous()
-
-
-def _cat_rows_swizzle(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
-    """Fused `gate_up` scale bytes: concatenate, then one swizzle. Swizzling
-    the halves apart and concatenating after gives a different byte order."""
-    return _swizzle(torch.cat([x.view(torch.uint8) for x in t], dim=0))
-
-
-def _swizzle_only(t: torch.Tensor, core) -> torch.Tensor:
-    """`down_proj` scale bytes: swizzle in place of the row-major order."""
-    return _swizzle(t.view(torch.uint8))
-
-
-def _expert_fc1_w(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
-    """(up, gate) packed nibbles -> one expert's FC1 operand: concat
-    `[up ; gate]`, interleave, shuffle."""
-    up, gate = t
-    w = torch.cat([up, gate], dim=0)
-    return torch.index_select(w, 0, _fc1_perm(w.shape[0], w.device)).contiguous()
-
-
-def _expert_fc1_s(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
-    """(up, gate) e4m3 scales -> one expert's FC1 scale operand."""
-    up, gate = t
-    s = torch.cat([up.view(torch.uint8), gate.view(torch.uint8)], dim=0)
-    rows, cols = s.shape
-    s = torch.index_select(s, 0, _fc1_perm(rows, s.device))
-    return _swizzle(s).reshape(rows, cols)
-
-
-def _expert_fc2_w(t: torch.Tensor, core) -> torch.Tensor:
-    """`down_proj` packed nibbles -> one expert's FC2 operand (no interleave)."""
-    return torch.index_select(t, 0, _block32_perm(t.shape[0], t.device)).contiguous()
-
-
-def _expert_fc2_s(t: torch.Tensor, core) -> torch.Tensor:
-    """`down_proj` e4m3 scales -> one expert's FC2 scale operand."""
-    s = t.view(torch.uint8)
-    rows, cols = s.shape
-    s = torch.index_select(s, 0, _block32_perm(rows, s.device))
-    return _swizzle(s).reshape(rows, cols)
-
-
-def _mtp_fc1(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
-    """One bf16 MTP expert's FC1 operand: `[up ; gate]` rows, up first -- the
-    half order `fused_moe` reads, the opposite of the dense gate_up linear's."""
-    return torch.cat(t, dim=0).contiguous()
-
-
 # The runner's three per-slot output scales. The checkpoint stores reciprocals
 # (`input_scale` = 1/g_act, `weight_scale_2` = 1/g_w), so each is a product of
 # them. FC1's activation scale is the shared expert's `input_scale` -- one
 # quantization of the hidden states feeds every expert on every rank, so it has
 # to be a single value, and the shared expert's is the max over every routed
-# one -- and FC2's is the slot's expert's own.
+# one -- and FC2's is the slot's expert's own. FC1's two halves dequantize with
+# their own projection's `weight_scale_2`: the gate's in the gate scale, the up's
+# in the scale that also requantizes for FC2.
 
 
 def _out1_gate_scale(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
-    """FC1's dequantization: (shared expert FC1 `input_scale`, expert gate `weight_scale_2`)."""
+    """FC1's gate dequantization: (shared expert FC1 `input_scale`, expert gate
+    `weight_scale_2`)."""
     isc1, ws2_1 = t
     return isc1 * ws2_1
 
 
 def _out1_scale(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
-    """FC1's dequantization and FC2's requantization: (shared expert FC1 `input_scale`,
-    expert gate `weight_scale_2`, expert FC2 `input_scale`)."""
-    isc1, ws2_1, isc2 = t
-    return isc1 * ws2_1 / isc2
+    """FC1's up dequantization and FC2's requantization: (shared expert FC1 `input_scale`,
+    expert up `weight_scale_2`, expert FC2 `input_scale`)."""
+    isc1, ws2_1_up, isc2 = t
+    return isc1 * ws2_1_up / isc2
 
 
 def _out2_scale(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
@@ -501,62 +448,465 @@ _MLP_SCALARS = (
 )
 
 
-def _nvfp4_mlp(key, prefix, inter, layers):
-    """The ten rows of one NVFP4 SwiGLU MLP at this rank's intermediate slice:
-    a fused gate_up, a down, and six scalars.
+@dataclass(frozen=True)
+class MlaAttentionWeightsSpec:
+    """Group an MLA attention layer's parameter declarations, kv_b regrouping, and bundle view."""
 
-    Used twice over disjoint layer ranges -- the dense layers' own `mlp` and the MoE
-    layers' shared expert -- because the two have the same shape in terms of their own
-    intermediate width, and different widths. `inter(d)` is this rank's width; the
-    slice is over the attention TP group.
-    """
-    return (
-        W(
-            f"{key}_gu_w",
-            shape=lambda d: (2 * inter(d), d.hidden // 2),
-            dtype=torch.uint8,
-            src=_pair(f"{prefix}.gate_proj.weight", f"{prefix}.up_proj.weight"),
-            cut=_rows(lambda d: (d.mlp_tp_rank, inter(d))),
-            transform=_cat_rows,
-            layers=layers,
-        ),
-        W(
-            f"{key}_gu_s",
-            shape=lambda d: (2 * inter(d) * (d.hidden // SF_BLOCK),),
-            dtype=torch.uint8,
-            src=_pair(f"{prefix}.gate_proj.weight_scale", f"{prefix}.up_proj.weight_scale"),
-            cut=_rows(lambda d: (d.mlp_tp_rank, inter(d))),
-            transform=_cat_rows_swizzle,
-            layers=layers,
-        ),
-        W(
-            f"{key}_dn_w",
-            shape=lambda d: (d.hidden, inter(d) // 2),
-            dtype=torch.uint8,
-            src=_one(f"{prefix}.down_proj.weight"),
-            cut=_cols(lambda d: (d.mlp_tp_rank, inter(d) // 2)),
-            layers=layers,
-        ),
-        W(
-            f"{key}_dn_s",
-            shape=lambda d: (d.hidden * (inter(d) // SF_BLOCK),),
-            dtype=torch.uint8,
-            src=_one(f"{prefix}.down_proj.weight_scale"),
-            cut=_cols(lambda d: (d.mlp_tp_rank, inter(d) // SF_BLOCK)),
-            transform=_swizzle_only,
-            layers=layers,
-        ),
-        *(
+    qa_name: str = "qa"
+    q_norm_name: str = "q_norm"
+    qb_name: str = "qb"
+    kva_name: str = "kva"
+    kv_norm_name: str = "kv_norm"
+    kvb_name: str = "kvb"
+    o_name: str = "o"
+
+    def entries(self) -> tuple[W, ...]:
+        """Expand into the flat ``W`` entries for every MLA attention layer (trunk + MTP)."""
+        return (
             W(
-                f"{key}_{n}",
-                shape=lambda d: (1,),
-                dtype=torch.float32,
-                src=_scalar(f"{prefix}.{s}"),
+                self.qa_name,
+                shape=lambda d: (d.q_lora, d.hidden),
+                src=_one("model.layers.{i}.self_attn.q_a_proj.weight"),
+                layers=_attn_layers,
+            ),
+            W(
+                self.q_norm_name,
+                shape=lambda d: (d.q_lora,),
+                src=_one("model.layers.{i}.self_attn.q_a_layernorm.weight"),
+                layers=_attn_layers,
+            ),
+            W(
+                self.qb_name,
+                shape=lambda d: (d.heads * d.qk_dim, d.q_lora),
+                src=_one("model.layers.{i}.self_attn.q_b_proj.weight"),
+                cut=_rows(_q_b_block),
+                layers=_attn_layers,
+            ),
+            W(
+                self.kva_name,
+                shape=lambda d: (d.lat_dim, d.hidden),
+                src=_one("model.layers.{i}.self_attn.kv_a_proj_with_mqa.weight"),
+                layers=_attn_layers,
+            ),
+            W(
+                self.kv_norm_name,
+                shape=lambda d: (d.kv_lora,),
+                src=_one("model.layers.{i}.self_attn.kv_a_layernorm.weight"),
+                layers=_attn_layers,
+            ),
+            W(
+                self.kvb_name,
+                shape=lambda d: (d.heads * (d.nope + d.v_dim), d.kv_lora),
+                src=_one("model.layers.{i}.self_attn.kv_b_proj.weight"),
+                cut=_rows(_kv_b_block),
+                transform=lambda t, core: pack_mla_kv_b_proj(
+                    t,
+                    num_heads=core.dims.heads,
+                    qk_nope_head_dim=core.dims.nope,
+                    v_head_dim=core.dims.v_dim,
+                    kv_lora_rank=core.dims.kv_lora,
+                ),
+                layers=_attn_layers,
+            ),
+            W(
+                self.o_name,
+                shape=lambda d: (d.hidden, d.heads * d.v_dim),
+                src=_one("model.layers.{i}.self_attn.o_proj.weight"),
+                cut=_cols(_o_block),
+                layers=_attn_layers,
+            ),
+        )
+
+    def build_layout(self, d: SimpleNamespace) -> MlaWeightLayout:
+        """Build the post-TP ``MlaWeightLayout`` contract for rank-local MLA layers."""
+        return build_mla_attention_weight_layout(
+            num_heads=d.heads,
+            qk_nope_head_dim=d.nope,
+            v_head_dim=d.v_dim,
+            has_q_lora=d.q_lora is not None,
+            dtype=d.dtype,
+        )
+
+    def bind_layer(
+        self,
+        w: nn.ParameterDict,
+        d: SimpleNamespace,
+        layer_idx: int,
+    ) -> MlaAttentionWeights:
+        """Bind layer `layer_idx`'s MLA projections, absorption views, and layout contract."""
+        attn_layout = getattr(d, "attn_layout", None)
+        if attn_layout is None:
+            attn_layout = self.build_layout(d)
+        attn = bind_mla_attention_weights(
+            q_a_proj=w[f"l{layer_idx}_{self.qa_name}"],
+            q_a_layernorm=w[f"l{layer_idx}_{self.q_norm_name}"],
+            q_b_proj=w[f"l{layer_idx}_{self.qb_name}"],
+            kv_a_proj_with_mqa=w[f"l{layer_idx}_{self.kva_name}"],
+            kv_a_layernorm=w[f"l{layer_idx}_{self.kv_norm_name}"],
+            kv_b_regrouped=w[f"l{layer_idx}_{self.kvb_name}"],
+            o_proj=w[f"l{layer_idx}_{self.o_name}"],
+            hidden_size=d.hidden,
+            num_heads=d.heads,
+            q_lora_rank=d.q_lora,
+            kv_lora_rank=d.kv_lora,
+            qk_nope_head_dim=d.nope,
+            qk_rope_head_dim=d.rope_dim,
+            v_head_dim=d.v_dim,
+            layout=attn_layout,
+        )
+        assert_mla_attention_weights_match_layout(attn, attn_layout)
+        return attn
+
+
+@dataclass(frozen=True)
+class Nvfp4GatedMlpWeightsSpec:
+    """Group an NVFP4 SwiGLU MLP / shared-expert layer's entries, packing, and bundle view."""
+
+    key: str = "mlp"
+
+    def entries(
+        self,
+        prefix: str,
+        inter: Callable[[SimpleNamespace], int],
+        layers: Callable[[SimpleNamespace], Iterable[int]],
+    ) -> tuple[W, ...]:
+        """Expand into the ten flat ``W`` entries for an NVFP4 SwiGLU MLP over ``layers``."""
+        return (
+            W(
+                f"{self.key}_gu_w",
+                shape=lambda d: (2 * inter(d), d.hidden // 2),
+                dtype=torch.uint8,
+                src=_pair(f"{prefix}.gate_proj.weight", f"{prefix}.up_proj.weight"),
+                cut=_rows(lambda d: (d.mlp_tp_rank, inter(d))),
+                transform=lambda t, core: pack_nvfp4_gated_mlp_fc1_weight(t[0], t[1]),
                 layers=layers,
-            )
-            for n, s in _MLP_SCALARS
-        ),
-    )
+            ),
+            W(
+                f"{self.key}_gu_s",
+                shape=lambda d: (2 * inter(d) * (d.hidden // SF_BLOCK),),
+                dtype=torch.uint8,
+                src=_pair(f"{prefix}.gate_proj.weight_scale", f"{prefix}.up_proj.weight_scale"),
+                cut=_rows(lambda d: (d.mlp_tp_rank, inter(d))),
+                transform=lambda t, core: pack_nvfp4_gated_mlp_fc1_scale(t[0], t[1]),
+                layers=layers,
+            ),
+            W(
+                f"{self.key}_dn_w",
+                shape=lambda d: (d.hidden, inter(d) // 2),
+                dtype=torch.uint8,
+                src=_one(f"{prefix}.down_proj.weight"),
+                cut=_cols(lambda d: (d.mlp_tp_rank, inter(d) // 2)),
+                layers=layers,
+            ),
+            W(
+                f"{self.key}_dn_s",
+                shape=lambda d: (d.hidden * (inter(d) // SF_BLOCK),),
+                dtype=torch.uint8,
+                src=_one(f"{prefix}.down_proj.weight_scale"),
+                cut=_cols(lambda d: (d.mlp_tp_rank, inter(d) // SF_BLOCK)),
+                transform=lambda t, core: pack_nvfp4_gated_mlp_fc2_scale(t),
+                layers=layers,
+            ),
+            *(
+                W(
+                    f"{self.key}_{n}",
+                    shape=lambda d: (1,),
+                    dtype=torch.float32,
+                    src=_scalar(f"{prefix}.{s}"),
+                    layers=layers,
+                )
+                for n, s in _MLP_SCALARS
+            ),
+        )
+
+    def build_layout(self) -> MoEWeightLayout:
+        """Build the ``MoEWeightLayout`` contract for NVFP4 ``[gate ; up]`` MLPs."""
+        return build_nvfp4_gated_mlp_layout()
+
+    def bind_layer(
+        self,
+        w: nn.ParameterDict,
+        d: SimpleNamespace,
+        layer_idx: int,
+    ) -> Nvfp4GatedMlpWeights:
+        """Bind layer `layer_idx`'s dense MLP or shared-expert NVFP4 bundle."""
+        is_dense = layer_idx < d.dense_layers
+        inter = d.dense_inter if is_dense else d.shared_inter
+        mlp_layout = getattr(d, "mlp_layout", None)
+        if mlp_layout is None:
+            mlp_layout = self.build_layout()
+        isc1 = w[f"l{layer_idx}_{self.key}_isc1"]
+        isc2 = w[f"l{layer_idx}_{self.key}_isc2"]
+        mlp = Nvfp4GatedMlpWeights(
+            fc1_weight=w[f"l{layer_idx}_{self.key}_gu_w"],
+            fc1_weight_scale=w[f"l{layer_idx}_{self.key}_gu_s"],
+            fc2_weight=w[f"l{layer_idx}_{self.key}_dn_w"],
+            fc2_weight_scale=w[f"l{layer_idx}_{self.key}_dn_s"],
+            fc1_input_quant_scale=(1.0 / isc1).contiguous(),
+            fc1_alpha=(isc1 * w[f"l{layer_idx}_{self.key}_ws2_1"]).contiguous(),
+            fc2_input_quant_scale=(1.0 / isc2).contiguous(),
+            fc2_alpha=(isc2 * w[f"l{layer_idx}_{self.key}_ws2_2"]).contiguous(),
+            hidden_size=d.hidden,
+            intermediate_size_per_partition=inter,
+            layout=mlp_layout,
+        )
+        validate_nvfp4_gated_mlp_packed_layout(mlp)
+        assert_nvfp4_gated_mlp_weights_match_layout(mlp, mlp_layout)
+        return mlp
+
+
+@dataclass(frozen=True)
+class MtpMoEWeightsSpec:
+    """Group the MTP layer's BF16 routed-expert declarations, packing, and bundle view."""
+
+    fc1_weight_name: str = "fc1"
+    fc2_weight_name: str = "fc2"
+
+    def entries(self) -> tuple[W, ...]:
+        """Expand into the flat ``W`` entries for the MTP layer's BF16 routed slots."""
+        return (
+            W(
+                self.fc1_weight_name,
+                shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden),
+                src=_expert_window("up_proj.weight", "gate_proj.weight"),
+                cut=_rows(_expert_rows),
+                transform=lambda t, core: pack_cutlass_unquantized_fc1_weight(t[0], t[1]),
+                layers=_mtp_only,
+            ),
+            W(
+                self.fc2_weight_name,
+                shape=lambda d: (d.local_slots, d.hidden, d.moe_inter),
+                src=_expert_window("down_proj.weight"),
+                cut=_cols(_expert_cols_bf16),
+                layers=_mtp_only,
+            ),
+        )
+
+    def build_launch_layout(self, *, dtype: torch.dtype = torch.bfloat16) -> MoEWeightLayout:
+        """Build the ``MoEWeightLayout`` contract for BF16 MTP routed experts."""
+        return build_cutlass_unquantized_launch_layout(
+            act_dtype=dtype,
+            is_gated=True,
+            with_bias=False,
+        )
+
+    def bind_layer(
+        self,
+        w: nn.ParameterDict,
+        d: SimpleNamespace,
+        layer_idx: int,
+    ) -> CutlassUnquantizedMoEWeights:
+        """Bind MTP layer `layer_idx`'s BF16 routed-expert bundle and layout contract."""
+        launch_layout = getattr(d, "mtp_moe_launch_layout", None)
+        if launch_layout is None:
+            launch_layout = self.build_launch_layout(dtype=d.dtype)
+        moe = CutlassUnquantizedMoEWeights(
+            fc1_weight=w[f"l{layer_idx}_{self.fc1_weight_name}"],
+            fc2_weight=w[f"l{layer_idx}_{self.fc2_weight_name}"],
+            hidden_size=d.hidden,
+            intermediate_size_per_partition=d.moe_inter,
+            dtype=d.dtype,
+            layout=launch_layout,
+        )
+        validate_cutlass_unquantized_packed_layout(moe, is_gated=True)
+        assert_cutlass_unquantized_weights_match_layout(moe, launch_layout)
+        return moe
+
+
+@dataclass(frozen=True)
+class MtpSharedMlpWeightsSpec:
+    """Group the MTP layer's BF16 shared-expert declarations, packing, and bundle view."""
+
+    fc1_weight_name: str = "sh_gu"
+    fc2_weight_name: str = "sh_dn"
+
+    def entries(self) -> tuple[W, ...]:
+        """Expand into the flat ``W`` entries for the MTP layer's BF16 shared expert."""
+        return (
+            W(
+                self.fc1_weight_name,
+                shape=lambda d: (2 * d.shared_inter, d.hidden),
+                src=_pair(
+                    "model.layers.{i}.mlp.shared_experts.gate_proj.weight",
+                    "model.layers.{i}.mlp.shared_experts.up_proj.weight",
+                ),
+                cut=_rows(_shared_rows),
+                transform=lambda t, core: pack_unquantized_gated_mlp_fc1_weight(t[0], t[1]),
+                layers=_mtp_only,
+            ),
+            W(
+                self.fc2_weight_name,
+                shape=lambda d: (d.hidden, d.shared_inter),
+                src=_one("model.layers.{i}.mlp.shared_experts.down_proj.weight"),
+                cut=_cols(_shared_cols),
+                layers=_mtp_only,
+            ),
+        )
+
+    def build_layout(self, *, dtype: torch.dtype = torch.bfloat16) -> MoEWeightLayout:
+        """Build the ``MoEWeightLayout`` contract for the BF16 MTP shared expert."""
+        return build_unquantized_gated_mlp_layout(act_dtype=dtype)
+
+    def bind_layer(
+        self,
+        w: nn.ParameterDict,
+        d: SimpleNamespace,
+        layer_idx: int,
+    ) -> UnquantizedGatedMlpWeights:
+        """Bind MTP layer `layer_idx`'s BF16 shared-expert bundle and layout contract."""
+        shared_layout = getattr(d, "mtp_shared_layout", None)
+        if shared_layout is None:
+            shared_layout = self.build_layout(dtype=d.dtype)
+        shared = bind_unquantized_gated_mlp_weights(
+            fc1_gate_up=w[f"l{layer_idx}_{self.fc1_weight_name}"],
+            fc2_down=w[f"l{layer_idx}_{self.fc2_weight_name}"],
+            hidden_size=d.hidden,
+            intermediate_size_per_partition=d.shared_inter,
+            layout=shared_layout,
+        )
+        assert_unquantized_gated_mlp_weights_match_layout(shared, shared_layout)
+        return shared
+
+
+@dataclass(frozen=True)
+class MoEWeightsSpec:
+    """Group a trunk MoE layer's slot parameter declarations, packing transforms, and bundle view.
+
+    `entries()` expands to flat `W` rows so `ParameterDict`, streaming `load`,
+    `RELEASE_AFTER`, and `slot_weights` keep their flat per-layer layout, while
+    `bind_layer()` constructs and validates `TrtllmGenNvfp4Weights` from the same
+    parameter names without duplicating keys or FP8 scale views across files.
+    """
+
+    fc1_weight_name: str = "fc1_w"
+    fc1_scale_name: str = "fc1_s"
+    fc2_weight_name: str = "fc2_w"
+    fc2_scale_name: str = "fc2_s"
+    out1_scale_name: str = "out1_scale"
+    out1_gate_scale_name: str = "out1_gate_scale"
+    out2_scale_name: str = "out2_scale"
+    act_input_scale_name: str = "mlp_isc1"
+
+    def entries(self) -> tuple[W, ...]:
+        """Expand into the flat `W` entries for a trunk MoE layer's routed slots."""
+        # `_expert_window` yields its tensors in the order named: up_proj (w3 / fc3),
+        # then gate_proj (w1 / fc1).
+        return (
+            W(
+                self.fc1_weight_name,
+                shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // 2),
+                dtype=torch.uint8,
+                src=_expert_window("up_proj.weight", "gate_proj.weight"),
+                cut=_rows(_expert_rows),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_weight(
+                    up=t[0], gate=t[1], cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.fc1_scale_name,
+                shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // SF_BLOCK),
+                dtype=torch.uint8,
+                src=_expert_window("up_proj.weight_scale", "gate_proj.weight_scale"),
+                cut=_rows(_expert_rows),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_scale(
+                    up=t[0], gate=t[1], cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.fc2_weight_name,
+                shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // 2),
+                dtype=torch.uint8,
+                src=_expert_window("down_proj.weight"),
+                cut=_cols(_expert_cols_w),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_weight(
+                    t, cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.fc2_scale_name,
+                shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // SF_BLOCK),
+                dtype=torch.uint8,
+                src=_expert_window("down_proj.weight_scale"),
+                cut=_cols(_expert_cols_s),
+                transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_scale(
+                    t, cache=getattr(core, "_load_permute_cache", None)
+                ),
+                layers=_moe_layers,
+            ),
+            W(
+                self.out1_scale_name,
+                shape=lambda d: (d.local_slots,),
+                dtype=torch.float32,
+                src=_expert_scale(
+                    "shared_experts.gate_proj.input_scale",
+                    "up_proj.weight_scale_2",
+                    "down_proj.input_scale",
+                ),
+                transform=_out1_scale,
+                layers=_moe_layers,
+            ),
+            W(
+                self.out1_gate_scale_name,
+                shape=lambda d: (d.local_slots,),
+                dtype=torch.float32,
+                src=_expert_scale(
+                    "shared_experts.gate_proj.input_scale",
+                    "gate_proj.weight_scale_2",
+                ),
+                transform=_out1_gate_scale,
+                layers=_moe_layers,
+            ),
+            W(
+                self.out2_scale_name,
+                shape=lambda d: (d.local_slots,),
+                dtype=torch.float32,
+                src=_expert_scale("down_proj.input_scale", "down_proj.weight_scale_2"),
+                transform=_out2_scale,
+                layers=_moe_layers,
+            ),
+        )
+
+    def build_launch_layout(self, *, hidden: int, moe_inter: int) -> MoEWeightLayout:
+        """Build the post-TP ``MoEWeightLayout`` contract for trunk MoE layers."""
+        return build_trtllm_gen_nvfp4_launch_layout(
+            hidden,
+            moe_inter,
+            act_type=ActType_TrtllmGen.SwiGlu,
+            with_fc1_bias=False,
+            with_fc2_bias=False,
+        )
+
+    def bind_layer(
+        self,
+        w: nn.ParameterDict,
+        d: SimpleNamespace,
+        layer_idx: int,
+    ) -> TrtllmGenNvfp4Weights:
+        """Bind trunk MoE layer `layer_idx`'s packed operands, scales, and launch layout."""
+        launch_layout = getattr(d, "moe_launch_layout", None)
+        if launch_layout is None:
+            launch_layout = self.build_launch_layout(hidden=d.hidden, moe_inter=d.moe_inter)
+        isc1 = w[f"l{layer_idx}_{self.act_input_scale_name}"]
+        # fc1_* packs the fused up (w3 / legacy fc3) and gate (w1 / legacy fc1) matrices.
+        moe = TrtllmGenNvfp4Weights(
+            fc1_weight=w[f"l{layer_idx}_{self.fc1_weight_name}"],
+            fc1_weight_scale=w[f"l{layer_idx}_{self.fc1_scale_name}"].view(torch.float8_e4m3fn),
+            fc2_weight=w[f"l{layer_idx}_{self.fc2_weight_name}"],
+            fc2_weight_scale=w[f"l{layer_idx}_{self.fc2_scale_name}"].view(torch.float8_e4m3fn),
+            fc1_alpha=w[f"l{layer_idx}_{self.out1_gate_scale_name}"],
+            fc1_scale_c=w[f"l{layer_idx}_{self.out1_scale_name}"],
+            fc2_alpha=w[f"l{layer_idx}_{self.out2_scale_name}"],
+            hidden_size=d.hidden,
+            intermediate_size_per_partition=d.moe_inter,
+            input_quant_scale=(1.0 / isc1).contiguous(),
+            layout=launch_layout,
+        )
+        validate_trtllm_gen_nvfp4_packed_layout(moe)
+        assert_trtllm_gen_nvfp4_weights_match_layout(moe, launch_layout)
+        return moe
 
 
 class DeepseekV3DefaultWeights:
@@ -564,11 +914,19 @@ class DeepseekV3DefaultWeights:
 
     The table, and the passes over it: `declare` allocates every weight it names,
     `manifest` maps checkpoint keys onto them, `read` turns one manifest source into
-    the tensor to copy, `load` fills them. `declare` and `manifest` share one "which
-    parameters exist" decision (`_targets`), so they cannot disagree about a weight.
+    the tensor to copy, `load` fills them, and `attn_weights` / `mlp_weights` /
+    `moe_weights` / `mtp_moe_weights` / `mtp_shared_weights` bind each layer's
+    packed operands into typed weight bundles tagged with their layout contracts.
+    `declare` and `manifest` share one "which parameters exist" decision
+    (`_targets`), so they cannot disagree about a weight.
     """
 
-    RELEASE_AFTER = "_fc2_s"
+    ATTN_SPEC = MlaAttentionWeightsSpec()
+    MLP_SPEC = Nvfp4GatedMlpWeightsSpec()
+    MOE_SPEC = MoEWeightsSpec()
+    MTP_MOE_SPEC = MtpMoEWeightsSpec()
+    MTP_SHARED_SPEC = MtpSharedMlpWeightsSpec()
+    RELEASE_AFTER = f"_{MOE_SPEC.fc2_scale_name}"
 
     WEIGHTS: tuple[W, ...] = (
         # --- attention and the two layer norms: every trunk layer, and MTP ---
@@ -578,52 +936,7 @@ class DeepseekV3DefaultWeights:
             src=_one("model.layers.{i}.input_layernorm.weight"),
             layers=_attn_layers,
         ),
-        W(
-            "qa",
-            shape=lambda d: (d.q_lora, d.hidden),
-            src=_one("model.layers.{i}.self_attn.q_a_proj.weight"),
-            layers=_attn_layers,
-        ),
-        W(
-            "q_norm",
-            shape=lambda d: (d.q_lora,),
-            src=_one("model.layers.{i}.self_attn.q_a_layernorm.weight"),
-            layers=_attn_layers,
-        ),
-        W(
-            "qb",
-            shape=lambda d: (d.heads * d.qk_dim, d.q_lora),
-            src=_one("model.layers.{i}.self_attn.q_b_proj.weight"),
-            cut=_rows(_q_b_block),
-            layers=_attn_layers,
-        ),
-        W(
-            "kva",
-            shape=lambda d: (d.lat_dim, d.hidden),
-            src=_one("model.layers.{i}.self_attn.kv_a_proj_with_mqa.weight"),
-            layers=_attn_layers,
-        ),
-        W(
-            "kv_norm",
-            shape=lambda d: (d.kv_lora,),
-            src=_one("model.layers.{i}.self_attn.kv_a_layernorm.weight"),
-            layers=_attn_layers,
-        ),
-        W(
-            "kvb",
-            shape=lambda d: (d.heads * (d.nope + d.v_dim), d.kv_lora),
-            src=_one("model.layers.{i}.self_attn.kv_b_proj.weight"),
-            cut=_rows(_kv_b_block),
-            transform=_regroup_kv_b,
-            layers=_attn_layers,
-        ),
-        W(
-            "o",
-            shape=lambda d: (d.hidden, d.heads * d.v_dim),
-            src=_one("model.layers.{i}.self_attn.o_proj.weight"),
-            cut=_cols(_o_block),
-            layers=_attn_layers,
-        ),
+        *ATTN_SPEC.entries(),
         # The fp8 KV-cache scales sit under the k/v projections this MLA checkpoint does
         # not otherwise have.
         W(
@@ -647,9 +960,8 @@ class DeepseekV3DefaultWeights:
             layers=_attn_layers,
         ),
         # --- the NVFP4 MLP: the same parameter key over two layer families ---
-        *_nvfp4_mlp("mlp", "model.layers.{i}.mlp", lambda d: d.dense_inter, _dense_mlp_layers),
-        *_nvfp4_mlp(
-            "mlp",
+        *MLP_SPEC.entries("model.layers.{i}.mlp", lambda d: d.dense_inter, _dense_mlp_layers),
+        *MLP_SPEC.entries(
             "model.layers.{i}.mlp.shared_experts",
             lambda d: d.shared_inter,
             _moe_layers,
@@ -669,71 +981,7 @@ class DeepseekV3DefaultWeights:
             layers=_router_layers,
         ),
         # --- this rank's routed experts, NVFP4, at its moe_tp slice ---
-        W(
-            "fc1_w",
-            shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // 2),
-            dtype=torch.uint8,
-            src=_expert_window("up_proj.weight", "gate_proj.weight"),
-            cut=_rows(_expert_rows),
-            transform=_expert_fc1_w,
-            layers=_moe_layers,
-        ),
-        W(
-            "fc1_s",
-            shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden // SF_BLOCK),
-            dtype=torch.uint8,
-            src=_expert_window("up_proj.weight_scale", "gate_proj.weight_scale"),
-            cut=_rows(_expert_rows),
-            transform=_expert_fc1_s,
-            layers=_moe_layers,
-        ),
-        W(
-            "fc2_w",
-            shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // 2),
-            dtype=torch.uint8,
-            src=_expert_window("down_proj.weight"),
-            cut=_cols(_expert_cols_w),
-            transform=_expert_fc2_w,
-            layers=_moe_layers,
-        ),
-        W(
-            "fc2_s",
-            shape=lambda d: (d.local_slots, d.hidden, d.moe_inter // SF_BLOCK),
-            dtype=torch.uint8,
-            src=_expert_window("down_proj.weight_scale"),
-            cut=_cols(_expert_cols_s),
-            transform=_expert_fc2_s,
-            layers=_moe_layers,
-        ),
-        # --- the runner's per-slot output scales, from the slot's expert's scalars ---
-        W(
-            "out1_scale",
-            shape=lambda d: (d.local_slots,),
-            dtype=torch.float32,
-            src=_expert_scale(
-                "shared_experts.gate_proj.input_scale",
-                "gate_proj.weight_scale_2",
-                "down_proj.input_scale",
-            ),
-            transform=_out1_scale,
-            layers=_moe_layers,
-        ),
-        W(
-            "out1_gate_scale",
-            shape=lambda d: (d.local_slots,),
-            dtype=torch.float32,
-            src=_expert_scale("shared_experts.gate_proj.input_scale", "gate_proj.weight_scale_2"),
-            transform=_out1_gate_scale,
-            layers=_moe_layers,
-        ),
-        W(
-            "out2_scale",
-            shape=lambda d: (d.local_slots,),
-            dtype=torch.float32,
-            src=_expert_scale("down_proj.input_scale", "down_proj.weight_scale_2"),
-            transform=_out2_scale,
-            layers=_moe_layers,
-        ),
+        *MOE_SPEC.entries(),
         # --- every routed expert's per-tensor scalars, on every rank. The forward does not
         # read them; they are read whole so that every expert's scalars are consumed and
         # `load`'s leftover keys are exactly the unheld experts' tensors ---
@@ -775,40 +1023,9 @@ class DeepseekV3DefaultWeights:
         ),
         # bf16, not NVFP4, so a weight of its own rather than the trunk's `mlp_*`
         # at another layer: gate rows first, the half order the dense gate_up reads.
-        W(
-            "sh_gu",
-            shape=lambda d: (2 * d.shared_inter, d.hidden),
-            src=_pair(
-                "model.layers.{i}.mlp.shared_experts.gate_proj.weight",
-                "model.layers.{i}.mlp.shared_experts.up_proj.weight",
-            ),
-            cut=_rows(_shared_rows),
-            transform=_cat_rows,
-            layers=_mtp_only,
-        ),
-        W(
-            "sh_dn",
-            shape=lambda d: (d.hidden, d.shared_inter),
-            src=_one("model.layers.{i}.mlp.shared_experts.down_proj.weight"),
-            cut=_cols(_shared_cols),
-            layers=_mtp_only,
-        ),
+        *MTP_SHARED_SPEC.entries(),
         # This rank's EP window of the bf16 routed experts, at its moe_tp slice.
-        W(
-            "fc1",
-            shape=lambda d: (d.local_slots, 2 * d.moe_inter, d.hidden),
-            src=_expert_window("up_proj.weight", "gate_proj.weight"),
-            cut=_rows(_expert_rows),
-            transform=_mtp_fc1,
-            layers=_mtp_only,
-        ),
-        W(
-            "fc2",
-            shape=lambda d: (d.local_slots, d.hidden, d.moe_inter),
-            src=_expert_window("down_proj.weight"),
-            cut=_cols(_expert_cols_bf16),
-            layers=_mtp_only,
-        ),
+        *MTP_MOE_SPEC.entries(),
         # --- not per-layer ---
         W("final_norm", shape=lambda d: (d.hidden,), src="model.norm.weight", layers=None),
         W(
@@ -938,29 +1155,35 @@ class DeepseekV3DefaultWeights:
             "manifest/parameter drift",
             set(manifest.keys()) ^ set(core.w.keys()),
         )
-        for param_key, sources in manifest.items():
-            for ckpt_key, index, cut, transform in sources:
-                fill(core.w[param_key], ckpt_key, index, cut, transform)
-            # The expert relayouts allocate per-expert scratch once per local expert
-            # per layer; release it before the next parameter so peak load memory
-            # stays one layer deep.
-            if param_key.endswith(self.RELEASE_AFTER):
-                torch.cuda.empty_cache()
+        core._load_permute_cache = {}
+        try:
+            for param_key, sources in manifest.items():
+                for ckpt_key, index, cut, transform in sources:
+                    fill(core.w[param_key], ckpt_key, index, cut, transform)
+                # The expert relayouts allocate per-expert scratch once per local expert
+                # per layer; release it before the next parameter so peak load memory
+                # stays one layer deep.
+                if param_key.endswith(self.RELEASE_AFTER):
+                    torch.cuda.empty_cache()
 
-        self._share_experts(core, weights, done)
+            self._share_experts(core, weights, done)
 
-        # The shell builds lm_head vocab-parallel under TP and whole under
-        # attention DP; read the rows it built and nothing else.
-        mapping = core.model_config.mapping
-        cut, pad = lm_head_share(model.lm_head.weight.shape[0], core.dims.vocab, mapping.tp_rank)
-        fill(model.lm_head.weight, "lm_head.weight", None, cut, pad)
-        # Parameter-side coverage, the other direction: the shell's construction
-        # is topology-dependent, so name every registered parameter outside the
-        # target's own ParameterDict instead of assuming lm_head is the only one.
-        shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
-        assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
+            # The shell builds lm_head vocab-parallel under TP and whole under
+            # attention DP; read the rows it built and nothing else.
+            mapping = core.model_config.mapping
+            cut, pad = lm_head_share(
+                model.lm_head.weight.shape[0], core.dims.vocab, mapping.tp_rank
+            )
+            fill(model.lm_head.weight, "lm_head.weight", None, cut, pad)
+            # Parameter-side coverage, the other direction: the shell's construction
+            # is topology-dependent, so name every registered parameter outside the
+            # target's own ParameterDict instead of assuming lm_head is the only one.
+            shell = {n for n, _ in model.named_parameters() if not n.startswith("model.w.")}
+            assert shell == {"lm_head.weight"}, f"unfed shell parameters: {sorted(shell)}"
 
-        torch.cuda.synchronize()
+            torch.cuda.synchronize()
+        finally:
+            core._load_permute_cache = None
         leftover = checkpoint_keys - consumed
         assert leftover == expected, (
             "checkpoint coverage: leftover keys are not exactly this rank's "
@@ -976,6 +1199,26 @@ class DeepseekV3DefaultWeights:
             for entry in self.WEIGHTS
             if isinstance(entry.src, _ExpertWindow) and i in entry.layer_indices(d)
         }
+
+    def attn_weights(self, core, i: int) -> MlaAttentionWeights:
+        """Bind layer `i`'s MLA projections, absorption views, and layout contract."""
+        return self.ATTN_SPEC.bind_layer(core.w, core.dims, i)
+
+    def mlp_weights(self, core, i: int) -> Nvfp4GatedMlpWeights:
+        """Bind trunk layer `i`'s dense MLP or shared-expert NVFP4 bundle."""
+        return self.MLP_SPEC.bind_layer(core.w, core.dims, i)
+
+    def moe_weights(self, core, i: int) -> TrtllmGenNvfp4Weights:
+        """Bind trunk MoE layer `i`'s packed operands and per-slot scales."""
+        return self.MOE_SPEC.bind_layer(core.w, core.dims, i)
+
+    def mtp_moe_weights(self, core, i: int) -> CutlassUnquantizedMoEWeights:
+        """Bind MTP layer `i`'s BF16 routed-expert operands and layout contract."""
+        return self.MTP_MOE_SPEC.bind_layer(core.w, core.dims, i)
+
+    def mtp_shared_weights(self, core, i: int) -> UnquantizedGatedMlpWeights:
+        """Bind MTP layer `i`'s BF16 shared-expert operands and layout contract."""
+        return self.MTP_SHARED_SPEC.bind_layer(core.w, core.dims, i)
 
     def _host_copy_keys(self, core) -> Iterator[str]:
         """The checkpoint keys `_share_experts` reads, one per read."""
@@ -1043,6 +1286,28 @@ class DeepseekV3DefaultWeights:
                 f"{name} intermediate {full} does not split {parts} ways on "
                 f"{_ROW_ALIGN}-row NVFP4 tiles"
             )
+        dense_inter = cfg.intermediate_size // attn_tp
+        shared_inter = shared_full // attn_tp
+        moe_inter = cfg.moe_intermediate_size // m.moe_tp_size
+        heads = heads_total // attn_tp
+        dtype = core.model_config.torch_dtype
+        attn_layout = build_mla_attention_weight_layout(
+            num_heads=heads,
+            qk_nope_head_dim=cfg.qk_nope_head_dim,
+            v_head_dim=cfg.v_head_dim,
+            has_q_lora=cfg.q_lora_rank is not None,
+            dtype=dtype,
+        )
+        mlp_layout = self.MLP_SPEC.build_layout()
+        moe_launch_layout = (
+            self.MOE_SPEC.build_launch_layout(hidden=cfg.hidden_size, moe_inter=moe_inter)
+            if cfg.hidden_size % 256 == 0
+            else None
+        )
+        mtp_moe_launch_layout = (
+            self.MTP_MOE_SPEC.build_launch_layout(dtype=dtype) if mtp_enabled else None
+        )
+        mtp_shared_layout = self.MTP_SHARED_SPEC.build_layout(dtype=dtype) if mtp_enabled else None
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             hidden=cfg.hidden_size,
@@ -1050,7 +1315,7 @@ class DeepseekV3DefaultWeights:
             attention_dp=attention_dp,
             attn_tp=attn_tp,
             attn_tp_rank=attn_tp_rank,
-            heads=heads_total // attn_tp,
+            heads=heads,
             nope=cfg.qk_nope_head_dim,
             rope_dim=cfg.qk_rope_head_dim,
             v_dim=cfg.v_head_dim,
@@ -1063,11 +1328,16 @@ class DeepseekV3DefaultWeights:
             num_experts=cfg.n_routed_experts,
             mlp_tp=attn_tp,
             mlp_tp_rank=attn_tp_rank,
-            dense_inter=cfg.intermediate_size // attn_tp,
-            shared_inter=shared_full // attn_tp,
+            dense_inter=dense_inter,
+            shared_inter=shared_inter,
             moe_tp=m.moe_tp_size,
             moe_tp_rank=m.moe_tp_rank,
-            moe_inter=cfg.moe_intermediate_size // m.moe_tp_size,
+            moe_inter=moe_inter,
+            attn_layout=attn_layout,
+            mlp_layout=mlp_layout,
+            moe_launch_layout=moe_launch_layout,
+            mtp_moe_launch_layout=mtp_moe_launch_layout,
+            mtp_shared_layout=mtp_shared_layout,
             moe_ep=m.moe_ep_size,
             moe_ep_rank=m.moe_ep_rank,
             eplb=eplb_mode(core.model_config),
@@ -1076,7 +1346,7 @@ class DeepseekV3DefaultWeights:
             local_slots=layout.local_slots,
             slot_offset=layout.slot_offset,
             mtp_enabled=mtp_enabled,
-            dtype=core.model_config.torch_dtype,
+            dtype=dtype,
         )
 
 

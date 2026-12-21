@@ -8,9 +8,9 @@ accelerate>=1.15.0
 build
 colored
 cuda-python>=13
-# Diffusers 0.40 is required for MiniMax H3 support.
+# Qwen-Image 2.1 requires AutoencoderKLQwenImage21 from Diffusers 0.41.
 # Recheck H3's experimental modular imports before lifting the minor-version cap.
-diffusers>=0.40.0,<0.41
+diffusers>=0.41.0,<0.42
 safetensors>=0.8.0
 ftfy
 lazy_loader~=0.5
@@ -62,7 +62,7 @@ fastapi>=0.136.3,<0.140.0
 # Starlette 1.10+ preserves partial streams in TestClient and requires Python 3.11+.
 starlette>=1.3.1; python_version < "3.11"
 starlette>=1.10.0; python_version >= "3.11"
-uvicorn
+uvicorn>=0.41.0
 websockets
 # Decodes zstd request bodies for /v1/systemone; Python 3.14 provides compression.zstd.
 backports.zstd>=1.0.0; python_version < "3.14"

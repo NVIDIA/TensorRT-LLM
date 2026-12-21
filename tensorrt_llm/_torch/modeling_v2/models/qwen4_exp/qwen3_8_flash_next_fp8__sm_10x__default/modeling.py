@@ -46,8 +46,8 @@ position planes keep their own dtypes under all three.
 captures the core's `forward` (the body, not the shell), pads a step up to its bucket and
 replays it without calling the body. The shell therefore calls `begin_step` before the body on
 every step: the asserts, the cache-manager bind, the target choice and the prefill target's host
-bookkeeping live there. The graph breaks (the vision splice, the PLE block, each layer's
-attention core and GDN recurrence) each write rows `[:n]` of a fixed output and zero rows `[n:]`.
+bookkeeping live there. Graph breaks zero the padded input and run the PLE block, each layer's
+attention core and GDN recurrence over the live tokens.
 
 **Host offload.** The PLE n-gram table lives in device-addressable host memory: one copy per
 rank, per server or per node (`qwen4_exp/ple_host_table.py`).
@@ -71,9 +71,9 @@ request's `max_draft_len + 1` verify rows.
 * IndexShare (`index_share_for_mtp_iteration`): the draft-extend step captures each request's
   selection and the later draft steps rebuild theirs from it (`qsa_mtp_reuse_topk`).
 
-**Images and video.** The shell runs the replicated bf16 vision tower (`vision.VisionTower`)
-over the step's media and `begin_step`'s splice break writes the rows over the token embedding;
-`validate_request` refuses media the tower would assert on.
+**Images and video.** The wrapper runs the replicated bf16 tower (`vision.VisionTower`) and selects
+the multimodal embeddings for this chunk. It fuses them with the text embeddings before the
+decoder runs.
 
 Integration facts this file depends on:
 
@@ -128,11 +128,33 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.fused_sigmo
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.silu_and_mul_rows import (
     silu_and_mul_rows,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.draft_continue_rows__decode import (
+    draft_continue_select,
+    draft_rows_gather,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (
     qsa_canonical_selection,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_block_indices import (
     qsa_expand_block_indices,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_fp8_pages_to_bf16__prefill import (
+    qsa_fp8_pages_to_bf16,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_cute__prefill import (
+    qsa_index_scores_prefill,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_cute__prefill import (
+    supports as _index_scores_cute_supports,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_groups_cute__decode import (
+    index_scores_groups as index_scores_groups_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_groups_cute__decode import (
+    serves as _index_groups_cute_serves,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_split_plan__decode import (
+    index_split_plan,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reuse_topk import (
     qsa_mtp_reuse_topk,
@@ -144,8 +166,17 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_in
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_scores import (
     _takes_visible_split as _scores_take_visible_split,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_store__stable_jit import (
+    qsa_paged_index_store,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_kv_store__stable_jit import (
+    qsa_paged_kv_store,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa__stable_jit import (
+    qsa_paged_sparse_gqa,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
     qsa_paged_sparse_gqa_nvfp4,
@@ -163,6 +194,25 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback
     qsa_rollback_gather,
     qsa_rollback_restore,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_grouped_cute__decode import (
+    qsa_sparse_gqa_grouped_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_rowtile__prefill import (
+    qsa_sparse_gqa_rowtile,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_splitk_cute__decode import (
+    qsa_sparse_gqa_splitk_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_spec_step_metadata__decode import (
+    SpecStepMetadataPrologue,
+    take_step_positions,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_cluster__decode import (
+    qsa_topk_expand_cluster,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_cluster__decode import (
+    supports as _topk_expand_cluster_supports,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (
     orders_rows as _topk_expand_orders_rows,
 )
@@ -172,12 +222,62 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_exp
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (
     supports as _topk_expand_supports,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_rows_cute__prefill import (
+    qsa_topk_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_rows_cute__prefill import (
+    supports as _topk_rows_supports,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_select import (
     qsa_topk_select,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_triton_kernels__stable_jit import (
+    splitk_launch_config as _gqa_splitk_config,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_triton_kernels__stable_jit import (
+    warm_decode_buckets,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qwen4_exp_attn_decode_prologue__decode import (
+    qwen4_exp_attn_decode_prologue,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.spec_rollback_begin__verify import (
+    spec_rollback_begin,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.spec_rollback_commit import (
     spec_rollback_commit,
     spec_rollback_stage,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.lamport_allgather__index_split import (
+    build as _selection_lamport_build,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.lamport_allgather__index_split import (
+    lamport_allgather,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.mnnvl_allreduce__tp_sum import (
+    mnnvl_tp_sum,
+    mnnvl_workspace_args,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.embedding.embed_rows__decode import (
+    embed_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm__decode import (
+    low_m_bf16_mm,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
+    MAX_ROWS as _HC_ROWS_TC_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
+    qwen4_exp_hc_decode_rows_first,
+    qwen4_exp_hc_decode_rows_mix,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_tc_first__decode import (
+    MAX_ROWS as _HC_TC_FIRST_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_tc_first__decode import (
+    precompile as hc_tc_first_precompile,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_tc_first__decode import (
+    qwen4_exp_hc_decode_tc_first,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_rescale_tc import (
     BK as _HC_RESCALE_BK,
@@ -209,8 +309,37 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gat
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_post_inject import (
     qwen4_exp_post_inject,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_block_scale_moe_runner__cached_dispatch import (  # noqa: E501
+    fp8_block_scale_moe_runner,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fused_sigmoid_gate_mul_add import (
     fused_sigmoid_gate_mul_add,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_front_router_quant__decode import (
+    MAX_ROWS as _MOE_FRONT_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_front_router_quant__decode import (
+    moe_front_router_quant,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_prefill_grouped__prefill import (
+    moe_prefill_grouped,
+    prefill_grouped_ready,
+    warm_prefill_grouped,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    MAX_ROWS as _MOE_TPB_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    BlockExperts as _BlockExperts,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    SharedBlocks as _TpbShared,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    moe_tpb_decode,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.mtp_moe_combine_inject__decode import (
+    mtp_moe_combine_inject,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.renorm_moe_routing_op import (
     renorm_moe_routing_op,
@@ -231,20 +360,58 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.bf16_to_f
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.fp8_quantize_1x128 import (
     fp8_quantize_1x128,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_token_major__verify import (
+    causal_conv1d_token_major,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_update import (
     causal_conv1d_update,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.cu_seqlens_from_seq_lens import (
     cu_seqlens_from_seq_lens,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    INPLACE_MAX_TOKENS as _GDN_INPLACE_MAX_TOKENS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    _chunk_carried as _gdn_chunk_carried,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    _chunk_cp_inplace as _gdn_chunk_cp_inplace,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    _reaches_cp as _gdn_reaches_cp,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    chunk_split_first_pass,
+    cp_chunk_len_for,
+    flashinfer_chunk_gated_delta_rule,
+    split_takes_cp,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    GEOMETRIES as _GDN_REPLAY_CUTE_GEOMETRIES,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    conv_fold_supported as gdn_conv_fold_supported,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    gdn_cached_replay_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    precompile as gdn_replay_precompile,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_decode_rows_gated_norm import (
     gdn_decode_rows,
     gdn_decode_rows_gated_norm,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_inforward_tail import (
+    gdn_inforward_conv_swap,
+    gdn_inforward_tail,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (
     gdn_prefill_conv_post,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
@@ -264,90 +431,22 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
+from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
+
 from .. import ple_host_table as _ple_host
+from .._vision import QwenMultimodalModel, QwenTokenEmbedding
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
-from .ops.attention.draft_continue_rows__decode import draft_continue_select, draft_rows_gather
-from .ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
-from .ops.attention.qsa_index_scores_cute__prefill import qsa_index_scores_prefill
-from .ops.attention.qsa_index_scores_cute__prefill import supports as _index_scores_cute_supports
-from .ops.attention.qsa_index_scores_groups_cute__decode import (
-    index_scores_groups as index_scores_groups_cute,
-)
-from .ops.attention.qsa_index_scores_groups_cute__decode import serves as _index_groups_cute_serves
-from .ops.attention.qsa_index_split_plan__decode import index_split_plan
-from .ops.attention.qsa_paged_index_store import qsa_paged_index_store
-from .ops.attention.qsa_paged_kv_store import qsa_paged_kv_store
-from .ops.attention.qsa_paged_sparse_gqa import qsa_paged_sparse_gqa
-from .ops.attention.qsa_sparse_gqa_grouped_cute__decode import qsa_sparse_gqa_grouped_cute
-from .ops.attention.qsa_sparse_gqa_rowtile__prefill import qsa_sparse_gqa_rowtile
-from .ops.attention.qsa_sparse_gqa_splitk_cute__decode import qsa_sparse_gqa_splitk_cute
-from .ops.attention.qsa_spec_step_metadata__decode import (
-    SpecStepMetadataPrologue,
-    take_step_positions,
-)
-from .ops.attention.qsa_topk_expand_cluster__decode import qsa_topk_expand_cluster
-from .ops.attention.qsa_topk_expand_cluster__decode import supports as _topk_expand_cluster_supports
-from .ops.attention.qsa_topk_rows_cute__prefill import qsa_topk_rows
-from .ops.attention.qsa_topk_rows_cute__prefill import supports as _topk_rows_supports
-from .ops.attention.qsa_triton_kernels__stable_jit import splitk_launch_config as _gqa_splitk_config
-from .ops.attention.qsa_triton_kernels__stable_jit import warm_decode_buckets
-from .ops.attention.qwen4_exp_attn_decode_prologue__decode import qwen4_exp_attn_decode_prologue
-from .ops.attention.spec_rollback_begin__verify import spec_rollback_begin
 from .ops.comm.hc_allreduce_inject_norm__tp_sum import fits as _hc_ar_inject_operands_fit
 from .ops.comm.hc_allreduce_inject_norm__tp_sum import hc_allreduce_inject_norm
-from .ops.comm.lamport_allgather__index_split import build as _selection_lamport_build
-from .ops.comm.lamport_allgather__index_split import lamport_allgather
-from .ops.comm.mnnvl_allreduce__tp_sum import mnnvl_tp_sum, mnnvl_workspace_args
 from .ops.comm.moe_a2a__dp_dispatch_combine import build_strategy as _build_moe_a2a
 from .ops.comm.moe_a2a__dp_dispatch_combine import moe_a2a_combine, moe_a2a_dispatch
-from .ops.embedding.embed_rows__decode import embed_rows
-from .ops.gemm.low_m_bf16_mm__decode import low_m_bf16_mm
-from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import MAX_ROWS as _HC_ROWS_TC_ROWS
-from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
-    qwen4_exp_hc_decode_rows_first,
-    qwen4_exp_hc_decode_rows_mix,
-)
-from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import MAX_ROWS as _HC_TC_FIRST_ROWS
-from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import precompile as hc_tc_first_precompile
-from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import qwen4_exp_hc_decode_tc_first
-from .ops.moe.fp8_block_scale_moe_runner import (
-    fp8_block_scale_moe_front,
-    fp8_block_scale_moe_runner,
-)
-from .ops.moe.moe_front_router_quant__decode import MAX_ROWS as _MOE_FRONT_ROWS
-from .ops.moe.moe_front_router_quant__decode import moe_front_router_quant
-from .ops.moe.moe_prefill_grouped__prefill import (
-    moe_prefill_grouped,
-    prefill_grouped_ready,
-    warm_prefill_grouped,
-)
-from .ops.moe.moe_tpb_decode__decode import MAX_ROWS as _MOE_TPB_ROWS
-from .ops.moe.moe_tpb_decode__decode import BlockExperts as _BlockExperts
-from .ops.moe.moe_tpb_decode__decode import SharedBlocks as _TpbShared
-from .ops.moe.moe_tpb_decode__decode import moe_tpb_decode
-from .ops.moe.mtp_moe_combine_inject__decode import mtp_moe_combine_inject
-from .ops.ssm.causal_conv1d_token_major__verify import causal_conv1d_token_major
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import INPLACE_MAX_TOKENS as _GDN_INPLACE_MAX_TOKENS
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import _chunk_carried as _gdn_chunk_carried
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import _chunk_cp_inplace as _gdn_chunk_cp_inplace
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import _reaches_cp as _gdn_reaches_cp
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import (
-    chunk_split_first_pass,
-    cp_chunk_len_for,
-    flashinfer_chunk_gated_delta_rule,
-    split_takes_cp,
-)
-from .ops.ssm.gdn_cached_replay_cute__verify import GEOMETRIES as _GDN_REPLAY_CUTE_GEOMETRIES
-from .ops.ssm.gdn_cached_replay_cute__verify import conv_fold_supported as gdn_conv_fold_supported
-from .ops.ssm.gdn_cached_replay_cute__verify import gdn_cached_replay_cute
-from .ops.ssm.gdn_cached_replay_cute__verify import precompile as gdn_replay_precompile
+from .ops.moe.fp8_block_scale_moe_front import fp8_block_scale_moe_front
 from .ops.ssm.gdn_in_proj_conv__verify import CONV_DIM as _GDN_IN_PROJ_CONV_DIM
 from .ops.ssm.gdn_in_proj_conv__verify import N_OUT as _GDN_IN_PROJ_N_OUT
 from .ops.ssm.gdn_in_proj_conv__verify import fused_tactic as _gdn_in_proj_conv_fused_tactic
 from .ops.ssm.gdn_in_proj_conv__verify import gdn_in_proj_conv
-from .ops.ssm.gdn_inforward_tail import gdn_inforward_conv_swap, gdn_inforward_tail
 
 # `moe_config.backend` requests served by the trunk's routed experts (`fp8_block_scale_moe_runner`).
 _TRUNK_MOE_BACKENDS = ("AUTO", "TRTLLM")
@@ -513,7 +612,7 @@ _GDN_CONV_PDL_WAIT = get_env_enable_pdl()
 #: Whether a decode step's QSA index scoring (`_decode_index_selection`) launches with PDL: its
 #: kernels wait before their first read and the decode prologue triggers at its start.
 _INDEX_SCORES_PDL = get_env_enable_pdl()
-#: Request groups (this rank's share) from which verify index scoring takes this target's CuTe
+#: Request groups (this rank's share) from which verify index scoring takes the CuTe
 #: kernel (`qsa_index_scores_groups_cute__decode`) over the family's Triton one. It sums in another
 #: order (~7e-8 relative), so a row's top-k can differ only at a near-tie.
 _INDEX_SCORES_CUTE_MIN_GROUPS = 8
@@ -907,7 +1006,7 @@ class _DraftBound(NamedTuple):
 
 class Qwen4ExpDefaultModelingV2(DecoderModel):
     def __init__(self, model_config: ModelConfig, composite_config: PretrainedConfig):
-        """`composite_config` carries the vision config and media ids the text config lacks."""
+        """`composite_config` supplies the media token IDs used by the text decoder."""
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
@@ -1047,9 +1146,6 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         self.ple_host_mode = _ple_host.host_table_mode()
         self._ple_table_host = None
 
-        vcfg = getattr(composite_config, "vision_config", None)
-        assert vcfg is not None, "the composite config carries no vision_config"
-        self.vision_config = vcfg
         self.image_token_id = int(composite_config.image_token_id)
         self.video_token_id = int(composite_config.video_token_id)
 
@@ -1099,6 +1195,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
 
         # Every weight but the n-gram table; meta-init intercepts torch.empty.
         self.w = _weights.MODEL_WEIGHTS.declare(d)
+        self.embed_tokens = QwenTokenEmbedding(self.w)
 
         # Derived once after load (`post_load_weights`).
         self._gdn_gating: dict | None = None
@@ -1542,7 +1639,12 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         Per-row conv windows feed `update_mamba_states`; the recurrent state uses cached replay."""
         _pool.require(
             cm,
-            ("is_speculative", "mamba_layer_cache", "get_replay_state_update_metadata"),
+            (
+                "is_speculative",
+                "mamba_layer_cache",
+                "get_replay_state_update_metadata",
+                "gdn_verify_mode",
+            ),
             "binds the verify step's per-step state buffers and replay metadata",
         )
         assert cm.is_speculative(), (
@@ -1561,7 +1663,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 "(TRTLLM_USE_GDN_REPLAY=0), which this target does not assemble; leave "
                 "TRTLLM_USE_GDN_REPLAY unset for the cached replay"
             )
-        assert not getattr(cm, "use_gdn_flashinfer_ring_replay", False), (
+        assert cm.gdn_verify_mode is not GDNVerifyMode.FLASHINFER_RING_REPLAY, (
             "the manager laid its replay history out for the FlashInfer ring kernel; this "
             "target runs the double-buffered Triton cached replay"
         )
@@ -1669,15 +1771,13 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor | None,
         position_ids: torch.IntTensor | None,
-        inputs_embeds: torch.FloatTensor | None = None,
         lora_params: dict | None = None,
         spec_metadata=None,
-        vision: tuple | None = None,
     ) -> None:
         """Validate the step, bind the cache manager and let the chosen target prepare it.
 
         All host reads happen here: a breakable prefill CUDA graph replays `forward` without
-        calling it. `vision` is `(rows, mm_token_indices)` when the step carries media."""
+        calling it."""
         assert self._prefill is not None and self._decode is not None, (
             "load_weights must run before forward"
         )
@@ -1685,10 +1785,6 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         assert isinstance(attn_metadata, TrtllmAttentionMetadata)
         assert lora_params is None, "LoRA is not implemented by this target"
         assert input_ids is not None, "this target's PLE layer hashes token ids"
-        assert inputs_embeds is None, (
-            "this target computes its token embedding itself; an engine-supplied "
-            "inputs_embeds is not implemented"
-        )
         # One-model MTP-Eagle captures no trunk layer, so the trunk owes no capture hook.
         assert (spec_metadata is not None) == self.mtp_enabled, (
             f"spec_metadata {'arrived' if spec_metadata is not None else 'is absent'} but the "
@@ -1699,9 +1795,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
             self._bind_cache_manager(attn_metadata, position_ids)
         target = self._select_target(attn_metadata)
         if target is self._prefill:
-            target.prepare(attn_metadata, input_ids, position_ids, vision, spec_metadata)
-        else:
-            assert vision is None, "a generation-only step carries vision rows"
+            target.prepare(attn_metadata, input_ids, position_ids, spec_metadata)
         self._decode_graph_step = attn_metadata.is_cuda_graph and attn_metadata.num_contexts == 0
         self._step_begun = True
 
@@ -1731,9 +1825,16 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 attn_metadata,
                 input_ids=input_ids,
                 position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
                 **kwargs,
             )
-        return step(attn_metadata, input_ids=input_ids, position_ids=position_ids, **kwargs)
+        return step(
+            attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
 
     def split_spec_output(self, output) -> tuple[torch.Tensor, torch.Tensor]:
         """Split speculative `forward` output into `final` `[T, hidden]` and `hc` `[T, stream]`.
@@ -3900,6 +4001,17 @@ def _sparse_gqa_rowtile(
     )
 
 
+def _grouped_takes(kv, q, selected, rows_per_request: int) -> bool:
+    """Whether `_sparse_gqa` sends decode rows `q`, `rows_per_request` consecutive rows a
+    request, to `qsa_sparse_gqa_grouped_cute`."""
+    return (
+        kv.k_scale is None
+        and rows_per_request > 1
+        and q.shape[0] >= _GROUPED_DECODE_MIN_REQUESTS * rows_per_request
+        and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, rows_per_request)
+    )
+
+
 def _sparse_gqa(
     core,
     kv,
@@ -3919,11 +4031,7 @@ def _sparse_gqa(
     `output_gate` `[rows, Hq * D]` or `[rows, Hq, D]` makes the result `bf16(attn) *
     sigmoid(gate)`, and `rows_per_request` is the consecutive rows of each request."""
     if kv.k_scale is None and query_positions is None:
-        if (
-            rows_per_request > 1
-            and q.shape[0] >= _GROUPED_DECODE_MIN_REQUESTS * rows_per_request
-            and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, rows_per_request)
-        ):
+        if _grouped_takes(kv, q, selected, rows_per_request):
             return qsa_sparse_gqa_grouped_cute(
                 q,
                 kv.k,
@@ -4149,7 +4257,6 @@ class _PrefillStep(NamedTuple):
     gdn: tuple
     ple: tuple
     qsa: tuple
-    vision: tuple | None
     # A verify step: the generation rows' side-cache writes are staged for the rollback.
     stage: bool = False
     # fp8 pool only: `_fp8_context_pages`.
@@ -4188,7 +4295,7 @@ class PrefillTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._step: _PrefillStep | None = None
-        # `_attn_dispatch` by (rows, score-table width).
+        # `_attn_dispatch` by (rows, score-table width, pool dtype).
         self._attn_dispatch_memo: dict = {}
         self._coords_buf: torch.Tensor | None = None
         # Keyed CUDA graphs on short buckets; a key without a graph runs the eager core.
@@ -4239,7 +4346,9 @@ class PrefillTarget:
             and self._sequence_parallel[1] == 2
             and _own_ipc(core)
         ):
-            from .ops.comm.ce_exchange__sp_pair import CopyEngineExchange
+            from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.ce_exchange__sp_pair import (
+                CopyEngineExchange,
+            )
 
             rows = -(-core.max_num_tokens // 2)
             self._ce_exchange = CopyEngineExchange.create(core.mapping, rows * core.hidden * 2)
@@ -4409,12 +4518,12 @@ class PrefillTarget:
             return self._reduce_overlapped(attn_out, L.o)
         return self._block_sum(cublas_mm(attn_out, L.o))
 
-    def _attn_dispatch(self, rows: int, width: int) -> tuple:
+    def _attn_dispatch(self, rows: int, width: int, kv_dtype: torch.dtype) -> tuple:
         """The sparse context path's launch choices that depend on its row count.
 
         A `T`-row graph is bitwise the eager break only where these match the `n` rows'."""
         memo = self._attn_dispatch_memo
-        hit = memo.get((rows, width))
+        hit = memo.get((rows, width, kv_dtype))
         if hit is not None:
             return hit
         core = self.core
@@ -4422,7 +4531,7 @@ class PrefillTarget:
         q = torch.empty((rows, core.index_heads, core.index_head_dim), device="meta")
         scores = torch.empty((rows, width), device="meta")
         heads_kv = core.heads_kv
-        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel)
+        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel, kv_dtype)
         topk = torch.empty((rows, core.block_topk), dtype=torch.int32, device="meta")
         hit = (
             _scores_take_visible_split(q, True, False),
@@ -4431,7 +4540,7 @@ class PrefillTarget:
             _topk_expand_supports(scores),
             gqa,
         )
-        memo[(rows, width)] = hit
+        memo[(rows, width, kv_dtype)] = hit
         return hit
 
     def _attn_graph_key(self, proj, proj_qkv, index_scratch, attn_out, i):
@@ -4456,8 +4565,8 @@ class PrefillTarget:
             return None
         block_table = step.qsa[6]
         width = block_table.shape[1] * step.qsa[7] // core.compress_ratio
-        dispatch = self._attn_dispatch(n, width)
-        if dispatch != self._attn_dispatch(rows, width):
+        dispatch = self._attn_dispatch(n, width, kv.k.dtype)
+        if dispatch != self._attn_dispatch(rows, width, kv.k.dtype):
             return None
         pools = core._bound.pools
         return (
@@ -4646,6 +4755,7 @@ class PrefillTarget:
                     tokens_per_block,
                     logical[lo:hi] if context_rows else None,
                     pages,
+                    rows_per_request=1 if context_rows else step.attn["predicted_tokens_per_seq"],
                 )
                 attn_out[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
         else:
@@ -4747,7 +4857,7 @@ class PrefillTarget:
         pools = core._bound.pools
         ssm_states = pools.ssm[i]
         mixed_qkv, _, a, b = torch.split(proj, core.in_proj_split, 1)
-        # Padding rows are finite (the splice zeroes their embedding).
+        # The input stream starts at zero for every padded token.
         q, k, v, g, beta = self._gdn_prefill_prep(mixed_qkv, a, b, L, i, qsl_all, si_all, hi_all)
         heads = max(core.num_k_heads, core.num_v_heads)
         sp = step.split
@@ -5124,13 +5234,8 @@ class PrefillTarget:
         ids = self._step.input_ids.index_select(0, sp.ngram_win)
         ngram_pool.index_copy_(0, sp.tail_slots, ids.view(sp.k, -1).to(ngram_pool.dtype))
 
-    def _splice(self, h) -> None:
-        """Break: write vision rows over their placeholders in `h`; zero rows `[n:]`."""
-        step = self._step
-        if step.vision is not None:
-            rows, mm_token_indices = step.vision
-            h.index_copy_(0, mm_token_indices, rows)
-        h[step.num_tokens :].zero_()
+    def _zero_padding(self, hc: torch.Tensor, start: int) -> None:
+        hc[max(0, self._step.num_tokens - start) :].zero_()
 
     # -------------------------------------------------------------- forward ---
 
@@ -5139,7 +5244,6 @@ class PrefillTarget:
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor,
         position_ids: torch.IntTensor,
-        vision: tuple | None,
         spec_metadata=None,
     ) -> None:
         """Build the step's host-side state (`_PrefillStep`) once, before the forward; on a
@@ -5287,7 +5391,6 @@ class PrefillTarget:
             gdn=gdn_state,
             ple=ple_state,
             qsa=qsa,
-            vision=vision,
             stage=is_verify,
             fp8_pages=fp8_pages,
             rowtile_groups=rowtile_groups,
@@ -5404,18 +5507,20 @@ class PrefillTarget:
     def forward(
         self,
         attn_metadata: AttentionMetadata,
-        input_ids: torch.IntTensor,
+        input_ids: torch.IntTensor | None,
         position_ids: torch.IntTensor,
+        inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ):
         """Run the trunk over `T` rows: the batch's `n`, or the prefill CUDA graph bucket's.
 
         A breakable graph captures this body per bucket and replays it without this Python, so
         nothing here reads the step: ops are row-wise over `T`, and step-dependent work runs in
-        the breaks (`_splice`, `_ple_block`, `_attention_core`, `_gdn_core`), each writing rows
-        `[:n]` of a fixed output allocated here and zeroing rows `[n:]`."""
+        the breaks (`_zero_padding`, `_ple_block`, `_attention_core`, `_gdn_core`). They keep
+        the live activations in `[:n]` and zero the padding in `[n:]`."""
         core = self.core
-        num_tokens = input_ids.shape[0]
+        h = core.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
+        num_tokens = h.shape[0]
         assert num_tokens == self._step.physical_tokens, (
             f"the forward got {num_tokens} activation rows and prepare saw "
             f"{self._step.physical_tokens}"
@@ -5423,9 +5528,6 @@ class PrefillTarget:
         pos3 = _copy_positions(position_ids)
         pos = pos3[0]
 
-        # The token embedding (replicated) with this step's vision rows spliced in.
-        h = nn.functional.embedding(input_ids, core.w["embed"])
-        eager_on_graph(h, inner=self._splice)
         dt = h.dtype
         dev = h.device
         # Sequence parallelism (`_sp_split`): the stream runs on this rank's rows `[lo, hi)`;
@@ -5451,6 +5553,7 @@ class PrefillTarget:
 
         hc_count = core.hc_count
         hc = torch.cat([h[lo:hi]] * hc_count, -1)
+        eager_on_graph(hc, lo, inner=self._zero_padding)
         layers, S = self._layers, self._stack
         pad_rows = self._step.dp_pad_rows
         pad_mask = self._pad_mask(num_tokens, dev)
@@ -5554,11 +5657,14 @@ class PrefillTarget:
         # Host-side readiness, recorded in program order.
         md.qsa_shared_topk_captured_slots.add(slot)
 
-    def _draft_extend_query_rows(self, md, draft, qkv, q_index, num_ctx: int, rows: int):
+    def _draft_extend_query_rows(
+        self, md, draft, qkv, q_index, num_ctx: int, rows: int, rows_per_request: int
+    ):
         """Draft-layer sparse attention on a draft-extend step with context rows, over only the
         rows the draft loop continues from (each context request's last row, every generation
         row); the worker discards the rest. Query rows score row by row, since a chunk's last row
-        sees every key the chunk stored. Returns `(out, query)`: `[n, q_width]`, int64 rows."""
+        sees every key the chunk stored; the generation rows come `rows_per_request` a request.
+        Returns `(out, query)`: `[n, q_width]`, int64 rows."""
         core = self.core
         num_contexts = md.num_contexts
         ends = torch.cumsum(md.seq_lens_cuda[:num_contexts].to(torch.int64), 0) - 1
@@ -5594,17 +5700,31 @@ class PrefillTarget:
             selected,
         )
         # q keeps the packed rows' strides (gathered whole), so the call shares the draft decode
-        # step's split-K geometry and the kernels its warmup compiled.
-        out = _sparse_gqa(
-            core,
-            draft.kv,
-            _packed_q(core, qkv.index_select(0, query)),
-            md.qsa_block_table,
-            selected,
-            req_idx,
-            md.tokens_per_block,
-            None,
-        )
+        # step's geometry and the kernels its warmup compiled.
+        q = _packed_q(core, qkv.index_select(0, query))
+        tpb, table = md.tokens_per_block, md.qsa_block_table
+        c = num_contexts
+        if _grouped_takes(draft.kv, q[c:], selected[c:], rows_per_request):
+            # One row a context request (split-K), then `rows_per_request` a generation
+            # request (request-grouped).
+            out = torch.cat(
+                [
+                    _sparse_gqa(core, draft.kv, q[:c], table, selected[:c], req_idx[:c], tpb, None),
+                    _sparse_gqa(
+                        core,
+                        draft.kv,
+                        q[c:],
+                        table,
+                        selected[c:],
+                        req_idx[c:],
+                        tpb,
+                        None,
+                        rows_per_request=rows_per_request,
+                    ),
+                ]
+            )
+        else:
+            out = _sparse_gqa(core, draft.kv, q, table, selected, req_idx, tpb, None)
         return torch.reshape(out, [n, core.q_width]), query
 
     def mtp_forward(
@@ -5673,7 +5793,7 @@ class PrefillTarget:
         if sparse and num_ctx and not share:
             kv = draft.kv
             _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
-            out, query = self._draft_extend_query_rows(md, draft, qkv, q_index, num_ctx, rows)
+            out, query = self._draft_extend_query_rows(md, draft, qkv, q_index, num_ctx, rows, p)
             if core.dp_size == 1:
                 # Only the query rows are read: the tail runs on them, the rest stay zero.
                 attn, tail_rows = out, query
@@ -5797,6 +5917,8 @@ class DecodeTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._index_split = _index_split_group(core)
+        # `rows_per_request` values whose draft-extend grouped geometry the draft step compiled.
+        self._draft_extend_warmed: set[int] = set()
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -6119,6 +6241,7 @@ class DecodeTarget:
         attn_metadata: AttentionMetadata,
         input_ids: torch.IntTensor | None = None,
         position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
         **kwargs,
     ):
         core = self.core
@@ -6133,7 +6256,9 @@ class DecodeTarget:
         pos = pos3[0]
         coords = torch.transpose(torch.reshape(position_ids, [_QSA_POSITION_AXES, -1]), 0, 1)
 
-        if input_ids.dim() == 1 and input_ids.is_contiguous():
+        if inputs_embeds is not None:
+            hc = torch.cat([inputs_embeds] * core.hc_count, -1)
+        elif input_ids.dim() == 1 and input_ids.is_contiguous():
             # The embedding and its replication over the streams in one launch.
             hc = embed_rows(input_ids, core.w["embed"], core.hc_count, False)
         else:
@@ -6484,6 +6609,18 @@ class DecodeTarget:
                 ),
                 [n, core.q_width],
             )
+            if cont is not None and p not in self._draft_extend_warmed:
+                # A draft-extend step sends its generation rows to the grouped kernel ungated,
+                # `p` a request, over this pool and with this packed q's strides, while this step
+                # attends one row a request: compile that geometry here, where warm-up runs.
+                q_rows = _packed_q(core, qkv)
+                sel_rows = selected.new_empty([rows, selected.shape[1]])
+                if _grouped_takes(kv, q_rows, sel_rows, p):
+                    qsa_sparse_gqa_grouped_cute.warm(
+                        q_rows, kv.k, kv.v, block_table, sel_rows, req_idx, tokens_per_block,
+                        core.softmax_scale, p,
+                    )  # fmt: skip
+                    self._draft_extend_warmed.add(p)
         else:
             attn = thop_attention(
                 q=qkv,
@@ -6922,6 +7059,8 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
 
         `route` calls it once the GPU, `layout` (routing's `_LAYOUTS`) and draft path match,
         so `auto` falls back to the built-in implementation instead of failing later."""
+        if layout in ("tep8", "dep16", "dep32"):
+            raise NoTarget(f"{layout} is served by the NVFP4 target only")
         cfg = model_config.pretrained_config
         text = getattr(cfg, "text_config", None)
         vision = getattr(cfg, "vision_config", None)
@@ -7043,11 +7182,6 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
                 f"kv_cache_config.max_attention_window={windows}; the target implements no "
                 "sliding window: every attention layer's window is max_seq_len"
             )
-        if getattr(llm_args.multimodal_config, "vision_gpu_normalize", False):
-            raise NoTarget(
-                "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
-                "pixels, and the vision tower runs at the bf16 activation dtype"
-            )
         kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
         if kv_cache_quant_algo not in (None, QuantAlgo.FP8, QuantAlgo.NVFP4):
             raise NoTarget(
@@ -7088,8 +7222,7 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
         assert cfg is not None
-        # Adopt the normalized text tower as the config in place: the pools are sized from it,
-        # and the engine keeps its own reference to this `ModelConfig`.
+        # Adopt the text config on the decoder's copy. The composite publishes it for pool sizing.
         text = getattr(cfg, "text_config", None)
         assert text is not None, (
             "this target is the language tower of the composite Qwen4-Exp export; "
@@ -7155,25 +7288,13 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
         # Media placeholder ids, built lazily (`__init__` runs under meta init).
         self._mm_token_ids_value = (self.model.image_token_id, self.model.video_token_id)
         self._mm_token_ids_cache: torch.Tensor | None = None
-        # Replicated on every rank; built once the weights are real (`post_load_weights`).
-        self.vision_tower: _vision.VisionTower | None = None
 
     @property
     def multimodal_token_ids(self) -> torch.Tensor:
-        """Placeholder ids whose rows vision embeddings replace (in vocabulary here, so the
-        executor's out-of-vocabulary fallback would select nothing)."""
+        """Image and video placeholder IDs in the decoder vocabulary."""
         if self._mm_token_ids_cache is None:
             self._mm_token_ids_cache = torch.tensor(self._mm_token_ids_value, dtype=torch.int32)
         return self._mm_token_ids_cache
-
-    @property
-    def multimodal_data_device_paths(self) -> list[str]:
-        """`multimodal_data` tensors moved to the device; the `(t, h, w)` grids stay on the host."""
-        return list(_vision.DEVICE_PATHS)
-
-    def validate_request(self, request) -> None:
-        """Reject at admission a media request the vision tower would assert on."""
-        _vision.validate_request(self.vision_tower, request)
 
     def forward(
         self,
@@ -7184,20 +7305,22 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
         return_context_logits: bool = False,
         spec_metadata=None,
         lora_params: dict | None = None,
+        raw_input_ids: torch.IntTensor | None = None,
         **kwargs,
     ):
-        """One engine step: `begin_step`, the vision tower (the inherited forward drops
-        `multimodal_params`), then the trunk; with a spec worker the shell gathers the verified
-        logits rows (`spec_metadata.gather_ids`) and hands the worker the ungathered stream."""
+        """Run the trunk with fused embeddings and keep the original token IDs for PLE and MTP."""
+        if raw_input_ids is None:
+            raw_input_ids = input_ids
         self.model.begin_step(
             attn_metadata,
-            input_ids,
+            raw_input_ids,
             position_ids,
-            inputs_embeds=inputs_embeds,
             lora_params=lora_params,
             spec_metadata=spec_metadata,
-            vision=_vision.multimodal_embeds(self.vision_tower, kwargs),
         )
+        if attn_metadata.num_contexts == 0:
+            # Decode runs PLE in the body. Prefill reads IDs from the step prepared above.
+            input_ids = raw_input_ids
         if self.spec_worker is None:
             assert spec_metadata is None, (
                 "spec_metadata arrived without a spec worker; this engine was built without a "
@@ -7222,7 +7345,6 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
                 inputs_embeds=inputs_embeds,
                 lora_params=lora_params,
                 spec_metadata=spec_metadata,
-                **kwargs,
             )
         )
         rows = nn.functional.embedding(spec_metadata.gather_ids, final)
@@ -7243,10 +7365,10 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
         # A prefill CUDA graph pads the rows; the worker reshapes per request, so trim them.
         if attn_metadata.padded_num_tokens is not None:
             n = attn_metadata.num_tokens
-            input_ids, hc = input_ids[:n], hc[:n]
+            raw_input_ids, hc = raw_input_ids[:n], hc[:n]
             position_ids = position_ids[..., :n]
         return self.spec_worker(
-            input_ids=input_ids,
+            input_ids=raw_input_ids,
             position_ids=position_ids,
             hidden_states=hc,
             logits=logits,
@@ -7264,10 +7386,8 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
-        self.vision_tower = _vision.VisionTower(self.model.w, self.model.vision_config)
         # The CPU-only load checks build the shell over host weights; they launch nothing.
         if self.lm_head.weight.is_cuda:
-            self.vision_tower.warm_up()
             self._load_eager_gemm_kernels()
 
     def _load_eager_gemm_kernels(self) -> None:
@@ -7293,3 +7413,12 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
             and core.max_num_tokens >= _MOE_PREFILL_GROUPED_MIN_ROWS
         ):
             warm_prefill_grouped(device, dims.local_experts)
+
+
+class Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2(QwenMultimodalModel):
+    llm_class = ModelingV2Qwen38FlashNextFp8Sm10xDefault
+    # Replicated on every rank, at the activation dtype.
+    mm_encoder_specs = {
+        "vision": MultimodalEncoderSpec(_vision.VisionTower, "model.visual.", ("image", "video"))
+    }
+    supports_multimodal_breakable_cuda_graph = True

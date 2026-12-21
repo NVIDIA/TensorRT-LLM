@@ -16,13 +16,18 @@
 import asyncio
 import concurrent.futures
 import ctypes
+import hashlib
 import os
 import re
+import secrets
 import sys
+import tempfile
 import threading
 import traceback
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from pathlib import Path
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional,
                     Union)
@@ -143,6 +148,21 @@ class RequestError(RuntimeError):
     ''' The error raised when the request is failed. '''
 
 
+class RequestRejectedError(RequestError):
+    """The error raised when a request is invalid for this engine; a client error."""
+
+
+def is_request_rejection(error: BaseException) -> bool:
+    """Whether a request failed as a client error, here or on a remote engine.
+
+    A remote (gRPC) engine refuses it with a non-fatal INVALID_ARGUMENT error.
+    """
+    return isinstance(error, RequestRejectedError) or (
+        isinstance(error, RequestError)
+        and not getattr(error, "engine_fatal", False)
+        and getattr(error, "code_name", None) == "ERROR_CODE_INVALID_ARGUMENT")
+
+
 # Machine-readable error code the OpenAI-compatible server attaches to
 # over-length-prompt rejections (mirrors OpenAI's "context_length_exceeded").
 CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
@@ -191,9 +211,9 @@ def context_length_exceeded_counts(message: str) -> tuple[int, int] | None:
 def is_context_length_exceeded_message(message: str) -> bool:
     """True if ``message`` contains a ``context_length_exceeded_message``.
 
-    Substring search rather than equality: the message crosses the executor
-    IPC boundary as a plain string (``RequestError``) and may arrive wrapped
-    in extra context.
+    Substring search rather than equality: the message may arrive wrapped in
+    extra context, and some transports carry only the message, not the
+    exception.
     """
     return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
 
@@ -213,6 +233,8 @@ class EngineDeadError(RuntimeError):
             msg += f": {type(root_cause).__name__}: {root_cause}"
         super().__init__(msg)
         self.root_cause = root_cause
+
+    http_status: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE
 
 
 class ProcessPoolExecutorSession(MpiSession):
@@ -332,6 +354,9 @@ def get_metrics_dict(
 # full mode gathers the other ranks' reports over its own communicator.
 _MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({
     "get_memory_report", "get_memory_status", "sleep", "wakeup",
+    "forward_hot_reload_install", "forward_hot_reload_restore",
+    "forward_hot_reload_status", "forward_hot_reload_hold",
+    "forward_hot_reload_release", "forward_hot_reload_fence",
     "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed"
 })
 
@@ -418,6 +443,156 @@ class IntraProcessQueue:
             return False
 
 
+@dataclass(frozen=True, kw_only=True)
+class SupervisedWorkerConfig:
+    """Limit the MPI broadcast to worker settings without owner credentials."""
+
+    bounded_send_timeout_ms: int = 1000
+    sndhwm: int = 128
+    rcvhwm: int = 128
+
+    def __post_init__(self) -> None:
+        for limit in (self.bounded_send_timeout_ms, self.sndhwm, self.rcvhwm):
+            if type(limit) is not int or not 0 < limit < 2**31:
+                raise ValueError(
+                    "Send timeout and queue limits must be positive int32 values"
+                )
+
+
+_MAX_IPC_SOCKET_PATH_BYTES = 107
+
+
+def _validate_ipc_socket_paths(endpoints: tuple[str, ...]) -> None:
+    for addr in endpoints:
+        if addr.startswith("ipc://"):
+            path_bytes = addr[len("ipc://"):].encode("utf-8")
+            if len(path_bytes) > _MAX_IPC_SOCKET_PATH_BYTES:
+                raise ValueError(
+                    "Supervised IPC socket path exceeds Linux 107-byte limit")
+
+
+def supervised_request_shm_token(engine_epoch: str) -> str:
+    """Derive a per-engine SHM token for supervised frontend request payloads."""
+    digest = hashlib.sha256(engine_epoch.encode("utf-8")).hexdigest()[:16]
+    return f"req_{digest}"
+
+
+def supervised_dead_marker_name(engine_epoch: str) -> str:
+    """Derive a per-engine dead-marker filename from the full engine epoch."""
+    digest = hashlib.sha256(engine_epoch.encode("utf-8")).hexdigest()[:16]
+    return f"engine_dead-{digest}"
+
+
+@dataclass(frozen=True)
+class SupervisedEngineConfig(SupervisedWorkerConfig):
+    """Define the fixed lanes and credentials for one engine instance."""
+
+    ipc_dir: str
+    request_addr: str
+    result_addrs: tuple[str, ...]
+    control_addr: str
+    hmac_key: bytes = field(repr=False)
+    rpc_hmac_key: bytes = field(repr=False)
+    owner_shutdown_addr: str
+    owner_hmac_key: bytes = field(repr=False)
+    engine_epoch: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.result_addrs, tuple) or not (1 <= len(
+                self.result_addrs) <= MAX_NUM_FRONTENDS):
+            raise ValueError("Invalid number of supervised result lanes")
+        keys = (self.hmac_key, self.rpc_hmac_key, self.owner_hmac_key)
+        if not all(isinstance(k, bytes) and k
+                   for k in keys) or len(set(keys)) != 3:
+            raise ValueError(
+                "Data, RPC and owner keys must be distinct and nonempty")
+        endpoints = (self.request_addr, *self.result_addrs, self.control_addr,
+                     self.owner_shutdown_addr)
+        if not self.ipc_dir or not self.engine_epoch or not all(
+                isinstance(addr, str) and addr for addr in endpoints):
+            raise ValueError("Missing supervised engine endpoint or epoch")
+        if len(set(endpoints)) != len(endpoints):
+            raise ValueError("Supervised engine endpoints must be distinct")
+        _validate_ipc_socket_paths(endpoints)
+        if not Path(self.ipc_dir).is_absolute():
+            raise ValueError("Supervised ipc_dir must be an absolute path")
+        ipc_root = Path(self.ipc_dir).resolve()
+        for addr in endpoints:
+            if addr.startswith("ipc://"):
+                sock_path = Path(addr[len("ipc://"):])
+                if not sock_path.is_absolute():
+                    raise ValueError(
+                        "Supervised IPC endpoints must use absolute paths")
+                if sock_path.parent.resolve() != ipc_root:
+                    raise ValueError(
+                        "Supervised IPC endpoints must reside in ipc_dir")
+
+    @classmethod
+    def allocate(cls,
+                 num_lanes: int = 1,
+                 ipc_dir: Optional[str] = None,
+                 **limits) -> "SupervisedEngineConfig":
+        """Allocate endpoints in a private directory for this instance."""
+        if type(num_lanes
+                ) is not int or not 1 <= num_lanes <= MAX_NUM_FRONTENDS:
+            raise ValueError("Invalid number of supervised result lanes")
+        SupervisedWorkerConfig(**limits)
+        created_temp = False
+        if ipc_dir is None:
+            root = Path(tempfile.mkdtemp(prefix="eng-")).absolute()
+            created_temp = True
+        else:
+            root = Path(ipc_dir).absolute()
+        prefix = f"ipc://{root}"
+        engine_epoch = secrets.token_hex(16)
+        suffix = engine_epoch[:12]
+        request_addr = f"{prefix}/request-{suffix}"
+        result_addrs = tuple(f"{prefix}/r{i}-{secrets.token_hex(8)}"
+                             for i in range(num_lanes))
+        control_addr = f"{prefix}/control-{suffix}"
+        owner_shutdown_addr = f"{prefix}/owner-{suffix}"
+        try:
+            if root.exists() and (root.stat().st_mode & 0o077):
+                raise ValueError("Supervised IPC directory must be private")
+            _validate_ipc_socket_paths((request_addr, *result_addrs,
+                                        control_addr, owner_shutdown_addr))
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if root.stat().st_mode & 0o077:
+                raise ValueError("Supervised IPC directory must be private")
+        except Exception:
+            if created_temp:
+                try:
+                    root.rmdir()
+                except OSError:
+                    pass
+            raise
+        return cls(ipc_dir=str(root),
+                   request_addr=request_addr,
+                   result_addrs=result_addrs,
+                   control_addr=control_addr,
+                   hmac_key=secrets.token_bytes(32),
+                   rpc_hmac_key=secrets.token_bytes(32),
+                   owner_shutdown_addr=owner_shutdown_addr,
+                   owner_hmac_key=secrets.token_bytes(32),
+                   engine_epoch=engine_epoch,
+                   **limits)
+
+    def worker_queues(
+            self, status_addr: tuple[str,
+                                     Optional[bytes]]) -> "WorkerCommIpcAddrs":
+        lanes = [(addr, self.hmac_key) for addr in self.result_addrs]
+        return WorkerCommIpcAddrs(
+            request_queue_addr=(self.request_addr, self.hmac_key),
+            worker_init_status_queue_addr=status_addr,
+            result_queue_addr=lanes[0],
+            frontend_result_queue_addrs=lanes,
+            supervised_config=SupervisedWorkerConfig(
+                bounded_send_timeout_ms=self.bounded_send_timeout_ms,
+                sndhwm=self.sndhwm,
+                rcvhwm=self.rcvhwm))
+
+
 class WorkerCommIpcAddrs(NamedTuple):
     ''' IPC addresses (str) and HMAC keys (bytes) for communication with the worker processes. '''
     request_queue_addr: tuple[str, Optional[bytes]]
@@ -429,6 +604,7 @@ class WorkerCommIpcAddrs(NamedTuple):
     # these lanes; result_queue_addr then aliases lane 0 (the launcher).
     frontend_result_queue_addrs: Optional[list[tuple[str,
                                                      Optional[bytes]]]] = None
+    supervised_config: Optional[SupervisedWorkerConfig] = None
     # Worker -> proxy ack channel for synchronous control requests
     # (currently: StartProfileRequest, StopProfileRequest). Lets the
     # HTTP /start_profile and /stop_profile handlers wait for the worker

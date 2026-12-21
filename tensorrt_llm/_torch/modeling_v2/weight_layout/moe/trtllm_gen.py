@@ -547,18 +547,35 @@ def _trtllm_gen_nvfp4_logical_extents(
 def assert_trtllm_gen_nvfp4_weights_match_layout(
     weights: TrtllmGenNvfp4Weights, layout: MoEWeightLayout
 ) -> None:
-    """Assert that a ``TrtllmGenNvfp4Weights`` bundle has ``layout``'s dtypes and shapes.
-
-    Contiguity of the packed operands is checked by
-    ``validate_trtllm_gen_nvfp4_packed_layout``; biases, which it does not
-    cover, are checked here.
-    """
+    """Assert that a ``TrtllmGenNvfp4Weights`` bundle matches ``layout``'s contract."""
     assert isinstance(weights, TrtllmGenNvfp4Weights), (
         f"weights must be TrtllmGenNvfp4Weights, got {type(weights).__name__}"
     )
     assert layout.fc1_scale is not None and layout.fc2_scale is not None, (
         "TRTLLM-Gen NVFP4 layout requires fc1_scale and fc2_scale transforms"
     )
+    for name, tensor in (
+        ("fc1_weight", weights.fc1_weight),
+        ("fc1_weight_scale", weights.fc1_weight_scale),
+        ("fc2_weight", weights.fc2_weight),
+        ("fc2_weight_scale", weights.fc2_weight_scale),
+        ("fc1_alpha", weights.fc1_alpha),
+        ("fc1_scale_c", weights.fc1_scale_c),
+        ("fc2_alpha", weights.fc2_alpha),
+        ("input_quant_scale", weights.input_quant_scale),
+    ):
+        if tensor is not None:
+            assert tensor.is_contiguous(), f"{name} must be contiguous"
+
+    if weights.layout is not None:
+        assert isinstance(weights.layout, MoEWeightLayout), (
+            f"weights.layout must be MoEWeightLayout, got {type(weights.layout).__name__}"
+        )
+        if weights.layout.fingerprint() != layout.fingerprint():
+            raise AssertionError(
+                f"TRTLLM-Gen NVFP4 weight layout mismatch:\n{weights.layout.diff_summary(layout)}"
+            )
+
     num_experts, fc1_rows, fc1_k, fc2_rows, fc2_k = _trtllm_gen_nvfp4_logical_extents(
         weights, layout
     )

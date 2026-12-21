@@ -15,6 +15,7 @@
 
 import copy
 import functools
+import itertools
 import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -30,6 +31,7 @@ from torch import nn
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.sampling_params import LogprobMode
 
 from ..._utils import get_sm_version, maybe_pin_memory, prefer_pinned
 from ..attention.backends.interface import AttentionMetadata
@@ -41,7 +43,6 @@ from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor import device_copy, step_inputs
 from ..pyexecutor.device_copy import CopySite
-from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from ..pyexecutor.resource_manager import (ResourceManagerType,
                                            SpeculativeAcceptance,
                                            SpeculativeAcceptancePhase)
@@ -62,7 +63,11 @@ from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import (GREEDY_TEMPERATURE_THRESHOLD,
                                               greedy_search_sampling_batch)
-from ..pyexecutor.sampler.sampler_common import request_random_seed
+from ..pyexecutor.sampler.sampler_common import (request_random_seed,
+                                                 slot_owner_ref)
+from ..pyexecutor.sampler.seed_manager import \
+    DEFAULT_SAMPLING_SEED as DEFAULT_SAMPLING_SEED
+from ..pyexecutor.sampler.seed_manager import _SeedManager
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from . import logit_edits
 from .block_verification import block_verify, counter_uniforms
@@ -70,6 +75,7 @@ from .fused_accept import (MAX_DRAFT_LEN, fused_strict_accept,
                            sample_and_strict_accept)
 from .greedy_argmax import greedy_argmax
 from .spec_tail_kernels import strict_accept
+from .target_logprobs import publish_target_logprobs
 from .vocab_parallel import (VocabParallelHead, VocabShardedLogits,
                              is_vocab_sharded_lm_head, key_exchange_takes,
                              sharded_greedy_argmax, tp_pair_exchange,
@@ -129,6 +135,25 @@ def _set_temperature_only(spec_metadata, all_temperature_only: bool) -> None:
         and not spec_metadata.is_all_greedy_sample)
 
 
+_scan_serials: itertools.count = itertools.count()
+
+
+def _scan_serial(request: "LlmRequest") -> Optional[int]:
+    """A number no other request object of this process ever has, or None when the object cannot carry one.
+
+    ``id(request)`` is not enough: once a request is freed its address, and with it the id, can go to the next
+    request created, which then looks like the old one to a cache that kept only the id.
+    """
+    serial = getattr(request, "_scan_serial", None)
+    if serial is None:
+        serial = next(_scan_serials)
+        try:
+            request._scan_serial = serial
+        except AttributeError:
+            return None
+    return serial
+
+
 def _sampling_scan_cache_key(spec_metadata, requests: list["LlmRequest"]):
     """Key under which ``SpecMetadata._scan_one_model_sampling`` may reuse its
     last result, or None to scan.
@@ -147,7 +172,10 @@ def _sampling_scan_cache_key(spec_metadata, requests: list["LlmRequest"]):
         if (getattr(request, "is_dummy_request", False)
                 and not getattr(request, "is_cuda_graph_dummy", False)):
             return None
-        entries.append((request.py_request_id,
+        serial = _scan_serial(request)
+        if serial is None:
+            return None
+        entries.append((request.py_request_id, serial,
                         request.state == LlmRequestState.GENERATION_IN_PROGRESS,
                         request.py_seq_slot))
     return (tuple(entries), spec_metadata.runtime_draft_len,
@@ -459,11 +487,10 @@ def get_force_num_accepted_tokens_float() -> float:
     Read and parse the TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS environment
     variable as a (possibly fractional) float.
 
-    Used by the one-model speculative decoding path to synthesize non-integer
-    acceptance rates: the integer part is the number of draft tokens accepted
-    on every iteration, and the fractional part is the probability of
-    accepting one additional draft token. For example, "2.6" means always
-    accept 2 draft tokens and accept one more with probability 0.6.
+    On eligible rows, the integer part sets the draft count. The fraction
+    gives the probability of accepting one additional draft. For example,
+    2.6 selects two drafts plus a third with probability 0.6. Rows marked
+    as placeholders keep their natural count.
 
     Returns:
         float: The forced (possibly fractional) number of accepted draft
@@ -596,6 +623,11 @@ class SpeculativeDecodingMode(IntEnum):
     def is_parallel_draft(self):
         return self.is_pard() or self.is_dflash() or self.is_dspark()
 
+    def drafts_context_requests(self) -> bool:
+        """Whether a context step drafts for its requests. The parallel-draft
+        workers do not: they give context requests zero placeholder drafts."""
+        return not self.is_parallel_draft()
+
     def is_ngram(self):
         return self == SpeculativeDecodingMode.NGRAM
 
@@ -697,17 +729,9 @@ class SpeculativeDecodingMode(IntEnum):
         return SpeculativeDecodingMode[name.upper()]
 
 
-# Philox seed for requests that did not set ``SamplingParams.seed``. Fixed
-# rather than advanced per step so a run is reproducible: a row's stream is
-# separated from every other row's -- its own request's other rows, and every
-# other unseeded request's, past or present -- by the offset (see
-# ``SpecMetadata._take_rng_window_offsets``), which leaves the seed free to be a
-# constant.
-DEFAULT_SAMPLING_SEED = 42
-
-# Key in ``SpecMetadata._rng_window_counter`` for the window counter shared by
-# all unseeded requests. A string so it cannot collide with a slot id.
-_UNSEEDED_RNG_WINDOW_KEY = "unseeded"
+# Key of the worker outputs flagging the requests whose verify rows held NaN or
+# +-inf: bool ``[B]``, in output-row order.
+NONFINITE_REQUEST_FLAGS_KEY = "nonfinite_request_flags"
 
 # Philox offsets between consecutive slots of an offset window. The fused
 # kernel and the acceptance kernels need only distinct offsets, but the
@@ -831,8 +855,9 @@ class OneModelSamplingParams:
                                  top_p=sampling_config.top_p,
                                  min_p=sampling_config.min_p)
         is_greedy = row.mode is SamplingMode.GREEDY
-        # Greedy rows get a sentinel below the kernels' greedy threshold
-        # (non-zero, one-hot under softmax); it must not reach a non-greedy row.
+        # Greedy rows get a sentinel below the samplers' greedy threshold
+        # (GREEDY_TEMPERATURE_THRESHOLD; the fused sampler takes the exact
+        # argmax for rows at or below it); it must not reach a non-greedy row.
         disable_temperature = GREEDY_TEMPERATURE_THRESHOLD / 10
         # Very large values disable top-k.
         no_top_k = torch.iinfo(torch.int32).max
@@ -849,16 +874,34 @@ class OneModelSamplingParams:
         )
 
 
+def target_logprob_divisor(request: "LlmRequest",
+                           params: OneModelSamplingParams) -> float:
+    """The divisor of the target-logprob kernel for ``request``.
+
+    0.0 when the request asked for no logprobs (the kernel then skips it), 1.0 for ``LogprobMode.RAW`` and the
+    request's temperature for ``LogprobMode.PROCESSED``.
+    """
+    if not getattr(request, "py_return_log_probs", False):
+        return 0.0
+    if request.py_logprobs_mode == LogprobMode.RAW:
+        return 1.0
+    return params.temperature
+
+
 def one_model_sampling_mode(requests, spec_metadata: "SpecMetadata") -> int:
-    """A batch's sampling mode as attention-DP ranks exchange it: bit 0 when every request is greedy, bit 1
-    when every request is greedy or unseeded temperature-only (the two flags of
+    """A batch's sampling mode as attention-DP ranks exchange it: bit 0 when every request is greedy and none asks
+    for logprobs, bit 1 when every request is greedy or unseeded temperature-only and none asks for logprobs (the two flags of
     ``_scan_one_model_sampling``, with its sampling_variants gates)."""
     greedy = spec_metadata.greedy_graphs
     temperature_only = spec_metadata.shard_temperature_only_graphs
     for request in requests:
         params = OneModelSamplingParams.of_request(request)
-        greedy &= params.is_greedy
-        temperature_only &= params.is_greedy or params.is_shard_sampleable
+        # A request scoring its tokens needs the dense target logits, which the greedy and the vocabulary-sharded
+        # temperature variants do not materialise.
+        wants_logprobs = getattr(request, "py_return_log_probs", False)
+        greedy &= params.is_greedy and not wants_logprobs
+        temperature_only &= ((params.is_greedy or params.is_shard_sampleable)
+                             and not wants_logprobs)
     return int(greedy) | int(temperature_only) << 1
 
 
@@ -907,6 +950,15 @@ class SpecMetadata:
     draft_tokens: Optional[torch.Tensor] = None
     # The length of the draft tokens.
     draft_lens: Optional[torch.Tensor] = None
+    # Forced acceptance only: whether each generation row, in batch order,
+    # verifies drafts the drafter made. False marks placeholder drafts, such
+    # as those of a request's first generation step after a context step of a
+    # parallel-draft mode or after a disaggregated handoff. Graph padding
+    # stays eligible at positive widths. Shape [max_num_requests].
+    # None leaves the generation rows unmasked.
+    real_draft_rows: Optional[torch.Tensor] = None
+    # Number of positions with a local proposal distribution per generation row.
+    draft_prob_lens: Optional[torch.Tensor] = None
     # Immediate prompt token following each context request's current chunk.
     # Shape: [max_num_requests]. Final-chunk rows contain
     # INVALID_PROMPT_LOOKAHEAD_TOKEN.
@@ -921,6 +973,12 @@ class SpecMetadata:
     host_position_ids: Optional[torch.Tensor] = None
     # The gather ids for logits.
     gather_ids: Optional[torch.Tensor] = None
+    # Prompt-embedding rows of the step-0 draft input: (dst [K] int64 rows of
+    # the context draft input, rows [K, hidden]). Row r of the context draft
+    # input reads the prompt token at r's position + 1. Set by each full input
+    # preparation (fast paths carry no context rows). The worker takes it off
+    # at the start of each forward and hands it to draft step 0.
+    prompt_embeds_draft_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # The number of tokens for speculative model/layer
     num_tokens: int = 0
     # The number of tokens for speculative model/layer of different rank
@@ -985,8 +1043,8 @@ class SpecMetadata:
         return self.verify_lens is not None
 
     # Auto-detected per step from populated sampling params:
-    # True if every request is greedy (no temp/top_k/top_p/min_p) and we can take
-    # the argmax fast-path. False if any request needs sampling.
+    # True if every request is greedy (no temp/top_k/top_p/min_p), none asks for logprobs, and we can take
+    # the argmax fast-path. False if any request needs sampling or scoring.
     # Used as part of the CUDA graph key so we capture two variants
     # (greedy fast-path vs advanced sampling) and dispatch at replay.
     # Defaults to True so non-one-engine paths (where populate is a no-op)
@@ -1100,6 +1158,13 @@ class SpecMetadata:
     request_top_ks: Optional[torch.Tensor] = None
     request_top_ps: Optional[torch.Tensor] = None
     request_min_ps: Optional[torch.Tensor] = None
+    # Per-request divisor of the target-logprob kernel (target_logprob_divisor), in batch order; zero rows are
+    # skipped by the kernel.
+    request_logprob_divisors: Optional[torch.Tensor] = None
+    # [0] the values last uploaded to request_logprob_divisors, [1] the values the last scan found. A list for
+    # the reason _sampling_params_signature is one: the graph views share the tensor.
+    _logprob_state: list = field(default_factory=lambda: [None, None],
+                                 repr=False)
     # Describe what the sampling-parameter buffers currently hold, so a step
     # that reproduces them can skip the refill. Two entries because the two
     # buffer groups depend on different things:
@@ -1137,40 +1202,20 @@ class SpecMetadata:
     # those modes a seeded request's tokens still depend on its batch position.
     request_seeds: Optional[torch.Tensor] = None
     request_offsets: Optional[torch.Tensor] = None
-    # Count of RNG windows already handed out. Seeded requests are counted per
-    # py_seq_slot; every unseeded request draws from one shared counter under
-    # _UNSEEDED_RNG_WINDOW_KEY.
+    # Shared Philox RNG state manager (same lifecycle logic as TorchSampler):
+    # seeded requests are tracked per (py_seq_slot, py_request_id) and reset on
+    # slot reuse; unseeded and dummy requests draw from one monotonically
+    # advancing counter starting at UNSEEDED_OFFSET_BASE.
     #
-    # This deliberately does NOT read request.py_decoding_iter: the overlap
-    # scheduler runs _forward_step (where this is populated) before the
-    # previous batch's _update_requests, which is what increments that field.
-    # A request appearing in adjacent batches would therefore be seen at the
-    # same iteration twice and replay the same offset window. Counting the
-    # windows we hand out keeps the stream advancing once per sampling pass
-    # under either scheduler.
-    #
-    # Held in a dict so create_cuda_graph_metadata's copy.copy keeps graph and
-    # eager views sharing one counter. Seeded requests are keyed by slot rather
-    # than batch position because batch composition shifts between iterations;
-    # the slot keys are bounded by the slot pool, which SeqSlotManager frees
-    # and reuses on request completion.
-    #
-    # A slot's counter is reset when a different request takes the slot over
-    # (see ``_rng_slot_owner``), so a seeded request always starts at the
-    # beginning of its stream: with a fixed seed it reproduces bit-exactly
-    # regardless of which slot it lands on or that slot's history.
-    #
-    # Unseeded requests all share DEFAULT_SAMPLING_SEED, so a per-slot counter
-    # would give two requests on never-used slots the same (seed, offset) and
-    # hence the same tokens whenever they also share a batch row. SlotManager
-    # hands serial requests a fresh slot each time, so that is the common
-    # low-concurrency case. The shared counter guarantees every unseeded
-    # request an offset window no earlier request has used, and it counts from
-    # UNSEEDED_OFFSET_BASE so that a user seed equal to DEFAULT_SAMPLING_SEED
-    # does not replay those windows either.
-    _rng_window_counter: dict = field(default_factory=dict)
-    # seq_slot -> py_request_id mapping to track offset slot ownership.
-    _rng_slot_owner: dict = field(default_factory=dict)
+    # Held as one object so create_cuda_graph_metadata's shallow copy keeps
+    # graph and eager views sharing the exact same per-slot and unseeded
+    # counters. Deliberately does NOT read request.py_decoding_iter because the
+    # overlap scheduler populates this state before _update_requests increments
+    # that field.
+    _rng_state: _SeedManager = field(
+        default_factory=lambda: _SeedManager(global_seed=DEFAULT_SAMPLING_SEED),
+        repr=False,
+    )
     # The same state expanded to one entry per logits row, mirroring the
     # temperatures / top_ks / top_ps / min_ps layout, for the sampling calls that
     # consume rows rather than requests.
@@ -1266,39 +1311,6 @@ class SpecMetadata:
         """Window slot of the acceptance kernel."""
         return self._rng_target_slots + self.max_draft_len
 
-    def _take_rng_window_offsets(self, requests: list["LlmRequest"],
-                                 seeded: list[bool]) -> list[int]:
-        """
-        Hand each request the base of a fresh Philox offset window.
-
-        A window holds one ``_RNG_SLOT_SPAN``-wide slot per row the request
-        samples in a step: its target rows first, then its draft steps, then
-        the acceptance kernel. Distinct slots are what keep those rows' draws
-        apart.
-        """
-        window = (self.rng_accept_slot + 1) * _RNG_SLOT_SPAN
-        offsets: list[int] = []
-        for request, is_seeded in zip(requests, seeded):
-            # Dummy/padding requests (no slot) never have their output kept;
-            # they are unseeded, so they draw from the shared counter like any
-            # other unseeded request and never perturb a real slot's stream.
-            if is_seeded:
-                key = request.py_seq_slot
-                # A recycled slot still carries the finished request's counter.
-                # Start the newcomer at 0 so a seeded request's stream never
-                # depends on its slot's history.
-                if self._rng_slot_owner.get(key) != request.py_request_id:
-                    self._rng_slot_owner[key] = request.py_request_id
-                    self._rng_window_counter[key] = 0
-                base = 0
-            else:
-                key = _UNSEEDED_RNG_WINDOW_KEY
-                base = fused_sampling.UNSEEDED_OFFSET_BASE
-            step = self._rng_window_counter.get(key, 0)
-            self._rng_window_counter[key] = step + 1
-            offsets.append(base + step * window)
-        return offsets
-
     def _populate_request_rng_state(
         self,
         requests: list["LlmRequest"],
@@ -1333,8 +1345,9 @@ class SpecMetadata:
             OneModelSamplingParams.of_request(request).seed
             for request in requests
         ]
-        request_offsets = self._take_rng_window_offsets(
-            requests, [seed is not None for seed in user_seeds])
+        window = (self.rng_accept_slot + 1) * _RNG_SLOT_SPAN
+        request_seeds, request_offsets = self._rng_state.take_request_windows(
+            requests, window_size=window, user_seeds=user_seeds)
         num_tokens_per_request = np.array(
             [n for *_, n in per_request_normalized], dtype=np.int64)
         num_rows = int(num_tokens_per_request.sum())
@@ -1376,10 +1389,6 @@ class SpecMetadata:
         if self.is_all_greedy_sample:
             return None
 
-        request_seeds = [
-            DEFAULT_SAMPLING_SEED if seed is None else seed
-            for seed in user_seeds
-        ]
         if (defer_rows is not None and num_tokens_per_request.size and bool(
             (num_tokens_per_request == defer_rows).all())):
             # The steady MTP stager writes the four buffers from these values in
@@ -1451,6 +1460,48 @@ class SpecMetadata:
                 (self.max_num_requests, self.max_draft_len, self.vocab_size),
                 dtype=torch.float32,
                 device='cuda')
+
+    @property
+    def has_logprob_request(self) -> bool:
+        """Whether the last scan found a request that asks for target logprobs."""
+        return self._logprob_state[1] is not None
+
+    @property
+    def can_hold_logprob_request(self) -> bool:
+        """Whether this step's graph variant can serve a logprob request. A batch with one never takes the greedy
+        or the temperature-only variants (``one_model_sampling_mode``), so those publish no scores."""
+        return not (self.is_all_greedy_sample or self.temperature_only
+                    or self.is_all_temperature_only)
+
+    def prepare_logprob_buffers(self) -> None:
+        """Allocate the per-request divisors of the target-logprob kernel. Idempotent; a no-op without a GPU.
+
+        Allocated before any graph is captured, so every captured variant that can score its tokens reads one
+        stable address (see ``populate_sampling_params_for_one_model``).
+        """
+        if (self.request_logprob_divisors is None and self.max_num_requests > 0
+                and torch.cuda.is_available()):
+            self.request_logprob_divisors = torch.zeros(self.max_num_requests,
+                                                        dtype=torch.float32,
+                                                        device='cuda')
+            self._logprob_state[0] = None
+
+    def _populate_logprob_params(self) -> None:
+        """Upload the per-request divisors found by the last scan, only when they changed.
+
+        A step without logprob requests after another step without any compares two Nones and does nothing; a
+        step that follows one with requests zeroes the buffer once, so no stale row is scored.
+        """
+        found = self._logprob_state[1]
+        uploaded = self._logprob_state[0]
+        buffer = self.request_logprob_divisors
+        if buffer is None or found is uploaded or found == uploaded:
+            return
+        values = np.zeros(buffer.numel(), dtype=np.float32)
+        if found is not None:
+            values[:len(found)] = found
+        _upload_host_values(buffer, values, site=CopySite.SPEC_LOGPROB_DIVISORS)
+        self._logprob_state[0] = found
 
     def prepare_penalty_buffers(self):
         """Allocate the occurrence-penalty state. Idempotent; no-op when disabled.
@@ -1555,19 +1606,16 @@ class SpecMetadata:
                             non_blocking=True)
 
     @staticmethod
-    def _request_prompt_tokens(request):
-        """The request's prompt token ids, or None when they are unavailable.
+    def _request_tokens(request):
+        """The token ids the request holds, or None when they are unavailable.
 
-        Sliced to ``py_orig_prompt_len`` so only the prompt is taken, never tokens
-        the model has already generated -- those belong to the output counts.
+        Its prompt, followed by every token it generated before it took its slot:
+        on a disaggregated context worker, or before a pause it replays.
         """
         get_tokens = getattr(request, "get_tokens", None)
         if get_tokens is None:
             return None
-        prompt_len = getattr(request, "py_orig_prompt_len", None)
         tokens = get_tokens(0)
-        if prompt_len is not None:
-            tokens = tokens[:prompt_len]
         if not len(tokens):
             return None
         return torch.tensor(tokens,
@@ -1631,17 +1679,24 @@ class SpecMetadata:
             presence.append(pre)
             frequency.append(freq)
             active.append(rep != 1.0 or pre != 0.0 or freq != 0.0)
-            # A context request is starting its sequence: drop whatever the slot's
-            # previous occupant accumulated, then seed the prompt this one starts
-            # from. Only penalized requests are seeded -- reading the prompt costs a
-            # host-side copy that an unpenalized request would never consult.
+            # A request is starting its sequence in this slot: drop whatever the
+            # slot's previous occupant accumulated, then seed the tokens this one
+            # starts from. Only penalized requests are seeded -- reading the tokens
+            # costs a host-side copy that an unpenalized request would never consult.
             #
-            # Gated on the LAST context chunk rather than merely on the context
-            # state: under chunked prefill ``is_context_init_state`` stays true for
-            # every chunk, so resetting on each one would repeatedly wipe the state
-            # the earlier chunks built and re-seed the prompt several times.
-            if getattr(request, "is_context_init_state", False) and getattr(
-                    request, "is_last_context_chunk", True):
+            # A context request starts at its LAST chunk, not merely in the context
+            # state. Under chunked prefill ``is_context_init_state`` stays true for
+            # every chunk. Resetting on each one would wipe the state the earlier
+            # chunks built and re-seed the prompt several times.
+            # A disaggregated generation request reaches the slot without a context
+            # step. It starts when it first holds the slot.
+            owner = state.slot_owner[slot]
+            if getattr(request, "is_context_init_state", False):
+                starts = getattr(request, "is_last_context_chunk", True)
+            else:
+                starts = owner is None or owner() is not request
+            if starts:
+                state.slot_owner[slot] = slot_owner_ref(request)
                 reset_slots.append(slot)
                 if active[-1]:
                     seed_requests.append((slot, request, ignore_len))
@@ -1681,9 +1736,25 @@ class SpecMetadata:
 
         # Seeded after the reset above, or the clear would wipe what we just wrote.
         for slot, request, ignore_len in seed_requests:
-            prompt = self._request_prompt_tokens(request)
-            if prompt is not None:
-                penalty_ops.seed_prompt(self, slot, prompt, ignore_len)
+            tokens = self._request_tokens(request)
+            # The ignored prefix stays within the prompt as submitted, never the
+            # tokens generated after it (a paused request's prompt grows to hold them).
+            prompt_len = getattr(request, "orig_prompt_len", None)
+            if prompt_len is not None:
+                ignore_len = min(ignore_len, prompt_len)
+            # Under disaggregated Helix each CP rank holds only its slice of the
+            # prompt (merge_helix_requests, which also sets py_helix_prompt_tail).
+            # The ranks sample the same logits and must stay in step, so only the
+            # tokens generated after the prompt, the same on every rank, are seeded.
+            if tokens is not None and getattr(request, "py_helix_prompt_tail",
+                                              None) is not None:
+                if prompt_len is not None and len(tokens) > prompt_len:
+                    tokens = tokens[prompt_len:]
+                    ignore_len = 0
+                else:
+                    tokens = None
+            if tokens is not None:
+                penalty_ops.seed_prompt(self, slot, tokens, ignore_len)
 
     def write_padding_onehot_draft_probs(self, padding_slot_ids, draft_len):
         """Write a one-hot draft-prob row (prob 1.0 at draft-vocab token id 0,
@@ -1737,6 +1808,34 @@ class SpecMetadata:
         self.draft_probs[slots, :draft_len, :onehot_vocab] = 0.0
         self.draft_probs[slots, :draft_len, 0] = 1.0
 
+    def write_real_draft_rows(self, real_draft_rows: List[bool],
+                              draft_prob_lens: List[int]) -> None:
+        """Write which generation rows verify drafts the drafter made.
+
+        Forced acceptance reads ``real_draft_rows``, possibly in a captured CUDA
+        graph, so the buffer is allocated once and written eagerly before the
+        forward. Rows past this batch keep stale values that nothing reads.
+        """
+        if self.real_draft_rows is None:
+            self.real_draft_rows = torch.ones((self.max_num_requests, ),
+                                              dtype=torch.bool,
+                                              device='cuda')
+        if real_draft_rows:
+            _upload_host_values(self.real_draft_rows,
+                                np.asarray(real_draft_rows, dtype=np.bool_),
+                                site=CopySite.SPEC_REAL_DRAFT_ROWS)
+        if not self.use_rejection_sampling:
+            return
+        if self.draft_prob_lens is None:
+            self.draft_prob_lens = torch.zeros(
+                self.max_num_requests,
+                dtype=torch.int32,
+                device=self.real_draft_rows.device)
+        if draft_prob_lens:
+            _upload_host_values(self.draft_prob_lens,
+                                np.asarray(draft_prob_lens, dtype=np.int32),
+                                site=CopySite.SPEC_DRAFT_PROB_LENS)
+
     def dp_num_tokens(self) -> int:
         """Return the attention-DP token count for the current batch.
 
@@ -1773,6 +1872,7 @@ class SpecMetadata:
         # different graphs, so every view must share one allocation: allocate it
         # here before the shallow copy rather than lazily in each view.
         self.prepare_rejection_sampling_buffers()
+        self.prepare_logprob_buffers()
         self.prepare_penalty_buffers()
         self.prepare_logit_edit_buffers()
         self.prepare_watermark_buffers()
@@ -1824,7 +1924,8 @@ class SpecMetadata:
             cached = self._sampling_scan_cache
             if cached is not None and cached[0] == scan_key:
                 (_, per_request_normalized, per_request_slot_ids,
-                 self.is_all_greedy_sample, all_temperature_only) = cached
+                 self.is_all_greedy_sample, all_temperature_only,
+                 self._logprob_state[1]) = cached
                 _set_temperature_only(self, all_temperature_only)
                 return per_request_normalized, per_request_slot_ids
 
@@ -1832,6 +1933,7 @@ class SpecMetadata:
         has_non_greedy_requests = False
         all_temperature_only = True
         per_request_slot_ids: list[int] = []
+        logprob_divisors: list[float] = []
         ragged_verify = self.is_ragged_verify
         default_generation_tokens = 1 + self.runtime_draft_len
 
@@ -1849,8 +1951,15 @@ class SpecMetadata:
             else:
                 num_tokens = 1
 
-            has_non_greedy_requests |= not params.is_greedy
-            all_temperature_only &= params.is_greedy or params.is_shard_sampleable
+            logprob_divisor = target_logprob_divisor(request, params)
+            logprob_divisors.append(logprob_divisor)
+            # A request scoring its tokens needs the dense target logits, which the greedy and the
+            # vocabulary-sharded temperature variants do not materialise (see one_model_sampling_mode).
+            wants_logprobs = logprob_divisor != 0.0
+            has_non_greedy_requests |= not params.is_greedy or wants_logprobs
+            all_temperature_only &= ((params.is_greedy
+                                      or params.is_shard_sampleable)
+                                     and not wants_logprobs)
 
             per_request_normalized.append(
                 (params.temperature, params.top_k, params.top_p, params.min_p,
@@ -1865,7 +1974,7 @@ class SpecMetadata:
                 py_seq_slot is not None else self.dummy_slot_row)
 
         # Used in the CUDA graph key to pick the argmax / advanced variant.
-        # All-greedy iff EVERY request is greedy -- note a non-greedy request
+        # All-greedy iff EVERY request is greedy and none asks for logprobs -- note a non-greedy request
         # may still enable no filter (e.g. temperature=1.0 with top_k/top_p
         # unset), so this cannot be derived from which filters are in use.
         # Without greedy graphs, greedy rows take the sampled path and still decode greedily.
@@ -1878,11 +1987,15 @@ class SpecMetadata:
         if self.group_all_greedy_sample is not None:
             self.is_all_greedy_sample = self.group_all_greedy_sample
         _set_temperature_only(self, all_temperature_only)
+        # None when no request asks, so a batch without logprob requests compares equal by identity.
+        self._logprob_state[1] = (tuple(logprob_divisors)
+                                  if any(logprob_divisors) else None)
         if scan_key is not None:
             self._sampling_scan_cache = (scan_key, per_request_normalized,
                                          per_request_slot_ids,
                                          self.is_all_greedy_sample,
-                                         all_temperature_only)
+                                         all_temperature_only,
+                                         self._logprob_state[1])
         return per_request_normalized, per_request_slot_ids
 
     @property
@@ -1945,6 +2058,7 @@ class SpecMetadata:
         # batch_slot_ids below; this runs earlier than prepare() in the
         # model-engine flow. No-op unless use_rejection_sampling is set.
         self.prepare_rejection_sampling_buffers()
+        self.prepare_logprob_buffers()
         # Likewise for the occurrence-penalty workspace. No-op unless enable_penalty.
         self.prepare_penalty_buffers()
         # And the embedding-bias and bad-words tables, under the same flag.
@@ -2024,6 +2138,10 @@ class SpecMetadata:
             self.logit_edit_state.observe(requests)
         # Likewise the watermark: a greedy request is simply not flagged.
         self._populate_watermark_params(requests)
+
+        # Logprob requests never share a batch variant with the all-greedy one, and the divisors are the only
+        # per-request input of the target-logprob kernel.
+        self._populate_logprob_params()
 
         # All-greedy: sampler takes the argmax branch (and rejection sampling
         # is also bypassed for all-greedy), so the per-token buffers are never
@@ -2242,6 +2360,175 @@ def _fill_onehot_draft_prob_rows(draft_probs: torch.Tensor, slots: torch.Tensor,
     draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
 
 
+def _skip_nonfinite_check(spec_metadata: object, reason: str) -> None:
+    """Say once per reason that a step's verify rows were not checked (warmup steps stay quiet)."""
+    if getattr(spec_metadata, "is_warmup", False):
+        return
+    logger.warning_once(
+        f"non-finite verify rows are not checked on this speculative step: {reason}",
+        key=("spec_nonfinite_check", reason))
+
+
+def _nonfinite_row_flags(
+        hidden_states: object,
+        attn_metadata: object,
+        spec_metadata: object,
+        mapping: Optional[Mapping] = None) -> Optional[torch.Tensor]:
+    """Flag the verify rows holding NaN, +inf or -inf: bool ``[R]``, without a host sync.
+
+    The verify rows are ``hidden_states[spec_metadata.gather_ids]``, one per
+    verified token, checked by ``_flag_nonfinite_rows``. Returns None when the
+    shapes do not show that every id indexes ``hidden_states`` (gather ids are
+    built below ``num_tokens``).
+
+    The metadata fields are read with defaults: model shells and their tests
+    pass their own metadata types, and a step the check cannot read is
+    skipped, never failed.
+    """
+    if not isinstance(hidden_states, torch.Tensor):
+        _skip_nonfinite_check(spec_metadata, "no hidden states")
+        return None
+    if hidden_states.dim() != 2:
+        _skip_nonfinite_check(spec_metadata,
+                              "hidden states are not one row per token")
+        return None
+    gather_ids = getattr(spec_metadata, "gather_ids", None)
+    num_tokens = getattr(attn_metadata, "num_tokens", None)
+    if (not isinstance(gather_ids, torch.Tensor)
+            or not isinstance(num_tokens, int)
+            or hidden_states.shape[0] < num_tokens
+            or gather_ids.shape[0] > num_tokens):
+        _skip_nonfinite_check(
+            spec_metadata, "no gather ids or token count, or they do not fit")
+        return None
+    if (getattr(spec_metadata, "skip_verify_row_gather", False)
+            and getattr(attn_metadata, "num_contexts", None) == 0
+            and gather_ids.shape[0] == hidden_states.shape[0]):
+        # A generation-only step gathers every row in order.
+        rows = hidden_states
+    else:
+        rows = hidden_states[gather_ids]
+    return _flag_nonfinite_rows(rows, mapping)
+
+
+def _flag_nonfinite_rows(rows: torch.Tensor,
+                         mapping: Optional[Mapping] = None) -> torch.Tensor:
+    """Flag the rows of ``rows`` holding NaN, +inf or -inf: bool ``[R]``, without a host sync.
+
+    When every rank of ``mapping``'s TP group serves the same requests, each
+    rank checks its own copy of the rows. A row is flagged when any rank flags
+    it, so all ranks fail the same requests.
+    """
+    # x * 0 is 0 for finite x and NaN for NaN or +-inf, and a sum of zeros cannot overflow.
+    flags = (rows * 0).sum(dim=-1).isnan()
+    if (mapping is None or mapping.tp_size <= 1
+            or not mapping.tp_group_shares_requests):
+        return flags
+    from ..distributed.ops import allgather
+    gathered = allgather(flags, mapping, dim=0)
+    assert isinstance(gathered, torch.Tensor)
+    return gathered.view(mapping.tp_size, -1).any(dim=0)
+
+
+def _publish_nonfinite_request_flags(
+        outputs: dict,
+        row_flags: Optional[torch.Tensor],
+        spec_metadata: object,
+        num_contexts: Optional[int],
+        verified_width: Optional[int] = None) -> None:
+    """Flag each request owning a flagged verify row as ``outputs[NONFINITE_REQUEST_FLAGS_KEY]``.
+
+    ``row_flags`` is bool ``[R]`` from ``_nonfinite_row_flags``; the result is
+    bool ``[B]``, one per output row. Rows come one per context request, then
+    per generation request. A generation request owns its ``qo_indptr`` window
+    on a ragged step, else a uniform count (verify width or tree size), of
+    which only the first ``verified_width`` rows count when given. A step
+    whose rows match neither publishes nothing.
+    """
+    if row_flags is None or num_contexts is None:
+        return
+    batch = outputs["new_tokens_lens"].shape[0]
+    gens = batch - num_contexts
+    gen_rows = row_flags.shape[0] - num_contexts
+    if gens < 0 or gen_rows < 0:
+        _skip_nonfinite_check(spec_metadata,
+                              "fewer verify rows than context requests")
+        return
+    gen_row_flags = row_flags[num_contexts:]
+    qo_indptr = getattr(spec_metadata, "qo_indptr", None)
+    if getattr(spec_metadata, "verify_lens", None) is not None:
+        if not isinstance(qo_indptr,
+                          torch.Tensor) or qo_indptr.shape[0] != gens + 1:
+            _skip_nonfinite_check(spec_metadata,
+                                  "ragged windows do not match the batch")
+            return
+        # Generation request r owns rows [qo_indptr[r], qo_indptr[r + 1]);
+        # rows past the last window land in the dropped slot ``gens``.
+        owner = torch.searchsorted(qo_indptr[1:],
+                                   torch.arange(gen_rows,
+                                                device=qo_indptr.device,
+                                                dtype=qo_indptr.dtype),
+                                   right=True)
+        gen_flags = torch.zeros(gens + 1,
+                                dtype=torch.int32,
+                                device=row_flags.device).index_add_(
+                                    0, owner, gen_row_flags.int())[:gens] > 0
+    elif gens == 0:
+        if gen_rows:
+            _skip_nonfinite_check(spec_metadata,
+                                  "verify rows without generation requests")
+            return
+        gen_flags = gen_row_flags
+    else:
+        widths = (outputs["new_tokens"].shape[1],
+                  getattr(spec_metadata, "runtime_tokens_per_gen_step", 0))
+        if gen_rows not in [gens * w for w in widths if w > 0]:
+            _skip_nonfinite_check(spec_metadata,
+                                  "verify rows match no generation width")
+            return
+        gen_flags = gen_row_flags.view(gens, -1)[:, :verified_width].any(dim=1)
+    outputs[NONFINITE_REQUEST_FLAGS_KEY] = (gen_flags if num_contexts == 0 else
+                                            torch.cat((row_flags[:num_contexts],
+                                                       gen_flags)))
+
+
+def _real_draft_rows(
+    spec_metadata: Optional[SpecMetadata],
+    num_gens: int,
+    eligible: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Select generation rows with enough drafts and any required device state.
+
+    Without a mask, all rows qualify. An allocated mask with no generation
+    rows gives an empty slice.
+    """
+    rows = getattr(spec_metadata, "real_draft_rows", None)
+    if rows is None:
+        return eligible
+    rows = rows[:num_gens]
+    return rows if eligible is None else rows & eligible
+
+
+def _force_accept_params(
+        worker: "SpecWorkerBase", runtime_draft_len: int,
+        spec_metadata: Optional[SpecMetadata],
+        device: torch.device) -> Optional[tuple[int, int, float]]:
+    """Prime fractional draws on the verifier device before graph capture."""
+    force = getattr(worker, "force_num_accepted_tokens", None)
+    if not force:
+        return None
+    limit = runtime_draft_len + 1
+    whole = int(force)
+    base = min(whole + 1, limit)
+    if base < limit and force != whole:
+        worker._ensure_force_accept_rng_state(device)
+    if (spec_metadata is not None and spec_metadata.is_cuda_graph
+            and not torch.cuda.is_current_stream_capturing()):
+        # Warmup must keep the natural counts and leave the counter unchanged.
+        return None
+    return base, limit, force - whole if base < limit else 0.0
+
+
 class SpecWorkerBase(nn.Module, ABC):
     """
     Base class for speculative decoding workers.
@@ -2311,11 +2598,8 @@ class SpecWorkerBase(nn.Module, ABC):
         # Static draft->target vocab offset map, cached once the draft model is
         # loaded (see set_draft_model). None when draft and target share a vocab.
         self._d2t: Optional[torch.Tensor] = None
-        # Lazily-initialized state for the fractional synthetic acceptance
-        # rate. The pool is a fixed-seed, rank-independent table of uniform
-        # [0, 1) values; the counter is a device-side int64 advanced in-place
-        # inside captured CUDA graphs (mirroring the existing flashinfer
-        # seed/offset pattern in `_sample_tokens_for_batch`).
+        # Allocate the fixed-seed pool and device counter before graph capture.
+        # Every tensor-parallel rank advances the same counter on replay.
         self._force_accept_rng_pool: Optional[torch.Tensor] = None
         self._force_accept_rng_counter: Optional[torch.Tensor] = None
         # Device step counter seeding the temperature-only target sampling
@@ -2413,6 +2697,10 @@ class SpecWorkerBase(nn.Module, ABC):
             handler.commit_speculative_states(num_accepted_tokens,
                                               state_indices, num_contexts)
 
+    def prepare_capture(self, draft_model: object,
+                        spec_metadata: SpecMetadata) -> None:
+        """Bind any drafter projection before the target captures this step's hidden states."""
+
     def prepare_managed_draft_cache(self, draft_model, spec_metadata,
                                     attn_metadata, resource_manager) -> None:
         """Runtime hook before each forward (eager, CUDA graph capture or replay) for a worker whose
@@ -2453,6 +2741,15 @@ class SpecWorkerBase(nn.Module, ABC):
                 f"guarantees spec-dec attn-metadata cleanup when a forward "
                 f"fails (https://nvbugs/6442074).")
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Why this worker may hand ``forward`` logits the target-logprob scorer cannot read, or None.
+
+        Answered for the whole deploy and conservatively: a worker whose verify path can pass no logits, a
+        vocabulary shard of another kind or a fused result on some steps (the form may change per step) must
+        say so here, because admission cannot know which steps a request will meet.
+        """
+        return None
+
     def forward(self, *args, **kwargs):
         """Run _forward_impl with guaranteed spec-dec metadata cleanup.
 
@@ -2461,6 +2758,17 @@ class SpecWorkerBase(nn.Module, ABC):
         the attn-metadata state saved by prepare_for_spec_dec: a stale save
         fails every subsequent forward at the pairing assert.
         https://nvbugs/6442074
+
+        Every step also checks the verify rows of ``hidden_states`` for NaN
+        and +-inf, and publishes per-request flags under
+        ``NONFINITE_REQUEST_FLAGS_KEY``. SpecSampler fails the flagged
+        requests. When the TP ranks serve the same requests, the check adds
+        one all-gather per step, so every rank fails the same requests.
+        The check runs on every step, even on dummy weights: a CUDA graph
+        captured then keeps serving after an RLHF refit turns failing on.
+        The rows are the worker's input, so a non-finite value that the LM
+        head creates from finite rows is missed. So is one from a further
+        norm or collapse before the head (DeepSeek-V4, Qwen4-Exp, Step3.7, ...).
         """
         attn_metadata = kwargs.get("attn_metadata")
         spec_metadata = kwargs.get("spec_metadata")
@@ -2470,6 +2778,18 @@ class SpecWorkerBase(nn.Module, ABC):
                     attn_metadata = a
                 elif spec_metadata is None and isinstance(a, SpecMetadata):
                     spec_metadata = a
+        # Read before the worker's passes, which may leave the field changed.
+        num_contexts = (attn_metadata.num_contexts
+                        if attn_metadata is not None else None)
+        # Workers take (input_ids, position_ids, hidden_states, ...) when called positionally.
+        hidden_states = kwargs.get("hidden_states",
+                                   args[2] if len(args) > 2 else None)
+        # The worker's own mapping is the group its collectives use (Helix repurposes CP as TP there).
+        # Not every worker has one (SAWorker); those run on the engine's.
+        mapping = getattr(self, "mapping", None) or getattr(
+            attn_metadata, "mapping", None)
+        nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata,
+                                         spec_metadata, mapping)
         try:
             outputs = self._forward_impl(*args, **kwargs)
         finally:
@@ -2479,7 +2799,27 @@ class SpecWorkerBase(nn.Module, ABC):
             # The step returns the shard target_logits produced; the engine
             # gathers it for any logits post-processor.
             outputs['logits_vocab_shard'] = True
+        if isinstance(outputs, dict):
+            logits = kwargs.get("logits")
+            gathered = outputs.get("logits")
+            if (isinstance(gathered, torch.Tensor)
+                    and not isinstance(logits, torch.Tensor)
+                    and not outputs.get("logits_vocab_shard")):
+                # The worker already gathered the shards into dense logits: score those rather than
+                # all-gathering the shards a second time.
+                logits = gathered
+            publish_target_logprobs(outputs, logits, spec_metadata,
+                                    num_contexts)
+            if nonfinite is not None:
+                _publish_nonfinite_request_flags(
+                    outputs, nonfinite, spec_metadata, num_contexts,
+                    self._verified_rows_per_request(spec_metadata))
         return outputs
+
+    def _verified_rows_per_request(self,
+                                   spec_metadata: object) -> Optional[int]:
+        """How many leading rows of each generation request's window the verifier reads; None: all."""
+        return None
 
     @abstractmethod
     def _forward_impl(self, *args, **kwargs):
@@ -2815,7 +3155,7 @@ class SpecWorkerBase(nn.Module, ABC):
             target_tokens = self._sample_tokens_for_batch(
                 sampled_logits, spec_metadata, num_contexts, batch_size)
 
-        accepted_tokens = torch.zeros((batch_size, 1),
+        accepted_tokens = torch.empty((batch_size, 1),
                                       dtype=torch.int,
                                       device=logits.device)
         accepted_tokens[:, 0] = target_tokens
@@ -2835,23 +3175,20 @@ class SpecWorkerBase(nn.Module, ABC):
                                    batch_size,
                                    has_drafts=False)
 
-        # Replay states verify every generation step, so its token is
-        # committed after sampling even without drafts.
-        kv_cache_manager = getattr(attn_metadata, "kv_cache_manager", None)
-        if (isinstance(kv_cache_manager, MambaHybridCacheManager)
-                and kv_cache_manager.commits_every_generation_step
-                and batch_size > num_contexts):
-            kv_cache_manager.update_mamba_states(
-                attn_metadata=attn_metadata,
-                num_accepted_tokens=num_accepted_tokens,
-                state_indices=attn_metadata.mamba_metadata.state_indices,
-            )
+        manager = attn_metadata.kv_cache_manager
+        if (batch_size > num_contexts and manager is not None
+                and manager.commits_every_generation_step):
+            self._commit_accepted_base_state(
+                SpeculativeAcceptance(attn_metadata=attn_metadata,
+                                      num_accepted_tokens=num_accepted_tokens,
+                                      num_contexts=num_contexts,
+                                      num_gens=batch_size - num_contexts))
 
         next_draft_tokens = torch.zeros((batch_size, 0),
                                         dtype=torch.int,
                                         device=logits.device)
 
-        next_new_tokens = torch.zeros((batch_size, 1),
+        next_new_tokens = torch.empty((batch_size, 1),
                                       dtype=torch.int,
                                       device=logits.device)
         next_new_tokens[:, 0] = target_tokens
@@ -2906,95 +3243,55 @@ class SpecWorkerBase(nn.Module, ABC):
         attn_metadata.on_update()
 
     def _ensure_force_accept_rng_state(self, device: torch.device) -> None:
-        """
-        Lazily build the deterministic RNG state used by
-        :meth:`_apply_force_accepted_tokens` for fractional synthetic
-        acceptance rates.
-
-        The pool is filled from a CPU generator with a fixed seed so that
-        every tensor-parallel rank produces the bit-for-bit identical pool
-        (TP ranks must agree on the per-iteration accepted-token count, or
-        downstream collectives expecting identical shapes will hang).
-
-        First-call allocation must happen during eager warmup — never inside
-        a captured CUDA graph. The CUDA-graph runner already runs warmup
-        forwards before capture, which satisfies this in practice.
-        """
+        """Use the same seed on every rank. Keep the counter mutable across replays."""
         if self._force_accept_rng_pool is not None:
             return
-        cpu_gen = torch.Generator(device="cpu")
-        cpu_gen.manual_seed(_FORCE_ACCEPT_RNG_SEED)
-        pool_cpu = torch.rand(_FORCE_ACCEPT_RNG_POOL_SIZE,
+        with torch.inference_mode(False):
+            cpu_gen = torch.Generator(device="cpu")
+            cpu_gen.manual_seed(_FORCE_ACCEPT_RNG_SEED)
+            pool = torch.rand(_FORCE_ACCEPT_RNG_POOL_SIZE,
                               dtype=torch.float32,
-                              generator=cpu_gen)
-        self._force_accept_rng_pool = pool_cpu.to(device=device)
-        self._force_accept_rng_counter = torch.zeros(1,
-                                                     dtype=torch.int64,
-                                                     device=device)
+                              device="cpu",
+                              generator=cpu_gen).to(device=device)
+            counter = torch.zeros(1, dtype=torch.int64, device=device)
+        self._force_accept_rng_pool, self._force_accept_rng_counter = pool, counter
 
-    def _apply_force_accepted_tokens(self,
-                                     num_accepted_tokens,
-                                     num_contexts,
-                                     runtime_draft_len: int,
-                                     spec_metadata=None):
-        """
-        Apply a forced (synthetic) number of accepted draft tokens if the
-        ``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`` environment variable is
-        set. This is used for testing and debugging speculative decoding.
+    def _apply_force_accepted_tokens(
+            self,
+            num_accepted_tokens: torch.Tensor,
+            num_contexts: int,
+            runtime_draft_len: int,
+            spec_metadata: Optional[SpecMetadata] = None,
+            tree_valid: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Apply the configured synthetic acceptance count to eligible rows.
 
-        The forced value supports fractional synthetic acceptance rates: the
-        integer part is the number of draft tokens accepted on every
-        generation iteration, and the fractional part is the probability of
-        accepting one additional draft token on that iteration. For example,
-        a value of ``2.6`` means: always accept 2 draft tokens, and accept
-        one more with probability 0.6 (per generation request).
+        A row keeps its natural count after parallel prefill, a short handoff,
+        or an increase in draft width. Dynamic trees also require a valid tree.
+        The host width cannot detect a suffix match that fails on the device.
 
-        The implementation is CUDA-graph-compatible AND tensor-parallel
-        deterministic. Randomness is sourced from a fixed-seed lookup pool
-        plus a device-side counter that is advanced in place each call —
-        the same pattern as the flashinfer seed/offset state used by
-        :meth:`_sample_tokens_for_batch`. Because every rank seeds the pool
-        identically and increments the counter on the same captured ops,
-        every rank draws the same uniform values and therefore agrees on the
-        accepted-token count for every request in every iteration.
+        Fractional forcing draws for every generation row. The mask never shifts
+        another row's draw. The fixed seed and device counter keep tensor-parallel
+        ranks in sync across graph replays.
 
         Args:
             num_accepted_tokens: Tensor of shape [batch_size] with current
                 accepted counts (target token + accepted draft tokens).
             num_contexts: Number of context (prefill) requests in the batch.
             runtime_draft_len: The draft length for the current iteration.
-            spec_metadata: Optional SpecMetadata. When provided, used to
-                detect eager CUDA-graph warmup so the override is skipped
-                there — warmup batches use dummy requests whose KV cache and
-                draft buffers are not populated for an inflated accepted
-                count, which would drive downstream MTP ops out-of-bounds.
+            spec_metadata: The row mask excludes placeholders. During eager
+                graph warmup, dummy requests have no KV or draft buffers for
+                additional tokens. Skip forcing for that batch.
+            tree_valid: Optional per-generation validity from the tree slots.
 
         Returns:
             Modified num_accepted_tokens tensor.
         """
-        if self.force_num_accepted_tokens == 0.0:
+        params = _force_accept_params(self, runtime_draft_len, spec_metadata,
+                                      num_accepted_tokens.device)
+        if params is None:
             return num_accepted_tokens
-
-        if spec_metadata is not None:
-            is_warmup = (spec_metadata.is_cuda_graph
-                         and not torch.cuda.is_current_stream_capturing())
-            if is_warmup:
-                return num_accepted_tokens
-
-        # Decompose into a deterministic integer part (always accepted) and a
-        # probabilistic fractional part. ``int(...)`` truncates toward zero,
-        # which matches floor for the supported non-negative range.
-        int_part = int(self.force_num_accepted_tokens)
-        frac_part = self.force_num_accepted_tokens - int_part
-
-        # ``num_accepted_tokens`` counts the target token + accepted draft
-        # tokens, so the maximum reachable value is ``runtime_draft_len + 1``.
-        max_total = runtime_draft_len + 1
-        base_total = min(int_part + 1, max_total)
-
-        if frac_part > 0.0 and base_total < max_total:
-            self._ensure_force_accept_rng_state(num_accepted_tokens.device)
-
+        base_total, max_total, frac_part = params
+        if frac_part > 0.0:
             # ``num_gens`` is fixed at CUDA-graph capture time (graphs are
             # captured for a specific batch shape with ``num_contexts``
             # typically 0), so all of the ops below have static shapes.
@@ -3021,29 +3318,30 @@ class SpecWorkerBase(nn.Module, ABC):
             # ``base_total + extra`` is at most ``int_part + 2``; clamp so we
             # never exceed the available draft slots.
             force_total_tokens = (base_total + extra).clamp_(max=max_total)
+        else:
+            force_total_tokens = base_total
+
+        real_rows = _real_draft_rows(
+            spec_metadata, num_accepted_tokens.shape[0] - num_contexts,
+            tree_valid)
+        if real_rows is None:
             num_accepted_tokens[num_contexts:] = force_total_tokens
         else:
-            num_accepted_tokens[num_contexts:] = base_total
-
+            # Static shapes: a select, not a filtered write.
+            gen = num_accepted_tokens[num_contexts:]
+            gen.copy_(torch.where(real_rows, force_total_tokens, gen))
         return num_accepted_tokens
 
-    def _fused_force_params(self, runtime_draft_len: int, spec_metadata,
-                            device: torch.device):
-        """The decisions of :meth:`_apply_force_accepted_tokens` as the
-        ``force`` argument of ``fused_accept.fused_strict_accept``: None for
-        natural acceptance (no forcing, or eager CUDA-graph warmup)."""
-        if self.force_num_accepted_tokens == 0.0:
+    def _fused_force_params(self, runtime_draft_len: int,
+                            spec_metadata: Optional[SpecMetadata],
+                            device: torch.device) -> Optional[tuple]:
+        """Pack the forced count and RNG state for fused acceptance."""
+        params = _force_accept_params(self, runtime_draft_len, spec_metadata,
+                                      device)
+        if params is None:
             return None
-        if spec_metadata is not None and (
-                spec_metadata.is_cuda_graph
-                and not torch.cuda.is_current_stream_capturing()):
-            return None
-        int_part = int(self.force_num_accepted_tokens)
-        frac_part = self.force_num_accepted_tokens - int_part
-        max_total = runtime_draft_len + 1
-        base_total = min(int_part + 1, max_total)
-        if frac_part > 0.0 and base_total < max_total:
-            self._ensure_force_accept_rng_state(device)
+        base_total, max_total, frac_part = params
+        if frac_part > 0.0:
             return (base_total, max_total, frac_part,
                     self._force_accept_rng_pool, self._force_accept_rng_counter,
                     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
@@ -3070,8 +3368,9 @@ class SpecWorkerBase(nn.Module, ABC):
             return None
         force = self._fused_force_params(draft_tokens.shape[-1], spec_metadata,
                                          logits.device)
-        if force is None and self.force_num_accepted_tokens != 0.0:
+        if force is None and getattr(self, "force_num_accepted_tokens", None):
             return None
+        real_rows = _real_draft_rows(spec_metadata, batch_size - num_contexts)
         from ..pyexecutor.sampler.ops.vanilla import \
             GREEDY_TEMPERATURE_THRESHOLD
         return sample_and_strict_accept(
@@ -3085,7 +3384,8 @@ class SpecWorkerBase(nn.Module, ABC):
             num_contexts,
             batch_size,
             force,
-            channel=1)
+            channel=1,
+            real_draft_rows=real_rows)
 
     def _sample_and_accept_draft_tokens_base(
         self,
@@ -3144,8 +3444,13 @@ class SpecWorkerBase(nn.Module, ABC):
                 # Forced acceptance in the acceptance launch (same draws as
                 # _apply_force_accepted_tokens).
                 accepted_tokens, num_accepted_tokens = fused_strict_accept(
-                    target_tokens, draft_tokens, num_contexts, batch_size,
-                    force)
+                    target_tokens,
+                    draft_tokens,
+                    num_contexts,
+                    batch_size,
+                    force,
+                    real_draft_rows=_real_draft_rows(spec_metadata,
+                                                     batch_size - num_contexts))
                 if watermark_plans is not None:
                     self._commit_watermark(spec_metadata,
                                            watermark_plans,
@@ -3289,6 +3594,20 @@ class SpecWorkerBase(nn.Module, ABC):
         if edit_state is not None:
             logit_edits.apply_bad_words(edited, edit_state, row_slots,
                                         intra_tokens, intra_valid)
+        # The samplers divide by the temperature before normalizing. Below 1, that
+        # overflows a logit near float32 max to inf, and the softmax turns NaN. So rows
+        # sampled below 1, greedy ones included, are shifted by their maximum. The shift
+        # changes no argmax and leaves every logit at or below zero. It changes no
+        # softmax either. A logit more than float32 max below the maximum becomes -inf,
+        # but its probability at such a temperature is already zero. Dividing a finite
+        # float32 by 1 or more cannot overflow, so those rows stay as they are. A row
+        # with no finite maximum (every token banned) is left as it is. Without the edit
+        # tables (no vocabulary size), every other row is shifted.
+        row_max = edited.amax(dim=-1, keepdim=True)
+        shift = torch.isfinite(row_max)
+        if edit_state is not None:
+            shift &= edit_state.shift_rows[row_slots]
+        edited -= torch.where(shift, row_max, 0.0)
         return edited
 
     def _accept_draft_tokens(self, logits, draft_tokens, num_contexts,
@@ -3478,14 +3797,18 @@ class SpecWorkerBase(nn.Module, ABC):
         offset: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if advanced_sampling_mode.is_fused:
-            return fused_sampling.fused_sample_from_logits(logits,
-                                                           temperatures,
-                                                           top_ks,
-                                                           top_ps,
-                                                           min_ps,
-                                                           seed=seed,
-                                                           offset=offset)
-        # The flashinfer chain computes in its input dtype.
+            return fused_sampling.fused_sample_from_logits(
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                seed=seed,
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
+        # The flashinfer chain computes in its input dtype. It draws a greedy
+        # row at the sentinel temperature, so exactly tied logits are drawn at
+        # random there; only the fused sampler (FULL) takes the exact argmax.
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
@@ -3516,7 +3839,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 top_ps,
                 min_ps,
                 seed=seed,
-                offset=offset)
+                offset=offset,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
@@ -3534,7 +3858,12 @@ class SpecWorkerBase(nn.Module, ABC):
     ) -> torch.Tensor:
         if advanced_sampling_mode.is_fused:
             return fused_sampling.fused_compute_probs_from_logits(
-                logits, temperatures, top_ks, top_ps, min_ps)
+                logits,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD)
         logits = logits.float()
         top_ks, top_ps = flashinfer_sampling.resolve_advanced_sampling_filters(
             advanced_sampling_mode, top_ks, top_ps)
@@ -3985,11 +4314,12 @@ class SpecWorkerBase(nn.Module, ABC):
             # Slot-indexed draft probs (draft_probs None): kept in place for the
             # slot-indexed op when no expansion / padding needs a copy anyway,
             # else gathered here exactly as the caller would have.
+            prob_lens = getattr(spec_metadata, "draft_prob_lens", None)
             slot_rows = None
             if draft_probs is None:
                 buf, slot_ids, slot_draft_len, slot_vocab = draft_probs_slot_rows
-                if (slot_vocab == vocab_size and not is_ragged
-                        and self._d2t is None
+                if (prob_lens is None and slot_vocab == vocab_size
+                        and not is_ragged and self._d2t is None
                         and slot_draft_len == runtime_draft_len
                         and slot_ids.shape[0] == num_gens):
                     slot_rows = (buf, slot_ids)
@@ -4060,6 +4390,18 @@ class SpecWorkerBase(nn.Module, ABC):
                                         verify_lens=draft_lens)
 
             full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+            if prob_lens is not None:
+                # Received IDs and unwritten suffixes are fixed proposals. Select
+                # them after vocabulary expansion because a submitted target ID
+                # can be absent from the draft vocabulary. Keep reusable rows intact.
+                positions = torch.arange(runtime_draft_len, device=device)
+                fixed = positions[None, :] >= prob_lens[:num_gens, None]
+                vocab = torch.arange(vocab_size,
+                                     dtype=torch.int32,
+                                     device=device)
+                full_draft_probs = torch.where(
+                    fixed.unsqueeze(-1),
+                    full_draft_tokens.unsqueeze(-1) == vocab, full_draft_probs)
 
             # One entry per gen request.
             seed, offset = self._rng_state_per_request(
@@ -4114,13 +4456,18 @@ class SpecWorkerBase(nn.Module, ABC):
                                               generation_plan.seeds_secondary,
                                               generation_plan.active)
 
-            if self.force_num_accepted_tokens != 0.0:
+            if getattr(self, "force_num_accepted_tokens", None):
                 # Fill gen_accepted positions 1..runtime_draft_len with all draft tokens
                 # so that when _apply_force_accepted_tokens inflates num_accepted_tokens
                 # the decoder reads valid draft tokens instead of zeros.
                 # Slice bounds are Python ints (static at CUDA-graph capture time).
-                gen_accepted[:,
-                             1:runtime_draft_len + 1].copy_(full_draft_tokens)
+                # Rows it does not force keep the kernel's tokens.
+                fill = full_draft_tokens
+                real_rows = _real_draft_rows(spec_metadata, num_gens)
+                if real_rows is not None:
+                    fill = torch.where(real_rows.unsqueeze(1), fill,
+                                       gen_accepted[:, 1:runtime_draft_len + 1])
+                gen_accepted[:, 1:runtime_draft_len + 1].copy_(fill)
 
             if defer_outputs and self._tail_bookkeep_takes_outputs(
                     gen_accepted, gen_num_accepted, batch_size,
@@ -4236,7 +4583,7 @@ class SpecWorkerBase(nn.Module, ABC):
         block sampler flattens it into.
 
         ``slot`` picks the slot of this step's offset window the rows draw from
-        (see ``SpecMetadata._take_rng_window_offsets``); the ``repeat`` rows of
+        (see ``SpecMetadata._populate_request_rng_state``); the ``repeat`` rows of
         one request take consecutive slots from there.
         """
         seeds = spec_metadata.request_seeds[start:end]

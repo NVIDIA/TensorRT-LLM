@@ -301,7 +301,8 @@ def validate_fp4_mla_backend(sm_version: int, *, context_only: bool, helix: bool
     if retired_variables:
         logger.warning_once(
             "Triton V prepacking was removed; these variables have no effect: "
-            + ", ".join(retired_variables)
+            + ", ".join(retired_variables),
+            key="fp4_mla_retired_triton_prepack",
         )
     if context_only:
         require_fp4_mla_fp8_context_support(sm_version)

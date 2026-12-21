@@ -161,6 +161,7 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, is_torch_compiling
 from tensorrt_llm._utils import mpi_rank, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -176,7 +177,6 @@ from ..m31_engine_features import (
     arm_at_load,
 )
 from ..msa import engine as _msa_engine
-from ..ops import drafter_sliding_fi as _drafter_sliding_fi
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
 from ..ops import m3_fsel_topk as _fsel
 from ..ops.activation.m31_silu_and_mul import m31_silu_and_mul as m3_silu_and_mul
@@ -484,12 +484,6 @@ FULLCTX_DECODE_MAX_KV_LEN = (
 # RoPE + FP8 K/V append, then the pinned PrimTS recipe) instead of thop.attention's in-tree runner, which caps its
 # split at 8 CTAs per (request, KV head) on SM 10.7: 45.4 us per draft pass at 165k. Kill constant.
 DRAFTER_FULLCTX_ENABLED = True
-# VR_DRAFT_FMHA_SM100F (ported from the sm_107 TP8 target; family ops/drafter_sliding_fi): the standalone DSpark
-# drafter's attention on FlashInfer's trtllm-gen library, its SM100f Q8 SwapsAb decode kernel instead of
-# thop.attention's in-tree SM107a Q64 KeepsAb one (TP8: 4.0 vs 9.7 us per call, 5 calls per step at c1). A different
-# kernel, so not bitwise the in-tree output. Layers whose geometry the library does not serve keep the in-tree runner.
-# Kill switch: TRTLLM_M31_DISABLE_SM107_DRAFT_FMHA_SM100F=1 (the in-tree runner), read at import.
-VR_DRAFT_FMHA_SM100F = not m31_disabled("SM107_DRAFT_FMHA_SM100F")
 # On those passes the drafter's RoPE, FP8 query and FP8 K/V append run as one launch (the op
 # minimax_m3_sm107tp4_drafter_rope_fp8_kv: the in-tree preprocess's GPT-NeoX rotation and unit-scale E4M3 store, and
 # the torch E4M3 cast of its BF16 query) instead of thop.trtllm_gen_generation_preprocess and the cast. Kill constant.
@@ -6405,6 +6399,17 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
         ):
             self._m3_capture_norm = (fc_norm_w[1], draft_model.rms_eps)
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Sampled verify rows take the fused op, which passes no target logits, whenever the deploy's
+        advanced_sampling_mode is no_topk (see ``_m3_sampled_verify_ok``), so nothing can score them."""
+        mode = getattr(self.spec_config, "advanced_sampling_mode", None)
+        if mode is not None and mode.skips_top_k and not mode.skips_top_p:
+            return (
+                "Target logprobs are not supported with advanced_sampling_mode=no_topk on this model: its fused "
+                "sampled verify does not materialise the target logits. Use another advanced_sampling_mode."
+            )
+        return None
+
     @staticmethod
     def _m3_sampled_verify_ok(spec_metadata) -> bool:
         """Whether sampled verify rows can use the fused sampled op: only under advanced_sampling_mode=no_topk, the
@@ -7313,6 +7318,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4(
         _install_softmax_mc()
         if self.spec_worker is not None and self._standalone_dspark:
             _dspark.install_tp4_gumbel()
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
@@ -7362,12 +7369,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4(
                 on_missed=lambda rows, reason: missed(path, rows, reason),
             )
             logger.info(f"[M3 prebuild] {path} installed on {installed} drafter attention layer(s)")
-        if draft is not None and self._standalone_dspark and VR_DRAFT_FMHA_SM100F:
-            installed = _drafter_sliding_fi.install_sliding_fi(draft)
-            logger.info(
-                f"[M3 prebuild] VR_DRAFT_FMHA_SM100F (TP4): FlashInfer trtllm-gen FMHA installed on {installed} "
-                "drafter attention layer(s)"
-            )
         if self.spec_worker is not None:
             self.spec_worker.prebuild(self.lm_head, draft)
             if eagle3_draft:
@@ -7400,7 +7401,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp4(
         """One engine step: the target forward, then the logits (or, with speculation, the worker's verify and
         draft). Text only."""
         multimodal_params = kwargs.pop("multimodal_params", None) or []
-        if any(p is not None and getattr(p, "multimodal_data", None) for p in multimodal_params):
+        if any(
+            p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal_params
+        ):
             raise ValueError(
                 "this MiniMax-M3 target is text only; the request carries multimodal input"
             )

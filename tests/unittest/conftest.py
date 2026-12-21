@@ -35,7 +35,7 @@ import tqdm
 from mpi4py.futures import MPIPoolExecutor
 from packaging.version import Version
 from utils.cpp_paths import llm_root  # noqa: F401
-from utils.util import get_current_process_gpu_memory
+from utils.util import get_current_process_gpu_memory, skip_num_gpus_less_than
 
 from tensorrt_llm._utils import print_all_stacks
 
@@ -52,7 +52,7 @@ from integration.defs.utils import periodic_junit
 # is harmless.
 from test_common import s3_output
 from test_common import session_prefetcher_hooks as _prefetch_hooks
-from test_common import xdist_phase
+from test_common import subtest_lastfailed, xdist_phase
 from test_common.pre_merge_cells import pytest_make_collect_report  # noqa: F401
 from test_common.waive import waive_candidates
 
@@ -81,6 +81,8 @@ def pytest_configure(config):
     # unfinished_test.txt and races out cleanup entries.
     if hasattr(config, "workerinput"):
         return
+
+    subtest_lastfailed.register(config)
 
     # Register PeriodicJUnitXML when invoked from integration test_unittests.py
     periodic_junit_xmlpath = config.getoption("--periodic-junit-xmlpath",
@@ -365,6 +367,12 @@ def pytest_collection_modifyitems(session, config, items):
     test_prefix = config.getoption("--test-prefix")
     waives_file = config.getoption("--waives-file")
 
+    gpu_marks = {f"gpu{n}": skip_num_gpus_less_than(n) for n in (2, 4)}
+    for item in items:
+        for name, skip in gpu_marks.items():
+            if item.get_closest_marker(name) is not None:
+                item.add_marker(skip)
+
     yield
 
     if test_prefix:
@@ -460,6 +468,12 @@ def verify_skipped_device_copies(monkeypatch) -> None:
     module = sys.modules.get("tensorrt_llm._torch.pyexecutor.device_copy")
     if module is not None:
         monkeypatch.setattr(module, "CHECK_MODE", True)
+
+
+@pytest.fixture
+def mpi_pool_size(request, mpi_pool_executor) -> int:
+    """The pool size validated by the parametrized mpi_pool_executor fixture."""
+    return request.node.callspec.params["mpi_pool_executor"]
 
 
 @pytest.fixture(scope="module")

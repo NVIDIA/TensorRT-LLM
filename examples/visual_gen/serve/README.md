@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Visual Generation API Examples
 
 This directory contains example scripts that demonstrate how to use the TensorRT-LLM Visual Generation API endpoints for image and video generation.
@@ -16,6 +21,7 @@ These examples show how to interact with the visual generation server using both
   - Both synchronous and asynchronous modes supported
   - Multipart/form-data support for file uploads
 - **Video Management**: Retrieving and deleting generated videos
+- [Interactive sessions over WebSocket](#interactive-sessions-over-websocket) for pipelines that implement lockstep sessions
 
 For online benchmarking, see [Benchmarking VisualGen](../../../tensorrt_llm/serve/scripts/BENCHMARKING_VISUAL_GEN.md).
 
@@ -277,6 +283,95 @@ python delete_video.py http://your-server:8000/v1
 
 ---
 
+## Interactive sessions over WebSocket
+
+[`streaming_session.py`](streaming_session.py) replays a short sequence of
+inputs against a **session-capable, lockstep pipeline with host outputs**.
+Check that your pipeline supports sessions. Start the server with
+`--visual_gen_streaming`. This flag enables VisualGen and registers
+`/v1/sessions` on the same port as the HTTP API. A YAML file with
+`session_config` also requires this flag.
+
+```bash
+trtllm-serve "$MODEL" --visual_gen_args "$CONFIG" --visual_gen_streaming
+```
+
+The client needs NumPy and websockets. Save a request as `session.json`.
+This illustration assumes a pipeline declaring a single queued list input
+called `action`. Use the field names, types and shapes for your pipeline.
+
+```json
+{
+  "open": {"prompt": "Move the cube to the left"},
+  "steps": [{"action": [0.5, -0.25]}, {"action": [0.0, 0.25]}]
+}
+```
+
+```bash
+python streaming_session.py session.json --url ws://localhost:8000/v1/sessions
+```
+
+- Add `--image first.png` to send a local first image as base64. For explicit
+  roles or multiple references, put `image_reference` in `open` instead.
+- Each step supplies all queued inputs together. The client reads any declared
+  initial observation before submitting the first step. For a tensor input it
+  converts a JSON array to the declared dtype and checks the exact shape
+  before sending little-endian, C-order bytes.
+- `--max-message-mib` sets the **client receive limit per message** before
+  connecting (64 MiB in this example). The client checks each declared output
+  against that limit. Size it for the largest stream in a result using
+  `prod(max_shape) * dtype.itemsize`. Multiple streams and queued messages
+  can use more memory in total. Use `--timeout` to change the client's default
+  120-second I/O timeout.
+
+### Session limits and recovery
+
+- The server accepts up to 16 MiB per incoming WebSocket message. This limit
+  includes the `open` message with any base64 media and each binary input.
+  The transport can close an oversized message with code 1009.
+- Each tensor must match the declared shape and dtype. Variable-length binary
+  inputs in one `submit` share a 16 MiB budget. The server drains an
+  over-budget submit and returns `rejected`. You can correct it and retry.
+- An active session reserves its model instance. Other generation requests
+  to that instance receive HTTP 503. Close the session when you finish.
+- Read all streams in each result before you use it. A session can end with
+  `done.error` after a complete result. If the engine reclaims a result
+  during a write, the connection can close with code 1011 without `done`.
+  The server also aborts a write that stalls for 30 seconds. Discard an
+  incomplete result and open a new session after a disconnect.
+
+### Process results in Python
+
+To process media in Python, pass a callback to `run_session`. It receives a
+complete result header and read-only NumPy arrays backed by received bytes.
+The example accepts numeric and boolean NumPy dtypes.
+
+```python
+import asyncio
+import json
+from pathlib import Path
+
+from streaming_session import run_session
+
+def show(header, outputs):
+    for name, array in outputs.items():
+        print(header["advance_index"], name, array.shape)
+
+request = json.loads(Path("session.json").read_text())
+timings = asyncio.run(run_session(
+    "ws://localhost:8000/v1/sessions", request["open"], request["steps"], show
+))
+```
+
+The final JSON line reports `opened_ms` and `initial_ms` from sending the open
+request, plus one `step_ms` value per submit through receipt of all its media.
+The initial time is null if the pipeline declares no initial observation.
+The client checks admission indices, result positions, payload sizes and
+terminal errors. A failed step can end with `done.error` and WebSocket close
+code 1000. In that case the script exits with an error and omits the timing
+summary. A finite session ends with `done`. The client requests `close` after a
+short replay and accepts `closed` or a concurrent `done`.
+
 ## Cosmos3 (T2V / I2V / V2V / Transfer / Action / T2AV / T2I)
 
 Cosmos3 uses request fields to select the modes supported by the loaded
@@ -324,6 +419,9 @@ trtllm-serve nvidia/Cosmos3-Edge --enable_visual_gen
 
 # 1 GPU DROID policy: the checkpoint supplies its Policy deployment recipe
 trtllm-serve nvidia/Cosmos3-Edge-Policy-DROID --enable_visual_gen
+
+# 1 GPU Nano Sim Bimanual: action-conditioned video generated chunk by chunk
+trtllm-serve nvidia/Cosmos3-Nano-Sim-Bimanual --visual_gen_args ../configs/cosmos3-nano-sim-1gpu.yaml
 ```
 
 A local checkpoint directory works in place of any Hub ID.
@@ -454,6 +552,44 @@ curl -X POST "http://localhost:8000/v1/videos/sync" \
 
 With this checkpoint, omitting `format` returns a `safetensors` payload.
 
+**Cosmos3 Nano Sim Bimanual — forward dynamics, chunk by chunk**
+
+Start the server with the Sim config from
+[Starting the server](#starting-the-server). The request carries
+the first frame and the action trajectory. `actions.json` here is the object
+`{"action": [T, D], "domain_names": [T]}`: one row of action values and one
+embodiment name per row. The pipeline resolves the names against the
+checkpoint's embodiment table; `domain_name` may also be a single name.
+`action_chunk_size` is the number of action rows and `fps` the rate they were
+recorded at.
+
+```bash
+jq -n --rawfile image <(base64 -w0 first_frame.png) --slurpfile sim actions.json '{
+    prompt: "Smooth out a messy brown shorts with both arms and spread it flat.",
+    image_reference: {content: $image, format: "base64"},
+    fps: 30,
+    extra_params: {
+      action_mode: "forward_dynamics",
+      action: $sim[0].action,
+      domain_name: $sim[0].domain_names,
+      action_chunk_size: ($sim[0].action | length)
+    }
+  }' > sim_request.json
+
+curl -X POST "http://localhost:8000/v1/videos/sync" \
+  -H "Content-Type: application/json" \
+  -d @sim_request.json \
+  -o sim_rollout.safetensors
+```
+
+The tensor payload contains `video` and `action`. Setting `action_mode` makes
+`format=auto` resolve to `safetensors`, so `format` may be omitted. A tensor
+file is the only form the result takes: `"format": "mp4"` or `"avi"` is
+rejected with HTTP 400. `video` is stored as uint8 `[T, H, W, 3]`, so the file
+grows with the rollout: about 1.08 GB for 901 frames at 832x480 (900 action
+rows). See [Tensor-format consumer contract](#tensor-format-consumer-contract)
+for reading it.
+
 **T2AV — video with synchronized audio**
 
 Cosmos3-Nano and Cosmos3-Super support video generation with synchronized
@@ -576,6 +712,7 @@ You can customize these by:
 - `extra_params`: model-specific overflow (see below)
 - `response_format`: `"file"` (default; `FileResponse` byte download) or `"path"` (server-side output path JSON, for co-located clients)
 - `format`: Generation content encoding. Video encoders: `"mp4"`, `"avi"`, `"auto"`. Tensor formats: `"safetensors"`, `"pt"` (carries every generated tensor, including video, audio, or action, plus scalar metadata in one payload).
+- `x264_preset`, `x264_crf`: libx264 preset and constant rate factor (0 to 51) of this request's MP4. The server rejects them with HTTP 400 when the output is not an MP4.
 
 > **`response_format="path"`** (image and video) returns absolute server-side file paths under the server's media-storage directory (`TRTLLM_MEDIA_STORAGE_PATH`), for clients co-located with the server (shared filesystem). Enabled by default; set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject `path` requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is governed separately, by `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`.
 
@@ -589,7 +726,7 @@ Generated media is written under `TRTLLM_MEDIA_STORAGE_PATH`, whatever `response
 | unset, or set to an empty string | `$CWD/trtllm_generated/<yymmdd-hhmmss>/`, a new directory per server |
 | unset, and the working directory cannot be written | a temporary directory |
 
-The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it.
+The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it. A server killed while it saves can also leave a hidden `.visual_gen_save_*` directory there, which is safe to delete once no server writes to that directory. A server killed while it publishes a batch can also leave part of the batch under its final names, or an empty file at a final name where the file system has no hard links.
 
 #### Tensor-format consumer contract
 

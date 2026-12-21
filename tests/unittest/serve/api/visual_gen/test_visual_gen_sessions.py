@@ -27,7 +27,7 @@ from starlette.routing import WebSocketRoute
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocket
 
-from tensorrt_llm.serve.visual_gen_session_routes import (
+from tensorrt_llm.serve.api.visual_gen.serving_sessions import (
     WS_CLOSE_GOING_AWAY,
     WS_CLOSE_INTERNAL_ERROR,
     WS_CLOSE_POLICY_VIOLATION,
@@ -924,7 +924,10 @@ def test_strict_wire_validation_and_submit_binary_budget(monkeypatch):
     budget_session = _FakeSession(
         request_id=26,
         capabilities=_video_caps(
-            inputs=(_FakeInputSpec(name="image", type="bytes", policy="live", default=None),)
+            inputs=(
+                _FakeInputSpec(name="image", type="bytes", policy="live", default=None),
+                _FakeInputSpec(name="mask", type="bytes", policy="live", default=None),
+            )
         ),
     )
     gen = _FakeGenerator(lambda _p, _params: budget_session)
@@ -943,7 +946,21 @@ def test_strict_wire_validation_and_submit_binary_budget(monkeypatch):
         assert rej["type"] == "rejected"
         assert rej["reason"] == "invalid"
         assert "exceeds maximum allowed" in rej["message"]
-        # Connection remains healthy and aligned after draining oversized submit.
+        # Each field fits, but their sum exceeds the variable-length budget.
+        ws.send_json(
+            {
+                "type": "submit",
+                "inputs": [{"name": "image", "bytes": 3}, {"name": "mask", "bytes": 2}],
+            }
+        )
+        ws.send_bytes(b"abc")
+        ws.send_bytes(b"de")
+        assert ws.receive_json()["reason"] == "invalid"
+        assert not budget_session.submitted
+        ws.send_json({"type": "submit", "inputs": [{"name": "image", "bytes": 4}]})
+        ws.send_bytes(b"abcd")
+        assert ws.receive_json()["type"] == "admitted"
+        assert budget_session.submitted == [{"image": b"abcd"}]
         ws.send_text(json.dumps({"type": "close"}))
         assert json.loads(ws.receive_text()) == {"type": "closed"}
 
@@ -989,7 +1006,10 @@ def test_terminal_result_with_error_and_initial_result_with_none_advance_index(m
 
 
 def test_session_open_request_field_parity_with_video_generation_request():
-    from tensorrt_llm.serve.openai_protocol import SessionOpenRequest, VideoGenerationRequest
+    from tensorrt_llm.serve.api.visual_gen.protocol import (
+        SessionOpenRequest,
+        VideoGenerationRequest,
+    )
 
     open_only = sorted(
         SessionOpenRequest.model_fields.keys() - VideoGenerationRequest.model_fields.keys()
@@ -998,11 +1018,11 @@ def test_session_open_request_field_parity_with_video_generation_request():
         VideoGenerationRequest.model_fields.keys() - SessionOpenRequest.model_fields.keys()
     )
     assert open_only == ["type"]
-    assert video_only == ["format", "input_reference", "response_format"]
+    assert video_only == ["format", "input_reference", "response_format", "x264_crf", "x264_preset"]
 
 
 def test_lease_expired_blocks_queued_rejection_from_slipping_before_1011():
-    """Round-2 regression: no queued ``rejected`` slips before ``1011`` on lease loss."""
+    """Keep pending replies off the wire after the lease expires."""
 
     class _ExpiringResult(_FakeResult):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1077,7 +1097,7 @@ def test_lease_expired_blocks_queued_rejection_from_slipping_before_1011():
 
 
 def test_lease_expired_after_final_binary_send_completes_still_emits_done():
-    """Round-2 regression: lease loss after final ``send_bytes`` does not false-1011."""
+    """Complete the result normally if the lease expires after the final write."""
 
     class _ExpireOnSendResult(_FakeResult):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1141,7 +1161,7 @@ def test_lease_expired_after_final_binary_send_completes_still_emits_done():
 
 
 def test_lease_expired_during_stalled_header_send_closes_1011():
-    """Round-2 regression: lease loss during stalled header ``send_text`` closes 1011."""
+    """Close with code 1011 if the lease expires during a pending header write."""
 
     class _ExpiringResult(_FakeResult):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1209,7 +1229,7 @@ def test_lease_expired_during_stalled_header_send_closes_1011():
 
 
 def test_external_cancellation_during_open_cancels_open_task():
-    """Round-2 regression: cancelling ``handle()`` during open cancels ``open_task``."""
+    """Cancel the pending open task when the handler stops."""
     open_started = asyncio.Event()
     open_cancelled = False
 
@@ -1259,7 +1279,7 @@ def test_external_cancellation_during_open_cancels_open_task():
 
 
 def test_done_racing_mid_binary_drain_exits_cleanly():
-    """Round-2 regression: ``done`` racing mid-binary-drain exits cleanly."""
+    """Allow completion while the server drains an incomplete submit."""
     caps = _video_caps(
         inputs=(_FakeInputSpec(name="img", type="bytes", policy="live", default=None),)
     )
@@ -1324,7 +1344,7 @@ def test_done_racing_mid_binary_drain_exits_cleanly():
 
 
 def test_overflow_json_float_is_rejected(monkeypatch):
-    """Round-2 regression: overflowing JSON float ``1e400`` is rejected with 1008."""
+    """Reject a JSON number that overflows with close code 1008."""
     fake_session = _FakeSession(
         request_id=30,
         capabilities=_video_caps(
@@ -1346,7 +1366,7 @@ def test_overflow_json_float_is_rejected(monkeypatch):
 
 
 def test_done_does_not_overtake_just_completed_submit_read():
-    """Round-2 P0 regression: ``done`` arriving on the same tick a submit read completes waits for its reply."""
+    """Send the reply to a completed submit before a concurrent terminal message."""
     caps = _video_caps(
         inputs=(_FakeInputSpec(name="action", type="list", policy="queued", default=None),)
     )
@@ -1402,10 +1422,7 @@ def test_done_does_not_overtake_just_completed_submit_read():
 
 
 def test_lease_expired_observed_before_send_done_wins_same_tick_race():
-    """Round-2 P0 regression: lease expiry observed while send is pending.
-
-    Closes 1011 even if send finishes in the same event-loop tick.
-    """
+    """Close with code 1011 if the lease expires while the send is pending."""
 
     class _SameTickRaceResult(_FakeResult):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1475,7 +1492,7 @@ def test_lease_expired_observed_before_send_done_wins_same_tick_race():
 
 
 def test_external_cancellation_during_non_host_close_still_closes_session():
-    """Round-2 P1 regression: cancelling ``handle()`` during non-host session close does not abort ``close_async()``."""
+    """Finish closing the device session even when the caller cancels the handler."""
     close_started = asyncio.Event()
     close_finished = asyncio.Event()
 
@@ -1536,10 +1553,7 @@ def test_external_cancellation_during_non_host_close_still_closes_session():
 
 
 def test_opened_serialization_value_error_returns_internal_1011(monkeypatch):
-    """Round-2 P1 regression: non-finite ``opened`` stream metadata.
-
-    Maps to ``internal`` + 1011 rather than ``invalid_request``.
-    """
+    """Report non-finite engine metadata as an internal error and close with code 1011."""
     caps = _FakeCapabilities(
         inputs=(),
         streams=(
@@ -1565,3 +1579,72 @@ def test_opened_serialization_value_error_returns_internal_1011(monkeypatch):
         assert frame["code"] == WS_CLOSE_INTERNAL_ERROR
 
     assert fake_session.closed_count == 1
+
+
+@pytest.mark.parametrize("stall", ["opened", "result", "binary", "admitted", "close"])
+def test_stalled_write_releases_session_without_interleaving_messages(stall):
+    """Bound each socket write even when the engine keeps the slot valid."""
+    result = _FakeResult(
+        sequence=0,
+        advance_index=None,
+        _outputs={"video": _FakeTensor(b"abcd", (1, 1, 2, 2, 1))},
+        position={"video": (0, 1)},
+    )
+    initial = [result] if stall in ("result", "binary") else []
+    session = _FakeSession(
+        request_id=34,
+        capabilities=_video_caps(
+            inputs=(_FakeInputSpec(name="action", type="int", policy="queued"),),
+            initial_result=bool(initial),
+        ),
+        initial_results=initial,
+    )
+    handler = VisualGenSessionHandler(
+        generator=_FakeGenerator(lambda *_: session),
+        parse_params=lambda *_: {},
+        send_timeout_s=0.05,
+    )
+    events = []
+    messages = asyncio.Queue()
+    messages.put_nowait({"type": "websocket.connect"})
+    messages.put_nowait({"type": "websocket.receive", "text": '{"type":"open","prompt":"hi"}'})
+
+    async def receive():
+        return await messages.get()
+
+    async def send(message):
+        kind = message["type"]
+        if kind == "websocket.accept":
+            return
+        if kind == "websocket.close":
+            events.append(("close", message["code"]))
+            if stall == "close":
+                await asyncio.Event().wait()
+            return
+        name = json.loads(message["text"])["type"] if "text" in message else "binary"
+        events.append(name)
+        if name == stall:
+            await asyncio.Event().wait()
+        if name == "opened" and stall in ("admitted", "close"):
+            request = (
+                {"type": "submit", "inputs": [{"name": "action", "value": 1}]}
+                if stall == "admitted"
+                else {"type": "close"}
+            )
+            messages.put_nowait({"type": "websocket.receive", "text": json.dumps(request)})
+
+    async def run():
+        ws = WebSocket({"type": "websocket"}, receive, send)
+        await asyncio.wait_for(handler.handle(ws), timeout=3)
+
+    asyncio.run(run())
+    assert session.closed_count == 1
+    expected = {
+        "opened": ["opened"],
+        "admitted": ["opened", "admitted"],
+        "result": ["opened", "result"],
+        "binary": ["opened", "result", "binary"],
+        "close": ["opened", "closed"],
+    }
+    code = 1000 if stall == "close" else WS_CLOSE_INTERNAL_ERROR
+    assert events == [*expected[stall], ("close", code)]
