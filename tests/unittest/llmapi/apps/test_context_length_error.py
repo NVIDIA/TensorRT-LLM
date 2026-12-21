@@ -508,3 +508,19 @@ async def test_a_subclass_that_returns_its_own_answer_keeps_it(answer):
     response = await route(ResponsesRequest(model="m", input="hi", stream=True), _RAW_ROUTE_REQUEST)
 
     assert response is answer
+
+
+def test_serving_classes_share_the_server_error_factory():
+    """OpenAIServer and the serving classes render errors through one function.
+
+    The one function on BaseServing keeps the envelope and the context-length
+    code rule from drifting between serve/api/ and the composition root.
+    """
+    from tensorrt_llm.serve._base.serving import BaseServing
+
+    assert OpenAIServer.create_error_response is BaseServing.create_error_response
+    msg = context_length_exceeded_message(2048, 4096)
+    response = BaseServing().create_error_response(msg)
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert _body(response) == _body(OpenAIServer.create_error_response(msg))
+    assert _body(response)["code"] == CONTEXT_LENGTH_EXCEEDED_CODE

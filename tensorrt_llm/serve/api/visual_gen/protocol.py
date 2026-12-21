@@ -15,6 +15,11 @@
 
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/4db5176d9758b720b05460c50ace3c01026eb158/vllm/entrypoints/openai/protocol.py
+"""Request and response models of the VisualGen endpoints.
+
+Image generation, image edit and video. ``tensorrt_llm.serve.openai_protocol``
+re-exports them lazily under their old names.
+"""
 
 import time
 from typing import Any, Dict, List, Literal, Optional, Union

@@ -34,6 +34,7 @@ _BUILTIN_MODULES = (
     "tensorrt_llm.serve.parsers.tool.mistral_large_4_parser",
     "tensorrt_llm.serve.parsers.tool.musespark_parser",
     "tensorrt_llm.serve.parsers.tool.poolside_v1_parser",
+    "tensorrt_llm.serve.parsers.tool.ergo_parser",
 )
 TOOL_PARSERS = NameRegistry["type[BaseToolParser]"](
     "tool parser", builtin_package=__package__, builtin_modules=_BUILTIN_MODULES

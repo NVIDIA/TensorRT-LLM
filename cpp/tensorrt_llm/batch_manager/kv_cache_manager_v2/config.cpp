@@ -364,8 +364,8 @@ void KVCacheManagerConfig::validate() const
         std::visit([](auto const& cfg) { cfg.validate(); }, tier);
     }
 
-    // Remote levels move pages through the page staging buffer, which cannot reach a file-backed disk level, and share
-    // one transport, so that their copies are either all stream-ordered or all host-synchronous.
+    // Remote migrations cannot reach file-backed disk levels. All remote levels must share a transport
+    // so their copies use the same completion protocol.
     std::optional<RemoteTransport> remoteTransport;
     std::optional<int> remoteIoThreads;
     bool hasFileDisk = false;
