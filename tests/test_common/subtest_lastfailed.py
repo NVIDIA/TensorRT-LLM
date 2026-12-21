@@ -12,7 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Keep failed subtest node IDs in pytest's lastfailed cache."""
+"""Keep failed subtest node IDs in pytest's lastfailed cache.
+
+pytest drops a failed subtest's node ID from ``lastfailed`` when a later
+report for the same ID passes (pytest-dev/pytest#14575). This plugin records
+failed reports on the controller and restores them before cache save.
+Remove this plugin when the pinned pytest includes the fix.
+"""
 
 import pytest
 

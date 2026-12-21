@@ -63,7 +63,7 @@ EXIT_INTERNAL_ERROR = 3
 EXIT_TESTS_NOT_RERUN = 4
 
 
-def _find_xml_failures(output_dir):
+def _find_xml_failures(output_dir: str) -> list[tuple[str, int]]:
     """Return sorted ``(xml_path, failed_count)`` pairs for failing stage JUnit XMLs."""
     result_dir = Path(output_dir)
     if not result_dir.is_dir():

@@ -593,6 +593,12 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         elif dry_run or passed:
             os.rename(parallel_output_xml, output_xml)
         else:
+            if not _junit_culprits(parallel_output_xml):
+                os.rename(parallel_output_xml, output_xml)
+                _fail_unittests(
+                    f"parallel phase exited with code {exit_code} without a "
+                    "failed test in its report; nothing to retry", output_xml,
+                    output_dir, case, unfinished_test_path)
             # Run failed case sequentially.
             retry_command = command + [
                 "-p", "no:xdist", "--xdist-phase=parallel", "--lf",
