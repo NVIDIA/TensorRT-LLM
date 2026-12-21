@@ -52,6 +52,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.ssm.kda_prefill_conv 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.ssm.kda_reset_state_rows import (
     kda_reset_state_rows,
 )
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm.functional import AllReduceStrategy
@@ -612,7 +613,7 @@ class K3DecodeKDA(nn.Module):
         ``replay_slots`` are the requests' rows of the replay caches (``slots`` when None). The K3 kernels address the
         replay caches by the state slot, so with the per-draft records the manager keeps them in the state slot
         (``KDAReplayState.replay_shares_state_slot``)."""
-        replay = bool(getattr(layer_cache, "has_kda_replay_caches", False))
+        replay = layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
         if replay and layer_cache.kda_state_tok is not None:
             assert self.takes_k3_kernels and self.k3_buffers is not None, (
                 f"Kimi K3 KDA layer {self.layer_idx}: the cache manager keeps the per-token verify states, which "
@@ -871,5 +872,5 @@ class K3DecodeKDA(nn.Module):
         """Keep the replay caches' committed conv window (speculative decoding) equal to the live pool's after a
         prefill or plain decode advanced it; without it the next verify convolves a stale history, silently. Pool row
         ``slots[n]`` goes to replay row ``replay_slots[n]`` (``slots[n]`` when None)."""
-        if bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             layer_cache.commit_conv_window(slots, conv_pool, replay_slots)

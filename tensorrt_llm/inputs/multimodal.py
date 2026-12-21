@@ -1012,6 +1012,11 @@ class MultimodalParams:
                                                       repr=False,
                                                       compare=False)
 
+    _require_verified_handles: bool = field(default=False,
+                                            init=False,
+                                            repr=False,
+                                            compare=False)
+
     encoder_state: MultimodalEncoderRequestState | None = field(default=None,
                                                                 init=False,
                                                                 repr=False,
@@ -1086,6 +1091,11 @@ class MultimodalParams:
         return cls(multimodal_input=multimodal_input, multimodal_data=data)
 
     @property
+    def embeddings(self) -> Any:
+        """Read the precomputed payload from its canonical request data slot."""
+        return (self.multimodal_data or {}).get("multimodal_embedding")
+
+    @property
     def item_metadata(self) -> MultimodalItemMetadata | None:
         """The single item record stored in this request's processed data."""
         return get_multimodal_item_metadata(self.multimodal_data)
@@ -1114,6 +1124,12 @@ class MultimodalParams:
         if not isinstance(obj, dict):
             return False
 
+        if self._require_verified_handles:
+            from tensorrt_llm.executor.zmq_wire.tensor_handles import \
+                VerifiedTensorHandle
+
+            return isinstance(obj, VerifiedTensorHandle) and "method_key" in obj
+
         # Check for required keys that uniquely identify a shared tensor dict
         required_keys = {'method_key'}
         if not required_keys.issubset(obj.keys()):
@@ -1133,11 +1149,13 @@ class MultimodalParams:
             cpu_keys = {'tensor_size', 'storage_handle', 'manager_handle'}
             return cpu_keys.issubset(obj.keys())
 
+        elif method_key == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
+            return {"local_token", "producer_pid"}.issubset(obj)
+
         return False
 
-    def _apply_tensor_operation(
-            self, input_data: Union[torch.Tensor, List, dict, None],
-            operation: str, **kwargs) -> Union[torch.Tensor, List, dict, None]:
+    def _apply_tensor_operation(self, input_data: Any, operation: str,
+                                **kwargs) -> Any:
         """Apply tensor operations recursively to nested data structures.
 
         This method handles three types of operations:
@@ -1157,46 +1175,62 @@ class MultimodalParams:
         if input_data is None:
             return None
 
-        # Handle list case - recursively process each element
-        if isinstance(input_data, list):
-            return [
+        if isinstance(input_data, list) or type(input_data) is tuple:
+            values = [
                 self._apply_tensor_operation(item, operation, **kwargs)
                 for item in input_data
             ]
+            return tuple(values) if type(input_data) is tuple else values
 
-        # Handle dictionary case
         if isinstance(input_data, dict):
-            if operation in ("to_tensor", "detach_handles"
+            if operation in ("to_tensor", "detach_handles", "release_handles"
                              ) and self._is_shared_tensor_dict(input_data):
+                key = id(input_data)
                 if operation == "detach_handles":
-                    kwargs["detached"].append(input_data)
+                    seen = kwargs["seen"]
+                    if key not in seen:
+                        seen.add(key)
+                        kwargs["detached"].append(input_data)
                     return None
-                # Convert shared tensor dict back to tensor
-                try:
-                    # Import here to avoid circular imports
-                    from tensorrt_llm._torch.shared_tensor import \
-                        SharedTensorContainer
+                from tensorrt_llm._torch.shared_tensor import \
+                    SharedTensorContainer
+                from tensorrt_llm._torch.shared_tensor.shared_tensor import \
+                    _SharedTensorRebuildMethodRegistry
 
-                    return SharedTensorContainer.from_dict(
-                        input_data).get_local_view()
-                except Exception as e:
-                    raise RuntimeError(
-                        f"Failed to restore tensor from shared tensor dict: {e}"
-                    )
-            else:
-                # Regular dictionary - recursively process values.
-                if operation == "to_device":
-                    return {
-                        key: (value if key in _CPU_ONLY_MULTIMODAL_DATA_KEYS
-                              else self._apply_tensor_operation(
-                                  value, operation, **kwargs))
-                        for key, value in input_data.items()
-                    }
-                return {
-                    key: self._apply_tensor_operation(value, operation,
-                                                      **kwargs)
-                    for key, value in input_data.items()
-                }
+                # References to one embedding index alias a single one-shot export.
+                resolved = kwargs["resolved"]
+                if key not in resolved:
+                    try:
+                        if operation == "release_handles":
+                            resolved[key] = None
+                            SharedTensorContainer.release_dict(input_data)
+                        else:
+                            container = SharedTensorContainer.from_dict(
+                                input_data)
+                            if (container.method_key ==
+                                    _SharedTensorRebuildMethodRegistry.
+                                    REBUILD_CPU):
+                                resolved[key] = None
+                            resolved[key] = container.get_local_view()
+                    except (KeyError, OSError, RuntimeError, TypeError,
+                            ValueError) as exc:
+                        if operation == "release_handles" and kwargs.get(
+                                "best_effort"):
+                            logger.warning(
+                                "Could not release shared tensor handle: %s",
+                                exc)
+                        else:
+                            raise RuntimeError(
+                                f"Failed to restore tensor from shared tensor dict: {exc}"
+                            ) from exc
+                return resolved[key]
+
+            return {
+                key: (value if operation == "to_device"
+                      and key in _CPU_ONLY_MULTIMODAL_DATA_KEYS else
+                      self._apply_tensor_operation(value, operation, **kwargs))
+                for key, value in input_data.items()
+            }
 
         # Handle tensor case
         if isinstance(input_data, torch.Tensor):
@@ -1205,8 +1239,16 @@ class MultimodalParams:
                     # Import here to avoid circular imports
                     from tensorrt_llm._torch.shared_tensor import \
                         SharedTensorContainer
-                    return SharedTensorContainer.from_tensor(
+                    handle_dict = SharedTensorContainer.from_tensor(
                         input_data).dump_to_dict()
+                    created_handles = kwargs.get("created_handles")
+                    if created_handles is not None:
+                        created_handles.append(handle_dict)
+                    if self._require_verified_handles:
+                        from tensorrt_llm.executor.zmq_wire.tensor_handles import \
+                            VerifiedTensorHandle
+                        return VerifiedTensorHandle(handle_dict)
+                    return handle_dict
                 except Exception as e:
                     raise RuntimeError(
                         f"Failed to convert tensor to shared tensor: {e}")
@@ -1234,7 +1276,10 @@ class MultimodalParams:
         """Detach and return all shared-tensor handle dicts from ``multimodal_data``."""
         detached: list[dict[str, Any]] = []
         self.multimodal_data = self._apply_tensor_operation(
-            self.multimodal_data, "detach_handles", detached=detached)
+            self.multimodal_data,
+            "detach_handles",
+            detached=detached,
+            seen=set())
         return detached
 
     def release_handles(self) -> None:
@@ -1266,7 +1311,21 @@ class MultimodalParams:
         if data is None:
             return  # Nothing to convert
 
-        transformed_data = self._apply_tensor_operation(data, "to_handle")
+        created_handles: list[dict[str, Any]] = []
+        try:
+            transformed_data = self._apply_tensor_operation(
+                data, "to_handle", created_handles=created_handles)
+        except BaseException:
+            if created_handles:
+                from tensorrt_llm._torch.shared_tensor import \
+                    SharedTensorContainer
+                for handle in created_handles:
+                    try:
+                        SharedTensorContainer.release_dict(handle)
+                    except Exception as error:
+                        logger.error(
+                            f"Failed to release multimodal handle: {error}")
+            raise
         setattr(self, element, transformed_data)
 
     def to_tensor(self, element: str) -> None:
@@ -1288,7 +1347,19 @@ class MultimodalParams:
         if data is None:
             return  # Nothing to restore
 
-        restored_data = self._apply_tensor_operation(data, "to_tensor")
+        resolved: dict[int, torch.Tensor | None] = {}
+        try:
+            restored_data = self._apply_tensor_operation(data,
+                                                         "to_tensor",
+                                                         resolved=resolved)
+        except RuntimeError:
+            setattr(
+                self, element,
+                self._apply_tensor_operation(data,
+                                             "release_handles",
+                                             resolved=resolved,
+                                             best_effort=True))
+            raise
         setattr(self, element, restored_data)
 
     def to_device(self,

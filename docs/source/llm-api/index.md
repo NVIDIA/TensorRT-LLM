@@ -176,14 +176,16 @@ The `py_executor.model_engine_creation_seconds` timing includes the total `model
 
 | Metric | Description |
 |--------|-------------|
-| `checkpoint_preparation_seconds` | Time spent warming up, parsing and preparing checkpoint tensors for the model. Some checkpoint formats can populate model storage directly during this phase. |
-| `weight_population_seconds` | Time spent copying prepared checkpoint tensors into model parameters on GPUs. This metric can be absent for formats that populate weights directly during the above checkpoint preparation phase. |
+| `checkpoint_preparation_seconds` | Time spent warming up, parsing and preparing checkpoint tensors for the model. Checkpoint format `MX` can populate model storage directly during this phase. |
+| `weight_population_seconds` | Time spent copying prepared checkpoint tensors into model parameters on GPUs. It can be absent with checkpoint format `MX`, which populates the weights during the checkpoint preparation phase. |
 | `checkpoint_finalization_seconds` | Time spent finalizing the checkpoint session after weight population. This includes loader-specific synchronization and cleanup. |
 | `draft_checkpoint_preparation_seconds` | Checkpoint preparation time for draft weights loaded as part of the model loader. |
 | `draft_weight_population_seconds` | Weight population time for draft weights loaded as part of the model loader. |
 | `draft_checkpoint_finalization_seconds` | Checkpoint finalization time for draft weights loaded as part of the model loader. |
 | `post_load_processing_seconds` | Time spent in format-specific hooks and model finalization, including post-load weight transformation, quantization, memory cleanup and other work. |
 | `total_model_loading_seconds` | Overall model loading interval, from loading and validating the checkpoint configuration to the end of post-load processing. It includes the named phases above. |
+
+For the prototype checkpoint I/O policy `model_streamer`, the weights are streamed from storage to GPU directly via [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). We use `weight_population_seconds` to cover the total streaming time and set `checkpoint_preparation_seconds` and `checkpoint_finalization_seconds` to 0.
 
 `trtllm-serve` exposes the same rank-0 payload in the `startup_metrics` field of the
 `GET /server_info` response:
@@ -448,10 +450,9 @@ artifacts stay warm across launches. Set
 creating the LLM instance to disable this behavior.
 
 Workspaces outside these slots, such as FlashInfer's default
-`~/.cache/flashinfer`, are not reused. The first launch, and each additional
-slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
-again. On a host without network access, pre-populate an explicit
-`FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1` as described below,
+`~/.cache/flashinfer`, are not reused. By default, each new slot downloads
+and compiles FlashInfer artifacts again. On a host without network access,
+pre-populate `FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1`,
 or set `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` to keep using the shared
 workspace.
 
@@ -480,6 +481,27 @@ ranks; populate it before the multi-rank launch, either by installing the
 `flashinfer-cubin` package matching `flashinfer-python` or with a single-rank
 warm-up run, and set `FLASHINFER_NO_DOWNLOAD=1` so a missing artifact fails
 instead of being downloaded concurrently into the shared directory.
+
+#### Reusing compiled objects across slots
+
+Set `TRTLLM_FLASHINFER_CCACHE=1` before importing TensorRT-LLM, then warm up
+FlashInfer if needed. Reuse requires ccache 4.8 or later on an absolute `PATH`
+entry and a writable cache. Each slot still links its own library.
+
+Setting `CCACHE_DISABLE` or `FLASHINFER_NVCC_LAUNCHER` disables automatic reuse.
+TensorRT-LLM also skips reuse for debug builds, line info, unknown flags or
+nonempty `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS` or `NVCC_CCBIN`.
+
+The object cache is `$TRTLLM_CACHE_DIR/flashinfer_ccache` (default
+`~/.cache/tensorrt_llm/flashinfer_ccache`). Restrict write access to trusted
+users for the cache, its parent directories and any configured remote storage.
+
+For read-only access, use an explicit ccache launcher with `CCACHE_READONLY=1`
+and a writable `CCACHE_TEMPDIR`. Have a trusted writer warm each module with
+the same compiler, flags, namespace and backend.
+
+For a clean build, start a new process with `TRTLLM_FLASHINFER_CCACHE=0`,
+an empty `FLASHINFER_WORKSPACE_BASE` directory, no launcher and no prebuilt module.
 
 ## Tips and Troubleshooting
 

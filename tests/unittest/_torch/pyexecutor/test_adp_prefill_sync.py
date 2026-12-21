@@ -562,6 +562,142 @@ def test_phase2_cap_bypasses_indivisible_context_units(unit_kind):
     assert req.context_chunk_size == expected_chunk
 
 
+@pytest.mark.parametrize("starved", [False, True])
+def test_phase2_cap_releases_held_budget_for_post_prepare_replay(starved):
+    mgr = make_kv_cache_manager(tokens_per_block=32)
+    replay_by_id: dict[int, int | None] = {}
+    orig_prepare = mgr.prepare_context.side_effect
+
+    def _prepare_with_replay(req):
+        ok = orig_prepare(req)
+        if ok and req.py_request_id == 10:
+            replay_by_id[req.py_request_id] = 128
+        return ok
+
+    mgr.prepare_context.side_effect = _prepare_with_replay
+    mgr.context_replay_tokens.side_effect = lambda req: replay_by_id.get(req.py_request_id)
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=4096,
+        ctx_chunk_config=(None, 32),
+        context_scheduling_policy=(
+            ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST
+            if starved
+            else ContextSchedulingPolicy.FCFS
+        ),
+        context_starvation_iterations=1 if starved else None,
+    )
+    req = _make_v2_ctx(10, 256)
+    reqs = [req]
+    if starved:
+        req.py_ctx_sched_since_iter = 0
+        sched._sched_iter = 5
+        other = _make_v2_ctx(11, 32)
+        other.py_ctx_sched_since_iter = 5
+        reqs = [other, req]
+
+    sched.set_adp_prefill_cap(64)
+    out = sched.schedule_request(reqs, set())
+    sched.set_adp_prefill_cap(None)
+
+    assert 10 in [r.py_request_id for r in out.context_requests]
+    assert req.context_chunk_size == 256
+    assert mgr.free_resources.call_count == 0
+    assert sched._adp_cap_held_tokens == 0
+
+
+def test_v2_scheduler_hold_excludes_held_wall_clock_time_from_srpt_aging():
+    mgr = make_kv_cache_manager(tokens_per_block=32)
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=4096,
+        ctx_chunk_config=(None, 32),
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+    )
+    sched._ctx_srpt_max_wait_passes = 600
+    sched._ctx_srpt_max_wait_s = 120.0
+    now = [0.0]
+    gen_req = _make_v2_gen(1)
+    ctx_req = _make_v2_ctx(2, 512)
+
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.time.monotonic",
+        side_effect=lambda: now[0],
+    ):
+        # First pass records arrival at t=0; second pass at t=119 stays below 120s.
+        sched.schedule_request([gen_req, ctx_req], set())
+        assert sched._is_ctx_srpt_aged(ctx_req) is False
+
+        now[0] = 119.0
+        sched.schedule_request([gen_req, ctx_req], set())
+        assert sched._is_ctx_srpt_aged(ctx_req) is False
+
+        # Hold across t=119.5..122.0; elapsed age must not include the 2.5s hold.
+        sched.set_adp_prefill_hold(True)
+        now[0] = 119.5
+        sched.schedule_request([gen_req, ctx_req], set())
+        now[0] = 121.0
+        sched.schedule_request([gen_req, ctx_req], set())
+        assert sched._is_ctx_srpt_aged(ctx_req) is False
+
+        # Release at t=122.0 leaves effective age at 119.5s (< 120.0s).
+        sched.set_adp_prefill_hold(False)
+        now[0] = 122.0
+        sched.schedule_request([gen_req, ctx_req], set())
+        assert sched._is_ctx_srpt_aged(ctx_req) is False
+
+        # Ordinary non-held aging resumes and ages the request at t=122.5 (120.0s elapsed).
+        now[0] = 122.5
+        sched.schedule_request([gen_req, ctx_req], set())
+        assert sched._is_ctx_srpt_aged(ctx_req) is True
+
+
+def test_v2_scheduler_hold_defers_terminal_deadlock_until_release_tests_phase2():
+    mgr = make_kv_cache_manager(
+        try_allocate_generation_fn=lambda _req: False,
+        can_evict=False,
+        has_cache_tier_below_gpu=False,
+    )
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=4096,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        enable_recompute_pause=False,
+    )
+    gen_req = _make_v2_gen(1)
+    ctx_req = _make_v2_ctx(2, 512)
+    threshold = sched._DEADLOCK_STALL_ITERS
+
+    # Hold passes with pending context must not fire terminal failure before Phase 2 runs.
+    sched._stalled_schedules = threshold - 1
+    sched.set_adp_prefill_hold(True)
+    for _ in range(5):
+        out = sched.schedule_request([gen_req, ctx_req], set())
+        assert out.failed_requests == []
+        assert sched._stalled_schedules == threshold - 1
+
+    # Release pass that can admit context clears the stall without failing any request.
+    sched.set_adp_prefill_hold(False)
+    out_admitted = sched.schedule_request([gen_req, ctx_req], set())
+    assert [r.py_request_id for r in out_admitted.context_requests] == [2]
+    assert out_admitted.failed_requests == []
+    assert sched._stalled_schedules == 0
+
+    # Release pass where Phase 2 also cannot admit triggers terminal failure immediately.
+    mgr.prepare_context.side_effect = lambda _req: False
+    sched._stalled_schedules = threshold - 1
+    out_deadlock = sched.schedule_request([gen_req, ctx_req], set())
+    assert len(out_deadlock.failed_requests) == 1
+    assert sched._stalled_schedules == 0
+
+    # With no held context waiting, a decode-only deadlock still fails during hold.
+    sched._stalled_schedules = threshold - 1
+    sched.set_adp_prefill_hold(True)
+    out_gen_only = sched.schedule_request([gen_req], set())
+    sched.set_adp_prefill_hold(False)
+    assert [r.py_request_id for r in out_gen_only.failed_requests] == [1]
+
+
 def test_v2_scheduler_hold_freezes_clocks_preserves_deadlock_and_runs_encoder():
     mgr = make_kv_cache_manager(
         try_allocate_generation_fn=lambda _req: False,

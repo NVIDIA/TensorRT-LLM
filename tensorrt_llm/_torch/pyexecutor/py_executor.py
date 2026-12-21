@@ -58,12 +58,15 @@ from tensorrt_llm.bindings.internal.batch_manager import (LlmRequestType,
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
+# yapf: disable
 from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
                                           DSparkDecodingConfig,
                                           ExecutorMemoryType,
                                           GenPreemptionConfig, PeftCacheConfig,
                                           PrefillCudaGraphBackend,
-                                          WaitingQueuePolicy)
+                                          WaitingQueuePolicy,
+                                          generation_prompt_readers)
+# yapf: enable
 from tensorrt_llm.llmapi.utils import \
     _reapply_current_thread_affinity_to_all_threads
 from tensorrt_llm.logger import logger
@@ -110,6 +113,7 @@ from ..moe.fused_moe.moe_warmup_placement import \
     on_executor_step as moe_warmup_placement_step
 from ..speculative import spec_host
 from ..speculative.drafter import Drafter
+from ..speculative.interface import get_force_num_accepted_tokens_float
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
@@ -172,7 +176,8 @@ from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
-                            get_num_child_requests, merge_requests)
+                            get_num_child_requests, merge_requests,
+                            queued_prompt_length)
 from .resource_manager import (BaseResourceManager, KVCacheManager,
                                NoFreeSlotsError, ResourceManager,
                                ResourceManagerType, is_context_only_kv_cache,
@@ -454,6 +459,16 @@ def _fill_stall_timeout_sec() -> float:
     return value
 
 
+# Track open PyExecutor instances so process-wide caches (e.g. MegaMoE) are
+# cleared on teardown only when no other open executor in the process remains.
+_LIVE_EXECUTORS: "weakref.WeakSet[PyExecutor]" = weakref.WeakSet()
+
+
+def has_live_py_executors() -> bool:
+    """Return whether this process has a PyExecutor that is not closed."""
+    return bool(_LIVE_EXECUTORS)
+
+
 # Environment variable to control which ranks print step logging.
 # Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
 # Default: "0" (only rank 0 prints, matching existing behavior).
@@ -463,6 +478,11 @@ PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 # replay all generated tokens in PyTorch instead of inheriting TRT build-time
 # max_input_len truncation.
 _UNBOUNDED_PAUSE_MAX_INPUT_LEN = 0x7fffffff
+
+# The magnitude from which a value rounds to inf in float32: float32 max plus half its spacing
+# there (2**128 - 2**103, exact in float64). The bound of an embedding bias value, which every
+# submission route narrows to float32 (read per bias entry).
+_FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
 
 # Period of the native MPI progress thread that pipeline-parallel ranks run;
 # a value <= 0 disables the thread, and a value above the maximum is malformed.
@@ -1013,6 +1033,19 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
+def _resolve_adp_cuda_graph_batch_sizes(
+    model_engine: ModelEngine, ) -> tuple[int, ...] | None:
+    """Decode CUDA graph batch sizes for ADP routing, or None.
+
+    Only padded decode graphs round every ADP rank up to one captured size,
+    so the bucket key applies only when the engine pads decode batches.
+    """
+    if (model_engine.cuda_graph_config is None
+            or not model_engine.cuda_graph_padding_enabled):
+        return None
+    return tuple(model_engine.cuda_graph_batch_sizes) or None
+
+
 _TORCH_MEM_FRACTION_LOCK = threading.Lock()
 _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
                                                                  float]] = {}
@@ -1278,23 +1311,28 @@ class PyExecutor:
         self._resources_released = False
         self._kv_cache_managers_preserved = False
         self._closed = False
+        _LIVE_EXECUTORS.add(self)
         self._gen_preemption_settings = gen_preemption
-        self._initialize_execution(
-            PyExecutorResources(
-                resource_manager=resource_manager,
-                scheduler=scheduler,
-                kv_cache_transceiver=kv_cache_transceiver,
-                peft_cache_config=peft_cache_config,
-                virtual_memory_pools=virtual_memory_pools,
-                kv_connector_manager=kv_connector_manager,
-                dwdp_manager=dwdp_manager,
-                dense_dwdp_manager=dense_dwdp_manager,
-                max_seq_len=max_seq_len,
-                max_num_sequences=max_num_sequences,
-                waiting_queue_policy=waiting_queue_policy,
-            ))
-        if start_worker:
-            self.start_worker()
+        try:
+            self._initialize_execution(
+                PyExecutorResources(
+                    resource_manager=resource_manager,
+                    scheduler=scheduler,
+                    kv_cache_transceiver=kv_cache_transceiver,
+                    peft_cache_config=peft_cache_config,
+                    virtual_memory_pools=virtual_memory_pools,
+                    kv_connector_manager=kv_connector_manager,
+                    dwdp_manager=dwdp_manager,
+                    dense_dwdp_manager=dense_dwdp_manager,
+                    max_seq_len=max_seq_len,
+                    max_num_sequences=max_num_sequences,
+                    waiting_queue_policy=waiting_queue_policy,
+                ))
+            if start_worker:
+                self.start_worker()
+        except BaseException:
+            _LIVE_EXECUTORS.discard(self)
+            raise
 
     def _initialize_execution(self, resources: PyExecutorResources) -> None:
         """Initialize a stopped execution phase and warm its bound resources."""
@@ -1583,6 +1621,14 @@ class PyExecutor:
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
+        # A request its transferred first token ends never decodes, so its
+        # completion bound need not cover a decode step; see
+        # `_finish_gen_requests_ended_by_first_token`.
+        first_token_close_out = (self.kv_cache_transceiver is not None
+                                 and not self._kv_connector_moves_kv)
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if isinstance(manager, KVCacheManagerV2):
+                manager.set_first_token_close_out(first_token_close_out)
         self._defer_generation_only_release = (
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
@@ -1736,42 +1782,7 @@ class PyExecutor:
 
         # Router is built after async_transfer_manager so KVCacheAwareADPRouter
         # can receive the transfer-manager reference at construction time.
-        router_hooks = runtime_hooks_of(model_engine.model)
-        router_hook_kwargs = {}
-        if router_hooks.kv_balanced_admission_planner is not None:
-            router_hook_kwargs[
-                "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner
-        adp_cfg = self.llm_args.attention_dp_config
-        conv_router_cls = router_hooks.conversation_adp_router_cls
-        if (conv_router_cls is not None and adp_cfg is not None
-                and adp_cfg.kv_cache_routing_conversation_affinity):
-            from .scheduler.adp_router import ConversationAwareADPRouter
-            if not (isinstance(conv_router_cls, type) and issubclass(
-                    conv_router_cls, ConversationAwareADPRouter)):
-                raise TypeError(
-                    "RuntimeHooks.conversation_adp_router_cls must be a "
-                    f"ConversationAwareADPRouter subclass, got {conv_router_cls!r}"
-                )
-            from_config = getattr(conv_router_cls, "from_config", None)
-            if not callable(from_config):
-                raise TypeError(
-                    "RuntimeHooks.conversation_adp_router_cls must define a "
-                    f"from_config classmethod, got {conv_router_cls!r}")
-            self.adp_router = from_config(
-                dist=self.dist,
-                has_seq_slot_headroom=model_engine.enable_overlap_headroom,
-                kv_cache_manager=self.kv_cache_manager,
-                attention_dp_config=adp_cfg,
-            )
-        else:
-            self.adp_router: ADPRouter = ADPRouter.create(
-                dist=self.dist,
-                has_seq_slot_headroom=model_engine.enable_overlap_headroom,
-                kv_cache_manager=self.kv_cache_manager,
-                attention_dp_config=adp_cfg,
-                async_transfer_manager=self.async_transfer_manager,
-                **router_hook_kwargs,
-            )
+        self.adp_router: ADPRouter = self._create_adp_router(model_engine)
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
@@ -2015,34 +2026,7 @@ class PyExecutor:
         self.request_accumulated: List[RequestQueueItem] = []
         self.new_active_requests_queue_latency_ms = 0.0
         self._disable_mpi = mpi_disabled()
-        if model_hooks.request_broadcaster_cls is not None:
-            broadcaster_cls = model_hooks.request_broadcaster_cls
-            if not (isinstance(broadcaster_cls, type)
-                    and issubclass(broadcaster_cls, RequestBroadcaster)):
-                raise TypeError(
-                    "RuntimeHooks.request_broadcaster_cls must be a "
-                    f"RequestBroadcaster subclass, got {broadcaster_cls!r}")
-        else:
-            broadcaster_cls = RequestBroadcaster
-        if model_hooks.prompts_to_owners:
-            # Under attention DP a rank needs only the prompts of the requests
-            # it owns, unless routing reads every prompt's tokens.
-            self.request_broadcaster = broadcaster_cls(
-                self.dist,
-                self.hang_detector,
-                sync_clock=self._gen_admission.needs_clock
-                or self._waiting_queue_needs_clock,
-                prompts_to_owners=(self.enable_attention_dp
-                                   and not self._disable_mpi
-                                   and self.dist.tp_size > 1
-                                   and self.dist.world_size == self.dist.tp_size
-                                   and not self.adp_router.reads_prompt_tokens))
-        else:
-            self.request_broadcaster = broadcaster_cls(
-                self.dist,
-                self.hang_detector,
-                sync_clock=self._gen_admission.needs_clock
-                or self._waiting_queue_needs_clock)
+        self.request_broadcaster = self._create_request_broadcaster()
         # With attention DP, the per-iteration rank-state allgather can carry
         # rank 0's pending-request count, letting the busy-path fetch skip the
         # request-count probe broadcast (one host collective per iteration) or
@@ -2276,6 +2260,52 @@ class PyExecutor:
         self._validate_moe_a2a_checkpoint_support()
         self._init_postlaunch_admit()
 
+    def _create_adp_router(self, model_engine: ModelEngine) -> ADPRouter:
+        """Build the attention-DP router from executor and model-engine state."""
+        router_hooks = runtime_hooks_of(model_engine.model)
+        router_hook_kwargs = {}
+        if router_hooks.kv_balanced_admission_planner is not None:
+            router_hook_kwargs[
+                "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner
+        adp_cfg = self.llm_args.attention_dp_config
+        conv_router_cls = router_hooks.conversation_adp_router_cls
+        if (conv_router_cls is not None and adp_cfg is not None
+                and adp_cfg.kv_cache_routing_conversation_affinity):
+            from .scheduler.adp_router import ConversationAwareADPRouter
+            if not (isinstance(conv_router_cls, type) and issubclass(
+                    conv_router_cls, ConversationAwareADPRouter)):
+                raise TypeError(
+                    "RuntimeHooks.conversation_adp_router_cls must be a "
+                    f"ConversationAwareADPRouter subclass, got {conv_router_cls!r}"
+                )
+            from_config = getattr(conv_router_cls, "from_config", None)
+            if not callable(from_config):
+                raise TypeError(
+                    "RuntimeHooks.conversation_adp_router_cls must define a "
+                    f"from_config classmethod, got {conv_router_cls!r}")
+            if adp_cfg.enable_cuda_graph_bucket_routing:
+                logger.warning_once(
+                    "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                    "but inactive because kv_cache_routing_conversation_affinity "
+                    f"takes precedence (using {conv_router_cls.__name__}).",
+                    key="adp_router.bucket_routing.conversation_affinity")
+            return from_config(
+                dist=self.dist,
+                has_seq_slot_headroom=model_engine.enable_overlap_headroom,
+                kv_cache_manager=self.kv_cache_manager,
+                attention_dp_config=adp_cfg,
+            )
+        return ADPRouter.create(
+            dist=self.dist,
+            has_seq_slot_headroom=model_engine.enable_overlap_headroom,
+            kv_cache_manager=self.kv_cache_manager,
+            attention_dp_config=adp_cfg,
+            async_transfer_manager=self.async_transfer_manager,
+            cuda_graph_batch_sizes=_resolve_adp_cuda_graph_batch_sizes(
+                model_engine),
+            **router_hook_kwargs,
+        )
+
     def rebind_resources(self, resources: PyExecutorResources) -> None:
         """Bind fresh resources after release_resources(), without starting workers.
 
@@ -2359,6 +2389,107 @@ class PyExecutor:
         """Whether the connector hands failed prefix loads back for a restart."""
         connector = getattr(self, "kv_connector_manager", None)
         return connector is not None and connector.reports_failed_loads
+
+    def _create_request_broadcaster(self) -> RequestBroadcaster:
+        """Select the prompt transport when binding the executor resources."""
+        model_hooks = runtime_hooks_of(self.model_engine.model)
+        if model_hooks.request_broadcaster_cls is not None:
+            broadcaster_cls = model_hooks.request_broadcaster_cls
+            if not (isinstance(broadcaster_cls, type)
+                    and issubclass(broadcaster_cls, RequestBroadcaster)):
+                raise TypeError(
+                    "RuntimeHooks.request_broadcaster_cls must be a "
+                    f"RequestBroadcaster subclass, got {broadcaster_cls!r}")
+        else:
+            broadcaster_cls = RequestBroadcaster
+        sync_clock = (self._gen_admission.needs_clock
+                      or self._waiting_queue_needs_clock)
+        threshold = self._gen_skip_prompt_min_bytes()
+        if threshold is not None:
+            return broadcaster_cls(self.dist,
+                                   self.hang_detector,
+                                   sync_clock=sync_clock,
+                                   gen_skip_min_bytes=threshold)
+        if model_hooks.prompts_to_owners:
+            return broadcaster_cls(
+                self.dist,
+                self.hang_detector,
+                sync_clock=sync_clock,
+                prompts_to_owners=(self.enable_attention_dp
+                                   and not self._disable_mpi
+                                   and self.dist.tp_size > 1
+                                   and self.dist.world_size == self.dist.tp_size
+                                   and not self.adp_router.reads_prompt_tokens))
+        return broadcaster_cls(self.dist,
+                               self.hang_detector,
+                               sync_clock=sync_clock)
+
+    def _gen_skip_prompt_min_bytes(self) -> Optional[int]:
+        """Return the Helix prompt threshold, or None if any consumer needs prompt IDs."""
+        switch = "TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS"
+        setting = os.environ.get(switch, "0")
+        if setting == "0":
+            return None
+        if setting != "1":
+            raise ValueError(f"{switch} must be 0 or 1, got {setting!r}")
+        name = "TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES"
+        raw = os.environ.get(name, "4096")
+        try:
+            threshold = int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"{name} must be a non-negative integer, got {raw!r}") from exc
+        if threshold < 0:
+            raise ValueError(
+                f"{name} must be a non-negative integer, got {raw!r}")
+
+        reasons = generation_prompt_readers(self.llm_args,
+                                            allow_context_parallelism=True)
+        if (self.kv_cache_transceiver is None
+                or not self.dist.mapping.has_cp_helix()):
+            reasons.append("requires disaggregated Helix generation")
+        if self.track_unique_tokens:
+            reasons.append("a cache manager or transceiver reads token IDs")
+        if self.enable_kv_cache_events:
+            reasons.append("KV cache events")
+        if self.kv_cache_manager.enable_block_reuse:
+            reasons.append("KV cache block reuse")
+        if self.kv_connector_manager is not None or getattr(
+                self.kv_cache_manager, "kv_connector_manager",
+                None) is not None:
+            reasons.append("a KV cache connector")
+        if (self.draft_kv_cache_manager is not None
+                and self.draft_kv_cache_manager.enable_block_reuse):
+            reasons.append("draft KV cache block reuse")
+        if self.llm_args.watermark_config is not None:
+            reasons.append("watermarking")
+        if self.adp_router.reads_prompt_tokens:
+            reasons.append("the router reads prompt IDs")
+        model = self.model_engine.model
+        if getattr(getattr(model, "model", None), "disagg_remote_tail_replay",
+                   False):
+            reasons.append("remote tail replay")
+        if not runtime_hooks_of(model).supports_disagg_gen_skip_prompt_tokens:
+            reasons.append("the target did not opt in")
+        if self.drafter is not None:
+            hooks = runtime_hooks_of(self.drafter)
+            if not hooks.supports_disagg_gen_skip_prompt_tokens:
+                reasons.append("the drafter did not opt in")
+        if self.draft_model_engine is not None:
+            hooks = runtime_hooks_of(self.draft_model_engine.model)
+            if not hooks.supports_disagg_gen_skip_prompt_tokens:
+                reasons.append("the draft model did not opt in")
+        if reasons:
+            if self.global_rank == 0:
+                message = f"{switch}=1 has no effect: " + ", ".join(
+                    dict.fromkeys(reasons))
+                logger.warning_once(message, key=message)
+            return None
+        if self.global_rank == 0:
+            logger.info_once(
+                f"{switch}=1 skips eligible prompt IDs at {threshold} bytes or more",
+                key=(switch, threshold))
+        return threshold
 
     def _maybe_init_kv_connector_manager(self) -> None:
         if self.kv_connector_manager is not None:
@@ -3081,20 +3212,33 @@ class PyExecutor:
         from tensorrt_llm._torch.moe.fused_moe.communication.base import \
             CheckpointBlockable
 
-        blockers = []
-        for resource in self._mnnvl_checkpoint_resources(
-                list(ExecutorMemoryType)):
+        blockers: set[str] = set()
+
+        def check(resource: object) -> None:
             if not isinstance(resource, CheckpointBlockable):
-                continue
+                return
             reason = resource.checkpoint_blocked_reason()
             if reason is not None:
-                blockers.append(reason)
+                blockers.add(reason)
+
+        for resource in self._mnnvl_checkpoint_resources(
+                list(ExecutorMemoryType)):
+            check(resource)
+
+        # Fused MoE workspaces can veto sleep without MNNVL hooks.
+        for engine in (self.model_engine, self.draft_model_engine):
+            model = getattr(engine, "model", None)
+            if model is None:
+                continue
+            for module in model.modules():
+                workspace = getattr(module, "workspace", None)
+                if workspace is not None:
+                    check(workspace)
 
         if blockers:
             raise ValueError(
                 "sleep_config was requested, but the engine holds a resource that "
-                "cannot be checkpointed: " + "; ".join(sorted(set(blockers))) +
-                ". "
+                "cannot be checkpointed: " + "; ".join(sorted(blockers)) + ". "
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
@@ -3414,10 +3558,10 @@ class PyExecutor:
         """
         for request in requests:
             self._check_benchmark_schedule_request(request)
-        req_ids = self.executor_request_queue.enqueue_requests(requests)
-        if result_wait_queue is not None:
-            self._response_channel.register(req_ids, result_wait_queue)
-        return req_ids
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_requests(requests,
+                                                            waiter=waiter)
 
     @staticmethod
     def _non_dummy_request_ids(requests: Iterable[LlmRequest]) -> List[int]:
@@ -3737,6 +3881,7 @@ class PyExecutor:
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
+        _LIVE_EXECUTORS.discard(self)
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
         del self.model_engine
@@ -3746,6 +3891,10 @@ class PyExecutor:
     def _retire_store_host_donor(self) -> None:
         """Retire the lent host memory; on failure keep the reference to retry."""
         if self.store_host_donor is None:
+            return
+        if getattr(self, "_kv_connector_failed", False):
+            # A transfer the connector did not drain may still use the lent
+            # memory; keep it registered until process exit, like the KV pools.
             return
         from .store_host_donor import close_active_donor
         if close_active_donor(self.store_host_donor):
@@ -3831,13 +3980,18 @@ class PyExecutor:
                 pin_stop.set()
             if self.kv_connector_manager is not None and not self._kv_connector_failed:
                 try:
-                    self.kv_connector_manager.shutdown()
+                    drained = self.kv_connector_manager.shutdown() is not False
+                    reason = "it did not drain its transfers"
                 except KvCacheConnectorShutdownIncomplete as exc:
                     # The KV cache manager would free memory the connector still uses.
+                    drained, reason = False, str(exc)
+                if not drained:
+                    # A transfer may still use the KV pools, so they must not be
+                    # freed below.
                     self._kv_connector_failed = True
                     _failed_kv_connector_executors[id(self)] = self
                     logger.error(
-                        f"KV connector shutdown incomplete ({exc}); retaining "
+                        f"KV connector shutdown incomplete ({reason}); retaining "
                         "DMA resources until process exit. Process restart is "
                         "required.")
             # The worker loop has exited; nothing in this process uses the
@@ -4006,6 +4160,11 @@ class PyExecutor:
         engines = getattr(self, "_terminal_model_engines", ())
         if not engines:
             return
+        # A failed or undrained KV connector may still DMA into memory the
+        # graphs and pools use: vote unsafe, but still join the collectives so
+        # peer ranks do not hang.
+        local_safe = bool(local_safe) and not getattr(
+            self, "_kv_connector_failed", False)
 
         prepare_errors = []
         if local_safe:
@@ -4066,18 +4225,29 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release this executor stream's shared-FC12 runners, if any were built."""
-        shared_fc12 = sys.modules.get(
-            "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
-        if shared_fc12 is None:
-            return
-
+        """Release rank-local process caches and process-wide MegaMoE scratch buffers."""
         device = self.execution_stream.device
         device_index = device.index if hasattr(device, "index") else int(device)
-        shared_fc12.release_shared_fc12_cache(
-            device_index,
-            stream_handle=int(self.execution_stream.cuda_stream),
-        )
+        stream_handle = int(self.execution_stream.cuda_stream)
+
+        shared_fc12 = sys.modules.get(
+            "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
+        if shared_fc12 is not None:
+            shared_fc12.release_shared_fc12_cache(
+                device_index,
+                stream_handle=stream_handle,
+            )
+
+        csa2_mod = sys.modules.get(
+            "tensorrt_llm._torch.attention.backends.sparse.csa2.module")
+        if csa2_mod is not None:
+            csa2_mod.release_o_a_input_workspaces(device_index=device_index)
+
+        if not has_live_py_executors():
+            shared_expert = sys.modules.get(
+                "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
+            if shared_expert is not None:
+                shared_expert.release_shared_activation_buffers()
 
     def can_enqueue_requests(self) -> bool:
         """
@@ -4265,6 +4435,7 @@ class PyExecutor:
         new_tags = set(ExecutorMemoryType(tag)
                        for tag in tags) - self._sleeping_memory_tags
         self._sleeping_memory_tags.update(new_tags)
+        self._notify_graph_runners_of_memory_change(new_tags)
         if ExecutorMemoryType.KV_CACHE in new_tags and self._kv_memory_resources(
         ):
             self._release_sleep_internal_caches()
@@ -4292,6 +4463,19 @@ class PyExecutor:
                 raise
         self._pp_rebalance_drain_iters = None
 
+    def _notify_graph_runners_of_memory_change(
+            self, tags: set[ExecutorMemoryType] | tuple[str, ...]) -> None:
+        tag_set = {ExecutorMemoryType(t) for t in tags}
+        engines = []
+        if ExecutorMemoryType.MODEL_ENGINE_MAIN in tag_set:
+            engines.append(getattr(self, "model_engine", None))
+        if ExecutorMemoryType.MODEL_ENGINE_DRAFT in tag_set:
+            engines.append(getattr(self, "draft_model_engine", None))
+        for engine in engines:
+            cgr = getattr(engine, "cuda_graph_runner", None)
+            if cgr is not None and hasattr(cgr, "on_engine_memory_change"):
+                cgr.on_engine_memory_change()
+
     def materialize_memory(self, tags: tuple[str, ...]) -> None:
         """Restore native KV pools after tagged auxiliary buffers are available.
 
@@ -4304,6 +4488,7 @@ class PyExecutor:
         Raises:
             Exception: Backing or binding restoration failed. Keep admission closed.
         """
+        self._notify_graph_runners_of_memory_change(tags)
         if (ExecutorMemoryType.KV_CACHE in tags
                 and ExecutorMemoryType.KV_CACHE in self._sleeping_memory_tags
                 and self._kv_memory_resources()):
@@ -4427,7 +4612,7 @@ class PyExecutor:
                                "get_primary_block_counts", None)
         if callable(block_counts):
             _, max_num_blocks = block_counts(kv_cache_manager)
-            tokens_per_block = kv_cache_manager.tokens_per_block
+            tokens_per_block = kv_cache_manager.capacity_tokens_per_block
         else:
             kv_stats = kv_cache_manager.get_kv_cache_stats()
             max_num_blocks = getattr(kv_stats, "max_num_blocks", 0)
@@ -4498,10 +4683,10 @@ class PyExecutor:
         Enqueue a new request.
         """
         self._check_benchmark_schedule_request(request)
-        req_id = self.executor_request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([req_id], result_wait_queue)
-        return req_id
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_request(request,
+                                                           waiter=waiter)
 
     def set_resource_governor_queue(self, queue):
         """Swap the queue used by ResourceGovernor.
@@ -5150,9 +5335,7 @@ class PyExecutor:
                     continue
                 seen_queued_ids.add(item.id)
                 try:
-                    # input_token_ids would copy the whole prompt into a list.
-                    token_count = (item.request.num_input_tokens +
-                                   item.request.py_prompt_trimmed_prefix)
+                    token_count = queued_prompt_length(item)
                 except (AttributeError, TypeError) as e:
                     logger.warning(
                         f"Excluding queued item {item.id} from queued counters: "
@@ -5293,16 +5476,35 @@ class PyExecutor:
         new_tokens_lens = getattr(sample_state.host, 'new_tokens_lens', None)
         if new_tokens_lens is None:
             return False, None
-        new_tokens_lens_list = (new_tokens_lens.tolist() if hasattr(
-            new_tokens_lens, 'tolist') else list(new_tokens_lens))
         total_draft_tokens = 0
         total_accepted_tokens = 0
-        for request in scheduled_batch.generation_requests:
-            draft_len = request.num_draft_tokens
-            if draft_len <= 0 or request.is_dummy:
+        windows = None
+        gate_widths = scheduled_batch.gate_draft_lens
+        if gate_widths is None:
+            requests = scheduled_batch.generation_requests
+        else:
+            # The sampler saves the executed windows in request order. Statistics
+            # have already consumed the per-request verification counters.
+            requests = sample_state.requests
+            verify_lens = getattr(sample_state.host, "verify_lens", None)
+            windows = verify_lens.tolist() if verify_lens is not None else None
+        for idx, request in enumerate(requests):
+            if request.is_dummy:
+                continue
+            if gate_widths is None:
+                draft_len = request.num_draft_tokens
+            else:
+                verified = (windows[idx] - 1 if windows is not None else
+                            scheduled_batch.gate_verify_draft_len)
+                draft_len = min(gate_widths.get(request.py_request_id, 0),
+                                verified)
+                if self.max_draft_len > 0:
+                    draft_len = min(draft_len, self.max_draft_len)
+            if draft_len <= 0:
                 continue
             total_draft_tokens += draft_len
-            total_accepted_tokens += request.py_num_accepted_draft_tokens
+            total_accepted_tokens += min(request.py_num_accepted_draft_tokens,
+                                         draft_len)
 
         if total_draft_tokens <= 0:
             return False, None
@@ -8219,7 +8421,7 @@ class PyExecutor:
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
-        self._free_request_resources(request)
+        self._free_request_resources(request, for_recompute=True)
         self._pause_recompute_request(request)
         return True
 
@@ -8852,7 +9054,8 @@ class PyExecutor:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                     self._pause_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    self._terminate_requests(scheduled_batch.paused_requests,
+                                             for_recompute=True)
                     self._pause_requests(scheduled_batch.paused_requests)
 
                 finished_requests = []
@@ -10064,7 +10267,8 @@ class PyExecutor:
                 if self._is_kv_manager_v2:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    self._terminate_requests(scheduled_batch.paused_requests,
+                                             for_recompute=True)
 
                 gpu_forward_events_from_perf_pool = False
                 # Per-iteration scope labels for torch.profiler. The
@@ -10607,15 +10811,16 @@ class PyExecutor:
             # Targets without lm_head can expose their unpadded output vocabulary.
             vocab_size = getattr(self.model_engine.model,
                                  "embedding_bias_vocab_size", None)
-        if vocab_size is None:
-            return
 
         for idx, val in embedding_bias:
-            if not 0 <= idx < vocab_size:
+            # Without a known vocabulary the indices go unchecked; the values never do.
+            if vocab_size is not None and not 0 <= idx < vocab_size:
                 raise ValueError(
                     f"Embedding bias index must be in [0, {vocab_size - 1}]")
-            if not math.isfinite(val):
-                raise ValueError("Embedding bias values must be finite")
+            # The bias tables hold float32.
+            if not math.isfinite(val) or abs(val) >= _FLOAT32_OVERFLOW:
+                raise ValueError(
+                    "Embedding bias values must be finite in float32")
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
         """Reject an encoder input that no iteration can serve.
@@ -10800,6 +11005,12 @@ class PyExecutor:
 
         _validate_connector_admission(
             getattr(self, "kv_connector_manager", None), request)
+        # GUARANTEED_NO_EVICT rejects an impossible request on arrival through
+        # `_validate_request_budget`; the manager checks it again at admission.
+        if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
+                                              "reserves_completion",
+                                              False) is not True:
+            self.kv_cache_manager.validate_completion_capacity(request)
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):
             from ..speculative.dspark import validate_confidence_request
 
@@ -12196,7 +12407,11 @@ class PyExecutor:
         """
         if not self.canceled_req_ids:
             return
-        cancelled_ids = set(self.canceled_req_ids)
+        # A cancellation held across fetches (a deferred connector load) must
+        # not rescan the queue each fetch: walk it only when one is queued.
+        cancelled_ids = waiting_queue.queued_load.queued(self.canceled_req_ids)
+        if not cancelled_ids:
+            return
         cancelled_items = [
             item for item in waiting_queue
             if item.id in cancelled_ids and item.request is not None
@@ -14126,7 +14341,12 @@ class PyExecutor:
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
             ctx_draft_tokens = req.context_phase_params.draft_tokens
+            # The sender can use a different drafter. Its IDs carry no validity
+            # flag or probabilities. Verify them naturally on the first step.
             if self.enable_spec_decode:
+                req.py_real_draft_len = 0
+                req.py_received_draft_len = len(
+                    ctx_draft_tokens) if ctx_draft_tokens else 0
                 spec_cfg = getattr(getattr(self, "model_engine", None),
                                    "spec_config", None)
                 rejection_on = (spec_cfg is not None
@@ -14508,6 +14728,22 @@ class PyExecutor:
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         """Run a model batch with routing capture and stream ordering."""
+        track_gate_widths = (
+            getattr(self, "speculation_gate", None) is not None
+            and self.enable_spec_decode
+            and not self.speculation_permanently_disabled
+            and self.model_engine.spec_config.spec_dec_mode.use_one_engine()
+            and get_force_num_accepted_tokens_float() != 0.0)
+        if track_gate_widths:
+            # Overlap can prepare another step before this batch updates the gate.
+            # Count received IDs only up to the width before local padding.
+            scheduled_requests.gate_draft_lens = {
+                req.py_request_id:
+                (req.py_received_draft_len if req.py_received_draft_len
+                 is not None else req.py_real_draft_len)
+                for req in scheduled_requests.generation_requests
+                if not req.is_dummy
+            }
         self._maybe_record_hang_diagnostic_phase(
             "forward_call",
             scheduled_requests,
@@ -14609,6 +14845,9 @@ class PyExecutor:
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
+                if track_gate_widths:
+                    # DSpark can produce a wider block than this forward verified.
+                    scheduled_requests.gate_verify_draft_len = self.runtime_draft_len
                 self._maybe_record_hang_diagnostic_phase(
                     "forward_returned",
                     scheduled_requests,
@@ -14872,7 +15111,7 @@ class PyExecutor:
 
     def _handle_nonfinite_logits(self,
                                  sample_state: Optional[SampleState]) -> None:
-        """Fail the requests whose logits held NaN or +inf in a completed batch.
+        """Fail the requests a completed batch flagged non-finite (``SampleState.nonfinite_requests``).
 
         Call it where the batch's guided decoding failures are handled: after
         _update_requests and, with the overlap scheduler, after the next batch
@@ -14891,7 +15130,8 @@ class PyExecutor:
         if not failed:
             return
         logger.warning(
-            f"Failing request(s) {sorted(failing)}: non-finite logits")
+            f"Failing request(s) {sorted(failing)}: non-finite logits or hidden states"
+        )
         self._handle_errors(NONFINITE_LOGITS_ERROR,
                             requests=failed,
                             charge_budget=False)
@@ -15299,7 +15539,10 @@ class PyExecutor:
         return (self._can_release_allocation(request)
                 and not self._has_pending_response(request))
 
-    def _terminate_request(self, request: LlmRequest) -> None:
+    def _terminate_request(self,
+                           request: LlmRequest,
+                           *,
+                           for_recompute: bool = False) -> None:
         """Record terminal intent and release once all owners permit teardown.
 
         The coordinator retries retained receives, connector completion retries
@@ -15334,12 +15577,21 @@ class PyExecutor:
                 and not request.is_dummy_request
                 and not request.py_request_pp_termination_agreed):
             self._disagg_pp_termination_handler.terminate(request)
+        elif for_recompute:
+            self._do_terminate_request(request, for_recompute=True)
         else:
             self._do_terminate_request(request)
 
-    def _free_request_resources(self, request: LlmRequest) -> None:
+    def _free_request_resources(self,
+                                request: LlmRequest,
+                                *,
+                                for_recompute: bool = False) -> None:
         """Release execution resources without removing response routing."""
+        route_capture = getattr(getattr(self, "model_engine", None),
+                                "route_capture", None)
         if request.py_request_resources_released:
+            if not for_recompute and route_capture is not None:
+                route_capture.free(request.py_request_id)
             return
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
@@ -15369,9 +15621,17 @@ class PyExecutor:
                               "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
+        if route_capture is not None:
+            if for_recompute:
+                route_capture.prepare_recompute(request.py_request_id)
+            else:
+                route_capture.free(request.py_request_id)
         request.py_request_resources_released = True
 
-    def _do_terminate_request(self, request: LlmRequest) -> None:
+    def _do_terminate_request(self,
+                              request: LlmRequest,
+                              *,
+                              for_recompute: bool = False) -> None:
         if request.py_request_terminated:
             return
         if not self._can_release_request(request):
@@ -15379,10 +15639,16 @@ class PyExecutor:
                     and self._can_release_allocation(request)):
                 # PP peers release their allocations at consensus. Buffered
                 # responses retain routing until publication, but not KV slots.
-                self._free_request_resources(request)
+                if for_recompute:
+                    self._free_request_resources(request, for_recompute=True)
+                else:
+                    self._free_request_resources(request)
             self._terminate_request(request)
             return
-        self._free_request_resources(request)
+        if for_recompute:
+            self._free_request_resources(request, for_recompute=True)
+        else:
+            self._free_request_resources(request)
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
@@ -15434,7 +15700,7 @@ class PyExecutor:
                                 for active_request in self.active_requests)
                             and not request.is_finished)
         if should_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, for_recompute=True)
             self._pause_recompute_request(request)
         else:
             # Cancellation or failure made this request terminal while its
@@ -16515,12 +16781,17 @@ class PyExecutor:
         if error is self._event_loop_error:
             self._event_loop_error_delivered.set()
 
-    def _terminate_requests(
-            self, requests_to_terminate: Iterable[LlmRequest]) -> None:
+    def _terminate_requests(self,
+                            requests_to_terminate: Iterable[LlmRequest],
+                            *,
+                            for_recompute: bool = False) -> None:
         # todo: support work with self.inflight_req_ids.
         #       Currently, self.inflight_req_ids is not updated.
         for req in requests_to_terminate:
-            self._terminate_request(req)
+            if for_recompute:
+                self._terminate_request(req, for_recompute=True)
+            else:
+                self._terminate_request(req)
 
     def _pause_requests(self, requests_to_pause: Iterable[LlmRequest]) -> None:
         for req in requests_to_pause:
@@ -16543,7 +16814,7 @@ class PyExecutor:
                 self.inflight_req_ids.insert(request_id)
                 self._disagg_pp_termination_handler.terminate(req)
             else:
-                self._free_request_resources(req)
+                self._free_request_resources(req, for_recompute=True)
 
     def _pause_recompute_paused_requests(
             self, scheduled_batch: ScheduledRequests) -> None:
@@ -16685,8 +16956,10 @@ class PyExecutor:
         clear_routes_in_manager = (route_capture is not None and isinstance(
             self.kv_cache_manager, KVCacheManagerV2))
         if clear_routes_in_manager:
+            open_ids = list(getattr(self.kv_cache_manager, "kv_cache_map", ()))
             self.kv_cache_manager.reset_reuse_state(
-                on_cleared=route_capture.clear_shared)
+                on_cleared=lambda: route_capture.clear_shared(open_request_ids=
+                                                              open_ids))
         else:
             self.kv_cache_manager.reset_reuse_state()
         if self.enable_joint_kv_cache_reuse:
@@ -16866,7 +17139,7 @@ class PyExecutor:
         # the request's response routing (its Ray result wait queue) and release
         # its multimodal inputs, neither of which a continuing request can lose.
         for request in requests_to_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, for_recompute=True)
             self._pause_recompute_request(request)
 
         # free_resources() may register old-weight blocks for reuse. Clear the
