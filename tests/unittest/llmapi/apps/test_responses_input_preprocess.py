@@ -21,6 +21,7 @@ question into an assistant turn.
 """
 
 import asyncio
+from typing import Any
 
 import pytest
 import torch
@@ -946,7 +947,9 @@ def _video_embeds_request(embedding: torch.Tensor) -> ResponsesRequest:
     return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
 
 
-async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest) -> dict:
+async def _responses_inputs(
+    monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest, **kwargs: Any
+) -> dict:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -967,6 +970,7 @@ async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesR
         tokenizer=Mock(),
         model_config=SimpleNamespace(model_type="qwen3_vl"),
         processor=None,
+        **kwargs,
     )
 
 
@@ -985,8 +989,11 @@ async def test_video_embeds_reach_the_model_inputs(monkeypatch):
 async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
     import torch
 
-    from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
+    from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 
-    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "16")
     with pytest.raises(ValueError, match="exceed the"):
-        await _responses_inputs(monkeypatch, _video_embeds_request(torch.randn(4, 8)))
+        await _responses_inputs(
+            monkeypatch,
+            _video_embeds_request(torch.randn(4, 8)),
+            multimodal_server_config=MultimodalServerConfig(embeds_max_bytes=16),
+        )
