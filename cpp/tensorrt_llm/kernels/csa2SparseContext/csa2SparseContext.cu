@@ -276,7 +276,6 @@ bool isSm103EngineSupportedImpl(int& device, uint64_t& ctxId)
             && checkVariant(
                 csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false, true>, sm103Detail::kSmemBytesSwaStat)
             && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, false>, sm103Detail::kSmemBytesSwaStat)
-            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, false, true>, sm103Detail::kSmemBytesSwaStat)
             && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesSwaStat)
             && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesSwaStat)
             && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, false>, sm103Detail::kSmemBytesHalfRing)
@@ -358,7 +357,8 @@ void launchSm103(
 
     if (p.maxKeys <= detail::kBlockKeys)
     {
-        if constexpr (!kZeroOnEmpty)
+        // Only grouped FP8 uses window reuse. Static scheduling keeps the MXFP8 epilogue fused.
+        if constexpr (kOutputMode == OutputMode::kFp8Block128 && !kZeroOnEmpty)
         {
             constexpr int kMinRingTokens = 3072;
             if (p.maxKeys == detail::kBlockKeys && p.numTokens >= kMinRingTokens)
