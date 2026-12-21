@@ -87,6 +87,8 @@ using OptVec = std::optional<std::vector<T>>;
 
 namespace
 {
+// Check Py_IsInitialized() first because PyGILState_Check() returns 1 without an interpreter,
+// which causes PyEval_SaveThread() to abort the process.
 void* releaseGilIfHeld() noexcept
 {
     if (Py_IsInitialized() != 0 && PyGILState_Check() != 0)

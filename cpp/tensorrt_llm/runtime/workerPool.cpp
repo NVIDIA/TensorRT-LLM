@@ -68,10 +68,7 @@ WorkerPool::~WorkerPool()
     condition.notify_all();
     for (std::thread& worker : mWorkers)
     {
-        if (worker.joinable())
-        {
-            worker.join();
-        }
+        worker.join();
     }
 }
 } // namespace tensorrt_llm::runtime

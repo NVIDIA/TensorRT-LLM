@@ -24,9 +24,9 @@ TRTLLM_NAMESPACE_BEGIN
 namespace common
 {
 
-//! Allows C++ core code to release the Python GIL without depending on the Python C API.
+//! Lets C++ core code release the Python GIL without depending on the Python C API.
 //!
-//! Python bindings register callbacks through setGilHooks(). Pure C++ builds leave the hooks null,
+//! Python bindings install the hooks with setGilHooks(). Pure C++ builds leave the hooks null,
 //! which makes OptionalGilRelease a no-op.
 struct GilHooks
 {
@@ -37,12 +37,17 @@ struct GilHooks
 };
 
 //! Installs process-wide GIL hooks. The hooks object must have static storage duration.
+//! NB_MODULE installs the hooks once during module init. Tests that swap them restore the previous hooks.
 void setGilHooks(GilHooks const* hooks) noexcept;
 
-//! Returns the installed GIL hooks, or returns nullptr when no hooks are registered.
+//! Returns the installed GIL hooks, or returns nullptr if no caller installed hooks.
 [[nodiscard]] GilHooks const* gilHooks() noexcept;
 
-//! Releases the GIL for the enclosing scope if this thread currently holds it.
+//! Releases the GIL for the enclosing scope if this thread holds it.
+//!
+//! Use this guard in C++ destructors that nanobind calls from tp_dealloc with the GIL held, where
+//! nb::call_guard cannot run. The release is conditional because the same destructors also run on
+//! threads that do not hold the GIL.
 class OptionalGilRelease
 {
 public:

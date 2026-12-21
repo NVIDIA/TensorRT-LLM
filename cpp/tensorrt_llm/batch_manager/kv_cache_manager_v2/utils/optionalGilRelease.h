@@ -22,9 +22,6 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
-using common::GilHooks;
-using common::gilHooks;
 using common::OptionalGilRelease;
-using common::setGilHooks;
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

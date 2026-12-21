@@ -25,7 +25,6 @@
 #include <mutex>
 #include <optional>
 #include <random>
-#include <stdexcept>
 #include <thread>
 
 namespace tensorrt_llm::runtime
@@ -81,60 +80,11 @@ TEST(WorkerPool, voidReturn)
 
 namespace
 {
-struct TaskDestructionGate
-{
-    std::promise<void> started;
-    std::future<void> startedFuture{started.get_future()};
-    std::promise<void> proceed;
-    std::future<void> proceedFuture{proceed.get_future()};
-    std::atomic<bool> released{false};
-    std::atomic<bool> destroyed{false};
-
-    void release()
-    {
-        if (!released.exchange(true, std::memory_order_acq_rel))
-        {
-            proceed.set_value();
-        }
-    }
-};
-
-struct ScopedGateRelease
-{
-    std::shared_ptr<TaskDestructionGate> gate;
-
-    ~ScopedGateRelease()
-    {
-        if (gate != nullptr)
-        {
-            gate->release();
-        }
-    }
-};
-
-std::shared_ptr<void> makeGatedDestroyGuard(std::shared_ptr<TaskDestructionGate> gate)
-{
-    return std::shared_ptr<void>(nullptr,
-        [gate = std::move(gate)](void*)
-        {
-            gate->started.set_value();
-            gate->proceedFuture.wait_for(std::chrono::seconds(5));
-            gate->destroyed.store(true, std::memory_order_release);
-        });
-}
-
-template <typename T>
-void verifyDestroyedBeforeReady(std::future<T>& future, std::shared_ptr<TaskDestructionGate> const& gate)
-{
-    ASSERT_EQ(gate->startedFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
-    gate->release();
-    ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-}
+constexpr auto kWaitTimeout = std::chrono::seconds(5);
 
 struct MockGilState
 {
-    std::mutex mutex;
+    std::timed_mutex mutex;
     std::atomic<std::thread::id> owner{};
     std::atomic<int> releaseCount{0};
     std::atomic<int> restoreCount{0};
@@ -212,52 +162,6 @@ private:
 };
 } // namespace
 
-TEST(WorkerPool, destroysTaskBeforeFutureBecomesReady)
-{
-    int target = 7;
-    WorkerPool pool(1);
-
-    {
-        auto gate = std::make_shared<TaskDestructionGate>();
-        ScopedGateRelease const releaseGuard{gate};
-        auto future = pool.enqueue([guard = makeGatedDestroyGuard(gate)]() {});
-        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
-        future.get();
-        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
-    }
-
-    {
-        auto gate = std::make_shared<TaskDestructionGate>();
-        ScopedGateRelease const releaseGuard{gate};
-        auto future = pool.enqueue([guard = makeGatedDestroyGuard(gate)]() { return std::make_unique<int>(42); });
-        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
-        auto valueResult = future.get();
-        ASSERT_NE(valueResult, nullptr);
-        EXPECT_EQ(*valueResult, 42);
-        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
-    }
-
-    {
-        auto gate = std::make_shared<TaskDestructionGate>();
-        ScopedGateRelease const releaseGuard{gate};
-        auto future = pool.enqueue([guard = makeGatedDestroyGuard(gate), &target]() -> int& { return target; });
-        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
-        int& refResult = future.get();
-        EXPECT_EQ(&refResult, &target);
-        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
-    }
-
-    {
-        auto gate = std::make_shared<TaskDestructionGate>();
-        ScopedGateRelease const releaseGuard{gate};
-        auto future = pool.enqueue(
-            [guard = makeGatedDestroyGuard(gate)]() { throw std::runtime_error("intentional test failure"); });
-        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
-        EXPECT_THROW(future.get(), std::runtime_error);
-        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
-    }
-}
-
 TEST(WorkerPool, destructorReleasesGilBeforeJoiningWorkers)
 {
     MockGilState gilState;
@@ -276,13 +180,17 @@ TEST(WorkerPool, destructorReleasesGilBeforeJoiningWorkers)
             {
                 taskStarted.set_value();
                 // Simulate a worker destroying a Python-backed object that requires the GIL.
-                std::lock_guard<std::mutex> workerGilLock(gilState.mutex);
+                std::unique_lock<std::timed_mutex> workerGilLock(gilState.mutex, kWaitTimeout);
+                if (!workerGilLock.owns_lock())
+                {
+                    return;
+                }
                 gilState.owner.store(std::this_thread::get_id(), std::memory_order_release);
                 workerAcquiredGil.store(true, std::memory_order_release);
                 gilState.owner.store(std::thread::id{}, std::memory_order_release);
             });
 
-        ASSERT_EQ(taskStartedFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        ASSERT_EQ(taskStartedFuture.wait_for(kWaitTimeout), std::future_status::ready);
         pool.reset();
 
         EXPECT_TRUE(workerAcquiredGil.load(std::memory_order_acquire));
