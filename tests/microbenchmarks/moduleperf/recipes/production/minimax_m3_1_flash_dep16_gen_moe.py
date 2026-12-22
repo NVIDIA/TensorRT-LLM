@@ -150,6 +150,8 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
             "weight_provenance": {
                 "weight_source": "synthetic",
                 "weight_semantics": RECIPE.weight_semantics,
+                "weight_layout": "MiniMax DEP16 ExpertWeights MegaMoE NVFP4",
+                "layout_version": f"{_TARGET_NAME}/production_loader_v1",
                 "weight_layout_source": RECIPE.weight_layout_source,
                 "loader": f"{_PKG}.weights.ExpertWeights.load_weights",
             },
