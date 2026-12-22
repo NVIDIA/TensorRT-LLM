@@ -75,6 +75,10 @@ def host_completion_policy() -> Mapping[str, bool]:
 def set_executor_thread_pinned(pinned: bool) -> None:
     """Record whether the executor thread runs on cores of its own.
 
+    One value serves the process, as the pin does: ``host_stall`` plans one
+    executor-thread pin per process and device, and keeps every other thread of
+    the process off its cores.
+
     In ``auto``, the executor's ``result`` waits then spin, as with ``0``:
     no other thread of the process may use its cores, so a sleeping wait frees
     no CPU time there. ``background`` waits run on helper threads, which a pin
