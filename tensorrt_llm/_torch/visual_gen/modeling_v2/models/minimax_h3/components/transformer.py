@@ -17,6 +17,7 @@
 
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Optional
@@ -45,10 +46,17 @@ from .attention import (
     MiniMaxH3VSAAttention,
     _dense_attention_model_config,
 )
-from .attention_adapters import H3PaddingDelivery, key_padding, padding_delivery, takes_token_tags
+from .attention_adapters import (
+    H3AttentionRuntime,
+    H3PaddingDelivery,
+    key_padding,
+    padding_delivery,
+    takes_token_tags,
+)
 from .linear import Linear
 from .mlp import GatedMLP
 from .norm import RMSNorm
+from .rank_local_projections import can_unembed_local_rows, embed_local_rows, unembed_local_rows
 from .sequence_sharder import H3SequenceSharder, shard_dit_inputs, shard_refiner_inputs
 
 MINIMAX_H3_MODALITY_NUM = 3
@@ -370,6 +378,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         model_config: DiffusionModelConfig,
         layer_idx: int,
         fuse_bf16_gate_up_swiglu: bool = False,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm(
@@ -383,6 +392,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             model_config=_dense_attention_model_config(model_config),
             layer_idx=layer_idx,
             module_name=f"token_refiner.refiner_blocks.{layer_idx}.attn",
+            attention_runtime=attention_runtime,
         )
         self.norm2 = RMSNorm(
             hidden_size=hidden_size, eps=norm_eps, dtype=model_config.torch_dtype, has_weights=True
@@ -431,6 +441,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         final_norm_eps: float,
         model_config: DiffusionModelConfig,
         fuse_bf16_gate_up_swiglu: bool = False,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
         self._padding_delivery = padding_delivery(
@@ -452,6 +463,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
                     model_config=model_config,
                     layer_idx=layer_idx,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
+                    attention_runtime=attention_runtime,
                 )
                 for layer_idx in range(num_layers)
             ]
@@ -506,6 +518,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         layer_idx: int,
         attention_cls: type[MiniMaxH3Attention] | None = None,
         fuse_bf16_gate_up_swiglu: bool = False,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm(
@@ -521,6 +534,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             model_config=model_config,
             layer_idx=layer_idx,
             module_name=f"transformer_blocks.{layer_idx}.attn",
+            attention_runtime=attention_runtime,
         )
         self.norm2 = RMSNorm(
             hidden_size=hidden_size, eps=norm_eps, dtype=model_config.torch_dtype, has_weights=True
@@ -708,6 +722,9 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
     Args:
         model_config: VisualGen configuration containing the checkpoint
             architecture, dtype, distributed mapping, and loading settings.
+        attention_cls: Optional trunk attention class overriding ``MiniMaxH3Attention``.
+        attention_runtime: Optional pipeline-owned ``H3AttentionRuntime`` shared across
+            transformer blocks and variants; creates a local runtime when omitted.
     """
 
     map_runtime_lora_names = staticmethod(map_runtime_lora_names)
@@ -721,6 +738,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         model_config: DiffusionModelConfig,
         *,
         attention_cls: type[MiniMaxH3Attention] | None = None,
+        attention_runtime: H3AttentionRuntime | None = None,
     ) -> None:
         super().__init__(model_config)
         padding = key_padding(model_config.attention)
@@ -849,6 +867,9 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
         self.rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim, rope_theta)
 
+        self.attention_runtime = (
+            attention_runtime if attention_runtime is not None else H3AttentionRuntime()
+        )
         self.token_refiner = MiniMaxH3TokenRefiner(
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
@@ -860,6 +881,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             final_norm_eps=final_norm_eps,
             model_config=model_config,
             fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
+            attention_runtime=self.attention_runtime,
         )
         self.transformer_blocks = nn.ModuleList(
             [
@@ -875,6 +897,7 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     model_config=model_config,
                     layer_idx=layer_idx,
                     fuse_bf16_gate_up_swiglu=fuse_bf16_gate_up_swiglu,
+                    attention_runtime=self.attention_runtime,
                 )
                 for layer_idx in range(num_layers)
             ]
@@ -891,6 +914,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         )
 
         self.apply_quant_config_exclude_modules()
+
+    def cleanup(self) -> None:
+        """Release attention workspaces, plan caches, cuDNN graphs, and CUDA streams."""
+        self.attention_runtime.cleanup()
 
     # Family Linears that fuse several checkpoint Linears, and the checkpoint names the
     # fused module stands for, relative to the parent module.
@@ -1016,6 +1043,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         adaln_indices_i32: dict[tuple[int, int], torch.Tensor] = {}
         if timestep_plan is not None:
             cpu_pairs = cpu_timestep_plan if cpu_timestep_plan is not None else timestep_plan
+            # Steps may share one index tensor; scan each distinct tensor once.
+            index_bounds: dict[int, tuple[int, int]] = {}
             for (unique_ts, ts_idx), (cpu_unique_ts, cpu_ts_idx) in zip(
                 timestep_plan, cpu_pairs, strict=True
             ):
@@ -1024,8 +1053,11 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                         "token_tags and timestep_indices must match the packed sequence length."
                     )
                 if cpu_ts_idx.numel():
-                    idx_min = int(cpu_ts_idx.min().item())
-                    idx_max = int(cpu_ts_idx.max().item())
+                    bounds = index_bounds.get(id(cpu_ts_idx))
+                    if bounds is None:
+                        bounds = (int(cpu_ts_idx.min().item()), int(cpu_ts_idx.max().item()))
+                        index_bounds[id(cpu_ts_idx)] = bounds
+                    idx_min, idx_max = bounds
                     if idx_min < 0 or idx_max >= cpu_unique_ts.shape[0]:
                         raise ValueError(
                             "timestep_indices contains an index outside the timestep table."
@@ -1199,11 +1231,17 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
+        stack_cache: Callable[[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]], torch.Tensor]
+        | None = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Predict packed velocities using native conditioning and normalized attention time.
 
         ``conditioning_timesteps`` is the unique H3 time table for AdaLN;
         ``timestep`` is descending noise in [0, 1] for attention/graph scheduling.
+        ``stack_cache`` takes the local padded ``[batch, sequence, hidden]`` rows
+        and the callable for the block stack before final normalization. It
+        returns rows of the same shape and dtype. The stack callable preserves
+        its input so SeaCache can compute the residual against it.
         """
         del attention_kwargs
         if position_ids is None:
@@ -1253,14 +1291,28 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         if static_context.text_embeds.shape[1] != text_indices.numel():
             raise ValueError("text_indices must contain one entry for every cached text embedding.")
 
-        video_embeds = self._project(self.proj_in, hidden_states)
-        audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
         text_embeds = static_context.text_embeds
-        if (
+        # A sharded rank embeds and unembeds only the rows it owns (rank_local_projections.py).
+        # Each half runs the full-sequence statements when its conditions do not hold.
+        rank_local = self.sharder.size > 1
+        local_rows = (
+            embed_local_rows(self, hidden_states, audio_hidden_states, text_embeds, layout_info)
+            if rank_local
+            else None
+        )
+        hidden_states_are_local = local_rows is not None
+        if not hidden_states_are_local:
+            video_embeds = self._project(self.proj_in, hidden_states)
+            audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
+        if hidden_states_are_local:
+            packed_hidden_states = local_rows
+        # Reached only when the rows are not local, so video_embeds and audio_embeds are bound
+        # from here on; the type checker cannot follow that across the two tests of the flag.
+        elif (
             layout_info is not None
             and layout_info.pack_kind == "t2va"
-            and video_embeds.shape[1] == layout_info.n_video
-            and audio_embeds.shape[1] == layout_info.n_audio
+            and video_embeds.shape[1] == layout_info.n_video  # pyrefly: ignore [unbound-name]
+            and audio_embeds.shape[1] == layout_info.n_audio  # pyrefly: ignore [unbound-name]
         ):
             packed_hidden_states = torch.cat(
                 (
@@ -1361,74 +1413,120 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             has_interior_padding=(
                 layout_info.has_interior_padding if layout_info is not None else None
             ),
+            hidden_states_are_local=hidden_states_are_local,
         )
 
         attention_inputs = {} if vsa_metadata is None else {"vsa_metadata": vsa_metadata}
         if self._takes_token_tags:
             attention_inputs["token_tags"] = padded_token_tags
-        can_defer = (
-            packed_hidden_states.dtype == torch.bfloat16
-            and packed_hidden_states.is_cuda
-            and len(self.transformer_blocks) >= 2
-            and all(_supports_xblk_adaln(block) for block in self.transformer_blocks)
-        )
-        pending_ff: Optional[torch.Tensor] = None
-        pending_gate: Optional[torch.Tensor] = None
-        block_mods: tuple[Optional[torch.Tensor], ...] = (
-            precomputed_adaln.block_mods
-            if precomputed_adaln is not None
-            else (None,) * len(self.transformer_blocks)
-        )
-        for block, block_mod in zip(self.transformer_blocks, block_mods, strict=True):
-            block_kwargs = dict(valid_seq_len=valid_seq_len, **attention_inputs)
-            if block_mod is not None:
-                block_kwargs["precomputed_mod"] = block_mod
-            if can_defer:
-                packed_hidden_states, pending_ff, pending_gate = block(
-                    packed_hidden_states,
+
+        computed_output: torch.Tensor | None = None
+        norm_out_mod = precomputed_adaln.norm_out_mod if precomputed_adaln is not None else None
+
+        def run_stack(stack_rows: torch.Tensor) -> torch.Tensor:
+            nonlocal computed_output
+            can_defer = (
+                stack_rows.dtype == torch.bfloat16
+                and stack_rows.is_cuda
+                and len(self.transformer_blocks) >= 2
+                and all(_supports_xblk_adaln(block) for block in self.transformer_blocks)
+            )
+            pending_ff: Optional[torch.Tensor] = None
+            pending_gate: Optional[torch.Tensor] = None
+            block_mods: tuple[Optional[torch.Tensor], ...] = (
+                precomputed_adaln.block_mods
+                if precomputed_adaln is not None
+                else (None,) * len(self.transformer_blocks)
+            )
+            for block, block_mod in zip(self.transformer_blocks, block_mods, strict=True):
+                block_kwargs = dict(valid_seq_len=valid_seq_len, **attention_inputs)
+                if block_mod is not None:
+                    block_kwargs["precomputed_mod"] = block_mod
+                if can_defer:
+                    stack_rows, pending_ff, pending_gate = block(
+                        stack_rows,
+                        temb,
+                        adaln_indices,
+                        rotary_emb,
+                        key_padding_mask,
+                        timestep,
+                        prev_ff_output=pending_ff,
+                        prev_gate_mlp=pending_gate,
+                        defer_mlp_residual=True,
+                        **block_kwargs,
+                    )
+                else:
+                    stack_rows = block(
+                        stack_rows,
+                        temb,
+                        adaln_indices,
+                        rotary_emb,
+                        key_padding_mask,
+                        timestep,
+                        **block_kwargs,
+                    )
+
+            if pending_ff is not None:
+                output = self.norm_out(
+                    stack_rows,
                     temb,
-                    adaln_indices,
-                    rotary_emb,
-                    key_padding_mask,
-                    timestep,
-                    prev_ff_output=pending_ff,
-                    prev_gate_mlp=pending_gate,
-                    defer_mlp_residual=True,
-                    **block_kwargs,
+                    timestep_indices_for_norm,
+                    precomputed_mod=norm_out_mod,
+                    prev_residual_add=(pending_ff, pending_gate, adaln_indices),
                 )
             else:
-                packed_hidden_states = block(
+                output = self.norm_out(
+                    stack_rows,
+                    temb,
+                    timestep_indices_for_norm,
+                    precomputed_mod=norm_out_mod,
+                )
+            if stack_cache is None:
+                return output
+            # Keep the fused result on computed steps. Cache the rows before normalization.
+            computed_output = output
+            if pending_ff is not None:
+                assert pending_gate is not None
+                return torch.addcmul(
+                    stack_rows, pending_gate.index_select(0, adaln_indices), pending_ff
+                )
+            return stack_rows
+
+        if stack_cache is None:
+            # Transfer ownership so the caller does not retain the packed input
+            # (or its full backing storage on a shard) beyond the first block.
+            stack_input = [packed_hidden_states]
+            del packed_hidden_states
+            packed_hidden_states = run_stack(stack_input.pop())
+        else:
+            packed_hidden_states = stack_cache(packed_hidden_states, run_stack)
+            if computed_output is not None:
+                packed_hidden_states = computed_output
+                del computed_output
+            else:
+                packed_hidden_states = self.norm_out(
                     packed_hidden_states,
                     temb,
-                    adaln_indices,
-                    rotary_emb,
-                    key_padding_mask,
-                    timestep,
-                    **block_kwargs,
+                    timestep_indices_for_norm,
+                    precomputed_mod=norm_out_mod,
                 )
-
-        norm_out_mod = precomputed_adaln.norm_out_mod if precomputed_adaln is not None else None
-        if pending_ff is not None:
-            packed_hidden_states = self.norm_out(
+        unembed_local = rank_local and can_unembed_local_rows(self)
+        if not unembed_local:
+            packed_hidden_states = self.sharder.gather(
                 packed_hidden_states,
-                temb,
-                timestep_indices_for_norm,
-                precomputed_mod=norm_out_mod,
-                prev_residual_add=(pending_ff, pending_gate, adaln_indices),
+                dim=1,
+                unpad_to=sequence_length,
             )
-        else:
-            packed_hidden_states = self.norm_out(
+        if unembed_local:
+            video_output, audio_output = unembed_local_rows(
+                self,
                 packed_hidden_states,
-                temb,
-                timestep_indices_for_norm,
-                precomputed_mod=norm_out_mod,
+                layout_info,
+                sequence_length,
+                video_indices,
+                audio_indices,
             )
-        packed_hidden_states = self.sharder.gather(
-            packed_hidden_states,
-            dim=1,
-            unpad_to=sequence_length,
-        )
-        if not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
+        elif not self.proj_out.has_any_quant and not self.audio_proj_out.has_any_quant:
             if layout_info is not None and layout_info.pack_kind == "t2va":
                 a_start = layout_info.n_text
                 v_start = a_start + layout_info.n_audio

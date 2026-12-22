@@ -4,6 +4,7 @@
 from typing import List, Optional, Tuple
 
 import torch
+from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 
@@ -13,62 +14,12 @@ from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 if IS_CUTLASS_DSL_AVAILABLE:
     from .cute_dsl_custom_ops import GroupedGemmInputsHelper
 
+# Keep module-level references to ordered-effect handles so FX/AOT dead-code
+# elimination never strips cross-GPU synchronization ops that have no tensor outputs.
+_ENGRAM_EFFECT_HANDLES: List[object] = []
+
 
 def _register_fake():
-
-    @torch.library.register_fake("trtllm::rotate_rows_")
-    def rotate_rows_(self: torch.Tensor, shift: int) -> None:
-        return None
-
-    @torch.library.register_fake("trtllm::scatter_kv_slots_")
-    def scatter_kv_slots_(
-        pool: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        dst: torch.Tensor,
-        dst2: Optional[torch.Tensor] = None,
-        src: Optional[torch.Tensor] = None,
-    ) -> None:
-        return None
-
-    @torch.library.register_fake("trtllm::block_causal_layout_")
-    def block_causal_layout_(
-        table: torch.Tensor,
-        private_pages: torch.Tensor,
-        causal_block_pages: torch.Tensor,
-        causal_block_offsets: torch.Tensor,
-        seq_len_kv: torch.Tensor,
-        own_slots: torch.Tensor,
-        current_private_src: torch.Tensor,
-        current_private_dst: torch.Tensor,
-        committed_private_src: torch.Tensor,
-        committed_private_dst: torch.Tensor,
-        staged_slots: Optional[torch.Tensor],
-        refill_src: Optional[torch.Tensor],
-        refill_dst: Optional[torch.Tensor],
-        causal_block_size: int,
-        tokens_per_page: int,
-        past: int,
-        fixed_tokens: int,
-        window_tokens: int,
-        num_pages: int,
-        drop_pages: int,
-        kv_factor: int,
-        kv_offset: int,
-        rows_per_page: int,
-    ) -> None:
-        return None
-
-    @torch.library.register_fake("trtllm::copy_kv_slots_")
-    def copy_kv_slots_(
-        pool: torch.Tensor,
-        src: torch.Tensor,
-        dst: torch.Tensor,
-        num_layers: int,
-        num_heads: int,
-        tokens_per_page: int,
-    ) -> None:
-        return None
 
     @torch.library.register_fake("trtllm::moe_rebalance_halo_r_submit_fused")
     def _(handle: int, routes: torch.Tensor, spin_cycles: int) -> None:
@@ -385,6 +336,16 @@ def _register_fake():
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
 
+    if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
+
+        @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")
+        def _(hidden: torch.Tensor,
+              w2: torch.Tensor,
+              s2: torch.Tensor,
+              ctas: int,
+              enable_pdl: bool = True) -> torch.Tensor:
+            return hidden.new_empty((hidden.shape[0], w2.shape[0]))
+
     @torch.library.register_fake("trtllm::dsv3_router_gemm_op")
     def _(mat_a, mat_b, bias, out_dtype):
         shape = list(mat_a.shape)
@@ -556,6 +517,161 @@ def _register_fake():
           rope_cos_sin: Optional[torch.Tensor] = None) -> None:
         # Writes ``output`` (and ``output_scale``) in place and uses ``workspace`` as scratch.
         return None
+
+    @torch.library.register_fake(
+        "trtllm::csa2_fp4_paged_sparse_mqa_logits_sm103")
+    def _(q: torch.Tensor, scales: torch.Tensor, pages: torch.Tensor,
+          weights: torch.Tensor, schedule: torch.Tensor, blocks: int,
+          num_sms: int, enable_pdl: bool) -> torch.Tensor:
+        width = blocks * 8
+        stride = ((width + 511) // 512) * 512
+        return q.new_empty((q.shape[0], stride),
+                           dtype=torch.bfloat16)[:, :width]
+
+    @torch.library.register_fake("trtllm::csa2_gather_rmsnorm_bf16_d512_sm103")
+    def _(src: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor,
+          eps: float) -> torch.Tensor:
+        del weight, eps
+        return src.new_empty((indices.numel(), 512))
+
+    @torch.library.register_fake("trtllm::engram_adp_hash_exchange")
+    def _(h0: torch.Tensor,
+          h1: torch.Tensor,
+          stride0: int,
+          stride1: int,
+          counts: torch.Tensor,
+          state: torch.Tensor,
+          ticket: torch.Tensor,
+          peers: torch.Tensor,
+          flags_byte_base: int,
+          count: int,
+          rank: int,
+          grid: int,
+          nranks: int,
+          num_layers: int,
+          capacity: int,
+          heads: int,
+          sleep_ns: int = 128,
+          gathered: Optional[torch.Tensor] = None,
+          max_count: int = 0) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_adp_owner_push")
+    def _(weight: torch.Tensor, scale: torch.Tensor, offsets: torch.Tensor,
+          counts: torch.Tensor, state: torch.Tensor, ticket: torch.Tensor,
+          peers: torch.Tensor, rows_byte_base: int, flags_byte_base: int,
+          max_count: int, num_rows: int, grid: int, rank: int, nranks: int,
+          layer: int, num_layers: int, capacity: int, heads: int,
+          local_heads: int, head_start: int, dim: int, rpt: int,
+          mxfp4: bool) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_adp_receive_wait")
+    def _(state: torch.Tensor,
+          peers: torch.Tensor,
+          local_rows_ptr: int,
+          flags_byte_base: int,
+          local_count: int,
+          cols: int,
+          rank: int,
+          nranks: int,
+          sleep_ns: int = 64) -> torch.Tensor:
+        return state.new_empty((local_count, cols), dtype=torch.bfloat16)
+
+    @torch.library.register_fake("trtllm::engram_fused_gate_collapse_norm")
+    def _(x_prev: Optional[torch.Tensor],
+          hidden_in: torch.Tensor,
+          post_mix: Optional[torch.Tensor],
+          comb_mix: Optional[torch.Tensor],
+          kv: Optional[torch.Tensor],
+          gate_norm_prod: torch.Tensor,
+          pre_mix: torch.Tensor,
+          norm_weight: torch.Tensor,
+          residual_out: torch.Tensor,
+          y_bf16: Optional[torch.Tensor] = None,
+          y_fp8: Optional[torch.Tensor] = None,
+          y_sf: Optional[torch.Tensor] = None,
+          token_mask: Optional[torch.Tensor] = None,
+          engram_eps: float = 1e-5,
+          norm_eps: float = 1e-6,
+          valid_rows: int = -1) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_gate_sm103")
+    def _(hidden: torch.Tensor,
+          kv: torch.Tensor,
+          weight_prod: torch.Tensor,
+          output: torch.Tensor,
+          eps: float,
+          add_residual: bool = True,
+          use_pdl: bool = False) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_engram_lookup_direct_p2p")
+    def _(weight: torch.Tensor,
+          scale: torch.Tensor,
+          ids: torch.Tensor,
+          offsets: torch.Tensor,
+          local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          state: torch.Tensor,
+          total_tokens: int,
+          r0_tokens: int,
+          my_rank: int,
+          num_heads: int,
+          head_start: int,
+          local_heads: int,
+          packed_row_bytes: int,
+          max_ctas: int = 48,
+          spin_ns: int = 16,
+          mxfp4: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_exchange_v256")
+    def _(remote_src_ptr: int,
+          remote_bytes: int,
+          local_src_ptr: int,
+          local_dst_ptr: int,
+          local_bytes: int,
+          recv_dst_ptr: int,
+          recv_bytes: int,
+          local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          state: torch.Tensor,
+          push_ctas: int = 128,
+          spin_ns: int = 16,
+          use_pdl: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_wait")
+    def _(local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          spin_ns: int = 16,
+          auto_ack: bool = False,
+          device_idx: int = 0,
+          expected_epoch: int = -1) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_release")
+    def _(local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          device_idx: int = 0,
+          expected_epoch: int = -1) -> None:
+        return None
+
+    for op_name in (
+            "ep2_p2p_wait",
+            "ep2_p2p_release",
+    ):
+        op_overload = getattr(getattr(torch.ops.trtllm, op_name, None),
+                              "default", None)
+        if op_overload is not None:
+            _ENGRAM_EFFECT_HANDLES.append(
+                _register_effectful_op(op_overload, _EffectType.ORDERED))
 
     @torch.library.register_fake("trtllm::minimax_m3_fp8_indexer_qk_norm_rope")
     def minimax_m3_fp8_indexer_qk_norm_rope_fake(
@@ -901,7 +1017,7 @@ def _register_fake():
         out_hidden_size = valid_hidden_size if valid_hidden_size is not None else hidden_size
 
         if output is not None:
-            return output
+            return hidden_states.new_empty(0, dtype=output.dtype)
 
         return hidden_states.new_empty((num_tokens, out_hidden_size),
                                        dtype=torch.bfloat16)
@@ -1003,6 +1119,49 @@ def _register_fake():
         invalid_expert_id: int,
     ) -> None:
         return None
+
+    @torch.library.register_fake("trtllm::adaptive_eplb_route_into")
+    def _(
+        ids: torch.Tensor,
+        counts: torch.Tensor,
+        starts: torch.Tensor,
+        slots: torch.Tensor,
+        cumulative_shares: torch.Tensor,
+        ep_rank: int,
+        out: torch.Tensor,
+        weights: Optional[torch.Tensor] = None,
+        weights_out: Optional[torch.Tensor] = None,
+        rows: Optional[torch.Tensor] = None,
+        forwards: Optional[torch.Tensor] = None,
+        enabled: Optional[torch.Tensor] = None,
+        first: bool = True,
+        live_row_word: Optional[torch.Tensor] = None,
+        x: Optional[torch.Tensor] = None,
+        x_global_scale: Optional[torch.Tensor] = None,
+        x_fp4: Optional[torch.Tensor] = None,
+        x_sf: Optional[torch.Tensor] = None,
+    ) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::adaptive_eplb_record")
+    def _(
+        ids: torch.Tensor,
+        rows: torch.Tensor,
+        forwards: torch.Tensor,
+        enabled: torch.Tensor,
+        first: bool = True,
+        live_row_word: Optional[torch.Tensor] = None,
+    ) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::adaptive_eplb_solve_shares")
+    def _(
+        load_rows: torch.Tensor,
+        layout: torch.Tensor,
+        ep_size: int,
+        costs: Optional[List[float]] = None,
+    ) -> torch.Tensor:
+        return layout.new_empty(layout.shape, dtype=torch.float64)
 
     @torch.library.register_fake("trtllm::moe_a2a_get_combine_payload_tensor")
     def _(
@@ -1139,6 +1298,7 @@ def _register_fake():
         min_ps: torch.Tensor,
         seed: Optional[torch.Tensor] = None,
         offset: Optional[torch.Tensor] = None,
+        greedy_threshold: float = 0.0,
     ) -> torch.Tensor:
         return logits.new_empty((logits.shape[0], ), dtype=torch.int32)
 
@@ -1151,6 +1311,7 @@ def _register_fake():
         min_ps: torch.Tensor,
         seed: Optional[torch.Tensor] = None,
         offset: Optional[torch.Tensor] = None,
+        greedy_threshold: float = 0.0,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return (
             logits.new_empty((logits.shape[0], ), dtype=torch.int32),
@@ -1164,6 +1325,7 @@ def _register_fake():
         top_ks: torch.Tensor,
         top_ps: torch.Tensor,
         min_ps: torch.Tensor,
+        greedy_threshold: float = 0.0,
     ) -> torch.Tensor:
         return logits.new_empty(logits.shape, dtype=torch.float32)
 
@@ -1180,6 +1342,72 @@ def _register_fake():
             draft_token_ids.new_empty((batch_size, num_draft + 1)),
             draft_token_ids.new_empty((batch_size, )),
         )
+
+    @torch.library.register_fake("trtllm::dspark_stage0_sm103")
+    def _fake_dspark_stage0_sm103(
+        bonus: torch.Tensor,
+        start: torch.Tensor,
+        embedding: torch.Tensor,
+        frequencies: torch.Tensor,
+        query_nope: torch.Tensor,
+        query_rope: torch.Tensor,
+        kv_nope: torch.Tensor,
+        kv_rope: torch.Tensor,
+        coefficients: torch.Tensor | None,
+        block: int,
+        hc: int,
+        noise: int,
+        modes: list[int],
+        pdl: bool,
+    ) -> list[torch.Tensor]:
+        heads, nope = query_nope.shape[1:]
+        rope = frequencies.shape[1]
+        rows = block if coefficients is not None else 0
+        return [
+            embedding.new_empty((1, block, hc, embedding.shape[1])),
+            bonus.new_empty((1, block)),
+            frequencies.new_empty((1, 1, rope // 2, 2)),
+            frequencies.new_empty((1, block, rope // 2, 2)),
+            frequencies.new_empty((1, block, hc, 1)),
+            embedding.new_empty((block, heads * (nope + rope))),
+            embedding.new_empty((1, 8, nope + rope)),
+            frequencies.new_empty((block, 2, rope // 2)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, hc)),
+        ]
+
+    if hasattr(torch.ops.trtllm, "dsv4_draft_moe_sm103"):
+
+        @torch.library.register_fake("trtllm::dsv4_draft_moe_sm103")
+        def _draft_moe_sm103(
+            x: torch.Tensor, scales: torch.Tensor, w1: torch.Tensor,
+            s1: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
+            clamp: Optional[torch.Tensor], ids: torch.Tensor,
+            weights: torch.Tensor, offset: int, local: int,
+            table: Optional[torch.Tensor]
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            rows = x.shape[0]
+            # Each active expert needs one tile before any can fill another.
+            routes = rows * 3
+            used = torch.sym_min(local, routes)
+            tiles = used + (routes - used) // 8
+            output = weights.new_empty((tiles * 8, 5120))
+            if table is not None:
+                return output, weights.new_empty((0, 3)), ids.new_empty((0, 8))
+            return output, weights.new_empty((0, 3)), ids.new_empty((rows, 3))
+
+    if hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"):
+
+        @torch.library.register_fake("trtllm::dspark_markov_chain_sm103")
+        def _(base: torch.Tensor, w2: torch.Tensor, w1: torch.Tensor,
+              bonus: torch.Tensor,
+              next_tokens: bool) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+            batch, hops, _ = base.shape
+            tokens = base.new_empty((batch, hops), dtype=torch.int32)
+            next_inputs = (base.new_empty(
+                (batch, hops + 1), dtype=torch.int32) if next_tokens else None)
+            return tokens, next_inputs
 
     @torch.library.register_fake(
         "trtllm::mtp_sampling_and_accepted_draft_tokens_op")
@@ -1476,8 +1704,15 @@ def _register_fake():
             num_non_exiting_tiles = torch.empty((1, ),
                                                 dtype=torch.int32,
                                                 device=device)
+            from ..moe.fused_moe.routing import RoutingMethodType
+
+            # MiniMax2 routing writes bf16 weights whatever the bias dtype.
+            if routing_method_type == int(RoutingMethodType.MiniMax2):
+                token_final_scales_dtype = torch.bfloat16
+            else:
+                token_final_scales_dtype = routing_bias_dtype
             new_token_final_scales = torch.empty((num_tokens, top_k),
-                                                 dtype=routing_bias_dtype,
+                                                 dtype=token_final_scales_dtype,
                                                  device=device)
             return [
                 tile_idx_to_expert_idx, tile_idx_to_mn_limit,
@@ -1730,10 +1965,9 @@ def _register_fake():
     @torch.library.register_fake("trtllm::alltoall_helix")
     def _(input_list, group, num_lists):
         num_ranks = len(group)
-        len(input_list) // num_ranks
         return [
-            input_list[i].new_empty((num_ranks, ) + i.shape)
-            for i in range(0, len(input_list), num_ranks)
+            tensor.new_empty((num_ranks, *tensor.shape))
+            for tensor in input_list[::num_ranks]
         ]
 
     @torch.library.register_fake("trtllm::alltoall_helix_native")

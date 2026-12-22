@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""AGG_NVFP4_INDEXK decode reader: the pure-generation index scores of an NVFP4 index-K cache.
+"""NVFP4 index-K decode reader: the pure-generation index scores of an NVFP4 index-K cache.
 
 The MSA Q8KV4 decode indexer (``fmha_sm100_q8kv8``: E4M3 index-Q x NVFP4 index-K, the CuTe DSL kernel at two
 index heads per rank) scores each request's history pages and writes them straight into the select layout

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import MISSING, asdict, fields, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
@@ -38,7 +38,12 @@ from tensorrt_llm._torch.attention.backends.fmha.registry import get_enabled_fmh
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
+    AttentionMetadata,
     PredefinedAttentionMask,
+)
+from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
+    DSACacheManager,
+    DSACacheManagerV2,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
@@ -89,6 +94,8 @@ class _TensorSpec:
 
 
 class _Attention:
+    _ensure_rope_table_size: Mock
+    get_local_layer_idx: Callable[[AttentionMetadata], int]
     out_head_size = TrtllmAttention.out_head_size
 
     def __init__(
@@ -128,15 +135,25 @@ class _Attention:
         self.rotary_cos_sin = None
 
 
-def _make_v1_manager(**attributes: object) -> KVCacheManager:
-    manager = object.__new__(KVCacheManager)
+def _make_v1_manager(*, mla_kv_cache_residual_dim: int = 0, **attributes: object) -> KVCacheManager:
+    if mla_kv_cache_residual_dim:
+        manager = object.__new__(DSACacheManager)
+        manager.mla_kv_cache_residual_dim = mla_kv_cache_residual_dim
+    else:
+        manager = object.__new__(KVCacheManager)
     for name, value in attributes.items():
         setattr(manager, name, value)
     return manager
 
 
-def _make_v2_manager(**attributes: object) -> KVCacheManagerV2:
-    manager = object.__new__(KVCacheManagerV2)
+def _make_v2_manager(
+    *, mla_kv_cache_residual_dim: int = 0, **attributes: object
+) -> KVCacheManagerV2:
+    if mla_kv_cache_residual_dim:
+        manager = object.__new__(DSACacheManagerV2)
+        manager.mla_kv_cache_residual_dim = mla_kv_cache_residual_dim
+    else:
+        manager = object.__new__(KVCacheManagerV2)
     manager._use_per_layer_page_tables = False
     for name, value in attributes.items():
         setattr(manager, name, value)
@@ -238,8 +255,8 @@ def _support_result(
         forward_args.kv_scale_quant_orig = _TensorSpec((1,), torch.float32)
     if is_mla and quant_mode.has_fp8_kv_cache():
         forward_args.quant_q_buffer = _TensorSpec(q.shape, torch.uint8)
-        forward_args.mla_bmm1_scale = _TensorSpec((2,), torch.float32)
-        forward_args.mla_bmm2_scale = _TensorSpec((1,), torch.float32)
+        forward_args.bmm1_scale = _TensorSpec((2,), torch.float32)
+        forward_args.bmm2_scale = _TensorSpec((1,), torch.float32)
     if mla_fp8_inputs is not None:
         forward_args = replace(forward_args, **mla_fp8_inputs)
     if helix:
@@ -261,6 +278,7 @@ def _support_result(
         kv_lens = [3, 128]
     if use_kv_cache_v2:
         kv_cache_manager = _make_v2_manager(
+            mla_kv_cache_residual_dim=mla_kv_cache_residual_dim,
             dtype=kv_dtype,
             impl=SimpleNamespace(get_page_index_upper_bound=lambda *args: 128),
             enable_swa_scratch_reuse=enable_swa_scratch_reuse,
@@ -270,6 +288,7 @@ def _support_result(
         )
     else:
         kv_cache_manager = _make_v1_manager(
+            mla_kv_cache_residual_dim=mla_kv_cache_residual_dim,
             dtype=kv_dtype,
             impl=SimpleNamespace(),
             num_local_layers=1,
@@ -279,7 +298,6 @@ def _support_result(
                 dtype=torch.int32,
             ),
         )
-    kv_cache_manager.mla_kv_cache_residual_dim = mla_kv_cache_residual_dim
     metadata = SimpleNamespace(
         helix_position_offsets=_TensorSpec((num_tokens,), torch.int32) if helix else None,
         helix_context_local_slots=None,
@@ -793,12 +811,12 @@ def test_fp8_mla_unsupported(overrides: dict, expected_reason: str) -> None:
         ("quant_q_buffer", _TensorSpec((1,), torch.uint8)),
         ("quant_q_buffer", _TensorSpec((4, 8 * 576), torch.uint8, device="cpu")),
         ("quant_q_buffer", _TensorSpec((4, 8 * 576), torch.uint8, contiguous=False)),
-        ("mla_bmm1_scale", None),
-        ("mla_bmm1_scale", _TensorSpec((2,), torch.float16)),
-        ("mla_bmm1_scale", _TensorSpec((2,), torch.float32, device="cpu")),
-        ("mla_bmm1_scale", _TensorSpec((2,), torch.float32, contiguous=False)),
-        ("mla_bmm2_scale", None),
-        ("mla_bmm2_scale", _TensorSpec((0,), torch.float32)),
+        ("bmm1_scale", None),
+        ("bmm1_scale", _TensorSpec((2,), torch.float16)),
+        ("bmm1_scale", _TensorSpec((2,), torch.float32, device="cpu")),
+        ("bmm1_scale", _TensorSpec((2,), torch.float32, contiguous=False)),
+        ("bmm2_scale", None),
+        ("bmm2_scale", _TensorSpec((0,), torch.float32)),
     ],
 )
 def test_fp8_mla_requires_preprocessed_buffers(name: str, buffer: _TensorSpec | None) -> None:
@@ -1440,6 +1458,8 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
     kv_width = num_heads * (attn.qk_nope_head_dim + v_head_dim)
     v = torch.empty(9, kv_width, dtype=q.dtype)[:, num_heads * attn.qk_nope_head_dim :]
     qo_indptr = torch.tensor([0, 2, 5], dtype=torch.int32)
+    q_lens = torch.tensor([2, 3], dtype=torch.int32)
+    kv_lens = torch.tensor([4, 5], dtype=torch.int32)
     output = torch.empty(5, num_heads, v_head_dim, dtype=q.dtype)
     stats = torch.empty(5, num_heads, 2) if store_softmax_stats else None
     helix = store_softmax_stats
@@ -1447,6 +1467,8 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
         helix_position_offsets=torch.empty(5, dtype=torch.int32) if helix else None,
         helix_context_local_slots=torch.empty(5, dtype=torch.int32) if helix else None,
         mla_prepare_ctx_cu_seqlens=lambda: qo_indptr,
+        seq_lens=q_lens,
+        kv_lens_runtime=kv_lens,
         max_seq_len=4096,
         kv_cache_block_offsets=torch.empty(2, 2, 64, dtype=torch.int32),
         host_kv_cache_pool_pointers=torch.empty(1),
@@ -1485,8 +1507,12 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
     first_kv_offsets = wrapper.run.call_args.args[4].clone()
     params.sequence_lengths.copy_(torch.tensor([3, 6], dtype=torch.int32))
     qo_indptr.copy_(torch.tensor([0, 3, 5], dtype=torch.int32))
+    q_lens.copy_(torch.tensor([3, 2], dtype=torch.int32))
+    kv_lens.copy_(torch.tensor([3, 6], dtype=torch.int32))
     fmha.run_mla_context(params)
     assert factory.call_count == wrapper.plan.call_count == 1
+    causal = mask == PredefinedAttentionMask.CAUSAL
+    assert wrapper.plan.call_args.kwargs["has_q_offset"] is causal
     assert len(fmha._mla_context_plan_profiles) == 1
     profile = next(iter(fmha._mla_context_plan_profiles))
     recorded = asdict(profile)
@@ -1578,12 +1604,110 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
     assert wrapper.plan.call_args.kwargs["max_kv_len"] == (256 if head_dim == 192 else 16)
     assert wrapper.plan.call_args.kwargs["packed_query"] is True
 
+    # The Q offset is part of the plan key. Within one capacity bucket, equal host
+    # Q and KV lengths take a zero-offset causal plan, and both plans are reused.
+    def run_with_kv_lengths(lengths: list[int]) -> None:
+        kv_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
+        params.sequence_lengths.copy_(kv_lens)
+        fmha.run_mla_context(params)
+
+    plans = factory.call_count
+    run_with_kv_lengths([3, 2])
+    if causal:
+        assert factory.call_count == plans + 1
+        assert wrapper.plan.call_args.kwargs["has_q_offset"] is False
+    run_with_kv_lengths([3, 6])
+    run_with_kv_lengths([3, 2])
+    assert factory.call_count == wrapper.plan.call_count == plans + causal
+    assert {key[-1] for key in fmha._mla_context_wrappers} == ({False, True} if causal else {False})
+
     if helix:
         # A reused plan must not bypass the owner-prepared context contract.
         params.fwd.latent_cache = torch.empty(5, 576)
         with pytest.raises(AssertionError, match="owner-prepared Q/K/V"):
             fmha.run_mla_context(params)
-        assert native_preprocess.call_count == wrapper.run.call_count == 5
+        assert native_preprocess.call_count == wrapper.run.call_count == 8
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fp8", [False, True])
+def test_mla_context_single_request_kv_indptr_and_workspace_replacement(
+    monkeypatch: pytest.MonkeyPatch, fp8: bool
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    num_heads, head_dim, v_head_dim = 6, 192, 128
+    attn = _Attention(head_dim=head_dim, is_mla=True, num_heads=num_heads, num_kv_heads=num_heads)
+    attn.qk_nope_head_dim = head_dim - 64
+    attn.v_head_dim = v_head_dim
+    attn.quant_mode = QuantMode.from_description(use_fp8_kv_cache=fp8)
+    attn._ensure_rope_table_size = Mock()
+    attn.get_local_layer_idx = lambda _meta: 0
+    attn.rotary_cos_sin = torch.empty(1)
+    fmha = PrimsTSFmha(attn)
+    q = torch.empty(4, num_heads * head_dim, dtype=torch.bfloat16)
+    k = torch.empty(9, num_heads * head_dim, dtype=q.dtype)
+    kv_width = num_heads * (attn.qk_nope_head_dim + v_head_dim)
+    v = torch.empty(9, kv_width, dtype=q.dtype)[:, num_heads * attn.qk_nope_head_dim :]
+    meta = SimpleNamespace(
+        helix_position_offsets=None,
+        helix_context_local_slots=None,
+        mla_prepare_ctx_cu_seqlens=lambda: torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([9], dtype=torch.int32),
+        max_seq_len=4096,
+        kv_cache_block_offsets=torch.empty(1, 2, 64, dtype=torch.int32),
+        host_kv_cache_pool_pointers=torch.empty(1),
+        host_kv_cache_pool_mapping=torch.zeros(1, 2, dtype=torch.int32),
+        is_spec_decoding_enabled=False,
+        use_spec_decoding=False,
+    )
+    workspace_bytes = fmha._mla_context_workspace_layout(q, k, 1)[1]
+    params = FmhaParams(
+        attn=attn,
+        meta=meta,
+        fwd=AttentionForwardArgs(
+            attention_input_type=AttentionInputType.context_only,
+            attention_mask=PredefinedAttentionMask.CAUSAL,
+            is_fused_qkv=False,
+        ),
+        workspace=torch.empty(workspace_bytes, dtype=torch.uint8),
+        query_input=q,
+        key_input=k,
+        value_input=v,
+        output=torch.empty(4, num_heads, v_head_dim, dtype=q.dtype),
+        sequence_lengths=torch.tensor([9], dtype=torch.int32),
+        batch_size=1,
+        input_seq_length=4,
+        max_past_kv_length=9,
+        tokens_per_block=128,
+        cyclic_attention_window_size=4096,
+    )
+    monkeypatch.setattr(torch.ops.trtllm, "mla_context_preprocess", Mock())
+    wrapper = create_autospec(prims_context_module.BatchPrefillTSWrapper, instance=True)
+    monkeypatch.setattr(prims_context_module, "BatchPrefillTSWrapper", Mock(return_value=wrapper))
+
+    # One request's KV indptr is [0, kv_len], rebuilt from each call's live length.
+    fmha.run_mla_context(params)
+    torch.testing.assert_close(wrapper.run.call_args.args[4], torch.tensor([0, 9]).int())
+    params.sequence_lengths.copy_(torch.tensor([7], dtype=torch.int32))
+    fmha.run_mla_context(params)
+    torch.testing.assert_close(wrapper.run.call_args.args[4], torch.tensor([0, 7]).int())
+
+    # A replaced workspace at the same operand shapes gets views into the new one.
+    params.workspace = torch.empty(workspace_bytes, dtype=torch.uint8)
+    fmha.run_mla_context(params)
+    run_args = wrapper.run.call_args.args
+    staged = [run_args[4]] + list(run_args[:3] if fp8 else ())
+    start = params.workspace.data_ptr()
+    for tensor in staged:
+        assert start <= tensor.data_ptr() < start + workspace_bytes
+    assert len(fmha._mla_context_buffer_views) == 1
+
+    # The test switch turns on the wrapper's per-request validation.
+    assert wrapper.run.call_args.kwargs["validate"] is False
+    monkeypatch.setenv("TLLM_PRIMS_TS_VALIDATE_MLA_CONTEXT", "1")
+    fmha.run_mla_context(params)
+    assert wrapper.run.call_args.kwargs["validate"] is True
 
 
 @pytest.mark.cpu_only
@@ -1871,7 +1995,7 @@ def test_generation_wrapper_plans_once_and_reads_live_fixed_metadata(
         )
     )
     wrapper = create_autospec(prims_decode_module.BatchDecodePagedTSWrapper, instance=True)
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         policy=(
             ("use_split_kv", use_split_kv),
             ("use_separate_reduction_kernel", use_separate_reduction_kernel),
@@ -2190,6 +2314,8 @@ def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers()
     fmha._context_wrappers[1] = Mock()
     fmha._decode_wrappers[1] = Mock()
     fmha._mla_decode_wrappers[(1, 1)] = Mock()
+    fmha._mla_context_buffer_views[((1,), (1,), 1, 0)] = {}
+    fmha._mla_context_buffer_base = (first_workspace.data_ptr(), first_workspace.numel())
 
     second_workspace = torch.empty(64, dtype=torch.uint8)
     fmha._update_workspace_allocation(second_workspace)
@@ -2197,6 +2323,44 @@ def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers()
     assert set(fmha._context_wrappers) == {1}
     assert fmha._decode_wrappers == {}
     assert fmha._mla_decode_wrappers == {}
+    assert not fmha._mla_context_buffer_views
+    assert fmha._mla_context_buffer_base is None
+
+
+def _views_inside(buffers: dict[str, torch.Tensor], workspace: torch.Tensor) -> bool:
+    start = workspace.data_ptr()
+    end = start + workspace.numel() * workspace.element_size()
+    return all(
+        start <= view.data_ptr() and view.data_ptr() + view.numel() * view.element_size() <= end
+        for view in buffers.values()
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fp8", [False, True])
+def test_mla_context_view_cache_stays_bounded(fp8: bool) -> None:
+    attn = _Attention(head_dim=192, is_mla=True, num_heads=6, num_kv_heads=6)
+    attn.qk_nope_head_dim = 128
+    attn.v_head_dim = 128
+    attn.quant_mode = QuantMode.from_description(use_fp8_kv_cache=fp8)
+    fmha = PrimsTSFmha(attn)
+    k = torch.empty(64, 6 * 192, dtype=torch.bfloat16)
+    largest = torch.empty(100, 6 * 192, dtype=torch.bfloat16)
+    workspace = torch.empty(fmha._mla_context_workspace_layout(largest, k, 2)[1], dtype=torch.uint8)
+
+    for rows in range(1, 101):
+        q = torch.empty(rows, 6 * 192, dtype=torch.bfloat16)
+        assert _views_inside(fmha._mla_context_buffers(workspace, q, k, 2), workspace)
+    assert len(fmha._mla_context_buffer_views) == prims_ts_module._MLA_CONTEXT_VIEW_CACHE_ENTRIES
+
+    # The most recent shape stays cached; a replaced workspace drops every view.
+    assert fmha._mla_context_buffers(workspace, largest, k, 2) is fmha._mla_context_buffers(
+        workspace, largest, k, 2
+    )
+    replacement = torch.empty_like(workspace)
+    buffers = fmha._mla_context_buffers(replacement, largest, k, 2)
+    assert _views_inside(buffers, replacement)
+    assert len(fmha._mla_context_buffer_views) == 1
 
 
 def _plan_state_with(state_type: type, **values: object) -> object:
@@ -2215,11 +2379,22 @@ def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -
     standard decode's at the tail its batch reserves and an MLA decode's on the whole workspace.
     This is safe inside a capture, which then finds each shape the warmup-only pass planned. A plan
     whose scratch no longer fits is dropped."""
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode import (
+        launch as decode_launch,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.plan import DecodePlanState
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
+        MLADecodePlanState,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
+        launch as mla_launch,
+    )
+
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    decode_layout = prims_decode_module._make_decode_workspace_layout(
+    decode_layout = decode_launch.make_decode_workspace_layout(
         ((2, 4), (2,), (4,)), torch.bfloat16, use_separate_reduction_kernel=False
     )
-    mla_layout = prims_mla_module._make_mla_workspace_layout(64, 1, 1, include_lse=False)
+    mla_layout = mla_launch.make_mla_workspace_layout(64, 1, 1, include_lse=False)
     scratch = decode_layout.total_bytes
     # Sizes off the 32-byte grid, so the tail's offset rounds down to it.
     before, after = max(scratch, mla_layout.total_bytes) + 100, 3 * scratch + 1000
@@ -2229,20 +2404,20 @@ def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -
     fmha._update_workspace_allocation(workspace)
     tail = workspace[(before - scratch) // 32 * 32 :][:scratch]
     decode = Mock()
-    decode._plan_state = _plan_state_with(
-        prims_decode_module._DecodePlanState,
+    decode.plan_state = _plan_state_with(
+        DecodePlanState,
         device=workspace.device,
         workspace_buffer=tail,
         workspace_layout=decode_layout,
-        workspace=prims_decode_module._bind_decode_workspace(tail, decode_layout),
+        workspace=decode_launch.bind_decode_workspace(tail, decode_layout),
     )
     mla = Mock()
-    mla._plan_state = _plan_state_with(
-        prims_mla_module._MLADecodePlanState,
+    mla.plan_state = _plan_state_with(
+        MLADecodePlanState,
         device=workspace.device,
         workspace_buffer=workspace,
         workspace_layout=mla_layout,
-        workspace_views=prims_mla_module._bind_mla_workspace(workspace, mla_layout),
+        workspace_views=mla_launch.bind_mla_workspace(workspace, mla_layout),
     )
     fmha._decode_wrappers[4] = decode
     fmha._mla_decode_wrappers[(4, 1)] = mla
@@ -2256,15 +2431,15 @@ def test_workspace_grown_in_place_rebinds_the_cached_decode_plans(monkeypatch) -
     assert fmha._mla_decode_wrappers == {(4, 1): mla}
     tail = workspace[(after - scratch) // 32 * 32 :][:scratch]
     assert tail.numel() == scratch
-    state = decode._plan_state
+    state = decode.plan_state
     assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
         tail.data_ptr(),
         scratch,
     )
-    views = prims_decode_module._bind_decode_workspace(tail, decode_layout)
+    views = decode_launch.bind_decode_workspace(tail, decode_layout)
     assert state.workspace.partial_o.data_ptr() == views.partial_o.data_ptr()
     assert state.workspace.split_kv_counter.data_ptr() == views.split_kv_counter.data_ptr()
-    state = mla._plan_state
+    state = mla.plan_state
     assert (state.workspace_buffer.data_ptr(), state.workspace_buffer.numel()) == (
         workspace.data_ptr(),
         after,
@@ -2389,8 +2564,8 @@ def test_mla_eager_wrapper_plans_once_and_reads_live_fixed_metadata(
         quant_q_buffer=torch.zeros(num_tokens * attn.num_heads * 576 + 16, dtype=torch.uint8)
         if fp8
         else None,
-        mla_bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]) if fp8 else None,
-        mla_bmm2_scale=torch.tensor([2.0]) if fp8 else None,
+        bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]) if fp8 else None,
+        bmm2_scale=torch.tensor([2.0]) if fp8 else None,
         softmax_stats_tensor=stats,
     )
     all_sequence_lengths = torch.tensor(
@@ -2521,8 +2696,8 @@ def test_mla_fp8_inputs_reuse_scales_without_device_reads(
     quant_q = torch.arange(q.numel() + 16, dtype=torch.int32).to(torch.uint8).view(buffer_dtype)
     fwd = AttentionForwardArgs(
         quant_q_buffer=quant_q,
-        mla_bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]),
-        mla_bmm2_scale=torch.tensor([2.0]),
+        bmm1_scale=torch.tensor([0.125, 0.125 * math.log2(math.e)]),
+        bmm2_scale=torch.tensor([2.0]),
     )
     query, bmm1, bmm2 = fmha._get_mla_fp8_inputs(q, fwd)
     assert query.dtype == torch.float8_e4m3fn
@@ -2536,8 +2711,8 @@ def test_mla_fp8_inputs_reuse_scales_without_device_reads(
     fwd = replace(
         fwd,
         quant_q_buffer=quant_q.clone(),
-        mla_bmm1_scale=fwd.mla_bmm1_scale.clone(),
-        mla_bmm2_scale=fwd.mla_bmm2_scale.clone(),
+        bmm1_scale=fwd.bmm1_scale.clone(),
+        bmm2_scale=fwd.bmm2_scale.clone(),
     )
     device_read = Mock(side_effect=AssertionError("unexpected device scalar read"))
     monkeypatch.setattr(torch.Tensor, "item", device_read)
@@ -2555,7 +2730,7 @@ def test_mla_fp8_inputs_reuse_scales_without_device_reads(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("scale_name", ["mla_bmm1_scale", "mla_bmm2_scale"])
+@pytest.mark.parametrize("scale_name", ["bmm1_scale", "bmm2_scale"])
 @pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
 def test_mla_fp8_rejects_invalid_scales(
     monkeypatch: pytest.MonkeyPatch, scale_name: str, value: float
@@ -2565,8 +2740,8 @@ def test_mla_fp8_rejects_invalid_scales(
     q = torch.empty((1, 8 * 576), dtype=torch.bfloat16)
     fwd = AttentionForwardArgs(
         quant_q_buffer=torch.empty(q.shape, dtype=torch.uint8),
-        mla_bmm1_scale=torch.ones(2),
-        mla_bmm2_scale=torch.ones(1),
+        bmm1_scale=torch.ones(2),
+        bmm2_scale=torch.ones(1),
     )
     fwd = replace(fwd, **{scale_name: torch.tensor([value])})
     with pytest.raises(RuntimeError, match="scales must be finite and positive"):
@@ -3546,11 +3721,11 @@ def test_prims_ts_decode_task_manager_builds_schedule_without_gpu(seq_len_kv: in
     pytest.importorskip("cutlass.experimental.task_scheduling")
     from cutlass.experimental.task_scheduling.task_manager import TaskManager
 
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_config import (
-        make_decode_config,
-    )
-    from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.kernel import (
         build_decode_task_manager,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.selection import (
+        make_decode_config,
     )
 
     cfg = make_decode_config(headdim=128)

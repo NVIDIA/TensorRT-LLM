@@ -42,6 +42,8 @@ from tensorrt_llm._torch.speculative.ragged_helpers import ragged_gather_index_l
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _runner(*, secondary=True):
     return SimpleNamespace(
@@ -755,6 +757,7 @@ def test_overlap_offsets_follow_the_packed_prefix(
     decoder.model = SimpleNamespace(
         model_config=SimpleNamespace(pretrained_config=SimpleNamespace())
     )
+    decoder._mark_real_drafts = False
     decoder._dspark_trims_submitted_tokens = trims
     decoder._dspark_device_windows = False
     decoder._prepare_inputs_fast_path = lambda *_args, **_kwargs: None

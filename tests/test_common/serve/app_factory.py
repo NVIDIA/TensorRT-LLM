@@ -53,6 +53,7 @@ from tensorrt_llm._torch.memory.monitor.settings import (
     resolve_environment as resolve_memory_monitor_environment,
 )
 from tensorrt_llm.inputs.media_io import BaseMediaIO
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.llmapi.disagg_utils import (
     CtxGenServerConfig,
     DisaggClusterConfig,
@@ -60,7 +61,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     RouterConfig,
     ServerRole,
 )
-from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, MemoryMonitorConfig
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
@@ -98,6 +99,7 @@ _CLEARED_ENV_VARS = (
     "TLLM_MEM_MONITOR",
     "TRTLLM_RUNTIME_CONTROL_API_KEY",
     "TRTLLM_PROMPT_EMBEDS_MAX_BYTES",
+    "TRTLLM_MM_EMBEDS_MAX_BYTES",
 )
 
 
@@ -126,6 +128,7 @@ class AggConfig:
     multi_frontend_attached: bool = False
     enable_prompt_embeds: bool = False  # OpenAIServer(enable_prompt_embeds=...)
     hidden_size: Optional[int] = None  # written to the fake config.json when set
+    multimodal_server_config: Optional[MultimodalServerConfig] = None  # passed through
 
 
 @dataclass(frozen=True)
@@ -224,6 +227,11 @@ class ServeTestEnv:
             ),
             sleep_config=SimpleNamespace() if config.runtime_control else None,
             encode_only=config.role in (ServerRole.EMBEDDING, ServerRole.RERANK),
+            cache_transceiver_config=(
+                CacheTransceiverConfig(backend="DEFAULT")
+                if config.role in (ServerRole.CONTEXT, ServerRole.GENERATION)
+                else None
+            ),
             reasoning_parser=config.reasoning_parser,
             num_postprocess_workers=config.num_postprocess_workers,
             num_serve_frontends=config.num_serve_frontends,
@@ -282,6 +290,7 @@ class ServeTestEnv:
             enable_checkpoint_mode=config.checkpoint,
             multi_frontend_serving=multi_frontend_serving,
             enable_prompt_embeds=config.enable_prompt_embeds,
+            multimodal_server_config=config.multimodal_server_config,
         )
         self._servers.append(server)
         return server

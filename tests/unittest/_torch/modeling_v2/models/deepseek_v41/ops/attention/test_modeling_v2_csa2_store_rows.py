@@ -32,9 +32,13 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_stor
     csa2_store_rows,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="the fused store kernels are the SM100 family's",
+# `mla_rope_inplace` (plain CUDA) and the fused row store (SIMT CuTe DSL) are certified on sm_10x and sm_120
+_ROPE_ARCHS = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not (
+        torch.cuda.get_device_capability()[0] == 10 or torch.cuda.get_device_capability() == (12, 0)
+    ),
+    reason="certified on sm_10x and sm_120",
 )
 
 
@@ -42,6 +46,7 @@ def _table(seq=4096):
     return csa2_rope_table(64, seq, 65536, 160000.0, 16.0, 32, 1, DEV)
 
 
+@_ROPE_ARCHS
 @pytest.mark.parametrize(
     "cell", csa2_rope_inplace.CELLS, ids=[c.why[:44] for c in csa2_rope_inplace.CELLS]
 )
@@ -60,6 +65,7 @@ def test_rope_certified_cells(cell, certifying):  # noqa: F811
     assert (y.float() - ref.float()).abs().max() < 0.05
 
 
+@_ROPE_ARCHS
 @pytest.mark.parametrize(
     "cell", csa2_store_rows.CELLS, ids=[c.why[:44] for c in csa2_store_rows.CELLS]
 )

@@ -46,8 +46,10 @@ from tensorrt_llm._torch.modules.mamba.cache_manager import NemotronHybridCacheM
 from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
     PLE_CONV_STATE,
     PLE_NGRAM_CONTEXT,
+    QSA_INDEX_KEY_FP8,
     QSA_INDEX_POSITION,
     QSA_SIDE_PLANES,
+    QSA_SIDE_PLANES_FP8,
     Qwen4ExpHybridCacheManager,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
@@ -356,11 +358,17 @@ def test_deepseek_v4_splits_its_attention_caches_by_head(
 
 def test_hybrid_manager_sections_conv_state_and_splits_ssm_state_by_head():
     conv, ssm = STATE_ROLES
+    manager = _hybrid(MambaHybridCacheManagerV2)
 
-    spec = _spec_for(_hybrid(MambaHybridCacheManagerV2), (*KV_ROLES, conv, ssm))
+    spec = _spec_for(manager, (*KV_ROLES, conv, ssm))
+    legacy_layouts = manager.get_disagg_role_layouts()
+    expected_conv = Sectioned((192, 192, 192), dtype="float16")
+    expected_ssm = ByHead(head_bytes=128, dtype="float16")
 
-    assert spec.layout_of(str(conv)) == Sectioned((192, 192, 192), dtype="float16")
-    assert spec.layout_of(str(ssm)) == ByHead(head_bytes=128, dtype="float16")
+    assert spec.layout_of(str(conv)) == expected_conv
+    assert spec.layout_of(str(ssm)) == expected_ssm
+    assert legacy_layouts[conv].section_bytes == expected_conv.section_bytes
+    assert legacy_layouts[ssm].bytes_per_head == expected_ssm.head_bytes
 
 
 def test_hybrid_manager_without_recurrent_layers_lays_out_its_kv_alone():
@@ -389,7 +397,14 @@ def test_model_replay_state_never_moves(manager_cls, enabled):
 
 
 def test_qwen4_exp_side_caches_are_alike_on_every_rank():
-    roles = (PLE_CONV_STATE, PLE_NGRAM_CONTEXT, QSA_INDEX_POSITION, QSA_SIDE_PLANES)
+    roles = (
+        PLE_CONV_STATE,
+        PLE_NGRAM_CONTEXT,
+        QSA_INDEX_POSITION,
+        QSA_SIDE_PLANES,
+        QSA_INDEX_KEY_FP8,
+        QSA_SIDE_PLANES_FP8,
+    )
 
     spec = _spec_for(
         _hybrid(Qwen4ExpHybridCacheManager), (*KV_ROLES, *STATE_ROLES, *roles, Role.INDEX_KEY)

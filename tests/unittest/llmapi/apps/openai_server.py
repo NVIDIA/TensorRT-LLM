@@ -277,7 +277,7 @@ class RemoteMMEncoderServer(RemoteOpenAIServer):
 
         self.host = "localhost"
         self.port = port if port is not None else get_free_port()
-        self.rank = os.environ.get("SLURM_PROCID", 0)
+        self.rank = int(os.environ.get("SLURM_PROCID", 0))
         self.log_path = log_path
         self.log_file = None
 

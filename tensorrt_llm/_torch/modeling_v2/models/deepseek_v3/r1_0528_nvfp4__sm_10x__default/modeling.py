@@ -54,6 +54,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.weights.mla import MlaAttentionWeights
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (
@@ -94,16 +95,30 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
     eplb_call,
     rows_within,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
-    fp4_block_scale_moe_runner,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
+from tensorrt_llm._torch.modeling_v2.catalog.moe.trtllm_gen_nvfp4_moe import trtllm_gen_nvfp4_moe
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (  # noqa: E501
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
+    assert_mla_attention_weights_match_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import (
+    assert_cutlass_unquantized_weights_match_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.gated_mlp import (
+    assert_nvfp4_gated_mlp_weights_match_layout,
+    assert_unquantized_gated_mlp_weights_match_layout,
+)
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.moe.core.cutlass.unquantized import CutlassUnquantizedMoEWeights
+from tensorrt_llm._torch.moe.core.gated_mlp import Nvfp4GatedMlpWeights, UnquantizedGatedMlpWeights
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -455,8 +470,9 @@ class DeepseekV3DefaultModelingV2(DecoderModel):
         self._residual_norm = _residual_norm(self)
         if self.dims.mtp_enabled:
             self._mtp = _mtp_views(self)
-        self._prefill = PrefillTarget(self)
-        self._decode = DecodeTarget(self)
+        layer_weights = _layer_views(self)
+        self._prefill = PrefillTarget(self, layer_weights)
+        self._decode = DecodeTarget(self, layer_weights)
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         """Which target runs this step.
@@ -584,44 +600,23 @@ _NO_DP = _DpRows(0, None)
 class _LayerWeights(NamedTuple):
     """One layer's weights at this rank's share, as the views the ops read.
 
-    GEMM operands are `.t()` views; `k_b` / `v_b_t` are the two halves of this rank's
-    `kv_b` in the shapes the absorbed-q and expand BMMs take; `norm_next` is the *next*
-    layer's input norm (the final norm on the last layer). The MoE fields are None on the
-    dense layers. The per-slot scales are views of this rank's slot weights, which online
-    EPLB rewrites when it moves an expert, so they follow the slots rather than the load-time
-    placement in `dims.slots`. `eplb` is the layer's handle in the engine's load balancer
-    under EPLB, None otherwise.
+    `attn` bundles the MLA projection `.t()` views and the `k_b` / `v_b_t`
+    absorption views; `mlp` bundles the NVFP4 dense/shared-expert SwiGLU
+    operands; `norm_next` is the *next* layer's input norm (the final norm on
+    the last layer). The MoE fields are None on the dense layers. The per-slot
+    scales are views of this rank's slot weights, which online EPLB rewrites
+    when it moves an expert, so they follow the slots rather than the load-time
+    placement in `dims.slots`. `eplb` is the layer's handle in the engine's load
+    balancer under EPLB, None otherwise.
     """
 
-    qa: torch.Tensor
-    q_norm: torch.Tensor
-    qb: torch.Tensor
-    kva: torch.Tensor
-    kv_norm: torch.Tensor
-    kvb: torch.Tensor
-    k_b: torch.Tensor
-    v_b_t: torch.Tensor
-    o: torch.Tensor
+    attn: MlaAttentionWeights
     norm2: torch.Tensor
     norm_next: torch.Tensor
-    mlp_gu_gscale: torch.Tensor
-    mlp_gu_w: torch.Tensor
-    mlp_gu_s: torch.Tensor
-    mlp_gu_alpha: torch.Tensor
-    mlp_dn_gscale: torch.Tensor
-    mlp_dn_w: torch.Tensor
-    mlp_dn_s: torch.Tensor
-    mlp_dn_alpha: torch.Tensor
+    mlp: Nvfp4GatedMlpWeights
     router: torch.Tensor | None
     router_bias: torch.Tensor | None
-    moe_gscale: torch.Tensor | None
-    fc1_w: torch.Tensor | None
-    fc1_s: torch.Tensor | None
-    fc2_w: torch.Tensor | None
-    fc2_s: torch.Tensor | None
-    out1_scale: torch.Tensor | None
-    out1_gate_scale: torch.Tensor | None
-    out2_scale: torch.Tensor | None
+    moe: TrtllmGenNvfp4Weights | None
     eplb: EplbLayer | None
 
 
@@ -629,86 +624,46 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
     """Every layer's `_LayerWeights`, read off the realized weights."""
     d = core.dims
     w = core.w
-    hn = d.heads * d.nope
 
-    layers = []
+    layer_weights = []
     for i in range(d.num_layers):
-        kvb = w[f"l{i}_kvb"]
-        # The checkpoint stores reciprocals (`input_scale` = 1/g_act, `weight_scale_2` =
-        # 1/g_w), so the quantizer's global scale is 1/input_scale and the GEMM alpha is
-        # their product — no further reciprocal anywhere. Per-tensor scalars, so the same on
-        # every rank whatever slice of the MLP it holds.
-        isc1 = w[f"l{i}_mlp_isc1"]
-        isc2 = w[f"l{i}_mlp_isc2"]
-        moe: dict = dict(
-            router=None,
-            router_bias=None,
-            moe_gscale=None,
-            fc1_w=None,
-            fc1_s=None,
-            fc2_w=None,
-            fc2_s=None,
-            out1_scale=None,
-            out1_gate_scale=None,
-            out2_scale=None,
-            eplb=None,
-        )
+        router = router_bias = moe = eplb = None
         if i >= d.dense_layers:
             # One quantization of the hidden states feeds every expert on every rank, so the
             # routed FC1 activation scale has to be a single value and the same value on all
             # ranks, or the expert slots and intermediate slices no longer sum to the whole
             # layer; the shared expert's `input_scale` is the max over all routed ones, so it
             # is the safe one. The three output scales are slot weights, each slot's from its
-            # expert's scalars (weights.py), so they move with the expert under online EPLB.
-            moe = dict(
-                router=w[f"l{i}_router"].t(),
-                router_bias=w[f"l{i}_router_bias"],
-                moe_gscale=(1.0 / isc1).contiguous(),
-                fc1_w=w[f"l{i}_fc1_w"],
-                fc1_s=w[f"l{i}_fc1_s"].view(torch.float8_e4m3fn),
-                fc2_w=w[f"l{i}_fc2_w"],
-                fc2_s=w[f"l{i}_fc2_s"].view(torch.float8_e4m3fn),
-                out1_scale=w[f"l{i}_out1_scale"],
-                out1_gate_scale=w[f"l{i}_out1_gate_scale"],
-                out2_scale=w[f"l{i}_out2_scale"],
-                eplb=core.eplb_layers.get(i),
-            )
-        layers.append(
+            # expert's scalars -- FC1's two from its gate and its up `weight_scale_2`
+            # (weights.py) -- so they move with the expert under online EPLB.
+            router = w[f"l{i}_router"].t()
+            router_bias = w[f"l{i}_router_bias"]
+            eplb = core.eplb_layers.get(i)
+            moe = _weights.MODEL_WEIGHTS.moe_weights(core, i)
+        layer_weights.append(
             _LayerWeights(
-                qa=w[f"l{i}_qa"].t(),
-                q_norm=w[f"l{i}_q_norm"],
-                qb=w[f"l{i}_qb"].t(),
-                kva=w[f"l{i}_kva"].t(),
-                kv_norm=w[f"l{i}_kv_norm"],
-                kvb=kvb.t(),
-                k_b=kvb[:hn].reshape(d.heads, d.nope, d.kv_lora),
-                v_b_t=torch.transpose(kvb[hn:].reshape(d.heads, d.v_dim, d.kv_lora), 1, 2),
-                o=w[f"l{i}_o"].t(),
+                attn=_weights.MODEL_WEIGHTS.attn_weights(core, i),
                 norm2=w[f"l{i}_norm2"],
                 norm_next=w[f"l{i + 1}_norm1"] if i + 1 < d.num_layers else w["final_norm"],
-                mlp_gu_gscale=(1.0 / isc1).contiguous(),
-                mlp_gu_w=w[f"l{i}_mlp_gu_w"],
-                mlp_gu_s=w[f"l{i}_mlp_gu_s"],
-                mlp_gu_alpha=(isc1 * w[f"l{i}_mlp_ws2_1"]).contiguous(),
-                mlp_dn_gscale=(1.0 / isc2).contiguous(),
-                mlp_dn_w=w[f"l{i}_mlp_dn_w"],
-                mlp_dn_s=w[f"l{i}_mlp_dn_s"],
-                mlp_dn_alpha=(isc2 * w[f"l{i}_mlp_ws2_2"]).contiguous(),
-                **moe,
+                mlp=_weights.MODEL_WEIGHTS.mlp_weights(core, i),
+                router=router,
+                router_bias=router_bias,
+                moe=moe,
+                eplb=eplb,
             )
         )
-    return layers
+    return layer_weights
 
 
-def _dense_mlp(x: torch.Tensor, L: _LayerWeights, dt) -> torch.Tensor:
+def _dense_mlp(x: torch.Tensor, mlp: Nvfp4GatedMlpWeights, dt) -> torch.Tensor:
     """One NVFP4 SwiGLU MLP over this rank's tokens, used for both the dense layers' MLP and
     every MoE layer's shared expert. Under attention TP it is this rank's slice of the
     intermediate, and the result a partial sum."""
-    xq, xsf = fp4_quantize(x, L.mlp_gu_gscale, _SF_VEC, False, _SF_SWIZZLED)
-    gu = nvfp4_gemm(xq, L.mlp_gu_w, xsf, L.mlp_gu_s, L.mlp_gu_alpha, dt)
+    xq, xsf = fp4_quantize(x, mlp.fc1_input_quant_scale, _SF_VEC, False, _SF_SWIZZLED)
+    gu = nvfp4_gemm(xq, mlp.fc1_weight, xsf, mlp.fc1_weight_scale, mlp.fc1_alpha, dt)
     act = flashinfer_silu_and_mul(gu)
-    aq, asf = fp4_quantize(act, L.mlp_dn_gscale, _SF_VEC, False, _SF_SWIZZLED)
-    return nvfp4_gemm(aq, L.mlp_dn_w, asf, L.mlp_dn_s, L.mlp_dn_alpha, dt)
+    aq, asf = fp4_quantize(act, mlp.fc2_input_quant_scale, _SF_VEC, False, _SF_SWIZZLED)
+    return nvfp4_gemm(aq, mlp.fc2_weight, asf, mlp.fc2_weight_scale, mlp.fc2_alpha, dt)
 
 
 def _experts(
@@ -731,6 +686,8 @@ def _experts(
     forward's stream joins the balancer's at the end of the step."""
     cfg = core.model_config.pretrained_config
     d = core.dims
+    moe_weights = L.moe
+    assert moe_weights is not None and moe_weights.input_quant_scale is not None
     if L.eplb is not None:
         L.eplb.prepare()
     chunks = torch.split(x, _MOE_MAX_T, 0)
@@ -749,38 +706,19 @@ def _experts(
         rows = rows_within(tokens, start, start + chunk.shape[0])
         last = k == len(chunks) - 1
         with eplb_call(L.eplb, topk_ids, rows=rows, last=last) as (slot_ids, _):
-            xq, xsf = fp4_quantize(chunk, L.moe_gscale, _SF_VEC, False, _SF_LINEAR)
+            xq, xsf = fp4_quantize(chunk, moe_weights.input_quant_scale, _SF_VEC, False, _SF_LINEAR)
             parts.append(
-                fp4_block_scale_moe_runner(
-                    routing_logits=None,
-                    routing_bias=None,
-                    hidden_states=xq,
-                    hidden_states_scale=xsf.view(torch.float8_e4m3fn),
-                    gemm1_weights=L.fc1_w,
-                    gemm1_weights_scale=L.fc1_s,
-                    gemm1_bias=None,
-                    gemm1_alpha=None,
-                    gemm1_beta=None,
-                    gemm1_clamp_limit=None,
-                    gemm2_weights=L.fc2_w,
-                    gemm2_weights_scale=L.fc2_s,
-                    gemm2_bias=None,
-                    output1_scale_scalar=L.out1_scale,
-                    output1_scale_gate_scalar=L.out1_gate_scale,
-                    output2_scale_scalar=L.out2_scale,
-                    num_experts=d.num_slots,
-                    top_k=cfg.num_experts_per_tok,
-                    n_group=None,
-                    topk_group=None,
-                    intermediate_size=d.moe_inter,
-                    local_expert_offset=d.slot_offset,
-                    local_num_experts=d.local_slots,
-                    routed_scaling_factor=None,
-                    routing_method_type=_ROUTING_METHOD_INERT,
-                    do_finalize=True,
-                    act_type=_ACT_TYPE_SWIGLU,
-                    topk_weights=topk_w,
-                    topk_ids=slot_ids,
+                trtllm_gen_nvfp4_moe(
+                    xq,
+                    xsf.view(torch.float8_e4m3fn),
+                    moe_weights,
+                    d.num_slots,
+                    d.slot_offset,
+                    cfg.num_experts_per_tok,
+                    _ACT_TYPE_SWIGLU,
+                    _ROUTING_METHOD_INERT,
+                    slot_ids,
+                    topk_w,
                 )[0]
             )
     if L.eplb is not None:
@@ -791,32 +729,22 @@ def _experts(
 class _MtpWeights(NamedTuple):
     """The MTP layer's weights at this rank's share, as the views the ops read.
 
-    The attention fields are a trunk layer's, at layer `num_hidden_layers`; the experts
-    (`fc1`, `fc2`) and the shared expert (`sh_gu`, `sh_dn`) are bf16, `enorm`, `hnorm`,
-    `eh` and `head_norm` are the module's own. `eplb` is the layer's handle in the engine's
-    load balancer under EPLB, None otherwise.
+    `attn` bundles a trunk layer's MLA views at layer `num_hidden_layers`; `moe`
+    and `shared` bundle the bf16 routed experts and shared expert, and `enorm`,
+    `hnorm`, `eh` and `head_norm` are the module's own. `eplb` is the layer's
+    handle in the engine's load balancer under EPLB, None otherwise.
     """
 
     enorm: torch.Tensor
     hnorm: torch.Tensor
     eh: torch.Tensor
     norm1: torch.Tensor
-    qa: torch.Tensor
-    q_norm: torch.Tensor
-    qb: torch.Tensor
-    kva: torch.Tensor
-    kv_norm: torch.Tensor
-    kvb: torch.Tensor
-    k_b: torch.Tensor
-    v_b_t: torch.Tensor
-    o: torch.Tensor
+    attn: MlaAttentionWeights
     norm2: torch.Tensor
     router: torch.Tensor
     router_bias: torch.Tensor
-    fc1: torch.Tensor
-    fc2: torch.Tensor
-    sh_gu: torch.Tensor
-    sh_dn: torch.Tensor
+    moe: CutlassUnquantizedMoEWeights
+    shared: UnquantizedGatedMlpWeights
     head_norm: torch.Tensor
     eplb: EplbLayer | None
 
@@ -827,39 +755,27 @@ def _mtp_views(core: DeepseekV3DefaultModelingV2) -> _MtpWeights:
     d = core.dims
     w = core.w
     j = d.num_layers
-    hn = d.heads * d.nope
-    kvb = w[f"l{j}_kvb"]
     return _MtpWeights(
         enorm=w[f"l{j}_enorm"],
         hnorm=w[f"l{j}_hnorm"],
         eh=w[f"l{j}_eh"].t(),
         norm1=w[f"l{j}_norm1"],
-        qa=w[f"l{j}_qa"].t(),
-        q_norm=w[f"l{j}_q_norm"],
-        qb=w[f"l{j}_qb"].t(),
-        kva=w[f"l{j}_kva"].t(),
-        kv_norm=w[f"l{j}_kv_norm"],
-        kvb=kvb.t(),
-        k_b=kvb[:hn].reshape(d.heads, d.nope, d.kv_lora),
-        v_b_t=torch.transpose(kvb[hn:].reshape(d.heads, d.v_dim, d.kv_lora), 1, 2),
-        o=w[f"l{j}_o"].t(),
+        attn=_weights.MODEL_WEIGHTS.attn_weights(core, j),
         norm2=w[f"l{j}_norm2"],
         router=w[f"l{j}_router"].t(),
         router_bias=w[f"l{j}_router_bias"],
-        fc1=w[f"l{j}_fc1"],
-        fc2=w[f"l{j}_fc2"],
-        sh_gu=w[f"l{j}_sh_gu"].t(),
-        sh_dn=w[f"l{j}_sh_dn"].t(),
+        moe=_weights.MODEL_WEIGHTS.mtp_moe_weights(core, j),
+        shared=_weights.MODEL_WEIGHTS.mtp_shared_weights(core, j),
         head_norm=w[f"l{j}_head_norm"],
         eplb=core.eplb_layers.get(j),
     )
 
 
-def _mtp_shared(x: torch.Tensor, M: _MtpWeights) -> torch.Tensor:
+def _mtp_shared(x: torch.Tensor, shared: UnquantizedGatedMlpWeights) -> torch.Tensor:
     """The MTP layer's shared expert: one bf16 SwiGLU MLP over this rank's tokens. Under
     attention TP it is this rank's slice of the intermediate, and the result a partial
     sum."""
-    return cublas_mm(flashinfer_silu_and_mul(cublas_mm(x, M.sh_gu)), M.sh_dn)
+    return cublas_mm(flashinfer_silu_and_mul(cublas_mm(x, shared.fc1_weight)), shared.fc2_weight)
 
 
 def _mtp_experts(
@@ -904,9 +820,9 @@ def _mtp_experts(
                     input=chunk,
                     token_selected_experts=slot_ids,
                     token_final_scales=topk_w,
-                    fc1_expert_weights=M.fc1,
+                    fc1_expert_weights=None,
                     fc1_expert_biases=None,
-                    fc2_expert_weights=M.fc2,
+                    fc2_expert_weights=None,
                     fc2_expert_biases=None,
                     output_dtype=chunk.dtype,
                     quant_scales=[],
@@ -915,6 +831,7 @@ def _mtp_experts(
                     ep_size=d.moe_ep,
                     ep_rank=d.moe_ep_rank,
                     activation_type=_FUSED_MOE_ACT_SWIGLU,
+                    weights=M.moe,
                 )[0]
             )
     return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
@@ -981,11 +898,37 @@ def _static_or_online_eplb(feature: MoeLoadBalancer) -> bool:
     return feature.mode in ("static", "online")
 
 
+def _validate_core_weight_contracts(
+    core: DeepseekV3DefaultModelingV2, layer_weights: list[_LayerWeights]
+) -> None:
+    """Verify every trunk and MTP Attention, MLP, and MoE bundle against its layout contract."""
+    d = core.dims
+    for layer in layer_weights:
+        assert_mla_attention_weights_match_layout(layer.attn, d.attn_layout)
+        assert_nvfp4_gated_mlp_weights_match_layout(layer.mlp, d.mlp_layout)
+        if layer.moe is not None:
+            assert_trtllm_gen_nvfp4_weights_match_layout(layer.moe, d.moe_launch_layout)
+            assert layer.moe.local_num_experts == d.local_slots, (
+                f"layer.moe.local_num_experts ({layer.moe.local_num_experts}) "
+                f"must equal d.local_slots ({d.local_slots})"
+            )
+    if core._mtp is not None:
+        assert_mla_attention_weights_match_layout(core._mtp.attn, d.attn_layout)
+        assert_unquantized_gated_mlp_weights_match_layout(core._mtp.shared, d.mtp_shared_layout)
+        assert_cutlass_unquantized_weights_match_layout(core._mtp.moe, d.mtp_moe_launch_layout)
+        assert core._mtp.moe.local_num_experts == d.local_slots, (
+            f"core._mtp.moe.local_num_experts ({core._mtp.moe.local_num_experts}) "
+            f"must equal d.local_slots ({d.local_slots})"
+        )
+
+
 @MoeLoadBalancer.supported(when=_static_or_online_eplb)
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows beside them."""
 
-    def __init__(self, core: DeepseekV3DefaultModelingV2) -> None:
+    def __init__(
+        self, core: DeepseekV3DefaultModelingV2, layer_weights: list[_LayerWeights]
+    ) -> None:
         """Take the per-layer weight views this target's forward reads, once, off the real
         weights, and the two layout-dependent blocks: the residual-norm op both slots call
         and the routed-expert block. The forward calls them and never asks which layout it
@@ -996,7 +939,7 @@ class PrefillTarget:
         # so probing one does not prove the other's fields exist.
         self._contract_pending = step_contract_enabled()
         self._norm0 = core.w["l0_norm1"]
-        self._layers = _layer_views(core)
+        self._layer_weights = layer_weights
         self._residual_norm = core._residual_norm
         self._routed = _routed_block(core)
 
@@ -1013,6 +956,7 @@ class PrefillTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        _validate_core_weight_contracts(self.core, self._layer_weights)
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -1101,11 +1045,14 @@ class PrefillTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layers):
-            q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
-            kva = cublas_mm(x, L.kva)
+        for i, L in enumerate(self._layer_weights):
+            q = cublas_mm(
+                flashinfer_rmsnorm(cublas_mm(x, L.attn.q_a_proj), L.attn.q_a_layernorm, eps),
+                L.attn.q_b_proj,
+            )
+            kva = cublas_mm(x, L.attn.kv_a_proj_with_mqa)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-            ckv = flashinfer_rmsnorm(ckv_raw, L.kv_norm, eps)
+            ckv = flashinfer_rmsnorm(ckv_raw, L.attn.kv_a_layernorm, eps)
             latent = torch.cat([ckv, k_pe], -1)
             q_ctx, q_gen = torch.split(q, [tc, gen], 0)
             latent_ctx, latent_gen = torch.split(latent, [tc, gen], 0)
@@ -1160,7 +1107,7 @@ class PrefillTarget:
                 latent_arg = latent_ctx
             # The context FMHA hard-codes V's row stride as the full packed [k_nope | v]
             # width and reads the column block, so V must stay this split view.
-            kv = cublas_mm(ckv_full, L.kvb)
+            kv = cublas_mm(ckv_full, L.attn.kv_b_proj)
             k_nope, v_view = torch.split(kv, [heads * nope, heads * v_dim], -1)
             k_nope_dst.copy_(torch.reshape(k_nope, [tkv, heads, nope]))
             if k_pe_full is not None:
@@ -1202,7 +1149,9 @@ class PrefillTarget:
                 # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
                 # query, so this BMM must be issued first on the same stream; overlapping them
                 # is a silent race (they only write disjoint halves on a bf16 pool).
-                fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=L.k_b, out=fq_nope_t)
+                fq_nope_t = bmm_out(
+                    a=torch.transpose(q_nope, 0, 1), b=L.attn.k_b_proj_trans, out=fq_nope_t
+                )
                 fused_q = mla_rope_generation(
                     fused_q=fused_q,
                     q_pe=q_pe,
@@ -1274,18 +1223,18 @@ class PrefillTarget:
                     **rope,
                     **call,
                 )
-                attn_gen_t = bmm_out(a=lat_out_t, b=L.v_b_t, out=attn_gen_t)
+                attn_gen_t = bmm_out(a=lat_out_t, b=L.attn.v_b_proj_trans, out=attn_gen_t)
 
-            o = cublas_mm(attn_out, L.o)
+            o = cublas_mm(attn_out, L.attn.o_proj)
             o, residual = self._residual_norm(o, residual, L.norm2)
             if L.router is None:
-                mlp_out = _dense_mlp(o, L, dt)
+                mlp_out = _dense_mlp(o, L.mlp, dt)
             else:
                 side = core._side_stream
                 main = torch.cuda.current_stream()
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
-                    shared = _dense_mlp(o, L, dt)
+                    shared = _dense_mlp(o, L.mlp, dt)
                 routed = self._routed(core, _experts, L, o, dp_rows)
                 main.wait_stream(side)
                 mlp_out = torch.add(routed, shared)
@@ -1358,10 +1307,13 @@ class PrefillTarget:
         xn = flashinfer_rmsnorm(x, M.norm1, eps)
         attn_out = torch.empty([rows, heads * v_dim], dtype=dt, device=dev)
         attn_ctx, attn_gen = torch.split(attn_out, [tc, gen], 0)
-        q = cublas_mm(flashinfer_rmsnorm(cublas_mm(xn, M.qa), M.q_norm, eps), M.qb)
-        kva = cublas_mm(xn, M.kva)
+        q = cublas_mm(
+            flashinfer_rmsnorm(cublas_mm(xn, M.attn.q_a_proj), M.attn.q_a_layernorm, eps),
+            M.attn.q_b_proj,
+        )
+        kva = cublas_mm(xn, M.attn.kv_a_proj_with_mqa)
         ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-        ckv = flashinfer_rmsnorm(ckv_raw, M.kv_norm, eps)
+        ckv = flashinfer_rmsnorm(ckv_raw, M.attn.kv_a_layernorm, eps)
         latent = torch.cat([ckv, k_pe], -1)
         q_ctx, q_gen = torch.split(q, [tc, gen], 0)
         latent_ctx, latent_gen = torch.split(latent, [tc, gen], 0)
@@ -1417,7 +1369,7 @@ class PrefillTarget:
         tkv = ctx_kv_tokens
         # The context FMHA hard-codes V's row stride as the full packed [k_nope | v]
         # width and reads the column block, so V must stay this split view.
-        kv = cublas_mm(ckv_full, M.kvb)
+        kv = cublas_mm(ckv_full, M.attn.kv_b_proj)
         k_nope, v_view = torch.split(kv, [heads * nope, heads * v_dim], -1)
         k = torch.empty([tkv, heads, qk_dim], dtype=dt, device=dev)
         k_nope_dst, k_pe_dst = torch.split(k, [nope, rope_dim], -1)
@@ -1461,7 +1413,9 @@ class PrefillTarget:
             fq_nope_t = torch.transpose(fq_nope, 0, 1)
             # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
             # query, so this BMM must be issued first on the same stream.
-            fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=M.k_b, out=fq_nope_t)
+            fq_nope_t = bmm_out(
+                a=torch.transpose(q_nope, 0, 1), b=M.attn.k_b_proj_trans, out=fq_nope_t
+            )
             cu_q = torch.empty([gen + 1], dtype=torch.int32, device=dev)
             cu_kv = torch.empty([gen + 1], dtype=torch.int32, device=dev)
             counter = torch.empty([1], dtype=torch.uint32, device=dev)
@@ -1542,7 +1496,7 @@ class PrefillTarget:
             )
             lat_out_t = torch.transpose(torch.reshape(lat_out, [gen, heads, kv_lora]), 0, 1)
             attn_gen_t = torch.transpose(torch.reshape(attn_gen, [gen, heads, v_dim]), 0, 1)
-            attn_gen_t = bmm_out(a=lat_out_t, b=M.v_b_t, out=attn_gen_t)
+            attn_gen_t = bmm_out(a=lat_out_t, b=M.attn.v_b_proj_trans, out=attn_gen_t)
 
         return _mtp_tail(self, M, attn_out, residual, dp_rows)
 
@@ -1556,7 +1510,9 @@ class DecodeTarget:
     guarantees never runs.
     """
 
-    def __init__(self, core: DeepseekV3DefaultModelingV2) -> None:
+    def __init__(
+        self, core: DeepseekV3DefaultModelingV2, layer_weights: list[_LayerWeights]
+    ) -> None:
         """Take the per-layer weight views this target's forward reads, once, off the real
         weights, and the two layout-dependent blocks: the residual-norm op both slots call
         and the routed-expert block. The forward calls them and never asks which layout it
@@ -1567,7 +1523,7 @@ class DecodeTarget:
         # so probing one does not prove the other's fields exist.
         self._contract_pending = step_contract_enabled()
         self._norm0 = core.w["l0_norm1"]
-        self._layers = _layer_views(core)
+        self._layer_weights = layer_weights
         self._residual_norm = core._residual_norm
         self._routed = _routed_block(core)
 
@@ -1584,6 +1540,7 @@ class DecodeTarget:
             self.step_args(md)
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        _validate_core_weight_contracts(self.core, self._layer_weights)
         self._contract_pending = False
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
@@ -1669,11 +1626,14 @@ class DecodeTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, eps)
         residual = h
-        for i, L in enumerate(self._layers):
-            q = cublas_mm(flashinfer_rmsnorm(cublas_mm(x, L.qa), L.q_norm, eps), L.qb)
-            kva = cublas_mm(x, L.kva)
+        for i, L in enumerate(self._layer_weights):
+            q = cublas_mm(
+                flashinfer_rmsnorm(cublas_mm(x, L.attn.q_a_proj), L.attn.q_a_layernorm, eps),
+                L.attn.q_b_proj,
+            )
+            kva = cublas_mm(x, L.attn.kv_a_proj_with_mqa)
             ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-            ckv = flashinfer_rmsnorm(ckv_raw, L.kv_norm, eps)
+            ckv = flashinfer_rmsnorm(ckv_raw, L.attn.kv_a_layernorm, eps)
             latent = torch.cat([ckv, k_pe], -1)
 
             q3 = torch.reshape(q, [gen, heads, qk_dim])
@@ -1681,7 +1641,9 @@ class DecodeTarget:
             # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
             # query, so this BMM must be issued first on the same stream; overlapping them
             # is a silent race (they only write disjoint halves on a bf16 pool).
-            fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=L.k_b, out=fq_nope_t)
+            fq_nope_t = bmm_out(
+                a=torch.transpose(q_nope, 0, 1), b=L.attn.k_b_proj_trans, out=fq_nope_t
+            )
             fused_q = mla_rope_generation(
                 fused_q=fused_q,
                 q_pe=q_pe,
@@ -1753,18 +1715,18 @@ class DecodeTarget:
                 **rope,
                 **call,
             )
-            attn_gen_t = bmm_out(a=lat_out_t, b=L.v_b_t, out=attn_gen_t)
+            attn_gen_t = bmm_out(a=lat_out_t, b=L.attn.v_b_proj_trans, out=attn_gen_t)
 
-            o = cublas_mm(attn_out, L.o)
+            o = cublas_mm(attn_out, L.attn.o_proj)
             o, residual = self._residual_norm(o, residual, L.norm2)
             if L.router is None:
-                mlp_out = _dense_mlp(o, L, dt)
+                mlp_out = _dense_mlp(o, L.mlp, dt)
             else:
                 side = core._side_stream
                 main = torch.cuda.current_stream()
                 side.wait_stream(main)
                 with torch.cuda.stream(side):
-                    shared = _dense_mlp(o, L, dt)
+                    shared = _dense_mlp(o, L.mlp, dt)
                 routed = self._routed(core, _experts, L, o, dp_rows)
                 main.wait_stream(side)
                 mlp_out = torch.add(routed, shared)
@@ -1829,10 +1791,13 @@ class DecodeTarget:
         xn = flashinfer_rmsnorm(x, M.norm1, eps)
         attn_out = torch.empty([rows, heads * v_dim], dtype=dt, device=dev)
         attn_gen = attn_out
-        q = cublas_mm(flashinfer_rmsnorm(cublas_mm(xn, M.qa), M.q_norm, eps), M.qb)
-        kva = cublas_mm(xn, M.kva)
+        q = cublas_mm(
+            flashinfer_rmsnorm(cublas_mm(xn, M.attn.q_a_proj), M.attn.q_a_layernorm, eps),
+            M.attn.q_b_proj,
+        )
+        kva = cublas_mm(xn, M.attn.kv_a_proj_with_mqa)
         ckv_raw, k_pe = torch.split(kva, [kv_lora, rope_dim], -1)
-        ckv = flashinfer_rmsnorm(ckv_raw, M.kv_norm, eps)
+        ckv = flashinfer_rmsnorm(ckv_raw, M.attn.kv_a_layernorm, eps)
         latent = torch.cat([ckv, k_pe], -1)
 
         q3 = torch.reshape(q, [gen, heads, qk_dim])
@@ -1842,7 +1807,7 @@ class DecodeTarget:
         fq_nope_t = torch.transpose(fq_nope, 0, 1)
         # Over an fp8 pool `mla_rope_generation` reads this half to build the quantized
         # query, so this BMM must be issued first on the same stream.
-        fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=M.k_b, out=fq_nope_t)
+        fq_nope_t = bmm_out(a=torch.transpose(q_nope, 0, 1), b=M.attn.k_b_proj_trans, out=fq_nope_t)
         cu_q = torch.empty([gen + 1], dtype=torch.int32, device=dev)
         cu_kv = torch.empty([gen + 1], dtype=torch.int32, device=dev)
         counter = torch.empty([1], dtype=torch.uint32, device=dev)
@@ -1923,7 +1888,7 @@ class DecodeTarget:
         )
         lat_out_t = torch.transpose(torch.reshape(lat_out, [gen, heads, kv_lora]), 0, 1)
         attn_gen_t = torch.transpose(torch.reshape(attn_gen, [gen, heads, v_dim]), 0, 1)
-        attn_gen_t = bmm_out(a=lat_out_t, b=M.v_b_t, out=attn_gen_t)
+        attn_gen_t = bmm_out(a=lat_out_t, b=M.attn.v_b_proj_trans, out=attn_gen_t)
 
         return _mtp_tail(self, M, attn_out, residual, dp_rows)
 
@@ -1945,9 +1910,9 @@ def _mtp_tail(
     the norm itself. The shared expert runs before the routed one on the main stream, as
     the module's only MLP call per draft step."""
     core = target.core
-    o = cublas_mm(attn_out, M.o)
+    o = cublas_mm(attn_out, M.attn.o_proj)
     o, residual = target._residual_norm(o, residual, M.norm2)
-    shared = _mtp_shared(o, M)
+    shared = _mtp_shared(o, M.shared)
     routed = target._routed(core, _mtp_experts, M, o, dp_rows)
     _, residual = target._residual_norm(torch.add(routed, shared), residual, M.head_norm)
     return residual

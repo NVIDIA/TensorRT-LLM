@@ -26,8 +26,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends import trtllm as trtllm_backend
 from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionBackend,
     AttentionForwardArgs,
     AttentionInputType,
 )
@@ -66,6 +66,11 @@ class _StubSparseParams(SparseParams):
 class _StaticPredictionAttention(TrtllmAttention):
     """Backend stub that returns predetermined sparse predictions."""
 
+    _sparse_kv_indices: torch.Tensor
+    _sparse_kv_offsets: torch.Tensor
+    _sparse_attn_indices: torch.Tensor
+    _sparse_attn_offsets: torch.Tensor | None
+
     def sparse_kv_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
         return self._sparse_kv_indices, self._sparse_kv_offsets
 
@@ -80,9 +85,7 @@ def test_prepare_sparse_runtime_params_from_predictions() -> None:
     attention._sparse_kv_offsets = torch.tensor([0, 1], dtype=torch.int32)
     attention._sparse_attn_indices = torch.tensor([2], dtype=torch.int32)
     attention._sparse_attn_offsets = None
-    forward_args = AttentionForwardArgs(
-        sparse_runtime_params=SparseRuntimeParams(sparse_attn_kv_lens=torch.tensor([3]))
-    )
+    forward_args = AttentionForwardArgs()
 
     runtime_params = prepare_sparse_runtime_params(
         attention, torch.empty(0), None, None, None, forward_args
@@ -93,9 +96,7 @@ def test_prepare_sparse_runtime_params_from_predictions() -> None:
     assert runtime_params.sparse_attn_indices is attention._sparse_attn_indices
     assert runtime_params.sparse_attn_offsets is None
     assert runtime_params.sparse_attn_indices_block_size == 1
-    assert (
-        runtime_params.sparse_attn_kv_lens is forward_args.sparse_runtime_params.sparse_attn_kv_lens
-    )
+    assert runtime_params is forward_args.sparse_runtime_params
 
 
 def test_sparse_attn_hook_registration() -> None:
@@ -171,11 +172,32 @@ def test_prepare_sparse_runtime_params_without_predictions(sparse_params) -> Non
     attention = TrtllmAttention.__new__(TrtllmAttention)
     attention.sparse_params = sparse_params
 
+    forward_args = AttentionForwardArgs()
     runtime_params = prepare_sparse_runtime_params(
-        attention, torch.empty(0), None, None, None, AttentionForwardArgs()
+        attention, torch.empty(0), None, None, None, forward_args
     )
 
+    assert runtime_params is forward_args.sparse_runtime_params
     assert runtime_params == SparseRuntimeParams()
+
+    caller_kv_lens = torch.tensor([3], dtype=torch.int32)
+    populated = SparseRuntimeParams(
+        sparse_kv_indices=torch.tensor([1], dtype=torch.int32),
+        sparse_attn_indices_block_size=1,
+        sparse_attn_kv_lens=caller_kv_lens,
+    )
+    cleared = prepare_sparse_runtime_params(
+        attention,
+        torch.empty(0),
+        None,
+        None,
+        None,
+        AttentionForwardArgs(sparse_runtime_params=populated),
+    )
+    assert cleared is populated
+    assert cleared.sparse_kv_indices is None
+    assert cleared.sparse_attn_indices_block_size == 0
+    assert cleared.sparse_attn_kv_lens is caller_kv_lens
 
 
 def test_prepare_sparse_runtime_params_runs_index_hooks_once() -> None:
@@ -211,33 +233,40 @@ def test_prepare_sparse_runtime_params_runs_index_hooks_once() -> None:
 
 
 def test_prepare_sparse_runtime_params_schedules_skip_softmax_thresholds() -> None:
-    from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import SkipSoftmaxParams
+    from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import (
+        SkipSoftmaxParams,
+        SkipSoftmaxScheduler,
+    )
 
     attention = TrtllmAttention.__new__(TrtllmAttention)
-    attention.sparse_params = SkipSoftmaxParams()
-    scheduler = attention.sparse_params.scheduler
-    timestep = torch.tensor(0.5)
-    forward_args = AttentionForwardArgs(timestep=timestep)
-
-    with patch.object(
-        scheduler, "get_runtime_params", wraps=scheduler.get_runtime_params
-    ) as schedule:
-        runtime_params = prepare_sparse_runtime_params(
-            attention, torch.empty(0), None, None, None, forward_args
-        )
-
-    schedule.assert_called_once_with(
-        runtime_params=SparseRuntimeParams(), timestep=timestep, graph_phase=None
+    scheduler = SkipSoftmaxScheduler(
+        threshold_scale_factor_prefill=0.25,
+        threshold_scale_factor_decode=0.5,
+        disabled_until_timestep=0.6,
     )
-    assert runtime_params == scheduler.get_runtime_params(timestep=timestep)
-
-    # A caller-resolved phase reaches the scheduler, which then never reads the timestep.
-    forward_args = AttentionForwardArgs(timestep=timestep, sparse_attn_phase=1)
-    with patch.object(
-        scheduler, "get_runtime_params", wraps=scheduler.get_runtime_params
-    ) as schedule:
-        prepare_sparse_runtime_params(attention, torch.empty(0), None, None, None, forward_args)
-    assert schedule.call_args.kwargs["graph_phase"] == 1
+    attention.sparse_params = SkipSoftmaxParams(scheduler=scheduler)
+    # A resolved phase must bypass the timestep read. A meta tensor fails on .item().
+    for timestep, phase, expected in (
+        (torch.tensor(0.75), None, (0.0, 0.0)),
+        (torch.tensor(0.5), None, (0.25, 0.5)),
+        (torch.empty((), device="meta"), 1, (0.25, 0.5)),
+    ):
+        forward_args = AttentionForwardArgs(timestep=timestep, sparse_attn_phase=phase)
+        params = forward_args.sparse_runtime_params
+        params.threshold_scale_factor_prefill = 1.0
+        params.threshold_scale_factor_decode = 1.0
+        with patch.object(
+            scheduler, "resolve_thresholds", wraps=scheduler.resolve_thresholds
+        ) as resolve:
+            result = prepare_sparse_runtime_params(
+                attention, torch.empty(0), None, None, None, forward_args
+            )
+        resolve.assert_called_once_with(timestep=timestep, graph_phase=phase)
+        assert result is params
+        assert (
+            params.threshold_scale_factor_prefill,
+            params.threshold_scale_factor_decode,
+        ) == expected
 
 
 def _make_block_sparse_inputs() -> BlockSparseForwardInputs:
@@ -296,7 +325,7 @@ class _StopAfterShapeValidation(Exception):
 
 
 def _make_sparse_prediction_forward_backend() -> TrtllmAttention:
-    attention = _StaticPredictionAttention.__new__(_StaticPredictionAttention)
+    attention = TrtllmAttention.__new__(TrtllmAttention)
     attention.sparse_params = None
     attention.is_mla_enable = False
     attention.num_heads = 1
@@ -330,31 +359,26 @@ def _make_sparse_prediction_forward_metadata() -> TrtllmAttentionMetadata:
 
 def test_forward_materializes_dynamic_block_sparse_prediction_before_shape_validation() -> None:
     attention = _make_sparse_prediction_forward_backend()
-    block_sparse_inputs = _make_block_sparse_inputs()
-    prediction = SparseRuntimeParams(
-        sparse_attn_kv_lens=torch.tensor([4]),
-        block_sparse_inputs=block_sparse_inputs,
-    )
+    predictions = (_make_block_sparse_inputs(), None)
+    attention.block_sparse_attn_predict = Mock(side_effect=predictions)
     q = torch.empty((2, 4))
-    k = torch.empty((2, 4))
-    v = torch.empty((2, 4))
+    k = torch.empty_like(q)
+    v = torch.empty_like(q)
     metadata = _make_sparse_prediction_forward_metadata()
-    forward_args = AttentionForwardArgs(
-        output=torch.empty_like(q),
-        attention_input_type=AttentionInputType.context_only,
-    )
 
-    with patch.object(
-        trtllm_backend, "prepare_sparse_runtime_params", return_value=prediction
-    ) as prepare:
-        for _ in range(2):
-            with pytest.raises(_StopAfterShapeValidation):
-                attention.forward(q, k, v, metadata, forward_args)
+    for expected in predictions:
+        forward_args = AttentionForwardArgs(
+            output=torch.empty_like(q),
+            attention_input_type=AttentionInputType.context_only,
+        )
+        params = forward_args.sparse_runtime_params
+        with pytest.raises(_StopAfterShapeValidation):
+            attention.forward(q, k, v, metadata, forward_args)
+        assert forward_args.sparse_runtime_params is params
+        assert params.block_sparse_inputs is expected
 
-    assert prepare.call_count == 2
-    prepare.assert_called_with(attention, q, k, v, metadata, forward_args)
+    assert attention.block_sparse_attn_predict.call_count == 2
     assert attention._ensure_rope_table_size.call_count == 2
-    assert forward_args.sparse_runtime_params is prediction
 
 
 @pytest.mark.parametrize("has_block_sparse_inputs", [False, True])
@@ -363,31 +387,30 @@ def test_forward_assigns_prepared_sparse_runtime_params(
 ) -> None:
     attention = _make_sparse_prediction_forward_backend()
     block_sparse_inputs = _make_block_sparse_inputs() if has_block_sparse_inputs else None
-    prediction = SparseRuntimeParams(
-        sparse_attn_kv_lens=torch.tensor([2]),
-        block_sparse_inputs=block_sparse_inputs,
+    kv_lens = torch.tensor([7])
+    caller_params = SparseRuntimeParams(
+        sparse_kv_indices=torch.tensor([1], dtype=torch.int32), sparse_attn_kv_lens=kv_lens
     )
-    caller_params = SparseRuntimeParams(sparse_attn_kv_lens=torch.tensor([7]))
     q = torch.empty((2, 4))
-    k = torch.empty((2, 4))
-    v = torch.empty((2, 4))
-    metadata = _make_sparse_prediction_forward_metadata()
     forward_args = AttentionForwardArgs(
         output=torch.empty_like(q),
         attention_input_type=AttentionInputType.context_only,
+        sparse_backend_args=SparseBackendForwardArgs(block_sparse_inputs=block_sparse_inputs),
         sparse_runtime_params=caller_params,
     )
+    with pytest.raises(_StopAfterShapeValidation):
+        attention.forward(
+            q,
+            torch.empty_like(q),
+            torch.empty_like(q),
+            _make_sparse_prediction_forward_metadata(),
+            forward_args,
+        )
 
-    with patch.object(
-        trtllm_backend, "prepare_sparse_runtime_params", return_value=prediction
-    ) as prepare:
-        for _ in range(2):
-            with pytest.raises(_StopAfterShapeValidation):
-                attention.forward(q, k, v, metadata, forward_args)
-
-    assert prepare.call_count == 2
-    assert attention._ensure_rope_table_size.call_count == 2
-    assert forward_args.sparse_runtime_params is prediction
+    assert forward_args.sparse_runtime_params is caller_params
+    assert caller_params.sparse_kv_indices is None
+    assert caller_params.sparse_attn_kv_lens is kv_lens
+    assert caller_params.block_sparse_inputs is block_sparse_inputs
 
 
 @pytest.mark.parametrize("backend_name", ["FLASHINFER", "unknown"])
@@ -476,6 +499,251 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     )
 
 
+@pytest.mark.parametrize(
+    ("config_cls", "use_v2", "hybrid_manager_name", "model_declares_manager", "expected_name"),
+    [
+        ("SkipSoftmaxAttentionConfig", True, None, False, "KVCacheManagerV2"),
+        ("SkipSoftmaxAttentionConfig", False, None, False, "KVCacheManager"),
+        (
+            "SkipSoftmaxAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "KimiK3HybridCacheManager",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            "MambaHybridCacheManagerV2",
+            False,
+            "Qwen4ExpHybridCacheManager",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            "Qwen4ExpHybridCacheManager",
+            False,
+            "Qwen4ExpHybridCacheManager",
+        ),
+        ("DeepSeekSparseAttentionConfig", True, None, False, "DSACacheManagerV2"),
+        ("DeepSeekSparseAttentionConfig", False, None, False, "DSACacheManager"),
+        (
+            "DeepSeekSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "KimiK3HybridCacheManager",
+        ),
+    ],
+    ids=[
+        "skip_softmax_non_hybrid_v2",
+        "skip_softmax_non_hybrid_v1",
+        "skip_softmax_hybrid_v2",
+        "qsa_hybrid_base_v2",
+        "qsa_hybrid_qwen4_v2",
+        "dsa_non_hybrid_v2",
+        "dsa_non_hybrid_v1",
+        "dsa_hybrid_declared_v2",
+    ],
+)
+def test_resolve_sparse_attn_kv_cache_manager_valid_routes(
+    config_cls: str,
+    use_v2: bool,
+    hybrid_manager_name: str | None,
+    model_declares_manager: bool,
+    expected_name: str,
+) -> None:
+    """Resolve sparse KV cache managers for valid non-hybrid and hybrid combinations."""
+    from tensorrt_llm._torch.attention.backends.sparse import resolve_sparse_attn_kv_cache_manager
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import DSACacheManager, DSACacheManagerV2
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.llmapi import llm_args
+
+    managers: dict[str, type] = {
+        "KVCacheManager": KVCacheManager,
+        "KVCacheManagerV2": KVCacheManagerV2,
+        "MambaHybridCacheManagerV2": MambaHybridCacheManagerV2,
+        "KimiK3HybridCacheManager": KimiK3HybridCacheManager,
+        "Qwen4ExpHybridCacheManager": Qwen4ExpHybridCacheManager,
+        "DSACacheManager": DSACacheManager,
+        "DSACacheManagerV2": DSACacheManagerV2,
+    }
+    sparse_cfg = getattr(llm_args, config_cls)()
+    hybrid_cls = managers[hybrid_manager_name] if hybrid_manager_name is not None else None
+
+    resolved = resolve_sparse_attn_kv_cache_manager(
+        sparse_cfg,
+        use_kv_cache_manager_v2=use_v2,
+        hybrid_manager_cls=hybrid_cls,
+        model_declares_manager=model_declares_manager,
+    )
+    assert resolved is managers[expected_name]
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "use_v2", "hybrid_manager_name", "model_declares_manager", "error_pattern"),
+    [
+        (
+            "SkipSoftmaxAttentionConfig",
+            False,
+            "KimiK3HybridCacheManager",
+            False,
+            "resolve hybrid V1 managers through get_kv_cache_manager_cls",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            False,
+            "MambaHybridCacheManagerV2",
+            False,
+            "QSA with hybrid .* requires use_kv_cache_manager_v2=True",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            None,
+            False,
+            "QSA sparse attention requires a hybrid .* at least one recurrent layer",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            False,
+            None,
+            False,
+            "QSA sparse attention requires a hybrid .* at least one recurrent layer",
+        ),
+        (
+            "QSASparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "requires Qwen4ExpHybridCacheManager, which is incompatible with KimiK3HybridCacheManager",
+        ),
+        (
+            "DeepSeekSparseAttentionConfig",
+            False,
+            "KimiK3HybridCacheManager",
+            True,
+            "DSA with hybrid .* requires use_kv_cache_manager_v2=True",
+        ),
+        (
+            "DeepSeekSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'dsa' is not supported with hybrid",
+        ),
+        (
+            "CSA2SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'csa2' is not supported with hybrid",
+        ),
+        (
+            "CSA2SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'csa2' is not supported with hybrid",
+        ),
+        (
+            "RocketSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'rocket' is not supported with hybrid",
+        ),
+        (
+            "RocketSparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'rocket' is not supported with hybrid",
+        ),
+        (
+            "DeepSeekV4SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'deepseek_v4' is not supported with hybrid",
+        ),
+        (
+            "DeepSeekV4SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'deepseek_v4' is not supported with hybrid",
+        ),
+        (
+            "MiniMaxM3SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            False,
+            "'minimax_m3' is not supported with hybrid",
+        ),
+        (
+            "MiniMaxM3SparseAttentionConfig",
+            True,
+            "KimiK3HybridCacheManager",
+            True,
+            "'minimax_m3' is not supported with hybrid",
+        ),
+    ],
+    ids=[
+        "skip_softmax_hybrid_v1",
+        "qsa_hybrid_v1",
+        "qsa_non_hybrid_v2",
+        "qsa_non_hybrid_v1",
+        "qsa_incompatible_family",
+        "dsa_hybrid_v1",
+        "dsa_hybrid_undeclared",
+        "csa2_hybrid_undeclared",
+        "csa2_hybrid_declared",
+        "rocket_hybrid_undeclared",
+        "rocket_hybrid_declared",
+        "deepseek_v4_hybrid_undeclared",
+        "deepseek_v4_hybrid_declared",
+        "minimax_m3_hybrid_undeclared",
+        "minimax_m3_hybrid_declared",
+    ],
+)
+def test_resolve_sparse_attn_kv_cache_manager_rejects_invalid_routes(
+    config_cls: str,
+    use_v2: bool,
+    hybrid_manager_name: str | None,
+    model_declares_manager: bool,
+    error_pattern: str,
+) -> None:
+    """Reject unsupported sparse and hybrid KV cache manager combinations."""
+    from tensorrt_llm._torch.attention.backends.sparse import resolve_sparse_attn_kv_cache_manager
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm.llmapi import llm_args
+
+    managers: dict[str, type] = {
+        "MambaHybridCacheManagerV2": MambaHybridCacheManagerV2,
+        "KimiK3HybridCacheManager": KimiK3HybridCacheManager,
+    }
+    sparse_cfg = getattr(llm_args, config_cls)()
+    hybrid_cls = managers[hybrid_manager_name] if hybrid_manager_name is not None else None
+
+    with pytest.raises(ValueError, match=error_pattern):
+        resolve_sparse_attn_kv_cache_manager(
+            sparse_cfg,
+            use_kv_cache_manager_v2=use_v2,
+            hybrid_manager_cls=hybrid_cls,
+            model_declares_manager=model_declares_manager,
+        )
+
+
 @pytest.mark.parametrize("backend_name", ["FLASHINFER", "unknown"])
 def test_trtllm_fallback_without_sparse_params_remains_dense(
     backend_name: str, monkeypatch: pytest.MonkeyPatch
@@ -485,3 +753,75 @@ def test_trtllm_fallback_without_sparse_params_remains_dense(
     monkeypatch.setattr(attention_backend_utils, "IS_FLASHINFER_AVAILABLE", False)
 
     assert attention_backend_utils.get_attention_backend(backend_name) is TrtllmAttention
+
+
+class _NoBlockSizeSparseParams(SparseParams):
+    algorithm: str = "no_block_size"
+
+
+class _ConfiguredSparseBackend(AttentionBackend):
+    def __init__(
+        self,
+        sparse_params: SparseParams | None,
+        kv_prediction: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None),
+        attn_prediction: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None),
+        block_sparse_inputs: BlockSparseForwardInputs | None = None,
+    ) -> None:
+        super().__init__(layer_idx=0, num_heads=1, head_dim=64)
+        self.sparse_params = sparse_params
+        self.kv_prediction = kv_prediction
+        self.attn_prediction = attn_prediction
+        self.block_sparse_inputs = block_sparse_inputs
+
+    def sparse_kv_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
+        return self.kv_prediction
+
+    def sparse_attn_predict(self, q, k, metadata, forward_args: AttentionForwardArgs):
+        return self.attn_prediction
+
+    def block_sparse_attn_predict(self, q, k, v, metadata, forward_args: AttentionForwardArgs):
+        return self.block_sparse_inputs
+
+
+@pytest.mark.cpu_only
+def test_prepare_sparse_runtime_params_reuses_unchanged_and_requires_block_size() -> None:
+    kv_lens = torch.tensor([3])
+    base = SparseRuntimeParams(
+        sparse_attn_kv_lens=kv_lens,
+        aux_kv_cache_pool_ptr=42,
+        max_num_ctas_per_seq_kv=8,
+        threshold_scale_factor_prefill=0.25,
+        threshold_scale_factor_decode=0.5,
+    )
+    forward_args = AttentionForwardArgs(sparse_runtime_params=base)
+
+    unchanged_backend = _ConfiguredSparseBackend(_StubSparseParams())
+    empty_args = AttentionForwardArgs()
+    reused = prepare_sparse_runtime_params(
+        unchanged_backend, torch.empty(0), None, None, None, empty_args
+    )
+    assert reused is empty_args.sparse_runtime_params
+
+    attn_indices = torch.tensor([2], dtype=torch.int32)
+    predicting_backend = _ConfiguredSparseBackend(
+        _StubSparseParams(), attn_prediction=(attn_indices, None)
+    )
+    updated = prepare_sparse_runtime_params(
+        predicting_backend, torch.empty(0), None, None, None, forward_args
+    )
+    assert updated is base
+    assert updated.sparse_attn_indices is attn_indices
+    assert updated.sparse_attn_indices_block_size == 1
+    assert updated.sparse_attn_kv_lens is kv_lens
+    assert updated.aux_kv_cache_pool_ptr == 42
+    assert updated.max_num_ctas_per_seq_kv == 8
+    assert updated.threshold_scale_factor_prefill == 0.25
+    assert updated.threshold_scale_factor_decode == 0.5
+
+    missing_block_size_backend = _ConfiguredSparseBackend(
+        _NoBlockSizeSparseParams(), attn_prediction=(attn_indices, None)
+    )
+    with pytest.raises(AttributeError, match="indices_block_size"):
+        prepare_sparse_runtime_params(
+            missing_block_size_backend, torch.empty(0), None, None, None, AttentionForwardArgs()
+        )

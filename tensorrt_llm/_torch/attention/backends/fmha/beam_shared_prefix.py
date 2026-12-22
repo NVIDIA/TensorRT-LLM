@@ -157,10 +157,17 @@ class _Config:
 
 def _get_float_workspace(manager: Any, device: torch.device, min_bytes: int = 0) -> torch.Tensor:
     """The manager's FlashInfer float workspace, at least ``min_bytes``; it only grows, and
-    earlier wrappers keep the buffer they were created with so captured CUDA graphs stay valid."""
+    captured CUDA graph wrappers keep the buffer they were created with while eager wrappers
+    rebind to the latest workspace on subsequent steps."""
     workspace = _float_workspace.get(manager)
     if workspace is None or workspace.numel() < min_bytes:
         size = max(_FLOAT_WORKSPACE_BYTES, min_bytes)
+        if workspace is not None:
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                _float_workspace.pop(manager, None)
+                del workspace
         workspace = torch.empty(size, dtype=torch.uint8, device=device)
         _float_workspace[manager] = workspace
     return workspace
@@ -557,7 +564,28 @@ def plan_step(metadata: "TrtllmAttentionMetadata") -> None:
         tail_len=tail_len,
     )
     state.indices = None
-    for key, wrapper in state.wrappers.items():
+    # On eager metadata, if the manager's shared float workspace has grown past what
+    # an existing wrapper was constructed with, rebuild the wrapper against the latest
+    # workspace so stale 128+ MiB buffers are not retained indefinitely.
+    current_workspace = (
+        None if state.is_cuda_graph else _float_workspace.get(metadata.kv_cache_manager)
+    )
+    for key in list(state.wrappers):
+        wrapper = state.wrappers[key]
+        wrapper_ws = getattr(wrapper, "_float_workspace_buffer", None)
+        if (
+            current_workspace is not None
+            and wrapper_ws is not None
+            and wrapper_ws is not current_workspace
+        ):
+            from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+            with release_guard():
+                state.wrappers.pop(key, None)
+                state.planned_step.pop(key, None)
+                del wrapper, wrapper_ws
+            wrapper = _create_wrapper(state, key, metadata)
+            state.wrappers[key] = wrapper
         _plan_wrapper(state, key, wrapper, metadata)
     for key in list(state.fa4_slots):
         _plan_fa4_slot(state, key)
@@ -668,10 +696,29 @@ def _create_wrapper(
         )
     plan = state.plan
     assert plan is not None
+    required_bytes = _float_workspace_bytes(key, metadata, plan.num_requests * plan.beam_width)
+    prev_workspace = _float_workspace.get(metadata.kv_cache_manager)
+    if (
+        not state.is_cuda_graph
+        and prev_workspace is not None
+        and prev_workspace.numel() < required_bytes
+    ):
+        # Release eager wrappers bound to the smaller workspace before allocating the larger one.
+        from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+        with release_guard():
+            for stale_key in list(state.wrappers):
+                if (
+                    getattr(state.wrappers[stale_key], "_float_workspace_buffer", None)
+                    is prev_workspace
+                ):
+                    state.wrappers.pop(stale_key, None)
+                    state.planned_step.pop(stale_key, None)
+        del prev_workspace
     workspace = _get_float_workspace(
         metadata.kv_cache_manager,
         device,
-        _float_workspace_bytes(key, metadata, plan.num_requests * plan.beam_width),
+        required_bytes,
     )
     return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         workspace, "HND", backend=state.config.backend, **kwargs
@@ -818,8 +865,9 @@ class BeamSharedPrefixFmha(PhasedFmha):
         self._pool_views: Dict[int, torch.Tensor] = {}
         # (pool index, page-index scale, page stride) of this layer; fixed for the manager lifetime.
         self._layout: Optional[tuple[int, int, int]] = None
-        # The KV cache manager the cached views and layout belong to.
+        # The KV cache manager and its pool generation that the cached views and layout belong to.
         self._pool_manager: Optional[object] = None
+        self._pool_generation: int = -1
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
@@ -905,13 +953,15 @@ class BeamSharedPrefixFmha(PhasedFmha):
         return True
 
     def _refresh_manager(self, metadata: "TrtllmAttentionMetadata") -> None:
-        """Drop the cached views and layout when the KV cache manager changes: the executor
-        replaces the manager after memory estimation, and the old one's pools are freed."""
+        """Drop the cached views and layout when the KV cache manager changes or grows in place:
+        after memory estimation the executor either replaces the manager or expands its pools."""
         manager = metadata.kv_cache_manager
-        if self._pool_manager is not manager:
+        generation = getattr(manager, "pool_generation", 0)
+        if self._pool_manager is not manager or self._pool_generation != generation:
             self._pool_views.clear()
             self._layout = None
             self._pool_manager = manager
+            self._pool_generation = generation
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         """This layer's KV pool in HND layout, cached per KV cache manager."""

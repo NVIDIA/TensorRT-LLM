@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 
 import torch
 
@@ -20,6 +21,7 @@ from .....catalog.attention.trtllm_context_attention import (
     trtllm_context_attention,
 )
 from .fmha_registry import H3FmhaRegistry
+from .runtime import H3AttentionRuntime
 from .skip_softmax_threshold import (
     H3SkipSoftmax,
     resolve_skip_softmax_params,
@@ -32,6 +34,52 @@ from .trtllm_common import (
     trim_host_prefix,
     validate_trtllm_self_attention,
 )
+
+MAX_THOP_WORKSPACES = 4
+
+
+class H3TrtllmWorkspaceCache:
+    """Bounded LRU cache of ``TrtllmContextWorkspace`` instances shared across H3 layers."""
+
+    def __init__(self, *, max_workspaces: int = MAX_THOP_WORKSPACES) -> None:
+        """Initialize bounded TRTLLM context workspace cache.
+
+        Args:
+            max_workspaces: Maximum number of cached ``TrtllmContextWorkspace`` entries
+                retained before evicting the least recently used entry. Must be >= 1.
+        """
+        if max_workspaces < 1:
+            raise ValueError(f"max_workspaces must be >= 1, got {max_workspaces}.")
+        self.max_workspaces = max_workspaces
+        self.workspaces: OrderedDict[tuple[torch.device, int, int], TrtllmContextWorkspace] = (
+            OrderedDict()
+        )
+
+    def get(self, device: torch.device, batch: int, length: int) -> TrtllmContextWorkspace:
+        """Return a cached TRTLLM context workspace with bounded LRU eviction.
+
+        Args:
+            device: Device on which workspace buffers are allocated.
+            batch: Batch size of the packed sequence.
+            length: Sequence length of the packed sequence.
+        """
+        key = (device, batch, length)
+        workspace = self.workspaces.get(key)
+        if workspace is not None:
+            self.workspaces.move_to_end(key)
+            return workspace
+        workspace = TrtllmContextWorkspace(batch, length, device)
+        self.workspaces[key] = workspace
+        while len(self.workspaces) > self.max_workspaces:
+            _, evicted = self.workspaces.popitem(last=False)
+            evicted.scratch = None
+        return workspace
+
+    def cleanup(self) -> None:
+        """Release all retained GPU scratch buffers and clear cached workspace entries."""
+        for workspace in self.workspaces.values():
+            workspace.scratch = None
+        self.workspaces.clear()
 
 
 class H3TrtllmContextAttention(H3TrtllmAttentionBase):
@@ -71,6 +119,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         head_dim: int,
         layer_idx: int,
         module_name: str,
+        runtime: H3AttentionRuntime | None = None,
     ) -> H3TrtllmContextAttention:
         """Construct ``H3TrtllmContextAttention`` from a model config."""
         return cls(
@@ -80,7 +129,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             head_dim=head_dim,
             quant_config=config.quant_config,
             attention_config=config.attention,
-            attention_metadata_state=config.attention_metadata_state,
+            runtime=runtime,
             sparse_params=resolve_skip_softmax_params(config, module_name=module_name),
         )
 
@@ -89,7 +138,8 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         *,
         num_heads: int,
         head_dim: int,
-        attention_metadata_state: dict,
+        runtime: H3AttentionRuntime | None = None,
+        attention_metadata_state: dict | None = None,
         layer_idx: int = 0,
         num_kv_heads: int | None = None,
         quant_config: QuantConfig | None = None,
@@ -101,7 +151,8 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         Args:
             num_heads: Local query head count.
             head_dim: Per-head channel width.
-            attention_metadata_state: Model-scoped mutable cache holding native workspaces.
+            runtime: Shared ``H3AttentionRuntime`` holding bounded native workspaces.
+            attention_metadata_state: Optional compatibility metadata dict (unused).
             layer_idx: Transformer block index.
             num_kv_heads: Local KV head count, defaulting to ``num_heads``.
             quant_config: Optional model quantization config supplying ``layer_quant_mode``.
@@ -111,11 +162,13 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
         super().__init__(
             num_heads=num_heads,
             head_dim=head_dim,
+            runtime=runtime,
             attention_metadata_state=attention_metadata_state,
             layer_idx=layer_idx,
             num_kv_heads=num_kv_heads,
         )
         self.fmha = H3FmhaRegistry()
+        self.workspace_cache = self.runtime.get_resource(H3TrtllmWorkspaceCache)
         self.quant_mode = int(quant_config.layer_quant_mode) if quant_config is not None else 0
         self.recipe = attention_config.quant_attention_config if attention_config else None
         self.sparse = sparse_params
@@ -144,10 +197,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
     ) -> torch.Tensor:
         if not self.fmha.fallback_enabled:
             raise RuntimeError("Uncached H3 context attention requires the fallback FMHA library.")
-        cache = self.metadata_state.setdefault("h3_thop", {})
-        key = (q.device, batch, length)
-        if key not in cache:
-            cache[key] = TrtllmContextWorkspace(batch, length, q.device)
+        workspace = self.workspace_cache.get(q.device, batch, length)
         if self.skip_stats is None or self.skip_stats.device != q.device:
             self.skip_stats = q.new_zeros((2,), dtype=torch.uint32)
         if self.print_stats:
@@ -158,7 +208,7 @@ class H3TrtllmContextAttention(H3TrtllmAttentionBase):
             q.view(batch, length, packed_heads, self.head_dim),
             k.view(batch, length, self.num_kv_heads, self.head_dim) if k is not None else None,
             v.view(batch, length, self.num_kv_heads, self.head_dim) if v is not None else None,
-            cache[key],
+            workspace,
             self.skip_stats,
             num_heads=self.num_heads,
             layer_idx=self.layer_idx,
