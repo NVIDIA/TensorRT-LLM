@@ -37,6 +37,7 @@
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/optionalGilRelease.h"
 #include "tensorrt_llm/common/quantization.h"
 #if defined(TORCH_CUDA)
 #include "tensorrt_llm/common/profiler.h"
@@ -84,6 +85,33 @@ using TokenIdType = tr::TokenIdType;
 template <typename T>
 using OptVec = std::optional<std::vector<T>>;
 
+namespace
+{
+// Check Py_IsInitialized() and the current thread state instead of PyGILState_Check().
+// After any subinterpreter runs, PyGILState_Check() returns 1 on threads without the GIL,
+// which makes PyEval_SaveThread() abort the process.
+void* releaseGilIfHeld() noexcept
+{
+    if (Py_IsInitialized() == 0)
+    {
+        return nullptr;
+    }
+#if PY_VERSION_HEX >= 0x030D0000
+    PyThreadState* const tstate = PyThreadState_GetUnchecked();
+#else
+    PyThreadState* const tstate = _PyThreadState_UncheckedGet();
+#endif
+    return tstate != nullptr ? PyEval_SaveThread() : nullptr;
+}
+
+void restoreGil(void* token) noexcept
+{
+    PyEval_RestoreThread(static_cast<PyThreadState*>(token));
+}
+
+constexpr tc::GilHooks kGilHooks{&releaseGilIfHeld, &restoreGil};
+} // namespace
+
 #if not defined(TRTLLM_NB_MODULE)
 #error "TRTLLM_NB_MODULE must be defined"
 #endif
@@ -119,6 +147,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 #endif
     m.doc() = "TensorRT LLM Python bindings for C++ runtime";
     nb::set_leak_warnings(false);
+    tc::setGilHooks(&kGilHooks);
 
     // Create MpiComm binding first since it's used in the executor bindings
     nb::class_<tensorrt_llm::mpi::MpiComm>(m, "MpiComm")
