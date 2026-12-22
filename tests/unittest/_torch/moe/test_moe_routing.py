@@ -1192,6 +1192,119 @@ def test_minimax2_moe_topk_sort(rows, tile, shared):
                               tile,
                               outs,
                               token_order=9 <= rows <= 32)
+    outs_with_map = torch.ops.trtllm.moe_topk_sort(
+        logits,
+        bias,
+        num_experts,
+        top_k,
+        None,
+        None,
+        0,
+        num_experts,
+        scale,
+        tile,
+        int(RoutingMethodType.MiniMax2),
+        return_permuted_idx_to_token_idx=True)
+    _check_minimax2_topk_sort(logits,
+                              bias,
+                              scale,
+                              tile,
+                              outs_with_map[:7],
+                              token_order=9 <= rows <= 32)
+    _check_minimax2_token_map(outs, outs_with_map, same_bytes=9 <= rows <= 32)
+
+
+def _check_minimax2_token_map(outs, outs_with_map, same_bytes):
+    """With `return_permuted_idx_to_token_idx`, moe_topk_sort also returns each permuted row's token (its expanded
+    index // top_k) on every row the routing writes. `same_bytes`: the single-CTA kernel writes the same bytes
+    either way; the multi-CTA routingCustom kernels place an expert's rows with atomics, so their row order may
+    differ from call to call."""
+    assert len(outs) == 7 and len(outs_with_map) == 8
+    t2e_m, t2lim_m, e2p_m, p2e_m, total_m, live_m, weights_m, p2t = outs_with_map
+    if same_bytes:
+        t2e, t2lim, e2p, p2e, total, live, weights = outs
+        n = int(live.item())
+        assert torch.equal(weights_m, weights) and torch.equal(e2p_m, e2p)
+        assert torch.equal(total_m, total) and torch.equal(live_m, live)
+        assert torch.equal(t2e_m[:n], t2e[:n]) and torch.equal(
+            t2lim_m[:n], t2lim[:n])
+        assert torch.equal(p2e_m[e2p.view(-1).long()], p2e[e2p.view(-1).long()])
+    rows = e2p_m.view(-1).long()
+    assert p2t.dtype == torch.int32 and p2t.numel() == p2e_m.numel() + 1
+    top_k = e2p_m.shape[1]
+    assert torch.equal(p2t[rows].long(),
+                       torch.arange(rows.numel(), device=rows.device) // top_k)
+
+
+# Ties in the biased score pick the lower expert index, on the single-CTA kernel (9..32 rows) and on the routingCustom
+# kernels (8 and 33 rows). `pattern`: "all": every expert ties; "spread": 8 experts tie above the rest, the four of
+# lane 5 and the four of lane 6 (expert e sits in lane e % 32), so the four lower ones win across lanes and slots.
+@pytest.mark.skipif(get_sm_version() not in (100, 103),
+                    reason="single-CTA MiniMax2 routing is SM100 / SM103")
+@pytest.mark.parametrize("rows", [8, 9, 16, 32, 33])
+@pytest.mark.parametrize("pattern", ["all", "spread"])
+def test_minimax2_moe_topk_sort_ties_pick_the_lower_expert(rows, pattern):
+    num_experts, top_k, scale, tile = 128, 4, 2.0, 8
+    logits = torch.zeros(rows, num_experts, device="cuda", dtype=torch.float32)
+    bias = torch.zeros(num_experts, device="cuda", dtype=torch.float32)
+    if pattern == "all":
+        expected = [0, 1, 2, 3]
+    else:
+        tied = [101, 70, 102, 37, 69, 6, 38, 5]
+        logits[:, tied] = 1.0
+        bias[tied] = 0.25
+        expected = sorted(tied)[:top_k]
+    outs = torch.ops.trtllm.moe_topk_sort(logits, bias, num_experts, top_k,
+                                          None, None, 0, num_experts, scale,
+                                          tile, int(RoutingMethodType.MiniMax2))
+    t2e, _, e2p, _, _, _, weights = outs
+    experts = t2e.long()[e2p.long() // tile]
+    assert experts.sort(dim=-1).values.tolist() == [expected] * rows
+    # Equal scores: every selected expert takes scale / top_k.
+    assert torch.equal(weights, torch.full_like(weights, scale / top_k))
+
+
+# The single-CTA kernel (9..32 rows) runs routingCustom's MiniMax2 selection operation for operation. Selection and
+# weights are per token, so each token's experts, in top-K order, and its weight bytes must equal those of the same
+# logits routed in chunks of at most 8 rows, which the routingCustom kernels serve. `logits`: "random"; "few_values":
+# three logit and two bias values, so many experts tie; "equal_biased_scores": sigmoid(30) + 0 and sigmoid(0) + 0.5
+# are both 1 in fp32, so experts tie on the biased score but take different weights.
+@pytest.mark.skipif(get_sm_version() not in (100, 103),
+                    reason="single-CTA MiniMax2 routing is SM100 / SM103")
+@pytest.mark.parametrize("rows", [9, 16, 17, 32])
+@pytest.mark.parametrize("tile", [8, 16])
+@pytest.mark.parametrize("logits_kind",
+                         ["random", "few_values", "equal_biased_scores"])
+def test_minimax2_single_cta_routing_matches_routing_custom(
+        rows, tile, logits_kind):
+    num_experts, top_k, scale = 128, 4, 2.0
+    gen = torch.Generator(device="cuda").manual_seed(rows * 131 + tile)
+    if logits_kind == "random":
+        logits = 3.0 * torch.randn(
+            rows, num_experts, device="cuda", generator=gen)
+        bias = 0.5 * torch.randn(num_experts, device="cuda", generator=gen)
+    elif logits_kind == "few_values":
+        logits = torch.randint(-1,
+                               2, (rows, num_experts),
+                               device="cuda",
+                               generator=gen).float()
+        bias = 0.25 * torch.randint(
+            0, 2, (num_experts, ), device="cuda", generator=gen).float()
+    else:
+        bias = 0.5 * (torch.arange(num_experts, device="cuda") % 2).float()
+        tied = torch.rand(rows, num_experts, device="cuda", generator=gen) < 0.1
+        logits = torch.where(tied, torch.where(bias > 0, 0.0, 30.0), -2.0)
+
+    def route(lg):
+        t2e, _, e2p, _, _, _, weights = torch.ops.trtllm.moe_topk_sort(
+            lg, bias, num_experts, top_k, None, None, 0, num_experts, scale,
+            tile, int(RoutingMethodType.MiniMax2))
+        return t2e.long()[e2p.long() // tile], weights.view(torch.int16)
+
+    experts, weights = route(logits)
+    chunks = [route(chunk.contiguous()) for chunk in logits.split(8)]
+    assert torch.equal(experts, torch.cat([e for e, _ in chunks]))
+    assert torch.equal(weights, torch.cat([w for _, w in chunks]))
 
 
 if __name__ == '__main__':
