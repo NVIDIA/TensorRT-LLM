@@ -29,13 +29,11 @@ slurm_setup_runtime_env() {
     containerPipLLMLibPath=$(echo "$containerPipLLMLibPath" | sed 's/[[:space:]]+/_/g')
     local containerLDLibPath="${LD_LIBRARY_PATH:-}"
     containerLDLibPath=$(echo "$containerLDLibPath" | sed 's/[[:space:]]+/_/g')
-    if [[ "$containerLDLibPath" != *"$containerPipLLMLibPath"* ]]; then
-        containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
-        containerLDLibPath="${containerLDLibPath%:}"
+    if [[ ":$containerLDLibPath:" != *":$containerPipLLMLibPath:"* ]]; then
+        containerLDLibPath="$containerPipLLMLibPath${containerLDLibPath:+:$containerLDLibPath}"
     fi
-    if [[ -d "${containerPipLLMLibPath}/ucx" && "$containerLDLibPath" != *"${containerPipLLMLibPath}/ucx"* ]]; then
-        containerLDLibPath="${containerPipLLMLibPath}/ucx:$containerLDLibPath"
-        containerLDLibPath="${containerLDLibPath%:}"
+    if [[ -d "${containerPipLLMLibPath}/ucx" && ":$containerLDLibPath:" != *":${containerPipLLMLibPath}/ucx:"* ]]; then
+        containerLDLibPath="${containerPipLLMLibPath}/ucx${containerLDLibPath:+:$containerLDLibPath}"
     fi
     export LD_LIBRARY_PATH=$containerLDLibPath
 

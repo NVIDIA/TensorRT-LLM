@@ -1924,14 +1924,24 @@ def test_slurm_env_setup_overrides_single_node_ib_ucx(
         assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"
 
 
-def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "initial_ld_suffix",
+    [None, "ucx-extra"],
+    ids=["unset", "prefix-collision"],
+)
+def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
+    tmp_path: Path, initial_ld_suffix: str | None
+) -> None:
     site_dir = tmp_path / "site"
-    ucx_dir = site_dir / "tensorrt_llm" / "libs" / "ucx"
+    libs_dir = site_dir / "tensorrt_llm" / "libs"
+    ucx_dir = libs_dir / "ucx"
     ucx_dir.mkdir(parents=True)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
     env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    if initial_ld_suffix is not None:
+        env["LD_LIBRARY_PATH"] = str(libs_dir / initial_ld_suffix)
     env["PATH"] = os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath)))
     env["UCX_TLS"] = "tcp"
     env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
@@ -1953,6 +1963,10 @@ def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(tmp_path:
     assert proc.returncode == 0, proc.stderr
     values = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
     parts = values["LD_LIBRARY_PATH"].split(":")
+    assert "" not in parts
     assert parts.count(str(ucx_dir)) == 1
-    assert parts.count(str(site_dir / "tensorrt_llm" / "libs")) == 1
+    assert parts.count(str(libs_dir)) == 1
+    assert parts[0] == str(ucx_dir)
+    if initial_ld_suffix is not None:
+        assert str(libs_dir / initial_ld_suffix) in parts
     assert values["UCX_TLS"] == ""
