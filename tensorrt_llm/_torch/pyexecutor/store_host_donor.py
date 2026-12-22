@@ -89,6 +89,8 @@ import atexit
 import contextlib
 import ctypes
 import errno
+import functools
+import hashlib
 import json
 import math
 import os
@@ -98,6 +100,7 @@ import socket
 import stat
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -1159,6 +1162,21 @@ def _default_store_factory() -> Any:
     return MooncakeDistributedStore()
 
 
+def _store_type(factory: Callable[[], Any]) -> Optional[type]:
+    """The store class ``factory`` makes, or None for the installed binding's.
+
+    A class or a ``functools.partial`` of one names its class. Any other
+    callable (a function or a lambda) names none, so one store is made to read
+    its type; that store is not set up.
+    """
+    if factory is _default_store_factory:
+        return None
+    target = factory.func if isinstance(factory, functools.partial) else factory
+    if isinstance(target, type):
+        return target
+    return type(factory())
+
+
 def _parse(value: Any) -> int:
     from .connectors.mooncake_store.config import parse_size
 
@@ -1261,13 +1279,18 @@ class StoreHostDonor:
         self._stop = threading.Event()
         #: Why EGM lending stopped for good, or None.
         self._egm_stop: Optional[str] = None
+        #: This rank's offer for the name its node's ranks share an
+        #: uncharged stop under (see `set_egm_scope`).
+        self.egm_scope_token = uuid.uuid4().hex
+        #: The name this server's ranks on the node agreed on, or None.
+        self._egm_scope: Optional[str] = None
         #: GPU memory this rank lends next to the host shares, or None.
         self.hbm_lend = hbm_lend
         if self.egm:
             # The latch sets MOONCAKE_STORE_BACKEND, which mooncake.store
             # reads when the wheel check first imports it.
             env = latch_egm_environment()
-            egm_wheel_check(None if store_factory is _default_store_factory else store_factory)
+            egm_wheel_check(_store_type(store_factory))
             record = {
                 "rank": rank,
                 "local_rank": local_rank,
@@ -1720,6 +1743,7 @@ class StoreHostDonor:
             # Accounting that reads the job cgroup would miss this memory:
             # stop lending rather than lend into it twice.
             self._egm_stop = "egm_uncharged"
+            self._mark_uncharged()
             logger.error(
                 f"{EGM_TAG}_UNCHARGED "
                 + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
@@ -2175,10 +2199,60 @@ class StoreHostDonor:
             )
             return False
         with self._node_serialized():
+            if self._uncharged_marked():
+                # Another rank of this job found a segment its cgroup missed,
+                # so the cgroup room this pass would read is too high.
+                self.stop_lending("egm_uncharged")
+                logger.warning(
+                    f"{EGM_TAG}: a segment on this node left the job cgroup uncharged; the "
+                    f"{reg.phase} share on NUMA node {reg.share.numa_node} is not lent"
+                )
+                return False
             # An AUTO share is clamped per node in the lend (`_egm_room`), so a
             # socket without room passes the rest to the others.
             self._lend_egm_locked(reg.phase, reg.share.numa_node, reg.bytes, auto=fit)
         return self._egm_stop is None
+
+    def set_egm_scope(self, scope: str) -> None:
+        """Name the marker an uncharged stop leaves for this server's ranks on the node.
+
+        Every rank of the server on the node passes the same ``scope``, agreed
+        at startup, so a stop that one finds during a late pass reaches the
+        others whether or not their pass runs at the same time.
+        """
+        self._egm_scope = scope
+
+    def _uncharged_marker(self) -> Optional[str]:
+        """The marker file beside the node lock, or None without a lock or a scope."""
+        lock_path = self._node_lock_path
+        if lock_path == "":
+            lock_path, _ = node_lock_path()
+        if not lock_path or not self._egm_scope:
+            return None
+        digest = hashlib.sha256(self._egm_scope.encode()).hexdigest()[:32]
+        return os.path.join(os.path.dirname(lock_path), f"egm-uncharged-{digest}")
+
+    def _mark_uncharged(self) -> None:
+        """Tell this server's other ranks on the node to stop lending. Call with
+        the node lock held."""
+        marker = self._uncharged_marker()
+        if marker is None:
+            return
+        try:
+            # Created anew, never opened if present: the directory is shared
+            # with other accounts, and any file there already stops the peers.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK
+            os.close(os.open(marker, flags, 0o644))
+        except FileExistsError:
+            pass
+        except OSError as error:
+            logger.error(f"{EGM_TAG}: cannot write {marker}, so peers keep lending: {error}")
+
+    def _uncharged_marked(self) -> bool:
+        """Whether a rank of this server on the node left the marker. Call with
+        the node lock held."""
+        marker = self._uncharged_marker()
+        return marker is not None and os.path.lexists(marker)
 
     def _lend_egm_locked(
         self, phase: str, home: int, planned: int, auto: bool = False
@@ -2315,7 +2389,8 @@ class StoreHostDonor:
         held for over ``STARTUP_TIMEOUT_S`` seconds (time queued behind other
         owners does not count). The donor then stays open, since the
         registration can still finish, as after a startup timeout, and a
-        second call raises while it runs.
+        second call raises while it runs. Over EGM the late pass runs once,
+        so a call after it ran raises RuntimeError too.
         """
         self.wait_startup()
         box: Dict[str, BaseException] = {}
@@ -2339,7 +2414,7 @@ class StoreHostDonor:
                 raise RuntimeError(f"{LOG_TAG}: a late registration is still running")
             if self.egm and self._late_thread is not None:
                 # The EGM late pass is launched once; its thread is never replaced.
-                return
+                raise RuntimeError(f"{LOG_TAG}: the EGM late registration already ran")
             self._late_thread = thread
         try:
             thread.start()
@@ -2498,7 +2573,7 @@ def active_donor() -> Optional[StoreHostDonor]:
 
 def egm_lending_stopped() -> bool:
     """Whether the active donor stopped lending EGM for good, so it adopts nothing."""
-    donor = _ACTIVE
+    donor = active_donor()
     return donor is not None and donor.egm_stop is not None
 
 
@@ -2718,7 +2793,7 @@ def _build_donor(
             latch_egm_environment()
         # Refused here, before the model loads, rather than after warmup.
         hbm_lend_binding_check(
-            None if factory is _default_store_factory else factory,
+            _store_type(factory),
             EGM_PROTOCOL if egm else config.protocol,
         )
         if not egm:

@@ -1799,27 +1799,49 @@ def test_fleet_vote_and_late_phase():
     # lending here too, before the late shares; a peer elsewhere does not.
     import platform
 
+    # The node's first rank names the marker scope on every rank there.
     stopped = []
     for host, expect in ((platform.node(), ["egm_uncharged"]), ("other-host", [])):
         calls.clear()
         stopped.clear()
+        scopes = []
         donor = SimpleNamespace(
             wait_startup=lambda: calls.append("wait"),
             register_late=lambda: calls.append("late"),
             late_delay_seconds=0.0,
             egm=True,
             egm_stop=None,
+            egm_scope_token="mine",
+            set_egm_scope=scopes.append,
             stop_lending=stopped.append,
         )
         votes = ScriptedDist(
             [
                 [None, None],
-                [None, (host, "egm_uncharged")],
+                [None, (host, "egm_uncharged", "peer")],
                 [None, None],
             ]
         )
         creator._register_store_host_donor_late(executor, donor, votes)
         assert stopped == expect and calls == ["wait", "late"] and votes.answers == []
+        assert scopes == ["mine"]
+
+    # A follower adopts the token of an earlier rank on its node, not its own.
+    scopes = []
+    follower = SimpleNamespace(
+        egm=True,
+        egm_stop=None,
+        egm_scope_token="mine",
+        set_egm_scope=scopes.append,
+        stop_lending=stopped.append,
+    )
+
+    class FollowerDist:
+        def allgather(self, obj):
+            return [("other-host", None, "far"), (platform.node(), None, "first"), obj]
+
+    creator._share_egm_stop(follower, FollowerDist())
+    assert scopes == ["first"]
 
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)

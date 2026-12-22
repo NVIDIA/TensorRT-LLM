@@ -863,19 +863,16 @@ def test_validate_node_budget_returns_the_figure_it_measured():
     assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) is None
 
 
-class _MinLocalComm:
-    """A local communicator whose MIN allreduce folds in the other ranks' readings."""
+class _NodeComm:
+    """A local communicator whose allgather adds the other ranks' (reading, segment) pairs."""
 
-    def __init__(self, peer_readings):
-        self.peer_readings = peer_readings
+    def __init__(self, peers):
+        self.peers = peers
         self.calls = 0
 
-    def allreduce(self, value, op):
-        from mpi4py import MPI
-
-        assert op is MPI.MIN
+    def allgather(self, value):
         self.calls += 1
-        return min([value, *self.peer_readings])
+        return [value, *self.peers]
 
 
 @pytest.mark.parametrize(
@@ -886,7 +883,7 @@ class _MinLocalComm:
         # This rank read late: it still agrees with the rest.
         (200, [300], 200),
         # A rank that could not read makes every rank skip the check.
-        (300, [-1], None),
+        (300, [None], None),
         (None, [300], None),
     ],
     ids=["peer_lower", "own_lower", "peer_unknown", "own_unknown"],
@@ -895,10 +892,10 @@ def test_node_budget_decides_from_one_figure_per_node(monkeypatch, own, peers, e
     """Every rank on a node decides from the same reading, taken before any mounts."""
     import tensorrt_llm._utils as utils_module
 
-    comm = _MinLocalComm(peers)
+    comm = _NodeComm([(peer, 0) for peer in peers])
     monkeypatch.setattr(utils_module, "local_mpi_comm", lambda: comm)
     monkeypatch.setattr(validation_module, "_available_host_memory", lambda: own)
-    assert validation_module._node_available_memory(2) == expected
+    assert validation_module._node_reading(2, 0) == (expected, 0)
     assert comm.calls == 1
 
 
@@ -906,18 +903,18 @@ def test_a_rank_whose_memory_read_fails_still_joins_the_node_exchange(monkeypatc
     """A failed read counts as unknown, so the peers in the allreduce are not stranded."""
     import tensorrt_llm._utils as utils_module
 
-    comm = _MinLocalComm([300])
+    comm = _NodeComm([(300, 0)])
     monkeypatch.setattr(utils_module, "local_mpi_comm", lambda: comm)
 
     def unreadable():
         raise MemoryError("no room to read")
 
     monkeypatch.setattr(validation_module, "_available_host_memory", unreadable)
-    assert validation_module._node_available_memory(2) is None
+    assert validation_module._node_reading(2, 0) == (None, 0)
     assert comm.calls == 1
     # A rank alone has no peers to strand, so its error stands.
     with pytest.raises(MemoryError):
-        validation_module._node_available_memory(1)
+        validation_module._node_reading(1, 0)
 
     # An interruption still joins the exchange, then propagates.
     def interrupted():
@@ -925,7 +922,7 @@ def test_a_rank_whose_memory_read_fails_still_joins_the_node_exchange(monkeypatc
 
     monkeypatch.setattr(validation_module, "_available_host_memory", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        validation_module._node_available_memory(2)
+        validation_module._node_reading(2, 0)
     assert comm.calls == 2
 
 
@@ -933,7 +930,9 @@ def test_a_rank_that_claims_nothing_still_joins_the_node_exchange(monkeypatch):
     """A peer on the node that claims memory waits in the read, so this rank joins it too."""
     joined = []
     monkeypatch.setattr(
-        validation_module, "_node_available_memory", lambda ranks: joined.append(ranks) or 1 << 40
+        validation_module,
+        "_node_reading",
+        lambda ranks, segment: joined.append(ranks) or (1 << 40, segment),
     )
     config = SimpleNamespace(
         global_segment_size=0,
@@ -953,7 +952,7 @@ def test_node_budget_on_a_single_rank_does_not_exchange(monkeypatch):
 
     monkeypatch.setattr(utils_module, "local_mpi_comm", no_comm)
     monkeypatch.setattr(validation_module, "_available_host_memory", lambda: 123)
-    assert validation_module._node_available_memory(1) == 123
+    assert validation_module._node_reading(1, 5) == (123, 5)
 
 
 def test_node_budget_uses_the_agreed_figure(monkeypatch):
@@ -967,14 +966,42 @@ def test_node_budget_uses_the_agreed_figure(monkeypatch):
     )
     monkeypatch.setattr(
         validation_module,
-        "_node_available_memory",
-        lambda ranks: gib + NODE_BUDGET_RESERVE_BYTES,
+        "_node_reading",
+        lambda ranks, segment: (gib + NODE_BUDGET_RESERVE_BYTES, ranks * segment),
     )
     monkeypatch.setattr(
         validation_module, "_available_host_memory", lambda: 8 * gib + NODE_BUDGET_RESERVE_BYTES
     )
     with pytest.raises(ValueError):
         validate_node_budget(config, ranks_on_node=2)
+
+
+def test_node_budget_claims_the_segments_the_ranks_really_lend(monkeypatch):
+    """A rank that lends nothing and a peer that lends reach one verdict on the real total."""
+    import tensorrt_llm._utils as utils_module
+
+    gib = 1024**3
+    available = 3 * gib + NODE_BUDGET_RESERVE_BYTES
+    monkeypatch.setattr(validation_module, "_available_host_memory", lambda: available)
+
+    def budget(own, peer):
+        comm = _NodeComm([(available, peer * gib)])
+        monkeypatch.setattr(utils_module, "local_mpi_comm", lambda: comm)
+        config = SimpleNamespace(
+            global_segment_size=own * gib,
+            stage_through_host=False,
+            role=SimpleNamespace(loads=True, saves=True),
+            staging_buffer_bytes=0,
+        )
+        return validate_node_budget(config, ranks_on_node=2)
+
+    # 0 + 2 GiB fits in 3 GiB on both ranks, which ranks x own size would get wrong.
+    assert budget(0, 2) == available
+    assert budget(2, 0) == available
+    # 0 + 4 GiB does not, and both ranks name the same total.
+    for own, peer in ((0, 4), (4, 0)):
+        with pytest.raises(ValueError, match="would lend 4.0 GiB"):
+            budget(own, peer)
 
 
 def test_client_config_renders_the_async_and_staging_settings(tmp_path):

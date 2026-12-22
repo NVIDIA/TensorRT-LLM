@@ -1225,8 +1225,11 @@ fit in one piece is lent as smaller segments, also on the node's other NUMA node
 fails ends that share's late lending for the run: the share stays short and is not retried. A
 segment the job's memory cgroup does not account for, or a segment set up without a node reading or
 while its binding cgroup appeared or changed, stops further lending on that rank. The server keeps the
-capacity it already lent. An uncharged segment also stops the node's other ranks, which pick it up
-after startup.
+capacity it already lent. An uncharged segment also stops the server's other ranks on the node. The
+ranks share a stop found at startup after startup. A stop found later leaves a marker file beside
+the node lock, under a name that the server's ranks on the node agree on at startup. Each rank checks
+the marker under the node lock before it lends a late share, so the stop also reaches a late pass
+that runs at the same time or after a delay.
 
 `store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
 binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned

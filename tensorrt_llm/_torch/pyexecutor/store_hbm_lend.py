@@ -146,6 +146,14 @@ def hbm_lend_binding_check(store_type: Any = None, protocol: str = "rdma") -> No
             "MooncakeDistributedStore.mount_segment takes caller memory (buffer_ptr); "
             "the installed one does not. Set it to 0 or upgrade Mooncake."
         )
+    doc = getattr(getattr(store_type, "unmount_segment", None), "__doc__", None) or ""
+    if "segment_ids" not in doc or "grace_period_seconds" not in doc:
+        raise ValueError(
+            "store_host_donor.hbm_lend_size_per_gpu needs a Mooncake binding whose "
+            "MooncakeDistributedStore.unmount_segment takes segment_ids and "
+            "grace_period_seconds; the installed one does not. Set it to 0 or upgrade "
+            "Mooncake."
+        )
     if installed and protocol == "nvlink":
         import mooncake
 
@@ -302,6 +310,15 @@ class StoreHbmLend:
                 f"{LOG_TAG}: mount_segment succeeded without segment ids; GPU memory "
                 "retained until process exit"
             )
+        if ret != 0 and not self.segment_ids:
+            # Mooncake drops the ids of a failed mount even when it could not
+            # unmount the chunks it had mounted, so the store may still point
+            # at the buffer: keep it.
+            self._mount_unknown = True
+            raise RuntimeError(
+                f"{LOG_TAG}: mount_segment failed with status {ret} without naming its "
+                "segments; GPU memory retained until process exit"
+            )
         if ret != 0:
             if self.close():
                 raise RuntimeError(f"{LOG_TAG}: mount_segment failed with status {ret}")
@@ -363,7 +380,9 @@ class StoreHbmLend:
         # retry must not name the ones already gone.
         for segment_id in list(self.segment_ids):
             try:
-                status = self.store.unmount_segment([segment_id], 0)
+                # No grace period: the master drops the segment and its
+                # replicas before it returns, so no new read can find them.
+                status = self.store.unmount_segment([segment_id], grace_period_seconds=0)
             except Exception as error:  # noqa: BLE001 - reported, memory retained
                 status = f"{type(error).__name__}: {error}"
             if not _unmounted(status):

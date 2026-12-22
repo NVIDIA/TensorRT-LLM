@@ -161,7 +161,7 @@ def make_donor(shares, node, driver=None, *, egm=True, local_rank=0, local_size=
         bind_thread=lambda numa: None,
         meminfo=node.numa,
         job_memory=node.job_memory,
-        node_lock=None,
+        node_lock=kwargs.pop("node_lock", None),
         egm=egm,
         **kwargs,
     )
@@ -313,7 +313,9 @@ def test_a_failed_late_setup_ends_the_share_within_its_plan(logs):
     driver = Driver(node, {0: 3 * GIB, 1: 300 * GIB})
     donor = make_donor([shd.DonorShare(0, 0, 8 * GIB)], node, driver)
     donor.register_late()
-    donor.register_late()  # the late pass runs once: the share is not lent again
+    # The late pass runs once: a second call says so instead of lending again.
+    with pytest.raises(RuntimeError, match="already ran"):
+        donor.register_late()
     late_thread = donor._late_thread
     donor.schedule_late()  # nor schedules another pass that close() could miss
     assert donor._late_thread is late_thread
@@ -366,6 +368,33 @@ def test_uncharged_segment_stops_lending(logs):
     donor.register_late()
     assert len(driver.calls) == setups
     assert any("lending stopped (egm_uncharged)" in line for line in logs)
+
+
+def test_an_uncharged_segment_stops_the_late_shares_of_the_servers_other_ranks(logs, tmp_path):
+    # The ranks of one server share the node lock and the scope they agreed
+    # on; one finds its segment uncharged, so the other's late pass, whenever
+    # it runs, lends nothing.
+    lock = str(tmp_path / "node.lock")
+    node = Node()
+    uncharged = Driver(node, {0: 10**15}, charge=0.25)
+    first = make_donor([], node, uncharged, node_lock=lock)
+    first.set_egm_scope("server")
+    first._lend_egm_locked("late", 0, 8 * GIB)
+    assert first._egm_stop == "egm_uncharged"
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    peer = make_donor([shd.DonorShare(0, 0, 4 * GIB)], node, driver, local_rank=1, node_lock=lock)
+    peer.set_egm_scope("server")
+    peer.start_startup()
+    peer.wait_startup()
+    peer.register_late()
+    assert driver.calls == [] and peer._egm_stop == "egm_uncharged"
+    # Another server on the node has its own scope, so it still lends.
+    other = make_donor([shd.DonorShare(0, 0, 4 * GIB)], node, local_rank=2, node_lock=lock)
+    other.set_egm_scope("another server")
+    other.start_startup()
+    other.wait_startup()
+    other.register_late()
+    assert other._egm_stop is None
 
 
 def test_client_cap_stops_late_lends(monkeypatch):

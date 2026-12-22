@@ -59,8 +59,9 @@ class LendStore:
         )
         return {"ret": self.mount_ret, "segment_ids": ids}
 
-    def unmount_segment(self, ids, grace):
-        self.calls.append(("unmount_segment", list(ids), grace))
+    def unmount_segment(self, segment_ids, grace_period_seconds=0):
+        """unmount_segment(self: Store, segment_ids: list[str], grace_period_seconds: int = 0) -> int"""
+        self.calls.append(("unmount_segment", list(segment_ids), grace_period_seconds))
         return self.unmount_status
 
     def close(self):
@@ -178,6 +179,24 @@ def test_a_binding_that_cannot_mount_caller_memory_is_refused_at_start(monkeypat
         lend_mod.hbm_lend_binding_check(Old)
     lend_mod.hbm_lend_binding_check(LendStore)
 
+    class NoGrace(LendStore):
+        def unmount_segment(self, segment_ids):
+            """unmount_segment(self: Store, segment_ids: list[str]) -> int"""
+
+    with pytest.raises(ValueError, match="grace_period_seconds"):
+        lend_mod.hbm_lend_binding_check(NoGrace)
+
+
+def test_a_store_factory_is_checked_by_the_class_it_makes():
+    # A class or a partial of one names its class; a function or lambda
+    # makes one store, which is not set up, to show its type.
+    assert shd._store_type(shd._default_store_factory) is None
+    assert shd._store_type(LendStore) is LendStore
+    assert shd._store_type(functools.partial(LendStore, journal=[])) is LendStore
+    journal = []
+    assert shd._store_type(lambda: LendStore(journal=journal)) is LendStore
+    assert journal == []
+
 
 def test_a_lend_that_leaves_the_device_below_its_reserve_is_given_back():
     journal = []
@@ -238,10 +257,13 @@ def test_failures_take_nothing_or_release_what_they_took():
     assert journal == []
     store = functools.partial(LendStore, mount_ret=-600, journal=journal)
     lend = make_lend(journal, store=store)
-    with pytest.raises(RuntimeError, match="status -600"):
+    # A failed mount that names no segments may still have some mounted, so
+    # nothing is freed or closed.
+    with pytest.raises(RuntimeError, match="status -600 without naming its segments"):
         lend.mount("10.0.0.2")
-    assert journal[-2:] == [("free", POINTER), ("close",)]
-    assert lend.store is None and lend.buffer is None
+    assert ("free", POINTER) not in journal and ("close",) not in journal
+    assert lend.store is not None and lend.buffer is not None
+    assert lend.close() is False
 
     # A failed setup closes its client and allocates nothing.
     journal.clear()
@@ -273,7 +295,9 @@ def test_failures_take_nothing_or_release_what_they_took():
     lend.mount("10.0.0.2")
     failing = lend.store
     real = failing.unmount_segment
-    failing.unmount_segment = lambda ids, grace: -1 if ids == ["b"] else real(ids, grace)
+    failing.unmount_segment = lambda ids, grace_period_seconds: (
+        -1 if ids == ["b"] else real(ids, grace_period_seconds)
+    )
     assert not lend.close() and lend.segment_ids == ["b"]
     failing.unmount_segment = real
     assert lend.close()
