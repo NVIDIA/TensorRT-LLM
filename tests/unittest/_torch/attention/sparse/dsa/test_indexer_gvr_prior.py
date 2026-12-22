@@ -413,15 +413,20 @@ def test_dsa_predict_fuses_gvr_remap_and_guards_unsafe_paths(case: str) -> None:
             backend._remap_topk_to_global.assert_not_called()
             assert out is fused_out
         else:
-            backend._remap_topk_to_global.assert_called_once()
+            backend._remap_topk_to_global.assert_called_once_with(fused_out, metadata, True)
+            assert backend._remap_topk_to_global.call_args.args[0] is fused_out
             assert out is remapped_out
     elif case == "offload":
         assert seen_remap == [None]
-        backend._sparse_offload_arena_indices.assert_called_once()
+        backend._sparse_offload_arena_indices.assert_called_once_with(fused_out, metadata, fwd_args)
+        assert backend._sparse_offload_arena_indices.call_args.args[0] is fused_out
         assert out is offload_out
     else:
         assert seen_remap == [None]
-        backend._remap_topk_to_global.assert_called_once()
+        backend._remap_topk_to_global.assert_called_once_with(fused_out, metadata, is_gen)
+        assert backend._remap_topk_to_global.call_args.args[0] is fused_out
+        if case == "shared_topk":
+            assert torch.equal(metadata.shared_topk_indices, fused_out)
         assert out is remapped_out
 
     # Verify warmup_selfsampling_topk also warms fused remap when safe.

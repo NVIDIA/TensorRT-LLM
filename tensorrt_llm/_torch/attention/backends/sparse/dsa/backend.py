@@ -194,7 +194,7 @@ class DSATrtllmAttention(TrtllmAttention):
                 and metadata.kv_cache_manager is not None
                 and metadata.num_generations > 0
                 and phase_end > phase_start
-                and not self.sparse_params.enable_kv_cache_offload
+                and not getattr(self.sparse_params, "enable_kv_cache_offload", False)
                 and not metadata.has_mixed_precision_high_rows
                 and not metadata.is_ragged_verify
                 and not metadata.skip_indexer_for_gen_reqs
@@ -211,8 +211,12 @@ class DSATrtllmAttention(TrtllmAttention):
                 tokens_per_block = metadata._cached_tokens_per_block
                 req_idx_gen = metadata._cached_req_idx_gen
                 block_table_gen = metadata._cached_block_table_gen
+                get_page_index_params = getattr(
+                    metadata.kv_cache_manager, "get_primary_pool_page_index_params", None
+                )
                 if (
                     tokens_per_block > 0
+                    and callable(get_page_index_params)
                     and req_idx_gen is not None
                     and block_table_gen is not None
                     and req_idx_gen.dim() == 1
@@ -223,11 +227,7 @@ class DSATrtllmAttention(TrtllmAttention):
                     and block_table_gen.dtype == torch.int32
                     and block_table_gen.is_contiguous()
                 ):
-                    page_index_scale, layer_offset = (
-                        metadata.kv_cache_manager.get_primary_pool_page_index_params(
-                            local_layer_idx_pre
-                        )
-                    )
+                    page_index_scale, layer_offset = get_page_index_params(local_layer_idx_pre)
                     fused_remap = {
                         "req_id": req_idx_gen,
                         "block_table": block_table_gen,
