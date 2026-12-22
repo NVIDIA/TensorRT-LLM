@@ -574,3 +574,25 @@ def test_long_suffix_plans_agree_and_keep_selector_boundaries(
     assert plans == original
     lanes[3].num_contexts = 0
     assert exchange()[1] == [None] * 10
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "raw_role,expected",
+    [
+        ("context", "context"),
+        ("CONTEXT", "context"),
+        ("ctx0", "context"),
+        ("generation", "generation"),
+        ("GENERATION", "generation"),
+        ("gen0", "generation"),
+        ("coordinator", None),
+        (None, None),
+    ],
+)
+def test_disagg_role_normalizes_aliases(monkeypatch, raw_role, expected) -> None:
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "")
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    if raw_role is not None:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_role)
+    assert share.disagg_role() == expected

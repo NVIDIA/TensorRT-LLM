@@ -19,6 +19,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_deco
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_remote_tail import (  # noqa: E501
     csa2_context_decoder_skipping,
+    csa2_disagg_role,
     csa2_enter_context_only,
     csa2_remote_tail_floors,
     csa2_remote_tail_mode,
@@ -110,6 +111,32 @@ def test_attention_dp_needs_an_explicit_role(monkeypatch):
     assert csa2_replay_policy(_cfg(), _mc(), captures=False) == (None, 0)
     with pytest.raises(ValueError, match="requires supported decoder bounded replay"):
         csa2_remote_tail_policy(_mc(), None)
+
+
+@pytest.mark.parametrize(
+    "raw_role,expected_role",
+    [
+        ("CONTEXT", "context"),
+        ("ctx0", "context"),
+        ("GENERATION", "generation"),
+        ("gen0", "generation"),
+        ("coordinator", None),
+        (None, None),
+    ],
+)
+def test_attention_dp_normalizes_role_aliases(monkeypatch, raw_role, expected_role):
+    if raw_role is not None:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_role)
+    assert csa2_disagg_role() == expected_role
+    assert csa2_context_decoder_skipping(True) is (expected_role == "context")
+    if expected_role == "generation":
+        assert csa2_replay_policy(_cfg(), _mc(), captures=True) == (20, 140)
+        assert csa2_remote_tail_policy(_mc(), 20) == (True, False)
+    elif expected_role == "context":
+        assert csa2_replay_policy(_cfg(), _mc(), captures=False) == (20, 140)
+        assert csa2_remote_tail_policy(_mc(), 20) == (True, True)
+    else:
+        assert csa2_replay_policy(_cfg(), _mc(), captures=True) == (None, 0)
 
 
 def test_without_attention_dp_the_role_is_free():

@@ -3383,3 +3383,54 @@ def test_pp_lookahead_side_stream_onboard_and_adoption():
         with pytest.raises(RuntimeError, match="boom"):
             mgr.prepare_context_cache(SimpleNamespace(py_request_id=9))
     assert 9 not in mgr._pp_request_streams
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "raw_role,expected_context_role,expected_prefix",
+    [
+        (None, False, True),
+        ("", False, True),
+        ("context", True, True),
+        ("CONTEXT", True, True),
+        ("ctx0", True, True),
+        ("generation", False, False),
+        ("GENERATION", False, False),
+        ("gen0", False, False),
+        ("coordinator", False, False),
+    ],
+)
+def test_pp_runtime_normalizes_disagg_role(
+    monkeypatch, raw_role, expected_context_role, expected_prefix
+):
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.runtime import (
+        K31ConversationPrefixADPRouter,
+        K31DeltaRequestBroadcaster,
+    )
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "")
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    if raw_role is not None:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_role)
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+    assert pp_runtime._PP_RUNTIME_CFG["context_role"] is expected_context_role
+
+    prefix_router = K31ConversationPrefixADPRouter.__new__(K31ConversationPrefixADPRouter)
+    prefix_router.reads_prompt_tokens = True
+    adp_exec = SimpleNamespace(
+        enable_attention_dp=True,
+        _disable_mpi=False,
+        adp_router=prefix_router,
+    )
+    dist = SimpleNamespace(
+        pp_size=2,
+        has_pp=True,
+        mapping=SimpleNamespace(enable_attention_dp=True),
+    )
+    tok = pp_runtime._CURRENT_PY_EXECUTOR.set(adp_exec)
+    try:
+        relay, prefix, _, _ = K31DeltaRequestBroadcaster._pp_prompt_policy(dist)
+    finally:
+        pp_runtime._CURRENT_PY_EXECUTOR.reset(tok)
+    assert prefix is expected_prefix
+    assert relay is expected_prefix
