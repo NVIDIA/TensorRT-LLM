@@ -388,7 +388,7 @@ protected:
         mManager->allocatePools(useUvm);
     }
 
-    void setUpCacheTransceiver()
+    void setUpCacheTransceiver(std::optional<std::chrono::milliseconds> senderResponseWaitTimeout = std::nullopt)
     {
         int maxNumTokens = 1024;
         mCacheTransBufferManager = std::make_unique<CacheTransBufferManager>(mManager.get(), maxNumTokens);
@@ -398,7 +398,8 @@ protected:
         {
             mSender = std::make_unique<CacheSender>(mConnectionManager.get(), mlocalRank,
                 CacheTransferLayer(
-                    *mCacheState, createCacheFormatter(mManager.get(), bufferManagers, /*isMLA=*/false)));
+                    *mCacheState, createCacheFormatter(mManager.get(), bufferManagers, /*isMLA=*/false)),
+                "", senderResponseWaitTimeout);
         }
         else
         {
@@ -603,6 +604,44 @@ TEST_F(SymmetricalCacheTest, ArbitraryTransferTest)
         EXPECT_THROW(missFuture.get(), tensorrt_llm::common::TllmException);
     }
     // The sender must not tear down while the receiver's transfers are in flight.
+    tensorrt_llm::mpi::MpiComm::world().barrier();
+}
+
+TEST_F(SymmetricalCacheTest, BoundedResponseWaitDoesNotWedgeSubsequentTransfer)
+{
+    auto worldSize = setUpCommunicator();
+    if (worldSize != 2)
+    {
+        GTEST_SKIP() << "mpirun 2 processes is required to run this test.";
+    }
+    setUpCacheManager();
+    setUpCacheTransceiver(std::chrono::milliseconds(100));
+
+    auto constexpr beamIdx{0};
+    auto constexpr beamWidth{1};
+
+    // Request 0: receiver asks for a request whose sendAsync() is never called on the sender.
+    // The sender must bound its wait, reject the peer with ready=false, and remain responsive.
+    auto orphanRequest = makeLlmRequest(10);
+    if (!isSender)
+    {
+        std::shared_ptr<LlmRequest> sharedOrphan = std::move(orphanRequest);
+        mManager->addSequenceBatch(
+            {{{sharedOrphan->mRequestId, sharedOrphan->getNumTokens(beamIdx), beamWidth}}}, {std::ref(*sharedOrphan)});
+        auto future = mRequester->receiveAsync(sharedOrphan);
+        EXPECT_THROW(future.get(), tensorrt_llm::common::TllmException);
+        mManager->removeSequence(sharedOrphan->mRequestId, sharedOrphan);
+    }
+
+    // Request 1: subsequent valid transfer must succeed without deadlocking the response thread.
+    std::shared_ptr<LlmRequest> validRequest = makeLlmRequest(20);
+    addRequestAndTransportCache(validRequest);
+    for (auto& future : mFutures)
+    {
+        future.get();
+    }
+    mFutures.clear();
+
     tensorrt_llm::mpi::MpiComm::world().barrier();
 }
 

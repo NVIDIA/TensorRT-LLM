@@ -16,6 +16,7 @@
  */
 
 #pragma once
+#include <chrono>
 #include <fstream>
 #include <future>
 #include <map>
@@ -284,7 +285,7 @@ public:
     /// @param selfIndex The sequential index of the current executor process.
     /// @param cacheLayer The cache layer bundling all cache states and formatters.
     CacheSender(executor::kv_cache::ConnectionManager* manager, SizeType32 selfIndex, CacheTransferLayer cacheLayer,
-        std::string instanceId = "");
+        std::string instanceId = "", std::optional<std::chrono::milliseconds> responseWaitTimeout = std::nullopt);
 
     CacheSender() = default;
 
