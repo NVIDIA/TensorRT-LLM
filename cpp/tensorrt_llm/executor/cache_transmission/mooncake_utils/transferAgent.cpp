@@ -47,74 +47,97 @@ MooncakeTransferStatus::MooncakeTransferStatus(transfer_engine_t engine, uint64_
     TLLM_CHECK(mEngine);
 }
 
+MooncakeTransferStatus::~MooncakeTransferStatus()
+{
+    std::lock_guard<std::mutex> lock(mStatusMutex);
+    if (!mBatchFreed)
+    {
+        freeBatchLocked();
+        TLLM_LOG_DEBUG("Batch ID %llu freed in ~MooncakeTransferStatus()", static_cast<unsigned long long>(mBatchId));
+    }
+}
+
+void MooncakeTransferStatus::freeBatchLocked() const noexcept
+{
+    if (!mBatchFreed)
+    {
+        freeBatchID(mEngine, mBatchId);
+        mBatchFreed = true;
+    }
+}
+
 TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
 {
     auto startTime = std::chrono::steady_clock::now();
+    bool loggedFailure = false;
 
     while (true)
     {
-        if (mBatchFreed)
         {
-            return TransferState::kSUCCESS;
-        }
-
-        bool has_failed = false;
-        bool all_completed = true;
-
-        for (size_t index = 0; index < mRequestCount; ++index)
-        {
-            transfer_status_t status;
-            int rc = getTransferStatus(mEngine, mBatchId, index, &status);
-            if (rc || status.status == STATUS_FAILED)
+            std::lock_guard<std::mutex> lock(mStatusMutex);
+            if (mBatchFreed)
             {
-                has_failed = true;
-                if (rc)
+                return mTerminalState;
+            }
+
+            bool has_failed = false;
+            bool has_pending = false;
+
+            for (size_t index = 0; index < mRequestCount; ++index)
+            {
+                transfer_status_t status;
+                int rc = getTransferStatus(mEngine, mBatchId, index, &status);
+                if (rc != 0)
                 {
-                    TLLM_LOG_ERROR(
-                        "Failed to get transfer status for batch %lu, task %zu: error code %d", mBatchId, index, rc);
+                    has_failed = true;
+                    if (!loggedFailure)
+                    {
+                        TLLM_LOG_ERROR("Failed to get transfer status for batch %llu, task %zu: error code %d",
+                            static_cast<unsigned long long>(mBatchId), index, rc);
+                    }
                 }
-                else
+                else if (status.status == STATUS_PENDING || status.status == STATUS_WAITING)
                 {
-                    TLLM_LOG_ERROR(
-                        "Transfer failed for batch %lu, task %zu: status %d", mBatchId, index, status.status);
+                    has_pending = true;
+                }
+                else if (status.status != STATUS_COMPLETED)
+                {
+                    has_failed = true;
+                    if (!loggedFailure)
+                    {
+                        TLLM_LOG_ERROR("Transfer failed for batch %llu, task %zu: status %d",
+                            static_cast<unsigned long long>(mBatchId), index, status.status);
+                    }
                 }
             }
-            else if (status.status != STATUS_COMPLETED)
+
+            if (has_failed)
             {
-                all_completed = false;
+                loggedFailure = true;
+            }
+
+            // Wait until all sibling tasks reach a terminal state before returning
+            // kFAILURE or kSUCCESS so callers never reuse buffers during active DMA.
+            if (!has_pending)
+            {
+                mTerminalState = has_failed ? TransferState::kFAILURE : TransferState::kSUCCESS;
+                freeBatchLocked();
+                TLLM_LOG_DEBUG("Batch ID %llu freed in wait() with state %u", static_cast<unsigned long long>(mBatchId),
+                    static_cast<unsigned>(mTerminalState));
+                return mTerminalState;
             }
         }
 
-        // If any request failed, return failure
-        if (has_failed)
+        // If timeout_ms >= 0, check if timeout has elapsed
+        if (timeout_ms >= 0)
         {
-            return TransferState::kFAILURE;
-        }
-
-        // If all requests completed successfully
-        if (all_completed)
-        {
-            freeBatchID(mEngine, mBatchId);
-            mBatchFreed = true;
-            TLLM_LOG_DEBUG("Batch ID %lu freed in wait()", mBatchId);
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            return TransferState::kSUCCESS;
-        }
-
-        // If timeout_ms < 0, wait indefinitely
-        if (timeout_ms < 0)
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
-
-        // Check if timeout has elapsed
-        auto elapsed
-            = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime)
-                  .count();
-        if (elapsed >= timeout_ms)
-        {
-            return TransferState::kIN_PROGRESS;
+            auto elapsed
+                = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime)
+                      .count();
+            if (elapsed >= timeout_ms)
+            {
+                return TransferState::kIN_PROGRESS;
+            }
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -123,6 +146,7 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
 
 [[nodiscard]] bool MooncakeTransferStatus::isCompleted() const
 {
+    std::lock_guard<std::mutex> lock(mStatusMutex);
     if (mBatchFreed)
     {
         return true;
@@ -133,36 +157,32 @@ TransferState MooncakeTransferStatus::wait(int64_t timeout_ms) const
     {
         transfer_status_t status;
         int rc = getTransferStatus(mEngine, mBatchId, index, &status);
-        if (rc || status.status == STATUS_FAILED)
+        if (rc != 0)
         {
             has_failed = true;
-            if (rc)
-            {
-                TLLM_LOG_ERROR(
-                    "Failed to get transfer status for batch %lu, task %zu: error code %d", mBatchId, index, rc);
-            }
-            else
-            {
-                TLLM_LOG_ERROR("Transfer failed for batch %lu, task %zu: status %d", mBatchId, index, status.status);
-            }
+            TLLM_LOG_ERROR("Failed to get transfer status for batch %llu, task %zu: error code %d",
+                static_cast<unsigned long long>(mBatchId), index, rc);
         }
         else if (status.status == STATUS_PENDING || status.status == STATUS_WAITING)
         {
-            TLLM_LOG_DEBUG("Transfer is pending for batch %lu, task %zu", mBatchId, index);
+            TLLM_LOG_DEBUG(
+                "Transfer is pending for batch %llu, task %zu", static_cast<unsigned long long>(mBatchId), index);
             return false;
         }
+        else if (status.status != STATUS_COMPLETED)
+        {
+            has_failed = true;
+            TLLM_LOG_ERROR("Transfer failed for batch %llu, task %zu: status %d",
+                static_cast<unsigned long long>(mBatchId), index, status.status);
+        }
     }
-    if (!has_failed)
-    {
-        // Each batchId has the batch size, and cannot process more requests
-        // than the batch size. So, free the batch id here to workaround the issue
-        // where the same batchId could be used to post multiple transfer.
-        freeBatchID(mEngine, mBatchId);
-        mBatchFreed = true;
-        TLLM_LOG_DEBUG("Batch ID %lu freed, future calls will return true directly", mBatchId);
-    }
+
+    // All tasks have reached a terminal state; free the batch regardless of success or failure.
+    mTerminalState = has_failed ? TransferState::kFAILURE : TransferState::kSUCCESS;
+    freeBatchLocked();
+    TLLM_LOG_DEBUG("Batch ID %llu freed in isCompleted(), future calls will return true directly",
+        static_cast<unsigned long long>(mBatchId));
     // Currently, we cannot distinguish between failed and completed from return value.
-    TLLM_LOG_DEBUG("Transfer is completed for batch %lu", mBatchId);
     return true;
 }
 
@@ -465,11 +485,6 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
         syncMessage = request.getSyncMessage().value();
     }
 
-    static size_t const kMaxRequestCount = 1024;
-    uint64_t batchId = allocateBatchID(mEngine, kMaxRequestCount);
-
-    TLLM_CHECK_WITH_INFO(batchId != INVALID_BATCH, "allocateBatchID failed");
-
     int segmentId;
     {
         std::lock_guard<std::mutex> lock(mMutex);
@@ -506,6 +521,26 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
         transferRequests[index].target_id = segmentId;
     }
 
+    static size_t const kMaxRequestCount = 1024;
+    uint64_t batchId = allocateBatchID(mEngine, kMaxRequestCount);
+
+    TLLM_CHECK_WITH_INFO(batchId != INVALID_BATCH, "allocateBatchID failed");
+
+    struct BatchIdGuard
+    {
+        transfer_engine_t engine;
+        uint64_t batchId;
+        bool active{true};
+
+        ~BatchIdGuard()
+        {
+            if (active)
+            {
+                freeBatchID(engine, batchId);
+            }
+        }
+    } batchGuard{mEngine, batchId};
+
     int rc = 0;
     if (hasNotif)
     {
@@ -521,7 +556,9 @@ ConnectionInfoType MooncakeTransferAgent::getLocalConnectionInfo()
 
     TLLM_CHECK_WITH_INFO(rc == 0, "submitTransfer failed with status: %d", rc);
 
-    return std::make_unique<MooncakeTransferStatus>(mEngine, batchId, requestCount);
+    auto status = std::make_unique<MooncakeTransferStatus>(mEngine, batchId, requestCount);
+    batchGuard.active = false;
+    return status;
 }
 
 void MooncakeTransferAgent::notifySyncMessage(std::string const& name, SyncMessage const& syncMessage)

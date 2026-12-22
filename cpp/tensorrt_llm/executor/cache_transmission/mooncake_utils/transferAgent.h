@@ -32,16 +32,24 @@ class MooncakeTransferStatus final : public TransferStatus
 {
 public:
     MooncakeTransferStatus(transfer_engine_t engine, uint64_t batchId, size_t requestCount);
+    ~MooncakeTransferStatus() override;
+
+    MooncakeTransferStatus(MooncakeTransferStatus const&) = delete;
+    MooncakeTransferStatus& operator=(MooncakeTransferStatus const&) = delete;
 
     [[nodiscard]] bool isCompleted() const override;
 
     TransferState wait(int64_t timeout_ms = -1) const override;
 
 private:
+    void freeBatchLocked() const noexcept;
+
     transfer_engine_t mEngine;
     uint64_t mBatchId;
     size_t mRequestCount;
+    mutable std::mutex mStatusMutex;
     mutable bool mBatchFreed = false;
+    mutable TransferState mTerminalState = TransferState::kIN_PROGRESS;
 };
 
 class MooncakeMemoryDesc
