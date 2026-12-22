@@ -5409,6 +5409,33 @@ def _pack_gathered_kv(
     batch,
     wide_qk,
 ):
+    """Build the packed K/V slot of one key tile of one KV head. One CTA runs this for each
+    (tile, head, batch).
+
+    The slot is PACKED_KV_SLOT bytes: the key codes, then the key scales, then the value rows.
+    The attention kernel loads a slot with one bulk copy and gives it to the tensor cores as
+    it is.
+
+    1. Copy the three parts of the tile into one shared-memory buffer. TMA gathers the key
+       codes from key order (`k_tensor`) into the layout that the Q.K product reads, and the
+       VALUE_ROWS value rows (`v_tensor`) into the layout that the P.V product reads. A bulk
+       copy brings the scale bytes of the tile from `k_sf`.
+    2. Correct the buffer in place, 16 bytes for each thread and wave:
+       - Key codes: where a scale byte is negative, invert the sign of its key codes. The
+         scales then need no sign.
+       - Value bytes: replace NaN codes with zero.
+    3. Scale bytes: replace NaN codes with zero and remove the sign. Find the largest scale
+       byte and the sum of the scale bytes of the tile.
+    4. Write the word of the tile to `bound`. The top byte is the largest scale byte. The lower
+       bits hold the inverted tile index, so that a maximum over the tiles of a head gives the
+       largest scale and prefers the first tile. For 16 to 128 tiles, the middle 16 bits hold a
+       quarter of the sum of the scale bytes and the index is in the lowest byte.
+    5. Copy the buffer to its slot in `packed` with one bulk copy.
+
+    `k_atom`, `k_layout` and `k_mma` describe the key copy, `v_atom` and `v_layout` the value
+    copy. `wide_qk` selects 128-byte swizzled rows for the keys in place of 32-byte swizzled
+    panels.
+    """
     thread, _, _ = cute.arch.thread_idx()
     rank = Int64(batch) * heads_k + head
     slot = rank * num_tiles + tile
