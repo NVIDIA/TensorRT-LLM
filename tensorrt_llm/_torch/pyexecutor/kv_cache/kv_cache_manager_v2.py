@@ -2381,7 +2381,7 @@ def _spec_recompute_claim_limit(
     endpoint whose required pages exist, whereas a post-claim rewind walks the
     cursor into spans whose pages an SWA life cycle never onboarded.
 
-    ``tail`` is the manager's ``_spec_recompute_tail`` (see __init__). Returns
+    The tail combines the target rows that the drafter and KVCC need. Returns
     None for no cap, 0 for a full re-prefill (``tail`` < 0), else the
     block-aligned claim limit.
     """
@@ -2819,6 +2819,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # connector-reservation cap read it on instances tests build without
     # running __init__. Zero disables the spec recompute tail.
     _spec_recompute_tail: int = 0
+    # KVCC can require a target forward over a request-dependent suffix.
+    kv_compression_recompute_tail: Callable[[LlmRequest], int] | None = None
     # Set by the executor; see `set_first_token_close_out`.
     _first_token_closes_out: bool = False
     #: Whether the executor can schedule a pass before the previous one's
@@ -8955,11 +8957,11 @@ class KVCacheManagerV2(BaseResourceManager):
         committable for later requests. Plain ``return_context_logits``
         requests without ``prompt_logprobs`` keep normal prefix reuse.
 
-        Otherwise, the cap leaves ``req`` its spec recompute tail. The claim is
+        Otherwise, the cap leaves ``req`` the larger of the draft and KVCC tails. The claim is
         capped rather than the cursor rewound afterwards: a capped claim is a
         shorter match, so the core materializes every page the recompute needs
         (SWA life cycles onboard only the sink and live-window pages at the
-        matched endpoint). The spec-tail check short-circuits before reading
+        matched endpoint). The tail check short-circuits before reading
         any other manager fields so partially constructed managers carrying
         only the class-level zero tail still work.
 
@@ -8971,13 +8973,17 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if _requests_prompt_logprobs(req) and getattr(req, "is_dummy", False) is not True:
             return 0
-        if not self._spec_recompute_tail:
-            return None
-        if req.is_context_only_request and not self._shared_draft_block_width:
+        tail = self._spec_recompute_tail
+        if tail and req.is_context_only_request and not self._shared_draft_block_width:
+            tail = 0
+        compression_tail = getattr(self, "kv_compression_recompute_tail", None)
+        if compression_tail is not None and tail >= 0 and not req.is_dummy:
+            tail = max(tail, compression_tail(req))
+        if not tail:
             return None
         return _spec_recompute_claim_limit(
             req,
-            tail=self._spec_recompute_tail,
+            tail=tail,
             tokens_per_block=self.tokens_per_block,
             is_draft=self.is_draft,
         )

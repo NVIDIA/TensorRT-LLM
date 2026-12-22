@@ -3142,6 +3142,8 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     def unbind_kv_cache_managers(self) -> None:
         """Release this phase's pools without closing a caller-owned observer."""
+        if self.kv_cache_manager is not None:
+            self.kv_cache_manager.kv_compression_recompute_tail = None
         if self.query_windows is not None:
             self.query_windows.close()
             self.query_windows = None

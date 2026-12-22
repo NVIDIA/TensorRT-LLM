@@ -9,6 +9,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -29,6 +30,13 @@ if TYPE_CHECKING:
     from ..pyexecutor.scheduler import ScheduledRequests
 
 
+class QueryReusePolicy(Enum):
+    """Choose how a policy handles prompt rows that a cache hit can skip."""
+
+    SKIP_IF_INCOMPLETE = auto()
+    RECOMPUTE_WINDOW = auto()
+
+
 @dataclass(frozen=True)
 class QueryWindowSpec:
     """Select layers, phases and native fields for one request-local window.
@@ -42,6 +50,7 @@ class QueryWindowSpec:
     include_phase: QueryPhase = QueryPhase.CONTEXT
     end: Callable[[LlmRequest], int] | None = None
     fields: tuple[str, ...] = ("q",)
+    on_reuse: QueryReusePolicy = QueryReusePolicy.SKIP_IF_INCOMPLETE
 
     def __post_init__(self) -> None:
         layers = set(self.layers)
@@ -62,6 +71,24 @@ class QueryWindowSpec:
             raise ValueError("Choose either a prompt window or a window for each chunk")
         if self.include_phase != QueryPhase.CONTEXT and self.end is not None:
             raise ValueError("A rolling query window cannot have a fixed prefill boundary")
+        if not isinstance(self.on_reuse, QueryReusePolicy):
+            raise ValueError("Select a query reuse policy")
+        if self.requires_recompute and self.include_phase == QueryPhase.GENERATION:
+            raise ValueError("Recomputing a prompt window requires context capture")
+
+    @property
+    def requires_recompute(self) -> bool:
+        return self.on_reuse == QueryReusePolicy.RECOMPUTE_WINDOW
+
+    def prompt_end(self, request: LlmRequest) -> int:
+        end = self.end(request) if self.end is not None else request.prompt_len
+        if not isinstance(end, int) or not 0 < end <= request.prompt_len:
+            raise ValueError("Query window end must be inside the current prefill")
+        return end
+
+    def recompute_tail(self, request: LlmRequest) -> int:
+        """Request all rows from the start of the window through the end of the prompt."""
+        return request.prompt_len - max(0, self.prompt_end(request) - self.width)
 
 
 class _Rows(NamedTuple):
@@ -105,10 +132,14 @@ class _RequestWindow:
     chunks: int = 0
     generation: int = 0
     selected: bool = True
+    confirmed: int = 0
+    pending: dict[int, dict[QueryKey, tuple[_QueryBuffer | None, int, int]]] = field(
+        default_factory=dict
+    )
 
 
 class _CopyPlan(NamedTuple):
-    """A destination of None appends one generation row to the rolling window."""
+    """A destination of None identifies the target rows of one generation step."""
 
     request_ids: list[int]
     prompt_lens: list[int]
@@ -129,15 +160,19 @@ class QueryWindows:
         *,
         graph=None,
         overlap=False,
+        verify_width: int = 0,
         device="cuda",
     ) -> None:
         self.spec, self.capacity = spec, capacity
+        self.layers = frozenset(layer for layer, _ in sources)
         self._per_chunk = QueryPhase.CONTEXT_CHUNK in spec.include_phase
         self._context = self._per_chunk or QueryPhase.CONTEXT in spec.include_phase
         self._generation = QueryPhase.GENERATION in spec.include_phase
-        # Overlap can write one more generation row before the previous step's callback.
+        # Verification rows wait outside the ring until sampling commits the step.
         self._overlap = overlap and self._generation
-        self._size = spec.width + int(self._overlap)
+        self._verify_width = verify_width if self._generation else 0
+        self._size = spec.width + int(self._overlap and not self._verify_width)
+        slot_rows = self._size + self._verify_width * (1 + int(self._overlap))
         self._owners: dict[int, _RequestWindow] = {}
         self._contexts: dict[int, LlmRequest] = {}
         self._generations: dict[int, LlmRequest] = {}
@@ -158,7 +193,7 @@ class QueryWindows:
             for key, source in sources.items():
                 heads, dim, dtype = source.geometry
                 rows = torch.empty(
-                    (capacity, self._size, heads, dim),
+                    (capacity, slot_rows, heads, dim),
                     dtype=dtype,
                     device=device,
                     pin_memory=pinned,
@@ -166,7 +201,7 @@ class QueryWindows:
                 self._storage[key, dtype] = _QueryBuffer(rows, self._size)
                 if (alt := source.alternate_dtype) is not None:
                     # With overlap the previous format can still be in use.
-                    if self._overlap or alt.itemsize > dtype.itemsize:
+                    if self._overlap or self._verify_width or alt.itemsize > dtype.itemsize:
                         alternate = torch.empty_like(rows, dtype=alt)
                     else:
                         alternate = rows.view(alt).view(capacity, -1, heads, dim)
@@ -180,7 +215,9 @@ class QueryWindows:
                 if self._generation and spec.width > 1:
                     self._ordered[key] = torch.empty_like(slots[0][: spec.width])
                 if graph is not None and QueryPhase.GENERATION in sources[key[0]].phases:
-                    self._snapshots[key] = slots[0].new_empty((capacity, *slots[0].shape[1:]))
+                    self._snapshots[key] = slots[0].new_empty(
+                        (capacity * (self._verify_width or 1), *slots[0].shape[1:])
+                    )
             if self._snapshots:
                 if self._generation:
                     self._scatter_stream = torch.cuda.Stream(device=device)
@@ -207,18 +244,38 @@ class QueryWindows:
                 local |= QueryPhase.CONTEXT_CHUNK
             if not (phases := spec.include_phase & local):
                 return None
-            spec = replace(spec, include_phase=phases)
+            spec = replace(
+                spec,
+                include_phase=phases,
+                on_reuse=QueryReusePolicy.SKIP_IF_INCOMPLETE
+                if role == "generation"
+                else spec.on_reuse,
+            )
         args, mapping = model_engine.llm_args, model_engine.mapping
         if (
             mapping.cp_size != 1
             or getattr(mapping, "helix_repurposed_cp_size", 1) > 1
-            or model_engine.spec_config is not None
             or args.prefill_cuda_graph_backend != PrefillCudaGraphBackend.DISABLED
             or args.torch_compile_config is not None
         ):
             return None
         if QueryPhase.GENERATION in spec.include_phase and getattr(args, "max_beam_width", 1) != 1:
             return None
+        verify_width = 0
+        decoding = model_engine.spec_config
+        if decoding is not None and QueryPhase.GENERATION in spec.include_phase:
+            mode = decoding.spec_dec_mode
+            if not (
+                decoding.is_linear_tree
+                and not getattr(decoding, "use_dynamic_tree", False)
+                and (
+                    mode.is_mtp_one_model()
+                    or mode.is_eagle3_one_model()
+                    or mode.is_draft_target_one_model()
+                )
+            ):
+                return None
+            verify_width = decoding.tokens_per_gen_step
         available = resolve_query_sources(model_engine.model, spec.layers, spec.fields)
         # Subscribe to complete local layers only. Never publish packed data without its scales.
         # Chunk selection uses the same attention producer as a fixed prompt window.
@@ -238,17 +295,16 @@ class QueryWindows:
             capacity,
             sources,
             graph=graph if getattr(graph, "enabled", False) else None,
-            overlap=not getattr(args, "disable_overlap_scheduler", True),
+            overlap=not getattr(args, "disable_overlap_scheduler", True) or mapping.pp_size > 1,
+            verify_width=verify_width,
         )
 
     def start_request(self, req: LlmRequest) -> None:
         slot = req.py_seq_slot
         if slot is None or not 0 <= slot < self.capacity:
             raise ValueError("Invalid query capture slot")
-        end = self.spec.end(req) if self.spec.end is not None else req.prompt_len
-        if not isinstance(end, int) or not 0 < end <= req.prompt_len:
-            raise ValueError("Query window end must be inside the current prefill")
-        self._owners[slot] = _RequestWindow(req, req.prompt_len, slot, end if self._context else 0)
+        end = self.spec.prompt_end(req) if self._context else 0
+        self._owners[slot] = _RequestWindow(req, req.prompt_len, slot, end)
 
     def prepare_batch(
         self,
@@ -293,6 +349,46 @@ class QueryWindows:
     def select_batch(self, scheduled_batch: ScheduledRequests) -> None:
         """Select the batch that KVCC will pass to the step-end hooks."""
         self._read_previous = self._overlap and id(scheduled_batch) != self._batch_id
+        if self._verify_width:
+            for req in scheduled_batch.generation_requests:
+                window = self._owners.get(req.py_seq_slot)
+                if window is not None and window.request is req:
+                    self._confirm(window)
+
+    def _confirm(self, window: _RequestWindow) -> None:
+        """Commit only the target inputs that produced tokens the sampler appended."""
+        req = window.request
+        step = req.py_decoding_iter - 1  # Prefill produced the first output.
+        total = req.max_beam_num_tokens - window.prompt_len - 1
+        count = total - window.confirmed
+        if count <= 0:
+            return
+        window.confirmed = total
+        for key, (buffer, src, offered) in window.pending.pop(step, {}).items():
+            old = window.written.get(key)
+            start = max(old.end if old else 0, min(window.end, self.spec.width))
+            end = start + count
+            if buffer is None or count > offered:
+                window.written[key] = _Rows(None, end, 0, step)
+                continue
+            rows = buffer.slots[window.slot]
+            valid = old.valid if old and old.end == start and old.data is rows else 0
+            # One verification can produce more rows than the whole window.
+            keep = min(count, self._size)
+            dst = (end - keep) % self._size
+            first = min(keep, self._size - dst)
+            src += count - keep
+            with use_buffers(self._events[key]) as stream:
+                copy = device_copy.row_copier(
+                    device_copy.CopySite.KVCC_QUERY, rows, buffer.flat, stream
+                )
+                if (
+                    copy is None
+                    or not copy(src, dst, first)
+                    or (first < keep and not copy(src + first, 0, keep - first))
+                ):
+                    raise RuntimeError("Invalid verification query layout")
+            window.written[key] = _Rows(rows, end, valid + count, step)
 
     def release(self, request: LlmRequest) -> None:
         for batch in (self._contexts, self._generations):
@@ -337,10 +433,16 @@ class QueryWindows:
             return None
         if n != len(self._contexts) and not self._contexts.keys() <= set(ids):
             return None
+        # Attention metadata keeps the executed row lengths on the host, including padding.
+        verify = None
+        if self._verify_width and n < len(ids):
+            if md.seq_lens is None or md.seq_lens.is_cuda or len(md.seq_lens) < len(ids):
+                return None
+            verify = md.seq_lens.tolist()
         spans = []
         offset = 0
         for i, rid in enumerate(ids):
-            count = lengths[i] if i < n else 1
+            count = lengths[i] if i < n else (verify[i] if verify else 1)
             src, offset = offset, offset + count  # Dummy rows take space too.
             req = self._contexts.get(rid)
             if req is None:
@@ -350,7 +452,9 @@ class QueryWindows:
                 if req is not None and not req.is_dummy:
                     window = self._owner(req)
                     if window.selected:
-                        spans.append((window, src, None, 1))
+                        if not 0 < count <= (self._verify_width or 1):
+                            raise ValueError("Invalid target verification width")
+                        spans.append((window, src, None, count))
                 continue
             if encoder_replay_tokens(req):
                 # Some layers drop replay rows. No shared offsets are safe.
@@ -377,6 +481,7 @@ class QueryWindows:
         # copies for one request, promoted context tokens and gaps in the packed batch.
         packed_decode = (
             md.is_cuda_graph
+            and not self._verify_width
             and len(spans) > 1
             and all(src == i and dst is None for i, (_, src, dst, _) in enumerate(spans))
         )
@@ -410,7 +515,8 @@ class QueryWindows:
                     query,
                     torch.cuda.current_stream(snapshot.device),
                 )
-                if copy is not None and copy(0, 0, md.num_generations):
+                count = len(query) if self._verify_width else md.num_generations
+                if count <= len(snapshot) and copy is not None and copy(0, 0, count):
                     entry[1][key] = snapshot
                     # Signal from inside the graph as soon as this field is stable.
                     if self._scatter_stream is not None:
@@ -461,6 +567,14 @@ class QueryWindows:
                     device_copy.CopySite.KVCC_QUERY, buffer.flat, query, stream
                 )
             for window, src, dst, count in plan.spans:
+                if dst is None and self._verify_width:
+                    # Overlap can start the next verification before this one commits.
+                    step = window.generation
+                    offset = (step % 2 if self._overlap else 0) * self._verify_width
+                    target = window.slot * buffer.stride + self._size + offset if buffer else 0
+                    staged = buffer if copy is not None and copy(src, target, count) else None
+                    window.pending.setdefault(step, {})[key] = (staged, target, count)
+                    continue
                 old = window.written.get(key)
                 rows = buffer.slots[window.slot] if buffer is not None else None
                 if self._overlap:
@@ -487,7 +601,7 @@ class QueryWindows:
     def _complete_rows(self, window: _RequestWindow, key: QueryKey) -> _Rows | None:
         state = window.written.get(key)
         generation = window.generation
-        if self._overlap and window.request.is_finished:
+        if (self._overlap or self._verify_width) and window.request.is_finished:
             # The response can complete with one extra forward in flight.
             generation = max(0, window.request.py_decoding_iter - 1)
             if state is not None and state.generation != generation:
@@ -512,6 +626,9 @@ class QueryWindows:
         """Borrow one native field in chronological order as [tokens, local heads, stored elements]."""
         key = (layer, field)
         window = self._owner(request)
+        if self._verify_width and request.is_finished:
+            # A final response can release the slot before the step-end hook.
+            self._confirm(window)
         state = self._complete_rows(window, key)
         if state is None or state.data is None:
             yield None

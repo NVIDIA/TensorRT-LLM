@@ -19,6 +19,7 @@ from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType, AttentionMetadata
 from tensorrt_llm._torch.kv_cache_compression.inputs import (
     QueryPhase,
+    QueryReusePolicy,
     QueryWindows,
     QueryWindowSpec,
 )
@@ -28,12 +29,14 @@ from tensorrt_llm._torch.pyexecutor import _util, device_copy
 from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledInputs
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheCompressionManager,
     ResourceManager,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType as Resource
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.utils import model_extra_attrs
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.mapping import Mapping
@@ -315,13 +318,12 @@ def test_missing_provider_and_ineligible_engine_have_no_storage():
     fused, skipped, custom = _attention(), _attention(), _attention()
     fused.rope_fusion, skipped.skip_rope, custom.preprocess_qkv = True, True, Mock()
     engines = [_engine(m) for m in (torch.nn.Identity(), duplicate, fused, skipped, custom)]
-    compiled, graph, speculative, cp = (_engine(_attention()) for _ in range(4))
+    compiled, graph, cp = (_engine(_attention()) for _ in range(3))
     compiled.llm_args.torch_compile_config = object()
     graph.llm_args.prefill_cuda_graph_backend = PrefillCudaGraphBackend.PIECEWISE
-    speculative.spec_config = object()
     cp.mapping = Mapping(world_size=2, cp_size=2)
     with patch.object(QueryWindows, "__init__", side_effect=AssertionError):
-        for engine in [*engines, compiled, graph, speculative, cp]:
+        for engine in [*engines, compiled, graph, cp]:
             assert QueryWindows.bind(QueryWindowSpec((1,), 1), engine, capacity=2) is None
 
 
@@ -1233,3 +1235,235 @@ def test_pipeline_capture_only_binds_local_layers(host_copies):
         _check(windows, request, x[-1:, :6] + 10)
         windows.close()
     host_copies.assert_called_once()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("role", [None, "context", "generation"])
+def test_recompute_limit_is_global_even_on_a_pipeline_stage_without_queries(role):
+    req = _request(0, 1591, 0, 512)
+    req.orig_prompt_len = 1495
+    req.is_context_only_request = role == "context"
+    for rank in (0, 1):
+        # A full model can expose layer 1 even on the first pipeline stage.
+        layer = _attention()
+        engine = _engine(layer)
+        engine.mapping = Mapping(world_size=2, rank=rank, pp_size=2)
+        cache = object.__new__(KVCacheManagerV2)
+        cache.pp_layers, cache.is_draft, cache.tokens_per_block = [rank], False, 32
+        manager = KVCacheCompressionManager(SimpleNamespace(changes_physical_kv_length=False))
+        manager.query_window_spec = QueryWindowSpec(
+            (1,), 64, end=lambda r: r.orig_prompt_len, on_reuse=QueryReusePolicy.RECOMPUTE_WINDOW
+        )
+        with (
+            patch.object(
+                QueryWindows, "__init__", partialmethod(QueryWindows.__init__, device="cpu")
+            ),
+            patch.object(_util.Distributed, "get") as group,
+        ):
+            group.return_value.allreduce.return_value = 0
+            bind_compression_manager(
+                manager,
+                engine.mapping,
+                cache,
+                None,
+                model_engine=engine,
+                max_num_sequences=2,
+                role=role,
+            )
+        assert (manager.query_windows is not None) == (rank == 1 and role != "generation")
+        assert ("preprocess_qkv" in vars(layer)) == (manager.query_windows is not None)
+        assert cache.context_reuse_claim_limit(req) == (None if role == "generation" else 1408)
+        cache._spec_recompute_tail = 256
+        assert cache.context_reuse_claim_limit(req) == (1408 if role == "context" else 1312)
+        req.py_prompt_logprobs = 1
+        assert cache.context_reuse_claim_limit(req) == 0
+        req.py_prompt_logprobs = None
+        cache._spec_recompute_tail = 0
+        manager.unbind_kv_cache_managers()
+        assert cache.context_reuse_claim_limit(req) is None
+
+
+@pytest.mark.cpu_only
+def test_required_window_cannot_silently_reduce_reuse_without_a_source():
+    with pytest.raises(ValueError, match="context capture"):
+        QueryWindowSpec((1,), 4, QueryPhase.GENERATION, on_reuse=QueryReusePolicy.RECOMPUTE_WINDOW)
+    manager = KVCacheCompressionManager(SimpleNamespace(changes_physical_kv_length=False))
+    manager.query_window_spec = QueryWindowSpec((1,), 8, on_reuse=QueryReusePolicy.RECOMPUTE_WINDOW)
+    cache = object.__new__(KVCacheManagerV2)
+    with pytest.raises(ValueError, match="local source"):
+        bind_compression_manager(
+            manager,
+            Mapping(),
+            cache,
+            None,
+            model_engine=_engine(torch.nn.Identity()),
+            max_num_sequences=2,
+        )
+    assert manager.query_windows is None and cache.kv_compression_recompute_tail is None
+
+
+def _linear_engine(mode=SpeculativeDecodingMode.MTP):
+    layer = _attention()
+    layer.draft_model = _attention()
+    engine = _engine(layer)
+    engine.spec_config = SimpleNamespace(
+        spec_dec_mode=mode, is_linear_tree=True, tokens_per_gen_step=4
+    )
+    return engine
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "mode",
+    [
+        SpeculativeDecodingMode.MTP,
+        SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+        SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+        SpeculativeDecodingMode.DRAFT_TARGET_ONE_MODEL,
+    ],
+)
+def test_only_target_queries_bind_for_linear_speculation(mode):
+    engine = _linear_engine(mode)
+    target = engine.model
+    windows = _bind_cpu(target, engine=engine, phase=QueryPhase.BOTH)
+    assert "preprocess_qkv" in vars(target)
+    assert "preprocess_qkv" not in vars(target.draft_model)
+    windows.close()
+    engine.spec_config.use_dynamic_tree = True
+    assert _bind_cpu(target, engine=engine, phase=QueryPhase.GENERATION) is None
+    _bind_cpu(target, engine=engine, phase=QueryPhase.CONTEXT_CHUNK).close()
+
+
+def _verify_step(policy, requests, lengths, q):
+    batch = ScheduledRequests()
+    batch.generation_requests = list(requests)
+    policy.prepare_resources(batch)
+    md = _packed(*requests)
+    md.num_contexts = 0
+    md.seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cpu")
+    with _forward(md):
+        policy.query_windows.record(1, q)
+    return batch
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("host_copies")
+def test_linear_verification_commits_only_confirmed_rows_across_overlap_and_stop():
+    engine = _linear_engine()
+    engine.llm_args.disable_overlap_scheduler = False
+    w = _bind_cpu(engine.model, width=3, engine=engine, phase=QueryPhase.BOTH)
+    policy = _policy(w)
+    a, b = _request(0, 2, 0, 2), _request(1, 1, 0, 1)
+    q = torch.arange(24 * 6, dtype=torch.float32).reshape(-1, 6)
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [a, b]
+    policy.prepare_resources(batch)
+    with _forward(_packed(a, b)):
+        w.record(1, q[:3])
+    first = _verify_step(policy, [b, a], [2, 4], q[3:9])
+    policy.update_resources(batch)
+    _check(w, a, q[:2])
+    _check(w, b, q[2:3])
+    second = _verify_step(policy, [a, b], [4, 1], q[9:14])
+    a.py_decoding_iter = b.py_decoding_iter = 2
+    a.max_beam_num_tokens, b.max_beam_num_tokens = 5, 3
+    policy.update_resources(first)
+    _check(w, a, q[[1, 5, 6]])
+    _check(w, b, q[2:4])
+    _verify_step(policy, [b, a], [1, 1], q[14:16])
+    a.py_decoding_iter = b.py_decoding_iter = 3
+    a.max_beam_num_tokens, b.max_beam_num_tokens = 9, 4
+    policy.update_resources(second)
+    _check(w, a, q[10:13])
+    _check(w, b, q[[2, 3, 13]])
+    # EOS stops after one token, although the next verification already ran.
+    _verify_step(policy, [b], [4], q[16:20])
+    b.is_finished, b.py_decoding_iter, b.max_beam_num_tokens = True, 4, 5
+    policy.on_request_finish = lambda req: _check(w, req, q[[3, 13, 14]])
+    policy.free_resources(b)
+    w.close()
+
+
+def test_verified_graph_replay_preserves_samples_and_shortens_a_final_step():
+    engine = _linear_engine(SpeculativeDecodingMode.EAGLE3_ONE_MODEL)
+    hooks = []
+    engine.cuda_graph_runner = SimpleNamespace(
+        enabled=True,
+        register_post_replay_hook=hooks.append,
+        unregister_post_replay_hook=hooks.remove,
+    )
+    w = QueryWindows.bind(QueryWindowSpec((1,), 2, QueryPhase.GENERATION), engine, capacity=2)
+    policy = _policy(w)
+    policy.should_capture = lambda req, phase, step: step % 2 == 0
+    req = _request(0, 3, 3, 0)
+    md = AttentionMetadata(max_num_requests=2, max_num_tokens=8)
+    md.seq_lens = torch.tensor([4, 4], dtype=torch.int32, device="cpu")
+    md.request_ids, md.prompt_lens, md.is_cuda_graph, md.num_contexts = [99, 0], [0, 3], True, 0
+    q = torch.zeros(8, 6, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), _forward(md):
+        w.record(1, q)
+    total = 4
+    for step, count in enumerate((2, 3, 1, 1), 1):
+        batch = ScheduledRequests()
+        batch.generation_requests = [req]
+        policy.prepare_resources(batch)
+        q.copy_(torch.arange(48, device="cuda").reshape(8, 6) + 100 * step)
+        graph.replay()
+        hooks[0](None, 8, {}, {"attn_metadata": md})
+        total += count
+        req.py_decoding_iter, req.max_beam_num_tokens = step + 1, total
+        if step == 4:
+            req.is_finished, req.py_num_accepted_draft_tokens = True, 3
+            policy.on_request_finish = lambda r: _check(w, r, torch.cat([last, q[4:5]]))
+            policy.free_resources(req)
+        else:
+            policy.update_resources(batch)
+            _check(w, req, q[5:7] if step == 2 else None)
+            if step == 2:
+                last = q[6:7].clone()
+    w.close()
+    assert not hooks
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("host_copies")
+def test_disaggregated_workers_share_a_policy_but_not_a_query_ring():
+    spec = QueryWindowSpec((1,), 3, QueryPhase.BOTH, on_reuse=QueryReusePolicy.RECOMPUTE_WINDOW)
+    q = torch.arange(60, dtype=torch.float32).view(10, 6)
+    for role in ("context", "generation"):
+        manager = KVCacheCompressionManager(SimpleNamespace(changes_physical_kv_length=False))
+        manager.query_window_spec = spec
+        engine = _linear_engine()
+        cache = object.__new__(KVCacheManagerV2)
+        cache.is_draft, cache.tokens_per_block = False, 4
+        with patch.object(
+            QueryWindows, "__init__", partialmethod(QueryWindows.__init__, device="cpu")
+        ):
+            bind_compression_manager(
+                manager,
+                engine.mapping,
+                cache,
+                None,
+                model_engine=engine,
+                max_num_sequences=1,
+                role=role,
+            )
+        r = _request(0, 7, 4, 3)
+        w = manager.query_windows
+        if role == "context":
+            assert cache.context_reuse_claim_limit(r) == 4
+            batch = ScheduledRequests()
+            batch.context_requests_last_chunk = [r]
+            manager.prepare_resources(batch)
+            with _forward(_packed(r)):
+                w.record(1, q[4:7])
+            _check(w, r, q[4:7])
+        else:
+            assert cache.context_reuse_claim_limit(r) is None
+            batch = _verify_step(manager, [r], [3], q[7:])
+            r.py_decoding_iter, r.max_beam_num_tokens = 2, 9
+            manager.update_resources(batch)
+            _check(w, r, q[7:8])
+        manager.free_resources(r)
+        manager.shutdown()

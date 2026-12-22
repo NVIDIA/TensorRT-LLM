@@ -55,6 +55,34 @@ query_window_spec = QueryWindowSpec(
 )
 ```
 
+## Handle prefix reuse
+
+A cache hit restores KV only. The default `QueryReusePolicy.SKIP_IF_INCOMPLETE` keeps the full hit.
+A policy that needs a complete window must skip scoring when the view is `None`.
+Use `RECOMPUTE_WINDOW` to reserve a suffix for local prefill.
+
+```python
+from tensorrt_llm._torch.kv_cache_compression.inputs import QueryReusePolicy
+
+query_window_spec = QueryWindowSpec(
+    layers=(14,), width=64, end=lambda request: request.orig_prompt_len,
+    on_reuse=QueryReusePolicy.RECOMPUTE_WINDOW,
+)
+```
+
+KVCM caps the prefix before scheduling. It rounds down to a block boundary and honors stricter existing limits.
+For 321 prompt tokens and 32-token blocks, the example allows reuse of at most 256 tokens.
+The model then computes at least 65 rows. Capture retains the last 64.
+A custom endpoint must be deterministic and available before request initialization.
+KVCM can evaluate it more than once. The later `should_capture` decision cannot change the claim.
+
+Declare the same window on all ranks that share the request, including pipeline stages without a local source.
+Every stage uses the same cap. Only stages that own a requested layer store its local Q.
+A required source must exist at binding. A runtime gap still yields `None`.
+A chunk window covers only its own computed rows. The cap cannot enlarge a short chunk.
+Generation-only capture does not need prompt recomputation.
+This option preserves the compression method's own `supports_block_reuse()` requirement.
+
 ## Select requests and steps
 
 By default, the manager captures every selected phase.
@@ -136,8 +164,10 @@ The checkpoint weight format alone does not determine the Q format.
 ## Producer support
 
 Each rank observes only its local heads and layers.
+Attention-DP workers count steps for their own requests. Policies own any cross-rank scoring or communication.
 Disaggregated workers subscribe to their own phase. They do not exchange Q.
-A `BOTH` subscription on separate workers therefore starts a fresh generation window.
+Only the context worker applies the reuse cap.
+A `BOTH` subscription on separate workers starts a fresh generation window on the decode worker.
 
 | Producer | Available phases |
 |---|---|
@@ -158,10 +188,24 @@ All requested fields of a layer must cover the requested phases on that worker.
 For ordinary Q, a layer can also implement `compression_query_source()` or use the native adapters above.
 Capture never reconstructs a hidden query or substitutes sparse indexer scores.
 
-Capture excludes context parallelism, speculative decoding, prefill CUDA Graphs, and Torch compilation.
+## Capture speculative queries
+
+Prefill capture observes the target model. It does not subscribe to the draft network.
+Generation capture supports linear MTP, MTP-EAGLE, EAGLE3 and DraftTarget verification.
+The compression method must also support the deployment. Tree verification has no generation window.
+
+Each generation step counts one target verification, even when it accepts several tokens.
+A selected step contributes the prefix of target input rows that produced the outputs the sampler appended.
+For example, two accepted drafts and a bonus token normally contribute three Q rows.
+An earlier stop can shorten that prefix. Rejected proposals and the next draft contribute no rows.
+Read after the KVCC update or in the finish hook. Verification rows stay private until the sampler confirms them.
+
+Capture excludes context parallelism, prefill CUDA Graphs, and Torch compilation.
 Generation capture requires beam width one.
 For each layer, storage scales with sequence slots, window width, local heads, and head dimension.
-Generation overlap reserves one extra row per slot. Wrapped reads share a reorder buffer per layer and field.
+Ordinary generation overlap reserves one extra row per slot.
+Speculative generation stages one verification per slot, or two with overlap.
+Wrapped reads share a reorder buffer per layer and field.
 Decode graphs signal when each subscribed generation field has a stable batch snapshot.
 The replay hook routes packed rows on a side stream while later layers run.
 The execution stream waits for these writes before it can reuse a snapshot.

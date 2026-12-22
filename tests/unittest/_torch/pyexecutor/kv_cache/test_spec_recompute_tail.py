@@ -231,6 +231,7 @@ def _reserve(
     local_end: int,
     offered_end: int,
     tail: int,
+    compression_tail: int = 0,
     tokens_per_block: int = 4,
 ) -> Mock:
     connector = Mock()
@@ -247,6 +248,9 @@ def _reserve(
     mgr.reuse_match_backoff = 0
     mgr._connector_safe_prefix_end = KVCacheManagerV2._connector_safe_prefix_end.__get__(mgr)
     mgr._spec_recompute_tail = tail
+    mgr.kv_compression_recompute_tail = (
+        (lambda request: compression_tail) if compression_tail else None
+    )
     mgr.is_draft = False
     mgr.context_reuse_claim_limit.side_effect = (
         lambda r: KVCacheManagerV2.context_reuse_claim_limit(mgr, r)
@@ -269,6 +273,13 @@ class TestConnectorReservationRecomputeCap:
         # through the local target forward.
         connector.trim_prefix_reservation.assert_called_once_with(req, 8, 24)
         assert req.context_current_position == 24
+        assert req.context_chunk_size == 9
+
+    def test_kvcc_preserves_its_tail_on_the_context_worker(self):
+        req = _ConnectorReq(prompt_len=33)
+        req.is_context_only_request = True
+        connector = _reserve(req, local_end=8, offered_end=32, tail=0, compression_tail=9)
+        connector.trim_prefix_reservation.assert_called_once_with(req, 8, 24)
         assert req.context_chunk_size == 9
 
     def test_a_reservation_already_leaving_the_tail_local_is_untouched(self):

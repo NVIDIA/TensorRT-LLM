@@ -56,8 +56,13 @@ def resolve_query_sources(
     if fields != ("q",):
         return {}
 
+    # A one-model worker can register a separate draft network under the target.
+    draft = getattr(model, "draft_model", None)
+    draft_modules = set(draft.modules()) if isinstance(draft, torch.nn.Module) else set()
     candidates = {i: [] for i in layers}
     for module in model.modules():
+        if module in draft_modules:
+            continue
         index = getattr(module, "layer_idx", None)
         if index is None:
             layer = getattr(module, "layer", None)

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import torch
 
 from ..distributed.communicator import Distributed, ReduceOp, TorchDist
@@ -65,9 +67,24 @@ def bind_compression_manager(
             if manager.query_window_spec is not None:
                 from .inputs import QueryWindows
 
-                manager.query_windows = QueryWindows.bind(
-                    manager.query_window_spec, model_engine, capacity=max_num_sequences, role=role
-                )
+                spec = manager.query_window_spec
+                # Some models keep modules for all stages. KVCM owns the local layer list.
+                local = spec.layers
+                if mapping.pp_size > 1:
+                    local = tuple(i for i in local if i in target.pp_layers)
+                if local:
+                    manager.query_windows = QueryWindows.bind(
+                        replace(spec, layers=local),
+                        model_engine,
+                        capacity=max_num_sequences,
+                        role=role,
+                    )
+                if role != "generation" and spec.requires_recompute:
+                    # Limit every stage, even those without a local subscription.
+                    windows = manager.query_windows
+                    if local and (windows is None or not windows.layers.issuperset(local)):
+                        raise ValueError("Cannot recompute a query window without a local source")
+                    target.kv_compression_recompute_tail = spec.recompute_tail
             failed = False
         finally:
             if group is not None:

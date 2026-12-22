@@ -559,6 +559,7 @@ def make_kv_cache_manager(
     # prepare_context/_prepare_connector_prefix_reservation onto this mock,
     # and both feed _spec_recompute_tail/is_draft into the reuse-claim cap.
     mgr._spec_recompute_tail = 0
+    mgr.kv_compression_recompute_tail = None
     mgr.is_draft = False
     mgr.context_replay_tokens.side_effect = lambda req: (
         encoder_replay_tokens(req) if isinstance(req.py_ced_replay, EncoderReplay) else None
