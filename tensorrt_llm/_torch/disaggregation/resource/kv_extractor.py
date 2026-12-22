@@ -40,6 +40,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
 )
 from tensorrt_llm._torch.disaggregation.resource.placement import (
     ATTENTION_PLACEMENT,
+    DKV_PLACEMENT,
     HEAD_SHARDED_PLACEMENT,
     REPLICATED_PLACEMENT,
     Placement,
@@ -373,6 +374,17 @@ def _recurrent_placement(mapping) -> Placement:
     return HEAD_SHARDED_PLACEMENT
 
 
+def _attention_placement(manager, layer_group_id: int, layer_ids: List[int]) -> Placement:
+    """Place a paged layer group as the cache manager stores it."""
+    if manager.dkv is not None and layer_group_id in manager.dkv.life_cycles:
+        # A DKV rank stores every head of the pages that it owns.
+        return DKV_PLACEMENT
+    if not manager.independent_draft_layer_ids.isdisjoint(layer_ids):
+        # A standalone draft head keeps every page of its window, also under DKV or Helix.
+        return HEAD_SHARDED_PLACEMENT
+    return ATTENTION_PLACEMENT
+
+
 def _build_page_table_v2(manager) -> KVCachePageTable:
     """Build a KVCachePageTable from a KVCacheManagerV2.
 
@@ -607,7 +619,7 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 sliding_window_size=sliding_window_size,
                 local_layers=local_layers,
                 pool_views=pool_views,
-                placement=ATTENTION_PLACEMENT,
+                placement=_attention_placement(manager, layer_group_id, all_internal_layer_ids),
             )
 
     # Layer groups are indexed by layer_group_id (== life cycle id).
@@ -628,20 +640,4 @@ def build_page_table_from_manager(manager: KVCacheManagerV2) -> KVCachePageTable
     """Build a KVCachePageTable from a V2 cache manager."""
     if not isinstance(manager, KVCacheManagerV2):
         raise ValueError("Python KV cache transfer requires KVCacheManagerV2; V1 is unsupported.")
-    table = _build_page_table_v2(manager)
-    # A DKV transfer addresses individual physical pages, even for a TP-only group.
-    if manager.dkv is not None and table.tokens_per_block != manager.dkv.tokens_per_block:
-        raise ValueError("DKV transfer requires a page table with the physical page width")
-    draft = manager.independent_draft_layer_ids
-    if draft:
-        head_sharded = {
-            layer.local_layer_id
-            for group in table.layer_groups
-            if getattr(group, "cp_as_tp", False)
-            for layer in group.local_layers
-        }
-        if head_sharded != draft:
-            raise ValueError(
-                "KV transfer requires a head-sharded view for each independent draft layer"
-            )
-    return table
+    return _build_page_table_v2(manager)
