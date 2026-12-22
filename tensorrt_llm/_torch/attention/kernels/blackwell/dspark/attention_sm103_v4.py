@@ -938,8 +938,11 @@ class DSparkAttentionSM103V4_K64:
 
             m_win = cute.arch.fmax(my_sink_s, cute.arch.fmax(max0, max1))
             m_win = cute.arch.fmax(m_win, cute.arch.shuffle_sync_bfly(m_win, offset=16))
-            neg_m_scaled = (Float32(0.0) - m_win) * scale_log2
-            l_sum = cute.math.exp2((my_sink_s - m_win) * scale_log2, fastmath=True) * Float32(0.5)
+            # An empty window with a disabled sink has zero mass. Use a finite
+            # shift for its exponentials. Keep -inf for the draft merge below.
+            shift = Float32(0.0) if m_win == neg_inf else m_win
+            neg_m_scaled = (Float32(0.0) - shift) * scale_log2
+            l_sum = cute.math.exp2((my_sink_s - shift) * scale_log2, fastmath=True) * Float32(0.5)
 
             if p_it > 0:
                 self.wait(bars + K64_P_EMPTY, (p_it - 1) & 1)

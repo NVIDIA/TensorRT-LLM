@@ -549,7 +549,7 @@ def _get_dspark_k64_kernel(*, pdl: bool = False) -> Callable[..., None]:
     compiled = _dspark_k64_cache.get(use_pdl)
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Warm up DSpark K64 attention before graph capture")
+            return _get_dspark_attention_kernel(1, 64, 128, "sm_103", pdl=use_pdl)
         compiled = _compile_dspark_attention(1, "sm_103", 128, 64, use_pdl, high_batch=True)
         _dspark_k64_cache[use_pdl] = compiled
     return compiled
@@ -595,12 +595,13 @@ def warmup_paged_dspark(
                 _compile_dspark_rmsnorm_rope_draft_block(block_size, eps)
                 for num_heads in sorted(supported_heads):
                     _get_dspark_attention_kernel(block_size, num_heads, page_size, arch)
+                for num_heads in sorted(supported_heads.intersection(tp_heads or ())):
+                    _get_dspark_attention_kernel(block_size, num_heads, page_size, arch, pdl=True)
+                # Capture can use the matching ordinary kernel if K64 compilation fails.
                 if (block_size, page_size, arch) == (1, 128, "sm_103") and 64 in supported_heads:
                     _get_dspark_k64_kernel()
                     if tp_heads and 64 in tp_heads:
                         _get_dspark_k64_kernel(pdl=True)
-                for num_heads in sorted(supported_heads.intersection(tp_heads or ())):
-                    _get_dspark_attention_kernel(block_size, num_heads, page_size, arch, pdl=True)
         except RuntimeError as e:
             logger.warning(
                 "DSpark paged CuTe DSL prewarm failed. The operators will self-JIT on "

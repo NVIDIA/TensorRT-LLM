@@ -3,7 +3,7 @@
 """SM103 V4.1 draft kernels."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -124,6 +124,27 @@ def test_k64_dispatch_and_rounding(batch):
     assert torch.equal(actual.view(torch.int16), baseline.view(torch.int16))
 
 
+def test_k64_compile_failure_keeps_capture_fallback(monkeypatch):
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(attention, "_dspark_k64_cache", {})
+    monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", {})
+    ordinary = {False: Mock(), True: Mock()}
+
+    def compile_attention(block, arch, page, heads, use_pdl, *, high_batch=False):
+        if high_batch:
+            raise RuntimeError("K64 unavailable")
+        return ordinary[use_pdl]
+
+    monkeypatch.setattr(attention, "_compile_dspark_attention", compile_attention)
+    inputs = _make_inputs(batch=77, block=1, heads=64, page_size=128)
+    attention.warmup_paged_dspark(inputs["q"].device, 128, 1, 1e-6, 1, {64}, tp_heads={64})
+    assert not attention._dspark_k64_cache
+    for pdl in (False, True):
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            attention.fused_dsv4_dspark_attention(**inputs, pdl=pdl)
+        ordinary[pdl].assert_called_once()
+
+
 @pytest.mark.parametrize("pdl", [False, True])
 def test_k64_paged_attention(pdl, monkeypatch):
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
@@ -132,9 +153,11 @@ def test_k64_paged_attention(pdl, monkeypatch):
         block=1,
         heads=64,
         page_size=128,
-        positions=[0, 1, 17, 63, 64, 65, 127, 128, 129, 151, 193, 257, 390, 99, 302, 511] * 16,
+        positions=[0, 1, 17, 63, 64, 65, 127, 128, 129, 145, 193, 257, 390, 99, 302, 511] * 16,
         capacities=([512] * 13 + [0, 256, 512]) * 16,
     )
+    # A rolling window at position 145 wraps from offset 127 to 0 in the same page.
+    inputs["block_tables"][9, 1] = inputs["block_tables"][9, 0]
     expected = _reference(**inputs)
     monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", {})
     if pdl:
@@ -144,6 +167,8 @@ def test_k64_paged_attention(pdl, monkeypatch):
         attention.warmup_fused_dsv4_dspark_attention(1, 1e-6, 64)
         assert set(attention._dspark_k64_cache) == {False}
 
+    launch = Mock(wraps=attention._dspark_k64_cache[pdl])
+    attention._dspark_k64_cache[pdl] = launch
     queries = inputs["q"]
     src = queries.clone()
 
@@ -165,6 +190,7 @@ def test_k64_paged_attention(pdl, monkeypatch):
         if pdl:
             update_queries()
         actual = attention.fused_dsv4_dspark_attention(**inputs, pdl=pdl)
+    launch.assert_called_once()
     if pdl:
         queries.zero_()
     graph.replay()
@@ -175,7 +201,9 @@ def test_k64_paged_attention(pdl, monkeypatch):
     inputs["positions"].zero_()
     inputs["valid_lengths"].zero_()
     inputs["kv_pages"].fill_(float("nan"))
+    inputs["attn_sink"][0] = -torch.inf
     graph.replay()
+    assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, _reference(**inputs), rtol=5e-2, atol=3e-2)
 
 
@@ -210,7 +238,13 @@ def test_single_step_adp_proposal(monkeypatch, use_fp8):
     state = model._compact_tp_argmax = dspark.CompactTPArgmax()
     state.prepare(model.lm_head, markov)
     assert (state._head_fp8 is not None) == use_fp8
+    from tensorrt_llm._torch.kernels.blackwell import argmax_epilogue as head
+
+    if not use_fp8:
+        monkeypatch.setattr(head, "_COMPILED_HEADS", {})
     state.prewarm_fused_k1(model.lm_head, batch)
+    if not use_fp8:
+        assert head.is_bf16_argmax_ready(batch, vocab, model.lm_head.weight.device, add_base=True)
     residual = _bf16(batch, 1, 4, hidden)
     with patch.object(dspark, "IS_FLASHINFER_AVAILABLE", False):
         assert not model._fuses_local_moe_boundary(residual, batch)
@@ -246,6 +280,57 @@ def test_single_step_adp_proposal(monkeypatch, use_fp8):
     bonus.add_(17)
     graph.replay()
     assert torch.equal(tokens, expected())
+
+
+@pytest.mark.skipif(
+    not dspark.IS_FLASHINFER_AVAILABLE, reason="The local boundary requires FlashInfer RMSNorm"
+)
+def test_local_moe_stage_handoff(monkeypatch):
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeSharedAdd
+
+    batch, hidden = 64, 5120
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    torch.nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(mapping=SimpleNamespace(enable_attention_dp=True))
+    model.block_size = 1
+    model.embed_tokens = SimpleNamespace(tp_size=2)
+    model._attn_params = {"window_size": 1}
+    ids = torch.arange(batch, device="cuda")
+    residual = _bf16(batch, 1, 4, hidden)
+    layer = _bf16(batch, 1, hidden)
+    model.forward_embed = Mock(return_value=(residual, layer[:, 0], ids))
+    model._dspark_freqs_table = Mock(return_value=torch.ones(batch + 1, 1, device="cuda"))
+    model.forward_head = Mock(return_value=(ids, None))
+    monkeypatch.setattr(dspark, "dspark_attention_forward_batched", Mock(return_value=layer))
+
+    norm = RMSNorm(hidden_size=hidden, eps=1e-6, dtype=torch.bfloat16, device=torch.device("cuda"))
+    norm.weight.data.fill_(1)
+    pre, post, comb = [torch.rand(batch, 1, 4, n, device="cuda") for n in (1, 1, 4)]
+    shared = MoeSharedAdd(_bf16(batch, hidden), _bf16(batch, hidden))
+    ffn = Mock(return_value=(residual, pre, post, comb, layer, None))
+    entry = mHC(4, hidden, 1, single_pass_boundary=True).cuda()
+    for param in entry.parameters():
+        param.zero_()
+    entry.post_load_weights()
+    first = SimpleNamespace(pre_mapping_lagged=Mock(return_value=(pre, post, comb, layer, None)))
+    model.mtp_layers = [
+        SimpleNamespace(
+            _dspark_attn={},
+            hc_attn=mixer,
+            hc_ffn=SimpleNamespace(fused_hc_lagged=ffn),
+            input_layernorm=norm,
+            post_attention_layernorm=norm,
+            mlp=Mock(return_value=shared),
+            markov_head=None,
+            norm=norm,
+        )
+        for mixer in (first, entry)
+    ]
+    model.forward_batched(None, ids, ids, kv_windows=_bf16(batch, 2, 1, 1), slots=ids)
+    assert ffn.call_count == 2
+    second_residual = ffn.call_args.args[1]
+    expected = mhc_post_update(shared.finalize(), residual[:, 0], post, comb)
+    torch.testing.assert_close(second_residual[:, 0], expected)
 
 
 def test_multi_cta_padding_and_forced_accept_replay():
@@ -285,6 +370,8 @@ def test_multi_cta_padding_and_forced_accept_replay():
         )
 
     step()
+    initialized[1::3] = False
+    expected_state = tuple(t.clone() for t in (ctx, valid, initialized))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         accepted, counts, bonus, rows, start, valid_out, *_ = step()
@@ -294,6 +381,21 @@ def test_multi_cta_padding_and_forced_accept_replay():
         want = 1 + (pool[(step_id * 17 + ids * 5) % 256] < 0.5).long()
         assert counter.item() == step_id
         assert torch.equal(counts.long(), want)
+        prepare.dspark_generation_prepare(
+            positions.int().view(batch, 2),
+            want.to(counts.dtype),
+            positions,
+            slots,
+            *expected_state,
+            gen_start=0,
+            num_rows=2 * batch,
+            scratch_slot=batch,
+            draft_len=1,
+            window=128,
+            position_cap=None,
+        )
+        for actual, expected in zip((ctx, valid, initialized), expected_state):
+            assert torch.equal(actual[:-1], expected[:-1])
         assert torch.equal(accepted.flatten().long(), positions)
         assert torch.equal(rows, 2 * ids + want - 1)
         assert torch.equal(bonus, rows)
