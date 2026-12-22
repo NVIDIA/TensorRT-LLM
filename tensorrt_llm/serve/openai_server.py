@@ -3849,6 +3849,49 @@ class OpenAIServer:
         finally:
             _record_input_processing("total", input_started)
 
+    @staticmethod
+    async def _merge_generators(generators: List[AsyncIterator[Any]]):
+        result_queue: asyncio.Queue[tuple[object, Any]] = asyncio.Queue()
+        _item = object()
+        _done = object()
+        _error = object()
+
+        async def producer(generator: AsyncIterator[Any]):
+            try:
+                async for output in generator:
+                    result_queue.put_nowait((_item, output))
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                result_queue.put_nowait((_error, exc))
+            finally:
+                result_queue.put_nowait((_done, None))
+
+        tasks = [
+            asyncio.create_task(producer(generator))
+            for generator in generators
+        ]
+        remaining = len(tasks)
+        try:
+            while remaining > 0:
+                kind, payload = await result_queue.get()
+                if kind is _done:
+                    remaining -= 1
+                elif kind is _error:
+                    raise payload
+                else:
+                    yield payload
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for generator in generators:
+                aclose = getattr(generator, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+
     async def openai_completion(self, request: CompletionRequest,
                                 raw_request: Request) -> Response:
 
@@ -3923,33 +3966,19 @@ class OpenAIServer:
                 yield f"data: {error_data}\n\n"
                 yield "data: [DONE]\n\n"
 
-        async def merge_generators(generators: List[AsyncIterator[Any]]):
-            result_queue = asyncio.Queue()
-            finished = [False] * len(generators)
-
-            async def producer(generator: AsyncIterator[Any], idx: int):
-                async for output in generator:
-                    await result_queue.put(output)
-                finished[idx] = True
-
-            tasks = [
-                asyncio.create_task(producer(generator, idx))
-                for idx, generator in enumerate(generators)
-            ]
-
-            while not all(finished) or not result_queue.empty():
-                output = await result_queue.get()
-                yield output
-            await asyncio.gather(*tasks)
-
         async def generator_wrapper(generator: AsyncIterator[Any]):
-            first_response = await anext(generator)
-            raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
-            )
-            yield first_response
-            async for output in generator:
-                yield output
-            yield "data: [DONE]\n\n"
+            try:
+                first_response = await anext(generator)
+                raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
+                )
+                yield first_response
+                async for output in generator:
+                    yield output
+                yield "data: [DONE]\n\n"
+            finally:
+                aclose = getattr(generator, "aclose", None)
+                if aclose is not None:
+                    await aclose()
 
         promises: list[RequestOutput] = []
         disconnect_tasks: list[asyncio.Task[None]] = []
@@ -4076,8 +4105,8 @@ class OpenAIServer:
                     completion_generator(promise, params) for promise, params in
                     zip(promises, postproc_params_collection)
                 ]
-                response_generator = merge_generators(generators) if len(
-                    promises) > 1 else generators[0]
+                response_generator = self._merge_generators(
+                    generators) if len(promises) > 1 else generators[0]
                 http_response = StreamingResponse(
                     content=generator_wrapper(response_generator),
                     media_type="text/event-stream")

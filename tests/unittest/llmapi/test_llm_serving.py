@@ -281,3 +281,72 @@ def test_openai_completion_list_prompt_stream_reuses_stream_metadata() -> None:
     assert choice_indexes == {0, 1}
     assert {args.stream_response_id for args in generator.postproc_args} == ids
     assert {args.stream_created for args in generator.postproc_args} == created
+
+
+def test_merge_generators_trailing_await_does_not_deadlock() -> None:
+    async def prompt_0():
+        yield "chunk-0"
+        await asyncio.sleep(0.01)
+
+    async def prompt_1():
+        yield "chunk-1"
+        await asyncio.sleep(0.03)
+
+    async def run():
+        return [chunk async for chunk in OpenAIServer._merge_generators([prompt_0(), prompt_1()])]
+
+    collected = asyncio.run(asyncio.wait_for(run(), timeout=1.0))
+    assert sorted(collected) == ["chunk-0", "chunk-1"]
+
+
+def test_merge_generators_aclose_cancels_producer_tasks() -> None:
+    async def run():
+        cancelled = [False, False]
+        started = [asyncio.Event(), asyncio.Event()]
+
+        async def slow_prompt(idx: int):
+            try:
+                yield f"chunk-{idx}"
+                started[idx].set()
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                cancelled[idx] = True
+                raise
+
+        merged = OpenAIServer._merge_generators([slow_prompt(0), slow_prompt(1)])
+        first = await anext(merged)
+        assert first in {"chunk-0", "chunk-1"}
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started)), timeout=1.0)
+        await asyncio.wait_for(merged.aclose(), timeout=1.0)
+        assert cancelled == [True, True]
+
+    asyncio.run(run())
+
+
+def test_merge_generators_propagates_producer_exception_and_cancels_siblings() -> None:
+    async def run():
+        sibling_cancelled = False
+
+        async def failing_prompt():
+            yield "before-error"
+            await asyncio.sleep(0.01)
+            raise RuntimeError("producer failed")
+
+        async def slow_sibling():
+            nonlocal sibling_cancelled
+            try:
+                await asyncio.sleep(10.0)
+                yield "never"
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+        collected = []
+        with pytest.raises(RuntimeError, match="producer failed"):
+            async for chunk in OpenAIServer._merge_generators([failing_prompt(), slow_sibling()]):
+                collected.append(chunk)
+
+        assert collected == ["before-error"]
+        assert sibling_cancelled is True
+
+    asyncio.run(asyncio.wait_for(run(), timeout=1.0))
