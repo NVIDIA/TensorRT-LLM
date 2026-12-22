@@ -419,11 +419,12 @@ class MoeSharedAdd:
 
 @dataclass
 class MoeCombinePlane:
-    """Unreduced BF16 MoE combine plane folded into :func:`mhc_post_collapse_norm`.
+    """Borrowed expert rows for the next mHC or Engram boundary.
 
     Attributes:
         shared: ``[M, H]`` bf16 shared-expert output tensor added to the combined routed output.
-        combine_plane: ``[M, topk, H]`` bf16 unreduced per-slot expert combine plane.
+        combine_plane: BF16 rows [M, topk, H] or packed E2M1 bytes [M, topk, H/2].
+        fp4_scales: BF16 maxima [M, topk, H/16] for packed Engram inputs only.
         topk_idx: ``[M, topk]`` int32 or int64 expert indices; slots outside ``[0, num_experts)``
             are skipped when ``num_experts > 0``.
         num_experts: Total number of experts for validity masking; ``<= 0`` disables masking.
@@ -447,6 +448,7 @@ class MoeCombinePlane:
     is_live: Callable[[], bool] | None = None
     shared_live_row_word: torch.Tensor | None = None
     shared_live_rows: int | None = None
+    fp4_scales: torch.Tensor | None = None
 
     @property
     def shape(self) -> torch.Size:
@@ -458,6 +460,34 @@ class MoeCombinePlane:
                 "MoeCombinePlane workspace was overwritten by a subsequent MoE launch "
                 "before this combine plane was consumed."
             )
+
+    def engram_fp4_inputs(
+        self, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+        """Return eligible packed inputs or None for caller fallback. Stale views raise."""
+        if (
+            self.fp4_scales is None
+            or self.topk_idx is None
+            or self.num_experts <= 0
+            or self.single_round
+            or self.topk_score is not None
+            or self.shared_live_row_word is not None
+            or self.shared.shape != (rows, 5120)
+        ):
+            return None
+        self._check_live()
+        packed = self.combine_plane[:rows]
+        scales = self.fp4_scales[:rows]
+        indices = self.topk_idx[:rows]
+        if (
+            packed.shape != (rows, 6, 2560)
+            or scales.shape != (rows, 6, 320)
+            or indices.shape != (rows, 6)
+            or indices.dtype != torch.int64
+            or any(not t.is_contiguous() or t.data_ptr() % 16 for t in (packed, scales, indices))
+        ):
+            return None
+        return packed, scales, indices, self.num_experts
 
     def fold_spec(
         self, m: int, hidden: int, device: torch.device | None = None
@@ -553,7 +583,19 @@ class MoeCombinePlane:
         else:
             valid = None
         for k in range(topk):
-            term = plane[:, k, :].float()
+            if self.fp4_scales is None:
+                term = plane[:, k, :].float()
+            else:
+                # Decode E2M1 with device operations if the next layer materializes the state.
+                raw = plane[:, k, :]
+                codes = torch.stack((raw & 15, raw >> 4), dim=-1).reshape(m, hidden)
+                mag = codes & 7
+                values = torch.where(
+                    mag < 4, mag.float() * 0.5, (2 + (mag & 1)) << (mag >= 6).byte()
+                )
+                signed = torch.where(codes < 8, values, -values)
+                scale = self.fp4_scales[:m, k].float() * (1.0 / 6.0)
+                term = (signed.view(m, -1, 16) * scale.unsqueeze(-1)).view(m, hidden)
             if valid is not None:
                 term = torch.where(valid[:, k : k + 1], term, torch.zeros_like(term))
             if self.topk_score is not None:
