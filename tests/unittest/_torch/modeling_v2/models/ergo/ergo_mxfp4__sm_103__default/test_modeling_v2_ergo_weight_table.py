@@ -210,11 +210,14 @@ def checkpoint_layout(cfg) -> dict:
     return out
 
 
-def _core(cfg, sharding: _Sharding, rank: int) -> SimpleNamespace:
+def _core(cfg, sharding: _Sharding, rank: int, load_balancer=None) -> SimpleNamespace:
     """The configuration surface `dims` reads, on rank `rank` of `sharding`."""
     core = SimpleNamespace(
         model_config=SimpleNamespace(
-            pretrained_config=cfg, mapping=sharding.mapping(rank), torch_dtype=BF16
+            pretrained_config=cfg,
+            mapping=sharding.mapping(rank),
+            torch_dtype=BF16,
+            moe_load_balancer=load_balancer,
         )
     )
     core.dims = TABLE.dims(core)
@@ -385,12 +388,20 @@ def _random_checkpoint(cfg, seed: int) -> dict:
     return out
 
 
-def _load(cfg, sharding: _Sharding, rank: int, tensors: dict, lm_head_rows: int | None = None):
+def _load(
+    cfg,
+    sharding: _Sharding,
+    rank: int,
+    tensors: dict,
+    lm_head_rows: int | None = None,
+    *,
+    load_balancer=None,
+):
     """Load `tensors` into the share of rank `rank` of `sharding`, every value poisoned first.
 
     Returns the parts of the engine model `load` fills, and the recording checkpoint view.
     """
-    core = _core(cfg, sharding, rank)
+    core = _core(cfg, sharding, rank, load_balancer)
     core.w = TABLE.declare(core.dims)
     if lm_head_rows is None:
         lm_head_rows = sharding.lm_head_rows
@@ -633,3 +644,34 @@ def test_router_and_shared_expert_are_loaded_out_by_in(sharding):
         units = _block(sharding.part(rank), share.dense)
         assert torch.equal(weights["l0_dense_up"].data, up[units, :])
         assert torch.equal(weights["l0_dense_down"].data, down[:, units])
+
+
+@pytest.mark.parametrize("rank", [0, 7])
+def test_static_replica_load_reads_both_expert_windows_in_slot_order(rank):
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+
+    cfg = _small_cfg()
+    tensors = _random_checkpoint(cfg, 481)
+    local = cfg.num_experts // 8
+    slots = [
+        block * local + n for r in range(8) for block in (r, (r - 1) % 8) for n in range(local)
+    ]
+    lb = MoeLoadBalancerConfig(
+        num_slots=2 * cfg.num_experts,
+        initial_global_assignments={i: slots for i in range(1, cfg.num_hidden_layers)},
+    )
+    model, checkpoint = _load(cfg, _TP8, rank, tensors, load_balancer=lb)
+    for i in range(1, cfg.num_hidden_layers):
+        for role, source in (
+            ("fc1_w", "up_proj"),
+            ("fc1_s", "up_proj_scale"),
+            ("fc2_w", "down_proj"),
+            ("fc2_s", "down_proj_scale"),
+            ("expert_norm", "expert_output_norm.scale"),
+        ):
+            key = f"layers.{i}.feed_forward.{source}"
+            intervals = [slice(r * local, (r + 1) * local) for r in (rank, (rank - 1) % 8)]
+            assert [window for name, window in checkpoint.reads if name == key] == intervals
+            assert torch.equal(
+                model.model.w[f"l{i}_{role}"], torch.cat([tensors[key][sl] for sl in intervals])
+            )

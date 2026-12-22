@@ -16,6 +16,9 @@ The ModelCore is built on CPU at a small config. Its ops, its collectives and th
 DSpark builders are replaced by stand-ins. No GPU, no checkpoint.
 """
 
+import weakref
+from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -213,12 +216,15 @@ class _MoeStandIns:
         monkeypatch.setattr(modeling, "allgather", self._allgather)
         monkeypatch.setattr(modeling, "reducescatter", self._reducescatter)
         monkeypatch.setattr(
-            modeling, "ergo_feed_forward_join", lambda routed, shared, *args: (routed, shared)
+            modeling,
+            "ergo_feed_forward_join",
+            lambda routed, shared, *args, prefill_sms: (routed, shared),
         )
         # The sum over the TP group, as a rank sees it when the other ranks add nothing.
         monkeypatch.setattr(modeling, "_tp_sum", lambda core: lambda x: x)
 
-    def _experts(self, x, ids, weights, *operands):
+    def _experts(self, x, ids, weights, *operands, decode_plan):
+        assert decode_plan is None
         assert torch.equal(ids, x.long()), "a call's ids are not those of its rows"
         assert torch.equal(weights, x), "a call's weights are not those of its rows"
         self.calls.append(x)
@@ -331,7 +337,8 @@ def _drafter_config_as_built(monkeypatch, **declared) -> tuple:
     # checkpoint does not declare is absent from it.
     draft_config = SimpleNamespace(
         pretrained_config=ErgoConfig(**declared),
-        quant_config=SimpleNamespace(kv_cache_quant_algo=None),
+        quant_config=SimpleNamespace(quant_algo=None, kv_cache_quant_algo=None),
+        torch_dtype=torch.bfloat16,
         extra_attrs=None,
     )
     built = []
@@ -395,3 +402,401 @@ def test_a_drafter_that_declares_no_causality_is_built_causal(monkeypatch):
 def test_a_drafter_that_declares_its_causality_is_built_as_declared(monkeypatch, declared):
     built = _drafter_config_as_built(monkeypatch, **declared)
     assert built == (declared.get("is_causal"), declared.get("sliding_window_non_causal"))
+
+
+def test_global_target_uses_the_current_steps_pages(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.ergo.cache_layout import GlobalAttentionPaths
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        E4m3AttentionPages,
+        KVCacheManagerV2,
+    )
+
+    monkeypatch.setattr(modeling, "_tp_sum", lambda _: lambda x: x)
+    cfg = _model_config(_TEP4)
+    cfg.pretrained_config.global_attention_every_n_layers = 2
+
+    def paths(_):
+        def prefill(qkv, out, pages, table, md, rows):
+            assert table.shape == (md.num_seqs, 2, 1)
+            return out.copy_(pages + table[:, 1, 0])
+
+        def decode(qkv, out, pages, table, md, rows):
+            assert table.shape == (md.num_seqs, 2, 1)
+            return out.copy_(pages + table[:, 0, 0])
+
+        return GlobalAttentionPaths(lambda _md, _floors: prefill, lambda _md, _floors: decode)
+
+    core = modeling.ErgoMxfp4DefaultModelingV2(cfg, prepare_global_attention=paths)
+    assert [s.storage_dtype for s in cfg.kv_cache_layer_specs] == [None, torch.float8_e4m3fn, None]
+    core.post_load_weights()
+    default = _core(_TEP4)
+    default.post_load_weights()
+    offsets = torch.arange(2 * 4 * 2, dtype=torch.int32).reshape(2, 4, 2, 1)
+    for manager_marker, contexts in ((10, 1), (20, 1), (20, 0)):
+        manager = object.__new__(KVCacheManagerV2)
+        manager.layer_offsets = {1: 0}
+        manager._e4m3_attention_pages = (E4m3AttentionPages(torch.tensor(manager_marker), 1),)
+        md = SimpleNamespace(kv_cache_manager=manager, num_contexts=contexts, num_seqs=2)
+        global_attn, swa = core._select_target(md)._step_attention(md)
+        assert swa is modeling.thop_attention
+        assert default._select_target(md)._step_attention(md) == (swa, swa)
+        out = torch.empty(2, dtype=torch.int32)
+        result = global_attn(
+            q=None,
+            output=out,
+            local_layer_idx=1,
+            predicted_tokens_per_seq=9,
+            kv_cache_block_offsets=offsets,
+        )
+        assert result is out and torch.equal(result, manager_marker + offsets[1, :2, contexts, 0])
+
+
+@pytest.mark.parametrize("layout", [_TEP4, _TEP8], ids=["two-kv-heads", "one-kv-head"])
+def test_paged_decoder_publishes_mixed_layout_without_changing_native_core(layout, monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention import (
+        mixed_global_attention as mixed,
+    )
+
+    cfg = _model_config(layout)
+    cfg.pretrained_config.num_attention_heads = 64
+    cfg.pretrained_config.head_dim = 128
+    cfg.pretrained_config.global_attention_every_n_layers = 2
+    cfg.pretrained_config.max_position_embeddings = 512
+    cfg.max_seq_len = 257
+    cfg.max_batch_size = 4
+    monkeypatch.setattr(modeling, "_tp_sum", lambda _: lambda x: x)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=152)
+    )
+    # No GPU JIT in a meta construction; still execute the real per-role and scratch factories.
+    monkeypatch.setattr(
+        mixed.VerifyPlan, "prepare", lambda _dev, capacity: SimpleNamespace(max_batch=capacity)
+    )
+    monkeypatch.setattr(mixed.ContextReadPlan, "prepare", lambda _dev: object())
+    monkeypatch.setattr(
+        mixed.GenerationReadPlan, "prepare", lambda _ctx: SimpleNamespace(bind=lambda *_: None)
+    )
+    worker = modeling.ModelingV2ErgoMxfp4Sm103Paged
+    with torch.device("meta"):
+        body = worker._build_decoder(cfg)
+        body.post_load_weights()
+        native = modeling.ModelingV2ErgoMxfp4Sm103Default._build_decoder(_model_config(layout))
+        native.post_load_weights()
+    assert worker.requires_kv_cache_manager_v2()
+    assert [s.storage_dtype for s in cfg.kv_cache_layer_specs] == [None, torch.float8_e4m3fn, None]
+    assert isinstance(
+        body._select_target(SimpleNamespace(num_contexts=0)), modeling._PagedGlobalTarget
+    )
+    prefill = body._select_target(SimpleNamespace(num_contexts=1))
+    assert type(prefill) is (
+        modeling._PagedPrefillTarget if layout == _TEP4 else modeling._PagedGlobalTarget
+    )
+    assert type(native._select_target(SimpleNamespace(num_contexts=0))) is modeling._Target
+    cfg.max_batch_size = 129
+    with pytest.raises(ValueError, match="worker batch"):
+        worker._build_decoder(cfg)
+
+
+def test_recovery_shell_publishes_only_its_own_loaded_layout(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+
+    paged = modeling.ModelingV2ErgoMxfp4Sm103Paged
+    recovery = modeling.ModelingV2ErgoMxfp4Sm103PagedRecovery
+    trained = [0, 2]
+    draft = SimpleNamespace(
+        target_layer_ids=trained, block_size=8, reads_managed_ctx_pages=lambda page: page == 32
+    )
+
+    def init_weights(shell, body, *, config, **_):
+        torch.nn.Module.__init__(shell)
+        shell.model = body
+        shell.model_config = config
+
+    def attach_drafter(shell, *_):
+        shell.draft_model = draft
+
+    # Only the shared LM head and external drafter are substitutes, not the decoder or runtime hook.
+    monkeypatch.setattr(modeling.DecoderModelForCausalLM, "__init__", init_weights)
+    monkeypatch.setattr(paged, "_build_dspark", attach_drafter)
+    cfg = _model_config(_TEP4)
+    cfg.pretrained_config.num_attention_heads = 64
+    cfg.pretrained_config.head_dim = 128
+    cfg.pretrained_config.global_attention_every_n_layers = 2
+    cfg.pretrained_config.max_position_embeddings = 512
+    cfg.max_seq_len, cfg.max_batch_size = 257, 4
+    spec = SimpleNamespace(
+        spec_dec_mode=SimpleNamespace(is_dspark=lambda: True, use_one_engine=lambda: True),
+        draft_is_embedded_in_target=False,
+        enable_confidence_scheduling=False,
+        use_rejection_sampling=True,
+        use_ancestral_draft_sampling=True,
+        tokens_per_gen_step=9,
+        block_size=8,
+        target_layer_ids=trained.copy(),
+    )
+    cfg.spec_config = spec
+    with torch.device("meta"):
+        model = recovery(cfg)
+        ordinary = paged(cfg)
+        plan = runtime_hooks_of(model).context_cache_plan
+        assert plan.local_layers == (True, False, True)
+        assert plan.attention_window == 512 and plan.capture_layers == (0, 2)
+        assert plan.minimum_saving == 8192
+        assert runtime_hooks_of(ordinary).context_cache_plan is None
+        assert runtime_hooks_of(recovery).context_cache_plan is None
+        for invalid in ([2, 0], [False, 2], [0], None):
+            spec.target_layer_ids = invalid
+            with pytest.raises(ValueError, match="projection order"):
+                recovery(cfg)
+        trained[:] = [1, 2]
+        spec.target_layer_ids = [1, 2]
+        second = runtime_hooks_of(recovery(cfg)).context_cache_plan
+        assert second.capture_layers == (1, 2) and plan.capture_layers == (0, 2)
+        draft.block_size = 4
+        with pytest.raises(ValueError, match="trained DSpark block width"):
+            recovery(cfg)
+        draft.block_size = 8
+        draft.reads_managed_ctx_pages = lambda _: False
+        with pytest.raises(ValueError, match="managed context pages"):
+            recovery(cfg)
+        spec.tokens_per_gen_step = 1
+        with pytest.raises(ValueError, match="standalone linear DSpark"):
+            recovery(cfg)
+
+
+def test_window_policy_accepts_ordinary_requests_only_during_kv_sizing():
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default.window_manager import (
+        ErgoContextWindows,
+    )
+
+    owner = MagicMock(is_estimating_kv_cache=True)
+    policy = ErgoContextWindows(owner)
+    matches = MagicMock(manager=owner.impl)
+    matches.open.return_value = None
+    policy._window_matches = matches
+    req = MagicMock(py_request_id=1, is_context_only_request=False, is_dummy=False)
+
+    assert policy.match(req, None, MagicMock()) == (None, None)
+    assert matches.open.call_args.kwargs["eligible"] is False
+
+    owner.is_estimating_kv_cache = False
+    with pytest.raises(RuntimeError, match="bound native context worker"):
+        policy.match(req, None, MagicMock())
+    matches.open.assert_called_once()
+
+
+def test_prefill_replay_rebinds_pages_and_does_not_retain_the_profiling_manager(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.ergo.cache_layout import GlobalAttentionPaths
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import (
+        prefill_attention,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default.window_manager import (
+        ErgoContextWindowPlan,
+        ErgoContextWindows,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default.window_ring import (
+        WindowRing,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        E4m3AttentionPages,
+        KVCacheManagerV2,
+    )
+
+    # A deterministic CPU attention substitute makes every request's physical page, length
+    # and protected boundary visible in the output of the real shell/target binding.
+    def bind(md, floors):
+        def attend(q, out, pages, table, metadata, rows):
+            assert metadata is md and rows == 1
+            values = pages[table[:, 0, 0].long()] + torch.tensor(floors)
+            return out.copy_(q + values.repeat_interleave(md.prompt_lens_cpu_runtime)[:, None])
+
+        return attend
+
+    monkeypatch.setattr(modeling, "_tp_sum", lambda _: lambda x: x)
+    cfg = _model_config(_TEP4)
+    cfg.pretrained_config.global_attention_every_n_layers = 2
+    cfg.spec_config = SimpleNamespace(target_layer_ids=[0, 2])
+    core = modeling.ErgoMxfp4DefaultModelingV2(
+        cfg, prepare_global_attention=lambda _: GlobalAttentionPaths(bind, None)
+    )
+    core.post_load_weights()
+    for invalid in ((2, 0), (0, 0), (True, 2), (), (0, len(core.is_local))):
+        with pytest.raises(ValueError, match="capture layers in projection order"):
+            ErgoContextWindowPlan(core.window, tuple(core.is_local), invalid, 0)
+    monkeypatch.setattr(
+        core._prefill, "step_args", lambda md: {"kv_cache_block_offsets": md.kv_cache_block_offsets}
+    )
+    # Run the real shell around the runner's two body modes: capture retains the break and
+    # its bucket views; replay bypasses the Python body entirely.
+    shell = object.__new__(modeling.ModelingV2ErgoMxfp4Sm103Default)
+    torch.nn.Module.__init__(shell)
+    shell.model = core
+    shell.draft_model = SimpleNamespace(target_layer_ids=[0, 2])
+    shell.spec_decode_fast_paths = False
+    shell.layer_idx = -1
+    shell._verify_logits = lambda hidden, *_: (hidden, False)
+    q = torch.arange(8).view(8, 1)
+    out = torch.empty_like(q)
+    recorded = []
+    draft_spans = []
+    fail_draft = False
+
+    def record(*args, inner):
+        recorded.append(partial(inner, *args))
+        return inner(*args)
+
+    def body(attn_metadata, **kwargs):
+        if recorded:
+            recorded[0]()
+        else:
+            core._prefill._body_attention(attn_metadata, None)(q, out, 1)
+        return out
+
+    def draft(attn_metadata, hidden_states, **kwargs):
+        if fail_draft:
+            raise ArithmeticError("draft epilogue failed")
+        draft_spans.append(
+            attn_metadata.kv_cache_manager.draft_context_write_spans(
+                attn_metadata.request_ids, attn_metadata.num_contexts
+            )
+        )
+        return hidden_states
+
+    monkeypatch.setattr(prefill_attention, "eager_on_graph", record)
+    monkeypatch.setattr(core, "forward", body)
+    shell.spec_worker = draft
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: None)
+    ring = MagicMock(spec=WindowRing)
+    ring.use.side_effect = lambda _: nullcontext()
+    monkeypatch.setattr(WindowRing, "try_admit", lambda *_: ring)
+
+    def run(ids, lengths, matches, page_ids, base):
+        nonlocal fail_draft
+        manager = object.__new__(KVCacheManagerV2)
+        if matches:
+            manager._context_cache_policy = ErgoContextWindows(manager)
+            manager._context_cache_policy._layout = ErgoContextWindowPlan(
+                core.window, tuple(core.is_local), (0, 2), 0
+            )
+            manager.kv_cache_map = {}
+            manager._stream = None
+            manager.enable_swa_scratch_reuse = False
+            manager._use_per_layer_page_tables = True
+            for rid, matched in matches.items():
+                req = SimpleNamespace(
+                    py_request_id=rid,
+                    is_context_only_request=True,
+                    is_dummy=False,
+                    is_first_context_chunk=True,
+                    context_current_position=8,
+                    context_chunk_size=lengths[ids.index(rid)],
+                    prompt_len=128,
+                )
+                cache = manager.kv_cache_map[rid] = SimpleNamespace(
+                    id=rid,
+                    num_committed_tokens=matched,
+                    is_active=True,
+                )
+                plan = SimpleNamespace(start=8, global_write_floor=matched, draft_write_floor=9)
+                claim = SimpleNamespace(
+                    cache=cache, matched=matched, selection=SimpleNamespace(recovery=plan)
+                )
+                assert manager.context_cache_policy.try_admit_window(
+                    req, SimpleNamespace(claim=claim)
+                )
+        manager.layer_offsets = {1: 0}
+        pages = torch.arange(4) + base
+        manager._e4m3_attention_pages = (E4m3AttentionPages(pages, 0),)
+        md = _step(contexts=lengths)
+        md.kv_cache_manager = manager
+        md.kv_cache_block_offsets = torch.tensor(page_ids).view(1, 2, 1, 1).expand(-1, -1, 2, -1)
+        md.prompt_lens_cpu_runtime = torch.tensor(lengths, dtype=torch.int32)
+        md.kv_lens_runtime = md.kv_lens_cuda_runtime = md.prompt_lens_cpu_runtime + 8
+        md.request_ids, md.max_seq_len = ids, 128
+        md.padded_num_tokens = None
+        out.fill_(-1)
+        spec = SimpleNamespace(is_layer_capture=lambda _: False, layers_to_capture=[0, 2])
+        if matches:
+            with pytest.raises(RuntimeError, match="draft worker"):
+                shell.forward(md)
+            shell.spec_worker = None
+            with pytest.raises(RuntimeError, match="draft worker"):
+                shell.forward(md, spec_metadata=spec)
+            shell.spec_worker = draft
+            for obj, attr in (
+                (shell.draft_model, "target_layer_ids"),
+                (cfg.spec_config, "target_layer_ids"),
+                (spec, "layers_to_capture"),
+            ):
+                with monkeypatch.context() as change:
+                    change.setattr(obj, attr, [1, 2])
+                    with pytest.raises(RuntimeError, match="Draft capture layers"):
+                        shell.forward(md, spec_metadata=spec)
+                assert torch.all(out == -1) and draft_spans == [None]
+            with monkeypatch.context() as change:
+                change.setattr(core, "window", core.window + 1)
+                with pytest.raises(RuntimeError, match="Target windows"):
+                    shell.forward(md, spec_metadata=spec)
+            fail_draft = True
+            with pytest.raises(ArithmeticError, match="draft epilogue failed"):
+                shell.forward(md, spec_metadata=spec)
+            fail_draft = False
+        result = shell.forward(md, spec_metadata=spec)
+        return result.flatten().tolist(), weakref.ref(manager)
+
+    captured, old_manager = run([71, 87], [1, 3], {}, [3, 0], 10)
+    assert captured == [13, 11, 12, 13, 0, 0, 0, 0]
+    assert old_manager() is None
+    replayed, new_manager = run([87, 71], [2, 1], {71: 32, 87: 16}, [1, 2], 20)
+    assert replayed == [37, 38, 56, 0, 0, 0, 0, 0]
+    assert draft_spans == [None, {87: (8, 10, 9), 71: (8, 9, 9)}]
+    assert new_manager() is None and len(recorded) == 1
+    with pytest.raises(ValueError, match="bucket"):
+        run([71, 87], [4, 5], {}, [0, 1], 0)
+    with pytest.raises(RuntimeError, match="no live step"):
+        recorded[0]()
+
+
+def test_aggregate_global_attention_keeps_output_and_rebinds_the_live_rows(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import (
+        paged_attention,
+    )
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
+
+    class Pages:
+        def prepare(self, md):
+            return md.kv_cache_block_offsets
+
+        def attend(self, page, q, out, layer, gen_rows):
+            out.copy_(q + page + gen_rows)
+
+    cfg = _model_config(_TEP4)
+    cfg.pretrained_config.global_attention_every_n_layers = 2
+    monkeypatch.setattr(paged_attention, "GlobalAttention", lambda *_: Pages())
+    monkeypatch.setattr(modeling, "_tp_sum", lambda _: lambda x: x)
+    core = modeling.ModelingV2ErgoMixedGlobalKV._build_decoder(cfg)
+    core.post_load_weights()
+    md = _step(contexts=(3,))
+    md.kv_cache_block_offsets = torch.tensor(5)
+    md.kv_cache_manager = None
+    md.max_seq_len = 32
+    target = core._select_target(md)
+    monkeypatch.setattr(target, "step_args", lambda _: {})
+    q = torch.arange(3, dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    assert target._body_attention(md, None)(q, out, 1) is out
+    torch.testing.assert_close(out, q + 6, rtol=0, atol=0)
+
+    with enable_breakable_cuda_graph():
+        with core.prefill_step(md, None, drafter=None):
+            replay = target._body_attention(md, None)
+            replay(q, out, 1)
+        md = _step(contexts=(1,))
+        md.kv_cache_block_offsets = torch.tensor(17)
+        md.kv_cache_manager = None
+        md.max_seq_len = 32
+        with core.prefill_step(md, None, drafter=None):
+            assert replay(q, out, 1) is out
+        torch.testing.assert_close(out, torch.tensor([18, 0, 0], dtype=q.dtype), rtol=0, atol=0)
+        with pytest.raises(RuntimeError, match="no live step"):
+            replay(q, out, 1)

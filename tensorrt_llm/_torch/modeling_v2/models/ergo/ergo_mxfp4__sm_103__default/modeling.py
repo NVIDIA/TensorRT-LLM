@@ -11,7 +11,7 @@ else is derived from the engine's `Mapping`, in one of two forms:
 * attention DP (four or eight ranks in one node, or eight or sixteen over four-GPU nodes):
   every rank holds whole attention, dense and shared-expert weights and its own requests.
 
-The KV pool holds bf16, or fp8-e4m3 at scale 1.0 under `kv_cache_config.dtype: fp8`.
+The native KV pool supports BF16 and FP8. Mixed storage uses E4M3 for global layers only.
 
 Per layer, on an fp32 residual stream `h`, under attention TP:
 
@@ -75,7 +75,10 @@ embeds its anchor and mask tokens with this model's embedding, `embed_tokens`.
 Weights are ModelCore-owned and declared in the sibling weights.py.
 """
 
-from typing import Callable, NamedTuple
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import replace
+from typing import TYPE_CHECKING, Callable, NamedTuple
 
 import torch
 from torch import nn
@@ -86,6 +89,7 @@ from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
@@ -102,23 +106,41 @@ from tensorrt_llm._torch.models.modeling_speculative import (
     get_draft_model,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS
 from tensorrt_llm._utils import get_hf_rope_theta, mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..cache_layout import GlobalAttention, GlobalAttentionPaths, global_e4m3_layer_specs
 from ..ops.activation.ergo_relu2 import ergo_relu2
 from ..ops.attention.ergo_qk_norm import ergo_qk_norm
+from ..ops.comm.ergo_collective_join import (
+    ExpertShard,
+    ergo_collective_experts,
+    ergo_collective_join,
+)
 from ..ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
 from ..ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
+from ..ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_replica_slots
 from ..ops.moe.ergo_router import DOT_ROWS, ergo_router, ergo_router_logits
 from ..ops.residual.ergo_gated_residual import (
+    PERSISTENT_JOIN_MIN_ROWS,
     ergo_feed_forward_join,
     ergo_gated_residual,
+    ergo_gated_residual_for_experts,
     ergo_prenorm,
     gate_coefficients,
 )
 from . import weights as _weights
+from .prefill_attention import LayerAttention, PrefillAttentionReplay
+from .window_manager import ErgoContextWindowPlan, ErgoContextWindows
+
+if TYPE_CHECKING:
+    from .paged_attention import GlobalAttention as AggregateGlobalAttention
+
 
 _ALLREDUCE_SUM = int(AllReduceFusionOp.NONE)
 
@@ -213,11 +235,8 @@ class _LayerWeights(NamedTuple):
     dense_down: torch.Tensor | None
     router: torch.Tensor | None
     router_bias: torch.Tensor | None
-    fc1_w: torch.Tensor | None
-    fc1_s: torch.Tensor | None
-    fc2_w: torch.Tensor | None
-    fc2_s: torch.Tensor | None
-    expert_norm: torch.Tensor | None
+    owner: ExpertShard | None
+    slots: ExpertShard | None
     shared_up: torch.Tensor | None
     shared_down: torch.Tensor | None
     shared_norm: torch.Tensor | None
@@ -233,6 +252,18 @@ def _layer_views(w, d, is_local: list[bool]) -> list[_LayerWeights]:
         def moe(name: str, i=i, dense=dense):
             return None if dense else w[f"l{i}_{name}"]
 
+        slots = (
+            None
+            if dense
+            else ExpertShard(
+                *(w[f"l{i}_{k}"] for k in ("fc1_w", "fc1_s", "fc2_w", "fc2_s", "expert_norm"))
+            )
+        )
+        owner = (
+            ExpertShard(*(v[: d.local_experts] for v in slots))
+            if slots is not None and d.replica_offset is not None
+            else slots
+        )
         layers.append(
             _LayerWeights(
                 is_local=is_local[i],
@@ -252,11 +283,8 @@ def _layer_views(w, d, is_local: list[bool]) -> list[_LayerWeights]:
                 dense_down=w[f"l{i}_dense_down"].t() if dense else None,
                 router=moe("router"),
                 router_bias=moe("router_bias"),
-                fc1_w=moe("fc1_w"),
-                fc1_s=moe("fc1_s"),
-                fc2_w=moe("fc2_w"),
-                fc2_s=moe("fc2_s"),
-                expert_norm=moe("expert_norm"),
+                owner=owner,
+                slots=slots,
                 shared_up=None if dense else w[f"l{i}_shared_up"].t(),
                 shared_down=None if dense else w[f"l{i}_shared_down"].t(),
                 shared_norm=moe("shared_norm"),
@@ -346,7 +374,13 @@ class _TargetEmbedding(nn.Module):
 
 
 class ErgoMxfp4DefaultModelingV2(DecoderModel):
-    def __init__(self, model_config: ModelConfig) -> None:
+    def __init__(
+        self,
+        model_config: ModelConfig,
+        *,
+        prepare_global_attention: Callable[["ErgoMxfp4DefaultModelingV2"], GlobalAttentionPaths]
+        | None = None,
+    ) -> None:
         super().__init__(model_config)
         cfg = model_config.pretrained_config
         m = model_config.mapping
@@ -397,9 +431,19 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         self.window = int(cfg.local_attention_window)
         every = int(cfg.global_attention_every_n_layers)
         self.is_local = [(i + 1) % every != 0 for i in range(cfg.num_hidden_layers)]
+        self._prepare_global_attention = prepare_global_attention
+        if prepare_global_attention is not None:
+            self._declare_global_storage()
 
         self.dims = _weights.MODEL_WEIGHTS.dims(self)
         self.w = _weights.MODEL_WEIGHTS.declare(self.dims)
+        if model_config.moe_load_balancer is not None:
+            from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, eplb_slots
+
+            for i in range(self.dims.num_dense, self.dims.num_layers):
+                EplbLayer.register(
+                    eplb_slots(model_config, i, self.dims.num_experts), self.dims.top_k
+                )
         # What a drafter looks up on its target; unused without speculative decoding.
         self.embed_tokens = _TargetEmbedding(self.w, self.dims.dtype)
 
@@ -416,6 +460,19 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         self._prefill: "_Target | None" = None
         self._decode: "_Target | None" = None
 
+    def _declare_global_storage(self) -> None:
+        cfg = self.model_config.pretrained_config
+        self.model_config.set_kv_cache_layer_specs(
+            global_e4m3_layer_specs(
+                layers=cfg.num_hidden_layers,
+                global_every=cfg.global_attention_every_n_layers,
+                window=self.window,
+                kv_heads=cfg.num_key_value_heads,
+                q_heads=cfg.num_attention_heads,
+                head_dim=cfg.head_dim,
+            )
+        )
+
     def post_load_weights(self) -> None:
         """Construct the two Targets, now that the weights are real.
 
@@ -428,8 +485,24 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         """
         tp_sum = _tp_sum(self)
         layers = _layer_views(self.w, self.dims, self.is_local)
-        self._prefill = _Target(self, layers, tp_sum, decode=False)
-        self._decode = _Target(self, layers, tp_sum, decode=True)
+        if self._prepare_global_attention is None:
+            self._prefill = _Target(self, layers, tp_sum, decode=False)
+            self._decode = _Target(self, layers, tp_sum, decode=True)
+        else:
+            paths = self._prepare_global_attention(self)
+            if not self.attention_dp and self.dims.attn_tp == 4:
+                self._prefill = _PagedPrefillTarget(self, layers, tp_sum, paths.bind_prefill)
+            else:
+                self._prefill = _PagedGlobalTarget(
+                    self, layers, tp_sum, decode=False, bind_attention=paths.bind_prefill
+                )
+            self._decode = _PagedGlobalTarget(
+                self,
+                layers,
+                tp_sum,
+                decode=True,
+                bind_attention=paths.bind_generation,
+            )
 
     def _select_target(self, attn_metadata) -> "_Target":
         """Which Target runs this step.
@@ -440,6 +513,48 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
         assume it has no context rows.
         """
         return self._decode if attn_metadata.num_contexts == 0 else self._prefill
+
+    def prefill_step(
+        self, md: TrtllmAttentionMetadata, spec_metadata, *, drafter
+    ) -> AbstractContextManager[None]:
+        target = self._prefill if md.num_contexts else None
+        manager = md.kv_cache_manager
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        policy = manager.context_cache_policy if isinstance(manager, KVCacheManagerV2) else None
+        if policy is not None:
+            if not isinstance(policy, ErgoContextWindows):
+                raise ValueError("Unexpected context cache policy for the selected model")
+            if (
+                isinstance(target, _PagedPrefillTarget)
+                and drafter is not None
+                and spec_metadata is not None
+            ):
+                return target.prepare(
+                    md, spec_metadata, self._protected_rows(md, spec_metadata, drafter, policy)
+                )
+            policy.require_unprotected_rows(md)
+        if isinstance(target, _PagedPrefillTarget):
+            return target.prepare(md, spec_metadata, nullcontext((0,) * md.num_contexts))
+        if isinstance(target, _AggregateTarget) and is_in_breakable_cuda_graph():
+            return target.prepare(md, spec_metadata)
+        return nullcontext()
+
+    @contextmanager
+    def _protected_rows(
+        self, md, spec_metadata, drafter, policy: ErgoContextWindows
+    ) -> Iterator[tuple[int, ...]]:
+        with policy.borrow_context_rows(md) as floors:
+            if any(floors):
+                spec = self.model_config.spec_config
+                policy.check_capture_layout(
+                    self.window,
+                    self.is_local,
+                    drafter.target_layer_ids,
+                    spec.target_layer_ids if spec is not None else None,
+                    spec_metadata.layers_to_capture,
+                )
+            yield floors
 
     def _dp_sizes(self, md, num_tokens: int) -> list[int] | None:
         """Every rank's row count for the MoE round trip under attention DP, or None when the
@@ -492,6 +607,9 @@ def _rows_per_generation(md, spec_metadata) -> int:
     return rows
 
 
+@MoeLoadBalancer.supported(
+    when=lambda feature: feature.mode == "static" and feature.moe_ep_size == 8
+)
 class _Target:
     """One execution path of the ModelCore: prefill (the general case: context rows, and
     possibly generation rows beside them) or decode (no context rows). The decode Target passes
@@ -518,7 +636,57 @@ class _Target:
         d = core.dims
         w = core.w
         device = w["final_norm"].device
+        mapping = core.model_config.mapping
+        self._fuse_local_rope = (
+            not core.attention_dp
+            and mapping.world_size == 8
+            and mapping.gpus_per_node == 4
+            and (d.heads_q, d.heads_kv, cfg.head_dim, core.theta) == (8, 1, 128, 1_000_000.0)
+            and d.dtype == torch.bfloat16
+        )
+        self._decode_expert_plan = None
+        self._replica_plan = None
+        self._collective = None
+        self._collective_rows = 0
+        self._expert_rank = mapping.moe_ep_rank
+        if (
+            decode
+            and not core.attention_dp
+            and mapping.world_size == 8
+            and mapping.gpus_per_node == 4
+            and device.type == "cuda"
+            and (d.hidden, d.inter, d.top_k, d.local_experts) == (8192, 4096, 8, 32)
+        ):
+            from ..kernels.routed_experts import DecodeExpertPlan
 
+            self._decode_expert_plan = DecodeExpertPlan.build(device, d.local_experts)
+            if d.replica_offset is not None:
+                self._replica_plan = DecodeExpertPlan.build(device, d.local_slots)
+            if mapping.tp_size == mapping.moe_ep_size == 8 and d.dtype == torch.bfloat16:
+                from ..kernels.collective_residual_plan import CollectiveResidualPlan
+
+                offset = 0 if self._replica_plan is not None else d.expert_offset
+                self._collective = CollectiveResidualPlan.build(
+                    mapping, cfg.rms_norm_eps, offset, d.local_slots
+                )
+                self._collective_rows = self._collective.max_tokens
+                if self._replica_plan is not None:
+                    self._collective_rows = min(self._collective_rows, MAX_REPLICA_ROWS)
+        self._prefill_sms = (
+            torch.cuda.get_device_properties(device).multi_processor_count
+            if not decode
+            and not core.attention_dp
+            and mapping.world_size == 8
+            and mapping.gpus_per_node == 4
+            and device.type == "cuda"
+            else 0
+        )
+
+        self._quantized_join_min_rows = (
+            PERSISTENT_JOIN_MIN_ROWS
+            if self._prefill_sms and d.hidden == 8192 and d.dtype == torch.bfloat16
+            else None
+        )
         self._layers = layers
         self._tp_sum = tp_sum
         # fused_qk_norm_rope requires valid q/k norm weight tensors even when is_qk_norm=False,
@@ -526,7 +694,9 @@ class _Target:
         self._no_qk_norm = torch.zeros(cfg.head_dim, dtype=d.dtype, device=device)
         # The MoE kernel's three output-scale operands; MXFP4 weights with MXFP8 activations
         # leave them at 1.
-        self._scale_ones = torch.ones(d.local_experts, dtype=torch.float32, device=device)
+        ones = torch.ones(d.local_slots, dtype=torch.float32, device=device)
+        self._scale_ones = ones[: d.local_experts] if d.replica_offset is not None else ones
+        self._slot_ones = ones
         # The fp8 pool's write and read scales, both 1.0: the kernels dereference them
         # whenever the pool is quantized. None over a bf16 pool.
         fp8_pool = core.quant_mode == QM_FP8_KV_CACHE
@@ -556,6 +726,49 @@ class _Target:
         except AttributeError as exc:
             raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
         self._contract_pending = False
+
+    def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
+        """Global and sliding attention, in layer-kind order."""
+        return thop_attention, thop_attention
+
+    def _bind_layer_attention(
+        self,
+        md: TrtllmAttentionMetadata,
+        spec_metadata,
+        attention: tuple[Callable, Callable] | None = None,
+    ) -> LayerAttention:
+        self._check_step_contract(md)
+        step = self.step_args(md)
+        if attention is None:
+            attention = self._step_attention(md)
+        width = _rows_per_generation(md, spec_metadata)
+        core = self.core
+        full_window = md.max_seq_len
+        head_dim = core.model_config.pretrained_config.head_dim
+
+        def attend(qkv: torch.Tensor, out: torch.Tensor, layer: int) -> torch.Tensor:
+            local = self._layers[layer].is_local
+            return attention[local](
+                q=qkv,
+                output=out,
+                local_layer_idx=layer,
+                num_heads=core.dims.heads_q,
+                num_kv_heads=core.dims.heads_kv,
+                head_size=head_dim,
+                attention_sinks=None,
+                attention_window_size=core.window if local else full_window,
+                predicted_tokens_per_seq=width,
+                quant_mode=core.quant_mode,
+                kv_scale_orig_quant=self._kv_scale_orig_quant,
+                kv_scale_quant_orig=self._kv_scale_quant_orig,
+                **step,
+                **_CALL_CONSTANTS,
+            )
+
+        return attend
+
+    def _body_attention(self, md: TrtllmAttentionMetadata, spec_metadata) -> LayerAttention:
+        return self._bind_layer_attention(md, spec_metadata)
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
         """Project the prepared metadata onto thop_attention's explicit batch state, once per forward."""
@@ -622,11 +835,7 @@ class _Target:
         head_dim = cfg.head_dim
         dtype = d.dtype
 
-        self._check_step_contract(attn_metadata)
-        step = self.step_args(attn_metadata)
-        # Global layers take the no-window value; local layers take the checkpoint's window.
-        # Both are host-derived per-capture constants.
-        full_window = attn_metadata.max_seq_len
+        attention = self._body_attention(attn_metadata, spec_metadata)
         pos = torch.reshape(position_ids, [-1])
 
         if inputs_embeds is None:
@@ -635,9 +844,9 @@ class _Target:
             h = inputs_embeds
         h = h.float()
         num_tokens = h.shape[0]
+        collective = self._collective if 0 < num_tokens <= self._collective_rows else None
         attn_out = torch.empty([num_tokens, d.q_width], dtype=dtype, device=h.device)
         dp_sizes = core._dp_sizes(attn_metadata, num_tokens)
-        gen_rows = _rows_per_generation(attn_metadata, spec_metadata)
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
         pdl = self._enable_pdl
@@ -652,8 +861,10 @@ class _Target:
                 d.heads_q,
                 d.heads_kv,
                 head_dim,
+                position_ids=pos if L.is_local and self._fuse_local_rope else None,
+                base=core.theta,
             )
-            if L.is_local:
+            if L.is_local and not self._fuse_local_rope:
                 qkv = fused_qk_norm_rope(
                     qkv,
                     num_heads_q=d.heads_q,
@@ -669,38 +880,80 @@ class _Target:
                     position_ids=pos,
                     is_qk_norm=False,
                 )
-            attn_out = thop_attention(
-                q=qkv,
-                output=attn_out,
-                local_layer_idx=i,
-                num_heads=d.heads_q,
-                num_kv_heads=d.heads_kv,
-                head_size=head_dim,
-                attention_sinks=None,
-                attention_window_size=core.window if L.is_local else full_window,
-                predicted_tokens_per_seq=gen_rows,
-                quant_mode=core.quant_mode,
-                kv_scale_orig_quant=self._kv_scale_orig_quant,
-                kv_scale_quant_orig=self._kv_scale_quant_orig,
-                **step,
-                **_CALL_CONSTANTS,
-            )
-            o = self._tp_sum(ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured, pdl))
-            h, x = ergo_gated_residual(
-                o, h, L.post_attn_norm, L.attn_branch, L.attn_residual, L.norm2, eps, dtype
-            )
+            attn_out = attention(qkv, attn_out, i)
+            partial = ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured, pdl)
+            expert_input = None
+            if collective is not None:
+                operands = (
+                    collective,
+                    partial,
+                    h,
+                    L.post_attn_norm,
+                    L.attn_branch,
+                    L.attn_residual,
+                    L.norm2,
+                )
+                if L.router is None:
+                    h, x = ergo_collective_join(*operands)
+                else:
+                    h, x, data, scales = ergo_collective_join(*operands, quant=True)
+                    expert_input = (data, scales)
+            else:
+                o = self._tp_sum(partial)
+                if (
+                    L.router is not None
+                    and self._quantized_join_min_rows is not None
+                    and num_tokens >= self._quantized_join_min_rows
+                ):
+                    h, x, data, scales = ergo_gated_residual_for_experts(
+                        o,
+                        h,
+                        L.post_attn_norm,
+                        L.attn_branch,
+                        L.attn_residual,
+                        L.norm2,
+                        eps,
+                        self._prefill_sms,
+                    )
+                    expert_input = (data, scales)
+                else:
+                    h, x = ergo_gated_residual(
+                        o,
+                        h,
+                        L.post_attn_norm,
+                        L.attn_branch,
+                        L.attn_residual,
+                        L.norm2,
+                        eps,
+                        dtype,
+                        prefill_sms=self._prefill_sms,
+                    )
             # --- feed-forward
             next_norm = self._next_norm[i]
             if L.dense_up is not None:
                 up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl))
-                f = self._tp_sum(ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl))
-                h, x = ergo_gated_residual(
-                    f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm, eps, dtype
-                )
-                # No later layer rebinds these: `up` alone is 32768 wide a token.
+                f = ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl)
+                if collective is not None:
+                    h, x = ergo_collective_join(
+                        collective, f, h, L.post_ffn_norm, L.ffn_branch, L.ffn_residual, next_norm
+                    )
+                else:
+                    h, x = ergo_gated_residual(
+                        self._tp_sum(f),
+                        h,
+                        L.post_ffn_norm,
+                        L.ffn_branch,
+                        L.ffn_residual,
+                        next_norm,
+                        eps,
+                        dtype,
+                        prefill_sms=self._prefill_sms,
+                    )
                 del up, f
             else:
-                h, x = self._moe_feed_forward(L, x, h, next_norm, num_tokens, dp_sizes, captured)
+                h, x = self._moe_feed_forward(
+                    L, x, h, next_norm, num_tokens, dp_sizes, captured, expert_input, collective
+                )
             # The drafter conditions on the residual stream after this layer, before any norm.
             if spec_metadata is not None and spec_metadata.is_layer_capture(i):
                 spec_metadata.maybe_capture_hidden_states(i, h)
@@ -717,6 +970,8 @@ class _Target:
         num_tokens: int,
         dp_sizes: list[int] | None,
         captured: bool,
+        expert_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+        collective=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
         the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
@@ -743,29 +998,58 @@ class _Target:
         # the shared rows behind its sums: the routed partial sums and the shared partial
         # output, one message.
         append = shared if not core.attention_dp and route_rows <= _MOE_MAX_ROWS else None
+        expert, plan, ones = L.owner, self._decode_expert_plan, self._scale_ones
+        offset, local = d.expert_offset, d.local_experts
+        if self._replica_plan is not None and 0 < route_rows <= MAX_REPLICA_ROWS:
+            ids = ergo_replica_slots(ids, self._expert_rank)
+            expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
+            offset, local = 0, d.local_slots
+        if collective is not None:
+            return ergo_collective_experts(
+                collective,
+                plan,
+                expert_input,
+                ids,
+                weights,
+                expert,
+                shared,
+                L.shared_norm,
+                h,
+                L.post_ffn_norm,
+                L.ffn_branch,
+                L.ffn_residual,
+                next_norm,
+            )
         parts = []
         for start in range(0, route_rows, _MOE_MAX_ROWS):
             stop = min(start + _MOE_MAX_ROWS, route_rows)
+            if expert_input is None:
+                chunk = x_route[start:stop]
+            else:
+                data, scales = expert_input
+                blocks = d.hidden // 32
+                chunk = (data[start:stop], scales[start * blocks : stop * blocks])
             parts.append(
                 ergo_mxfp4_experts(
-                    x_route[start:stop],
+                    chunk,
                     ids[start:stop],
                     weights[start:stop],
-                    L.fc1_w,
-                    L.fc1_s,
-                    L.fc2_w,
-                    L.fc2_s,
-                    self._scale_ones,
-                    L.expert_norm,
+                    expert.fc1_w,
+                    expert.fc1_s,
+                    expert.fc2_w,
+                    expert.fc2_s,
+                    ones,
+                    expert.norm,
                     d.num_experts,
                     d.top_k,
                     d.inter,
-                    d.expert_offset,
-                    d.local_experts,
+                    offset,
+                    local,
                     eps,
                     dtype,
                     append,
                     pdl,
+                    decode_plan=plan,
                 )
             )
         if core.attention_dp:
@@ -791,18 +1075,150 @@ class _Target:
             L.ffn_residual,
             next_norm,
             eps,
+            prefill_sms=self._prefill_sms,
         )
+
+
+def _breakable_prefill(feature: PrefillCudaGraph) -> bool:
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE and not feature.attention_dp
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill)
+class _AggregateTarget(_Target):
+    """Bind aggregate global pages once per step, outside a replayed prefill body."""
+
+    def __init__(
+        self,
+        core: ErgoMxfp4DefaultModelingV2,
+        layers: list[_LayerWeights],
+        tp_sum: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        decode: bool,
+        pages: "AggregateGlobalAttention | None",
+    ) -> None:
+        super().__init__(core, layers, tp_sum, decode=decode)
+        self._pages = pages
+        self._replay = None if decode else PrefillAttentionReplay()
+
+    def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
+        pages = self._pages
+        if pages is None:
+            return super()._step_attention(md)
+        step = pages.prepare(md)
+
+        def global_attention(
+            *,
+            q: torch.Tensor,
+            output: torch.Tensor,
+            local_layer_idx: int,
+            predicted_tokens_per_seq: int,
+            **_,
+        ) -> torch.Tensor:
+            pages.attend(step, q, output, local_layer_idx, predicted_tokens_per_seq)
+            return output
+
+        return global_attention, thop_attention
+
+    def prepare(self, md: TrtllmAttentionMetadata, spec_metadata) -> AbstractContextManager[None]:
+        assert self._replay is not None
+        return self._replay.step(md.num_tokens, self._bind_layer_attention(md, spec_metadata))
+
+    def _body_attention(self, md: TrtllmAttentionMetadata, spec_metadata) -> LayerAttention:
+        if self._replay is not None and is_in_breakable_cuda_graph():
+            return self._replay.layer
+        return super()._body_attention(md, spec_metadata)
+
+
+@PrefillCudaGraph.supported(when=lambda feature: not feature.compiles_decode)
+class _PagedGlobalTarget(_Target):
+    """Keep sliding layers native; pass global ops only the current manager's typed E4M3 pages."""
+
+    def __init__(
+        self,
+        core: ErgoMxfp4DefaultModelingV2,
+        layers: list[_LayerWeights],
+        tp_sum: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        decode: bool,
+        bind_attention: Callable[[TrtllmAttentionMetadata, tuple[int, ...]], GlobalAttention],
+    ) -> None:
+        super().__init__(core, layers, tp_sum, decode=decode)
+        self._bind_attention = bind_attention
+
+    def _step_attention(
+        self, md: TrtllmAttentionMetadata, write_floors: tuple[int, ...] | None = None
+    ) -> tuple[Callable, Callable]:
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+        manager = md.kv_cache_manager
+        if not isinstance(manager, KVCacheManagerV2):
+            raise ValueError("Global E4M3 attention requires the step's native V2 cache manager")
+        if write_floors is None:
+            write_floors = (0,) * md.num_contexts
+        attend = self._bind_attention(md, write_floors)
+
+        def global_attention(
+            *,
+            q: torch.Tensor,
+            output: torch.Tensor,
+            local_layer_idx: int,
+            predicted_tokens_per_seq: int,
+            kv_cache_block_offsets: torch.Tensor,
+            **_,
+        ) -> torch.Tensor:
+            binding = manager.get_e4m3_attention_pages(local_layer_idx)
+            table = kv_cache_block_offsets[binding.table_index, : md.num_seqs]
+            return attend(q, output, binding.blocks, table, md, predicted_tokens_per_seq)
+
+        return global_attention, thop_attention
+
+
+@PrefillCudaGraph.supported(when=_breakable_prefill)
+class _PagedPrefillTarget(_PagedGlobalTarget):
+    """TP4 prefill: build the attention step outside the body the runner replaces on replay."""
+
+    def __init__(
+        self,
+        core: ErgoMxfp4DefaultModelingV2,
+        layers: list[_LayerWeights],
+        tp_sum: Callable[[torch.Tensor], torch.Tensor],
+        bind_attention: Callable[[TrtllmAttentionMetadata, tuple[int, ...]], GlobalAttention],
+    ) -> None:
+        super().__init__(core, layers, tp_sum, decode=False, bind_attention=bind_attention)
+        self._replay = PrefillAttentionReplay()
+
+    @contextmanager
+    def prepare(
+        self,
+        md: TrtllmAttentionMetadata,
+        spec_metadata,
+        scope: AbstractContextManager[tuple[int, ...]],
+    ) -> Iterator[None]:
+        with scope as floors:
+            attention = self._step_attention(md, floors)
+            layer = self._bind_layer_attention(md, spec_metadata, attention)
+            with self._replay.step(md.num_tokens, layer):
+                yield
+
+    def _body_attention(self, md: TrtllmAttentionMetadata, spec_metadata) -> LayerAttention:
+        return self._replay.layer
 
 
 class ModelingV2ErgoMxfp4Sm103Default(
     SpecDecOneEngineForCausalLM[ErgoMxfp4DefaultModelingV2, PretrainedConfig]
 ):
+    step_targets = (_Target,)
+
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
         # The LM head writes its fp32 accumulator. Rounded to bf16, logits around 10 are 0.06
         # apart: distinct tokens tie exactly, and greedy decoding picks between them by index.
         # An explicit `lm_head_output_dtype` still wins.
         return {"lm_head_output_dtype": "float32"}
+
+    @staticmethod
+    def _build_decoder(model_config: ModelConfig) -> ErgoMxfp4DefaultModelingV2:
+        return ErgoMxfp4DefaultModelingV2(model_config)
 
     def __init__(self, model_config: ModelConfig) -> None:
         cfg = model_config.pretrained_config
@@ -812,7 +1228,7 @@ class ModelingV2ErgoMxfp4Sm103Default(
         # the forward, the weight loading and the worker hooks stay the base's.
         DecoderModelForCausalLM.__init__(
             self,
-            ErgoMxfp4DefaultModelingV2(model_config),
+            self._build_decoder(model_config),
             config=model_config,
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
@@ -849,9 +1265,14 @@ class ModelingV2ErgoMxfp4Sm103Default(
             **external_drafter_config_kwargs(model_config, spec_config),
         )
         draft_config.extra_attrs = model_config.extra_attrs
-        draft_config.quant_config.kv_cache_quant_algo = (
-            model_config.quant_config.kv_cache_quant_algo
-        )
+        if model_config.quant_config.kv_cache_quant_algo == QuantAlgo.FP8:
+            draft_config.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
+        elif (
+            draft_config.torch_dtype != torch.bfloat16
+            or draft_config.quant_config.quant_algo is not None
+            or draft_config.quant_config.kv_cache_quant_algo is not None
+        ):
+            raise ValueError("Ergo DSpark requires BF16 draft weights and BF16 draft KV")
         self.draft_config = draft_config
         self.use_separate_draft_kv_cache = should_use_separate_draft_kv_cache(spec_config)
         # The drafter checkpoint (`Amazon-FMR/Ergo-dspark`) declares neither `is_causal` nor
@@ -891,6 +1312,33 @@ class ModelingV2ErgoMxfp4Sm103Default(
         self.spec_worker.set_target_model(self)
         self.epilogue.append(self.spec_worker)
 
+    def forward(
+        self,
+        attn_metadata: TrtllmAttentionMetadata,
+        input_ids=None,
+        position_ids=None,
+        inputs_embeds=None,
+        return_context_logits: bool = False,
+        spec_metadata=None,
+        resource_manager=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        with self.model.prefill_step(
+            attn_metadata,
+            spec_metadata,
+            drafter=self.draft_model if self.spec_worker is not None else None,
+        ):
+            return super().forward(
+                attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                return_context_logits=return_context_logits,
+                spec_metadata=spec_metadata,
+                resource_manager=resource_manager,
+                **kwargs,
+            )
+
     def load_weights(
         self, weights: dict[str, torch.Tensor], *args: object, **kwargs: object
     ) -> None:
@@ -899,3 +1347,152 @@ class ModelingV2ErgoMxfp4Sm103Default(
     def post_load_weights(self) -> None:
         super().post_load_weights()
         self.model.post_load_weights()
+
+
+class _BreakableCore(ErgoMxfp4DefaultModelingV2):
+    def __init__(self, model_config: ModelConfig, *, mixed_global: bool):
+        super().__init__(model_config)
+        self._mixed_global = mixed_global
+        if mixed_global:
+            self._declare_global_storage()
+
+    def post_load_weights(self) -> None:
+        tp_sum = _tp_sum(self)
+        layers = _layer_views(self.w, self.dims, self.is_local)
+        pages = None
+        if self._mixed_global:
+            from .paged_attention import GlobalAttention
+
+            pages = GlobalAttention(
+                self.model_config,
+                [i for i, local in enumerate(self.is_local) if not local],
+                self.w["final_norm"].device,
+                self.dims.heads_kv,
+            )
+        self._prefill = _AggregateTarget(self, layers, tp_sum, decode=False, pages=pages)
+        self._decode = _AggregateTarget(self, layers, tp_sum, decode=True, pages=pages)
+
+
+class ModelingV2ErgoBreakablePrefill(ModelingV2ErgoMxfp4Sm103Default):
+    """Two-tray BF16 DSpark with live prefill attention breaks."""
+
+    step_targets = (_AggregateTarget,)
+    supports_prefill_cuda_graph = True
+
+    @staticmethod
+    def _build_decoder(model_config: ModelConfig) -> _BreakableCore:
+        return _BreakableCore(model_config, mixed_global=False)
+
+
+class ModelingV2ErgoMixedGlobalKV(ModelingV2ErgoBreakablePrefill):
+    """Aggregate DSpark with BF16 queries and E4M3 global target KV."""
+
+    @staticmethod
+    def _build_decoder(model_config: ModelConfig) -> _BreakableCore:
+        return _BreakableCore(model_config, mixed_global=True)
+
+
+class ModelingV2ErgoMxfp4Sm103Paged(ModelingV2ErgoMxfp4Sm103Default):
+    """Worker with native BF16 sliding/draft pools and unit-scale paged E4M3 global KV."""
+
+    step_targets = (_PagedPrefillTarget, _PagedGlobalTarget)
+
+    def __init__(self, model_config: ModelConfig) -> None:
+        from ..kernels.paged_verify_launch import PAGE, QUERY_ROWS
+
+        super().__init__(model_config)
+        if self.draft_model is None or self.draft_model.block_size != QUERY_ROWS - 1:
+            raise ValueError("Paged attention needs the trained DSpark block width")
+        if not self.draft_model.reads_managed_ctx_pages(PAGE):
+            raise ValueError(
+                "Paged attention requires the loaded drafter to read managed context pages"
+            )
+
+    @staticmethod
+    def requires_kv_cache_manager_v2(pretrained_config: PretrainedConfig | None = None) -> bool:
+        return True
+
+    @staticmethod
+    def _build_decoder(model_config: ModelConfig) -> ErgoMxfp4DefaultModelingV2:
+        from ..kernels.paged_verify_launch import HEAD_DIM, HEADS, MAX_UNITS, PAGE
+        from ..ops.attention.mixed_global_attention import prepare_worker_paths
+
+        cfg, mapping = model_config.pretrained_config, model_config.mapping
+        tp = mapping.attn_tp_size
+        if (
+            mapping.enable_attention_dp
+            or tp not in (4, 8)
+            or mapping.tp_size != tp
+            or cfg.num_key_value_heads != 8
+            or cfg.num_attention_heads != 8 * HEADS
+            or cfg.head_dim != HEAD_DIM
+            or model_config.torch_dtype != torch.bfloat16
+            or model_config.quant_config.kv_cache_quant_algo is not None
+        ):
+            raise ValueError(
+                "Paged Ergo attention requires BF16 target KV defaults and TP4 or TP8 GQA"
+            )
+        kv_heads = cfg.num_key_value_heads // tp
+        max_seq, max_batch = model_config.max_seq_len, model_config.max_batch_size
+        if (
+            max_seq is None
+            or not 0 < max_seq <= cfg.max_position_embeddings
+            or max_batch is None
+            or not 0 < max_batch * kv_heads <= MAX_UNITS
+        ):
+            raise ValueError(
+                "Paged Ergo attention requires bounded sequence and worker batch capacities"
+            )
+
+        def prepare(core: ErgoMxfp4DefaultModelingV2) -> GlobalAttentionPaths:
+            return prepare_worker_paths(
+                core.w["final_norm"].device,
+                kv_heads=kv_heads,
+                scratch_pages=(max_seq + PAGE - 1) // PAGE,
+                max_batch=max_batch,
+            )
+
+        return ErgoMxfp4DefaultModelingV2(model_config, prepare_global_attention=prepare)
+
+
+class ModelingV2ErgoMxfp4Sm103PagedRecovery(ModelingV2ErgoMxfp4Sm103Paged):
+    """Disaggregated context worker with recoverable target and standalone draft windows."""
+
+    runtime_hooks = DEFAULT_RUNTIME_HOOKS
+
+    def __init__(self, model_config: ModelConfig) -> None:
+        from ..kernels.paged_verify_launch import QUERY_ROWS
+
+        spec = model_config.spec_config
+        mapping = model_config.mapping
+        if (
+            mapping.attn_tp_size != 4
+            or mapping.world_size != 4
+            or mapping.moe_ep_size != mapping.tp_size
+            or mapping.moe_tp_size != 1
+            or spec is None
+            or not spec.spec_dec_mode.is_dspark()
+            or not spec.spec_dec_mode.use_one_engine()
+            or spec.draft_is_embedded_in_target
+            or spec.enable_confidence_scheduling
+            or not spec.use_rejection_sampling
+            or not spec.use_ancestral_draft_sampling
+            or spec.block_size != QUERY_ROWS - 1
+            or spec.tokens_per_gen_step != QUERY_ROWS
+        ):
+            raise ValueError(
+                "Window recovery requires a TP4 context worker with a standalone linear DSpark drafter"
+            )
+        super().__init__(model_config)
+        trained = self.draft_model.target_layer_ids
+        if trained is None:
+            raise ValueError("Window recovery needs the drafter's trained capture layers")
+        plan = ErgoContextWindowPlan(
+            self.model.window, tuple(self.model.is_local), tuple(trained), minimum_saving=8192
+        )
+        if not plan.matches_capture_layers(spec.target_layer_ids):
+            raise ValueError("Resolved capture layers disagree with the drafter's projection order")
+        # Publish only after the trained drafter and target layout agree; the allocator owns the live policy.
+        self.runtime_hooks = replace(
+            super().runtime_hooks or DEFAULT_RUNTIME_HOOKS, context_cache_plan=plan
+        )
