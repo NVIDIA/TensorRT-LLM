@@ -26,11 +26,16 @@ config. ULL also requires a KV transceiver, declines an explicit non-generation
 role, and runs without a guided decoding backend. The SM107 kernels launch with PDL as a
 constant, so a deployment that turns PDL off (``TRTLLM_ENABLE_PDL`` other than ``1``, as the
 workers see it) gets ``NoTarget`` rather than launches that ignore the switch.
+
+The MXFP4 checkpoint on sm107 has one target, ``kimi_k3_mxfp4__sm_107__dep16`` (attention DP16,
+MoE EP16, BF16 latent KV cache, no speculative decoding, ``_check_sm107_mxfp4``). It is opt-in
+(``@disable_v2_by_default``). Routing passes it the fine-grained-sync switch ``TRTLLM_KIMI_K3_FGS``.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
@@ -857,6 +862,310 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
     return target
 
 
+# ---------------------------------------------------------------------------
+# Kimi K3 MXFP4 on Rubin (sm107), dep16.
+# ---------------------------------------------------------------------------
+
+_MXFP4_FORMAT = "mxfp4-pack-quantized"
+_MXFP4_DEP16_TARGET = "kimi_k3_mxfp4__sm_107__dep16"
+# (routed expert hidden size, routed expert width, attention-residual block, first dense layers, MoE layer
+# frequency), read from ``text_config``.
+_MXFP4_DEP16_SHAPE = (3584, 3072, 12, 1, 1)
+_MXFP4_DEP16_SHAPE_FIELDS = (
+    "routed_expert_hidden_size",
+    "moe_intermediate_size",
+    "attn_res_block_size",
+    "first_k_dense_replace",
+    "moe_layer_freq",
+)
+# The KDA layer of linear_attn_config the decode and prefill kernels run.
+_MXFP4_DEP16_KDA = {"num_heads": 96, "head_dim": 128, "short_conv_kernel_size": 4}
+# The page size the MLA kernels of the dep16 ModelCore were tuned and validated at.
+_MXFP4_DEP16_TOKENS_PER_BLOCK = 64
+_MLA_PROJECTIONS = ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "kv_b_proj", "g_proj", "o_proj")
+_KDA_PROJECTIONS = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "g_proj",
+    "b_proj",
+    "f_a_proj",
+    "f_b_proj",
+    "o_proj",
+)
+_QUANT_EXCLUSION_PREFIXES = ("language_model.model.", "model.", "", "language_model.")
+
+# TRTLLM_KIMI_K3_FGS: fine-grained sync (FGS) of the Kimi K3 MXFP4 dep16 ModelCore's decode chains. On by default
+# ("1"): the decode KDA, MLA and MoE kernels read their inputs while the producer still runs. "0" builds the same
+# ModelCore and kernels with no FGS edge. Set "0" only for the FGS-off baseline of a performance A/B or to
+# isolate an FGS problem. Routing reads it as the workers see it and passes it to the ModelCore at load
+# (``model_config.extra_attrs``); the ModelCore reads no environment variable.
+KIMI_K3_FGS_ENV = "TRTLLM_KIMI_K3_FGS"
+KIMI_K3_FGS_EXTRA_ATTR = "kimi_k3_fgs"
+
+
+def _checkpoint_quantization(pretrained_config: Any) -> dict:
+    """The checkpoint's ``quantization_config`` (the composite config's or its text config's) as a dict."""
+    quant = getattr(pretrained_config, "quantization_config", None)
+    if quant is None:
+        quant = getattr(
+            getattr(pretrained_config, "text_config", None), "quantization_config", None
+        )
+    if quant is not None and not isinstance(quant, dict):
+        quant = getattr(quant, "to_dict", lambda: {})()
+    return quant or {}
+
+
+def _mxfp4_checkpoint(pretrained_config: Any) -> bool:
+    """Whether the checkpoint is Moonshot's MXFP4 export (routed experts ``mxfp4-pack-quantized``)."""
+    return _checkpoint_quantization(pretrained_config).get("format") == _MXFP4_FORMAT
+
+
+def _mxfp4_dep16_text_mismatch(text: Any) -> Optional[str]:
+    """Why ``text_config`` is not the Kimi K3 the dep16 ModelCore's kernels are built for, or None."""
+    shape = tuple(getattr(text, name, None) for name in _SM107_SHAPE_FIELDS)
+    if shape != _SM107_SHAPE:
+        return f"text_config shape {shape} is not Kimi K3's {_SM107_SHAPE}"
+    shape = tuple(getattr(text, name, None) for name in _MXFP4_DEP16_SHAPE_FIELDS)
+    if shape != _MXFP4_DEP16_SHAPE:
+        return (
+            f"text_config {', '.join(_MXFP4_DEP16_SHAPE_FIELDS)} {shape}: the dep16 ModelCore runs "
+            f"{_MXFP4_DEP16_SHAPE}"
+        )
+    if getattr(text, "dsa_config", None) is not None:
+        return "text_config has a dsa_config: the dep16 ModelCore runs dense MLA attention"
+    kinds = getattr(text, "linear_attn_config", None)
+    if not isinstance(kinds, dict):
+        return "text_config has no linear_attn_config (KDA / MLA layer kinds)"
+    kda = {name: kinds.get(name) for name in _MXFP4_DEP16_KDA}
+    lower_bound = kinds.get("gate_lower_bound")
+    if (
+        kda != _MXFP4_DEP16_KDA
+        or not kinds.get("use_full_rank_gate", True)
+        or not isinstance(lower_bound, (int, float))
+        or not math.isfinite(lower_bound)
+        or lower_bound >= 0
+    ):
+        return (
+            f"KDA layer {kda}, full-rank gate {kinds.get('use_full_rank_gate', True)}, gate_lower_bound "
+            f"{lower_bound}: the dep16 KDA kernels run {_MXFP4_DEP16_KDA}, the full-rank output gate and a "
+            "finite negative gate_lower_bound"
+        )
+    kda_layers = set(kinds.get("kda_layers") or ())
+    mla_layers = set(kinds.get("full_attn_layers") or ())
+    for layer in range(1, text.num_hidden_layers + 1):
+        if (layer in kda_layers) == (layer in mla_layers):
+            return f"layer {layer} must be exactly one of linear_attn_config kda_layers / full_attn_layers"
+    if not getattr(text, "mla_use_output_gate", False):
+        return "the dep16 ModelCore's MLA runs the output gate (mla_use_output_gate)"
+    if not getattr(text, "latent_moe_use_norm", False):
+        return "the dep16 ModelCore's latent MoE normalizes its latent input (latent_moe_use_norm)"
+    situ_beta = getattr(text, "activation_situ_beta", None)
+    situ_linear_beta = getattr(text, "activation_situ_linear_beta", None)
+    if (
+        situ_linear_beta is None
+        or situ_linear_beta <= 0
+        or (situ_beta is not None and situ_beta <= 0)
+    ):
+        return (
+            f"SiTU betas {situ_beta!r} / {situ_linear_beta!r}: the expert kernels take positive betas and a "
+            "set activation_situ_linear_beta"
+        )
+    if getattr(text, "moe_router_activation_func", "sigmoid") != "sigmoid" or not getattr(
+        text, "moe_renormalize", True
+    ):
+        return "the dep16 ModelCore routes with renormalized sigmoid scores"
+    groups = (getattr(text, "num_expert_group", 1) or 1, getattr(text, "topk_group", 1) or 1)
+    if groups != (1, 1):
+        return f"num_expert_group, topk_group = {groups}: the dep16 ModelCore routes with one expert group"
+    return None
+
+
+def _mxfp4_dep16_quant_mismatch(model_config: ModelConfig, text: Any) -> Optional[str]:
+    """Why the checkpoint's quantization is not the one the dep16 ModelCore loads, or None: BF16 attention
+    projections and MXFP4 routed experts."""
+    quant = model_config.quant_config
+    if quant is None:
+        return "the dep16 ModelCore needs the MXFP4 checkpoint's quantization config"
+    declared = model_config.quant_config_dict or {}
+    kinds = text.linear_attn_config
+    mla_layers = set(kinds.get("full_attn_layers") or ())
+
+    def excluded(module: str) -> bool:
+        return any(
+            quant.is_module_excluded_from_quantization(prefix + module)
+            for prefix in _QUANT_EXCLUSION_PREFIXES
+        )
+
+    for layer in range(text.num_hidden_layers):
+        projections = _MLA_PROJECTIONS if layer + 1 in mla_layers else _KDA_PROJECTIONS
+        for projection in projections:
+            module = f"layers.{layer}.self_attn.{projection}"
+            if excluded(module):
+                continue
+            entries = [
+                declared[p + module]
+                for p in _QUANT_EXCLUSION_PREFIXES[:3]
+                if p + module in declared
+            ]
+            algo = entries[0].quant_algo if entries else quant.quant_algo
+            if algo not in (None, QuantAlgo.MIXED_PRECISION):
+                return (
+                    f"attention projection model.{module} is quantized as {algo}: the dep16 ModelCore loads "
+                    "BF16 attention projections (the checkpoint's quantization_config ignores 're:.*self_attn.*')"
+                )
+        if layer >= text.first_k_dense_replace and excluded(
+            f"layers.{layer}.block_sparse_moe.experts"
+        ):
+            return (
+                f"routed experts of layer {layer} are excluded from quantization: the dep16 ModelCore loads "
+                "MXFP4 routed experts only"
+            )
+    return None
+
+
+def _mxfp4_dep16_layout_mismatch(mapping: Mapping, llm_args: TorchLlmArgs) -> Optional[str]:
+    """Why the parallel layout is not attention DP over 16 ranks with MoE EP16, or None."""
+    layout = (
+        mapping.world_size,
+        mapping.tp_size,
+        mapping.pp_size,
+        mapping.cp_size,
+        bool(mapping.enable_attention_dp),
+        mapping.moe_tp_size,
+        mapping.moe_ep_size,
+    )
+    if layout != (16, 16, 1, 1, True, 1, 16):
+        return (
+            "world_size, tp, pp, cp, attention_dp, moe_tp, moe_ep = "
+            f"{layout}: the dep16 ModelCore runs attention DP over 16 ranks (tp 16, no pp or cp) with MoE EP16"
+        )
+    if getattr(llm_args, "orchestrator_type", None) == "ray":
+        return (
+            "the dep16 ModelCore's MoE all-to-all runs in an MPI session (orchestrator_type 'ray')"
+        )
+    return None
+
+
+def _mxfp4_dep16_engine_mismatch(
+    model_config: ModelConfig, llm_args: TorchLlmArgs
+) -> Optional[str]:
+    """Why the engine settings rule the dep16 ModelCore out, or None."""
+    if model_config.spec_config is not None:
+        return (
+            f"speculative decoding {model_config.spec_config.spec_dec_mode.name}: the dep16 ModelCore decodes "
+            "one token per step"
+        )
+    kv_algo = engine_kv_cache_quant_algo(model_config, llm_args)
+    if kv_algo is not None:
+        return f"KV cache {kv_algo}: the dep16 ModelCore runs a BF16 latent KV cache (kv_cache_config.dtype auto)"
+    pdl = _worker_env(llm_args, "TRTLLM_ENABLE_PDL")
+    if pdl not in (None, "1"):
+        return f"the dep16 ModelCore launches its kernels with PDL, got TRTLLM_ENABLE_PDL={pdl!r}"
+    attn_backend = str(getattr(model_config, "attn_backend", "TRTLLM")).upper()
+    if attn_backend != "TRTLLM":
+        return f"attn_backend {attn_backend}: the dep16 ModelCore's MLA runs on the TRTLLM backend's metadata"
+    if model_config.sparse_attention_config is not None:
+        return "sparse_attention_config set: the dep16 ModelCore runs dense MLA attention"
+    moe = llm_args.moe_config
+    backend = str(moe.backend).upper()
+    if backend != "TRTLLM" and not (backend == "AUTO" and "backend" not in moe.model_fields_set):
+        return (
+            f"moe_config.backend {moe.backend}: the dep16 ModelCore's routed experts run TRTLLM-Gen MXFP4 kernels; "
+            "leave moe_config.backend unset or set it to TRTLLM"
+        )
+    if moe.load_balancer is not None:
+        return "moe_config.load_balancer set: the dep16 ModelCore has a static contiguous expert partition"
+    if getattr(moe, "disable_finalize_fusion", False) or getattr(
+        model_config, "moe_disable_finalize_fusion", False
+    ):
+        return (
+            "moe_config.disable_finalize_fusion (or FORCE_DETERMINISTIC) set: the dep16 ModelCore's routed experts "
+            "run the fused-finalize kernels"
+        )
+    if getattr(llm_args, "enable_locality_domains", False):
+        return "enable_locality_domains true: the dep16 ModelCore runs on one stream, without locality domains"
+    if getattr(llm_args, "enable_return_routed_experts", False):
+        return (
+            "enable_return_routed_experts true: the dep16 ModelCore does not record routed experts"
+        )
+    if getattr(llm_args, "torch_compile_config", None) is not None:
+        return "torch_compile_config set: torch.compile does not trace the dep16 ModelCore"
+    if (llm_args.max_beam_width or 1) > 1:
+        return f"max_beam_width {llm_args.max_beam_width}: the dep16 ModelCore runs beam width 1"
+    kv = llm_args.kv_cache_config
+    if kv.use_kv_cache_manager_v2 is False:
+        return "use_kv_cache_manager_v2 false: the dep16 ModelCore keeps the KDA states in KV cache manager V2"
+    if kv.enable_kv_pool_rebalance:
+        return "kv_cache_config.enable_kv_pool_rebalance: the dep16 ModelCore runs without the KV pool rebalance"
+    if kv.tokens_per_block != _MXFP4_DEP16_TOKENS_PER_BLOCK:
+        return (
+            f"kv_cache_config.tokens_per_block {kv.tokens_per_block}: the dep16 ModelCore's MLA kernels run "
+            f"{_MXFP4_DEP16_TOKENS_PER_BLOCK}-token pages"
+        )
+    window = getattr(
+        getattr(llm_args, "kv_cache_compression_config", None), "mixed_precision_high_window", None
+    )
+    if window is not None:
+        return (
+            f"kv_cache_compression_config.mixed_precision_first_n/last_n={window} (the cold-page window): the "
+            "dep16 MLA reads the KV pool directly and does not copy each step's K/V into the history pages "
+            "(mixed_precision_kv_staging)"
+        )
+    if kv.mamba_ssm_cache_dtype not in ("auto", "float32"):
+        return (
+            f"kv_cache_config.mamba_ssm_cache_dtype {kv.mamba_ssm_cache_dtype}: the dep16 KDA kernels keep FP32 "
+            "recurrent states"
+        )
+    if llm_args.enable_chunked_prefill:
+        return (
+            "enable_chunked_prefill: the dep16 ModelCore's MLA context kernels attend over the prompt only, "
+            "not over a cached prefix"
+        )
+    transceiver = llm_args.cache_transceiver_config
+    if transceiver is not None and transceiver.backend is not None:
+        backend, _ = transceiver._resolve_default_backend()
+        if backend != "NIXL" or transceiver.transceiver_runtime not in ("PYTHON", "auto"):
+            return (
+                "disaggregated serving moves the KDA state with the Python NIXL transceiver only "
+                f"(cache_transceiver_config backend NIXL, transceiver_runtime PYTHON), got {backend} / "
+                f"{transceiver.transceiver_runtime}"
+            )
+    return None
+
+
+def _mxfp4_dep16_fgs(llm_args: TorchLlmArgs) -> bool:
+    """The FGS switch (``KIMI_K3_FGS_ENV``) as the workers see it."""
+    raw = _worker_env(llm_args, KIMI_K3_FGS_ENV)
+    if raw not in (None, "0", "1"):
+        raise NoTarget(f"{KIMI_K3_FGS_ENV} must be 0 or 1, got {raw!r}")
+    return raw != "0"
+
+
+def _check_sm107_mxfp4(model_config: ModelConfig, llm_args: TorchLlmArgs) -> bool:
+    """Raise ``NoTarget`` unless the dep16 ModelCore serves this MXFP4 deployment; return its FGS switch."""
+    text = getattr(model_config.pretrained_config, "text_config", None)
+    if text is None:
+        raise NoTarget(
+            "the sm107 Kimi K3 MXFP4 ModelCore needs the composite checkpoint's text_config"
+        )
+    for check in (
+        lambda: _mxfp4_dep16_text_mismatch(text),
+        lambda: _mxfp4_dep16_quant_mismatch(model_config, text),
+        lambda: _mxfp4_dep16_layout_mismatch(model_config.mapping, llm_args),
+        lambda: _mxfp4_dep16_engine_mismatch(model_config, llm_args),
+    ):
+        mismatch = check()
+        if mismatch is not None:
+            raise NoTarget(f"{_MXFP4_DEP16_TARGET}: {mismatch}")
+    fgs = _mxfp4_dep16_fgs(llm_args)
+    logger.info(
+        f"modeling_v2 kimi_k3_vl: {_MXFP4_DEP16_TARGET} rank={model_config.mapping.rank} "
+        f"{KIMI_K3_FGS_ENV}={int(fgs)}"
+    )
+    return fgs
+
+
 @routes("KimiK3ForConditionalGeneration")
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
@@ -868,6 +1177,14 @@ def route(
     loads the drafter checkpoint's config.json through the family's
     ``drafter_config``.
     """
+    if compute_capability == _SM107 and _mxfp4_checkpoint(model_config.pretrained_config):
+        model_config.extra_attrs[KIMI_K3_FGS_EXTRA_ATTR] = _check_sm107_mxfp4(
+            model_config, llm_args
+        )
+        from .kimi_k3_mxfp4__sm_107__dep16.modeling import ModelingV2KimiK3Mxfp4Sm107Dep16
+
+        return ModelingV2KimiK3Mxfp4Sm107Dep16
+
     if compute_capability == _SM107:
         target = _check_sm107(model_config, llm_args)
         if target == "kimi_k3_nvfp4__sm_107__tp1":

@@ -12,6 +12,7 @@
 | `kimi_k3_mxfp4__sm_100__tp16_moetp4ep4` | sm_100 | MXFP4 | TP16, MoE TP4 x EP4 |
 | `kimi_k3_nvfp4__sm_107__tp1` | sm_107 | NVFP4 | disaggregated context server: one rank, DWDP, `moe_config.backend: CUTEDSL` |
 | `kimi_k3_nvfp4__sm_107__dep16` | sm_107 | NVFP4 | generation: attention DP over 16 ranks, MoE EP16, `MEGAMOE_CUTEDSL` |
+| `kimi_k3_mxfp4__sm_107__dep16` | sm_107 | MXFP4 | attention DP over 16 ranks, MoE EP16, BF16 latent KV, fine-grained sync in decode; aggregated or disaggregated |
 | `kimi_k3_nvfp4__sm_107__helix8_moeep8` | sm_107 | NVFP4 | generation: Helix CP8 (TP1, no attention DP, NCCL off for the all-to-all), MoE EP8, `CUTEDSL_FC12` |
 | `kimi_k3_nvfp4__sm_107__helix8_moetp2ep4` | sm_107 | NVFP4 | generation: Helix CP8 as above, MoE TP2 x EP4, `CUTEDSL_FC12` |
 | `kimi_k3_nvfp4__sm_107__helix16_moetp16ep1` | sm_107 | NVFP4 | ultra-low-latency generation: Helix CP16 (TP1, no attention DP, NCCL off for the all-to-all), MoE TP16, `CUTEDSL_FC12`, DSpark 7, at most 4 requests |
@@ -54,6 +55,37 @@ The recipe:
   (`ops/common/sm107_launch.py`), so routing declines a deployment whose workers see
   `TRTLLM_ENABLE_PDL` other than `1` (`llm_args.env_overrides` first, then the environment).
 
+### MXFP4 on Rubin (`kimi_k3_mxfp4__sm_107__dep16`)
+
+The MXFP4 checkpoint runs on sm_107 on one target. The target serves text only, as an
+aggregated server or as either server of a disaggregated deployment. Routing admits only the
+layout below for an MXFP4 checkpoint on sm_107 and declines all other deployments with `NoTarget`.
+The target is off by default: set `modeling_v2: require` to use it.
+
+The recipe:
+
+- attention DP over 16 ranks and MoE EP16 (MoE TP1), `moe_config.backend` `TRTLLM` or unset;
+- the MXFP4 checkpoint as stored (compressed-tensors `mxfp4-pack-quantized` routed experts, which
+  the loader packs into the TRTLLM-Gen W4A8_MXFP4_MXFP8 layout); the vision tower is left unread;
+- a BF16 latent KV cache in KV cache manager V2 with 64 tokens per block and no block reuse, and
+  the Python NIXL transceiver for disaggregated serving;
+- no speculative decoding, no CUDA graph in prefill, PDL on as for the NVFP4 targets.
+
+Fine-grained sync (FGS) overlaps adjacent decode kernels of the KDA, MLA, attention-residual mix
+and MoE chains. A consumer kernel starts before its producer ends and reads each input chunk
+when the producer has written it. The producer arms its output slot with BF16 `-0.0` and never
+stores `-0.0`. The consumer waits on that sentinel with a TMA validity check or a software poll.
+`fgs.py` holds the edges, their row windows and the slot re-arm order. Prefill does not use FGS.
+
+`TRTLLM_KIMI_K3_FGS` (default `1`) is the one switch of this target. Routing reads it
+(`llm_args.env_overrides` first, then the environment) and gives it to the core in
+`model_config.extra_attrs`. Set it to `0` to run the same kernels without FGS edges, for an A/B
+measurement or to isolate a correctness problem. Routing declines other values.
+
+Unlike the NVFP4 targets, this target keeps its blocks, kernels and OpWrappers in its own
+directory: `mla.py`, `moe.py`, `fgs.py`, `kv_cache.py`, `kernels/<kind>/` and `ops/<kind>/`. It
+uses the family ops for KDA prefill, the norms and the dense MLP.
+
 ### Code layout
 
 - A specialized target directory holds `__init__.py`, `modeling.py` and `weights.py`, nothing
@@ -89,6 +121,7 @@ unsupported deployments. The ultra-low-latency target's step shell reads `CUDA_V
 to map its CUDA device to a physical GPU index and choose a core from the worker's CPU affinity
 mask. Set `TLLM_NUMA_AWARE_WORKER_AFFINITY=1` for the launcher to bind the worker to the GPU's
 NUMA node. Set it to `0` to disable the ULL executor pin.
+`routing.py` also reads `TRTLLM_KIMI_K3_FGS` for `kimi_k3_mxfp4__sm_107__dep16`.
 `test_kimi_k3_no_env_switches.py` checks these exceptions.
 
 ### Log lines
@@ -97,7 +130,7 @@ Each rank logs, at INFO, the target it builds and its constants (the ultra-low-l
 its feature profile):
 
 ```
-Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>, ...
+Kimi K3 SM107 constants: kimi_k3_<nvfp4|mxfp4>__sm_107__<layout> (<n>): <field>=<value>, ...
 ```
 
 ### Gates

@@ -124,6 +124,15 @@ RUNTIME_INTERFACES: Dict[str, Tuple[object, str]] = {
         {"ConsumableWeightsDict"},
         "the engine's checkpoint weight container",
     ),
+    "tensorrt_llm._torch.attention.kernels.blackwell.mla.mla_decode_fp16": (
+        {"BlackwellMultiHeadLatentAttentionForwardFP16"},
+        "the engine MLA split-KV decode kernel class that the MXFP4 dep16 target's fine-grained sync "
+        "decode kernel (kernels/mla/mla_decode_fgs.py) subclasses",
+    ),
+    "tensorrt_llm._torch.attention.kernels.blackwell.mla.mla_helpers": (
+        {"MLAStaticTileSchedulerParams", "create_mla_static_tile_scheduler", "MAX_SPLITS"},
+        "the tile scheduler and split limit of the engine MLA decode kernel (as above)",
+    ),
 }
 
 #: Interfaces that only one family module may import (relative to the family directory).
