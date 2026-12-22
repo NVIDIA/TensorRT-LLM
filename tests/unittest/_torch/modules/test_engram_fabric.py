@@ -342,7 +342,7 @@ def _table(directory: Path, role: str | None, rank: int = 0) -> module.ShardedFp
 
 @skip_single_gpu
 def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A two-rank generation group shares one POSIX allocation and one context GPU reads it."""
+    """Each generation group shares a POSIX allocation that a context GPU reads over fabric."""
     torch.cuda.set_device(0)
     numa = _host_memory.host_numa_node(0)
     if numa is None:
@@ -447,6 +447,26 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 [131, 137, 139, 149], device="cuda"
             )
             assert torch.equal(ctx(ids).view(torch.uint8), local(ids).view(torch.uint8))
+        # The second context shard must verify rows at its global checkpoint offset.
+        with torch.cuda.device(0):
+            for rank in (2, 3):
+                exporter = table("gen_export", rank)
+                exporter.load_weights([weights])
+                exporter.post_load_weights()
+        with torch.cuda.device(1):
+            local_second = table(None, 1)
+            ctx_second = table("ctx_import", 1)
+            for shard in (local_second, ctx_second):
+                shard.load_weights([weights])
+                shard.post_load_weights()
+            assert ctx_second._fabric_views is not None
+            for name, view in zip(("weight", "scale"), ctx_second.storage()):
+                expected = weights[name][268:556].view(torch.uint8)
+                assert torch.equal(view.view(torch.uint8).cpu(), expected)
+            assert torch.equal(
+                ctx_second(ids).view(torch.uint8), local_second(ids).view(torch.uint8)
+            )
+
             # A second load must drop the old views even when the import now fails.
             assert ctx._fabric is not None and ctx._fabric_config is not None
             # The preferred replica can have a valid record but an expired handle.

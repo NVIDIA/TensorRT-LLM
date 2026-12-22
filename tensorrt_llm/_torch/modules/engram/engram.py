@@ -2361,6 +2361,7 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             if export is None:
                 self._load_rows(weights)
             else:
+                self._validate_table_weights(weights)
                 self._fill_rows(weights, table, export.start, export.end)
         except BaseException:
             # Processes waiting for this owner elect another one.
@@ -2493,7 +2494,16 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
                 return False
         return True
 
+    @staticmethod
+    def _validate_table_weights(weights: Dict) -> None:
+        missing = [name for name in ("weight", "scale") if name not in weights]
+        if missing:
+            raise KeyError(
+                f"Engram table requires both 'weight' and 'scale' before writing; missing {missing}"
+            )
+
     def _load_rows(self, weights: Dict) -> None:
+        self._validate_table_weights(weights)
         self._fill_rows(
             weights, (self.weight, self.scale), self.vocab_start_idx, self.vocab_end_idx
         )
@@ -2501,11 +2511,6 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
     def _fill_rows(
         self, weights: Dict, table: tuple[torch.Tensor, torch.Tensor], start: int, end: int
     ) -> None:
-        missing = [name for name in ("weight", "scale") if name not in weights]
-        if missing:
-            raise KeyError(
-                f"Engram table requires both 'weight' and 'scale' before writing; missing {missing}"
-            )
         for name, param in zip(("weight", "scale"), table):
             src = weights[name]
             shard = src[start:end]
