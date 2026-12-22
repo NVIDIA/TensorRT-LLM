@@ -49,6 +49,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "attention_dp_config.enable_work_aware_routing"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "attention_dp_config.kv_cache_routing_account_for_in_transfer"
     },
     {
@@ -514,6 +519,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "enable_tokenization_cache_split_encode"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "encode_only"
     },
     {
@@ -779,6 +789,11 @@
       "path": "kv_cache_config.defer_generation_only_release"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.disagg_gen_prealloc_tokens"
+    },
+    {
       "capture_policy": "int|none",
       "kind": "value",
       "path": "kv_cache_config.disk_cache_size"
@@ -973,6 +988,11 @@
       "path": "kv_cache_config.mamba_ssm_stochastic_rounding"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.mamba_state_config.kda_2fp4_replay"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.mamba_state_config.periodic_snapshot_interval"
@@ -1023,6 +1043,11 @@
       "path": "kv_cache_config.pool_ratio"
     },
     {
+      "capture_policy": "list[int]|none",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.donor.ranks"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.donor.size"
@@ -1043,14 +1068,39 @@
       "path": "kv_cache_config.remote_cache_config.level.expected.num_donors"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.io_threads"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.keep_copy_after_restore"
+    },
+    {
       "capture_policy": "list[float]|none",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.level.pool_ratio"
     },
     {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.protected_copy_fraction"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.level.size"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.staging_buffer_size"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.write_through"
     },
     {
       "capture_policy": "bool",
@@ -1070,6 +1120,11 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "kv_cache_config.remote_cache_config.transport.kind"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.transport.num_workers"
     },
     {
       "capture_policy": "float",
@@ -1098,6 +1153,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_config.use_uvm"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_connector_config.admission_query.max_uncharged_parks"
     },
     {
       "allowed_values": [
@@ -1756,7 +1816,8 @@
         "mistral_large_4",
         "musespark",
         "nemotron-v3",
-        "qwen4"
+        "qwen4",
+        "ergo"
       ],
       "capture_policy": "allowlist|none",
       "kind": "categorical",

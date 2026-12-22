@@ -337,6 +337,11 @@ class DSparkVerifyPlanner:
         self._copy_event.record()
         self._snapshot_valid = True
 
+    def reset_forward_hot_reload_state(self) -> None:
+        """Forget staged confidence of drained requests; buffers and stats stay."""
+        self._snapshot_valid = False
+        self._prev_valid = False
+
     def _ready_snapshot(self) -> torch.Tensor | None:
         if not self._snapshot_valid or self._host_buffer is None:
             return None

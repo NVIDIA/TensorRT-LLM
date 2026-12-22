@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
@@ -549,13 +550,13 @@ def _qsa_paged_kv_store_kernel(
     PAGE_TABLE_WIDTH: tl.constexpr,
     BLOCK_DIM: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    head = tl.program_id(1)
-    dims = tl.arange(0, BLOCK_DIM)
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    dims = tl.arange(0, BLOCK_DIM).to(tl.int64)
     valid = (row < num_rows) & (head < NUM_KV_HEADS) & (dims < HEAD_DIM)
 
-    request = tl.load(request_indices + row).to(tl.int32)
-    logical = tl.load(logical_positions + row).to(tl.int32)
+    request = tl.load(request_indices + row).to(tl.int64)
+    logical = tl.load(logical_positions + row).to(tl.int64)
     page_column = logical // TOKENS_PER_BLOCK
     token_in_page = logical % TOKENS_PER_BLOCK
     valid_page_lookup = (
@@ -634,6 +635,8 @@ def triton_qsa_paged_kv_store(
         raise ValueError("QSA K/V cache must use BF16, FP16, or FP8 E4M3")
     if request_indices.shape != (rows,) or logical_positions.shape != (rows,):
         raise ValueError("QSA K/V store metadata must have one entry per input row")
+    if not request_indices.is_contiguous() or not logical_positions.is_contiguous():
+        raise ValueError("QSA K/V store request_indices and logical_positions must be contiguous")
     if block_table.ndim != 2 or block_table.dtype != torch.int32:
         raise ValueError("QSA K/V store requires a two-dimensional int32 block table")
     if (
@@ -1466,7 +1469,7 @@ def _qsa_paged_index_scores_kernel(
         )  # fmt: skip
         return
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     request = tl.load(request_indices + row).to(tl.int64)
@@ -1576,7 +1579,7 @@ def _qsa_paged_index_scores_prefetch_tile(
     visible_blocks = (query_position + 1) // COMPRESS_RATIO
     first_tile = tl.program_id(1)
     if first_tile * BLOCK_N >= visible_blocks:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         return
     dim_offsets = tl.arange(0, BLOCK_D)
     head_offsets = tl.arange(0, BLOCK_H)
@@ -1600,7 +1603,7 @@ def _qsa_paged_index_scores_prefetch_tile(
     )
     key_mask = valid_blocks[:, None] & (dim_offsets[None, :] < INDEX_HEAD_DIM)
     keys = tl.load(key_ptrs, mask=key_mask, other=0.0, eviction_policy="evict_first")
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     fresh = (block_columns == visible_blocks - 1) & ((query_position + 1) % COMPRESS_RATIO == 0)
     keys = tl.where(
         fresh[:, None], tl.load(key_ptrs, mask=key_mask & fresh[:, None], other=0.0), keys
@@ -2153,7 +2156,7 @@ def _qsa_paged_sparse_gqa_splitk_kernel(
     kv_head = tl.program_id(1)
     split = tl.program_id(2)
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
     request = tl.load(request_indices + row).to(tl.int64)
     valid_request = (request >= 0) & (request < NUM_REQUESTS)
     safe_request = tl.minimum(tl.maximum(request, 0), NUM_REQUESTS - 1)
@@ -2300,7 +2303,7 @@ def _qsa_merge_splitk_kernel(
     row = tl.program_id(0)
     head = tl.program_id(1)
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -2420,6 +2423,8 @@ def triton_qsa_paged_sparse_gqa(
     query_positions: torch.Tensor | None = None,
     compress_ratio: int | None = None,
     output_gate: torch.Tensor | None = None,
+    batch_invariant: bool = False,
+    enable_pdl: bool | None = None,
 ) -> torch.Tensor:
     """Run fused sparse GQA directly over the HND paged K/V cache."""
     if q.ndim != 3:
@@ -2465,14 +2470,17 @@ def triton_qsa_paged_sparse_gqa(
     )
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
-    output = torch.empty_like(q)
+    output = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     if rows == 0:
         return output
-    if output_gate is not None and not can_fuse_qsa_splitk_output_gate(
-        q,
-        k_cache,
-        selected_tokens,
-        output_gate,
+    if output_gate is not None and (
+        batch_invariant
+        or not can_fuse_qsa_splitk_output_gate(
+            q,
+            k_cache,
+            selected_tokens,
+            output_gate,
+        )
     ):
         raise ValueError("QSA output-gate fusion requires a compatible split-K merge")
 
@@ -2488,7 +2496,7 @@ def triton_qsa_paged_sparse_gqa(
             raise ValueError("QSA compression ratio must be positive")
 
     base_programs = rows * num_kv_heads
-    if query_positions is not None and base_programs > 512:
+    if not batch_invariant and query_positions is not None and base_programs > 512:
         if output_gate is not None:
             raise ValueError("QSA causal-prefix launch cannot fuse an output gate")
         final_topk = selected_tokens.shape[1]
@@ -2541,14 +2549,23 @@ def triton_qsa_paged_sparse_gqa(
         )
         return output
 
-    block_n, num_splits, num_warps = _qsa_splitk_launch_config(
-        rows,
-        num_kv_heads,
-        selected_tokens.shape[1],
-        k_cache.dtype,
-    )
+    if batch_invariant:
+        # Single-split sequential tile reduction preserves identical accumulation order across batch sizes.
+        block_n, num_splits, num_warps = 64, 1, 2
+        use_pdl = False
+    else:
+        block_n, num_splits, num_warps = _qsa_splitk_launch_config(
+            rows,
+            num_kv_heads,
+            selected_tokens.shape[1],
+            k_cache.dtype,
+        )
+        use_pdl = num_splits > 1 and (
+            _qsa_pdl_enabled(rows)
+            if enable_pdl is None
+            else (enable_pdl and rows <= 4 and get_sm_version() >= 90)
+        )
     num_tiles = triton.cdiv(selected_tokens.shape[1], block_n)
-    use_pdl = num_splits > 1 and _qsa_pdl_enabled(rows)
     if num_splits == 1:
         partial_output = output
         partial_lse = output

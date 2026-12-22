@@ -92,6 +92,9 @@ _H3_PROVIDERS = {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
     },
+    "kernels/dit_attn_cute.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
+    },
     "kernels/qkv_qk_rope_cute.py": {
         f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
     },
@@ -113,7 +116,10 @@ _CATALOG_PROVIDERS = {
     "attention/trtllm_context_attention.py": {"tensorrt_llm.bindings.internal.thop.run_context"},
     "gemm/gate_up_swiglu_quack.py": {f"{_TORCH}.cute_dsl_utils.install_cutlass_dsl_compatibility"},
     "attention/sol_attention.py": {f"{_VG_CUTE}.blackwell.sol_attn.sol_attn"},
-    "attention/deco_attention.py": {f"{_VG_CUTE}.blackwell.deco_attention"},
+    "attention/deco_attention.py": {
+        f"{_VG_CUTE}.blackwell._deco_eligibility",
+        f"{_VG_CUTE}.blackwell.deco_attention",
+    },
     "attention/sol_predictor.py": {
         f"{_VG}.attention.backends.sparse.sol.kernels.visual_gen_sol_predictor"
     },

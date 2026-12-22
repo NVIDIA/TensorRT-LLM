@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam as Tool
@@ -26,7 +27,20 @@ from tensorrt_llm.serve.parsers.tool.utils import infer_type_from_json_schema
 
 from .registry import register_tool_parser
 
-_NAME = r"[A-Za-z0-9_.\-]+"
+_NAME_CHAR = r"[A-Za-z0-9_.\-]"
+_NAME = _NAME_CHAR + "+"
+
+_START = "<|start|>"
+_MESSAGE = "<|message|>"
+_EOM = "<|eom|>"
+_EOT = "<|eot|>"
+_EOS = "<|end_of_text|>"
+_BLOCK_START = "<atem:function_calls>"
+_BLOCK_END = "</atem:function_calls>"
+_INVOKE_OPEN = "<atem:invoke"
+_INVOKE_END = "</atem:invoke>"
+_PARAM_OPEN = "<atem:parameter"
+_PARAM_END = "</atem:parameter>"
 
 
 def _declared_schema(param_name: str, func_name: str, tools: List[Tool]) -> Optional[dict]:
@@ -94,6 +108,326 @@ def _parse_param_value(raw: str, schema: Optional[dict]) -> Any:
     return value
 
 
+@dataclass(slots=True)
+class _Invoke:
+    """One `<atem:invoke>` of a block, as `_BlockScan` found it."""
+
+    name: str
+    # The offset where the content starts, after the opening tag.
+    start: int
+    # The offset where the content ends. None while the invoke is open.
+    end: Optional[int] = None
+    # Whether `</atem:invoke>` ended the invoke. The next invoke or the block end can also end it.
+    closed: bool = False
+    # Whether the body is a bare JSON object. None until the first non-space character arrives.
+    json_body: Optional[bool] = None
+    # How far `_BlockScan` has read the parameters. In a parameter, the text that ends the part
+    # that the scan is in: the quote that closes the name, the `>` that closes the opening tag,
+    # or `</atem:parameter>`. None outside the parameters.
+    params_to: int = 0
+    param_until: Optional[str] = None
+
+
+class _BlockScan:
+    """Find the invokes and the end of one `<atem:function_calls>` block.
+
+    An opening tag marks each invoke, not a pair of tags. Thus a truncated
+    generation still gives the call that it started. An invoke that does not
+    close ends at the next invoke or where the block ends, and
+    `_parse_invoke_content` keeps only the parameters that closed. An opening
+    tag runs from its head to the next `>`, so its attributes can hold `<`.
+
+    An invoke body that starts with `{` is a bare JSON object, the
+    strict-tools form of guided decoding. Markup in its JSON strings is
+    argument text, so the scan looks for the invoke end, the next invoke, the
+    block end and the next message only outside strings. A JSON string cannot
+    hold a raw control character. If a string holds one, the body is not JSON,
+    and the scan searches the invoke again as plain text. Guided decoding
+    always closes its strings. A quote that does not close and has no control
+    character after it hides all markup after it, to the end of the response.
+    The invoke that has the quote then gets the XML parameters of the calls
+    after it, and an answer after it is not content. In the XML-parameter
+    form, the block markup counts also in the parameter values.
+
+    This rule for JSON strings applies to this parser only. The `musespark`
+    reasoning parser reads the message framing before this parser does. It
+    ends a tool message at the first `<|eom|>`, `<|eot|>`, `<|end_of_text|>`
+    or `<|start|>`, also in a JSON string.
+
+    The block ends at `</atem:function_calls>`. A block that has no closer
+    ends where the next message starts, and so does an invoke that is still
+    open. The header of the next message shows where it starts:
+    `<|start|>assistant to=NAME<|message|>` or `<|start|>assistant<|message|>`.
+    The block ends before the header, or before an `<|eom|>` or `<|eot|>`
+    right before the header. Without a header after them, `<|eom|>`, `<|eot|>`
+    and `<|start|>` do not end the block. A parameter of the last invoke can
+    quote a whole header in its name or value, so a header in it does not end
+    the block either. A parameter runs from `<atem:parameter` to the first
+    `</atem:parameter>` after its opening tag. As in
+    `MuseSparkToolParser._PARAM_RE`, a quoted name runs to its closing quote,
+    and the opening tag ends at the first `>` after the name. Thus a parameter
+    that does not close keeps the next message in the block.
+
+    `scan` continues from where the previous call stopped, so it reads a
+    streamed body only once. Only the header of a next message, which is
+    short, is read again while it arrives. The one-shot parse runs the same
+    scan on the whole body, so both paths split a block in the same way.
+    """
+
+    MESSAGE_ENDS = (_EOM, _EOT, _START)
+    # The head of an opening tag. The tag ends at the next `>`, which `str.find` finds: a
+    # wildcard up to `>` would scan a long tag that has no `>` again on every search.
+    _HEAD = r"<atem:invoke\s+name=(?:\"|')?(?P<name>" + _NAME + r")(?:\"|')?"
+    # The markers outside a JSON body: between invokes and in an invoke with XML parameters.
+    _MARKER_RE = re.compile(
+        "|".join(
+            [
+                _HEAD,
+                re.escape(_INVOKE_END),
+                re.escape(_BLOCK_END),
+                *(re.escape(end) for end in MESSAGE_ENDS),
+            ]
+        )
+    )
+    # The same markers and the quote that starts a string, in a JSON body outside its strings.
+    _JSON_RE = re.compile(
+        "|".join(
+            [
+                '"',
+                re.escape(_INVOKE_END),
+                _HEAD,
+                re.escape(_BLOCK_END),
+                *(re.escape(end) for end in MESSAGE_ENDS),
+            ]
+        )
+    )
+    _STRING_RE = re.compile(r'["\\\x00-\x1f]')
+    _NON_SPACE_RE = re.compile(r"\S")
+    _MARKERS = (_BLOCK_END, _INVOKE_END, _INVOKE_OPEN, *MESSAGE_ENDS)
+    # The start of a quoted name after `<atem:parameter`, as `MuseSparkToolParser._PARAM_RE`
+    # reads it.
+    _QUOTED_NAME_RE = re.compile(r"\s+name=([\"'])")
+    # The header of a next message. Before `to=` it takes white space, as
+    # `MuseSparkToolParser._HEADER_RE` does. A longer white-space run or recipient name does
+    # not make a header, so a header that the scan holds while it arrives stays short.
+    _MAX_PART_LEN = 256
+    _HEADER_HEAD = _START + "assistant"
+    _SPACE = f"\\s{{1,{_MAX_PART_LEN}}}"
+    _RECIPIENT_RE = re.compile(f"(?:{_SPACE}to={_NAME_CHAR}{{1,{_MAX_PART_LEN}}})?")
+    _NEXT_HEADER_RE = re.compile(
+        re.escape(_HEADER_HEAD) + _RECIPIENT_RE.pattern + re.escape(_MESSAGE)
+    )
+    _NEXT_HEADER_MAX_LEN = (
+        len(_HEADER_HEAD) + _MAX_PART_LEN + len("to=") + _MAX_PART_LEN + len(_MESSAGE)
+    )
+    # A recipient that can still grow: white space, then nothing, `t`, `to`, `to=` or `to=NAME`.
+    _RECIPIENT_PART_RE = re.compile(
+        f"(?:{_SPACE}(?:t(?:o(?:={_NAME_CHAR}{{0,{_MAX_PART_LEN}}})?)?)?)?"
+    )
+
+    def __init__(self) -> None:
+        self.pos = 0
+        # The offset where the block ends, once the scan finds it.
+        self.block_end: Optional[int] = None
+        # How much text at `block_end` belongs to the block: `</atem:function_calls>`, or
+        # nothing when the end of the message ends the block.
+        self.end_len = 0
+        self.invokes: List[_Invoke] = []
+        self._in_string = False
+        # The content of an invoke that starts before this offset is plain text: the scan
+        # searched that text again after a JSON body that was not JSON.
+        self._plain_to = 0
+        # While an opening tag waits for its `>`: where the search for the `>` continues.
+        self._held_tag_from: Optional[int] = None
+
+    def scan(self, body: str, final: bool) -> None:
+        """Continue the scan over `body`, which can only have grown since the last call.
+
+        Unless `final`, the scan holds a marker that can still be arriving, an opening
+        tag whose `>` has not arrived, and an end of a message outside a parameter whose
+        next header can still be arriving. The next call continues at it.
+        """
+        i = self.pos
+        no_gt_from = len(body)
+        if self._held_tag_from is not None:
+            if body.find(">", self._held_tag_from) < 0 and not final:
+                self._held_tag_from = len(body)
+                return
+            self._held_tag_from = None
+        while self.block_end is None:
+            current = self.invokes[-1] if self.invokes and self.invokes[-1].end is None else None
+            if current is not None and current.json_body is None:
+                m = self._NON_SPACE_RE.search(body, i)
+                if m is None:
+                    i = len(body)
+                    if not final:
+                        break
+                    current.json_body = False
+                    continue
+                current.json_body = body[m.start()] == "{" and current.start >= self._plain_to
+                i = m.start()
+                continue
+            if self._in_string:
+                m = self._STRING_RE.search(body, i)
+                if m is None:
+                    i = len(body)
+                    break
+                if m.group() == '"':
+                    self._in_string = False
+                    i = m.end()
+                    continue
+                if m.group() == "\\":
+                    if m.end() == len(body):
+                        if not final:
+                            i = m.start()  # The escaped character has not arrived.
+                            break
+                        i = m.end()
+                        continue
+                    if body[m.end()] >= " ":
+                        i = m.end() + 1
+                        continue
+                    control = m.end()
+                else:
+                    control = m.start()
+                # A raw control character, escaped or not: the body is not JSON. Search the
+                # invoke again as plain text, as the XML form.
+                invoke = self.invokes[-1]
+                invoke.json_body = False
+                self._in_string = False
+                self._plain_to = control + 1
+                i = invoke.start
+                continue
+            in_json = current is not None and current.json_body
+            pattern = self._JSON_RE if in_json else self._MARKER_RE
+            m = pattern.search(body, i)
+            if not final:
+                # An opening tag whose `>` has not arrived matches no marker yet. Hold it, so
+                # that a quote or a `<` in its attributes is not taken for a marker.
+                stop = len(body) if m is None else m.start()
+                opener = body.find(_INVOKE_OPEN, max(i, body.rfind(">", i, stop) + 1), stop)
+                if opener >= 0 and body.find(">", opener) < 0:
+                    i = opener
+                    self._held_tag_from = len(body)
+                    break
+            if m is None:
+                held = -1 if final else body.rfind("<", i)
+                i = held if held >= 0 and self._may_open_marker(body[held:]) else len(body)
+                break
+            marker = m.group()
+            if marker == '"':
+                self._in_string = True
+                i = m.end()
+                continue
+            if m.group("name") is not None:
+                gt = -1 if m.end() >= no_gt_from else body.find(">", m.end(), no_gt_from)
+                if gt < 0:
+                    if not final:
+                        i = m.start()
+                        self._held_tag_from = len(body)
+                        break
+                    # The tag never ends, so it opens no invoke; no '>' exists at or after m.end().
+                    no_gt_from = m.end()
+                    i = m.end()
+                    continue
+                if current is not None:
+                    current.end = m.start()
+                self.invokes.append(_Invoke(m.group("name"), gt + 1))
+                i = gt + 1
+                continue
+            i = m.end()
+            if marker in self.MESSAGE_ENDS:
+                if self._in_parameter(body, m.start()):
+                    continue
+                starts = self._next_message_starts(body, m, final)
+                if starts is None:
+                    i = m.start()
+                    break
+                if starts:
+                    if current is not None:
+                        current.end = m.start()
+                    self.block_end = m.start()
+                    self.end_len = 0
+                    break
+                continue
+            if current is not None:
+                current.end = m.start()
+                current.closed = marker == _INVOKE_END
+            if marker == _BLOCK_END:
+                self.block_end = m.start()
+                self.end_len = len(_BLOCK_END)
+        self.pos = i
+
+    def _in_parameter(self, body: str, at: int) -> bool:
+        """Whether `at` is in a parameter of the last invoke, if its parameters are XML.
+
+        It reads the parameters of the invoke from where the previous call stopped, so it
+        does not read the text before that point again.
+        """
+        if not self.invokes or self.invokes[-1].json_body:
+            return False
+        invoke = self.invokes[-1]
+        i = max(invoke.params_to, invoke.start)
+        while i < at:
+            if invoke.param_until is None:
+                start = body.find(_PARAM_OPEN, i, at)
+                if start < 0:
+                    break
+                i = start + len(_PARAM_OPEN)
+                name = self._QUOTED_NAME_RE.match(body, i, at)
+                if name is None:
+                    invoke.param_until = ">"
+                else:
+                    invoke.param_until = name.group(1)
+                    i = name.end()
+                continue
+            end = body.find(invoke.param_until, i, at)
+            if end < 0:
+                break
+            i = end + len(invoke.param_until)
+            if invoke.param_until == _PARAM_END:
+                invoke.param_until = None
+            elif invoke.param_until == ">":
+                invoke.param_until = _PARAM_END
+            else:
+                invoke.param_until = ">"
+        invoke.params_to = max(invoke.params_to, at)
+        return invoke.param_until is not None
+
+    @classmethod
+    def _may_open_marker(cls, tail: str) -> bool:
+        """Whether `tail`, which starts with `<`, can still grow into a marker."""
+        return any(marker.startswith(tail) for marker in cls._MARKERS)
+
+    @classmethod
+    def _next_message_starts(cls, body: str, m: re.Match, final: bool) -> Optional[bool]:
+        """Whether the header of a next message comes at the end of a message that `m` found.
+
+        The header starts at a `<|start|>`, or right after an `<|eom|>` or `<|eot|>`.
+        `None` means that the header can still be arriving.
+        """
+        at = m.start() if m.group() == _START else m.end()
+        tail = body[at : at + cls._NEXT_HEADER_MAX_LEN]
+        if cls._NEXT_HEADER_RE.match(tail):
+            return True
+        if final:
+            return False
+        return None if cls._may_become_header(tail) else False
+
+    @classmethod
+    def _may_become_header(cls, tail: str) -> bool:
+        """Whether `tail` can still grow into the header of a next message."""
+        if not tail.startswith(cls._HEADER_HEAD):
+            return cls._HEADER_HEAD.startswith(tail)
+        rest = tail[len(cls._HEADER_HEAD) :]
+        message_from = rest.find("<")
+        if message_from < 0:
+            return cls._RECIPIENT_PART_RE.fullmatch(rest) is not None
+        return (
+            _MESSAGE.startswith(rest[message_from:])
+            and cls._RECIPIENT_RE.fullmatch(rest, 0, message_from) is not None
+        )
+
+
 @register_tool_parser("musespark", model_types=("muse_spark",))
 class MuseSparkToolParser(BaseToolParser):
     r"""Tool parser for the MuseSpark model.
@@ -125,15 +459,17 @@ class MuseSparkToolParser(BaseToolParser):
     follow as the parameters close. Intermediate JSON strings drop the
     trailing `}` so every emitted string is a prefix of the next; the final
     delta closes the object (`"{}"` for a closed invoke with no params).
+    The arguments of a bare JSON body arrive in one delta, when the invoke
+    closes.
     """
 
     needs_raw_special_tokens = True
 
-    START = "<|start|>"
-    MESSAGE = "<|message|>"
-    EOM = "<|eom|>"
-    EOT = "<|eot|>"
-    EOS = "<|end_of_text|>"
+    START = _START
+    MESSAGE = _MESSAGE
+    EOM = _EOM
+    EOT = _EOT
+    EOS = _EOS
     STRUCTURAL_TOKENS = (START, MESSAGE, EOM, EOT, EOS)
 
     # A header's whitespace begins where a whitespace run begins. A match that
@@ -144,9 +480,6 @@ class MuseSparkToolParser(BaseToolParser):
     )
     # Header still growing at the end of the buffer (no <|message|> yet).
     _HEADER_TAIL_RE = re.compile(r"(?:<\|start\|>assistant\s+|(?<!\s)\s+)to=" + _NAME + r"\s*$")
-    # Both paths anchor on the opening tag; the closer is found by search, so a
-    # truncated invoke is still seen. See _iter_invokes.
-    _INVOKE_HEAD_RE = re.compile(r"<atem:invoke\s+name=(?:\"|')?((?>" + _NAME + r"))(?:\"|')?")
     # A parameter name is a JSON-schema property key, which may hold any
     # character: a quoted name runs to its closing quote.
     _PARAM_HEAD_RE = re.compile(
@@ -155,21 +488,10 @@ class MuseSparkToolParser(BaseToolParser):
     )
     _NON_TOOL_RECIPIENTS = frozenset({"self", "user", "commentary"})
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.bot_token = "<atem:function_calls>"  # nosec B105
-        self.eot_token = "</atem:function_calls>"  # nosec B105
-        self.invoke_end_token = "</atem:invoke>"  # nosec B105
-        self.param_end_token = "</atem:parameter>"  # nosec B105
-        self._block_re = re.compile(
-            re.escape(self.bot_token)
-            + r"(.*?)"
-            + re.escape(self.eot_token)
-            + r"|"
-            + re.escape(self.bot_token)
-            + r"(.*)",
-            re.DOTALL,
-        )
+        self.bot_token = _BLOCK_START
+        self.eot_token = _BLOCK_END
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -181,6 +503,7 @@ class MuseSparkToolParser(BaseToolParser):
         self._in_tool_block = False
         self._in_reasoning_block = False
         self._block_text = ""
+        self._block_scan = _BlockScan()
         self._block_base_index = 0
         self._block_invoke_count = 0
         # Per tool index: the end of the last closed parameter that was parsed
@@ -215,37 +538,17 @@ class MuseSparkToolParser(BaseToolParser):
             text = text.replace(tok, "")
         return text
 
-    @staticmethod
-    def _iter_tag_openers(
-        text: str, head_re: re.Pattern[str]
-    ) -> Iterator[Tuple[int, int, re.Match[str]]]:
-        """Yield ``(start, end, head_match)`` for each ``<tag ...>`` opener."""
-        last_gt = text.rfind(">")
-        if last_gt == -1:
-            return
-        pos = 0
-        while pos < last_gt:
-            match = head_re.search(text, pos, last_gt)
-            if match is None:
-                break
-            gt = text.find(">", match.end())
-            if gt == -1:
-                break
-            end = gt + 1
-            yield match.start(), end, match
-            pos = end
-
     def _parse_params(
         self, invoke_content: str, func_name: str, tools: List[Tool]
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {}
-        last_close = invoke_content.rfind(self.param_end_token)
+        last_close = invoke_content.rfind(_PARAM_END)
         if last_close == -1:
             return params
         last_gt = invoke_content.rfind(">", 0, last_close)
         if last_gt == -1:
             return params
-        close_len = len(self.param_end_token)
+        close_len = len(_PARAM_END)
         pos = 0
         while pos < last_gt:
             m = self._PARAM_HEAD_RE.search(invoke_content, pos, last_gt)
@@ -254,7 +557,7 @@ class MuseSparkToolParser(BaseToolParser):
             gt = invoke_content.find(">", m.end())
             if gt == -1:
                 break
-            close_idx = invoke_content.find(self.param_end_token, gt + 1)
+            close_idx = invoke_content.find(_PARAM_END, gt + 1)
             if close_idx == -1:
                 break
             name = next(group for group in m.group(1, 2, 3) if group is not None)
@@ -269,51 +572,25 @@ class MuseSparkToolParser(BaseToolParser):
         return params
 
     def _parse_invoke_content(
-        self, invoke_content: str, func_name: str, tools: List[Tool]
+        self, invoke_content: str, func_name: str, tools: List[Tool], json_body: bool
     ) -> Dict[str, Any]:
-        """Parse XML parameters, or a bare JSON object.
+        """Parse the arguments of one invoke: a bare JSON object, or XML parameters.
 
-        The bare-JSON form is what structural-tag guided decoding produces
-        between `structure_info` begin/end.
+        Structural-tag guided decoding writes the bare JSON object between the
+        `structure_info` begin and end. `json_body` tells whether `_BlockScan` found
+        that form. A JSON body that does not parse to an object falls back to the XML
+        parameters.
         """
-        stripped = invoke_content.strip()
-        if stripped.startswith("{") and stripped.endswith("}"):
+        if json_body:
             try:
-                obj = json.loads(stripped)
+                # The scan skips all white space before `{`, also kinds that JSON does not allow.
+                obj = json.loads(invoke_content.strip())
+            except ValueError:
+                pass
+            else:
                 if isinstance(obj, dict):
                     return obj
-            except (json.JSONDecodeError, ValueError):
-                pass
         return self._parse_params(invoke_content, func_name, tools)
-
-    def _iter_invokes(self, body: str) -> List[Tuple[str, str]]:
-        """Every `<atem:invoke>` in a block body, terminated or not.
-
-        Anchoring on the opening tag rather than on a matched open/close pair
-        is what lets a truncated generation still yield the call it had begun.
-        A generation cut off mid-invoke never emits `</atem:invoke>`, and a
-        pattern that requires the closer simply finds nothing -- the model
-        asked for a tool and the caller is told no tool was requested.
-
-        The streaming path already behaves this way: `finish()` passes
-        `block_complete=True` and `_update_tool_deltas` parses the
-        unterminated tail. Matching that here is what makes the two paths
-        agree, which is the contract the serving smoke checks.
-
-        An unterminated invoke runs to the start of the next invoke, or to the
-        end of the body. `_parse_invoke_content` keeps only the parameters
-        that did close, so a half-written one is dropped rather than guessed.
-        """
-        out: List[Tuple[str, str]] = []
-        starts = list(self._iter_tag_openers(body, self._INVOKE_HEAD_RE))
-        for i, (_, content_from, start_match) in enumerate(starts):
-            content_to = starts[i + 1][0] if i + 1 < len(starts) else len(body)
-            segment = body[content_from:content_to]
-            closer = segment.find(self.invoke_end_token)
-            if closer != -1:
-                segment = segment[:closer]
-            out.append((start_match.group(1), segment))
-        return out
 
     # ------------------------------------------------------------ interface
     def has_tool_call(self, text: str) -> bool:
@@ -327,28 +604,25 @@ class MuseSparkToolParser(BaseToolParser):
         before a call is kept. A block inside a `to=self` span is private
         reasoning, not a call.
         """
-        text = self._drop_self_spans(text)
+        segments, blocks = self._split_blocks(text)
+        outside = self._drop_self_spans("".join(segments))
         expect_tool_calls = any(
-            m.group(2) not in self._NON_TOOL_RECIPIENTS for m in self._HEADER_RE.finditer(text)
+            m.group(2) not in self._NON_TOOL_RECIPIENTS for m in self._HEADER_RE.finditer(outside)
         )
 
         calls: List[ToolCallItem] = []
-        segments: List[str] = []
-        pos = 0
-        for block in self._block_re.finditer(text):
-            segments.append(text[pos : block.start()])
-            pos = block.end()
-            body = block.group(1) if block.group(1) is not None else block.group(2)
-            for func_name, content in self._iter_invokes(body or ""):
-                params = self._parse_invoke_content(content, func_name, tools)
+        for body, scan in blocks:
+            for invoke in scan.invokes:
+                params = self._parse_invoke_content(
+                    body[invoke.start : invoke.end], invoke.name, tools, invoke.json_body is True
+                )
                 calls.append(
                     ToolCallItem(
                         tool_index=len(calls),
-                        name=func_name,
+                        name=invoke.name,
                         parameters=json.dumps(params, ensure_ascii=False),
                     )
                 )
-        segments.append(text[pos:])
 
         if expect_tool_calls and not calls:
             # Reference raises ToolCallParsingException("Function tool call
@@ -359,15 +633,53 @@ class MuseSparkToolParser(BaseToolParser):
                 "no <atem:invoke> block could be parsed."
             )
 
-        normal_text = self._strip_headers_and_reasoning("".join(segments))
+        normal_text = self._strip_headers_and_reasoning(outside)
         return StreamingParseResult(normal_text=normal_text.strip(), calls=calls)
+
+    def _split_blocks(self, text: str) -> Tuple[List[str], List[Tuple[str, _BlockScan]]]:
+        """Split `text` into the text outside tool blocks and the scanned block bodies.
+
+        `text` is read the way the streaming path reads it: a block that opens
+        inside a `to=self` message is skipped with the message. Inside a block,
+        only the block's own markup and the header of a next message count. A
+        routing header or a `to=self` span quoted in an argument stays argument
+        text.
+        """
+        segments: List[str] = []
+        blocks: List[Tuple[str, _BlockScan]] = []
+        pos = 0
+        while True:
+            start = text.find(self.bot_token, pos)
+            if start < 0:
+                segments.append(text[pos:])
+                return segments, blocks
+            leading = text[pos:start]
+            spans = self._self_spans(leading)
+            if spans and not spans[-1][2]:
+                header = spans[-1][0]
+                segments.append(leading[: header.start()])
+                after = pos + header.end()
+                end_pos, end_tok = self._find_first(text[after:], (self.EOM, self.EOT))
+                pos = len(text) if end_pos < 0 else after + end_pos + len(end_tok)
+                continue
+            segments.append(leading)
+            body_start = start + len(self.bot_token)
+            scan = _BlockScan()
+            scan.scan(text[body_start:], final=True)
+            if scan.block_end is None:
+                blocks.append((text[body_start:], scan))
+                pos = len(text)
+            else:
+                blocks.append((text[body_start : body_start + scan.block_end], scan))
+                pos = body_start + scan.block_end + scan.end_len
 
     def _self_spans(self, text: str) -> List[Tuple[re.Match, int, bool]]:
         """Each ` to=self` message in `text`: `(header, end, closed)`.
 
         A message runs from its header through `<|eom|>`/`<|eot|>`; one
         that has not ended yet runs to the end of `text` and is not closed.
-        Both parse paths skip these spans before they look for a tool block.
+        Both parse paths skip a block that opens in such a message, with the
+        message. In a block, only the block markup counts.
         """
         spans: List[Tuple[re.Match, int, bool]] = []
         if not self._may_hold_header(text):
@@ -473,6 +785,7 @@ class MuseSparkToolParser(BaseToolParser):
                         self._buffer = self._buffer[start_pos + len(self.bot_token) :]
                         self._in_tool_block = True
                         self._block_text = ""
+                        self._block_scan = _BlockScan()
                         self._block_base_index = len(self.streamed_args_for_tool)
                         self._block_invoke_count = 0
                         continue
@@ -491,21 +804,19 @@ class MuseSparkToolParser(BaseToolParser):
                     break
 
                 # inside a tool block
-                end_pos = self._buffer.find(self.eot_token)
-                if end_pos >= 0:
-                    self._block_text += self._buffer[:end_pos]
-                    self._buffer = self._buffer[end_pos + len(self.eot_token) :]
+                self._block_text += self._buffer
+                self._buffer = ""
+                scan = self._block_scan
+                scan.scan(self._block_text, final=False)
+                if scan.block_end is not None:
+                    self._buffer = self._block_text[scan.block_end + scan.end_len :]
+                    self._block_text = self._block_text[: scan.block_end]
                     self._update_tool_deltas(calls, tools, block_complete=True)
                     self._in_tool_block = False
                     self._block_text = ""
                     self._block_invoke_count = 0
                     continue
-                hold = self._partial_suffix_len(self._buffer, self.eot_token)
-                safe_len = len(self._buffer) - hold
-                if safe_len > 0:
-                    self._block_text += self._buffer[:safe_len]
-                    self._buffer = self._buffer[safe_len:]
-                    self._update_tool_deltas(calls, tools)
+                self._update_tool_deltas(calls, tools)
                 break
 
             normal_text = "".join(self._clean(p) for p in content_parts)
@@ -598,12 +909,13 @@ class MuseSparkToolParser(BaseToolParser):
     def _update_tool_deltas(
         self, calls: List[ToolCallItem], tools: List[Tool], block_complete: bool = False
     ) -> None:
-        invokes = list(self._iter_tag_openers(self._block_text, self._INVOKE_HEAD_RE))
+        """Send the tool deltas for the invokes that the last scan of the block found."""
+        invokes = self._block_scan.invokes
 
         while self._block_invoke_count < len(invokes):
             local = self._block_invoke_count
             idx = self._block_base_index + local
-            func_name = invokes[local][2].group(1)
+            func_name = invokes[local].name
             self.current_tool_id = idx
             self.streamed_args_for_tool.append("")
             self.prev_tool_call_arr.append({"name": func_name, "arguments": {}})
@@ -611,21 +923,21 @@ class MuseSparkToolParser(BaseToolParser):
             self._block_invoke_count += 1
             calls.append(ToolCallItem(tool_index=idx, name=func_name, parameters=""))
 
-        for local, (_, content_start, inv_match) in enumerate(invokes[: self._block_invoke_count]):
+        for local, invoke in enumerate(invokes[: self._block_invoke_count]):
             idx = self._block_base_index + local
             if idx in self._finished_tools:
                 continue
-            func_name = inv_match.group(1)
-            content_end = (
-                invokes[local + 1][0] if local + 1 < len(invokes) else len(self._block_text)
-            )
-            invoke_content = self._block_text[content_start:content_end]
-            close_pos = invoke_content.find(self.invoke_end_token)
-            closed = close_pos >= 0
-            parsable = invoke_content[:close_pos] if closed else invoke_content
+            settled = invoke.closed or block_complete
+            if not settled and invoke.json_body is not False:
+                # A bare JSON body, or a body whose form is not known yet, is parsed
+                # once, when the invoke closes.
+                continue
+            parsable = self._block_text[invoke.start : invoke.end]
 
-            if closed or block_complete:
-                params = self._parse_invoke_content(parsable, func_name, tools)
+            if settled:
+                params = self._parse_invoke_content(
+                    parsable, invoke.name, tools, invoke.json_body is True
+                )
                 self._finished_tools.add(idx)
             else:
                 # Only closed parameters stream, and they change only when
@@ -633,12 +945,12 @@ class MuseSparkToolParser(BaseToolParser):
                 # skip the parse while that has not moved. A long open value
                 # then costs one `rfind` per delta, not a regex pass and a
                 # re-serialization of every argument.
-                params_end = parsable.rfind(self.param_end_token)
+                params_end = parsable.rfind(_PARAM_END)
                 if params_end < 0 or params_end == self._parsed_params_end.get(idx):
                     continue
                 self._parsed_params_end[idx] = params_end
                 params = self._parse_params(
-                    parsable[: params_end + len(self.param_end_token)], func_name, tools
+                    parsable[: params_end + len(_PARAM_END)], invoke.name, tools
                 )
             if idx < len(self.prev_tool_call_arr):
                 self.prev_tool_call_arr[idx]["arguments"] = params
@@ -646,8 +958,8 @@ class MuseSparkToolParser(BaseToolParser):
             prev = self.streamed_args_for_tool[idx]
             if params:
                 full = json.dumps(params, ensure_ascii=False)
-                cur = full if (closed or block_complete) else full[:-1]
-            elif closed or block_complete:
+                cur = full if settled else full[:-1]
+            elif settled:
                 cur = "{}"
             else:
                 continue
@@ -669,6 +981,7 @@ class MuseSparkToolParser(BaseToolParser):
         if self._in_tool_block:
             self._block_text += self._buffer
             self._buffer = ""
+            self._block_scan.scan(self._block_text, final=True)
             self._update_tool_deltas(calls, tools, block_complete=True)
             self._in_tool_block = False
         elif not self._in_reasoning_block and self._buffer:

@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 def _batch():
     batch = MagicMock(name="previous_batch")
+    batch.multistep_prefix = ()
     batch.scheduled_requests.all_requests.return_value = ["r1", "r2"]
     return batch
 
@@ -45,6 +46,7 @@ def _batch():
 class _Rank:
     """Records what the retirement helper does on one rank."""
 
+    _commit_overlap_samples = PyExecutor._commit_overlap_samples
     _retire_inflight_batch_for_control = PyExecutor._retire_inflight_batch_for_control
 
     def __init__(
