@@ -25,6 +25,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
@@ -518,9 +519,9 @@ class HcDecodeTcFirstKernel:
                 acc_pipeline.consumer_release(acc_consumer_state)
             acc_consumer_state.advance()
 
-            cute.arch.barrier(
-                barrier_id=self.epilog_sync_bar_id,
-                number_of_threads=32 * len(self.epilogue_warp_id),
+            # Only the epilogue warps participate, so the barrier must be non-aligned.
+            prims.barrier_cta_sync(
+                self.epilog_sync_bar_id, thread_count=32 * len(self.epilogue_warp_id)
             )
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
@@ -543,7 +544,6 @@ class HcDecodeTcFirstKernel:
 
         # All six warps read the local stores. recv_full tracks only peer copies.
         cute.arch.sync_threads()
-        cute.arch.mbarrier_wait(storage.recv_full, 0)
 
         # This CTA's rows [kr * rows_per, ...) of the tile's real rows, in 4-column groups,
         # all 6 warps; an element's `KS` partials summed in K-slice order (deterministic).
@@ -554,6 +554,18 @@ class HcDecodeTcFirstKernel:
         inv_hc = cutlass.Float32(1.0 / self.hc)
         low_base = mLow.iterator.toint()
         inj_base = mInj.iterator.toint()
+        # A CTA with no rows receives no copies. Otherwise acquire the peers'
+        # complete-tx releases at cluster scope before reading sP.
+        if mine > 0:
+            while not prims.mbarrier_try_wait_parity(
+                storage.recv_full,
+                0,
+                scope=prims.MBarrierScope.CLUSTER,
+                order=prims.MemOrder.RELAXED,
+            ):
+                pass
+            prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
         for it in cutlass.range_constexpr(self.red_iters):
             g = tidx + it * self.threads_per_cta
             if g < groups:
