@@ -133,6 +133,8 @@ class ErgoCollectiveExperts(OpWrapper):
         branch,
         residual_coeff,
         next_weight,
+        *,
+        shared_stream: torch.cuda.Stream | None = None,
     ):
         rows, permutation = experts.routed_rows(*xq, ids, *shard[:4], plan.local_offset)
         tokens, hidden = residual.shape
@@ -154,6 +156,8 @@ class ErgoCollectiveExperts(OpWrapper):
                 append=None,
             )
             fold = None
+        if shared_stream is not None:
+            torch.cuda.current_stream(shared.device).wait_stream(shared_stream)
         return plan.moe(
             routed,
             shared,
@@ -181,10 +185,14 @@ class ErgoCollectiveExperts(OpWrapper):
         branch,
         residual_coeff,
         next_weight,
+        *,
+        shared_stream: torch.cuda.Stream | None = None,
     ):
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         t, h = residual.shape
         dev = residual.device
+        if shared_stream is not None:
+            assert plan.ranks == 16 and t == 9 and shared_stream.device == dev
         e = experts.local_experts
         local = 256 // plan.ranks
         assert e == plan.local_experts and e in (local, 2 * local)
@@ -217,6 +225,8 @@ class ErgoCollectiveExperts(OpWrapper):
         branch,
         residual_coeff,
         next_weight,
+        *,
+        shared_stream: torch.cuda.Stream | None = None,
     ):
         """Use each rank's checkpoint-layout weights; gather its two BF16 partials before summing."""
         import torch.distributed as dist
@@ -239,6 +249,8 @@ class ErgoCollectiveExperts(OpWrapper):
             append=None,
             enable_pdl=False,
         )
+        if shared_stream is not None:
+            torch.cuda.current_stream(shared.device).wait_stream(shared_stream)
         local = torch.stack((partial, shared))
         all_ranks = [torch.empty_like(local) for _ in range(plan.ranks)]
         dist.all_gather(all_ranks, local)
