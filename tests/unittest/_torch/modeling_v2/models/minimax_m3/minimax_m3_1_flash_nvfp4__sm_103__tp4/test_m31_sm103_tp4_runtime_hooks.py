@@ -24,10 +24,11 @@ def test_the_decode_worker_declares_its_engine_features():
     assert runtime_hooks.draft_pool_fixes
     assert runtime_hooks.draft_kv_reserve_guard
     assert runtime_hooks.context_onehot_index_fill
-    assert runtime_hooks.bounce_scatter_on_order_stream
     assert runtime_hooks.gpu_timestamps
     assert runtime_hooks.gen_first_emit_at_stream_interval
-    # Of the disaggregated generation worker's features, the TP4 decode worker serves without these three.
+    # Of the disaggregated generation worker's features, the TP4 decode worker serves without these four: received KV
+    # is scattered on the transfer agent's private copy streams, not between the forwards on the execution stream.
     assert runtime_hooks.disagg_gen_prefetch_requests == 0
     assert not runtime_hooks.postlaunch_admission
     assert not runtime_hooks.disagg_gen_completion_reservation
+    assert not runtime_hooks.bounce_scatter_on_order_stream

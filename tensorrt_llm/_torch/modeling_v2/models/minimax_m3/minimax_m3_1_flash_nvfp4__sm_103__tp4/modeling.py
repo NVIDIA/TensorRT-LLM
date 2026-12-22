@@ -2818,9 +2818,11 @@ def _runtime_hooks(spec_fold: Optional[M3BoundaryPackStepFold]) -> RuntimeHooks:
       unchanged block-table copies skipped, pool views built once.
     * The M3.1 engine features (`m31_engine_features`) and, of its disaggregated generation worker's features, the
       windowed draft pool's sizing and resize fixes with the drafter's reserve guard, the drafter's index_fill one-hot
-      rows, the NIXL bounce scatter on the order stream and GPU timestamps. Not the generation-only prefetch, the
-      post-launch admission or the completion reservation, which the TP4 decode worker serves without.
-    * KV transfer: in-flight KV sends count as live work and are reaped before the transfer timeout check.
+      rows and GPU timestamps. Not the generation-only prefetch, the post-launch admission, the completion reservation
+      or the NIXL bounce scatter on the order stream, which the TP4 decode worker serves without.
+    * KV transfer: in-flight KV sends count as live work and are reaped before the transfer timeout check. Received KV
+      is scattered on the transfer agent's private copy streams (the engine default), beside the forwards rather than
+      between them.
     * Streaming: a generation-only request's first response waits for stream_interval like the later ones.
     * Step inputs, as the family's native step hooks serve them: a decode step's small input copies go out as one pack
       whose window is uploaded on a side copy stream while the previous graph runs and scattered by the decode graph's
@@ -2851,7 +2853,6 @@ def _runtime_hooks(spec_fold: Optional[M3BoundaryPackStepFold]) -> RuntimeHooks:
         draft_pool_fixes=True,
         draft_kv_reserve_guard=True,
         context_onehot_index_fill=True,
-        bounce_scatter_on_order_stream=True,
         gpu_timestamps=True,
         kv_send_reap=True,
         gen_first_emit_at_stream_interval=True,
