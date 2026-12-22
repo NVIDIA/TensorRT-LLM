@@ -964,6 +964,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable(monkeypatch: pytest.Monke
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
+            "ResourceManagerType": SimpleNamespace(KV_CACHE_COMPRESSION_MANAGER="kv_compression"),
             "_LIVE_EXECUTORS": weakref.WeakSet(),
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "monitor_providers": SimpleNamespace(
