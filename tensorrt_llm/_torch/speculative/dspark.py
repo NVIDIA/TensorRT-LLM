@@ -2429,6 +2429,21 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         self._ancestral_override_enabled = bool(enabled) and not explicit_off and not killed
         return self._ancestral_override_enabled
 
+    def _install_fused_kv_rewind(self) -> None:
+        """Run the draft-forward KV bookkeeping as one launch.
+
+        Installs :func:`dflash_kv_rewind` through ``enable_fused_kv_rewind``.
+        It gives the stock lines' results bit for bit, and returns None for operands it
+        does not take, so the stock lines run. Only on this class: a subclass can keep
+        its KV lengths differently. A model that later installs its own hook, or None,
+        replaces this one.
+        """
+        from .spec_tail_kernels import dflash_kv_rewind
+
+        if type(self) is not DSparkWorker:
+            return
+        self.enable_fused_kv_rewind(dflash_kv_rewind)
+
     def __init__(
         self,
         spec_config: "DSparkDecodingConfig",
@@ -2436,6 +2451,7 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         use_separate_draft_kv_cache: bool = False,
     ) -> None:
         super().__init__(spec_config, mapping, use_separate_draft_kv_cache)
+        self._install_fused_kv_rewind()
         # Confidence rows and the verify planner follow the context buffers.
         self._init_confidence_state()
         self._warmup_confidence: Optional[tuple[torch.Tensor, torch.Tensor]] = None

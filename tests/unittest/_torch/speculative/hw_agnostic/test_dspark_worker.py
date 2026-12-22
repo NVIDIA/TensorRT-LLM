@@ -963,6 +963,21 @@ def test_worker_and_draft_kv_follow_the_draft_form(embedded, worker_cls, uses_se
     assert should_use_separate_draft_kv_cache(spec_config) is uses_separate_draft_kv
 
 
+def test_the_in_tree_worker_runs_the_kv_rewind_kernel():
+    """Only the in-tree worker installs the one-launch draft-forward KV bookkeeping."""
+    from tensorrt_llm._torch.speculative.spec_tail_kernels import dflash_kv_rewind
+    from tensorrt_llm.mapping import Mapping
+
+    worker = DSparkWorker(_routing_config(False), Mapping())
+    assert worker._fused_kv_rewind is dflash_kv_rewind
+
+    class ModelWorker(DSparkWorker):
+        pass
+
+    subclassed = ModelWorker(_routing_config(False), Mapping())
+    assert subclassed._fused_kv_rewind is None
+
+
 def test_dspark_worker_policies_come_from_the_drafter():
     """The two DSpark overrides must read the checkpoint, not hardcode dspark.
 
