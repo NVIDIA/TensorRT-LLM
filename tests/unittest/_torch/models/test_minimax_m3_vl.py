@@ -2684,12 +2684,16 @@ def _serve_style_prompt(tokenizer, text: str, media: Dict[str, list]) -> dict:
 
 
 def _tokenizer_only_processor(
-    monkeypatch, auto_processor_result, *, tokenizer=None, enable_tokenization_cache=False
-):
+    monkeypatch: pytest.MonkeyPatch,
+    auto_processor_result: object,
+    *,
+    tokenizer: object | None = None,
+    enable_tokenization_cache: bool = False,
+) -> tuple[Any, list[tuple]]:
     """Construct the input processor while recording AutoProcessor loads."""
     loads = []
 
-    def fake_from_pretrained(*args, **kwargs):
+    def fake_from_pretrained(*args: Any, **kwargs: Any) -> object:
         loads.append(args)
         return auto_processor_result
 
@@ -2779,10 +2783,12 @@ def test_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     hf.tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(single="$A $A")
     proc.media_tokenizer.install(hf)
     assert type(hf.tokenizer) is PreTrainedTokenizerFast
-    plain.add_tokens([AddedToken(start + "x", normalized=False)])
-    hf = MiniMaxVLProcessor()
-    proc.media_tokenizer.install(hf)
-    assert hf.tokenizer is plain
+    for content in (start + "x", "other"):
+        hf = MiniMaxVLProcessor()
+        hf.tokenizer = original = PreTrainedTokenizerFast(**options)
+        original.add_tokens([AddedToken(content, normalized=False)])
+        proc.media_tokenizer.install(hf)
+        assert hf.tokenizer is original
 
 
 @pytest.mark.cpu_only

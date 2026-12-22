@@ -466,6 +466,8 @@ class PrefixTokenCache:
     leaves the cache enabled.
     """
 
+    _log_name = "Prefix token cache"
+
     def __init__(self, config: PrefixTokenCacheConfig) -> None:
         self._config = config
         self._lock = threading.Lock()
@@ -568,7 +570,7 @@ class PrefixTokenCache:
             report = self.requests % LOG_EVERY_REQUESTS == 0
             summary = self.summary() if report else None
         if summary is not None:
-            logger.info(f"Prefix token cache: {summary}")
+            logger.info(f"{self._log_name}: {summary}")
 
     def summary(self) -> str:
         """One-line hit-rate and occupancy summary. Caller need not hold the lock."""
@@ -848,12 +850,16 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
     """Reuse exact segments of an expanded prompt, including segments after edits.
 
     The tokenizer must isolate each marker before normalization and BPE merges.
-    Charge each distinct segment once against the text cache's memory budget.
+    Charge each distinct segment once against this adapter's own memory budget.
     """
+
+    _log_name = "Media token cache"
 
     def __init__(self, config: PrefixTokenCacheConfig, markers: tuple[str, ...]) -> None:
         super().__init__(config)
-        self._markers = re.compile("|".join(map(re.escape, markers)))
+        self._reused_segments = 0
+        self._total_segments = 0
+        self._marker_pattern = re.compile("|".join(map(re.escape, markers)))
         self._segments: OrderedDict[str, array] = OrderedDict()
         self._evicted: dict[int, int] = {}
         self._lru_hits = 0
@@ -870,8 +876,10 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
             + 2 * len(self._evicted) * sys.getsizeof(sys.maxsize)
         )
 
-    def _occupancy(self) -> str:
+    def summary(self) -> str:
+        """Report segment reuse and the memory charged to this adapter."""
         return (
+            f"{self._reused_segments}/{self._total_segments} segments reused, "
             f"{len(self._segments)} segments, {self._total_chars} cached chars, "
             f"{self._total_bytes} bytes"
         )
@@ -893,6 +901,7 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
     def _store_segments(self, parts: list[str], fresh: dict[str, list[int]]) -> None:
         """Caller holds the lock. Prefer new sessions to repeated scans beyond capacity."""
         limit = self._config.max_total_chars
+        budget = 2 * limit
         largest = 0
         for part in reversed(parts):
             if part in self._segments:
@@ -902,7 +911,8 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
                 continue
             ids = array("i", fresh[part])
             size = sys.getsizeof(part) + sys.getsizeof(ids)
-            if size > 2 * limit:
+            # Evicting payloads does not release the allocated index and history.
+            if size + self._total_bytes - self._payload_bytes > budget:
                 continue
 
             # Hashes affect admission only. A hit on the oldest segment signals an
@@ -911,7 +921,7 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
             key = hash(part)
             if key in self._evicted:
                 if self._evicted[key] != self._lru_hits and (
-                    self._total_chars + len(part) > limit or self._total_bytes + size > 2 * limit
+                    self._total_chars + len(part) > limit or self._total_bytes + size > budget
                 ):
                     self._evicted[key] = self._lru_hits
                     continue
@@ -920,25 +930,25 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
             self._segments[part] = ids
             self._total_chars += len(part)
             self._payload_bytes += size
-            while self._total_chars > limit or self._total_bytes > 2 * limit:
+            while self._total_chars > limit or self._total_bytes > budget:
                 text, old = self._segments.popitem(last=False)
                 self._total_chars -= len(text)
                 old_size = sys.getsizeof(text) + sys.getsizeof(old)
                 self._payload_bytes -= old_size
-                # Track successively larger victims so small tails cannot fill the history.
                 if len(self._evicted) >= len(self._segments):
                     self._evicted.clear()
                 if not self._segments:
                     # Release the index allocation when even one entry exceeds the budget.
                     self._segments.clear()
                 elif old_size > largest:
+                    # Track larger victims so small tails cannot fill the history.
                     largest = old_size
                     self._evicted[hash(text)] = -1
 
     def _encode(self, tokenizer: Callable[..., Mapping[str, Sequence]], text: str) -> list[int]:
         parts = []
         start = 0
-        for marker in self._markers.finditer(text):
+        for marker in self._marker_pattern.finditer(text):
             parts.append(text[start : marker.end()])
             start = marker.end()
         if start < len(text):
@@ -952,8 +962,13 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
             fresh = dict(zip(missing, encoded["input_ids"], strict=True))
         else:
             fresh = {}
+        # A bare opening marker is common to unrelated conversations.
+        first = int(bool(parts) and self._marker_pattern.fullmatch(parts[0]) is not None)
+        reused = sum(part in found for part in parts[first:])
         with self._lock:
-            if found:
+            self._reused_segments += reused
+            self._total_segments += len(parts) - first
+            if reused:
                 self.hits += 1
             else:
                 self.misses += 1

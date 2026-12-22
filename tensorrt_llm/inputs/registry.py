@@ -65,6 +65,8 @@ from .video import (VideoFrameSampler, VideoSamplingSpec, bind_video_frame_plan,
                     video_metadata_records, video_processor_options)
 
 if TYPE_CHECKING:
+    from transformers import ProcessorMixin
+
     from ..llmapi.llm_args import PromptTokenCacheConfig
     from .media_io import VideoFrameSelector
 
@@ -277,8 +279,7 @@ class BaseMultimodalInputProcessor(ABC):
     # native chat renderer emits string placeholders (e.g. Kimi-K3/K3.1).
     prefers_native_mm_token_ids: ClassVar[bool] = False
 
-    # Whether the subclass takes `enable_tokenization_cache` in `__init__` and
-    # uses `_init_tokenization_cache` and `_encode_with_tokenization_cache`.
+    # The subclass accepts `enable_tokenization_cache` for text, media or both.
     supports_tokenization_cache: ClassVar[bool] = False
 
     # Whether the subclass takes `prompt_token_cache_config` in `__init__`.
@@ -390,16 +391,14 @@ class BaseMultimodalInputProcessor(ABC):
         self._prefix_token_cache = (create_prefix_token_cache(tokenizer)
                                     if enable_tokenization_cache else None)
 
-    def _init_media_tokenization_cache(self, processor: AutoProcessor) -> None:
+    def _init_media_tokenization_cache(self, processor: "ProcessorMixin") -> None:
         """Cache expanded media text with the processor's own tokenizer."""
         if self.media_tokenizer is None:
             return
-        self.media_tokenizer.install(processor)
-        if not isinstance(getattr(processor, "tokenizer", None),
-                          MediaTokenizer):
+        reason = self.media_tokenizer.install(processor)
+        if reason:
             logger.warning_once(
-                f"Cannot cache media tokenization for {self._model_path}. "
-                "The processor or tokenizer is incompatible.",
+                f"Cannot cache media tokenization for {self._model_path}: {reason}.",
                 key=("media_tokenization_cache", self._model_path))
 
     def get_prefix_token_cache(

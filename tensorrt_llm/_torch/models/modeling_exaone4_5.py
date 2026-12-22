@@ -119,6 +119,7 @@ except ImportError:
 
 class _ExaoneMediaTokenizer(MediaTokenizer):
     _markers = ("<|endofturn|>", "<vision>", "</vision>")
+    _media_markers = _markers[1:]
 
     @staticmethod
     def _supports(processor: ProcessorMixin) -> bool:

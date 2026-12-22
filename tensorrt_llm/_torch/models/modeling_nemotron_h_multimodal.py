@@ -1179,6 +1179,7 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
 
 class _NemotronMediaTokenizer(MediaTokenizer):
     _markers = ("<img>", "</img>")
+    _media_markers = _markers
 
     def __init__(self, tokenizer: transformers.PreTrainedTokenizerFast) -> None:
         added = tokenizer.get_added_vocab()
@@ -1219,6 +1220,7 @@ class _NemotronMediaTokenizer(MediaTokenizer):
         ):
             ids = self._cache.encode(self._plain, args[0])
             return transformers.BatchEncoding({"input_ids": [ids]}, tensor_type="pt")["input_ids"]
+        self._warn_declined(args[0] if args else kwargs.get("text"), kwargs)
         return self._tokenizer.encode(*args, **kwargs)
 
 

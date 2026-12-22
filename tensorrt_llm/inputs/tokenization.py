@@ -29,6 +29,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Tuple
 
 from .._utils import nvtx_range_debug
+from ..logger import logger
 from .prefix_token_cache import BoundaryPrefixTokenCache, PrefixTokenCache, PrefixTokenCacheConfig
 
 if TYPE_CHECKING:
@@ -61,6 +62,7 @@ class MediaTokenizer(ABC):
     """Reuse rendered history after HF expands the media placeholders."""
 
     _markers: tuple[str, ...]
+    _media_markers: tuple[str, ...] = ()
     _added_token_pattern = r"<[^<>]+>|[^<>]+"
 
     def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
@@ -71,6 +73,8 @@ class MediaTokenizer(ABC):
         config = PrefixTokenCacheConfig.from_env()
         self._min_chars = config.min_chars
         self._cache = BoundaryPrefixTokenCache(config, self._markers)
+        self._decline_lock = threading.Lock()
+        self._warned = False
 
     @staticmethod
     @abstractmethod
@@ -114,40 +118,53 @@ class MediaTokenizer(ABC):
         )
 
     @classmethod
-    def install(cls, processor: ProcessorMixin) -> None:
-        """Install the adapter only for supported processor and tokenizer contracts."""
+    def install(cls, processor: ProcessorMixin) -> str | None:
+        """Install the adapter or return the reason for keeping the original tokenizer."""
         from tokenizers.models import BPE
 
         if not cls._supports(processor):
-            return
+            return "unsupported processor or tokenizer class"
         # ProcessorMixin installs its modality-specific attributes at runtime.
         tokenizer: PreTrainedTokenizerFast = getattr(processor, "tokenizer")
         if not tokenizer.is_fast:
-            return
+            return "the tokenizer has no fast backend"
         backend = tokenizer.backend_tokenizer
-        if (
-            not isinstance(backend.model, BPE)
-            or backend.model.dropout is not None
-            or not cls._supports_backend(tokenizer)
-            or not cls._supports_output(tokenizer)
-            or tokenizer.add_prefix_space
-            or tokenizer.split_special_tokens
-            or tokenizer.model_input_names != ["input_ids", "attention_mask"]
-        ):
-            return
-        # Only accept added tokens that preserve the adapter's segment boundaries.
+        if not isinstance(backend.model, BPE) or backend.model.dropout is not None:
+            return "the adapter requires BPE without dropout"
+        if not cls._supports_backend(tokenizer):
+            return "unsupported normalizer or pre-tokenizer"
+        if not cls._supports_output(tokenizer):
+            return "unsupported post-processor or padding configuration"
+        if tokenizer.add_prefix_space or tokenizer.split_special_tokens:
+            return "add_prefix_space or split_special_tokens is enabled"
+        if tokenizer.model_input_names != ["input_ids", "attention_mask"]:
+            return "unexpected tokenizer output fields"
         added = tokenizer.added_tokens_decoder.values()
-        if any(
-            (t.normalized and not cls._supports_normalized(t.content))
-            or t.single_word
-            or t.lstrip
-            or t.rstrip
-            or not re.fullmatch(cls._added_token_pattern, t.content)
-            for t in added
-        ):
-            return
-        if set(cls._markers) <= {t.content for t in added}:
-            setattr(processor, "tokenizer", cls(tokenizer))
+        for token in added:
+            if token.normalized and not cls._supports_normalized(token.content):
+                return f"added token {token.content!r} requires normalization"
+            if token.single_word or token.lstrip or token.rstrip:
+                return f"added token {token.content!r} depends on adjacent text"
+            if not re.fullmatch(cls._added_token_pattern, token.content):
+                return f"unsupported added token {token.content!r}"
+        contents = {token.content for token in added}
+        if not cls._markers or not set(cls._markers) <= contents:
+            return "the tokenizer lacks a required segment marker"
+
+        adapter = cls(tokenizer)
+        for marker in adapter._markers:
+            # Both scans consume an earlier marker first. A different added token
+            # can hide a marker by starting earlier or matching a longer string.
+            prefixes = tuple(marker[:i] for i in range(1, len(marker)))
+            for content in contents:
+                if content == marker:
+                    continue
+                if marker in content or (
+                    content not in adapter._markers and content[1:].endswith(prefixes)
+                ):
+                    return f"added token {content!r} overlaps marker {marker!r}"
+        setattr(processor, "tokenizer", adapter)
+        return None
 
     def __reduce__(self) -> tuple:
         """Rebuild copies with a private tokenizer and an empty cache."""
@@ -171,7 +188,21 @@ class MediaTokenizer(ABC):
             result = self._try_encode(text[0], kwargs)
             if result is not None:
                 return result
+        self._warn_declined(text, kwargs)
         return self._tokenizer(*args, **kwargs)
+
+    def _warn_declined(self, text: object, kwargs: dict[str, Any]) -> None:
+        if self._warned:
+            return
+        prompts = text if isinstance(text, (list, tuple)) else (text,)
+        if any(isinstance(p, str) and m in p for p in prompts for m in self._media_markers):
+            with self._decline_lock:
+                if not self._warned:
+                    self._warned = True
+                    logger.warning(
+                        f"Media token cache declined a call in {type(self).__name__} "
+                        f"with options {sorted(kwargs)}. Using the original tokenizer."
+                    )
 
     def _encode(self, prompt: str) -> dict[str, list[list[int]]]:
         # Padding to the longest sequence adds nothing to a singleton.

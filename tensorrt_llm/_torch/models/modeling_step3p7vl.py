@@ -1004,6 +1004,7 @@ class _Step3p7MediaTokenizer(MediaTokenizer):
         "<patch_end>",
         "<patch_newline>",
     )
+    _media_markers = _markers[2:]
     _added_token_pattern = r"<[^<>]+>"
     _bos_id = 0
 

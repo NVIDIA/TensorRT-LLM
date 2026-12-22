@@ -10,24 +10,29 @@ the seam-straddling case a char-level stub could never expose is exercised.
 
 from __future__ import annotations
 
+import copy
+import pickle
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Callable
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from tensorrt_llm.inputs import prefix_token_cache, registry
 from tensorrt_llm.inputs.prefix_token_cache import (
+    BoundaryPrefixTokenCache,
     PrefixTokenCache,
     PrefixTokenCacheConfig,
     _common_prefix_len,
     create_prefix_token_cache,
 )
 from tensorrt_llm.inputs.registry import DefaultInputProcessor, enable_cache_split_encode
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.sampling_params import SamplingParams
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizerFast
+    from transformers import PreTrainedTokenizerFast, ProcessorMixin
 
 pytestmark = pytest.mark.cpu_only
 
@@ -915,3 +920,258 @@ def test_processor_split_encode_option_without_a_cache_warns(
     with patch.object(registry.logger, "warning") as warning:
         assert not enable_cache_split_encode(processor)
     assert "enable_tokenization_cache_split_encode is ignored" in warning.call_args.args[0]
+
+
+class _MediaAdapter(MediaTokenizer):
+    _markers = ("[INST]",)
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        return True
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> dict[str, list[list[int]]] | None:
+        return None if kwargs else self._encode(prompt)
+
+
+def _media_tokenizer(marker: str = "[INST]") -> PreTrainedTokenizerFast:
+    from tokenizers import pre_tokenizers, processors
+
+    tokenizer = _fast_tokenizer(bos_token=marker)
+    backend = tokenizer.backend_tokenizer
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(" ", "isolated"), backend.pre_tokenizer]
+    )
+    tokenizer.add_special_tokens(
+        {"pad_token": "[image_token]", "additional_special_tokens": ["[xy]"]}
+    )
+    backend.post_processor = processors.ByteLevel(trim_offsets=False)
+    return tokenizer
+
+
+def _media_cache(limit: int) -> BoundaryPrefixTokenCache:
+    config = PrefixTokenCacheConfig(max_entries=1, min_chars=1, max_total_chars=limit)
+    return BoundaryPrefixTokenCache(config, _MediaAdapter._markers)
+
+
+def test_media_cache_eviction() -> None:
+    tokenizer = _media_tokenizer()
+    first, second = "system A[INST]", "system B[INST]"
+    tail = "A" * 64
+    prompts = (first + tail, second + "b")
+    probe = _media_cache(4096)
+    for text in prompts:
+        probe.encode(tokenizer, text)
+    # Fit both conversations. Adding one segment must evict the first tail.
+    limit = (probe._total_bytes + 1) // 2
+    for rounds in (1, 2):
+        cache = _media_cache(limit)
+        for text in prompts * rounds + ("c", first, second, "b", "c", tail):
+            assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
+            assert cache._total_bytes <= 2 * limit
+        assert (cache.hits, cache.misses) == (2 * rounds + 2, 4)
+
+    # Repeated pads reach the character limit before the byte limit.
+    cache = _media_cache(4096)
+    pad = "[image_token]"
+    pad_id = tokenizer.convert_tokens_to_ids(pad)
+    for count in (140, 80, 60, 240):
+        assert cache.encode(tokenizer, pad * count) == [pad_id] * count
+    # Neither an oversized string nor an oversized ID array may displace the two survivors.
+    for text in (pad * 320, "A" * 2000, pad * 60, pad * 240, pad * 80):
+        assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
+        assert cache._total_bytes <= 8192
+    assert (cache.hits, cache.misses) == (2, 7)
+
+    tiny = _media_cache(128)
+    for _ in range(2):
+        assert tiny.encode(tokenizer, "A") == tokenizer.encode("A", add_special_tokens=False)
+        assert tiny._total_bytes <= 256
+    assert (tiny.hits, tiny.misses) == (0, 2)
+
+
+def test_media_cache_near_budget() -> None:
+    tokenizer = _media_tokenizer()
+    cache = _media_cache(100_000)
+    history = "".join(f"turn {i}[INST]" for i in range(400))
+    # The 90,000 characters and 22,500 IDs fit alone but exceed the budget with the index.
+    large = "[xy]" * 22_500
+    for text in (history, large, history):
+        assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
+        assert cache._total_bytes <= 200_000
+    assert (cache.hits, cache.misses) == (1, 2)
+    assert "400/801 segments reused" in cache.summary()
+
+
+@pytest.mark.parametrize(("sessions", "min_hits"), [("XY", 2), ("ABCDE", 3), ("ABCDEF" * 2, 8)])
+def test_media_cache_rotation(sessions: str, min_hits: int) -> None:
+    tokenizer = _media_tokenizer()
+    cache = _media_cache(12_000)
+
+    def rotate(order: str) -> int:
+        hits = cache.hits
+        for session in order:
+            text = session * 1000 + "[INST]"
+            assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
+            assert cache._total_bytes <= 24_000
+        return cache.hits - hits
+
+    # Four histories fit. Admit new sessions without losing all hits in a larger rotation.
+    rotate("ABCD")
+    rotate(sessions)
+    assert rotate(sessions) >= min_hits
+    rotate("AB" * 3)
+    assert rotate("AB") == 2
+
+
+def test_media_cache_log() -> None:
+    tokenizer = _media_tokenizer()
+    cache = _media_cache(4096)
+    with (
+        patch.object(prefix_token_cache, "LOG_EVERY_REQUESTS", 3),
+        patch.object(prefix_token_cache.logger, "info") as info,
+    ):
+        for text in ("[INST]one", "[INST]two", "[INST]two"):
+            cache.encode(tokenizer, text)
+    # The leading marker alone must not count as reuse.
+    assert (cache.hits, cache.misses) == (1, 2)
+    info.assert_called_once_with(f"Media token cache: {cache.summary()}")
+    assert "1/3 segments reused" in cache.summary()
+
+
+def _install_media_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_MediaAdapter, PreTrainedTokenizerFast]:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "1")
+    tokenizer = _media_tokenizer()
+    processor = Mock(tokenizer=tokenizer)
+    assert _MediaAdapter.install(processor) is None
+    assert isinstance(processor.tokenizer, _MediaAdapter)
+    return processor.tokenizer, tokenizer
+
+
+def test_media_cache_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    media_adapter, tokenizer = _install_media_adapter(monkeypatch)
+    text = ["system[INST][image_token]"]
+    expected = dict(tokenizer(text))
+    assert media_adapter(text) == expected
+    for restored in (copy.deepcopy(media_adapter), pickle.loads(pickle.dumps(media_adapter))):
+        assert isinstance(restored, MediaTokenizer)
+        assert restored(text) == expected
+        assert (restored._cache.hits, restored._cache.misses) == (0, 1)
+    assert media_adapter._cache.requests == 1
+
+
+def test_media_cache_concurrent_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    media_adapter, tokenizer = _install_media_adapter(monkeypatch)
+    prompts = [["first[INST]one"], ["second[INST]two"], ["truncated[INST]three"]]
+    expected = [dict(tokenizer(text)) for text in prompts[:2]]
+    expected.append(dict(tokenizer(prompts[2], truncation=True, max_length=3)))
+    configured = threading.Event()
+    ready = threading.Barrier(3, timeout=10)
+    configure = type(tokenizer).set_truncation_and_padding
+
+    def synchronize(instance: PreTrainedTokenizerFast, **options: Any) -> None:
+        # Let both misses configure their backend after the third request enables truncation.
+        if options["max_length"] is None:
+            assert configured.wait(timeout=10)
+        configure(instance, **options)
+        configured.set()
+        ready.wait()
+
+    with (
+        patch.object(type(tokenizer), "set_truncation_and_padding", synchronize),
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        calls = [pool.submit(media_adapter, text) for text in prompts[:2]]
+        calls.append(pool.submit(media_adapter, prompts[2], truncation=True, max_length=3))
+        assert [dict(call.result(timeout=15)) for call in calls] == expected
+    assert media_adapter._cache.misses == 2 and not media_adapter._cache.disabled
+
+
+def test_media_cache_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    media_adapter, tokenizer = _install_media_adapter(monkeypatch)
+    with patch.object(
+        BoundaryPrefixTokenCache, "_encode", side_effect=RuntimeError("boom")
+    ) as fail:
+        for text in (["first[INST]one"], ["second[INST]two"]):
+            assert media_adapter(text) == dict(tokenizer(text))
+    fail.assert_called_once()
+    assert media_adapter._cache.disabled
+
+
+@pytest.mark.parametrize("added", ["[INST]x", "x[INST]y", "x[IN"])
+def test_media_adapter_rejects_overlapping_tokens(added: str) -> None:
+    from tokenizers import AddedToken
+
+    tokenizer = _media_tokenizer()
+    tokenizer.add_tokens([AddedToken(added, normalized=False)])
+    processor = Mock(tokenizer=tokenizer)
+    reason = _MediaAdapter.install(processor)
+    assert reason and "overlaps" in reason
+    assert processor.tokenizer is tokenizer
+
+
+def test_media_adapter_rejects_unsafe_tokenizers() -> None:
+    from tokenizers import AddedToken, normalizers, pre_tokenizers
+    from tokenizers.models import WordLevel
+    from tokenizers.processors import TemplateProcessing
+
+    base = _media_tokenizer()
+
+    def reject(tokenizer: PreTrainedTokenizerFast) -> None:
+        processor = Mock(tokenizer=tokenizer)
+        assert _MediaAdapter.install(processor)
+        assert processor.tokenizer is tokenizer
+
+    extra = copy.deepcopy(base)
+    extra.add_tokens([AddedToken("<extra>suffix", normalized=False)])
+    reject(extra)
+    with patch.object(type(base), "is_fast", False):
+        reject(base)
+    words = copy.deepcopy(base)
+    words.backend_tokenizer.model = WordLevel(words.get_vocab(), unk_token="[UNK]")
+    reject(words)
+    stochastic = copy.deepcopy(base)
+    stochastic.backend_tokenizer.model.dropout = 0.1
+    reject(stochastic)
+    extra_input = copy.deepcopy(base)
+    extra_input.model_input_names = ["input_ids", "attention_mask", "token_type_ids"]
+    reject(extra_input)
+    bos = copy.deepcopy(base)
+    bos.backend_tokenizer.post_processor = TemplateProcessing(
+        single="[INST] $A", special_tokens=[("[INST]", bos.convert_tokens_to_ids("[INST]"))]
+    )
+    reject(bos)
+    template = copy.deepcopy(base)
+    template.backend_tokenizer.post_processor = TemplateProcessing(single="$A $A")
+    reject(template)
+    with patch.object(base, "num_special_tokens_to_add", return_value=1):
+        reject(base)
+    positional = copy.deepcopy(base)
+    positional.backend_tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(prepend_scheme="first")
+    reject(positional)
+    split, byte_level = base.backend_tokenizer.pre_tokenizer
+    for parts in (
+        [pre_tokenizers.Whitespace(), byte_level],
+        [split, pre_tokenizers.Whitespace()],
+        [split, pre_tokenizers.ByteLevel(add_prefix_space=True, use_regex=False)],
+    ):
+        changed = copy.deepcopy(base)
+        changed.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(parts)
+        reject(changed)
+    normalized = copy.deepcopy(base)
+    normalized.backend_tokenizer.normalizer = normalizers.Lowercase()
+    reject(normalized)
+    reject(_media_tokenizer("[OTHER]"))
+    for flag in ("normalized", "single_word", "lstrip", "rstrip"):
+        extra = copy.deepcopy(base)
+        extra.add_tokens([AddedToken("<extra>", special=True, **{flag: True})])
+        reject(extra)
+    for name, value in (
+        ("pad_token", None),
+        ("add_prefix_space", True),
+        ("split_special_tokens", True),
+    ):
+        changed = copy.deepcopy(base)
+        setattr(changed, name, value)
+        reject(changed)

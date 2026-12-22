@@ -892,6 +892,7 @@ class _GlmMediaTokenizer(MediaTokenizer):
         "<|begin_of_video|>",
         "<|end_of_video|>",
     )
+    _media_markers = _markers[4:]
 
     @staticmethod
     def _supports(processor: "ProcessorMixin") -> bool:

@@ -1747,6 +1747,7 @@ def load_minimax_m3_vl_state_dict(
 
 class _MiniMaxMediaTokenizer(MediaTokenizer):
     _markers = ("]~b]", MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN)
+    _media_markers = _markers[1:]
     # Only the message token can consume the first bracket of another marker.
     # Both the tokenizer and the cache match that message token first.
     _added_token_pattern = r"<[a-z_:|/]+>|\]~b\]|\[e~\[|\][~!a-z]+\[|\]<\][a-z ]+\[>\["
@@ -1938,10 +1939,9 @@ class MiniMaxM3VLInputProcessor(_InputProcessorBase):
                             "model directory whose processor loads with AutoProcessor (for "
                             "example, processor code registered through an auto_map entry)."
                         )
-                    if typing.TYPE_CHECKING:
-                        assert isinstance(self, BaseMultimodalInputProcessor)
-                    if self._prefix_token_cache is not None:
-                        self._init_media_tokenization_cache(processor)
+                    owner = typing.cast("BaseMultimodalInputProcessor", self)
+                    if owner._prefix_token_cache is not None:
+                        owner._init_media_tokenization_cache(processor)
                     self._processor = processor
         return self._processor
 

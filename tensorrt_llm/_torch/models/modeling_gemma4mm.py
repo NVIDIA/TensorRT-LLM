@@ -289,6 +289,7 @@ class _Gemma4MediaTokenizer(MediaTokenizer):
         "<|audio>",
         "<audio|>",
     )
+    _media_markers = _markers[3:]
 
     @staticmethod
     def _supports(processor: "transformers.ProcessorMixin") -> bool:

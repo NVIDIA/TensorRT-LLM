@@ -285,7 +285,7 @@ def _make_nano_processor(*, sound_config, **overrides):
     return proc
 
 
-def test_nemotron_media_tokenization_cache(monkeypatch) -> None:
+def test_nemotron_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     from collections import UserString
 
     from tokenizers import Tokenizer, models, pre_tokenizers, processors

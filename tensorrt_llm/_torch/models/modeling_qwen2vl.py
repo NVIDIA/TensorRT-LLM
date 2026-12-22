@@ -352,7 +352,8 @@ def _check_attached_embedding(embedding: Any, name: str) -> torch.Tensor:
 class _QwenMediaTokenizer(MediaTokenizer):
     _VISION = "<|vision_start|>"
     _MESSAGE = "<|im_start|>"
-    _markers = (_MESSAGE, _VISION, "<|vision_end|>")
+    _media_markers = (_VISION, "<|vision_end|>")
+    _markers = (_MESSAGE, *_media_markers)
 
     @staticmethod
     def _supports(processor: "ProcessorMixin") -> bool:
