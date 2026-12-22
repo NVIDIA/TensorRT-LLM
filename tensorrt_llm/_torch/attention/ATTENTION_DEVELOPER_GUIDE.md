@@ -353,7 +353,13 @@ required operator or sparse path already exists.
 **Workspace memory-accounting contract.** The KV-cache estimator profiles peak
 memory against an empty cache and hands the rest to the KV pool, so a workspace
 sized by a runtime quantity the profiling forward never drives to its serving
-maximum is under-reserved and can OOM mid-forward. If a backend stages such a
+maximum is under-reserved and can OOM mid-forward. The estimator resolves the
+backend class through `resolve_attention_backend_cls(model_config)` before it
+falls back to `get_attention_backend(model_config.attn_backend)`. It checks
+`modeling_v2_target.get_attention_backend_cls` first, then the registered model
+class. Models whose layers instantiate a specialized backend without
+`model_config.sparse_attention_config` override `get_attention_backend_cls`, and
+VLM wrappers forward it to their text decoder. If a backend stages such a
 buffer, declare its per-token cost via
 `runtime_workspace_bytes_per_token(model_config, mapping)` (default `0`): the
 estimator reserves it from the KV budget and the scheduler caps the driving sum.
@@ -380,11 +386,11 @@ subtracted from that earlier peak. The fixed reserve also covers one prefill
 indexer group's FP32 logits, whose width follows the attended prefix; the MQA
 logits element budget and the step's query rows bound them.
 The attended-KV admission cap applies to the prefix gather, independently of
-the fixed graph arena. The attention-DP minimum-KV-split scratch of
-`fmha/gqa_decode.py` needs no declaration: it is sized by the largest
-generation CUDA-graph batch, which graph warmup runs before KV-cache sizing,
-and larger eager batches keep FlashInfer's split heuristic. Projection and
-native/provider scratch still require representative peak-memory profiling.
+the fixed graph arena. The attention-DP minimum-KV-split workspace in
+`fmha/gqa_decode.py` needs no declaration. Graph warmup sizes it for the
+largest generation CUDA graph batch before KV cache sizing.
+For larger eager batches, the selected kernel determines the KV split.
+Projection and native kernel workspaces still need representative peak-memory profiling.
 
 ### 2.4 Capability reference
 
@@ -517,6 +523,15 @@ visibility and SWA read/write slots. Live accepted-length updates refresh
 captured buffers in place. Graph clones share reserved index arenas and query
 tiles; eager shape eviction must preserve every graph-owned allocation.
 
+With block reuse off and `max_num_tokens <= 4096`, CSA2 eager and graph
+metadata can use the manager's SWA tables as `kv_cache_block_offsets` of
+shape `[local_layers, sequences, 1, blocks]` if all layers and rows fit.
+The largest configured decode graph bounds shared page tables, up to the
+request limit. Without a graph limit, the request limit applies.
+Shared token buffers, staging pools and scratch use this bound times the
+verification width, capped by the token budget. Larger shapes use separate storage.
+Serialize access to the manager and prepare each bucket immediately before its own replay.
+
 Context workers seed the draft pages from captured target hidden states, and
 generation uses the draft page table. Native transfer carries these pages
 unless remote-tail generation rebuilds the draft KV locally.
@@ -588,16 +603,10 @@ constructing fresh library instances and starting with an empty selection cache.
 `TrtllmAttention` prepares the per-forward state and executes the library that
 the manager selects.
 
-Libraries with a shared JIT module can implement `Fmha.can_prewarm()` and
-`Fmha.prewarm()`. The first checks static layer, dtype and page-size eligibility
-from `FmhaPrewarmConfig`; it does not replace request-level selection.
-Under pipeline parallelism, decoder warmup finds backend attributes on modules
-with retained projection weights, including MLA's `mqa`/`mha` and cross-attention,
-and asks each manager to prewarm its eligible libraries. A shared set limits
-each library to one attempt across the rank's layers. Failures are logged and
-deferred to first use, and all TP peers synchronize before the first forward.
-FlashInfer's decode, prefill and MLA getters load the same `fmha_gen` JIT spec,
-so its prewarm invokes one getter to build the shared library.
+Decoder startup no longer calls `Fmha.can_prewarm()` or `Fmha.prewarm()`.
+For model-specific decode kernels, implement
+`prewarm_decode_kernels(max_num_tokens: int, verify_batches: bool) -> int`
+on the model module. Return the number of kernels that the module compiled.
 
 The native attention op exposes each of its kernel libraries as its own FMHA
 library: `TrtllmGenFmha`, `FlashMlaFmha`, `XqaFmha`, `FmhaV2Fmha`, `MmhaFmha`

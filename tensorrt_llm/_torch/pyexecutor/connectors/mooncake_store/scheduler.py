@@ -181,6 +181,17 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     #: last block whose lookahead the prompt holds, and saves publish only the
     #: blocks a pass computed.
     supports_speculative_prefill = True
+    #: A query only resets and refills this request's offer state
+    #: (`get_num_new_matched_tokens`), the pool lookup (`count_prefix_hit`) is
+    #: read-only on the pool, and transfers are built only once the allocation
+    #: is reported (`update_state_after_alloc_by_layer_group`) or the batch is
+    #: final (`build_connector_meta`), so an admission-time answer has no other
+    #: effect on the connector and a repeated query replaces it. The lookup
+    #: still feeds the optional prefix-hole stats (`stats_interval`), which
+    #: count a re-asked request again. `request_reset` drops the state of a
+    #: request whose allocation the KV cache manager freed (`free_resources`,
+    #: for example from `KVCacheV2Scheduler.release_context_admission`).
+    supports_admission_query = True
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -236,11 +247,39 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # under attention DP each owner loads its own pages.
         self._async_load = self._config.async_load and self._config.role.loads
         self._pending_async_loads: List[RequestTransfers] = []
+        self._warn_if_no_chunk_can_park(llm_args)
 
         logger.warning(
             f"mooncake-store scheduler adapter ready (role={self._config.role.value}, "
             f"tokens_per_block={self._tokens_per_block}, "
             f"prompt_lookahead={self._prompt_lookahead}, async_load={self._async_load})"
+        )
+
+    def _warn_if_no_chunk_can_park(self, llm_args: TorchLlmArgs) -> None:
+        """Warn that `max_uncharged_parks` does nothing while every offer is synchronous.
+
+        Only a chunk whose prefix loads asynchronously parks. The executor
+        already warns that admission queries are off under attention DP and
+        for a capacity-only role, so those stay quiet here.
+
+        Args:
+            llm_args: The server's arguments, read for `admission_query`.
+        """
+        admission = llm_args.kv_connector_config.admission_query
+        if (
+            admission is None
+            or admission.max_uncharged_parks == 0
+            or self._async_load
+            or self._attention_dp
+            or self._config.capacity_only
+        ):
+            return
+        logger.warning(
+            f"kv_connector_config.admission_query.max_uncharged_parks="
+            f"{admission.max_uncharged_parks} has no effect. Only a chunk whose "
+            "prefix loads asynchronously parks, and mooncake-store loads "
+            "asynchronously only with mooncake_store.async_load=True on a role "
+            "that loads."
         )
 
     def wait_for_initialization(self):
