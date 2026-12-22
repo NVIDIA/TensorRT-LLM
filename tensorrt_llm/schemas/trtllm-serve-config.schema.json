@@ -8879,7 +8879,7 @@
           }
         }
       ],
-      "description": "Plain host memory this server lends to a Mooncake store pool.\n\nThe worker itself registers the memory with the pool's master, so no KV\nconnector and no helper process is needed; a server that also runs the\n'mooncake-store' connector keeps its connector client separate. Each\nper-node size is split evenly over the node's CPU NUMA nodes and one of\nthis server's ranks per NUMA node registers that share with its memory\nbound there (in a container this needs --cap-add SYS_NICE). Every server\non a node lends the sizes, and in a disaggregated config a top-level\nstore_host_donor is copied into every server section.\nTLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.",
+      "description": "Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.\n\nThe worker itself registers the memory with the pool's master, so no KV\nconnector and no helper process is needed; a server that also runs the\n'mooncake-store' connector keeps its connector client separate. Each\nper-node size is split evenly over the node's CPU NUMA nodes and one of\nthis server's ranks per NUMA node registers that share with its memory\nbound there (in a container this needs --cap-add SYS_NICE). Every server\non a node lends the sizes, and in a disaggregated config a top-level\nstore_host_donor is copied into every server section.\nTLLM_DISABLE_STORE_HOST_DONOR=1 turns it off. With\nTLLM_MOONCAKE_STORE_EGM=1, it lends the host memory as EGM over NVLink.",
       "properties": {
         "device_name": {
           "anyOf": [
@@ -8897,6 +8897,24 @@
             "exclude": true
           },
           "title": "Device Name"
+        },
+        "hbm_lend_size_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "GPU memory each rank lends to the pool, as a binary size ('64GiB') or a byte count. The rank allocates it after CUDA graph capture, from memory the KV cache leaves free. It needs a Mooncake binding whose mount_segment takes caller memory; startup refuses the setting otherwise.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Hbm Lend Size Per Gpu"
         },
         "late_auto": {
           "anyOf": [
@@ -9047,7 +9065,7 @@
         "protocol": {
           "const": "rdma",
           "default": "rdma",
-          "description": "Transport the pool reaches this memory over. Only rdma: a tcp segment is committed only when the pool writes it, so the room checks before registration could not hold.",
+          "description": "Transport the pool reaches this memory over. Only rdma can be set: the pool commits a tcp segment only when it writes it, so room checks could not hold. TLLM_MOONCAKE_STORE_EGM=1 lends over nvlink instead.",
           "status": "prototype",
           "telemetry": {
             "exclude": true

@@ -4116,7 +4116,7 @@ class StoreHostDonorLateAutoConfig(StrictBaseModel):
 
 
 class StoreHostDonorConfig(StrictBaseModel):
-    """Plain host memory this server lends to a Mooncake store pool.
+    """Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.
 
     The worker itself registers the memory with the pool's master, so no KV
     connector and no helper process is needed; a server that also runs the
@@ -4126,7 +4126,8 @@ class StoreHostDonorConfig(StrictBaseModel):
     bound there (in a container this needs --cap-add SYS_NICE). Every server
     on a node lends the sizes, and in a disaggregated config a top-level
     store_host_donor is copied into every server section.
-    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
+    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off. With
+    TLLM_MOONCAKE_STORE_EGM=1, it lends the host memory as EGM over NVLink.
     """
     master: Optional[str] = Field(
         None,
@@ -4139,9 +4140,10 @@ class StoreHostDonorConfig(StrictBaseModel):
         "rdma",
         status="prototype",
         telemetry=False,
-        description="Transport the pool reaches this memory over. Only rdma: "
-        "a tcp segment is committed only when the pool writes it, so the "
-        "room checks before registration could not hold.")
+        description="Transport the pool reaches this memory over. Only rdma "
+        "can be set: the pool commits a tcp segment only when it writes it, so "
+        "room checks could not hold. TLLM_MOONCAKE_STORE_EGM=1 lends over nvlink "
+        "instead.")
     device_name: Optional[str] = Field(
         None,
         status="prototype",
@@ -4211,10 +4213,20 @@ class StoreHostDonorConfig(StrictBaseModel):
         telemetry=False,
         description="Budget the late size is computed from when "
         "late_size_per_node is 'auto'.")
+    hbm_lend_size_per_gpu: Union[StrictInt, str] = Field(
+        0,
+        status="prototype",
+        telemetry=False,
+        description="GPU memory each rank lends to the pool, as a binary size "
+        "('64GiB') or a byte count. The rank allocates it after CUDA graph "
+        "capture, from memory the KV cache leaves free. It needs a Mooncake "
+        "binding whose mount_segment takes caller memory; startup refuses the "
+        "setting otherwise.")
 
     @field_validator("startup_size_per_node",
                      "late_size_per_node",
                      "local_buffer_size",
+                     "hbm_lend_size_per_gpu",
                      mode="after")
     @classmethod
     def _check_size(cls, value, info: ValidationInfo):
@@ -4252,11 +4264,14 @@ class StoreHostDonorConfig(StrictBaseModel):
                 "together; set both or neither.")
         if auto:
             return self
-        if (parse_size(self.startup_size_per_node, strict_units=True) == 0 and
-                parse_size(self.late_size_per_node, strict_units=True) == 0):
+        if (parse_size(self.startup_size_per_node, strict_units=True) == 0
+                and parse_size(self.late_size_per_node, strict_units=True) == 0
+                and parse_size(self.hbm_lend_size_per_gpu,
+                               strict_units=True) == 0):
             raise ValueError(
-                "store_host_donor lends nothing: set startup_size_per_node "
-                "and/or late_size_per_node, or drop store_host_donor.")
+                "store_host_donor lends nothing: set startup_size_per_node, "
+                "late_size_per_node and/or hbm_lend_size_per_gpu, or drop "
+                "store_host_donor.")
         return self
 
 

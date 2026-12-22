@@ -225,7 +225,21 @@ def _node_available_memory(ranks_on_node: int) -> Optional[int]:
     rank count, so they pass or fail on every rank alike. A rank that fails
     alone before this point leaves its peers waiting here.
     """
-    reading = _available_host_memory()
+    # A failed read counts as unknown, so the peers waiting in the exchange
+    # below are not stranded; an interruption is raised once it has joined.
+    interrupted: Optional[BaseException] = None
+    try:
+        reading = _available_host_memory()
+    except BaseException as exc:  # noqa: BLE001 - the peers wait in the exchange below
+        if ranks_on_node <= 1:
+            raise
+        if not isinstance(exc, Exception):
+            interrupted = exc
+        logger.warning(
+            "mooncake-store: reading available host memory failed, so the node "
+            f"budget check is skipped: {type(exc).__name__}: {exc}"
+        )
+        reading = None
     if ranks_on_node <= 1:
         return reading
     from mpi4py import MPI
@@ -233,6 +247,8 @@ def _node_available_memory(ranks_on_node: int) -> Optional[int]:
     from tensorrt_llm._utils import local_mpi_comm
 
     agreed = local_mpi_comm().allreduce(-1 if reading is None else reading, op=MPI.MIN)
+    if interrupted is not None:
+        raise interrupted
     return None if agreed < 0 else agreed
 
 
@@ -307,11 +323,12 @@ def validate_node_budget(
     # layout is known, and `validate_staging_allocation` needs this figure,
     # read before any rank pins, to check them.
     transfers = config.role.loads or config.role.saves
-    if claimed <= 0 and not transfers:
-        return None
-
+    # Read even when this rank claims nothing: the read is a collective over
+    # the local ranks, and a peer that does claim waits in it.
     if available_bytes is None:
         available_bytes = _node_available_memory(ranks_on_node)
+    if claimed <= 0 and not transfers:
+        return None
     if claimed <= 0:
         return available_bytes
     if available_bytes is None:

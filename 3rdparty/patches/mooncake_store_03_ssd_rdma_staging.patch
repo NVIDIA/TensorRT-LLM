@@ -1,0 +1,280 @@
+diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
+index 1a7628d3..7f4cc6d0 100644
+--- a/mooncake-store/include/file_storage.h
++++ b/mooncake-store/include/file_storage.h
+@@ -88,6 +88,22 @@ class FileStorage {
+         return pinned_restore_arena_allocator_ != nullptr;
+     }
+ 
++    // [SsdRdma] Segment that serves this owner's SSD staging to readers.
++    // Empty (default): the client's own segment, as before. With
++    // MOONCAKE_SSD_RDMA_STAGING=1: a second, RDMA-only transfer engine that
++    // holds only the staging buffer (plain host memory), so remote restores
++    // are NIC reads and never pass this node's GPU.
++    [[nodiscard]] const std::string& OffloadTransferEndpoint() const {
++        return ssd_rdma_endpoint_;
++    }
++
++    // [SsdRdma] Segment name promotions prefer (this client's DRAM segment);
++    // set by RealClient after construction. Used only with
++    // MOONCAKE_PROMOTION_LOCAL_ONLY=1.
++    void SetPromotionPreferredSegment(const std::string& segment) {
++        promotion_preferred_segment_ = segment;
++    }
++
+     // Allocate request-scoped staging from the fixed-capacity accelerator-
+     // pinned restore arena. The returned handle releases its sub-allocation
+     // back to the arena; FileStorage retains ownership of the backing memory.
+@@ -331,6 +347,20 @@ class FileStorage {
+     // Promotion runs inside the offload heartbeat (default), or on
+     // promotion_thread_ with MOONCAKE_PROMOTION_INLINE=0.
+     bool promotion_inline_ = true;
++    // [SsdRdma] MOONCAKE_SSD_RDMA_STAGING=1: plain host staging served by
++    // ssd_rdma_engine_ (RDMA only). Declared after client_buffer_allocator_
++    // so the engine (and its MR) goes first at destruction.
++    bool ssd_rdma_staging_ = false;
++    std::unique_ptr<TransferEngine> ssd_rdma_engine_;
++    std::string ssd_rdma_endpoint_;
++    // [SsdRdma] MOONCAKE_PROMOTION_LOCAL_ONLY=1: promote only into this
++    // process's own DRAM segment, copied by the CPU (needs MC_STORE_MEMCPY=1);
++    // a promotion placed elsewhere is released instead of written by the GPU.
++    bool promotion_local_only_ = false;
++    std::string promotion_preferred_segment_;
++    std::atomic<uint64_t> promotion_local_skipped_{0};
++    tl::expected<void, ErrorCode> SetupSsdRdmaEngine();
++    bool PromotionTargetAllowed(const Replica::Descriptor& target);
+     std::atomic<bool> promotion_running_{false};
+     std::thread promotion_thread_;
+ 
+diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
+index 58078fe4..7c125de1 100644
+--- a/mooncake-store/src/file_storage.cpp
++++ b/mooncake-store/src/file_storage.cpp
+@@ -24,6 +24,29 @@ namespace mooncake {
+ 
+ namespace {
+ 
++bool EnvIsOne(const char* name) {
++    const char* v = std::getenv(name);
++    return v && std::strcmp(v, "1") == 0;
++}
++
++// Comma-separated list from the environment ("" or unset -> empty).
++std::vector<std::string> EnvList(const char* name) {
++    std::vector<std::string> out;
++    const char* v = std::getenv(name);
++    if (!v) return out;
++    std::string cur;
++    for (const char* p = v;; ++p) {
++        if (*p == ',' || *p == '\0') {
++            if (!cur.empty()) out.push_back(cur);
++            cur.clear();
++            if (*p == '\0') break;
++        } else {
++            cur.push_back(*p);
++        }
++    }
++    return out;
++}
++
+ // R1 hardening: set once a whole second-chance eviction batch failed with
+ // RPC_FAIL while the plain eviction RPC worked (a master without
+ // BatchEvictDiskReplicaSecondChance). Process-wide; FIFO from then on.
+@@ -69,6 +92,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+         throw std::invalid_argument("Invalid FileStorage configuration");
+     }
+     const std::string protocol = client ? client->GetProtocol() : "";
++    ssd_rdma_staging_ = EnvIsOne("MOONCAKE_SSD_RDMA_STAGING");
++    promotion_local_only_ = EnvIsOne("MOONCAKE_PROMOTION_LOCAL_ONLY");
++    if (ssd_rdma_staging_ && ssd_numa_node) {
++        // Staging leaves EGM: plain host memory, no GPU mapping. Restores are
++        // served by ssd_rdma_engine_ (SetupSsdRdmaEngine), not over NVLink.
++        LOG(INFO) << "[SsdRdma] staging in plain host memory instead of "
++                     "HOST_NUMA (EGM numa="
++                  << *ssd_numa_node << ")";
++        ssd_numa_node.reset();
++    }
+     if (ssd_numa_node) {
+         const auto status = NvlinkHostNumaAllocation::Create(
+             *ssd_numa_node, config_.local_buffer_size, 0, ssd_egm_owner_);
+@@ -137,6 +170,10 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+         const char* inline_env = std::getenv("MOONCAKE_PROMOTION_INLINE");
+         promotion_inline_ = !(inline_env && std::strcmp(inline_env, "0") == 0);
+     }
++    if (promotion_local_only_) {
++        LOG(WARNING) << "[SsdRdma] promotions local-only (CPU memcpy into "
++                        "this client's DRAM segment; needs MC_STORE_MEMCPY=1)";
++    }
+     LOG(INFO) << "[SsdEff] promotion "
+               << (promotion_inline_ ? "inline in offload heartbeat"
+                                     : "on its own thread "
+@@ -194,6 +231,11 @@ FileStorage::~FileStorage() {
+     if (client_buffer_gc_thread_.joinable()) {
+         client_buffer_gc_thread_.join();
+     }
++    if (ssd_rdma_engine_) {
++        ssd_rdma_engine_->unregisterLocalMemory(
++            client_buffer_allocator_->getBase(), true);
++        ssd_rdma_engine_.reset();
++    }
+     if (ssd_egm_registration_attempted_) {
+         const auto result = client_->unregisterLocalMemory(ssd_egm_owner_->base(), true);
+         if (!result) {
+@@ -1148,8 +1190,11 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+     }
+ 
+     // No segment preference from the client: let master pick from any
+-    // DRAM segment.
+-    const std::vector<std::string> preferred_segments;
++    // DRAM segment ([SsdRdma] local-only mode prefers this client's own).
++    std::vector<std::string> preferred_segments;
++    if (promotion_local_only_ && !promotion_preferred_segment_.empty()) {
++        preferred_segments.push_back(promotion_preferred_segment_);
++    }
+ 
+     auto alloc_result = client_->PromotionAllocStart(
+         key, tenant_id, static_cast<uint64_t>(size), preferred_segments);
+@@ -1185,6 +1230,9 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+     // throttling or RDMA flakes saturate promotion_queue_limit_
+     // for the full reaper TTL.
+     PromotionStateGuard guard(client_.get(), key, tenant_id);
++    if (!PromotionTargetAllowed(alloc_result.value().memory_descriptor)) {
++        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);  // guard notifies
++    }
+ 
+     // (a) Allocate an O_DIRECT-aligned staging buffer and read the bytes
+     // from the local SSD backend into it. AllocateBatch returns a
+@@ -1370,8 +1418,13 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+             continue;
+         }
+         ++attempted;
++        std::vector<std::string> preferred;
++        if (promotion_local_only_ && !promotion_preferred_segment_.empty()) {
++            preferred.push_back(promotion_preferred_segment_);
++        }
+         auto alloc_result = client_->PromotionAllocStart(
+-            task.key, task.tenant_id, static_cast<uint64_t>(task.size), {});
++            task.key, task.tenant_id, static_cast<uint64_t>(task.size),
++            preferred);
+         if (!alloc_result) {
+             VLOG(1) << "PromotionAllocStart failed for key=" << task.key
+                     << ", error=" << alloc_result.error()
+@@ -1387,11 +1440,16 @@ void FileStorage::RunPromotionBatch(const std::vector<PromotionTaskItem>& tasks,
+             }
+             continue;
+         }
++        // [SsdRdma] Off-client placement: the guard releases the master slot
++        // here, before any SSD read is spent on it.
++        auto guard = std::make_unique<PromotionStateGuard>(
++            client_.get(), task.key, task.tenant_id);
++        if (!PromotionTargetAllowed(alloc_result.value().memory_descriptor)) {
++            continue;
++        }
+         staged.push_back(Staged{
+             &task, TenantId(task.tenant_id).MakeScopedKey(task.key),
+-            alloc_result.value().memory_descriptor,
+-            std::make_unique<PromotionStateGuard>(client_.get(), task.key,
+-                                                  task.tenant_id)});
++            alloc_result.value().memory_descriptor, std::move(guard)});
+     }
+ 
+     for (size_t begin = 0; begin < staged.size();
+@@ -1602,9 +1660,71 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
+         LOG(ERROR) << "Failed to register local memory: " << error_code.error();
+         return error_code;
+     }
++    if (ssd_rdma_staging_) return SetupSsdRdmaEngine();
+     return {};
+ }
+ 
++tl::expected<void, ErrorCode> FileStorage::SetupSsdRdmaEngine() {
++    // A second transfer engine, RDMA only, whose segment holds just the SSD
++    // staging buffer. BatchGetOffloadObjectResponse names this segment, so a
++    // reader pulls restores with an RDMA READ (needs rdma installed in the
++    // reader's engine) while every DRAM segment of this client stays NVLink.
++    // Fail closed: a requested but broken RDMA path must not fall back to the
++    // GPU path silently.
++    const char* md_env = std::getenv("MOONCAKE_SSD_RDMA_METADATA");
++    const std::string metadata = md_env ? md_env : "P2PHANDSHAKE";
++    std::string host = local_rpc_addr_;
++    if (const char* h = std::getenv("MOONCAKE_SSD_RDMA_HOST")) host = h;
++    if (auto pos = host.rfind(':');
++        pos != std::string::npos && host.find(']') == std::string::npos) {
++        host = host.substr(0, pos);
++    }
++    ssd_rdma_engine_ = std::make_unique<TransferEngine>(false);
++    if (ssd_rdma_engine_->init(metadata, host, host, 0) != 0) {
++        LOG(ERROR) << "[SsdRdma] engine init failed host=" << host;
++        ssd_rdma_engine_.reset();
++        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
++    }
++    const auto devices = EnvList("MOONCAKE_SSD_RDMA_DEVICES");  // "" = all
++    size_t hcas = 0;
++    if (auto topology = ssd_rdma_engine_->getLocalTopology()) {
++        topology->discover(devices);
++        hcas = topology->getHcaList().size();
++    }
++    if (hcas == 0 || !ssd_rdma_engine_->installTransport("rdma", nullptr)) {
++        LOG(ERROR) << "[SsdRdma] rdma install failed hcas=" << hcas;
++        ssd_rdma_engine_.reset();
++        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
++    }
++    void* base = client_buffer_allocator_->getBase();
++    const size_t length = config_.local_buffer_size;
++    if (ssd_rdma_engine_->registerLocalMemory(base, length, kWildcardLocation,
++                                              true, true) != 0) {
++        LOG(ERROR) << "[SsdRdma] staging registration failed bytes=" << length;
++        ssd_rdma_engine_.reset();
++        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
++    }
++    ssd_rdma_endpoint_ = ssd_rdma_engine_->getLocalIpAndPort();
++    LOG(WARNING) << "[SsdRdma] SSD staging served over rdma endpoint="
++                 << ssd_rdma_endpoint_ << " bytes=" << length
++                 << " hcas=" << hcas << " (DRAM segment stays "
++                 << client_->GetProtocol() << ")";
++    return {};
++}
++
++bool FileStorage::PromotionTargetAllowed(const Replica::Descriptor& target) {
++    if (!promotion_local_only_ || client_->CanUseLocalMemcpy(target)) {
++        return true;
++    }
++    const uint64_t n = promotion_local_skipped_.fetch_add(1) + 1;
++    if ((n & (n - 1)) == 0) {  // 1, 2, 4, 8, ...
++        LOG(WARNING) << "[SsdRdma] promotion placed off this client (or "
++                        "MC_STORE_MEMCPY!=1), released: skipped="
++                     << n;
++    }
++    return false;
++}
++
+ tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
+ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+                            const std::vector<int64_t>& sizes,
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index 5335f298..b1cf8ad6 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -1618,6 +1618,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+         file_storage_ = std::make_shared<FileStorage>(
+             file_storage_config, client_, this->local_rpc_addr,
+             client_->GetSsdMetricPtr(), ssd_numa_node);
++        file_storage_->SetPromotionPreferredSegment(this->local_hostname);
+         auto init_result = file_storage_->Init();
+         if (!init_result) {
+             LOG(ERROR) << "file storage init failed with error: "
+@@ -9134,10 +9135,12 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
+                    << result.error();
+         co_return tl::make_unexpected(result.error());
+     }
++    // [SsdRdma] The staging may live in its own RDMA-only segment.
++    std::string endpoint = file_storage_->OffloadTransferEndpoint();
++    if (endpoint.empty()) endpoint = client_->GetSegmentEndpoint();
+     co_return BatchGetOffloadObjectResponse(
+         result.value().batch_id, std::move(result.value().pointers),
+-        client_->GetSegmentEndpoint(),
+-        file_storage_->config_.client_buffer_gc_ttl_ms);
++        std::move(endpoint), file_storage_->config_.client_buffer_gc_ttl_ms);
+ }
+ 
+ bool RealClient::release_offload_buffer(uint64_t batch_id) {

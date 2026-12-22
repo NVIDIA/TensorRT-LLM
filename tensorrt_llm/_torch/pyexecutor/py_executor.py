@@ -7523,16 +7523,25 @@ class PyExecutor:
                                              for req in reverted)
 
     def _revert_context_chunks(self, context_requests) -> None:
-        """Give back the KV growth the V2 scheduler made for context chunks that will not run."""
+        """Give back the KV growth the V2 scheduler made for context chunks that will not run.
+
+        A chunk already reported to the KV connector keeps its growth; see
+        `KVCacheManagerV2.keep_context_allocation`.
+        """
         if not self._is_kv_manager_v2:
             return
         managers = [self.kv_cache_manager]
         if self.enable_joint_kv_cache_reuse:
             managers.append(self.draft_kv_cache_manager)
         for req in context_requests:
+            # A first chunk early admission reported keeps its growth, so it
+            # gives nothing back.
+            kept = (req.is_first_context_chunk
+                    and getattr(req, "py_connector_allocation_reported", False)
+                    and getattr(req, "py_ctx_pre_resize_cap", None) is None)
             for manager in managers:
                 manager.revert_unexecuted_context_chunk(req)
-            if not PyExecutor._is_stats_dummy_request(req):
+            if not kept and not PyExecutor._is_stats_dummy_request(req):
                 self._num_dropped_ctx_chunks += 1
                 self._num_reverted_ctx_tokens += req.context_chunk_size
 
@@ -9033,7 +9042,8 @@ class PyExecutor:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
-        with self._profiler() as profile_step, self.hang_detector:
+        with self._profiler() as profile_step, self.hang_detector, \
+                self._private_loop_stream_scope():
             sample_state = None
             iter_start_time = time.time()
             iter_stats = None
@@ -10230,14 +10240,16 @@ class PyExecutor:
 
         Not taken with a two-model drafter, a guided decoder, a KV connector,
         an encoder-decoder model or multimodal encoder item scheduling, whose
-        side streams synchronize with the current stream.
+        side streams synchronize with the current stream. The loop may then
+        still leave the legacy default stream; see _private_loop_stream_scope.
         """
         if not (self._execution_stream_loop_armed and self.drafter is None and
                 self.draft_model_engine is None and self.guided_decoder is None
                 and self.kv_connector_manager is None
                 and not self.is_encoder_decoder
                 and not self._mm_encoder_item_scheduling_enabled):
-            yield
+            with self._private_loop_stream_scope():
+                yield
             return
         with torch.cuda.stream(self.execution_stream):
             self._loop_on_execution_stream = True
@@ -10245,6 +10257,30 @@ class PyExecutor:
                 yield
             finally:
                 self._loop_on_execution_stream = False
+
+    @contextmanager
+    def _private_loop_stream_scope(self) -> Iterator[None]:
+        """Run the executor loop on a private stream instead of the legacy default stream.
+
+        Taken only when the KV connector declares ``wants_private_loop_stream``.
+        Every other thread's per-thread default stream is ordered behind the
+        legacy default stream, so a transfer engine that host-waits on its own
+        per-thread stream would otherwise wait for the forward in flight. The
+        private stream carries the same work and waits in the same order.
+        """
+        # Read with a default: stand-in managers predate the declaration.
+        if getattr(self.kv_connector_manager, "wants_private_loop_stream",
+                   False) is not True:
+            yield
+            return
+        outer = torch.cuda.current_stream()
+        loop_stream = torch.cuda.Stream()
+        loop_stream.wait_stream(outer)
+        try:
+            with torch.cuda.stream(loop_stream):
+                yield
+        finally:
+            outer.wait_stream(loop_stream)
 
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
@@ -13247,7 +13283,8 @@ class PyExecutor:
         scheduled_context_requests = self._cap_context_by_total_kv_len(
             scheduled_context_requests)
         # Chunks the scheduler grew but that were dropped above (ADP balance, batch waiting, KV-length
-        # cap) give the growth back, so a different chunk next iteration resizes from history.
+        # cap) give the growth back, so a different chunk next iteration resizes from history. A chunk
+        # already reported to the KV connector at admission keeps it.
         if len(scheduled_context_requests) < len(
                 scheduler_output.context_requests):
             kept = {id(req) for req in scheduled_context_requests}
