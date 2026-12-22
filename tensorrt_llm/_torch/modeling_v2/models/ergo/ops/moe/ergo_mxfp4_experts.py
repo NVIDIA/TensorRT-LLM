@@ -31,12 +31,17 @@ reads (`kernel_weights`, `kernel_scales`):
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+
+if TYPE_CHECKING:
+    from ...kernels.routed_experts import DecodeExpertPlan
 
 # Warps per program. One program holds one output row of the model's width.
 _COMBINE_WARPS = 16
@@ -87,7 +92,8 @@ def dequantize_mxfp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
 
 
 def routed_rows(
-    x: torch.Tensor,
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     fc1_w: torch.Tensor,
@@ -109,12 +115,9 @@ def routed_rows(
     `expanded_to_permuted[t * top_k + j]` is the row of token t's j-th route, or -1 when that
     expert is not this rank's.
     """
-    import flashinfer
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
     from flashinfer.tllm_enums import ActivationType, SfLayout
 
-    # `enable_pdl` false turns programmatic dependent launch off in both kernels.
-    x_q, x_sf = flashinfer.mxfp8_quantize(x, False, enable_pdl=enable_pdl)
     rows, _, expanded_to_permuted = trtllm_fp4_block_scale_routed_moe(
         topk_ids=(topk_ids, topk_weights),
         routing_bias=None,
@@ -249,10 +252,10 @@ def combine_routes(
 
 
 class ErgoMxfp4Experts(OpWrapper):
-    """`x` `[T, H]` bf16, `topk_ids` `[T, top_k]` int32 (global expert ids), `topk_weights`
-    `[T, top_k]` fp32, this rank's kernel-layout experts -> this rank's partial routed sum,
-    `[T, H]` in `out_dtype`; with `append` `[T, H]`, `[2 T, H]`: the sums, then `append`'s
-    rows."""
+    """`x` `[T, H]` BF16 or (MXFP8 data, linear UE8M0 scales), `topk_ids` `[T, top_k]` int32
+    (global expert ids), `topk_weights` `[T, top_k]` fp32, and this rank's kernel-layout weights
+    produce the partial routed sum `[T, H]` in `out_dtype`. With `append`, the result has
+    `[2 T, H]` rows: the sums followed by `append`."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -313,6 +316,34 @@ class ErgoMxfp4Experts(OpWrapper):
                 top_k=8,
             ),
         ),
+        Cell(
+            why="one speculative decode block on TEP8 uses 8 route rows per MMA tile",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+            ),
+        ),
+        Cell(
+            why="a partial 16-row tile just above the small decode bucket on TEP8",
+            spec=dict(
+                tokens=65,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=32,
+                top_k=8,
+                rank=0,
+                append=False,
+                fused=True,
+            ),
+        ),
     )
 
     note = """
@@ -337,7 +368,7 @@ class ErgoMxfp4Experts(OpWrapper):
 
     def __call__(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         fc1_w: torch.Tensor,
@@ -355,24 +386,46 @@ class ErgoMxfp4Experts(OpWrapper):
         out_dtype: torch.dtype,
         append: torch.Tensor | None,
         enable_pdl: bool,
+        *,
+        decode_plan: DecodeExpertPlan | None = None,
     ) -> torch.Tensor:
-        num_tokens, hidden = x.shape
-        rows, expanded_to_permuted = routed_rows(
-            x,
-            topk_ids,
-            topk_weights,
-            fc1_w,
-            fc1_s,
-            fc2_w,
-            fc2_s,
-            scale_ones,
-            num_experts=num_experts,
-            top_k=top_k,
-            intermediate_size=intermediate_size,
-            local_expert_offset=local_expert_offset,
-            local_num_experts=local_num_experts,
-            enable_pdl=enable_pdl,
+        import flashinfer
+
+        data, scales = (
+            x
+            if isinstance(x, tuple)
+            else flashinfer.mxfp8_quantize(x, False, enable_pdl=enable_pdl)
         )
+        num_tokens, hidden = data.shape
+        if decode_plan is not None and 0 < num_tokens <= 144:
+            rows, expanded_to_permuted = decode_plan.routed_rows(
+                data,
+                scales,
+                topk_ids,
+                fc1_w,
+                fc1_s,
+                fc2_w,
+                fc2_s,
+                local_expert_offset,
+            )
+        else:
+            rows, expanded_to_permuted = routed_rows(
+                data,
+                scales,
+                topk_ids,
+                topk_weights,
+                fc1_w,
+                fc1_s,
+                fc2_w,
+                fc2_s,
+                scale_ones,
+                num_experts=num_experts,
+                top_k=top_k,
+                intermediate_size=intermediate_size,
+                local_expert_offset=local_expert_offset,
+                local_num_experts=local_num_experts,
+                enable_pdl=enable_pdl,
+            )
         # `expanded_to_permuted[t * top_k + j]` is the row of `rows` that holds token t's j-th
         # route, or -1 when that expert is not this rank's.
         return combine_routes(
@@ -391,7 +444,7 @@ class ErgoMxfp4Experts(OpWrapper):
 
     def reference(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         fc1_w: torch.Tensor,
@@ -409,6 +462,8 @@ class ErgoMxfp4Experts(OpWrapper):
         out_dtype: torch.dtype,
         append: torch.Tensor | None,
         enable_pdl: bool,
+        *,
+        decode_plan: DecodeExpertPlan | None = None,
     ) -> torch.Tensor:
         """fp32 products of the dequantized weights on the MXFP8-rounded input, rounded to
         `out_dtype`, with `append`'s rows behind them.
@@ -418,15 +473,13 @@ class ErgoMxfp4Experts(OpWrapper):
         passes the kernel-layout copies to `__call__`. `scale_ones`, `num_experts`,
         `intermediate_size` and `enable_pdl` are not read.
         """
-        num_tokens, hidden = x.shape
-        # The input as the kernel reads it: MXFP8, e4m3 values with one power-of-two scale a
-        # block of 32. Plain PyTorch, the catalog entry's reference.
-        x_q, x_sf = mxfp8_quantize.reference(x, False, 32)
-        scale = torch.exp2(x_sf.reshape(num_tokens, hidden // 32).float() - 127.0)
-        x_dq = (x_q.float().reshape(num_tokens, hidden // 32, 32) * scale.unsqueeze(-1)).reshape(
-            num_tokens, hidden
-        )
-        out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=x.device)
+        x_q, x_sf = x if isinstance(x, tuple) else mxfp8_quantize.reference(x, False, 32)
+        num_tokens, hidden = x_q.shape
+        sf = x_sf.reshape(num_tokens, -1)[:, : hidden // 32].view(torch.uint8).float()
+        x_dq = (
+            x_q.float().reshape(num_tokens, hidden // 32, 32) * torch.exp2(sf - 127.0).unsqueeze(-1)
+        ).reshape(num_tokens, hidden)
+        out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=x_q.device)
         ids = topk_ids.long()
         with true_fp32_matmul():
             for e in torch.unique(ids).tolist():
@@ -445,7 +498,7 @@ class ErgoMxfp4Experts(OpWrapper):
 
     def is_valid(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         fc1_w: torch.Tensor,
@@ -463,9 +516,23 @@ class ErgoMxfp4Experts(OpWrapper):
         out_dtype: torch.dtype,
         append: torch.Tensor | None,
         enable_pdl: bool,
+        *,
+        decode_plan: DecodeExpertPlan | None = None,
     ) -> None:
+        if isinstance(x, tuple):
+            x, scales = x
+            assert x.dtype == torch.float8_e4m3fn and x.ndim == 2 and x.shape[1] % 32 == 0
+            assert x.is_contiguous() and scales.is_contiguous() and scales.dtype == torch.uint8
+            assert scales.shape == (x.numel() // 32,) and scales.device == x.device
+        else:
+            assert x.dtype == torch.bfloat16, "unquantized expert input must be bf16"
         hidden = x.shape[1]
-        assert x.dtype == torch.bfloat16, "x is bf16; the op quantizes it to MXFP8 itself"
+        if decode_plan is not None:
+            assert top_k == 8 and x.shape[1] == 8192 and intermediate_size == 4096
+            assert (
+                decode_plan.local_experts == local_num_experts == fc1_w.shape[0] == fc2_w.shape[0]
+            )
+            assert all(t.is_contiguous() for t in (x, fc1_w, fc1_s, fc2_w, fc2_s))
         assert topk_ids.dtype == torch.int32 and topk_weights.dtype == torch.float32
         assert fc1_w.shape == (local_num_experts, intermediate_size, hidden // 2), (
             "fc1_w is [E, I, H / 2]: ungated experts have I rows, not 2 I"
