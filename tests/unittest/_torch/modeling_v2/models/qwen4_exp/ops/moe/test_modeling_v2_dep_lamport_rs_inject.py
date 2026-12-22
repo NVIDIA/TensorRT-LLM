@@ -30,6 +30,7 @@ import sys
 import pytest
 import torch
 
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import (
     qwen4_exp_hc_inject_norm,
 )
@@ -103,7 +104,7 @@ def _rank_main(rank: int, port: int, world: int, step: bool) -> None:
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), NCCL_ALGO="Ring")
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world)
+    init_torch_distributed(backend="nccl", rank=rank, world_size=world)
     try:
         device = torch.device("cuda", rank)
         steps = rt.LamportSteps() if step else None

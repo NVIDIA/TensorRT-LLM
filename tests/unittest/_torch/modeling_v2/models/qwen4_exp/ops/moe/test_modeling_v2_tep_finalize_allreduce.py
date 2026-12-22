@@ -42,6 +42,7 @@ import time
 import pytest
 import torch
 
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import tep_finalize_allreduce as op
 
 WORLD = op.WORLD
@@ -197,7 +198,7 @@ def _rank_main(rank: int, port: int) -> None:
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=WORLD)
+    init_torch_distributed(backend="nccl", rank=rank, world_size=WORLD)
     try:
         device = torch.device("cuda", rank)
         gen = torch.Generator().manual_seed(20261125 + rank)

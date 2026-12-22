@@ -338,22 +338,32 @@ def test_nccl_backend_reasons_accepts_process_group_nccl2(monkeypatch):
     monkeypatch.setattr(dist, "ProcessGroupNCCL", _FakeNCCL, raising=False)
     monkeypatch.setattr(dist, "ProcessGroupNCCL2", _FakeNCCL2, raising=False)
     monkeypatch.setattr(dist, "ProcessGroupNCCLLazy", _FakeNCCLLazy, raising=False)
-    monkeypatch.setattr(dist.distributed_c10d, "_ProcessGroupWrapper", _FakeWrapper)
 
-    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL()), device) == []
-    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL2()), device) == []
-    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCLLazy()), device) == []
-    for backend in (_FakeNCCL(), _FakeNCCL2(), _FakeNCCLLazy()):
-        assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeWrapper(backend)), device) == []
-    reasons = symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeGloo()), device)
-    assert len(reasons) == 1
-    assert "_FakeGloo" in reasons[0] and "ProcessGroupNCCL" in reasons[0]
-    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeWrapper(_FakeGloo())), device)
+    with monkeypatch.context() as bare:
+        bare.setattr(dist, "is_gloo_available", lambda: False)
+        bare.delattr(dist.distributed_c10d, "_ProcessGroupWrapper", raising=False)
+        assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL()), device) == []
+        assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL2()), device) == []
+        assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCLLazy()), device) == []
+        reasons = symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeGloo()), device)
+        assert len(reasons) == 1
+        assert "_FakeGloo" in reasons[0] and "ProcessGroupNCCL" in reasons[0]
+
+    with monkeypatch.context() as wrapped:
+        wrapped.setattr(dist, "is_gloo_available", lambda: True)
+        wrapped.setattr(dist.distributed_c10d, "_ProcessGroupWrapper", _FakeWrapper, raising=False)
+        for backend in (_FakeNCCL(), _FakeNCCL2(), _FakeNCCLLazy()):
+            assert (
+                symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeWrapper(backend)), device) == []
+            )
+        assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeWrapper(_FakeGloo())), device)
 
     # Older PyTorch builds expose only ProcessGroupNCCL.
     monkeypatch.setattr(dist, "ProcessGroupNCCL2", None, raising=False)
+    monkeypatch.setattr(dist, "ProcessGroupNCCLLazy", None, raising=False)
     assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL()), device) == []
     assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL2()), device)
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCLLazy()), device)
 
 
 def test_capture_is_read_from_the_current_cuda_stream(monkeypatch):

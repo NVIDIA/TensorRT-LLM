@@ -285,6 +285,7 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
     )
     try:
         mesh_groups = []
+        vae_groups = []
         if mode in ("assigned", "eager"):
             from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
             from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
@@ -303,8 +304,12 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
             assert expert_mapping.cp_group_pg == dist.group.WORLD
             assert expert_mapping.moe_ep_group_pg == dist.group.WORLD
             mesh_groups.extend([expert_mapping.tp_group_pg, expert_mapping.moe_tp_group_pg])
-            mesh_groups.extend([mapping.vae_group, *mapping.vae_adj_groups])
-            for group in mesh_groups:
+            vae_groups = [mapping.vae_group, *mapping.vae_adj_groups]
+            assert len(vae_groups) == 2 and vae_groups[0] is not vae_groups[1]
+            for group in vae_groups:
+                assert isinstance(group, dist.ProcessGroup)
+                assert dist.get_process_group_ranks(group) == [0, 1]
+            for group in [*mesh_groups, *vae_groups]:
                 assert isinstance(group, dist.ProcessGroup)
                 backend: Any = group._get_backend(device)
                 assert group.bound_device_id == backend.bound_device_id == device
@@ -355,7 +360,11 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
         for group in mesh_groups:
             tensor = torch.ones(8, device=device)
             dist.all_reduce(tensor, group=group)
-            assert torch.all(tensor == dist.get_world_size(group)).item()
+            assert torch.all(tensor == 1).item()
+        for group in vae_groups:
+            tensor = torch.ones(8, device=device)
+            dist.all_reduce(tensor, group=group)
+            assert torch.all(tensor == 2).item()
         if rank == 0:
             tensor = torch.ones(8, device=device)
             dist.all_reduce(tensor, group=singleton)

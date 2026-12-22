@@ -48,6 +48,7 @@ import time
 import pytest
 import torch
 
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_round_trip as op
 
 HIDDEN = 2560
@@ -179,7 +180,7 @@ def _rank_main(rank: int, port: int, world: int, step: bool, via_pointers: bool)
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), NCCL_ALGO="Ring")
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world)
+    init_torch_distributed(backend="nccl", rank=rank, world_size=world)
     try:
         device = torch.device("cuda", rank)
         trip, steps = _build(rank, world, step, via_pointers)
@@ -312,7 +313,7 @@ def _build_failure_main(rank: int, port: int, world: int, failing: int) -> None:
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world)
+    init_torch_distributed(backend="nccl", rank=rank, world_size=world)
     try:
         if rank == failing:
 
@@ -365,7 +366,7 @@ def _shrink_main(rank: int, port: int, world: int, step: bool) -> None:
 
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), NCCL_ALGO="Ring")
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world)
+    init_torch_distributed(backend="nccl", rank=rank, world_size=world)
     try:
         device = torch.device("cuda", rank)
         trip, steps = _build(rank, world, step, via_pointers=False)
