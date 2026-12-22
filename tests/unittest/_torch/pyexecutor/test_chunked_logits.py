@@ -157,7 +157,8 @@ class TestPyResult:
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("host_completion_mode")
 @pytest.mark.parametrize("consumer", ["property", "diff", "snapshot", "drop"])
-def test_pending_context_logits_host_copy(monkeypatch, consumer):
+@pytest.mark.parametrize("retain_owned", [True, False])
+def test_pending_context_logits_host_copy(monkeypatch, consumer, retain_owned):
 
     class DeviceRows(torch.Tensor):
 
@@ -198,13 +199,16 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer):
                       use_device_memory=False,
                       return_context_logits=True)
     result.append_context_logits(expected.as_subclass(DeviceRows),
-                                 retain_owned=True)
+                                 retain_owned=retain_owned)
     assert len(pending) == 1
     assert result._context_logits_copy_event is not None
     # The host waits on this copy, so the event blocks (the "result" kind).
     assert created == [{"blocking": True}]
-    owned, = result.diff.context_logits_list
-    assert owned.data_ptr() != expected.data_ptr()
+    diff_entry, = result.diff.context_logits_list
+    if retain_owned:
+        assert diff_entry.data_ptr() != expected.data_ptr()
+    else:
+        assert diff_entry.data_ptr() == expected.data_ptr()
 
     if consumer == "property":
         actual = result.context_logits
@@ -224,7 +228,8 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer):
     assert result._context_logits_copy_event is None
     if consumer != "drop":
         torch.testing.assert_close(actual, expected)
-        assert actual.data_ptr() == owned.data_ptr()
+        if retain_owned or consumer == "diff":
+            assert actual.data_ptr() == diff_entry.data_ptr()
 
 
 @pytest.mark.cpu_only
@@ -430,7 +435,10 @@ def test_chunked_storage_overflow_raises_value_error() -> None:
     assert len(storage._device_fragments) == 1
     storage.finalize_chunked_transfer()
     stored = storage.get(all_logits=True, exclude_last=False)
+    expected = torch.cat([torch.full((1, 1, 4), float(i)) for i in range(3)],
+                         dim=0)
     assert stored is not None and stored.shape == (3, 1, 4)
+    torch.testing.assert_close(stored, expected)
 
 
 @pytest.mark.cpu_only
