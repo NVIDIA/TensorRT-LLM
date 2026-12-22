@@ -49,6 +49,7 @@ from tensorrt_llm._torch.visual_gen.parallel.token_sharded_modules import (
     convert_to_token_sharded_tp,
 )
 from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import (
+    MIN_CE_REDUCE_SCATTER_ROWS,
     Fp8BlockScaledActivation,
     TokenShardedSequenceSharder,
     TokenShardedTP,
@@ -2776,6 +2777,7 @@ def _logic_parallel_config_collectives(rank, world_size, device):
     from tensorrt_llm.visual_gen.args import VisualGenArgs
 
     rs = _rs_module()
+    large_rows = pad_up(max(MIN_CE_REDUCE_SCATTER_ROWS, rs.CHUNK_ROWS + 1), 64)
     for gather_mode in ("nccl", "copy_engine"):
         for reduce_mode in ("nccl", "auto"):
             with tempfile.TemporaryDirectory() as directory:
@@ -2791,10 +2793,11 @@ def _logic_parallel_config_collectives(rank, world_size, device):
             tp = TokenShardedTP.from_model_config(config)
             col, mlp = _shared_biased_mlp_parts(rank, world_size, device, tp)
             expected_align = 1 if gather_mode == reduce_mode == "nccl" else 64
-            expected_reduce = "copy_engine" if reduce_mode == "auto" else "nccl"
-            for rows in (64, rs.CHUNK_ROWS + 64):
+            for rows in (64, large_rows):
                 # Both shapes pad and straddle the copy-engine crossover.
                 plan = tp.begin(1, rows * world_size - 1)
+                use_ce_reduce = reduce_mode == "auto" and rows >= MIN_CE_REDUCE_SCATTER_ROWS
+                expected_reduce = "copy_engine" if use_ce_reduce else "nccl"
                 _check(
                     plan.local_rows == rows and plan.is_padded and tp.row_align == expected_align,
                     "YAML row alignment did not reach the token plan",
@@ -2806,6 +2809,12 @@ def _logic_parallel_config_collectives(rank, world_size, device):
                     "YAML modes did not reach real transports",
                     device,
                 )
+                if not use_ce_reduce:
+                    _check(
+                        getattr(tp._rs_state, "pool", None) is None,
+                        "NCCL fallback reserved a copy-engine reduce-scatter pool",
+                        device,
+                    )
                 loc = tp.local_view(
                     tp.shard(torch.randn(1, plan.seq_len, 256, device=device, dtype=torch.bfloat16))
                 )
@@ -2819,12 +2828,13 @@ def _logic_parallel_config_collectives(rank, world_size, device):
                     _check(issued.call_count == 1, "YAML CE gather was not shared", device)
                 else:
                     shared = tp.share_input(loc, (col, mlp))
-                if reduce_mode == "auto":
+                if use_ce_reduce:
                     transport = tp._rs_state.transport
                     with patch.object(transport, "begin", wraps=transport.begin) as rounds:
                         actual = col(shared), mlp(shared)
+                    expected_rounds = (rows + rs.CHUNK_ROWS - 1) // rs.CHUNK_ROWS
                     _check(
-                        rounds.call_count == (2 if rows > rs.CHUNK_ROWS else 0),
+                        rounds.call_count == expected_rounds,
                         "YAML CE reduction did not follow chunked production dispatch",
                         device,
                     )
@@ -2832,8 +2842,7 @@ def _logic_parallel_config_collectives(rank, world_size, device):
                     actual = col(shared), mlp(shared)
                 del tp.all_gather, tp.reduce_scatter
                 _check(len(moved) == (gather_mode == "nccl"), "YAML gather backend", device)
-                expected_nccl = reduce_mode == "nccl" or rows < rs.CHUNK_ROWS
-                _check(len(scattered) == expected_nccl, "YAML RS backend/fallback", device)
+                _check(len(scattered) == (not use_ce_reduce), "YAML RS backend/fallback", device)
                 _check(
                     all(torch.equal(a, b) for a, b in zip(actual, reference)),
                     "YAML-driven shared projections differ from independent projections",
