@@ -104,9 +104,76 @@ experts, and a reduce-scatter.
 * With `kv_cache_config.dtype: fp8` the pool holds K and V as E4M3 at scale 1.0. A decode
   step attends over the pool, and so does a prefill under chunked prefill or block reuse;
   a prefill without them attends over its own bf16 rows and only writes the pool.
-* A prefill CUDA graph is not supported. The forward reads the step's batch arguments on
-  the host, so a `prefill_cuda_graph_backend` other than `disabled` is declined before any
-  weights load.
+* The default BF16 pool uses BF16 queries for both global and sliding-window attention.
+* BF16 standalone DSpark supports `breakable` prefill on two four-GPU trays with
+  attention TP8. Other ordinary BF16 deployments require `prefill_cuda_graph_backend: disabled`.
+
+### Load-time cache policy for disaggregated workers
+
+With both worker controls unset, a disaggregated worker uses BF16 KV on every layer
+and does not declare any recoverable layers. The loader reads the controls for each model it resolves, not on a
+forward, graph replay or request. Set them consistently on every rank of a worker.
+
+* `TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8` requests unit-scale E4M3 **storage only on
+  full-attention layers**. Keep `kv_cache_config.dtype: auto` with a BF16 checkpoint KV
+  default. Queries, sliding-window KV and the drafter's separate KV pool remain BF16;
+  split attention uses FP32 partials. Unset or `auto` selects the ordinary path.
+  A uniform FP8 KV configuration does not express this layout.
+* `TRTLLM_KV_SWA_WARMUP=1` requests optional recovery of sliding-window target and draft
+  layers on a mixed-storage **context** worker with partial block reuse and no scheduler
+  overlap. Leave this unset or `0` on all-required context workers and on every generation
+  worker. Recovery uses the loaded drafter's projection order; it does not change KV dtype.
+
+For separate Dynamo workers, set `TRTLLM_DISAGG_SHARED_DRAFT_KV=1` on all context
+and generation ranks. Set `TRTLLM_DISAGG_ROLE=context` on prefill ranks and
+`TRTLLM_DISAGG_ROLE=generation` on decode ranks. Both workers must split the
+same target and draft KV heads evenly. The TP4 worker stores two heads per rank.
+The TP8 worker receives one head per rank. Window recovery is optional for this transfer.
+
+The mixed-storage route is limited to SM103 disaggregated Python NIXL workers with the
+native V2 manager, 32-token pages and standalone eight-token DSpark with block rejection
+and ancestral sampling. It selects a TP4/EP4 context worker on one four-GPU tray with
+breakable prefill, or a TP8/EP8 generation worker on two such trays with prefill graphs
+disabled. Use a single beam and a fixed draft length. Omit `draft_len_schedule`.
+The TP4 context worker supports at most 64 requests per batch. The TP8 generation
+worker supports at most 128. Keep the sequence length within the checkpoint limit.
+The loader selects the worker by role. An incompatible
+explicit request is rejected rather than silently falling back. These controls are scoped
+to Ergo: revisit them when the loader represents per-layer storage and recovery directly,
+or when matched serving, precision and accuracy results establish a common default.
+
+### Multi-turn serving on GB300
+
+Use the [context](../../../../../examples/configs/curated/ergo-gb300-agentic-prefill.yaml)
+and [generation](../../../../../examples/configs/curated/ergo-gb300-agentic-decode.yaml)
+profiles for long conversations with mixed global KV storage. Start three context workers
+and two generation workers on the same NVLink domain. Give each context worker one
+four-GPU tray and each generation worker two trays. Use the same target and draft
+checkpoints on all ranks. Set `speculative_model` to the local drafter path when offline.
+
+For native disaggregated serving, use the worker profiles with `trtllm-serve --config`.
+Set the worker addresses in the [frontend configuration](../../../../../examples/disaggregated/ergo-gb300-agentic.yaml).
+Start the frontend with `trtllm-serve disaggregated --config <frontend-file>`.
+Send a stable `x-correlation-id` for each conversation.
+The context router keeps related requests together to reuse prefixes.
+The generation router assigns each request to an available worker.
+
+With Dynamo, use the profiles as the engine arguments. Set the session affinity
+timeout only on the prefill workers. Pass `--router-mode least-loaded` and
+`--router-session-affinity-ttl-secs 14400` together on those workers.
+Keep the frontend and generation workers in least-loaded mode without a session timeout.
+Send a stable `x-dynamo-session-id` for each conversation.
+
+Each context rank uses 192 GiB of host memory for KV offload. Check the available
+host memory before launch. The two profiles use different GPU cache budgets.
+`pool_ratio` gives byte shares in layer group order, starting with the sliding layers,
+then the global layers and finally the drafter. The target window pattern excludes
+the drafter. Keep the full-attention entry equal to `max_seq_len`.
+
+For a different GPU KV budget, divide each window pool's required bytes by the
+available bytes per rank. Give the remaining share to global attention.
+Keep enough blocks for all active windows and one prefill chunk.
+Verify the resulting capacity on each worker before increasing the batch size.
 
 ### DSpark
 
@@ -173,3 +240,27 @@ about 0.1 of each other.
 * The words guard the first token of a reply with thinking on. With thinking off the prompt
   ends in `<ctrl1><ctrl2>`, so they do not guard that reply. `<ctrl1>` itself is banned in
   the whole reply.
+
+## Static expert replicas on two GB300 trays
+
+By default each EP rank loads only its own experts. A TP8/EP8 deployment can trade
+about 67 GiB of additional weights per rank for shorter decode steps. Request the
+existing `moe_config.load_balancer` in `standard` mode with `num_slots: 512`, zero
+`layer_updates_per_iter`, and explicit `initial_global_assignments` for every MoE
+layer (1 through 63). Each list is in global slot order: for rank `r = 0..7`,
+append experts `32*r..32*r+31`, then the 32 experts of rank `(r-1) % 8`.
+No placement updates, warmup swaps or attention DP are supported for this layout.
+
+On decode steps of at most 36 rows, ranks independently choose the same copy for
+each selected expert using the step's route counts. Prefill and larger decode
+steps use the original owners. The expert weights and activation formats do not
+change. Moving a route can change which contributions are summed before each
+rank's BF16 rounding, so the final routed sum need not be bitwise identical.
+
+### Global target KV storage on TEP4 and two-tray TEP8
+
+The aggregate default is BF16. For standalone eight-token DSpark with breakable prefill, an aggregated deployment may opt in to `model_kwargs: {global_kv_cache_dtype: fp8}`. Use the TRTLLM attention backend for target and draft, the V2 cache with 32-token pages, and leave `kv_cache_config.dtype` at `auto`. The override stores only the global target layers in unit-scale E4M3. Queries, sliding-window K/V, draft K/V and draft weights stay BF16. Prefill stages cached keys and values as BF16; decode reads the global pages with BF16 queries and reduces FP32 split outputs and log-normalizers. This option is not equivalent to selecting a uniform FP8 cache.
+
+Use the typed aggregate override on its own. An explicit Disagg `fp8` request cannot be
+combined with a typed global KV override; an explicit worker `auto` request and a typed
+`fp8` override also conflict. The loader rejects these combinations.
