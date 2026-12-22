@@ -22,13 +22,14 @@ tokens' rows (``alltoallv_tokens``).
 
 Here a forward does:
 
-1. :meth:`EngramAdpExchange.exchange_hashes` (model stream, one launch for every Engram layer):
+1. :meth:`EngramAdpExchange.exchange_hashes` (one launch for every Engram layer):
    every rank pushes its row count and hash rows to every rank of its group and gathers theirs.
 2. :meth:`EngramAdpExchange.push` (one launch per layer where the lookup runs): every rank looks up
    its heads of every group token, dequantizing exactly like the lookup kernel, and stores each row
    straight into the requesting rank's receive buffer.
-3. :meth:`EngramAdpExchange.receive` (model stream, one launch per layer, at the layer): every rank
-   waits for its rows and copies them out.
+3. :meth:`EngramAdpExchange.receive` waits for the local rows on the consumer stream.
+   A staged projection receives them on the lookup stream before the layer. Otherwise the
+   model stream receives them at the layer.
 
 Each head of a token has one owner, so the result is the NCCL path's, bit for bit.
 
@@ -42,9 +43,10 @@ all ranks share), so it is the same on every rank of a group.
   rank has read round ``e + 1``, which it pushed after reading round ``e``.
 - The row buffers need one slot per layer: an owner pushes round ``e + 1`` rows to a rank only after
   it has that rank's round ``e + 1`` hashes, which the rank pushed after its round ``e`` receives.
-- Only the exchange and the receive wait on other ranks, both on the model stream. The push never
-  waits, so it may run on a side stream; a rank's model stream waits for its own push before its
-  receive, so no rank sits in a later collective while its push is still pending.
+- The native SM103 path can exchange small batches on the lookup stream. Layer zero joins
+  the exchange before MoE. Before overlapping a receive with MoE, every rank joins its
+  own push on the model stream so a later collective cannot starve a peer's receive.
+  The next round starts after the model has consumed all the projections.
 """
 
 from __future__ import annotations
@@ -67,6 +69,8 @@ from .engram import ShardedFp8MultiHeadEmbedding, _multi_processor_count
 # the NCCL path.
 _MAX_ROWS = 256
 _SM103_MAX_ROWS = 2048
+# Limit the alternate ticket and wait protocol to the validated range.
+_SM103_RLX_MAX_ROWS = 256
 
 _HASH_BLOCK = 512
 _RECV_BLOCK = 1024
@@ -77,6 +81,8 @@ _PUSH_SM_FRACTION = 0.5
 _SM103_HASH_MAX_CTAS = 16
 _SM103_HASH_SLEEP_NS = 128
 _SM103_RECV_SLEEP_NS = 64
+_SM103_RLX_HASH_SLEEP_NS = 32
+_SM103_RLX_RECV_SLEEP_NS = 16
 
 
 def _align256(nbytes: int) -> int:
@@ -400,13 +406,15 @@ def _receive_kernel(
 class ExchangeRound:
     """One forward's exchanged hashes: ``gathered`` int64 ``[NR, NL, max_count, H]`` (rows beyond
     each group rank's count unset), ``counts`` int32 ``[NR]`` on the device, and the hash tensors
-    it took."""
+    it took. ``hash_done`` marks a side-stream exchange for the layer-zero fence. It is
+    unset when hashes are exchanged on the caller stream."""
 
     gathered: torch.Tensor
     counts: torch.Tensor
     max_count: int
     local_count: int
     hashes: tuple
+    hash_done: torch.cuda.Event | None = None
 
 
 class EngramAdpExchange:
@@ -456,7 +464,11 @@ class EngramAdpExchange:
             if use_sm103 is not None
             else _supports_sm103_fast_exchange(nranks, dim, block_size)
         )
+        # Both modes publish with system release stores. The small exchange skips the
+        # system fence before local tickets, sleeps less and fences after a successful poll.
+        self._cuda_rlx = self._use_sm103_cuda and capacity <= _SM103_RLX_MAX_ROWS
         self._hash_ctas = max(1, min(_SM103_HASH_MAX_CTAS, num_sms))
+        self.hash_done = torch.cuda.Event() if self._use_sm103_cuda else None
         (
             self._fast_hash_flags_byte_base,
             self._fast_row_byte_base,
@@ -657,9 +669,10 @@ class EngramAdpExchange:
                 self.num_layers,
                 self.capacity,
                 self.heads,
-                _SM103_HASH_SLEEP_NS,
+                _SM103_RLX_HASH_SLEEP_NS if self._cuda_rlx else _SM103_HASH_SLEEP_NS,
                 gathered_out,
                 max_count if gather_hashes else 0,
+                self._cuda_rlx,
             )
             gathered = (
                 gathered_out
@@ -748,6 +761,7 @@ class EngramAdpExchange:
                 self.dim,
                 rpt,
                 table.mxfp4,
+                self._cuda_rlx,
             )
             return
         grid = max(1, min(triton.cdiv(num_rows, _PUSH_ROWS), self._push_programs))
@@ -801,7 +815,8 @@ class EngramAdpExchange:
                 self.heads * self.dim,
                 self.rank,
                 self.nranks,
-                _SM103_RECV_SLEEP_NS,
+                _SM103_RLX_RECV_SLEEP_NS if self._cuda_rlx else _SM103_RECV_SLEEP_NS,
+                self._cuda_rlx,
             )
             return rows if zero_copy else rows.clone()
         out = torch.empty(

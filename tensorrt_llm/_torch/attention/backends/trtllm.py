@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from ...speculative.interface import SpecMetadata
     from ...speculative.spec_tree_manager import SpecTreeManager
     from .fmha.gqa_decode import GqaDecodeFmha, GqaDecodeSetup
-    from .fmha.interface import Fmha, FmhaPrewarmConfig
+    from .fmha.interface import Fmha
 
 from itertools import accumulate
 
@@ -51,6 +51,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from ...distributed import cp_allgather
 from ...kimi_k3_cache_policy import get_kimi_k3_fp8_kv_layer_ids, is_kimi_k3
 from ...locality_domain.runtime import LocalityDomainRuntime
+from ...memory_buffer_utils import Buffers
 from ...pyexecutor import device_copy, h2d_cache, step_inputs
 from ...pyexecutor.config_utils import is_mla
 from ...pyexecutor.device_copy import CopySite
@@ -710,6 +711,24 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 "SM100-family GPUs. Set "
                 "kv_cache_config.enable_swa_scratch_reuse=False.")
 
+    def _allocate_kv_cache_block_offsets(
+            self, buffers: Optional[Buffers]) -> torch.Tensor:
+        """Allocate the default two-plane table for all local attention pools."""
+        manager = self.kv_cache_manager
+        assert manager is not None and self.max_num_sequences is not None
+        num_attention_op_pools = getattr(manager, "num_attention_op_pools",
+                                         manager.num_pools)
+        return self.get_empty(
+            buffers,
+            [
+                num_attention_op_pools, self.max_num_sequences, 2,
+                manager.max_blocks_per_seq
+            ],
+            cache_name="kv_cache_block_offsets",
+            dtype=torch.int32,
+            capture_graph=self.is_cuda_graph,
+        )
+
     def _post_init_with_buffers(self, buffers) -> None:
 
         # Set a default value, as max_num_sequences is not always set.
@@ -798,19 +817,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self._ensure_locality_domain_workspaces()
 
         if self.kv_cache_manager is not None:
-            num_attention_op_pools = getattr(self.kv_cache_manager,
-                                             "num_attention_op_pools",
-                                             self.kv_cache_manager.num_pools)
-            self.kv_cache_block_offsets = self.get_empty(
-                buffers,
-                [
-                    num_attention_op_pools, self.max_num_sequences, 2,
-                    self.kv_cache_manager.max_blocks_per_seq
-                ],
-                cache_name="kv_cache_block_offsets",
-                dtype=torch.int32,
-                capture_graph=capture_graph,
-            )
+            self.kv_cache_block_offsets = self._allocate_kv_cache_block_offsets(
+                buffers)
             self.host_kv_cache_block_offsets = self.kv_cache_manager.host_kv_cache_block_offsets
             self.block_ids_per_seq = None
             self.kv_block_ids_per_seq = None
@@ -4239,13 +4247,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         context MLA FMHA, which reads FP8 Q, K and V."""
         return (self.is_mla_enable and self.has_fp8_kv_cache
                 and _has_fp8_context_mla_fmha(get_sm_version()))
-
-    def prewarm_fmha(self, config: "FmhaPrewarmConfig",
-                     attempted: set[type["Fmha"]]) -> None:
-        """Prewarm the initialized manager's eligible libraries, once per library."""
-        manager = getattr(self, "_fmha_manager", None)
-        if manager is not None:
-            manager.prewarm(config, attempted)
 
     def _set_layer_quant_config(self,
                                 quant_config: Optional[QuantConfig]) -> None:

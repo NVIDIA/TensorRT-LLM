@@ -334,13 +334,13 @@ def test_a_context_worker_with_postprocessing_workers_returns_the_prompt(monkeyp
     server = object.__new__(OpenAIServer)
     server.model = "m"
     server.enable_store = False
-    server._is_visual_gen = False
     server.use_harmony = False
     server.tokenizer = None
     server.model_config = None
     server.processor = None
     server.multimodal_server_config = None
     server.chat_template = None
+    server.allow_request_chat_template = False
     server.tool_parser = None
     server.metrics_collector = None
     server.conversation_store = None

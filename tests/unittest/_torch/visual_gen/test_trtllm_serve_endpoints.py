@@ -54,9 +54,9 @@ from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.media import encoding as media_encoding
 from tensorrt_llm.serve.api.visual_gen.metrics import SERVER_TIMING_HEADER
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest, VideoJob
+from tensorrt_llm.serve.api.visual_gen.server import VisualGenServer
 from tensorrt_llm.serve.api.visual_gen.serving_images import _normalize_image_output
 from tensorrt_llm.serve.api.visual_gen.utils import VIDEO_STORE
-from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.visual_gen.output import VisualGenMetrics, VisualGenOutput
 from tensorrt_llm.visual_gen.params import (
     VisualGenParams,
@@ -508,27 +508,12 @@ def _create_server(
     generator: MockVisualGen,
     model_name: str = "test-model",
 ) -> _ThreadSettlingTestClient:
-    """Instantiate an OpenAIServer for VISUAL_GEN with a mocked generator.
-
-    The server detects VisualGen generators via ``_is_visual_gen_instance``
-    (a sys.modules probe, so plain LLM serving never imports visual_gen) and
-    caches the result in ``__init__``; patching the probe during construction
-    makes it recognize our mock.
-    """
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
-    with patch(
-        "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-        return_value=True,
-    ):
-        server = OpenAIServer(
-            generator=generator,
-            model=model_name,
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-        )
+    """Instantiate a standalone VisualGenServer with a mocked generator."""
+    server = VisualGenServer(
+        generator=generator,
+        model=model_name,
+        metadata_server_cfg=None,
+    )
     client = _ThreadSettlingTestClient(server.app)
     # Expose the mock so tests can assert captured generate() arguments.
     client.mock_gen = generator
@@ -537,23 +522,14 @@ def _create_server(
 
 def _create_async_server(
     generator: MockVisualGen, model_name: str = "test-model", **server_kwargs
-) -> tuple[OpenAIServer, httpx.AsyncClient]:
+) -> tuple[VisualGenServer, httpx.AsyncClient]:
     """Build the supported server and client so tests can enter its lifespan."""
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
-    with patch(
-        "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-        return_value=True,
-    ):
-        server = OpenAIServer(
-            generator=generator,
-            model=model_name,
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-            **server_kwargs,
-        )
+    server = VisualGenServer(
+        generator=generator,
+        model=model_name,
+        metadata_server_cfg=None,
+        **server_kwargs,
+    )
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=server.app), base_url="http://testserver"
     )
@@ -751,24 +727,15 @@ def test_the_default_media_storage_path_is_timestamped(tmp_path, monkeypatch):
     """Without ``TRTLLM_MEDIA_STORAGE_PATH`` each server gets its own
     timestamped directory under the working directory, so servers running side
     by side do not write their media into a shared one."""
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
     monkeypatch.delenv("TRTLLM_MEDIA_STORAGE_PATH", raising=False)
     # The default is relative to the working directory, so move off the
     # checkout rather than leaving a directory in it on every run.
     monkeypatch.chdir(tmp_path)
-    with patch(
-        "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-        return_value=True,
-    ):
-        server = OpenAIServer(
-            generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-            model="test-model",
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-        )
+    server = VisualGenServer(
+        generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+        model="test-model",
+        metadata_server_cfg=None,
+    )
 
     assert server.media_storage_path.parent == Path.cwd() / "trtllm_generated"
     # Raises if the directory name is not a yymmdd-hhmmss stamp.
@@ -779,9 +746,6 @@ def test_a_server_starts_from_a_working_directory_it_cannot_write_to(tmp_path, m
     """Some deployments start the server from a read-only directory. Media has
     to land somewhere else rather than the server failing to come up, since the
     caller may never ask for any."""
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
-
     if os.geteuid() == 0:
         # root writes through the mode bits, so the directory this test needs
         # cannot exist.
@@ -797,17 +761,11 @@ def test_a_server_starts_from_a_working_directory_it_cannot_write_to(tmp_path, m
     read_only.chmod(0o555)
     monkeypatch.chdir(read_only)
     try:
-        with patch(
-            "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-            return_value=True,
-        ):
-            server = OpenAIServer(
-                generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-                model="test-model",
-                tool_parser=None,
-                server_role=ServerRole.VISUAL_GEN,
-                metadata_server_cfg=None,
-            )
+        server = VisualGenServer(
+            generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+            model="test-model",
+            metadata_server_cfg=None,
+        )
         resolved = server.media_storage_path
     finally:
         read_only.chmod(0o755)
@@ -6080,19 +6038,14 @@ async def test_a_request_that_reads_no_file_is_parsed_inline(tmp_path, monkeypat
 
 def test_server_shutdown_stops_the_media_load_pool(tmp_path, monkeypatch):
     from tensorrt_llm.inputs.media_io import BaseMediaIO
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
 
     monkeypatch.setattr(BaseMediaIO, "_executor", None)
     monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
-    with patch("tensorrt_llm.serve.openai_server._is_visual_gen_instance", return_value=True):
-        server = OpenAIServer(
-            generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-            model="test-model",
-            tool_parser=None,
-            server_role=ServerRole.VISUAL_GEN,
-            metadata_server_cfg=None,
-        )
+    server = VisualGenServer(
+        generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+        model="test-model",
+        metadata_server_cfg=None,
+    )
     with TestClient(server.app):
         assert BaseMediaIO._executor is server._media_load_executor
     with pytest.raises(RuntimeError):
@@ -6107,20 +6060,15 @@ class TestPathResponseStartupCheck:
 
     def test_a_visual_gen_server_refuses_the_former_name_before_its_pools(self, monkeypatch):
         from tensorrt_llm.inputs.media_io import BaseMediaIO
-        from tensorrt_llm.llmapi.disagg_utils import ServerRole
-        from tensorrt_llm.serve.openai_server import OpenAIServer
 
         monkeypatch.setattr(BaseMediaIO, "_executor", None)
         monkeypatch.setenv(self._FORMER_ENV, "1")
-        with patch("tensorrt_llm.serve.openai_server._is_visual_gen_instance", return_value=True):
-            with pytest.raises(ValueError, match="renamed"):
-                OpenAIServer(
-                    generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
-                    model="test-model",
-                    tool_parser=None,
-                    server_role=ServerRole.VISUAL_GEN,
-                    metadata_server_cfg=None,
-                )
+        with pytest.raises(ValueError, match="renamed"):
+            VisualGenServer(
+                generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+                model="test-model",
+                metadata_server_cfg=None,
+            )
         assert BaseMediaIO._executor is None
 
     def test_other_servers_ignore_the_former_name(self, monkeypatch):
@@ -6158,25 +6106,17 @@ class TestPathResponseStartupCheck:
 
 @contextmanager
 def _build_visual_gen_server(generator: MockVisualGen, model_name: str = "test-model"):
-    """Context manager yielding a VISUAL_GEN ``OpenAIServer`` and restoring ``BaseMediaIO._executor``."""
+    """Context manager yielding a standalone ``VisualGenServer`` and restoring ``BaseMediaIO._executor``."""
     from tensorrt_llm.inputs.media_io import BaseMediaIO
-    from tensorrt_llm.llmapi.disagg_utils import ServerRole
-    from tensorrt_llm.serve.openai_server import OpenAIServer
 
     previous_executor = BaseMediaIO._executor
     server = None
     try:
-        with patch(
-            "tensorrt_llm.serve.openai_server._is_visual_gen_instance",
-            return_value=True,
-        ):
-            server = OpenAIServer(
-                generator=generator,
-                model=model_name,
-                tool_parser=None,
-                server_role=ServerRole.VISUAL_GEN,
-                metadata_server_cfg=None,
-            )
+        server = VisualGenServer(
+            generator=generator,
+            model=model_name,
+            metadata_server_cfg=None,
+        )
         yield server
     finally:
         media_executor = getattr(server, "_media_load_executor", None)
@@ -6313,20 +6253,20 @@ class TestVisualGenServingClasses:
     def test_router_serves_requests_without_openai_server(
         self, tmp_path, monkeypatch, media_load_executor
     ):
-        """A bare app with the arrival-time middleware, ``init_serving_state`` and
-        ``attach_router`` serves image and video requests, every route on the
-        msgpack route class."""
+        """A bare app with the VisualGen arrival-time middleware,
+        ``init_serving_state`` and ``attach_router`` serves image and video
+        requests using FastAPI's plain APIRoute."""
         from fastapi import FastAPI
+        from fastapi.routing import APIRoute
         from test_common.serve.routes import effective_routes
 
-        from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
         from tensorrt_llm.serve.api.visual_gen import api_router
-        from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
+        from tensorrt_llm.serve.api.visual_gen.server import _VisualGenArrivalTimeMiddleware
 
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path / "media"))
         app = FastAPI()
         clock = AdjustedSteadyClock()
-        app.add_middleware(ServerArrivalTimeMiddleware, adjusted_clock=clock)
+        app.add_middleware(_VisualGenArrivalTimeMiddleware, adjusted_clock=clock)
         media = api_router.init_serving_state(
             app.state,
             generator=MockVisualGen(
@@ -6358,7 +6298,7 @@ class TestVisualGenServingClasses:
             (path, route) for path, route in effective_routes(app) if path.startswith("/v1/")
         ]
         assert len(api_routes) == 10, [path for path, _ in api_routes]
-        assert all(isinstance(route, _MsgspecRoute) for _, route in api_routes), [
+        assert all(type(route) is APIRoute for _, route in api_routes), [
             (path, type(route).__name__) for path, route in api_routes
         ]
 
@@ -6395,6 +6335,7 @@ class TestVisualGenServingClasses:
         assert TestClient(app).post("/v1/images/generations", json={}).status_code == 422
 
     def test_openai_server_no_longer_hosts_visual_gen_handlers(self, tmp_path, monkeypatch):
+        from tensorrt_llm.llmapi.disagg_utils import ServerRole
         from tensorrt_llm.serve.openai_server import OpenAIServer
 
         hosted = [name for name in _REMOVED_FROM_OPENAI_SERVER if hasattr(OpenAIServer, name)]
@@ -6403,6 +6344,15 @@ class TestVisualGenServingClasses:
             f"VideoServing); do not add them back to OpenAIServer: {hosted}"
         )
         assert "_VideoRoutesMixin" not in [cls.__name__ for cls in OpenAIServer.__mro__]
+
+        with pytest.raises(ValueError, match="VisualGenServer"):
+            OpenAIServer(
+                generator=MockVisualGen(image_output=_make_dummy_image_tensor()),
+                model="test-model",
+                tool_parser=None,
+                server_role=ServerRole.VISUAL_GEN,
+                metadata_server_cfg=None,
+            )
 
         monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
         with _build_visual_gen_server(

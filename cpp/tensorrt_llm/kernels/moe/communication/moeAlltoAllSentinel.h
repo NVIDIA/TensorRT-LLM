@@ -24,11 +24,12 @@
 // still shows one). The receiver copies the vector out and re-arms it; it is the vector's only
 // reader.
 //
-// Landing rows of a rank's workspace, row (src, token) = token * epSize + src (the same rows in
-// every round, a token slot's rows adjacent):
+// Landing rows of a rank's workspace. Token-indexed rows use row (src, token) = token * epSize + src.
+// EPLB rows use one row per source rank (row src):
 //   payload  hidden states in wire format        sentinel 0xFFFFFFFF
 //   scales   block scales in wire format         sentinel 0xFFFFFFFF
 //   weights  top-k routing weights (optional)    sentinel 0xFFFFFFFF
+//   eplb     per-rank expert counts (optional)   sentinel 0xFFFFFFFF   two sets, row src
 //   ids      top-k expert ids                    sentinel 0x88888888   two sets
 //   combine  partial output of this rank's token from rank src, row src * maxTokensPerRank +
 //            token (this step's tokens per rank)
@@ -41,8 +42,10 @@
 // only after its reader re-armed it, so one set suffices. Ids rows also reach non-targets, which
 // may still be in round n when the sender writes round n + 1, so they alternate two sets by an
 // epoch in device memory (CUDA graphs replay it) that the last combine block advances; the
-// combine re-arms them. A combine row is written in round n only by a rank that received the
-// reader's round-n ids rows, sent after the reader's previous combine re-armed the row.
+// combine re-arms them. EPLB rows also reach every alive peer and alternate two epoch sets.
+// Each dispatch copies out and re-arms the EPLB rows it reads. A combine row is written in round n
+// only by a rank that received the reader's round-n ids rows, sent after the reader's previous
+// combine re-armed the row.
 //
 // Dispatch, grid maxTokensPerRank x blocksPerToken (a block: one token slot, one chunk of
 // kNumThreads 16-byte vectors of the wire row, payload vectors first, then scale vectors):
@@ -53,11 +56,13 @@
 //                target; for this rank itself it goes straight into the receive buffer.
 //   D3 ids       the chunk-0 block stores the ids row to every alive peer, the weights to targets,
 //                its threads taking the (peer, vector) stores in turn.
+//   D3b eplb     when eplbStatsNumExperts > 0, push this rank's EPLB counts to every alive peer.
 //   D4 poll ids  every source's ids row of slot `token` -> recvSourceMask; warp 0 lists the
 //                sources that sent a token.
 //   D5 receive   poll, copy out and re-arm this thread's vector of every source that sent one,
 //                8 sources of the slot's source list per round.
 //   D6 weights   in the same rounds, the chunk-0 block does the same for the weights rows.
+//   D6b eplb     when eplbStatsNumExperts > 0, poll every peer's EPLB row, copy it out, and re-arm it.
 // Rank loops walk the set bits of a rank mask in ascending rank order (popLowestRank).
 // Combine, same grid:
 //   C1 sources   warp 0 lists the token's target ranks in top-k slot order.
@@ -131,7 +136,9 @@ struct LandingLayout
     int64_t payloadOffset;
     int64_t scaleOffset;
     int64_t weightsOffset;
-    int64_t idsOffset; // ids set 0; set 1 follows at + idsSetBytes
+    int64_t eplbStatsOffset; // stats set 0; set 1 follows at + eplbStatsSetBytes (0 if unused)
+    int64_t eplbStatsSetBytes;
+    int64_t idsOffset;       // ids set 0; set 1 follows at + idsSetBytes
     int64_t idsSetBytes;
     int64_t combineOffset;
 };
@@ -146,6 +153,9 @@ struct DispatchParams
     uint8_t const* hiddenStatesScale;    // [localNumTokens, scaleRowBytes]; null for BF16
     int32_t const* tokenSelectedExperts; // [localNumTokens, topK]
     uint32_t const* topkWeights;         // [localNumTokens, topK] 4-byte words, or bf16 (weightsBf16)
+    // Optional EPLB expert-count histogram (non-negative int32 counts).
+    int32_t const* eplbLocalStats; // [eplbStatsNumExperts]; null when eplbStatsNumExperts == 0
+    int32_t* eplbGatheredStats;    // [epSize, eplbStatsNumExperts]; null when eplbStatsNumExperts == 0
     // Receive buffers, row (src, token) = src * maxTokensPerRank + token.
     uint8_t* recvHiddenStates;
     uint8_t* recvHiddenStatesScale;
@@ -162,14 +172,16 @@ struct DispatchParams
     int expertsPerRank; // numExperts / epSize (an even split)
     int topK;
     int localNumTokens;
-    int maxTokensPerRank; // of this step: the receive buffers' rows per source
-    int hasTopkWeights;   // the step carries routing weights (every rank alike)
-    int weightsBf16;      // the routing weights are bf16: each travels as the fp32 word of its value
-    int mxScales;         // MXFP8: UE8M0 scale bytes travel as 16-bit lanes
-    int payloadRowBytes;  // landing and receive
-    int scaleRowBytes;    // input and receive scale row
+    int maxTokensPerRank;      // of this step: the receive buffers' rows per source
+    int hasTopkWeights;        // the step carries routing weights (every rank alike)
+    int weightsBf16;           // the routing weights are bf16: each travels as the fp32 word of its value
+    int mxScales;              // MXFP8: UE8M0 scale bytes travel as 16-bit lanes
+    int eplbStatsNumExperts;   // 0 when step carries no EPLB stats; every rank passes the same value
+    int eplbLandingRowVectors; // 16-byte vectors per peer row in the stats landing region
+    int payloadRowBytes;       // landing and receive
+    int scaleRowBytes;         // input and receive scale row
     int wireScaleRowBytes;
-    int payloadVectors;   // 16-byte vectors per payload row
+    int payloadVectors;        // 16-byte vectors per payload row
     int wireScaleVectors;
     int blocksPerToken;
     int32_t invalidExpertId;

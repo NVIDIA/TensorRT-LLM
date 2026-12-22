@@ -28,8 +28,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..params import csa2_indexer_logits_budget
 from .compute import CSA2ComputeCapabilities
-from .indexer import CSA2Indexer
-from .metadata import CSA2TrtllmMetadata
+from .indexer import CSA2Indexer, full_prefill_workspace_bytes
+from .metadata import CSA2TrtllmMetadata, decode_capacity
 from .params import (
     CSA2BackendForwardArgs,
     CSA2ForwardState,
@@ -148,7 +148,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         )
         spec_config = model_config.spec_config
         draft_width = spec_config.tokens_per_gen_step if spec_config is not None else 1
-        query_capacity = max_batch_size * draft_width
+        query_capacity = decode_capacity(max_batch_size, draft_width, max_num_tokens)
         reserve = 0
         # The model loader records kv_cache_config.dtype here; the cache manager resolves
         # the same SWA encoding, so the reservation follows the provider the layers select.
@@ -180,13 +180,18 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     heads,
                     width,
                     max_num_tokens,
-                    generation_queries=min(max_num_tokens, query_capacity),
+                    generation_queries=query_capacity,
                     main_pool_rows=main_pool_rows,
                 )
                 for width in widths
             )
         if not owners:
             return reserve
+        # The profiling KV pool can clamp its sequence length below the serving limit.
+        serving_length = max(max_seq_len, getattr(model_config, "max_seq_len", None) or 0)
+        reserve += full_prefill_workspace_bytes(
+            layout, max_num_tokens, serving_length, model_config, mapping
+        )
         max_positions = max(1, max_seq_len // min(layout.compress_ratios[i] for i in owners))
         pages = max(1, (max_positions + 63) // 64)
         num_sms = torch.cuda.get_device_properties(
@@ -207,7 +212,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # Eager arenas grow to a power-of-two page capacity. The graph arena
         # uses exact maximum geometry and is shared across captured batch sizes.
         eager_pages = 1 << (pages - 1).bit_length()
-        reserve += arena_bytes(min(max_num_tokens, query_capacity), eager_pages)
+        reserve += arena_bytes(query_capacity, eager_pages)
         if enable_cuda_graph:
             reserve += arena_bytes(query_capacity, pages)
         if layout.index_head_dim == 128:
