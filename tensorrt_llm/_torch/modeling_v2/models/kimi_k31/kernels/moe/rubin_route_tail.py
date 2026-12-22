@@ -44,6 +44,7 @@ import cutlass.utils as utils
 import torch
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
+from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain.adaptive_route import (
@@ -648,6 +649,16 @@ class K3RouteTailKernel(AdaptiveRouteMixin):
         self.with_sort = with_sort
         self.adaptive_route_experts = NUM_EXPERTS if num_slots > 0 else 0
         self.expert_count = int(num_slots)
+        # The four consecutive Int32 sort fields are unused when mapping slots.
+        # Exclude alignment padding from the available capacity.
+        self.stage_adaptive_table = (
+            type(self) is K3RouteTailKernel
+            and num_slots > 0
+            and not with_sort
+            and not self.adaptive_stages_shares
+            and self.adaptive_table_entries
+            <= (num_ctas + 2) * local_cap + _MAX_TOKENS_PER_CTA * TOP_K
+        )
         # Local experts handled per thread in the sort scan (contiguous).
         self.experts_per_thread = (local_cap + self.threads - 1) // self.threads
         self.max_tiles_per_expert = (MAX_M + TILE - 1) // TILE
@@ -852,6 +863,15 @@ class K3RouteTailKernel(AdaptiveRouteMixin):
             # before the mask broadcast.
             _cluster_arrive_relaxed()
         _griddepcontrol_wait()
+        staged = None
+        if cutlass.const_expr(self.stage_adaptive_table):
+            # Use an allocation address, not a tensor view bounded by the mask field.
+            staged = cute.make_tensor(
+                cute.make_ptr(Int32, mask_smem, AddressSpace.smem, assumed_align=16),
+                cute.make_layout((self.adaptive_table_entries,)),
+            )
+            entries = self._adaptive_table_load(tables, tidx, self.threads)
+            self._adaptive_table_store(entries, staged, tidx, self.threads)
         cute.arch.barrier()
         # After the wait: read the live-row word and recording flag as the previous grids left them.
         adaptive_state = None
@@ -887,6 +907,7 @@ class K3RouteTailKernel(AdaptiveRouteMixin):
                 local_offset,
                 local_num,
                 adaptive_state,
+                staged,
             )
         _griddepcontrol_launch_dependents()
 
@@ -955,12 +976,13 @@ class K3RouteTailKernel(AdaptiveRouteMixin):
         ids_addr: Int64,
         vals_addr: Int64,
         adaptive_state: Optional[tuple] = None,
+        staged: Optional[cute.Tensor] = None,
     ) -> None:
         out = (token * TOP_K + lane) * 4
         picked = expert
         if cutlass.const_expr(adaptive_state is not None):
             adaptive, counted_rows, ep_rank = adaptive_state
-            picked = self._adaptive_pick(adaptive, counted_rows, expert, token, ep_rank)
+            picked = self._adaptive_pick(adaptive, counted_rows, expert, token, ep_rank, staged)
         _st_global_b32(ids_addr + Int64(out), picked)
         _st_global_f32(vals_addr + Int64(out), weight)
 
@@ -985,6 +1007,7 @@ class K3RouteTailKernel(AdaptiveRouteMixin):
         local_offset: Int32,
         local_num: Int32,
         adaptive_state: Optional[tuple] = None,
+        staged: Optional[cute.Tensor] = None,
     ):
         """Top-16 of one token by one team; its first warp writes ids/weights and mask bits."""
         expert, weight = self.select_token(
@@ -1002,7 +1025,7 @@ class K3RouteTailKernel(AdaptiveRouteMixin):
         if team_warp == 0:
             if lane < TOP_K:
                 self._store_topk_pick(
-                    token, lane, expert, weight, ids_addr, vals_addr, adaptive_state
+                    token, lane, expert, weight, ids_addr, vals_addr, adaptive_state, staged
                 )
                 if cutlass.const_expr(self.with_sort):
                     _sts_b32(ids_smem + (token_local * TOP_K + lane) * 4, expert)

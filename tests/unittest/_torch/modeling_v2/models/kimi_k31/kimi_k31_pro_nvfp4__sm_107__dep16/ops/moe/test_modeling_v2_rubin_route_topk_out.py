@@ -493,3 +493,12 @@ def test_a_slot_map_writes_the_dispatch_routers_slots_and_counts_its_picks(
     want = torch.bincount(ids[:counted].reshape(-1).long(), minlength=896).float()
     assert torch.equal(slot_map.stats, want)
     assert int(slot_map.forwards.item()) == (1 if recording and first else 0)
+
+    # Replace the table in place, then restore it without changing the logits.
+    for calls, table in enumerate((_route_table(m + 1), packed), start=2):
+        slot_map.tables.copy_(torch.tensor(table, dtype=torch.int32, device="cuda"))
+        rubin_route_topk_out(logits, bias, 2.5, slots, slot_weights, slot_map=slot_map)
+        assert slots.tolist() == slots_of(ids.tolist(), rank, table, 896, 960)
+        assert torch.equal(slot_weights.view(torch.int32), weights.view(torch.int32))
+        assert torch.equal(slot_map.stats, want * calls)
+        assert int(slot_map.forwards.item()) == (calls if recording and first else 0)
