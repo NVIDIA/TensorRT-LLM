@@ -1766,6 +1766,12 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             if padded_seq_lens != self.seq_lens.tolist():
                 raise ValueError(
                     "Multi-item part lengths must match the CUDA graph layout.")
+            if out is not None:
+                # A strided copy adds overhead for dense rows. Use it only
+                # when staging the live suffix at least halves the table.
+                live_width = max(token_pos_in_items_raw_lens)
+                if 2 * live_width <= token_pos_in_items_len:
+                    token_pos_in_items_len = live_width
         prefix_len_ptr = torch.tensor(
             [req_part_lens[0] for req_part_lens in multi_item_part_lens],
             pin_memory=prefer_pinned(),
@@ -1833,8 +1839,15 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                                                            non_blocking=True)
 
         if out is not None:
-            device_copy.copy(CopySite.ATTN_MULTI_ITEM_MASK,
-                             out.token_pos_in_items_ptr, token_pos_in_items_ptr)
+            dst = out.token_pos_in_items_ptr
+            if token_pos_in_items_len < out.token_pos_in_items_len:
+                # FlashInfer reads only the live suffix of each fixed-stride row.
+                dst = dst.view(-1, out.token_pos_in_items_len)
+                dst = dst[:, :token_pos_in_items_len]
+                token_pos_in_items_ptr = token_pos_in_items_ptr.view(
+                    -1, token_pos_in_items_len)
+            device_copy.copy(CopySite.ATTN_MULTI_ITEM_MASK, dst,
+                             token_pos_in_items_ptr)
             return out
 
         return FlashInferMultiItemParams(

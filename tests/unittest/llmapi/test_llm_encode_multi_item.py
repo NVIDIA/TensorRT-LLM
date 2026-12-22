@@ -395,8 +395,8 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
             assert first._multi_item_params is not second._multi_item_params
             # A, B, A have the same token count but different offsets and masks.
             changed: list[TokensPrompt] = [
-                {"prompt_token_ids": list(range(400, 419)), "multi_item_part_lens": [5, 4, 7]},
-                {"prompt_token_ids": list(range(500, 520)), "multi_item_part_lens": [2, 6, 9]},
+                {"prompt_token_ids": list(range(400, 419)), "multi_item_part_lens": [12, 1, 3]},
+                {"prompt_token_ids": list(range(500, 520)), "multi_item_part_lens": [13, 1, 3]},
             ]
             cases.extend([(inputs[::-1], True), (changed, True), ([inputs[0], changed[0]], False)])
         if extra_dim is not None:
