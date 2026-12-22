@@ -1091,6 +1091,80 @@ def test_nvfp4_grouped_gemm_blackwell(num_tokens: int, top_k: int, ep_size: int,
     torch.testing.assert_close(c[:num_valid_permuted_tokens], c_ref[:num_valid_permuted_tokens])
 
 
+@pytest.mark.skipif(get_sm_version() not in (100, 103), reason="Blackwell MoE-as-dense")
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="cutlass-dsl is not available")
+@pytest.mark.parametrize("ctas", [1, 2])
+def test_nvfp4_moe_as_dense_stage_reuse(ctas: int) -> None:
+    """Check both dense epilogues against exact FP4 inputs across accumulator reuse."""
+    import cutlass.cute as cute
+    import cutlass.torch as ct
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._torch.moe.kernels.blackwell.moe_as_dense_gemm.fc1 import (
+        Sm100MoeDenseFc1Kernel,
+    )
+    from tensorrt_llm._torch.moe.kernels.blackwell.moe_as_dense_gemm.fc2 import (
+        Sm100MoeDenseFc2Kernel,
+    )
+
+    tile = 128 * ctas
+    m, n, k = 8 * tile, 128, 2048
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    fp4 = torch.float4_e2m1fn_x2
+    fp8 = torch.float8_e4m3fn
+
+    def matrix(rows: int, cols: int) -> torch.Tensor:
+        # Two E2M1 ones per byte. Keep the batch stride explicit for TMA.
+        return torch.full((1, rows, cols // 2), 0x22, device="cuda", dtype=torch.uint8).permute(
+            1, 2, 0
+        )
+
+    def launch(kernel: object, *args: torch.Tensor | None) -> None:
+        operands = [ct.from_dlpack(x, assumed_align=16) if x is not None else None for x in args]
+        # Four waves force both accumulator stages to be reused.
+        run = cute.compile(kernel, *operands, 2, stream)
+        run(*operands, stream)
+
+    a = matrix(m, k)
+    rows = torch.arange(m, device="cuda") // (2 * tile) % 2 == 1
+    a[rows] = 0x33
+    values = torch.where(rows, 1.5, 1.0).view(m, 1)
+    sfa = torch.ones(m * k // 16, device="cuda").to(fp8)
+    sfb = torch.ones(2 * n * k // 16, device="cuda").to(fp8)
+    fc1 = matrix(m, n).zero_()
+    scales = torch.zeros(m * n // 16, device="cuda").to(fp8)
+    norm = torch.ones(1, device="cuda")
+    launch(
+        Sm100MoeDenseFc1Kernel(16, (tile, n), (ctas, 1), 2 * n),
+        a.view(fp4),
+        matrix(2 * n, k).view(fp4),
+        sfa,
+        sfb,
+        torch.full((1, 1), 1 / k, device="cuda"),
+        None,
+        fc1.view(fp4),
+        scales,
+        norm,
+    )
+    expected = values * torch.nn.functional.silu(values)
+    codes, sf = _nvfp4_quantize_fp32_ref(expected.expand(m, n).contiguous(), norm)
+    assert torch.equal(fc1[..., 0], codes)
+    assert torch.equal(scales.view(torch.uint8), sf.flatten())
+
+    fc2 = torch.zeros((1, m, n), device="cuda", dtype=torch.bfloat16).permute(1, 2, 0)
+    alpha = torch.full((1, 4, m), 1 / k, device="cuda").permute(2, 1, 0)
+    launch(
+        Sm100MoeDenseFc2Kernel(16, (tile, n), (ctas, 1), 4, k // 4),
+        a.view(fp4),
+        matrix(n, k).view(fp4),
+        sfa,
+        sfb[: n * k // 16],
+        alpha,
+        fc2,
+    )
+    torch.testing.assert_close(fc2[..., 0].float(), values.expand(m, n), atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
     get_sm_version() not in (100, 103),
     reason="This test is only supported on SM 100 and SM 103 GPUs",
@@ -4960,12 +5034,103 @@ def _fc12_fused_rubin_tactic(tile_size: int, mma_n: int) -> str:
     return repr(((tile_size, mma_n, 256), (tile_size, mma_n, 128), (tile_size // 128, 1)))
 
 
+@pytest.mark.skipif(get_sm_version() != 107, reason="Rubin fused FC12")
+@pytest.mark.parametrize("tile_size", [128, 256])
+def test_nvfp4_fc12_rubin_stage_reuse(tile_size: int) -> None:
+    """Check the intermediate FP4 data, scales and top-1 scatter on repeated launches."""
+    import cutlass.cute as cute
+    import cutlass.torch as ct
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._torch.moe.kernels.rubin.rubin_contiguous_grouped_blockscaled_gemm_fused_fc12 import (
+        Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel,
+    )
+
+    rows, hidden, intermediate = 2048, 1024, 1024
+    tiles = rows // tile_size
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def ones(m: int, n: int) -> torch.Tensor:
+        data = torch.full((1, m, n // 2), 0x22, device="cuda", dtype=torch.uint8)
+        return data.permute(1, 2, 0).view(torch.float4_e2m1fn_x2)
+
+    def scales(*shape: int) -> torch.Tensor:
+        return torch.ones(shape, device="cuda").to(torch.float8_e4m3fn)
+
+    x = ones(rows, hidden)
+    fc1 = ones(rows, intermediate)
+    sfc = scales(rows * intermediate // 16)
+    output = torch.zeros((rows, hidden, 1), device="cuda", dtype=torch.bfloat16)
+    counters = torch.zeros(tiles + 64, device="cuda", dtype=torch.int32)
+    order = torch.arange(rows - 1, -1, -1, device="cuda", dtype=torch.int32)
+    weights = (1 + torch.arange(rows, device="cuda") % 4).float().view(rows, 1)
+    tensors = (
+        x,
+        ones(2 * intermediate, hidden),
+        fc1,
+        scales(rows, hidden // 16, 1),
+        scales(2 * intermediate * hidden // 16),
+        sfc,
+        torch.ones(1, device="cuda"),
+        torch.zeros(tiles, device="cuda", dtype=torch.int32),
+        torch.full((tiles,), rows, device="cuda", dtype=torch.int32),
+        torch.full((1,), tiles, device="cuda", dtype=torch.int32),
+        torch.full((1,), 1 / hidden, device="cuda"),
+        torch.full((1,), 1 / intermediate, device="cuda"),
+        counters[:tiles],
+        counters[-64:-63],
+        counters[-32:-31],
+        ones(hidden, intermediate),
+        output,
+        scales(hidden * intermediate // 16),
+        order,
+        weights,
+    )
+    args = [ct.from_dlpack(t, assumed_align=16) for t in tensors]
+    gemm = Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel(
+        16,
+        (tile_size, 256, 128),
+        (tile_size, 256, 256),
+        (tile_size // 128, 1),
+        True,
+        topk=1,
+        use_pdl=True,
+        scheduler="l2_atomic",
+    )
+    run = cute.compile(gemm, *args, 4, stream)
+    for parity in (0, 1):
+        # Alternate 1 and 1.5 across waves, then swap the values to expose stale reads.
+        high = torch.arange(rows, device="cuda") // (4 * tile_size) % 2 == parity
+        x.view(torch.uint8).fill_(0x22)
+        x.view(torch.uint8)[high] = 0x33
+        counters.zero_()
+        output.zero_()
+        fc1.view(torch.uint8).zero_()
+        sfc.view(torch.uint8).zero_()
+        run(*args, stream)
+        values = torch.where(high, 1.5, 1.0).flip(0).view(rows, 1)
+        expected = values * torch.nn.functional.silu(values)
+        codes, sf = _nvfp4_quantize_fp32_ref(
+            expected.expand(rows, intermediate).contiguous(), torch.ones(1, device="cuda")
+        )
+        assert torch.equal(fc1.view(torch.uint8)[..., 0], codes)
+        assert torch.equal(sfc.view(torch.uint8), sf.flatten())
+        # Identical elements within a block quantize to E2M1's maximum value.
+        dequant = (expected / 6).to(torch.float8_e4m3fn).float() * 6
+        ref = (weights * dequant.flip(0)).expand(rows, hidden)
+        torch.testing.assert_close(output[..., 0].float(), ref, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     get_sm_version() != 107,
     reason="This test is only supported on Rubin (SM 107) GPUs",
 )
-@pytest.mark.parametrize("mma_n", [256, 128], ids=["overlay", "no_overlay"])
-def test_nvfp4_fc12_fused_rubin_matches_two_op_path(mma_n: int):
+@pytest.mark.parametrize(
+    "tile_size, mma_n",
+    [(256, 256), (256, 128), (128, 256)],
+    ids=["overlay", "no_overlay", "one_cta"],
+)
+def test_nvfp4_fc12_fused_rubin_matches_two_op_path(tile_size: int, mma_n: int) -> None:
     """Fused FC1+FC2 against the standalone FC1 and FC2 ops at a fixed geometry.
 
     ``mma_n=256`` with the 2-CTA 256-row tile is the configuration whose shared
@@ -4979,7 +5144,6 @@ def test_nvfp4_fc12_fused_rubin_matches_two_op_path(mma_n: int):
     only the FC2 accumulation order may differ and the comparison is tight.
     """
     sf_vec_size = 16
-    tile_size = 256
     num_tokens = 4096
     num_experts = 8
     top_k = 2
@@ -5008,9 +5172,9 @@ def test_nvfp4_fc12_fused_rubin_matches_two_op_path(mma_n: int):
         local_num_experts=num_experts,
         tile_tokens_dim=tile_size,
     )
-    # More FC2 tiles than 2-CTA clusters on the device, so every persistent
+    # More FC2 tiles than resident clusters on the device, so every persistent
     # CTA owns several FC2 tiles and reuses its C buffer.
-    num_clusters = torch.cuda.get_device_properties(0).multi_processor_count // 2
+    num_clusters = torch.cuda.get_device_properties(0).multi_processor_count // (tile_size // 128)
     assert num_non_exiting_tiles.item() * (hidden_size // mma_n) > num_clusters
 
     # Integer-valued activations and weights (FC1 rows are [up | gate]) so the
@@ -5142,7 +5306,7 @@ def test_nvfp4_fc12_fused_rubin_matches_two_op_path(mma_n: int):
 
     if mma_n == 256:
         # The Kimi copy owns its scheduler and accumulator handoff. Reuse the
-        # same two-op reference and quantized inputs for its two-CTA path.
+        # same two-op reference and quantized inputs for both cluster sizes.
         from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_moe.fc12_runner import (
             K3Fc12Runner,
         )
@@ -5168,7 +5332,7 @@ def test_nvfp4_fc12_fused_rubin_matches_two_op_path(mma_n: int):
                 token_final_scales,
                 expanded_idx_to_permuted_idx,
             ],
-            tactic=((tile_size, mma_n, 256), (tile_size, mma_n, 128), (2, 1)),
+            tactic=((tile_size, mma_n, 256), (tile_size, mma_n, 128), (tile_size // 128, 1)),
         )
         assert torch.isfinite(k3_out).all()
         k3_match = torch.isclose(k3_out, out_two_op, rtol=1.6e-2, atol=1e-5).float().mean()
