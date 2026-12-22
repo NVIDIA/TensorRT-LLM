@@ -2701,6 +2701,7 @@ class MultiItemCaptureSkip(Enum):
 def _multi_item_output_fallback(
     key: MultiItemEncoderKey,
     output: Any,
+    capture_inputs: Dict[str, Any],
 ) -> Optional[MultiItemCaptureSkip]:
     logits = output.get("logits") if isinstance(output, dict) else None
     if (not isinstance(logits, torch.Tensor) or logits.is_nested
@@ -2710,6 +2711,9 @@ def _multi_item_output_fallback(
         return MultiItemCaptureSkip.NO_TOKEN_LOGITS
     # Only logits have a defined lifetime and row mapping after replay.
     if len(output) != 1 or logits.layout != torch.strided:
+        return MultiItemCaptureSkip.LAYOUT
+    # A forward that returns host logits can synchronize during capture.
+    if not logits.is_cuda or logits.device != capture_inputs["input_ids"].device:
         return MultiItemCaptureSkip.LAYOUT
     return None
 
@@ -3842,7 +3846,8 @@ class EncoderCUDAGraphRunner:
                         output = forward_fn(capture_inputs)
 
             if isinstance(key, MultiItemEncoderKey):
-                fallback = _multi_item_output_fallback(key, output)
+                fallback = _multi_item_output_fallback(key, output,
+                                                       capture_inputs)
                 if fallback is not None:
                     return fallback
 
@@ -3867,7 +3872,8 @@ class EncoderCUDAGraphRunner:
                     output = forward_fn(capture_inputs)
 
         if isinstance(key, MultiItemEncoderKey):
-            if _multi_item_output_fallback(key, output) is not None:
+            if _multi_item_output_fallback(key, output,
+                                           capture_inputs) is not None:
                 return MultiItemCaptureSkip.LAYOUT
         elif self._contains_nested_tensor(output):
             raise TypeError(
