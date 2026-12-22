@@ -618,11 +618,11 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_send_slice_deadline_s: the sender's per-slice wait; applied
     # before the transceiver is created.
     kv_send_slice_deadline_s: Optional[float] = None
-    # Clamp or skip a KV cache manager V2 generation update whose history does not fit its cache, instead of raising
-    # (see KVCacheManagerV2._guard_generation_resize). Set on this model's target and draft managers by the KV cache
-    # creator.
+    # Fit a KV cache manager V2 generation update whose history does not fit its cache, instead of raising (see
+    # KVCacheManagerV2._guard_generation_resize); deferred decode resizing stays off. Set on this model's target and
+    # draft managers by the KV cache creator.
     # MV2-EXCEPTION(modelcore): engine KV cache manager - adp_resize_guard: a generation update that does not fit its
-    # cache is clamped or skipped; the resize is the manager's.
+    # cache is clamped, grown or skipped; the resize is the manager's.
     adp_resize_guard: bool = False
     # A disaggregated worker counts its in-flight KV sends and buffered transfer-failure responses as live work in
     # the idle vote (see py_executor._num_inflight_kv_sends), and reaps finished sends before the transfer timeout

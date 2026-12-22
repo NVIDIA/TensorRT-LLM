@@ -8474,6 +8474,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 ineligible_reason = "enable_kv_pool_rebalance=True"
             elif self.enable_swa_scratch_reuse:
                 ineligible_reason = "enable_swa_scratch_reuse=True"
+            elif self._resize_guard_counts is not None:
+                # The deferred update resizes outside _guard_generation_resize.
+                ineligible_reason = "generation resize guard enabled"
             self._defer_decode_resize_flag = ineligible_reason is None
             if self.mapping.rank == 0:
                 if self._defer_decode_resize_flag:
@@ -14672,10 +14675,10 @@ class KVCacheManagerV2(BaseResourceManager):
         return req.total_input_len_cp if self._has_cp_helix else req.prompt_len
 
     def enable_generation_resize_guard(self) -> None:
-        """Clamp or skip a generation update that does not fit its cache instead of raising
-        (RuntimeHooks.adp_resize_guard; see `_guard_generation_resize`)."""
+        """Fit a generation update to its cache instead of raising (RuntimeHooks.adp_resize_guard; see
+        `_guard_generation_resize`). Call before any request runs: deferred decode resizing stays off."""
         if self._resize_guard_counts is None:
-            self._resize_guard_counts = {"clamped": 0, "skipped": 0, "dummy": 0}
+            self._resize_guard_counts = {"clamped": 0, "grown": 0, "skipped": 0, "dummy": 0}
 
     def _guard_generation_resize(
         self, req: LlmRequest, kv_cache, new_capacity: Optional[int], history_length: int
@@ -14690,11 +14693,13 @@ class KVCacheManagerV2(BaseResourceManager):
         * A cache at least `history_length` long whose shrink would go below it is not shrunk (capacity None; the
           history still moves). Growth is relative to the capacity, so shrinking to the history could leave the
           request one slot short; not shrinking keeps at most the draft width of slack.
-        * A cache shorter than `history_length` skips the update: the request keeps up to the draft width of
-          extra slots (slack, never a shortfall).
+        * A live request's cache shorter than `history_length` grows to it before the history moves, so the
+          next step's growth, which is relative to the capacity, covers its tokens. A failed growth raises as an
+          unguarded update does.
+        * A pad dummy's cache shorter than `history_length` skips the update; the dummy is never read back.
 
-        Target and draft managers decide independently, each from its own cache. Only the bookkeeping of this one
-        update changes; no token, sampling or ordering path is touched.
+        Target and draft managers decide independently, each from its own cache. Only this update's resize
+        changes; no token, sampling or ordering path is touched.
         """
         effective_cap = kv_cache.capacity if new_capacity is None else new_capacity
         live_history = kv_cache.history_length
@@ -14710,8 +14715,16 @@ class KVCacheManagerV2(BaseResourceManager):
             counts["clamped"] += 1
             self._log_resize_guard("clamped", req, kv_cache, new_capacity, history_length)
             return None, history_length, False
-        if getattr(req, "is_dummy_request", False):
-            counts["dummy"] += 1
+        if not getattr(req, "is_dummy_request", False):
+            if not self._resize_with_prealloc_reclaim(req.py_request_id, kv_cache, history_length):
+                raise ValueError(
+                    f"Failed to grow KV cache for request {req.py_request_id} from capacity "
+                    f"{kv_cache.capacity} to history length {history_length} at generation update"
+                )
+            counts["grown"] += 1
+            self._log_resize_guard("grew", req, kv_cache, new_capacity, history_length)
+            return None, history_length, False
+        counts["dummy"] += 1
         counts["skipped"] += 1
         self._log_resize_guard("skipped", req, kv_cache, new_capacity, history_length)
         return new_capacity, history_length, True
@@ -14725,7 +14738,7 @@ class KVCacheManagerV2(BaseResourceManager):
         history_length: int,
     ) -> None:
         counts = self._resize_guard_counts
-        total = counts["clamped"] + counts["skipped"]
+        total = counts["clamped"] + counts["grown"] + counts["skipped"]
         # The first few, then at powers of two.
         if total <= 3 or (total & (total - 1)) == 0:
             logger.warning(

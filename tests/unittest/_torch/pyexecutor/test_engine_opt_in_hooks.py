@@ -88,44 +88,60 @@ class _Cache:
         self.history_length = history_length
         self.resizes = []
 
-    def resize(self, capacity, history_length):
+    def resize(self, capacity, history_length=None):
         self.resizes.append((capacity, history_length))
         if capacity is not None:
             self.capacity = capacity
-        self.history_length = history_length
+        if history_length is not None:
+            self.history_length = history_length
         return True
 
 
-def test_a_skipped_update_consumes_its_step_and_leaves_the_next_one_usable():
+def _update_manager(cache, histories, dummy: bool):
     manager = _guarded_manager()
     manager.is_draft = True  # Leaves out the target's draft-token relocation.
     manager.kv_cache_type = None
     manager._keep_growth_block = False
     manager._sharing = None
-    cache = _Cache(capacity=40, history_length=20)
     manager.kv_cache_map = {7: cache}
     manager._inflight_draft_lens = {7: [3, 3]}
     manager._allocated_draft_lens = {7: 3}
     commits = []
     manager.try_commit_generation_blocks = commits.append
-    histories = iter([45, 22])
+    histories = iter(histories)
     manager._generation_history_length = lambda req: next(histories)
     request = SimpleNamespace(
         py_request_id=7,
-        is_attention_dp_dummy=False,
-        is_dummy_request=False,
+        is_attention_dp_dummy=dummy,
+        is_dummy_request=dummy,
         state=kvcm2.LlmRequestState.GENERATION_IN_PROGRESS,
         py_num_accepted_draft_tokens=1,
         py_rewind_len=0,
     )
-    batch = SimpleNamespace(generation_requests=[request])
+    return manager, SimpleNamespace(generation_requests=[request]), request, commits
 
-    # The cache (capacity 40) is shorter than the requested history (45): skipped.
+
+def test_a_live_request_shorter_than_its_history_grows_to_it():
+    cache = _Cache(capacity=60, history_length=50)
+    manager, batch, request, commits = _update_manager(cache, [61], dummy=False)
+
+    manager.update_resources(batch)
+    # Grown to the history first, so the next three-draft step grows to 61 + 1 + 3 = 65 slots.
+    assert cache.resizes == [(61, None), (None, 61)] and commits == [request]
+    assert cache.capacity == 61 and cache.history_length == 61
+    assert manager._resize_guard_counts["grown"] == 1
+
+
+def test_a_skipped_dummy_update_consumes_its_step_and_leaves_the_next_one_usable():
+    cache = _Cache(capacity=40, history_length=20)
+    manager, batch, request, commits = _update_manager(cache, [45, 22], dummy=True)
+
+    # The dummy's cache (capacity 40) is shorter than the requested history (45): skipped.
     manager.update_resources(batch)
     assert cache.resizes == [] and commits == []
     assert manager._inflight_draft_lens == {7: [3]}
     assert 7 not in manager._allocated_draft_lens
-    assert manager._resize_guard_counts["skipped"] == 1
+    assert manager._resize_guard_counts["skipped"] == manager._resize_guard_counts["dummy"] == 1
 
     # The next step's update fits and goes through, with its own in-flight width.
     manager.update_resources(batch)
