@@ -1059,6 +1059,12 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             return None
         return live_rows.current_word(device)
 
+    def routes_handed_out(self, topk_idx: torch.Tensor) -> bool:
+        """Whether ``topk_idx`` is the route staging view handed out to the next ``run_moe``, which
+        launches on it where it is (:meth:`_routes_staged`), so a caller passes it on unconverted."""
+        handed_out = self._handed_out_route_staging
+        return handed_out is not None and topk_idx is handed_out[0]
+
     def _routes_staged(
         self,
         bufs: "_MegaMoeBuffers",
