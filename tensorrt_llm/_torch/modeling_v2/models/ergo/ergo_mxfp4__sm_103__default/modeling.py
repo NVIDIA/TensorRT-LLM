@@ -685,7 +685,7 @@ class _Target:
 
                 offset = 0 if self._replica_plan is not None else d.expert_offset
                 self._collective = CollectiveResidualPlan.build(
-                    mapping, cfg.rms_norm_eps, offset, d.local_slots
+                    mapping, cfg.rms_norm_eps, offset, d.local_slots, enable_pdl=self._enable_pdl
                 )
                 self._collective_rows = self._collective.max_tokens
                 if self._replica_plan is not None:
