@@ -490,17 +490,21 @@ def _ce_consumer_k(consumer: nn.Module) -> int | None:
     return k if k > 0 and k % FP8_BLOCK_SIZE == 0 else None
 
 
+def _ce_reduce_scatter_consumer_ok(consumer: nn.Module | None) -> bool:
+    """Check whether a row projection can use the fused FP8 reduce-scatter."""
+    return getattr(consumer, "bias", None) is not None and fp8_block_scale_prequant_ok(consumer)
+
+
 def _note_row_consumer(state: "CeReduceScatterState", consumer: nn.Module) -> None:
-    """Hand a row projection's ``K_local`` to the reduce-scatter state, and its ``N`` when the
-    fused op can take it (:func:`fp8_block_scale_prequant_ok`: ``N`` sizes the state's pool
-    eagerly at ``prepare``, so a bf16 or NVFP4 row projection must not inflate it); skipped
-    when ``K_local`` is not a multiple of the FP8 block. The rule is decided when the state
-    exists -- at the first ``begin()``, after the weights are loaded, for the consumers noted
-    at conversion -- and the op's first eager call sizes the pool for any consumer missed."""
+    """Record block-aligned ``K_local`` and size the pool only for eligible output widths.
+
+    For projections noted at conversion, eligibility is checked after weight loading.
+    The fused op can size the pool on its first eager call for a consumer missed here.
+    """
     k = _ce_consumer_k(consumer)
     if k is None:
         return
-    if fp8_block_scale_prequant_ok(consumer):
+    if _ce_reduce_scatter_consumer_ok(consumer):
         state.note_row_consumer(k, out_features=int(consumer.out_features))
     else:
         state.note_row_consumer(k)
@@ -1225,11 +1229,11 @@ class TokenShardedTP:
     def note_row_consumer(self, consumer: nn.Module) -> None:
         """Record a row projection converted for this TP (the adapters' ``prepare()``).
 
-        In the copy-engine reduce-scatter mode its ``in_features`` (``K_local``) and, for an
-        FP8 block-scale row projection (the only kind the fused op takes), its ``out_features``
-        (``N``, which sizes the group's symmetric pool) are handed to the group's state, and
-        its FP8 operands are validated once at the first effective :meth:`begin` (the weights
-        are final only after loading, so not here). A no-op in the NCCL mode.
+        The copy-engine state records ``in_features`` (``K_local``).
+        Only biased FP8 block-scale projections on the DeepGEMM path contribute their
+        ``out_features`` (``N``) to pool sizing.
+        The first effective :meth:`begin` validates their loaded operands.
+        A no-op in the NCCL mode.
         """
         if self.reduce_scatter_mode == "nccl":
             return
@@ -1251,7 +1255,7 @@ class TokenShardedTP:
     ) -> bool:
         """Whether a row projection's call runs the fused copy-engine GEMM + reduce-scatter.
 
-        True iff the effective mode is ``"copy_engine"``, ``consumer`` is an FP8 block-scale
+        True iff the effective mode is ``"copy_engine"``, ``consumer`` is a biased FP8 block-scale
         row Linear on the DeepGEMM path (:func:`fp8_block_scale_prequant_ok`, over its
         ``K_local``), no LoRA is active (``lora_params`` falsy; an active LoRA needs the
         module's own forward), ``act`` is a bf16 tensor (the fused op quantizes it with the
@@ -1273,9 +1277,7 @@ class TokenShardedTP:
             return False
         if self.plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
             return False
-        if not fp8_block_scale_prequant_ok(consumer):
-            return False
-        if consumer.bias is None:
+        if not _ce_reduce_scatter_consumer_ok(consumer):
             return False
         if not (isinstance(act, torch.Tensor) and act.dtype == torch.bfloat16):
             return False
@@ -1336,15 +1338,14 @@ class TokenShardedTP:
         # order; the state probes once (rank-agreed; on failure it warns once and stays off,
         # so the NCCL reduce-scatter is kept), starts the forward's slot sequence and sizes
         # its pool for the plan.
-        if (
-            self.reduce_scatter_mode == "copy_engine"
-            and plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS
-        ):
-            raise RuntimeError(
-                f"tp_reduce_scatter_mode='copy_engine' requires at least "
-                f"{MIN_CE_REDUCE_SCATTER_ROWS} rows per TP rank, got {plan.local_rows}. "
-                "Use tp_reduce_scatter_mode='auto' to allow NCCL fallback."
-            )
+        if plan.local_rows < MIN_CE_REDUCE_SCATTER_ROWS:
+            if self.reduce_scatter_mode == "copy_engine":
+                raise RuntimeError(
+                    f"tp_reduce_scatter_mode='copy_engine' requires at least "
+                    f"{MIN_CE_REDUCE_SCATTER_ROWS} rows per TP rank, got {plan.local_rows}. "
+                    "Use tp_reduce_scatter_mode='auto' to allow NCCL fallback."
+                )
+            return
         state = self._ensure_rs_state()
         state.prepare(plan)
         if state.effective:
@@ -1362,7 +1363,7 @@ class TokenShardedTP:
             return
         validate = _ce_rs_module().validate_fp8_block_row_consumer
         for consumer in self._rs_consumers:
-            if fp8_block_scale_prequant_ok(consumer):
+            if _ce_reduce_scatter_consumer_ok(consumer):
                 validate(consumer)
         self._rs_validated = True
 

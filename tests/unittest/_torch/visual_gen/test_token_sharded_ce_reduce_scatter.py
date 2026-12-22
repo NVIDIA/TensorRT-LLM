@@ -635,7 +635,7 @@ def test_rs_op_chunks_destination_rows(tp, m, monkeypatch):
 
 def test_rs_prepare_caps_workspace_at_large_token_counts(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    reserved = []
+    prepared_rows, reserved = [], []
 
     def covers(layout):
         return bool(reserved) and reserved[-1].region_nbytes >= layout.region_nbytes
@@ -646,12 +646,23 @@ def test_rs_prepare_caps_workspace_at_large_token_counts(monkeypatch):
         world_size=4,
         consumer_ns={5120},
         begin_forward=lambda: None,
-        transport=SimpleNamespace(covers=covers, reserve=reserved.append),
+        transport=SimpleNamespace(covers=covers, reserve=reserved.append, _captured=False),
     )
-    for tokens in (768, 32768, 65536, 768):
-        plan = TokenShardPlan.build(1, tokens, 4, 0)
+
+    def prepare(plan: TokenShardPlan) -> None:
+        prepared_rows.append(plan.local_rows)
         CeReduceScatterState.prepare(state, plan)
-    assert [layout.rows for layout in reserved] == [192, tsr.CHUNK_ROWS]
+
+    state.prepare = prepare
+    plan = TokenShardPlan.build(1, 768, 4, 0)
+    tp = simulated_helper(plan, reduce_scatter_mode="auto")
+    tp._rs_state = state
+    monkeypatch.setattr(tp, "_check_rank_agreement", lambda *args: None)
+    for tokens, expected_reservations in ((768, 0), (32764, 0), (32768, 1), (65536, 1), (768, 1)):
+        tp.begin(1, tokens)
+        assert len(reserved) == expected_reservations
+    assert prepared_rows == [8192, 16384]
+    assert reserved[-1].rows == tsr.CHUNK_ROWS
     assert reserved[-1].slot_nbytes(4) == 320 * 1024**2
 
 

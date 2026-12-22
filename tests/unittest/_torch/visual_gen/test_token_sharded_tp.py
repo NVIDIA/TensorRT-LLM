@@ -1141,27 +1141,29 @@ def test_ce_reduce_scatter_lifecycle_probe_fallback(monkeypatch):
 
 
 def test_ce_reduce_scatter_lifecycle_effective(monkeypatch):
-    """An accepted probe validates the FP8 row consumers once (not the others) and engages the
-    rule; a rejected operand surfaces at begin()."""
+    """Validate eligible FP8 row consumers once and size the pool for their outputs."""
     rs_mod, warnings, validated = _fake_rs_module(monkeypatch, probe_ok=True)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     plan = TokenShardPlan.build(2, 8, 2, 0)
     ts = simulated_helper(plan, reduce_scatter_mode="copy_engine")
     fp8 = _fp8_row_linear()
+    bias_free_fp8 = _fp8_row_linear(n=512, bias=False)
     bf16 = _as_tp(Linear(256, 64, bias=False, dtype=torch.bfloat16), TensorParallelMode.ROW)
     ts.note_row_consumer(fp8)
+    ts.note_row_consumer(bias_free_fp8)
     ts.note_row_consumer(bf16)
     ts.begin(2, 8)
     assert ts.effective_reduce_scatter_mode == "copy_engine" and warnings == []
     assert validated == [fp8]
-    # Only the FP8 block-scale row consumer's N sizes the pool; the bf16 one hands over its
-    # K_local alone (it can never engage, so its N must not inflate the symmetric slot).
+    # Only the biased FP8 row consumer's output width sizes the pool.
     state = rs_mod.registry["simulated"]
     assert state.ks == {256} and state.ns == {128}
     ts.begin(2, 8)
     assert validated == [fp8]  # once
     x = torch.zeros(16, 256, dtype=torch.bfloat16)
-    assert ts.uses_ce_reduce_scatter(fp8, x) and not ts.uses_ce_reduce_scatter(bf16, x)
+    assert ts.uses_ce_reduce_scatter(fp8, x)
+    assert not ts.uses_ce_reduce_scatter(bias_free_fp8, x)
+    assert not ts.uses_ce_reduce_scatter(bf16, x)
     ts.close()
     assert rs_mod.registry == {}
 
