@@ -16,7 +16,7 @@ import tensorrt_llm.bindings
 from tensorrt_llm._startup_errors import out_of_memory_kind
 from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-from tensorrt_llm._utils import prefer_pinned, wait_event
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
@@ -119,7 +119,6 @@ class LogitsStorage:
     _fallback_warning_message: str = (
         "Not enough GPU memory for complete context logits; storing them "
         "in host memory, so RequestOutput.context_logits is a CPU tensor.")
-    _chunk_copy_event: torch.cuda.Event | None = None
 
     def __init__(
         self,
@@ -153,11 +152,13 @@ class LogitsStorage:
         self.beam_width = -1
         self.vocab_size = -1
 
-        # Chunked mode: device-side fragments and lazy host storage growth.
+        # Chunked mode: device-side fragments and append-only host chunks that
+        # grow geometrically without migrating/copying prior rows on the executor thread.
         if use_chunked_generation_logits:
             self._device_fragments: List[torch.Tensor] = []
             self._current_position = 0
-            self._chunk_copy_event = None
+            self._host_chunks: list[tuple[int, torch.Tensor]] = []
+            self._total_host_capacity = 0
 
     def _allocate_host_storage(
         self,
@@ -250,37 +251,37 @@ class LogitsStorage:
         self.vocab_size = vocab_size
 
     def _init_chunked_storage(self, logits: torch.Tensor) -> None:
-        # With chunked mode, store transferred chunks on host memory and grow
-        # capacity on demand so requests finishing early do not pin max_new_tokens.
+        # With chunked mode, store transferred chunks in append-only host buffers
+        # that grow geometrically on demand without migrating prior rows.
         _, beam_width, vocab_size = logits.shape
         initial_capacity = min(self.seq_length,
                                max(self.chunk_size, logits.size(0)))
         shape = (initial_capacity, beam_width, vocab_size)
-        self._storage = self._allocate_host_storage(shape,
-                                                    logits.dtype,
-                                                    pin_memory=prefer_pinned())
+        first_chunk = self._allocate_host_storage(shape,
+                                                  logits.dtype,
+                                                  pin_memory=prefer_pinned())
+        self._storage = first_chunk
+        self._host_chunks = [(0, first_chunk)]
+        self._total_host_capacity = initial_capacity
         self.beam_width = beam_width
         self.vocab_size = vocab_size
 
     def _ensure_chunked_capacity(self, required_pos: int,
                                  dtype: torch.dtype) -> None:
         assert self._storage is not None, "Storage should be initialized"
-        current_cap = self._storage.size(0)
-        if required_pos <= current_cap:
+        if required_pos <= self._total_host_capacity:
             return
-        new_cap = min(self.seq_length, max(required_pos, current_cap * 2))
-        new_storage = self._allocate_host_storage(
-            (new_cap, self.beam_width, self.vocab_size),
+        remaining = self.seq_length - self._total_host_capacity
+        needed = required_pos - self._total_host_capacity
+        # Each new chunk matches the combined capacity of all earlier chunks
+        # (capped at remaining seq_length), avoiding any copy of prior rows.
+        chunk_cap = min(remaining, max(needed, self._total_host_capacity))
+        new_chunk = self._allocate_host_storage(
+            (chunk_cap, self.beam_width, self.vocab_size),
             dtype,
-            pin_memory=self._storage.is_pinned())
-        if self._current_position > 0:
-            # Wait only for pending D2H writes into the old host buffer before
-            # copying it into the grown buffer.
-            if self._chunk_copy_event is not None:
-                wait_event(self._chunk_copy_event)
-            new_storage[:self._current_position].copy_(
-                self._storage[:self._current_position])
-        self._storage = new_storage
+            pin_memory=self._host_chunks[-1][1].is_pinned())
+        self._host_chunks.append((self._total_host_capacity, new_chunk))
+        self._total_host_capacity += chunk_cap
 
     def append(self, logits: torch.Tensor, *, reusable: bool = False):
         if logits.ndim == 2:
@@ -335,7 +336,22 @@ class LogitsStorage:
             last = -2 if exclude_last else -1
             start = 0 if all_logits else self._logits_indices[last][0]
             end = self._logits_indices[last][1]
-            return self._storage[start:end]
+            host_chunks = getattr(self, "_host_chunks", None)
+            if host_chunks is None or len(host_chunks) == 1:
+                return self._storage[start:end]
+            slices: list[torch.Tensor] = []
+            for base, chunk in host_chunks:
+                chunk_end = base + chunk.size(0)
+                if chunk_end <= start:
+                    continue
+                if base >= end:
+                    break
+                lo = max(start, base) - base
+                hi = min(end, chunk_end) - base
+                slices.append(chunk[lo:hi])
+            if len(slices) == 1:
+                return slices[0]
+            return torch.cat(slices, dim=0)
         except IndexError:
             return None
 
@@ -358,15 +374,25 @@ class LogitsStorage:
         # Merge fragments on device first
         merged_logits = torch.cat(self._device_fragments, dim=0)
 
-        # Copy to host (device-to-host transfer)
+        # Copy to host (device-to-host transfer) across append-only host chunks
+        # without synchronizing or migrating earlier chunks on the executor thread.
         end_pos = self._current_position + merged_logits.size(0)
         self._ensure_chunked_capacity(end_pos, merged_logits.dtype)
-        self._storage[self._current_position:end_pos].copy_(merged_logits,
-                                                            non_blocking=True)
-        if merged_logits.is_cuda:
-            if self._chunk_copy_event is None:
-                self._chunk_copy_event = torch.cuda.Event()
-            self._chunk_copy_event.record()
+        pos = self._current_position
+        src_offset = 0
+        for base, chunk in self._host_chunks:
+            chunk_end = base + chunk.size(0)
+            if chunk_end <= pos:
+                continue
+            if base >= end_pos:
+                break
+            lo = pos - base
+            take = min(end_pos, chunk_end) - pos
+            chunk[lo:lo + take].copy_(merged_logits[src_offset:src_offset +
+                                                    take],
+                                      non_blocking=True)
+            pos += take
+            src_offset += take
 
         # Update position and clear fragments
         self._logits_indices.append((self._current_position, end_pos))
@@ -575,13 +601,13 @@ class PyResult:
             )
         if self._generation_logits is not None:
             result._generation_logits = copy(self._generation_logits)
-            # CUDA events cannot be pickled when queued responses cross IPC.
-            result._generation_logits._chunk_copy_event = None
             result._generation_logits._logits_indices = (
                 self._generation_logits._logits_indices[-2:] if self._streaming
                 else self._generation_logits._logits_indices.copy())
             if self._generation_logits.use_chunked_generation_logits:
                 result._generation_logits._device_fragments = self._generation_logits._device_fragments.copy(
+                )
+                result._generation_logits._host_chunks = self._generation_logits._host_chunks.copy(
                 )
         if self._additional_context_outputs is not None:
             result._additional_context_output_lengths = {
@@ -779,6 +805,13 @@ class PyResult:
                                  generation_logits: torch.Tensor,
                                  *,
                                  record_diff: bool = True) -> None:
+        """Append generation logits to storage.
+
+        Args:
+            generation_logits: Logits tensor for the generated token(s).
+            record_diff: Also append the rows to ``self.diff`` for PP relay;
+                pass ``False`` for rows that every PP rank stores locally.
+        """
         if self._generation_logits:
             self._generation_logits.append(generation_logits)
             if record_diff:

@@ -287,9 +287,15 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
                          return_generation_logits=True,
                          use_chunked_generation_logits=True,
                          chunk_size=1)
-    first_row = torch.full((1, 1, 4), 10.0)
+    first_rows = [
+        torch.full((1, 1, 4), 10.0),
+        torch.full((1, 1, 4), 20.0),
+        torch.full((1, 1, 4), 30.0),
+    ]
+    # Multiple context sequences (n > 1 / best_of > 1): each beam-1 generation
+    # sequence prepends only entry 0 so total stored rows stay within max_tokens.
     disagg_params = SimpleNamespace(first_gen_log_probs=None,
-                                    first_gen_logits=[first_row])
+                                    first_gen_logits=first_rows)
     exe = object.__new__(PyExecutor)
     exe.device_id = 0
     for res in (rank0, last_rank):
@@ -479,14 +485,15 @@ def test_chunked_storage_grows_lazily_and_falls_back_from_pinned(
             assert not storage._storage.is_pinned()
     storage.finalize_chunked_transfer()
 
-    # Capacity grew 3 -> 6 -> 12 without ever allocating the full 20 slots,
-    # and after the initial pinned failure subsequent grows stayed pageable.
+    # Append-only host chunks grew 3 -> +3 -> +6 (total 12 < 20) without migrating
+    # prior rows, and after the initial pinned failure subsequent chunks stayed pageable.
     assert alloc_shapes == [
         ((3, 2, 4), True),
         ((3, 2, 4), False),
+        ((3, 2, 4), False),
         ((6, 2, 4), False),
-        ((12, 2, 4), False),
     ]
+    assert storage._total_host_capacity == 12
     stored = storage.get(all_logits=True, exclude_last=False)
     assert stored is not None
     torch.testing.assert_close(stored, torch.cat(chunks, dim=0))
@@ -674,19 +681,8 @@ def test_handle_logits_cuda_oom_falls_back_to_cpu_and_syncs_copy(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
-def test_chunked_cuda_storage_growth_preserves_earlier_chunks(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Lazy capacity doubling on real CUDA D2H transfers waits on the chunk copy event."""
-    import tensorrt_llm._torch.pyexecutor.llm_request as llm_request_mod
-
-    waits: list[torch.cuda.Event] = []
-    orig_wait = llm_request_mod.wait_event
-
-    def _track_wait(event: torch.cuda.Event) -> None:
-        waits.append(event)
-        orig_wait(event)
-
-    monkeypatch.setattr(llm_request_mod, "wait_event", _track_wait)
+def test_chunked_cuda_storage_growth_preserves_earlier_chunks() -> None:
+    """Append-only host chunks grow geometrically on CUDA D2H transfers with zero migration copies."""
     storage = LogitsStorage(seq_length=32,
                             use_device_memory=True,
                             use_chunked_generation_logits=True,
@@ -695,20 +691,21 @@ def test_chunked_cuda_storage_growth_preserves_earlier_chunks(
         torch.randn(1, 2, 128, dtype=torch.float32, device="cuda")
         for _ in range(11)
     ]
+    first_chunk_ptr = None
     for idx, chunk in enumerate(expected_chunks):
         storage.append(chunk)
         if idx == 0:
             assert storage._storage is not None
             assert storage._storage.shape == (3, 2, 128)
+            first_chunk_ptr = storage._storage.data_ptr()
     storage.finalize_chunked_transfer()
     torch.cuda.current_stream().synchronize()
     stored = storage.get(all_logits=True, exclude_last=False)
     assert stored is not None
-    assert storage._storage is not None and storage._storage.shape == (12, 2,
-                                                                       128)
-    # 3 -> 6 -> 12 triggered two capacity doublings, each waiting on the chunk copy event.
-    assert len(waits) == 2
-    assert storage._chunk_copy_event is not None
+    assert storage._total_host_capacity == 12
+    assert [c.shape[0] for _, c in storage._host_chunks] == [3, 3, 6]
+    # Earlier chunk storage is never migrated or replaced on growth.
+    assert storage._host_chunks[0][1].data_ptr() == first_chunk_ptr
     torch.testing.assert_close(stored, torch.cat(expected_chunks, dim=0).cpu())
 
 

@@ -6341,6 +6341,7 @@ class PyExecutor:
                                         value, torch.Tensor) else value
                                     for name, value in batch_outputs.items()
                                 }
+                                # The popped clones are freed while sample_stream still copies from them.
                                 _record_stream(batch_outputs_copy,
                                                self.sample_stream)
                                 self.sample_stream.wait_stream(
@@ -14972,7 +14973,8 @@ class PyExecutor:
                     req.py_request_id, beam_width)
             else:
                 device = logits_device or torch.device('cuda', self.device_id)
-                for logits_tensor in disagg_params.first_gen_logits:
+                # The list holds one row per context sequence or beam; a beam-1 sequence needs one.
+                for logits_tensor in disagg_params.first_gen_logits[:1]:
                     # Every PP rank prepends the broadcast first_gen_logits locally,
                     # so keep it out of PyResult.diff to avoid duplicating it on rank 0.
                     req.py_result.append_generation_logits(
