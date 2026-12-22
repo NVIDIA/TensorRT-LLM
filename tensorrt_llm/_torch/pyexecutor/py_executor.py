@@ -15469,8 +15469,8 @@ class PyExecutor:
                                beam_width,
                                num_context_logits_prefix_sum,
                                context_logits_handled=context_logits_handled,
-                               full_context_logits=batch_outputs.get(
-                                   FULL_CONTEXT_LOGITS_KEY))
+                               full_context_logits=batch_outputs.pop(
+                                   FULL_CONTEXT_LOGITS_KEY, None))
 
                 HandleAdditionalOutputs()(scheduled_batch.context_requests,
                                           scheduled_batch.generation_requests,

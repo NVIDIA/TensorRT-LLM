@@ -113,6 +113,13 @@ class PerfTimingInfo:
 
 
 class LogitsStorage:
+    _cpu_fallback: bool = False
+    _fallback_warning_key: str = "context_logits_host_fallback"
+    _fallback_warning_message: str = (
+        "Not enough GPU memory for complete context logits; storing them "
+        "in host memory, so RequestOutput.context_logits is a CPU tensor.")
+    _host_pin_memory: bool | None = None
+    _has_pending_device_copy: bool = False
 
     def __init__(
         self,
@@ -121,7 +128,12 @@ class LogitsStorage:
         use_device_memory=True,
         extra_token_for_overlap_scheduler=False,
         use_chunked_generation_logits=False,
-        chunk_size=8
+        chunk_size=8,
+        cpu_fallback: bool = False,
+        fallback_warning_key: str = "context_logits_host_fallback",
+        fallback_warning_message: str = (
+            "Not enough GPU memory for complete context logits; storing them "
+            "in host memory, so RequestOutput.context_logits is a CPU tensor."),
     ):  # logic adpted from HandleGenerationLogits.cpp to use chunked transfer
         if extra_token_for_overlap_scheduler:
             # Exclude last logits is used when overlap scheduler is used, that generates one extra token,
@@ -131,6 +143,9 @@ class LogitsStorage:
         self.use_device_memory = use_device_memory
         self.use_chunked_generation_logits = use_chunked_generation_logits
         self.chunk_size = chunk_size
+        self._cpu_fallback = cpu_fallback
+        self._fallback_warning_key = fallback_warning_key
+        self._fallback_warning_message = fallback_warning_message
         self._logits_indices: list[tuple[int, int]] = []
 
         # Lazily initialized by _init() upon first append()
@@ -138,10 +153,73 @@ class LogitsStorage:
         self.beam_width = -1
         self.vocab_size = -1
 
-        # Chunked mode: device-side fragments
+        # Chunked mode: device-side fragments and lazy host storage growth.
         if use_chunked_generation_logits:
             self._device_fragments: List[torch.Tensor] = []
             self._current_position = 0
+            self._host_pin_memory = None
+            self._has_pending_device_copy = False
+
+    def _allocate_host_storage(
+        self,
+        shape: tuple[int, int, int],
+        dtype: torch.dtype,
+        *,
+        pin_memory: bool,
+    ) -> torch.Tensor:
+        if not pin_memory or not prefer_pinned():
+            return torch.empty(shape,
+                               dtype=dtype,
+                               device="cpu",
+                               requires_grad=False)
+        try:
+            return torch.empty(shape,
+                               dtype=dtype,
+                               device="cpu",
+                               pin_memory=prefer_pinned(),
+                               requires_grad=False)
+        except (torch.OutOfMemoryError, RuntimeError) as exc:
+            if not isinstance(exc, torch.OutOfMemoryError):
+                msg = str(exc).lower()
+                if "out of memory" not in msg and "memoryallocation" not in msg:
+                    raise
+            logger.warning_once(
+                "Not enough pinned host memory for logits storage; falling back "
+                "to pageable host memory.",
+                key="logits_host_pin_fallback")
+            return torch.empty(shape,
+                               dtype=dtype,
+                               device="cpu",
+                               requires_grad=False)
+
+    def _allocate_storage(
+        self,
+        shape: tuple[int, int, int],
+        dtype: torch.dtype,
+        device: torch.device | str,
+        *,
+        cpu_fallback: bool,
+        pin_host_memory: bool,
+    ) -> torch.Tensor:
+        target_device = torch.device(device)
+        if self.use_device_memory and target_device.type != "cpu":
+            try:
+                return torch.empty(shape,
+                                   dtype=dtype,
+                                   device=target_device,
+                                   requires_grad=False)
+            except torch.OutOfMemoryError:
+                if not cpu_fallback:
+                    raise
+                logger.warning_once(self._fallback_warning_message,
+                                    key=self._fallback_warning_key)
+                # Large complete outputs need not consume pinned host memory.
+                return self._allocate_host_storage(shape,
+                                                   dtype,
+                                                   pin_memory=False)
+        return self._allocate_host_storage(shape,
+                                           dtype,
+                                           pin_memory=pin_host_memory)
 
     def prepare(self,
                 vocab_size: int,
@@ -153,51 +231,69 @@ class LogitsStorage:
         if self._storage is not None:
             return
         shape = (self.seq_length, 1, vocab_size)
-        if self.use_device_memory:
-            try:
-                storage = torch.empty(shape, dtype=dtype, device=device)
-            except torch.OutOfMemoryError:
-                if not cpu_fallback:
-                    raise
-                logger.warning_once(
-                    "Not enough GPU memory for complete context logits; storing them "
-                    "in host memory, so RequestOutput.context_logits is a CPU tensor.",
-                    key="context_logits_host_fallback")
-                # Large complete outputs need not consume pinned host memory.
-                storage = torch.empty(shape, dtype=dtype, device="cpu")
-        else:
-            storage = torch.empty(shape, dtype=dtype, device="cpu")
-        self._storage = storage
+        self._storage = self._allocate_storage(shape,
+                                               dtype,
+                                               device,
+                                               cpu_fallback=cpu_fallback
+                                               or self._cpu_fallback,
+                                               pin_host_memory=False)
         self.beam_width = 1
         self.vocab_size = vocab_size
 
     def _init(self, logits: torch.Tensor):
-        _, self.beam_width, self.vocab_size = logits.shape
-
-        if self.use_device_memory:
-            self._storage = torch.empty(
-                (self.seq_length, self.beam_width, self.vocab_size),
-                dtype=logits.dtype,
-                device='cuda',
-                requires_grad=False)
-        else:
-            self._storage = torch.empty(
-                (self.seq_length, self.beam_width, self.vocab_size),
-                dtype=logits.dtype,
-                device='cpu',
-                pin_memory=prefer_pinned(),
-                requires_grad=False)
+        _, beam_width, vocab_size = logits.shape
+        shape = (self.seq_length, beam_width, vocab_size)
+        device = logits.device if logits.device.type == "cuda" else "cuda"
+        self._storage = self._allocate_storage(shape,
+                                               logits.dtype,
+                                               device,
+                                               cpu_fallback=self._cpu_fallback,
+                                               pin_host_memory=prefer_pinned())
+        self.beam_width = beam_width
+        self.vocab_size = vocab_size
 
     def _init_chunked_storage(self, logits: torch.Tensor):
-        # with chunked mode, we only use cpu memory
-        _, self.beam_width, self.vocab_size = logits.shape
+        # With chunked mode, store transferred chunks on host memory and grow
+        # capacity on demand so requests finishing early do not pin max_new_tokens.
+        _, beam_width, vocab_size = logits.shape
+        initial_capacity = min(self.seq_length,
+                               max(self.chunk_size, logits.size(0)))
+        shape = (initial_capacity, beam_width, vocab_size)
+        storage = self._allocate_host_storage(shape,
+                                              logits.dtype,
+                                              pin_memory=prefer_pinned())
+        self._storage = storage
+        self._host_pin_memory = storage.is_pinned()
+        self.beam_width = beam_width
+        self.vocab_size = vocab_size
 
-        self._storage = torch.empty(
-            (self.seq_length, self.beam_width, self.vocab_size),
-            dtype=logits.dtype,
-            device='cpu',
-            pin_memory=prefer_pinned(),
-            requires_grad=False)
+    def _ensure_chunked_capacity(self, required_pos: int,
+                                 dtype: torch.dtype) -> None:
+        if required_pos > self.seq_length:
+            raise ValueError(
+                f"LogitsStorage overflow. This storage can only hold {self.seq_length} logits "
+                f"({self._current_position} already filled) but trying to append "
+                f"{required_pos - self._current_position} more logits")
+        assert self._storage is not None, "Storage should be initialized"
+        current_cap = self._storage.size(0)
+        if required_pos <= current_cap:
+            return
+        new_cap = min(self.seq_length, max(required_pos, current_cap * 2))
+        pin_memory = bool(self._host_pin_memory)
+        new_storage = self._allocate_host_storage(
+            (new_cap, self.beam_width, self.vocab_size),
+            dtype,
+            pin_memory=pin_memory)
+        self._host_pin_memory = new_storage.is_pinned()
+        if self._current_position > 0:
+            # Synchronize any pending non-blocking D2H writes into old storage
+            # before copying it into the grown buffer.
+            if self._has_pending_device_copy and torch.cuda.is_initialized():
+                torch.cuda.current_stream().synchronize()
+                self._has_pending_device_copy = False
+            new_storage[:self._current_position].copy_(
+                self._storage[:self._current_position])
+        self._storage = new_storage
 
     def append(self, logits: torch.Tensor, *, reusable: bool = False):
         if logits.ndim == 2:
@@ -207,6 +303,14 @@ class LogitsStorage:
         if self.use_chunked_generation_logits:
             if self.beam_width == -1:
                 self._init_chunked_storage(logits)
+            assert logits.size(1) == self.beam_width, "Beam width mismatch"
+            filled = self._current_position + sum(
+                frag.size(0) for frag in self._device_fragments)
+            if filled + logits.size(0) > self.seq_length:
+                raise ValueError(
+                    f"LogitsStorage overflow. This storage can only hold {self.seq_length} logits "
+                    f"({filled} already filled) but trying to append {logits.size(0)} more logits"
+                )
             self._add_fragment(logits)
         else:
             if self.beam_width == -1:
@@ -269,9 +373,12 @@ class LogitsStorage:
         merged_logits = torch.cat(self._device_fragments, dim=0)
 
         # Copy to host (device-to-host transfer)
-        end_pos = self._current_position + len(self._device_fragments)
+        end_pos = self._current_position + merged_logits.size(0)
+        self._ensure_chunked_capacity(end_pos, merged_logits.dtype)
         self._storage[self._current_position:end_pos].copy_(merged_logits,
                                                             non_blocking=True)
+        if merged_logits.is_cuda:
+            self._has_pending_device_copy = True
 
         # Update position and clear fragments
         self._logits_indices.append((self._current_position, end_pos))
@@ -393,7 +500,8 @@ class PyResult:
             seq_length=prompt_len,
             use_device_memory=use_device_memory,
             extra_token_for_overlap_scheduler=False,
-            use_chunked_generation_logits=False
+            use_chunked_generation_logits=False,
+            cpu_fallback=True,
         ) if return_context_logits else None
         self._context_logits_copy_event: torch.cuda.Event | None = None
         self._generation_logits = LogitsStorage(
@@ -401,7 +509,14 @@ class PyResult:
             use_device_memory=use_device_memory,
             extra_token_for_overlap_scheduler=exclude_last_generation_logits,
             use_chunked_generation_logits=use_chunked_generation_logits,
-            chunk_size=self._chunk_size) if return_generation_logits else None
+            chunk_size=self._chunk_size,
+            cpu_fallback=True,
+            fallback_warning_key="generation_logits_host_fallback",
+            fallback_warning_message=
+            ("Not enough GPU memory for generation logits; storing them "
+             "in host memory, so RequestOutput.generation_logits is a CPU tensor."
+             ),
+        ) if return_generation_logits else None
         self._log_probs = LogProbStorage() if return_log_probs else None
         self._first_gen_log_probs: Optional[TokenLogprobs] = None
         self._mm_embeddings: Optional[List[Dict[str, Any]]] = None
@@ -645,15 +760,15 @@ class PyResult:
         """
         if self._context_logits:
             self._context_logits.append(context_logits, reusable=reusable)
+            stored = self._context_logits.get(all_logits=False,
+                                              exclude_last=False)
+            assert stored is not None
+            if not reusable and context_logits.is_cuda and not stored.is_cuda:
+                # Later chunks on the same stream finish after earlier copies.
+                self._context_logits_copy_event = host_completion_event(
+                    "result")
+                self._context_logits_copy_event.record()
             if reusable or retain_owned:
-                stored = self._context_logits.get(all_logits=False,
-                                                  exclude_last=False)
-                assert stored is not None
-                if not reusable and context_logits.is_cuda and not stored.is_cuda:
-                    # Later chunks on the same stream finish after earlier copies.
-                    self._context_logits_copy_event = host_completion_event(
-                        "result")
-                    self._context_logits_copy_event.record()
                 context_logits = stored[:, 0]
             self.diff.context_logits_list.append(context_logits)
 

@@ -7,9 +7,14 @@ This module tests the chunked logits storage system that provides memory-efficie
 logits handling through device-side fragments and batched host transfers.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor.context_logits_plan import (
+    FULL_CONTEXT_LOGITS_KEY, ContextLogitsPlan)
+from tensorrt_llm._torch.pyexecutor.handle_logits import HandleLogits
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
                                                         LogitsStorage, PyResult)
 from tensorrt_llm.bindings import SamplingConfig
@@ -220,6 +225,372 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer):
     if consumer != "drop":
         torch.testing.assert_close(actual, expected)
         assert actual.data_ptr() == owned.data_ptr()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("path", [
+    "direct_context", "handle_logits_full", "handle_logits_direct",
+    "store_full_logits", "generation_non_chunked"
+])
+def test_logits_storage_init_oom_falls_back_to_cpu(monkeypatch,
+                                                   path: str) -> None:
+    """Bypassing ContextLogitsPlan.prepare still falls back to host RAM on CUDA OOM."""
+    original_empty = torch.empty
+    cuda_attempts: list[tuple[int, ...]] = []
+    pinned_requests: list[bool] = []
+
+    def fail_cuda_storage(shape, *args, **kwargs):
+        device = torch.device(kwargs.get("device", "cpu"))
+        if device.type == "cuda":
+            cuda_attempts.append(tuple(shape))
+            raise torch.OutOfMemoryError("injected CUDA OOM in _init")
+        pinned_requests.append(bool(kwargs.get("pin_memory", False)))
+        return original_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_cuda_storage)
+
+    if path == "generation_non_chunked":
+        expected = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+        result = PyResult(prompt_len=3,
+                          max_new_tokens=4,
+                          use_device_memory=True,
+                          return_generation_logits=True,
+                          use_chunked_generation_logits=False)
+        result.append_generation_logits(expected[:1])
+        result.append_generation_logits(expected[1:])
+        assert cuda_attempts == [(4, 2, 3)]
+        assert pinned_requests == [False]
+        actual = result.generation_logits
+        assert actual is not None and actual.device.type == "cpu"
+        torch.testing.assert_close(actual, expected.transpose(0, 1))
+        return
+
+    expected = torch.arange(15, dtype=torch.float32).reshape(5, 3)
+    result = PyResult(prompt_len=5,
+                      max_new_tokens=2,
+                      use_device_memory=True,
+                      return_context_logits=True)
+    request = SimpleNamespace(
+        request_id=7,
+        prepopulated_prompt_len=0,
+        context_chunk_size=5,
+        context_current_position=0,
+        py_prompt_len=5,
+        py_return_context_logits=True,
+        py_context_logits_explicit=True,
+        py_prompt_logprobs=None,
+        py_return_generation_logits=False,
+        py_use_chunked_generation_logits=False,
+        is_last_context_chunk=True,
+        py_result=result,
+    )
+
+    if path == "direct_context":
+        result.append_context_logits(expected[:2])
+        result.append_context_logits(expected[2:])
+    elif path == "handle_logits_full":
+        HandleLogits()([request], [],
+                       expected[-1:],
+                       1, [0, 1],
+                       context_logits_handled=True,
+                       full_context_logits=expected)
+    elif path == "handle_logits_direct":
+        HandleLogits()([request], [],
+                       expected,
+                       1, [0, 5],
+                       context_logits_handled=False)
+    else:
+        plan = ContextLogitsPlan(SimpleNamespace(context_requests=[request]),
+                                 project_in_forward=False)
+        sampling = plan.store_full_logits(expected)
+        torch.testing.assert_close(sampling, expected[-1:])
+
+    assert cuda_attempts == [(5, 1, 3)]
+    assert pinned_requests == [False]
+    actual = result.context_logits
+    assert actual is not None and actual.device.type == "cpu"
+    assert not actual.is_pinned()
+    torch.testing.assert_close(actual, expected)
+    assert result.context_logits_on_cpu is True
+    diff = result.get_diff()
+    assert diff.context_logits_on_cpu is True
+    if path in ("handle_logits_full", "handle_logits_direct",
+                "store_full_logits"):
+        (diff_logits, ) = diff.context_logits_list
+        assert diff_logits.data_ptr() == actual.data_ptr()
+
+
+@pytest.mark.cpu_only
+def test_logits_storage_init_re_raises_oom_without_cpu_fallback(
+        monkeypatch) -> None:
+    """Direct LogitsStorage without cpu_fallback keeps raising CUDA OOM."""
+    original_empty = torch.empty
+
+    def fail_cuda(shape, *args, **kwargs):
+        if torch.device(kwargs.get("device", "cpu")).type == "cuda":
+            raise torch.OutOfMemoryError("injected CUDA OOM")
+        return original_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_cuda)
+    storage = LogitsStorage(seq_length=4,
+                            use_device_memory=True,
+                            use_chunked_generation_logits=False)
+    with pytest.raises(torch.OutOfMemoryError):
+        storage.append(torch.ones(2, 1, 3))
+    # Failed _init must not leave partial metadata behind.
+    assert storage._storage is None
+    assert storage.beam_width == -1
+    assert storage.vocab_size == -1
+
+
+@pytest.mark.cpu_only
+def test_chunked_storage_grows_lazily_and_falls_back_from_pinned(
+        monkeypatch) -> None:
+    """Chunked host storage starts at chunk_size, doubles on demand, and degrades from pinned."""
+    import tensorrt_llm._torch.pyexecutor.llm_request as llm_request_mod
+
+    monkeypatch.setattr(llm_request_mod, "prefer_pinned", lambda: True)
+    original_empty = torch.empty
+    alloc_shapes: list[tuple[tuple[int, ...], bool]] = []
+
+    def fail_pinned_empty(shape, *args, **kwargs):
+        pin = bool(kwargs.get("pin_memory", False))
+        alloc_shapes.append((tuple(shape), pin))
+        if pin:
+            raise RuntimeError("CUDA error: out of memory (cuMemHostAlloc)")
+        return original_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_pinned_empty)
+    storage = LogitsStorage(seq_length=20,
+                            use_device_memory=True,
+                            use_chunked_generation_logits=True,
+                            chunk_size=3)
+    chunks = [
+        torch.full((1, 2, 4), float(i), dtype=torch.float32) for i in range(10)
+    ]
+    for i, chunk in enumerate(chunks):
+        storage.append(chunk)
+        if i == 0:
+            # First allocation covers only chunk_size=3, not seq_length=20.
+            assert storage._storage is not None
+            assert storage._storage.shape == (3, 2, 4)
+            assert not storage._storage.is_pinned()
+    storage.finalize_chunked_transfer()
+
+    # Capacity grew 3 -> 6 -> 12 without ever allocating the full 20 slots,
+    # and after the initial pinned failure subsequent grows stayed pageable.
+    assert alloc_shapes == [
+        ((3, 2, 4), True),
+        ((3, 2, 4), False),
+        ((6, 2, 4), False),
+        ((12, 2, 4), False),
+    ]
+    stored = storage.get(all_logits=True, exclude_last=False)
+    assert stored is not None
+    torch.testing.assert_close(stored, torch.cat(chunks, dim=0))
+
+
+@pytest.mark.cpu_only
+def test_chunked_storage_re_raises_non_oom_pin_memory_error(
+        monkeypatch) -> None:
+    """Non-OOM CUDA runtime errors during pinned allocation must not be swallowed."""
+    import tensorrt_llm._torch.pyexecutor.llm_request as llm_request_mod
+
+    monkeypatch.setattr(llm_request_mod, "prefer_pinned", lambda: True)
+
+    def fail_illegal_access(shape, *args, **kwargs):
+        if kwargs.get("pin_memory", False):
+            raise RuntimeError(
+                "CUDA error: an illegal memory access was encountered")
+        raise AssertionError("should not fall back for non-OOM RuntimeError")
+
+    monkeypatch.setattr(torch, "empty", fail_illegal_access)
+    storage = LogitsStorage(seq_length=8,
+                            use_device_memory=True,
+                            use_chunked_generation_logits=True,
+                            chunk_size=2)
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        storage.append(torch.ones(1, 1, 4))
+    assert storage._storage is None
+    assert storage.beam_width == -1
+
+
+@pytest.mark.cpu_only
+def test_chunked_storage_overflow_raises_value_error() -> None:
+    storage = LogitsStorage(seq_length=3,
+                            use_device_memory=True,
+                            use_chunked_generation_logits=True,
+                            chunk_size=2)
+    for i in range(3):
+        storage.append(torch.full((1, 1, 4), float(i)))
+    assert len(storage._device_fragments) == 1
+    with pytest.raises(ValueError, match="LogitsStorage overflow"):
+        storage.append(torch.full((1, 1, 4), 3.0))
+    # Failed append must not corrupt pending fragments or earlier tokens.
+    assert len(storage._device_fragments) == 1
+    storage.finalize_chunked_transfer()
+    stored = storage.get(all_logits=True, exclude_last=False)
+    assert stored is not None and stored.shape == (3, 1, 4)
+
+
+@pytest.mark.cpu_only
+def test_pooling_completion_retains_owned_context_logits(monkeypatch) -> None:
+    from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import \
+        PoolingCompletion
+
+    original_empty = torch.empty
+
+    def fail_cuda(shape, *args, **kwargs):
+        if torch.device(kwargs.get("device", "cpu")).type == "cuda":
+            raise torch.OutOfMemoryError("injected CUDA OOM")
+        return original_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_cuda)
+    result = PyResult(prompt_len=1,
+                      max_new_tokens=1,
+                      use_device_memory=True,
+                      return_context_logits=True)
+    req = SimpleNamespace(py_return_context_logits=True, py_result=result)
+    batch_logits = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    PoolingCompletion().store([req], {"logits": batch_logits})
+    stored = result.context_logits
+    assert stored is not None and stored.device.type == "cpu"
+    torch.testing.assert_close(stored, batch_logits[:1])
+    (diff_logits, ) = result.get_diff().context_logits_list
+    assert diff_logits.data_ptr() == stored.data_ptr()
+    assert diff_logits.data_ptr() != batch_logits.data_ptr()
+
+
+@pytest.mark.cpu_only
+def test_sample_async_pops_full_context_logits_before_sampling() -> None:
+    """PyExecutor._sample_async drops FULL_CONTEXT_LOGITS_KEY once HandleLogits consumes it."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    executor = object.__new__(PyExecutor)
+    executor._maybe_record_hang_diagnostic_phase = lambda *args, **kwargs: None
+    seen_keys: list[set[str]] = []
+
+    def fake_sample_async(scheduled_batch, batch_outputs, prefix_sum):
+        seen_keys.append(set(batch_outputs.keys()))
+        return SimpleNamespace(sampled=True)
+
+    executor.sampler = SimpleNamespace(
+        beam_width=lambda _reqs: 1,
+        sample_async=fake_sample_async,
+    )
+    result = PyResult(prompt_len=2,
+                      max_new_tokens=1,
+                      use_device_memory=False,
+                      return_context_logits=True)
+    req = SimpleNamespace(
+        request_id=1,
+        prepopulated_prompt_len=0,
+        context_chunk_size=2,
+        context_current_position=0,
+        py_prompt_len=2,
+        py_return_context_logits=True,
+        py_context_logits_explicit=True,
+        py_prompt_logprobs=None,
+        py_return_generation_logits=False,
+        py_use_chunked_generation_logits=False,
+        py_additional_outputs=None,
+        is_last_context_chunk=True,
+        py_result=result,
+    )
+    scheduled_batch = SimpleNamespace(
+        context_requests=[req],
+        generation_requests=[],
+        all_requests=lambda: [req],
+    )
+    full_logits = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    batch_outputs = {
+        "logits": full_logits[-1:],
+        "context_logits_handled": True,
+        FULL_CONTEXT_LOGITS_KEY: full_logits,
+    }
+    sample_state = PyExecutor._sample_async(executor, scheduled_batch,
+                                            batch_outputs)
+    assert sample_state is not None
+    assert FULL_CONTEXT_LOGITS_KEY not in batch_outputs
+    assert seen_keys == [{"logits", "context_logits_handled"}]
+    torch.testing.assert_close(result.context_logits, full_logits)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_handle_logits_cuda_oom_falls_back_to_cpu_and_syncs_copy(
+        monkeypatch) -> None:
+    """Real CUDA HandleLogits path falls back to CPU on OOM and syncs D2H copy."""
+    original_empty = torch.empty
+
+    def fail_context_storage(shape, *args, **kwargs):
+        if (tuple(shape) == (8, 1, 64)
+                and torch.device(kwargs.get("device", "cpu")).type == "cuda"):
+            raise torch.OutOfMemoryError("injected CUDA OOM")
+        return original_empty(shape, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_context_storage)
+    full_logits = torch.randn(8, 64, dtype=torch.float32, device="cuda")
+    expected = full_logits.cpu().clone()
+    result = PyResult(prompt_len=8,
+                      max_new_tokens=2,
+                      use_device_memory=True,
+                      return_context_logits=True)
+    req = SimpleNamespace(
+        request_id=11,
+        prepopulated_prompt_len=0,
+        context_chunk_size=8,
+        context_current_position=0,
+        py_prompt_len=8,
+        py_return_context_logits=True,
+        py_context_logits_explicit=True,
+        py_prompt_logprobs=None,
+        py_return_generation_logits=False,
+        py_use_chunked_generation_logits=False,
+        is_last_context_chunk=True,
+        py_result=result,
+    )
+    HandleLogits()([req], [],
+                   full_logits[-1:],
+                   1, [0, 1],
+                   context_logits_handled=True,
+                   full_context_logits=full_logits)
+    assert result._context_logits_copy_event is not None
+    # Overwriting or freeing the transient GPU tensor must not corrupt stored logits
+    # once synchronized, and diff retains the owned CPU view rather than GPU memory.
+    (diff_entry, ) = result.diff.context_logits_list
+    assert diff_entry.device.type == "cpu"
+    stored = result.context_logits
+    assert stored is not None and stored.device.type == "cpu"
+    assert not stored.is_pinned()
+    assert result._context_logits_copy_event is None
+    torch.testing.assert_close(stored, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_chunked_cuda_storage_growth_preserves_earlier_chunks() -> None:
+    """Lazy capacity doubling on real CUDA D2H transfers preserves all prior tokens."""
+    storage = LogitsStorage(seq_length=32,
+                            use_device_memory=True,
+                            use_chunked_generation_logits=True,
+                            chunk_size=3)
+    expected_chunks = [
+        torch.randn(1, 2, 128, dtype=torch.float32, device="cuda")
+        for _ in range(11)
+    ]
+    for idx, chunk in enumerate(expected_chunks):
+        storage.append(chunk)
+        if idx == 0:
+            assert storage._storage is not None
+            assert storage._storage.shape == (3, 2, 128)
+    storage.finalize_chunked_transfer()
+    torch.cuda.current_stream().synchronize()
+    stored = storage.get(all_logits=True, exclude_last=False)
+    assert stored is not None
+    assert storage._storage is not None and storage._storage.shape == (12, 2,
+                                                                       128)
+    torch.testing.assert_close(stored, torch.cat(expected_chunks, dim=0).cpu())
 
 
 class TestGetLatestLogitsUnexcluded:
