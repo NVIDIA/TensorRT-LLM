@@ -113,10 +113,10 @@ deadline. A slow non-blocking weight update does not by itself terminate the gro
 Cancellation during this queue wait, before memory-operation dispatch, leaves
 the worker group running. Resuming already-active tags does not drain requests.
 Configuration validation and recovery-status checks have a 300-second deadline.
-Actual sleep and wakeup execution have no fixed completion deadline: request
-draining and reconstruction of large HOST tiers can take longer. Admission stays
-closed until all workers complete. A stalled drain or reconstruction requires
-operator action; elapsed time alone does not terminate a healthy worker group.
+Request draining and reconstruction of large HOST tiers have no fixed completion
+deadline. Admission stays closed until all workers complete. A stalled drain or
+reconstruction requires operator action. Disaggregated KV transport
+re-registration has a separate deadline and can terminate the worker group.
 MPI allows a peer to take longer than 30 seconds to rebuild native V2 KV backing.
 Other wake acknowledgements, including V1, weights-only wake and the final
 MNNVL COMMIT after reconstruction, retain their 30-second deadline. PREPARE,
@@ -322,7 +322,10 @@ A failure after unmapping begins can terminate the worker group. On `resume()`,
 each rank registers the remapped hot pools, including sparse DRAM pools.
 The preserved cold host tier is outside the transfer page table. The default
 transport rebuild budget is `cache_transceiver_config.kv_transfer_timeout_ms`
-(60,000 ms by default). An explicit wake deadline also bounds publication.
+(60,000 ms by default). Set this timeout above the time needed to register the
+restored pools. An explicit wake deadline replaces this budget and also bounds
+publication. If registration overruns its deadline, the worker terminates all
+ranks in the group because native registration cannot be cancelled safely.
 
 Ordinary registration uses the two-frame v6 handshake. After a remap, decode
 requires a versioned refresh acknowledgement from each context rank. It sends
@@ -333,9 +336,11 @@ PACT physical ownership, the FP4 MLA ownership bridge and exported KV fabric
 mappings cannot be parked. Preparation retries cancellation until the five-second
 drain deadline. A matching terminal result, quiescence acknowledgement or fresh
 reply proving that a different instance now owns the original rank endpoint
-retires a writer. Silence leaves the pools mapped. At 4,096 unresolved request
-and rank pairs, new receives pause until evidence frees capacity. If a writer
-permanently loses its endpoint, stop the old writers before restarting decode.
+retires a writer. Silence leaves the pools mapped. Decode tracks up to 4,096
+unresolved request and rank pairs. If another pair exceeds that limit, receives
+continue but KV release stays disabled because retirement can no longer be
+proven. After overflow or permanent loss of a writer endpoint, stop the old
+writers and restart decode before attempting KV release.
 
 Shared progress can reduce split-transfer throughput. On a worker with
 `enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect

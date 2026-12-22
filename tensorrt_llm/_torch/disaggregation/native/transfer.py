@@ -5215,9 +5215,6 @@ class Receiver(ReceiverBase):
 
     def setup_session(self, rx_session: RxSessionBase):
         release_admission = None
-        if self._sleep_tracker is not None and self._sleep_tracker.full:
-            self._sleep_tracker.retry(self)
-            raise ReceiveAdmissionFenced("KV writer retirement backlog is full")
         if getattr(rx_session, "_enforce_physical_ownership", False):
             release_admission = self._acquire_ownership_admission()
         pre_cancel = False
@@ -7540,6 +7537,7 @@ class TransferWorker:
         tracker = self._receiver._sleep_tracker
         if tracker is None:
             raise RuntimeError("KV sleep was not enabled for this transfer worker")
+        tracker.check_overflow()
         with self._receiver._sessions_lock:
             peers = self._receiver._sender_ep_instance_map.values()
             fanout = max((len(peer.sender_endpoints) for peer in peers), default=0)

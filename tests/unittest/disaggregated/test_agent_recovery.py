@@ -1700,19 +1700,34 @@ def test_sleep_fenced_direct_refusal_uses_v6_failure_and_waits_for_drain(
     tw.prepare_sleep()
     listener.join(timeout=2)
     assert receiver._sleep_fenced and not receiver._sleep_tracker
-    assert not receiver._sleep_tracker.full
 
 
-def test_unconfirmed_writer_capacity_recovers_after_drain(monkeypatch):
-    tracker = SleepWriterTracker()
+def test_writer_overflow_blocks_only_kv_release(worker, monkeypatch):
+    receiver = worker._receiver = object.__new__(transfer.Receiver)
+    receiver.shutdown = Mock()
+    receiver._sessions_lock = threading.Lock()
+    receiver._sessions = {}
+    receiver._shutdown = False
+    receiver._pre_cancelled_rids = {}
+    tracker = receiver._sleep_tracker = SleepWriterTracker()
     monkeypatch.setattr(tracker, "_MAX_WRITERS", 1)
     token = {(transfer.WriteMetaType.AUX, b"token")}
-    tracker.track({(1, 0): token, (2, 0): token}, ("gen", 0), {"ctx"})
-    assert len(tracker.pending) == 2 and tracker.full
+    tracker.track({(1, 0): token}, ("gen", 0), {"ctx"})
+    session = Mock(_enforce_physical_ownership=False, disagg_request_id=2)
+    receiver.setup_session(session)
+    assert receiver._get_session(2) is session
     tracker.quiesced(1, 0)
-    assert tracker.full
+    assert not tracker
+
+    tracker.track({(2, 0): token, (3, 0): token}, ("gen", 0), {"ctx"})
+    assert set(tracker.pending) == {(2, 0)}
     tracker.quiesced(2, 0)
-    assert not tracker and not tracker.full
+    assert tracker and not tracker.pending
+    with pytest.raises(RuntimeError, match="restart decode"):
+        worker.prepare_sleep()
+    session = Mock(_enforce_physical_ownership=False, disagg_request_id=4)
+    receiver.setup_session(session)
+    assert receiver._get_session(4) is session
 
 
 def test_only_fresh_replacement_at_original_rank_retires_writer(monkeypatch):

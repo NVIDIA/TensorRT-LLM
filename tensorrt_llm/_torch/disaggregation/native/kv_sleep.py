@@ -156,6 +156,7 @@ class SleepWriterTracker:
 
     def __init__(self) -> None:
         self.pending: dict[tuple[int, int], _UnprovenWriter] = {}
+        self._overflowed = False
         self._changed = threading.Condition()
         self._next_retry = 0.0
         self._probe: threading.Thread | None = None
@@ -163,12 +164,15 @@ class SleepWriterTracker:
 
     def __bool__(self) -> bool:
         with self._changed:
-            return bool(self.pending)
+            return self._overflowed or bool(self.pending)
 
-    @property
-    def full(self) -> bool:
+    def check_overflow(self) -> None:
         with self._changed:
-            return len(self.pending) >= self._MAX_WRITERS
+            if self._overflowed:
+                raise RuntimeError(
+                    f"KV writer tracking exceeded {self._MAX_WRITERS} unresolved writers. "
+                    "Stop outstanding writers and restart decode before releasing KV memory."
+                )
 
     def track_closed_session(self, session: RxSession) -> bool:
         """Keep unproven publications after logical failure, under the session lock."""
@@ -214,9 +218,12 @@ class SleepWriterTracker:
         sender: tuple[str, tuple[str, ...]] | None = None,
     ) -> None:
         with self._changed:
-            # Already admitted sessions must retain every token. Apply backpressure
-            # at receive admission instead of discarding the last writer's proof.
             for key, tokens in writers.items():
+                if key not in self.pending and len(self.pending) >= self._MAX_WRITERS:
+                    # Lost proof permanently prevents unmapping, even if all tracked writers retire.
+                    self._overflowed = True
+                    self._changed.notify_all()
+                    return
                 record = self.pending.setdefault(key, _UnprovenWriter(identity))
                 record.tokens.update(tokens)
                 if sender is None:
@@ -349,6 +356,7 @@ class SleepWriterTracker:
     def wait_for_retirement(self, receiver: Receiver, deadline: float) -> None:
         while True:
             with self._changed:
+                self.check_overflow()
                 if not self.pending:
                     return
                 remaining = deadline - time.monotonic()
@@ -358,9 +366,9 @@ class SleepWriterTracker:
                         f"KV writer retirement unconfirmed for {len(self.pending)} writers, peers={peers[:8]}"
                     )
                 if self._changed.wait_for(
-                    lambda: not self.pending, min(remaining, self._WAIT_SECONDS)
+                    lambda: self._overflowed or not self.pending, min(remaining, self._WAIT_SECONDS)
                 ):
-                    return
+                    continue
             if time.monotonic() < deadline:
                 self.retry(receiver, force=True)
                 self._check_replacements(

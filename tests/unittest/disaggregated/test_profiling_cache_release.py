@@ -437,6 +437,8 @@ def test_transport_rebuild_obeys_wake_deadline(
 
     monkeypatch.setattr(registration, "wait", wait_for_registration)
     monkeypatch.setattr(worker, "_restore_kv_registrations", register)
+    diagnostic = Mock()
+    monkeypatch.setattr(registration.logger, "critical", diagnostic)
     fail_stop = Mock()
     monkeypatch.setattr(hang_detector, "propagate_hard_kill", fail_stop)
     endpoints = [(0, "new", "send-0", "ctx"), (1, "new", "send-1", "")]
@@ -575,6 +577,9 @@ def test_transport_rebuild_obeys_wake_deadline(
                     assert acks[1]["status"] == "error"
                     assert "Timed out re-registering KV transport memory" in acks[1]["error"]
                 fail_stop.assert_called_once_with(diagnostics=False)
+                message = diagnostic.call_args_list[0].args[0]
+                assert "re-registration timed out" in message and "budget=" in message
+                assert "wake deadline" in message and "kv_transfer_timeout_ms" in message
                 transport.publish_wake_endpoints.assert_not_called()
                 assert not registered
             else:

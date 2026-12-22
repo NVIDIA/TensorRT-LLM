@@ -25,7 +25,10 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 
+from tensorrt_llm.logger import logger
+
 KV_TRANSPORT_REBUILD_TIMEOUT_S = 60.0
+_FATAL_LOG_JOIN_TIMEOUT_S = 0.5
 
 # Leave room for control and cleanup. Each concurrent registration needs
 # a separate ZMQ context, its DEALER socket and transient transport FDs.
@@ -115,9 +118,12 @@ def register_with_deadline(
     """Bound native re-registration without letting a timed-out owner unmap live pools."""
     import torch
 
+    started = time.monotonic()
+    source = "wake deadline (defaults to kv_transfer_timeout_ms)"
     if deadline is None:
-        deadline = time.monotonic() + KV_TRANSPORT_REBUILD_TIMEOUT_S
-    elif time.monotonic() >= deadline:
+        deadline = started + KV_TRANSPORT_REBUILD_TIMEOUT_S
+        source = "KV_TRANSPORT_REBUILD_TIMEOUT_S"
+    elif started >= deadline:
         raise TimeoutError("Standby wake deadline expired before transport registration")
     result: Future[None] = Future()
 
@@ -136,6 +142,22 @@ def register_with_deadline(
         # Native registration cannot be cancelled while it owns KV memory.
         from tensorrt_llm._torch.pyexecutor.hang_detector import propagate_hard_kill
 
-        propagate_hard_kill(diagnostics=False)
+        message = (
+            f"KV transport re-registration timed out on device {device_id} after "
+            f"{time.monotonic() - started:.3f}s (budget={deadline - started:.3f}s, "
+            f"source={source}). Terminating the worker group."
+        )
+        try:
+            # A blocked log handler must not prevent termination.
+            diagnostic = threading.Thread(
+                target=logger.critical,
+                args=(message,),
+                name="kv-registration-fatal-log",
+                daemon=True,
+            )
+            diagnostic.start()
+            diagnostic.join(timeout=_FATAL_LOG_JOIN_TIMEOUT_S)
+        finally:
+            propagate_hard_kill(diagnostics=False)
         raise TimeoutError("Timed out re-registering KV transport memory")
     result.result()
