@@ -31,7 +31,7 @@ from transformers.image_utils import (ImageInput, is_pil_image,
 from transformers.utils import TensorType
 
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, _tokenize_text
 
 from ...executor.request import LoRARequest
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -909,9 +909,10 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
 
         # Return ahead of time if no multimodal data.
         if images is None and audios is None:
-            input_ids = self.tokenizer.encode(text_prompt,
-                                              add_special_tokens=False,
-                                              return_tensors="pt")
+            input_ids = _tokenize_text(self.tokenizer.encode,
+                                       text_prompt,
+                                       add_special_tokens=False,
+                                       return_tensors="pt")
             return input_ids[0].to(torch.int32).tolist(), {}
 
         # Processing for multimodal data.

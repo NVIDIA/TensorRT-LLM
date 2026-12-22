@@ -16,7 +16,7 @@ from transformers import (AutoProcessor, AutoTokenizer, PretrainedConfig,
                           PreTrainedModel)
 from transformers.models.auto import CONFIG_MAPPING
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, _tokenize_text
 
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
@@ -751,9 +751,10 @@ class HCXVisionInputProcessor(BaseMultimodalDummyInputsBuilder,
             # Reset generator when new vision_query_lengths are available
             self._reset_vision_query_generator()
 
-        input_ids = self.tokenizer.encode(text_prompt,
-                                          add_special_tokens=False,
-                                          return_tensors="pt")
+        input_ids = _tokenize_text(self.tokenizer.encode,
+                                   text_prompt,
+                                   add_special_tokens=False,
+                                   return_tensors="pt")
         return input_ids, preprocessed_image
 
     @torch.inference_mode()

@@ -2325,6 +2325,8 @@ class MiniMaxM3VLInputProcessor:
                     "a raw prompt must not contain marker text."
                 )
 
+        from tensorrt_llm.inputs.multimodal import _call_hf_processor
+
         # Run the HF processor. ``return_tensors='pt'`` yields tensors
         # in the BatchFeature output.
         #
@@ -2357,12 +2359,15 @@ class MiniMaxM3VLInputProcessor:
             ]
             if any(m["fps"] is not None for m in video_metadata):
                 processor_kwargs["videos_kwargs"]["video_metadata"] = video_metadata
-        processed = self.processor(
-            text=[templated_text],
-            images=images if images else None,
-            videos=videos if videos else None,
-            return_tensors="pt",
-            **processor_kwargs,
+        processed = _call_hf_processor(
+            self.processor,
+            dict(
+                text=[templated_text],
+                images=images if images else None,
+                videos=videos if videos else None,
+                return_tensors="pt",
+            ),
+            processor_kwargs,
         )
 
         multimodal_data: Dict[str, Any] = {}

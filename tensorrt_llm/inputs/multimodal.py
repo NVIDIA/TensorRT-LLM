@@ -10,6 +10,7 @@ Processor registration and encoder execution live outside this module.
 """
 
 import sys
+import typing as _typing
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -22,6 +23,7 @@ from typing import (Any, Container, Dict, Hashable, List, NamedTuple, Optional,
 import numpy as np
 import torch
 from blake3 import blake3
+from transformers import BatchFeature as _BatchFeature
 
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
@@ -1875,10 +1877,153 @@ def check_mm_embed_cumsum_if_needed(
     )
 
 
+def _token_id_array(
+    ids: list | np.ndarray | torch.Tensor,
+    dtype: type[np.int32] | type[np.int64] = np.int64,
+) -> list | np.ndarray | torch.Tensor:
+    """Pack a flat ID list or one tokenizer row. Keep other inputs for Torch."""
+    if type(ids) is not list or not ids:
+        return ids
+    row = ids[0] if len(ids) == 1 and type(ids[0]) is list else ids
+    if row and all(type(token) is int for token in row):
+        try:
+            return np.asarray(ids, dtype=dtype)
+        except OverflowError:
+            # Let the original converter report integers outside the target range.
+            pass
+    return ids
+
+
+def _method_module(obj: object, name: str) -> str:
+    """Return the defining module only for methods the instance inherits."""
+    if name in getattr(obj, "__dict__", {}):
+        return ""
+    method = getattr(type(obj), name, None)
+    # A decorator can copy __module__ from the original method.
+    module = getattr(method, "__globals__", {}).get("__name__", "")
+    return module if module == getattr(method, "__module__", None) else ""
+
+
+def _can_defer_tokenization(tokenizer: object) -> bool:
+    """Check the methods that receive the tensor option on each backend."""
+    if getattr(tokenizer, "is_fast", False) is True:
+        return hasattr(tokenizer, "backend_tokenizer") and all(
+            _method_module(tokenizer, name).startswith("transformers.")
+            for name in ("__call__", "encode", "_encode_plus"))
+    return (_method_module(tokenizer, "__call__")
+            == "transformers.tokenization_utils_base" and all(
+                _method_module(tokenizer, name) ==
+                "transformers.tokenization_python"
+                for name in ("_encode_plus", "prepare_for_model")))
+
+
+def _call_hf_processor(processor: _typing.Callable[..., _BatchFeature],
+                       inputs: dict,
+                       options: dict | None = None) -> _BatchFeature:
+    """Defer text conversion only when the processor declares separate text options."""
+    options = options or {}
+    keys = inputs.keys() | options.keys()
+    supported = {
+        "text", "images", "videos", "audio", "padding", "return_tensors",
+        "do_rescale", "do_normalize", "video_metadata", "do_sample_frames"
+    }
+    # Flat padding also applies to audio. Keep it on the original path.
+    if ("text" not in inputs or inputs.keys() & options.keys()
+            or not keys <= supported or keys >= {"audio", "padding"}
+            or torch.get_default_device().type != "cpu"):
+        return processor(**inputs, **options)
+
+    # The processor declares its per-modality options in **kwargs. The
+    # merger updates any common defaults in place, so leave those alone.
+    annotations = getattr(type(processor).__call__, "__annotations__", {})
+    schema = _typing.get_args(annotations.get("kwargs"))
+    convert = getattr(annotations.get("return"), "convert_to_tensors", None)
+    if (convert is not _BatchFeature.convert_to_tensors or len(schema) != 1
+            or "text_kwargs" not in getattr(schema[0], "__annotations__", {})
+            or not all(
+                _method_module(processor, name).startswith("transformers.")
+                for name in ("__call__", "_merge_kwargs")) or
+            not _can_defer_tokenization(getattr(processor, "tokenizer", None))):
+        return processor(**inputs, **options)
+
+    # The common setting keeps all media on their original tensor path.
+    # Nested text options replace flat text options, including padding.
+    kwargs = {**inputs, **options}
+    common = getattr(schema[0], "_defaults", {}).get("common_kwargs")
+    if "return_tensors" in keys:
+        if inputs.get("return_tensors") != "pt" or common is not None:
+            return processor(**inputs, **options)
+        kwargs["common_kwargs"] = {
+            "return_tensors": kwargs.pop("return_tensors")
+        }
+    elif not common or common.get("return_tensors") != "pt":
+        return processor(**inputs, **options)
+    text_kwargs: dict = {"return_tensors": None}
+    if "padding" in kwargs:
+        text_kwargs["padding"] = kwargs.pop("padding")
+    features = processor(**kwargs, text_kwargs=text_kwargs)
+    skip = getattr(features, "skip_tensor_conversion", None) or ()
+    for key in ("input_ids", "attention_mask", "token_type_ids",
+                "mm_token_type_ids"):
+        if key in features and key not in skip:
+            features[key] = _token_id_array(features[key])
+    return features.convert_to_tensors("pt")
+
+
+def _tokenize_text(tokenize: _typing.Callable, text: str | list[str],
+                   **kwargs: Any) -> Any:
+    """Pack one prompt and preserve the tokenizer's encoding metadata."""
+    owner = getattr(tokenize, "__self__", tokenize)
+    tokenizer = getattr(owner, "tokenizer", owner)
+    prompt = text[0] if type(text) is list and len(text) == 1 else text
+    supported = {
+        "return_tensors", "add_special_tokens", "padding", "truncation",
+        "max_length"
+    }
+    if (type(prompt) is not str or not prompt
+            or kwargs.get("return_tensors") != "pt"
+            or not kwargs.keys() <= supported
+            or torch.get_default_device().type != "cpu"):
+        return tokenize(text, **kwargs)
+
+    # The library wrapper forwards both calls without changing options.
+    if owner is not tokenizer and not all(
+            _method_module(owner, name) == "tensorrt_llm.tokenizer.tokenizer"
+            for name in ("__call__", "encode")):
+        return tokenize(text, **kwargs)
+    if not _can_defer_tokenization(tokenizer):
+        return tokenize(text, **kwargs)
+    fast = getattr(tokenizer, "is_fast", False) is True
+    if tokenize is not owner:
+        encode = getattr(type(owner), "encode", None)
+        if not fast or getattr(tokenize, "__func__", None) is not encode:
+            return tokenize(text, **kwargs)
+
+    encoded = tokenize(text, **{**kwargs, "return_tensors": None})
+    # Without a tensor request, the tokenizer drops the batch axis for a string.
+    if isinstance(encoded, list):
+        batch = [encoded] if type(text) is str else encoded
+        if not batch or not batch[0]:
+            return tokenize(text, **kwargs)
+        return torch.tensor(np.asarray(batch, dtype=np.int64))
+    for key, values in encoded.items():
+        batch = [values] if type(text) is str else values
+        if not batch or not batch[0]:
+            return tokenize(text, **kwargs)
+        # The fast backend supplies integer IDs. Python vocabularies can
+        # contain other values that need the original converter.
+        array = np.asarray(batch,
+                           dtype=np.int64) if fast else _token_id_array(batch)
+        if not isinstance(array, np.ndarray):
+            return tokenize(text, **kwargs)
+        encoded[key] = torch.tensor(array)
+    return encoded
+
+
 def _as_cpu_tensor(
         input_ids: Union[torch.Tensor, List[int], np.ndarray]) -> torch.Tensor:
     """Coerce input_ids to a CPU torch.Tensor without copying when possible."""
-    input_ids_tensor = torch.as_tensor(input_ids)
+    input_ids_tensor = torch.as_tensor(_token_id_array(input_ids))
     if input_ids_tensor.device.type != "cpu":
         raise ValueError("prompt_token_ids must be CPU-resident when computing "
                          f"multimodal metadata, got {input_ids_tensor.device}.")

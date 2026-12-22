@@ -7,6 +7,7 @@ import hashlib
 import pickle
 from types import SimpleNamespace
 from typing import Any, Dict
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -253,14 +254,18 @@ def test_positions_stay_on_cpu_under_default_device() -> None:
     original, expanded = [1, 50, 51, 52, 2, 3], [1, 50, 51, 51, 51, 52, 2, 3]
     rows = _rows(2)
     with torch.device("meta"):
-        _, pe = build_prompt_embeds(original, rows, [True, False, False, False, False, True])
-        moved = remap_prompt_embeds(pe, original, expanded, [(2, 5)])
+        with patch.object(torch, "tensor", wraps=torch.tensor) as convert:
+            _, pe = build_prompt_embeds(original, rows, [True, False, False, False, False, True])
+            moved = remap_prompt_embeds(pe, original, expanded, [(2, 5)])
         # generate_async snapshots a prepared request's rows again.
         submitted = _submitted_prompt_embeds(
             _preprocessing_llm(original), PreprocessedInputs(original, prompt_embeds=pe)
         )
     assert pe.positions.device.type == moved.positions.device.type == "cpu"
     assert submitted.positions.device.type == "cpu"
+    assert not any(call.args and isinstance(call.args[0], list) for call in convert.call_args_list)
+    # The digest takes a NumPy view. Check ownership against the source array.
+    assert moved.positions.data_ptr() != convert.call_args.args[0].ctypes.data
 
 
 # Video notation: 50/52 = vision start/end, 53 = video placeholder rows,

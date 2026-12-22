@@ -76,7 +76,7 @@ from ...inputs import (
     MultimodalPlaceholderPlacement,
     register_input_processor,
 )
-from ...inputs.multimodal import MultimodalItemMetadata
+from ...inputs.multimodal import MultimodalItemMetadata, _tokenize_text
 from ..modules.layer_norm import LayerNorm
 from ..modules.linear import Linear
 from .modeling_gemma4 import Gemma4ForCausalLM
@@ -1318,7 +1318,9 @@ class Gemma4UnifiedProcessorShim:
             ]
 
         if text is not None:
-            text_inputs = self.tokenizer(text, return_tensors=return_tensors, padding=True)
+            text_inputs = _tokenize_text(
+                self.tokenizer, text, return_tensors=return_tensors, padding=True
+            )
             data["input_ids"] = text_inputs["input_ids"]
 
         return BatchFeature(data=data)

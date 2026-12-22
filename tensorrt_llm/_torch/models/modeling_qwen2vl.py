@@ -35,7 +35,8 @@ from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+    MultimodalItemPartition, MultimodalParams, _call_hf_processor,
+    _tokenize_text, split_multimodal_embedding_items)
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
 from ..._utils import async_tensor_h2d, nvtx_range
@@ -1486,12 +1487,13 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         # 'video_grid_thw'``. ``_install_processor_output_validation_filter``
         # (called from ``__init__``) installs a process-wide filter that drops
         # those keys before the validator sees them.
-        processed = processor(text=[text],
-                              images=images,
-                              videos=videos,
-                              padding=True,
-                              return_tensors='pt',
-                              **proc_kwargs)
+        processed = _call_hf_processor(
+            processor,
+            dict(text=[text],
+                 images=images,
+                 videos=videos,
+                 padding=True,
+                 return_tensors='pt'), proc_kwargs)
         if videos and "second_per_grid_ts" in processed:
             records = proc_kwargs.get("videos_kwargs",
                                       proc_kwargs)["video_metadata"]
@@ -1762,7 +1764,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                     f"but {len(tensors)} {modality} embeddings were given")
         # The pads are added special tokens, so tokenizing one pad per run and
         # repeating its id gives the ids of the fully expanded text.
-        compact_ids = self.tokenizer("".join(pieces),
+        compact_ids = _tokenize_text(self.tokenizer,
+                                     "".join(pieces),
                                      return_tensors="pt").input_ids[0].tolist()
         pad_ids = {
             self.tokenizer.convert_tokens_to_ids(pad)
@@ -1845,7 +1848,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 text_prompt, sampling_params, adds_no_special_tokens=True)
             if ids is not None:
                 return ids, None
-            input_ids = self.tokenizer(text_prompt,
+            input_ids = _tokenize_text(self.tokenizer,
+                                       text_prompt,
                                        return_tensors="pt").input_ids
             return input_ids[0].to(torch.int32).tolist(), None
 
@@ -3165,7 +3169,8 @@ class Qwen2_5VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 raise RuntimeError(
                     f"Multimodal embedding {i} hidden size {hidden_size} must match model hidden size {expected_hidden_size}"
                 )
-        input_ids = self.tokenizer(text_prompt,
+        input_ids = _tokenize_text(self.tokenizer,
+                                   text_prompt,
                                    return_tensors="pt").input_ids[0]
 
         image_token_index = self.config.image_token_id

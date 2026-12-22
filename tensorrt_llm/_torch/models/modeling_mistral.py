@@ -55,7 +55,8 @@ from tensorrt_llm.inputs import (BaseMultimodalDummyInputsBuilder,
 from tensorrt_llm.inputs.media_io import convert_image_mode
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
-    MultimodalItemPartition, MultimodalParams)
+    MultimodalItemPartition, MultimodalParams, _call_hf_processor,
+    _token_id_array)
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.logger import logger
@@ -414,7 +415,9 @@ class MistralCommonImageProcessor:
             content = [TextChunk(text=text), *image_chunks]
         encoded = self.tokenizer.mistral.encode_chat_completion(
             ChatCompletionRequest(messages=[UserMessage(content=content)]))
-        processed = {"input_ids": torch.tensor([encoded.tokens])}
+        processed = {
+            "input_ids": torch.tensor(_token_id_array([encoded.tokens]))
+        }
         if encoded.images:
             pixel_values, image_sizes = Mistral3VLM.batch_pixel_values([
                 torch.as_tensor(image, dtype=self.dtype).unsqueeze(0)
@@ -732,9 +735,9 @@ class MistralHFInputProcessor(MistralPixtralEncoderContract,
             do_rescale = False
 
         prompt = inputs["prompt"]
-        processed = self.processor(text=prompt,
-                                   images=images,
-                                   do_rescale=do_rescale)
+        processed = _call_hf_processor(
+            self.processor,
+            dict(text=prompt, images=images, do_rescale=do_rescale))
         input_ids = processed.pop("input_ids").tolist()[0]
         # Remaining in `processed`:
         # * "attention_mask": [B, num_input_tokens]

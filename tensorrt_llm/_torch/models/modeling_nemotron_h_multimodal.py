@@ -36,6 +36,7 @@ from tensorrt_llm.inputs.multimodal import (
     _compute_mm_masks,
     _find_mm_token_runs_from_mask,
     _find_mm_token_start_pos_from_masks,
+    _tokenize_text,
     find_mm_token_lengths,
 )
 
@@ -2542,7 +2543,9 @@ class NemotronHMultimodalInputProcessor(
             audio_data, prompt = self._process_audio(prompt, audios)
             multimodal_data["audio"] = audio_data
 
-        input_ids = self.tokenizer.encode(prompt, add_special_tokens=False, return_tensors="pt")
+        input_ids = _tokenize_text(
+            self.tokenizer.encode, prompt, add_special_tokens=False, return_tensors="pt"
+        )
         if not multimodal_data:
             return input_ids[0].to(torch.int32).tolist(), {}
 

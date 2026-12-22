@@ -1117,6 +1117,7 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                     "refusing the mismatched request"
                 )
 
+        # The media processor requires Transformers 5.17.0. Keep its nested media options and tensor settings.
         processed = self.processor(
             text=[text_prompt],
             images=images,

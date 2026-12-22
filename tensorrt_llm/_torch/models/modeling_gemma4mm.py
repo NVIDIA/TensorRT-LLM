@@ -51,6 +51,8 @@ from ...inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    _call_hf_processor,
+    _tokenize_text,
     validate_multimodal_output_lengths,
 )
 from ...inputs.video import VideoFrameSampler, prepare_video_inputs
@@ -847,7 +849,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         # ``self._tokenizer``. The ``<|video|>`` placeholder has already
         # been expanded into the proper soft-token sequence above.
         if videos is not None and images is None and audios is None:
-            ids = self._tokenizer(text_prompt, return_tensors="pt")["input_ids"]
+            ids = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt")["input_ids"]
             input_ids = ids
         elif self._processor is not None and (images is not None or audios is not None):
             do_rescale = self._image_processor.do_rescale
@@ -869,14 +871,15 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                     target_sr=getattr(self._processor.feature_extractor, "sampling_rate", 16000),
                 )
                 proc_kwargs["audio"] = norm_audios
-            proc_out = self._processor(**proc_kwargs).to(dtype=self.dtype)
+            proc_out = _call_hf_processor(self._processor, proc_kwargs).to(dtype=self.dtype)
             input_ids = proc_out["input_ids"]
             pixel_values = proc_out.get("pixel_values")
             image_position_ids = proc_out.get("image_position_ids")
             input_features = proc_out.get("input_features")
             input_features_mask = proc_out.get("input_features_mask")
         else:
-            input_ids = self._tokenizer(
+            input_ids = _tokenize_text(
+                self._tokenizer,
                 text_prompt,
                 return_tensors="pt",
             )["input_ids"]

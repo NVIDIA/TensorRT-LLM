@@ -23,6 +23,7 @@ import torch
 from PIL import Image
 
 from tensorrt_llm.inputs import ExtraProcessedInputs, TextPrompt
+from tensorrt_llm.inputs.multimodal import _call_hf_processor
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
@@ -91,8 +92,8 @@ def _extract_raw_image_blocks(
     end_id = _single_token_id(tokenizer, "<|media_end|>", added)
 
     if begin_id is not None and end_id is not None and begin_id != end_id:
-        processed = processor(
-            medias=medias, text=image_placeholder * num_images, return_tensors="pt"
+        processed = _call_hf_processor(
+            processor, dict(medias=medias, text=image_placeholder * num_images, return_tensors="pt")
         )
         raw_ids = processed["input_ids"][0].tolist()
         spans: List[List[int]] = []

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 import transformers
@@ -779,6 +780,26 @@ def test_mistral_item_metadata_separates_patch_and_embedding_units():
 
 
 @pytest.mark.cpu_only
+def test_hf_processor_packs_default_tensor_fields() -> None:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    vocab = {"[IMG]": 0, "[IMG_BREAK]": 1, "[IMG_END]": 2, "a": 3}
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="a"))
+    )
+    proc = _make_dummy_processor()
+    proc._processor = transformers.PixtralProcessor(
+        image_processor=transformers.PixtralImageProcessor(), tokenizer=tokenizer
+    )
+    with mock.patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+        ids, extra = proc.call_with_text_prompt({"prompt": "a"}, tensorrt_llm.SamplingParams())
+    assert ids == [3] and extra is None
+    packed = [call.args[0].tolist() for call in convert.call_args_list]
+    assert [ids] in packed and [[1]] in packed
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "sizes, encoder_lengths, embedding_lengths",
     [
@@ -807,15 +828,21 @@ def test_native_processed_images_preserve_item_sizes(
     )
     tokenizer.mistral.encode_chat_completion.return_value = encoded
     proc._processor = modeling_mistral.MistralCommonImageProcessor(tokenizer, proc.dtype)
-    input_ids, extra = proc.call_with_text_prompt(
-        {
-            "prompt": "Describe these images.",
-            "multi_modal_data": {"image": [Image.new("RGB", (w, h)) for h, w in sizes]},
-        },
-        tensorrt_llm.SamplingParams(),
-    )
+    with mock.patch.object(torch, "tensor", wraps=torch.tensor) as convert:
+        input_ids, extra = proc.call_with_text_prompt(
+            {
+                "prompt": "Describe these images.",
+                "multi_modal_data": {"image": [Image.new("RGB", (w, h)) for h, w in sizes]},
+            },
+            tensorrt_llm.SamplingParams(),
+        )
 
     assert input_ids == [1, 2, 3]
+    assert any(
+        isinstance(call.args[0], np.ndarray) and call.args[0].tolist() == [encoded.tokens]
+        for call in convert.call_args_list
+        if call.args
+    )
     image = extra["multimodal_data"]["image"]
     assert image["image_sizes"] == sizes
     assert image["pixel_values"].shape == (

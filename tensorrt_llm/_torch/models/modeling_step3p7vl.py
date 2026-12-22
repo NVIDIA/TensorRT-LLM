@@ -33,7 +33,7 @@ from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
 from transformers.activations import ACT2FN
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, _call_hf_processor, _tokenize_text
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range, prefer_pinned
@@ -1164,13 +1164,18 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         images = mm_data.get("image", []) if isinstance(mm_data, dict) else []
 
         if not images:
-            token_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
+            token_ids = _tokenize_text(self._tokenizer, text_prompt, return_tensors="pt").input_ids[
+                0
+            ]
             return token_ids.to(torch.int32).tolist(), {}
 
-        processed = self._processor(
-            text=text_prompt,
-            images=images,
-            return_tensors="pt",
+        processed = _call_hf_processor(
+            self._processor,
+            dict(
+                text=text_prompt,
+                images=images,
+                return_tensors="pt",
+            ),
         )
         input_ids = processed["input_ids"][0]
 
