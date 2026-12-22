@@ -1167,6 +1167,7 @@ def test_estimation_manager_flags_final_windows_from_user_pool_ratio(
     creator._sparse_attention_config = None
     creator._mapping = Mock()
     creator._model_engine = Mock()
+    creator._model_engine.model.runtime_hooks = None
     creator._model_engine.model.model_config = SimpleNamespace(
         is_generation=True,
         pretrained_config=_mixed_schedule_pretrained(
