@@ -46,8 +46,10 @@ from . import plp_gpu_arch
 from .constants import (
     BALANCE_RIDGE,
     BALANCE_TOKENS,
+    DIVISION_EPS,
     E4M3_MAX,
     HEAD_DIM,
+    NVFP4_SF_VEC,
     ORIG_PITCH,
     PACKED_KV_SLOT,
     PACKED_QUERY_ROWS_PER_HEAD,
@@ -59,7 +61,6 @@ from .constants import (
     SCORE_STEPS,
     SEED_WIDTH,
     SF_UNIT,
-    SF_VEC,
     SUM_ROWS,
     TILE,
     V8_SCALE,
@@ -104,7 +105,9 @@ KEY_SCALE_FITS = (1.0, 0.875, 0.9375, 1.0625, 1.125)
 # Balanced operands: after the Hadamard transform, channel c of the packed row is channel
 # (c % 16) * 8 + c // 16 of the rotated row (for Q and K alike), so that a 16-element block
 # takes one channel out of every eight.
-BALANCE_ORDER = tuple((c % SF_VEC) * (HEAD_DIM // SF_VEC) + c // SF_VEC for c in range(HEAD_DIM))
+BALANCE_ORDER = tuple(
+    (c % NVFP4_SF_VEC) * (HEAD_DIM // NVFP4_SF_VEC) + c // NVFP4_SF_VEC for c in range(HEAD_DIM)
+)
 # Balanced operands: the query statistics (center and largest magnitude) come from every
 # ceil(S_q / QUERY_SAMPLES)-th query.
 QUERY_SAMPLES = 512
@@ -132,7 +135,7 @@ def nvfp4_pack(
     error (the first of equally good ones).
     """
     width = x.shape[-1]
-    blocks = F.pad(x, (0, -width % SF_VEC)).unflatten(-1, (-1, SF_VEC))
+    blocks = F.pad(x, (0, -width % NVFP4_SF_VEC)).unflatten(-1, (-1, NVFP4_SF_VEC))
     mid = x.new_tensor(_E2M1_MIDPOINTS)
     code = sf = error = None
     for fit in fits:
@@ -158,7 +161,7 @@ def nvfp4_pack(
 
 
 def nvfp4_unpack(code: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
-    return code * sf.repeat_interleave(SF_VEC, -1)[..., : code.shape[-1]] / SF_UNIT
+    return code * sf.repeat_interleave(NVFP4_SF_VEC, -1)[..., : code.shape[-1]] / SF_UNIT
 
 
 def nvfp4_pack_pair_left(
@@ -213,10 +216,10 @@ def plp_pair_basis(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
 
     qa, qc = ridge(qa, qc)
     ka, kc = ridge(ka, kc)
-    dq = (qa * qc - qb * qb).clamp_min(1e-30)
-    dk = (ka * kc - kb * kb).clamp_min(1e-30)
+    dq = (qa * qc - qb * qb).clamp_min(DIVISION_EPS)
+    dk = (ka * kc - kb * kb).clamp_min(DIVISION_EPS)
     geo = (dk / dq).sqrt()
-    norm = (qa * ka + 2 * qb * kb + qc * kc + 2 * (dk * dq).sqrt()).clamp_min(1e-30).sqrt()
+    norm = (qa * ka + 2 * qb * kb + qc * kc + 2 * (dk * dq).sqrt()).clamp_min(DIVISION_EPS).sqrt()
     aa, ac, ab = (ka + geo * qc) / norm, (kc + geo * qa) / norm, (kb - geo * qb) / norm
     root = geo.sqrt()
     sn = (aa + ac + 2 * root).sqrt()
@@ -396,7 +399,7 @@ def plp_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpQuanti
     key_bias = torch.einsum("bhd,bjhd->bjh", group_mean[:, 0], kc) * scale
     key_gap = key_bias.amax(1, keepdim=True) - key_bias
     span = key_bias.amax(1) - key_bias.amin(1)
-    fit = (KEY_BIAS_SPAN / span.clamp_min(1e-30)).clamp_max(1.0)
+    fit = (KEY_BIAS_SPAN / span.clamp_min(DIVISION_EPS)).clamp_max(1.0)
     group_mean = group_mean * fit[:, None, :, None]
     key_bias = key_bias * fit[:, None]
     qm = group_mean.repeat_interleave(group, 2)
@@ -407,10 +410,10 @@ def plp_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpQuanti
     order = torch.tensor(BALANCE_ORDER, device=qr.device)
     qr, kr = qr[..., order], kr[..., order]
 
-    q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(1e-30)
-    v_scale = vf.abs().amax(1).clamp_min(1e-30)
+    q_factor = qr.abs().amax(-1, keepdim=True).clamp_min(DIVISION_EPS)
+    v_scale = vf.abs().amax(1).clamp_min(DIVISION_EPS)
     v_units = vf / v_scale[:, None]
-    row_factor = 2 ** kr.abs().amax(-1, keepdim=True).clamp_min(1e-30).log2().ceil()
+    row_factor = 2 ** kr.abs().amax(-1, keepdim=True).clamp_min(DIVISION_EPS).log2().ceil()
     k_factor = row_factor.amax(1, keepdim=True)
     # Steps per unit of the product of the stored operands, and the powers of two that leave
     # the scales: `out` in all, about half of the smallest `out` of a KV head's rows from the
@@ -504,7 +507,7 @@ def plp_pack(quantized: PlpQuantized) -> PlpInputs:
     v4 = v4.to(torch.float8_e4m3fn).view(torch.uint8)
     v_sf = torch.zeros(1, dtype=torch.uint8, device=v4.device)
     # A row of zeros has q_mult = 0; a tiny positive value keeps its seed finite.
-    q_mult = quantized.q_mult.clamp_min(1e-30)
+    q_mult = quantized.q_mult.clamp_min(DIVISION_EPS)
     bias = F.pad(quantized.k_bias, (0, key_pad), value=PADDED_KEY_BIAS)
     q_seed = _high_low_slots(SF_UNIT * SF_UNIT / q_mult, (0, 0, 1, 1))
     q_mult = (q_mult * (SCORE_STEPS * math.log2(math.e) / SF_UNIT**2)).round()
@@ -653,7 +656,7 @@ def cute_dsl_fmha_plp_fwd(
         "q_sf": (
             inputs.q_sf,
             torch.uint8,
-            (batch, heads_q, queries_padded * 2 * HEAD_DIM // SF_VEC),
+            (batch, heads_q, queries_padded * 2 * HEAD_DIM // NVFP4_SF_VEC),
         ),
         "q_mult": (inputs.q_mult, torch.float32, (batch, num_queries, heads_q)),
         "v_scale": (inputs.v_scale, torch.float32, (batch, heads_k, HEAD_DIM)),
@@ -996,14 +999,14 @@ def plp_prepare(
         return torch.empty(shape, dtype=dtype, device=device)
 
     q4 = empty((batch, num_queries, heads_q, HEAD_DIM), torch.uint8)
-    q_sf = empty((batch, heads_q, queries_padded * 2 * HEAD_DIM // SF_VEC), torch.uint8)
+    q_sf = empty((batch, heads_q, queries_padded * 2 * HEAD_DIM // NVFP4_SF_VEC), torch.uint8)
     q_mult = empty((batch, num_queries, heads_q), torch.float32)
     if packed:
         # The kernel reads K and V from the packed slots.
         k4 = k_sf = v4 = empty((1,), torch.uint8)
     else:
         k4 = empty((batch, num_keys, heads_k, HEAD_DIM), torch.uint8)
-        k_sf = empty((batch, heads_k, keys_padded * 2 * HEAD_DIM // SF_VEC), torch.uint8)
+        k_sf = empty((batch, heads_k, keys_padded * 2 * HEAD_DIM // NVFP4_SF_VEC), torch.uint8)
         v4 = empty((batch, heads_k, HEAD_DIM + SUM_ROWS, keys_padded), torch.uint8)
     v_scale = empty((batch, heads_k, HEAD_DIM), torch.float32)
     q_row_max = empty((heads_q,), torch.float32)

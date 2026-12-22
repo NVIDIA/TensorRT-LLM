@@ -33,6 +33,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64
 
+from ..constants import FP32_EXPONENT_BIAS, FP32_EXPONENT_MASK, FP32_MANTISSA_BITS
+
 # Leading modes of a tensor that are one tile for a TMA copy: a tile in the shape that the tensor
 # cores take, and a box of rows and columns.
 MMA_TILE_MODES = 3
@@ -284,3 +286,21 @@ def _cvt_rn_f32x4_to_e4m3x4(v0: Float32, v1: Float32, v2: Float32, v3: Float32) 
         write_only_types=[Int32],
         read_only_args=[v0, v1, v2, v3],
     )
+
+
+def _pow2_of_biased(biased_exponent: Int32) -> Float32:
+    """The FP32 power of two whose exponent field is `biased_exponent`, 1 to 254: the value
+    2^(`biased_exponent` - FP32_EXPONENT_BIAS)."""
+    return Int32(biased_exponent << FP32_MANTISSA_BITS).bitcast(Float32)
+
+
+def _pow2(exponent: Int32) -> Float32:
+    """2^`exponent` as FP32, made from its bit pattern. `exponent` must be in the range of the
+    normal FP32 values, -126 to 127."""
+    return _pow2_of_biased(FP32_EXPONENT_BIAS + exponent)
+
+
+def _fp32_exponent(x: Float32) -> Int32:
+    """The exponent of the FP32 value `x`, read from its bit pattern: floor(log2(|x|)) for a
+    normal `x`."""
+    return ((x.bitcast(Int32) >> FP32_MANTISSA_BITS) & FP32_EXPONENT_MASK) - FP32_EXPONENT_BIAS

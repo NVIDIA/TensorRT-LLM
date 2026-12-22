@@ -30,7 +30,7 @@ import cutlass.utils as utils
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64
 
-from ..constants import E4M3_MAX, HEAD_DIM, SCORE_STEPS, VALUE_ROWS
+from ..constants import DIVISION_EPS, E4M3_MAX, HEAD_DIM, SCORE_STEPS, VALUE_ROWS
 from .common import _cvt_rn_f32x4_to_e4m3x4, select_ternary
 from .hadamard import lane_butterflies, single_thread_butterflies
 from .kernel_plp_fp6_fp8 import BlackwellRotatedFp6Attention, BlackwellRotatedFp8Attention
@@ -198,11 +198,11 @@ def compute_centers(
         v_peak = cute.arch.fmax(
             cute.arch.fmax(peaks[4], peaks[5]), cute.arch.fmax(peaks[6], peaks[7])
         )
-        v_extent[head] = cute.arch.fmax(v_peak * Float32(4.0), Float32(1e-30))
+        v_extent[head] = cute.arch.fmax(v_peak * Float32(4.0), Float32(DIVISION_EPS))
         peak = cute.arch.fmax(
             cute.arch.fmax(peaks[0], peaks[1]), cute.arch.fmax(peaks[2], peaks[3])
         )
-        k_extent[head] = cute.arch.fmax(peak * Float32(8.0), Float32(1e-30))
+        k_extent[head] = cute.arch.fmax(peak * Float32(8.0), Float32(DIVISION_EPS))
         peaks_out[2 * head] = Int32(0)
         peaks_out[2 * head + 1] = Int32(0)
 
@@ -285,7 +285,9 @@ def widen_extents(k_extent, v_extent, peaks_out, fp6: cutlass.Constexpr[bool]):
     head, _, _ = cute.arch.thread_idx()
     if cutlass.const_expr(fp6):
         # Keys are packed against their largest rotated element (scanned), not a bound.
-        k_extent[head] = cute.arch.fmax(Int32(peaks_out[2 * head]).bitcast(Float32), Float32(1e-30))
+        k_extent[head] = cute.arch.fmax(
+            Int32(peaks_out[2 * head]).bitcast(Float32), Float32(DIVISION_EPS)
+        )
     else:
         k_extent[head] = cute.arch.fmax(k_extent[head], Int32(peaks_out[2 * head]).bitcast(Float32))
     v_extent[head] = cute.arch.fmax(v_extent[head], Int32(peaks_out[2 * head + 1]).bitcast(Float32))
@@ -447,7 +449,7 @@ def pack_value_tile(
     raw = staged_value_rows(raw, thread)
     if cutlass.const_expr(v_center is not None):
         head_offset = head * DIM
-    gain = Float32(E4M3_MAX) / cute.arch.fmax(v_extent[head], Float32(1e-30))
+    gain = Float32(E4M3_MAX) / cute.arch.fmax(v_extent[head], Float32(DIVISION_EPS))
 
     sector = lane % 4
     if cutlass.const_expr(v_center is not None):
@@ -588,7 +590,7 @@ def _pack_key_value(
             )
     k_zero = cute.make_rmem_tensor(ROTATION, Float32)
     k_zero.store(vector(k_center.iterator + k_offset, ROTATION).load())
-    k_gain = Float32(fmt.key_gain) / cute.arch.fmax(k_extent[head], Float32(1e-30))
+    k_gain = Float32(fmt.key_gain) / cute.arch.fmax(k_extent[head], Float32(DIVISION_EPS))
     key_overflow = cutlass.Boolean(False)
     for band in cutlass.range_constexpr(2):
         in_group = band * (DIM // ROW_THREADS) + thread // ROW_THREADS

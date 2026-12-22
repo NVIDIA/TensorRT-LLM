@@ -48,6 +48,7 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from ..constants import (
+    DIVISION_EPS,
     E4M3_MAX,
     E5M2_CODES_PER_OCTAVE,
     E5M2_EXPONENT_BIAS,
@@ -1216,7 +1217,7 @@ class _BlackwellRotatedAttention:
                 row = cutlass.min(row, self.queries - 1)
             # Key scale: extent / (key gain * key share of the normalization of the rotation).
             scale_k = cute.arch.fmax(
-                k_extent[head[0] // self.query_group], Float32(1e-30)
+                k_extent[head[0] // self.query_group], Float32(DIVISION_EPS)
             ) * Float32(1.0 / (self.key_gain * self.key_norm))
             # The scores stay integers. One factor for each row changes a score into the base-2
             # exponent of its probability (octaves), a second one into steps of the FP8 code.

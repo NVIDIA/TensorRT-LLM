@@ -45,8 +45,16 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from ..constants import (
     BALANCE_RIDGE,
     BALANCE_TOKENS,
+    DIVISION_EPS,
+    E4M3_MAGNITUDE_MASK,
+    E4M3_MAGNITUDES,
     E4M3_MAX,
+    E4M3_NAN_MAGNITUDE,
+    FP32_EXPONENT_BIAS,
+    FP32_EXPONENT_MASK,
+    FP32_MANTISSA_BITS,
     HEAD_DIM,
+    NVFP4_SF_VEC,
     PACKED_K_BYTES,
     PACKED_KV_SLOT,
     PACKED_V_OFFSET,
@@ -56,7 +64,6 @@ from ..constants import (
     ROW_MULT_BITS,
     SCORE_STEPS,
     SF_UNIT,
-    SF_VEC,
     SUM_ROWS,
     TILE,
     V8_SCALE,
@@ -67,13 +74,20 @@ from .common import (
     _cvt_rn_f32x2_to_e4m3x2,
     _cvt_rn_f32x4_to_e4m3x4,
     _flat,
+    _fp32_exponent,
     _pairs,
+    _pow2,
+    _pow2_of_biased,
     _times,
     make_aligned_tensor,
 )
 from .hadamard import hadamard_row_part, hadamard_warp
 
 ROWS_PER_CTA = TILE
+# Contract of the scale tables of the kernels: thread i of a CTA writes the entry of the E4M3
+# magnitude i, together with the data of channel i. Thus a CTA has one thread for each
+# magnitude, and the number of channels is the number of magnitudes.
+assert ROWS_PER_CTA == E4M3_MAGNITUDES == HEAD_DIM
 # PlpPrepareWeightedLargest: keys and channels per thread.
 LARGEST_ROWS = 16
 LARGEST_CHANNELS = 8
@@ -240,8 +254,10 @@ class _HeadStatistics:
         largest = query_max[kv_head * group]
         for g in range(1, group):
             largest = cute.arch.fmax(largest, query_max[kv_head * group + g])
-        steps = Float32(self.steps_unit) * cute.arch.fmax(largest, Float32(1e-30)) * key_factor
-        out = ROW_MULT_BITS - (((steps.bitcast(Int32) >> 23) & 0xFF) - 127)
+        steps = (
+            Float32(self.steps_unit) * cute.arch.fmax(largest, Float32(DIVISION_EPS)) * key_factor
+        )
+        out = ROW_MULT_BITS - _fp32_exponent(steps)
         out = cutlass.select_(out < 0, Int32(0), out)
         out = cutlass.select_(out > 60, Int32(60), out)
         return out >> 1
@@ -343,9 +359,9 @@ class PlpPrepareBalancedQueries(_HeadStatistics):
         kv_head = head // self.group
         first, second = _pair_rows(smem, basis, kv_head, 0)
         cute.arch.sync_threads()
-        key_factor = Int32(
-            (127 + _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(1e-30)))) << 23
-        ).bitcast(Float32)
+        key_factor = _pow2(
+            _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(DIVISION_EPS)))
+        )
         keys_take = self.keys_take(q_max, key_factor, kv_head, self.group)
 
         # A row past the last one packs the last row and stores only zero scales.
@@ -359,19 +375,19 @@ class PlpPrepareBalancedQueries(_HeadStatistics):
             c = _row_channel(part, i)
             centered.append(values[i] * first[c] + values[i ^ 1] * second[c] - s_mean[c])
         rotated = hadamard_row_part(centered, part)
-        factor = cute.arch.fmax(_row_max(_max_abs(rotated)), Float32(1e-30))
+        factor = cute.arch.fmax(_row_max(_max_abs(rotated)), Float32(DIVISION_EPS))
         steps = Float32(self.steps_unit) * factor * key_factor
-        exponent = ((steps.bitcast(Int32) >> 23) & 0xFF) - 127
+        exponent = _fp32_exponent(steps)
         out = ROW_MULT_BITS - exponent
         out = cutlass.select_(out < 0, Int32(0), out)
         out = cutlass.select_(out > 60, Int32(60), out)
-        fold = Int32((127 + keys_take - out) << 23).bitcast(Float32)
-        steps = steps * Int32((127 + out) << 23).bitcast(Float32)
+        fold = _pow2_of_biased(FP32_EXPONENT_BIAS + keys_take - out)
+        steps = steps * _pow2(out)
         to_operand = fold / factor
         # After the balanced reordering block 2 * part + k holds slots k, k + 2, ..., k + 30.
         codes0, codes1, scales0, scales1 = [], [], [], []
         for k in cutlass.range_constexpr(2):
-            block_values = [rotated[2 * j + k] for j in range(SF_VEC)]
+            block_values = [rotated[2 * j + k] for j in range(NVFP4_SF_VEC)]
             c0, c1, sf0, sf1 = _fit_left_block(_times(block_values, to_operand))
             codes0 += c0
             codes1 += c1
@@ -463,8 +479,9 @@ def _store_words(pointer, words):
 def _pow2_ceil_exponent(x: Float32) -> Int32:
     """Exponent of the smallest power of two that is not below the positive value x."""
     bits = x.bitcast(Int32)
-    exponent = ((bits >> 23) & 0xFF) - 127
-    return exponent + cutlass.select_((bits & 0x7FFFFF) != 0, Int32(1), Int32(0))
+    exponent = ((bits >> FP32_MANTISSA_BITS) & FP32_EXPONENT_MASK) - FP32_EXPONENT_BIAS
+    mantissa = bits & ((1 << FP32_MANTISSA_BITS) - 1)
+    return exponent + cutlass.select_(mantissa != 0, Int32(1), Int32(0))
 
 
 def _e4m3_digit(x: Float32):
@@ -495,7 +512,7 @@ def _fit_block(values, fits):
         byte, scale = _scale_of(largest * Float32(fit) if fit != 1.0 else largest)
         in_codes = _times(values, Float32(SF_UNIT) / scale)
         words, decoded = [], []
-        for j in range(0, SF_VEC, 8):
+        for j in range(0, NVFP4_SF_VEC, 8):
             word, *eight = _e2m1_word(in_codes[j : j + 8])
             words.append(word)
             decoded += eight
@@ -637,13 +654,13 @@ def _pair_basis(
     extra = Float32(BALANCE_RIDGE) * cute.arch.fmax((ka + kc) * Float32(0.5), Float32(1e-8))
     ka = ka + extra
     kc = kc + extra
-    dq = cute.arch.fmax(qa * qc - qb * qb, Float32(1e-30))
-    dk = cute.arch.fmax(ka * kc - kb * kb, Float32(1e-30))
+    dq = cute.arch.fmax(qa * qc - qb * qb, Float32(DIVISION_EPS))
+    dk = cute.arch.fmax(ka * kc - kb * kb, Float32(DIVISION_EPS))
     geo = _sqrt(dk / dq)
     norm = _sqrt(
         cute.arch.fmax(
             qa * ka + Float32(2.0) * qb * kb + qc * kc + Float32(2.0) * _sqrt(dk * dq),
-            Float32(1e-30),
+            Float32(DIVISION_EPS),
         )
     )
     aa = (ka + geo * qc) / norm
@@ -1274,7 +1291,7 @@ class _RotatedStatisticsMMA:
         largest magnitude of its rows once centered with that vector and rotated (`q_max`,
         `k_max`). The share shrinks until the bias of the keys, `scale` times their products
         with the center, spans at most `bias_span`. Also resets the largest key bias of the KV
-        head and sets its value scales to 1e-30, the floor PlpPrepareWeightedLargest raises.
+        head and sets its value scales to DIVISION_EPS, the floor PlpPrepareWeightedLargest raises.
         group_sum: thread c < 128 holds the sum over the group's query heads of q_stats sums of
         channel c."""
         warp = tid // 32
@@ -1292,7 +1309,7 @@ class _RotatedStatisticsMMA:
         # The rotated centers: the keys' mean; `share` of the mean query of the group, shrunk
         # until the bias of the keys, `scale` times their products with it, spans at most
         # `bias_span`.
-        span = cute.arch.fmax((s_ends[0] + s_ends[1]) * scale, Float32(1e-30))
+        span = cute.arch.fmax((s_ends[0] + s_ends[1]) * scale, Float32(DIVISION_EPS))
         fit = cute.arch.fmin(Float32(self.bias_span) / span, Float32(1.0))
         if tid < HEAD_DIM:
             s_query[tid] = group_sum * (
@@ -1329,7 +1346,7 @@ class _RotatedStatisticsMMA:
             plain = hadamard_warp([s_keys[4 * lane + j] for j in range(4)], lane)
             for j in cutlass.range_constexpr(4):
                 k_mean[kv_head * HEAD_DIM + 4 * lane + j] = plain[j]
-                v_scale[kv_head * HEAD_DIM + 4 * lane + j] = Float32(1e-30)
+                v_scale[kv_head * HEAD_DIM + 4 * lane + j] = Float32(DIVISION_EPS)
         if warp == 1:
             plain = hadamard_warp([s_query[4 * lane + j] for j in range(4)], lane)
             for g in cutlass.range_constexpr(self.group):
@@ -1681,11 +1698,13 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
         """The 16 centered, rotated values of NVFP4 block `block` of the thread's row."""
         frag = cute.make_rmem_tensor(shape, Float32)
         cute.copy(copy, source[(None, None, None, 0, block, packer)], frag)
-        center = cute.make_rmem_tensor(SF_VEC, Float32)
+        center = cute.make_rmem_tensor(NVFP4_SF_VEC, Float32)
         center.store(
-            cute.make_tensor(s_packed.iterator + block * SF_VEC, cute.make_layout(SF_VEC)).load()
+            cute.make_tensor(
+                s_packed.iterator + block * NVFP4_SF_VEC, cute.make_layout(NVFP4_SF_VEC)
+            ).load()
         )
-        return [frag[j] - center[j] for j in range(SF_VEC)]
+        return [frag[j] - center[j] for j in range(NVFP4_SF_VEC)]
 
     @cute.kernel
     def kernel(
@@ -1745,8 +1764,12 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
             Int32, cute.make_layout(q_scales_per_tile * self.packers), byte_alignment=16
         )
 
-        encoders = smem.allocate_tensor(Float32, cute.make_layout(128), byte_alignment=16)
-        decoders = smem.allocate_tensor(Float32, cute.make_layout(128), byte_alignment=16)
+        encoders = smem.allocate_tensor(
+            Float32, cute.make_layout(E4M3_MAGNITUDES), byte_alignment=16
+        )
+        decoders = smem.allocate_tensor(
+            Float32, cute.make_layout(E4M3_MAGNITUDES), byte_alignment=16
+        )
         if warp == self.load_warp:
             cpasync.prefetch_descriptor(tma_atom)
         x_producer, x_consumer = pipeline.PipelineTmaUmma.create(
@@ -1811,7 +1834,7 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
             first = kv_head * 4 * HEAD_DIM
             if tid < HEAD_DIM:
                 c = tid
-                byte = cutlass.select_((c > 0) & (c < 127), c, Int32(1))
+                byte = cutlass.select_((c > 0) & (c < E4M3_NAN_MAGNITUDE), c, Int32(1))
                 scale = _e4m3_scale_value(byte)
                 encoders[c] = Float32(SF_UNIT) / scale
                 decoders[c] = scale * Float32(1.0 / SF_UNIT)
@@ -1835,7 +1858,7 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
             _sync_warps(build_barrier)
             if tid < HEAD_DIM:
                 # Packed position n holds rotated channel 8 (n % 16) + n // 16.
-                channel = 8 * (tid % SF_VEC) + tid // SF_VEC
+                channel = 8 * (tid % NVFP4_SF_VEC) + tid // NVFP4_SF_VEC
                 s_packed[tid] = s_center[channel]
                 factors = s_coef.iterator + (channel % 2) * HEAD_DIM
                 for kb in cutlass.range(HEAD_DIM // 16, unroll=1):
@@ -1907,10 +1930,10 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
                 barrier_id=4 + packer, num_threads=self.group_threads
             )
             # Loads of one NVFP4 block: wider ones cost more in registers than they save.
-            block_copy, block_src, block_shape, in_tile = self.tmem_chunks(accs, tid, SF_VEC)
-            key_factor = Int32(
-                (127 + _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(1e-30)))) << 23
-            ).bitcast(Float32)
+            block_copy, block_src, block_shape, in_tile = self.tmem_chunks(accs, tid, NVFP4_SF_VEC)
+            key_factor = _pow2(
+                _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(DIVISION_EPS)))
+            )
             keys_take = self.keys_take(q_max, key_factor, kv_head, group)
             for skipped in cutlass.range_constexpr(1, self.packers):
                 if packer >= skipped:
@@ -1926,21 +1949,21 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
                 # The largest magnitude of the centered, rotated row.
                 top = Float32(0.0)
                 block_peaks = []
-                for b in cutlass.range_constexpr(HEAD_DIM // SF_VEC):
+                for b in cutlass.range_constexpr(HEAD_DIM // NVFP4_SF_VEC):
                     block = self.block_values(
                         block_copy, block_src, block_shape, s_packed, b, packer
                     )
                     peak = _max_abs(block)
                     block_peaks.append(peak)
                     top = cute.arch.fmax(top, peak)
-                factor = cute.arch.fmax(top, Float32(1e-30))
+                factor = cute.arch.fmax(top, Float32(DIVISION_EPS))
                 steps = Float32(self.steps_unit) * factor * key_factor
-                exponent = ((steps.bitcast(Int32) >> 23) & 0xFF) - 127
+                exponent = _fp32_exponent(steps)
                 out = ROW_MULT_BITS - exponent
                 out = cutlass.select_(out < 0, Int32(0), out)
                 out = cutlass.select_(out > 60, Int32(60), out)
-                fold = Int32((127 + keys_take - out) << 23).bitcast(Float32)
-                steps = steps * Int32((127 + out) << 23).bitcast(Float32)
+                fold = _pow2_of_biased(FP32_EXPONENT_BIAS + keys_take - out)
+                steps = steps * _pow2(out)
                 to_operand = fold / factor
                 out_row = destination_word + in_tile * (HEAD_DIM // 4)
                 scales0 = Int32(0)
@@ -2144,7 +2167,7 @@ def _e2m1_word_code(values):
 def _fit_block_codes(values, fits, scale_table, largest, decode: cutlass.Constexpr):
     """The code words and the scale value that `_fit_block` chooses for 16 values with largest
     magnitude `largest`, the factors tried in a loop: (low word, high word, scale, the decoded
-    values with `decode`, else None). `scale_table` (2, 128) holds, per E4M3 scale byte,
+    values with `decode`, else None). `scale_table` (2, E4M3_MAGNITUDES) holds, per E4M3 scale byte,
     SF_UNIT / scale and scale / SF_UNIT."""
     first, others = _key_scale_candidates(largest, fits)
     candidates = (cutlass.Uint64(Uint32(others)) << 8) | cutlass.Uint64(first)
@@ -2176,14 +2199,16 @@ def _fit_block_codes(values, fits, scale_table, largest, decode: cutlass.Constex
 
 def _scale_magnitude(byte: Int32) -> Int32:
     """The magnitude of a stored E4M3 scale byte; zero for a NaN."""
-    magnitude = byte & 127
-    return cutlass.select_(magnitude == 127, Int32(0), magnitude)
+    magnitude = byte & E4M3_MAGNITUDE_MASK
+    return cutlass.select_(magnitude == E4M3_NAN_MAGNITUDE, Int32(0), magnitude)
 
 
 def _fold_scale_sign(byte: Int32) -> Int32:
     """The sign bits that move the sign of a stored E4M3 scale byte (not a NaN) into the eight
     E2M1 codes of a word of its block."""
-    negative = cutlass.select_((byte & 127) == 127, Int32(0), byte >> 7)
+    nan = (byte & E4M3_MAGNITUDE_MASK) == E4M3_NAN_MAGNITUDE
+    negative = cutlass.select_(nan, Int32(0), byte >> 7)
+    # 0x88888888 does not fit a signed 32-bit constant, thus the product is unsigned.
     return Int32(Uint32(negative) * Uint32(0x88888888))
 
 
@@ -2279,36 +2304,49 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         num_heads: Int32,
         scale: Float32,
     ):
+        """Pack the key rows of one KV head: balance, rotate and scale each row, quantize it to
+        two NVFP4 codewords, and store the codes and the scale bytes. ROW_THREADS threads work
+        on one row.
+        """
         lane, _, _ = cute.arch.thread_idx()
         block, head, _ = cute.arch.block_idx()
         part = lane % ROW_THREADS
         row = block * self.rows_per_cta + lane // ROW_THREADS
         valid = row < num_rows
+        # --- Head data in shared memory: the key mean, the query center, the pair transform.
+        # Each thread copies the elements of its index.
         smem = utils.SmemAllocator()
         s_mean = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
         s_center = smem.allocate_tensor(Float32, cute.make_layout(HEAD_DIM), byte_alignment=16)
         s_mean[lane] = k_mean[head * HEAD_DIM + lane]
         s_center[lane] = q_center[head * self.group * HEAD_DIM + lane]
         first, second = _pair_rows(smem, basis, head, 1)
+        # --- Table of the E4M3 scales: for each scale byte, the factor that changes a value into
+        # codes and the factor that changes codes into a value. Thread i writes the entry of
+        # the byte i. The bytes 0 (zero) and E4M3_NAN_MAGNITUDE get the entry of the byte 1.
         scale_table = smem.allocate_tensor(
-            Float32, cute.make_layout((2, 128), stride=(1, 2)), byte_alignment=16
+            Float32, cute.make_layout((2, E4M3_MAGNITUDES), stride=(1, 2)), byte_alignment=16
         )
-        table_byte = cutlass.select_((lane > 0) & (lane < 127), lane, Int32(1))
+        table_byte = cutlass.select_((lane > 0) & (lane < E4M3_NAN_MAGNITUDE), lane, Int32(1))
         table_scale = _e4m3_scale_value(table_byte)
         scale_table[(0, lane)] = Float32(SF_UNIT) / table_scale
         scale_table[(1, lane)] = table_scale * Float32(1.0 / SF_UNIT)
         cute.arch.sync_threads()
-        factor_exponent = _pow2_ceil_exponent(cute.arch.fmax(k_max[head], Float32(1e-30)))
-        keys_take = self.keys_take(
-            q_max, Int32((127 + factor_exponent) << 23).bitcast(Float32), head, self.group
-        )
+        # --- Scale of the head: the smallest power of two that is not below the largest key
+        # magnitude of the head, and the part of the score scale that the keys take.
+        factor_exponent = _pow2_ceil_exponent(cute.arch.fmax(k_max[head], Float32(DIVISION_EPS)))
+        keys_take = self.keys_take(q_max, _pow2(factor_exponent), head, self.group)
 
+        # --- Load the row. A thread behind the last row works on the last row and stores
+        # zeros. With `packed`, `order` gives the key that goes to this position.
         source_row = cutlass.select_(valid, row, num_rows - 1)
         if cutlass.const_expr(self.packed):
             source_row = order[Int64(head) * num_rows + source_row]
         values = _load_row_part(
             k.iterator + (Int64(source_row) * num_heads + head) * HEAD_DIM, part
         )
+        # --- Balance: each value times its factor plus its pair partner times the cross
+        # factor. Then subtract the key mean.
         centered_pairs = []
         for i in cutlass.range_constexpr(0, ROW_VALUES, 2):
             c = _row_channel(part, i)
@@ -2318,17 +2356,22 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
             centered = cute.arch.add_packed_f32x2(transformed, (-s_mean[c], -s_mean[c + 1]))
             centered_pairs.append(centered)
         centered = _flat(centered_pairs)
+        # --- Rotate.
         rotated = hadamard_row_part(centered, part)
+        # --- Scale: the largest magnitude of each of the two blocks of this thread, then of
+        # the row. `to_operand` scales the row for the codes. `to_stored` scales the block
+        # scales for their bytes.
         first_peaks = tuple(_max_abs(rotated[j::2]) for j in range(2))
         row_peak = _row_max(cute.arch.fmax(first_peaks[0], first_peaks[1]))
-        row_exponent = _pow2_ceil_exponent(cute.arch.fmax(row_peak, Float32(1e-30)))
-        to_operand = Int32((127 - row_exponent - keys_take - 1) << 23).bitcast(Float32)
-        to_stored = Int32((127 + row_exponent - factor_exponent) << 23).bitcast(Float32)
+        row_exponent = _pow2_ceil_exponent(cute.arch.fmax(row_peak, Float32(DIVISION_EPS)))
+        to_operand = _pow2_of_biased(FP32_EXPONENT_BIAS - row_exponent - keys_take - 1)
+        to_stored = _pow2_of_biased(FP32_EXPONENT_BIAS + row_exponent - factor_exponent)
         operand = _times(rotated, to_operand)
+        # --- Quantize: codes and scale bytes of the first and of the second codeword.
         codes0, codes1, bytes0, bytes1 = [], [], [], []
         # After the balanced reordering block 2 * part + j holds slots j, j + 2, ..., j + 30.
         for j in cutlass.range_constexpr(2):
-            block_values = [operand[2 * m + j] for m in range(SF_VEC)]
+            block_values = [operand[2 * m + j] for m in range(NVFP4_SF_VEC)]
             low0, high0, scale0, decoded = _fit_block_codes(
                 block_values,
                 self.fits,
@@ -2336,6 +2379,7 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
                 _abs(first_peaks[j] * to_operand),
                 True,
             )
+            # The rounding error of the first codeword, then the values of the second one.
             rest = _plus_times(block_values, decoded, Float32(-1.0))
             second_values = _plus_times(block_values, rest, Float32(self.key_gain))
             low1, high1, scale1, _ = _fit_block_codes(
@@ -2350,6 +2394,7 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
             stored_scales = _cvt_rn_f32x2_to_e4m3x2(scale0 * to_stored, scale1 * to_stored)
             bytes0.append(stored_scales & 255)
             bytes1.append(stored_scales >> 8)
+        # --- Store the codes. Position of the row in the tiles of the head.
         tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
         in_tile = row % ROWS_PER_CTA
         tile = row // ROWS_PER_CTA
@@ -2391,6 +2436,9 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
                 dst = codes.iterator + (Int64(row) * num_heads + head) * (HEAD_DIM // 4)
                 _store_words(dst + part * 4, codes0)
                 _store_words(dst + HEAD_DIM // 8 + part * 4, codes1)
+        # --- Store the scales. A word has the two bytes of this thread and those of the thread
+        # next to it. The even thread writes the word of the first codeword and the odd thread
+        # the word of the second one.
         mine0 = bytes0[0] | (bytes0[1] << 8)
         mine1 = bytes1[0] | (bytes1[1] << 8)
         other0 = cute.arch.shuffle_sync_bfly(mine0, offset=1)
@@ -2398,6 +2446,8 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         word = cutlass.select_(odd, other1 | (mine1 << 16), mine0 | (other0 << 16))
         if cutlass.const_expr(self.packed):
             codes[base + PACKED_K_BYTES // 4 + sf_word] = word
+            # The largest scale byte and the sum of the scale bytes of the rows of each warp,
+            # for the bound of the tile.
             local_peak = max(max(bytes0[0], bytes0[1]), max(bytes1[0], bytes1[1]))
             local_sum = bytes0[0] + bytes0[1] + bytes1[0] + bytes1[1]
             peak = cute.arch.warp_redux_sync(local_peak, "max")

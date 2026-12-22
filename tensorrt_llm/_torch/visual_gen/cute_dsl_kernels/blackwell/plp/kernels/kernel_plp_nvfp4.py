@@ -116,6 +116,8 @@ from cutlass.cute.typing import Int32, Int64, Float32
 
 from ....helpers import fmha_helpers as fmha_utils
 from ..constants import (
+    FP16_EXPONENT_BIAS,
+    E4M3_MAGNITUDE_MASK,
     E4M3_CODES_PER_OCTAVE,
     E2M1_MAX,
     E4M3_EXPONENT_BIAS,
@@ -132,7 +134,7 @@ from ..constants import (
     SCORE_STEPS,
     SEED_WIDTH,
     SF_UNIT,
-    SF_VEC,
+    NVFP4_SF_VEC,
     SUM_ROWS,
     TILE,
     V8_SCALE,
@@ -169,9 +171,11 @@ LOG2_P8_SCALE = math.log2(P8_SCALE)
 # score in steps of 1 / SCORE_STEPS of a factor of two of the probability. STEP is one step as an
 # FP32 subnormal, where a number of steps is its own bit pattern.
 STEP = 2.0**-149
-# Steps of the probability P8_SCALE as FP16 bits (exponent bias 15), plus half of the 128 steps
-# between E4M3 values so that dropping the low seven bits rounds to nearest.
-STEPS_OF_P8_SCALE = (LOG2_P8_SCALE + 15.0) * SCORE_STEPS + 64.0
+# Steps of the probability P8_SCALE as FP16 bits, plus half of the steps between two E4M3
+# values so that dropping the low bits rounds to nearest.
+STEPS_OF_P8_SCALE = (
+    LOG2_P8_SCALE + FP16_EXPONENT_BIAS
+) * SCORE_STEPS + SCORE_STEPS / E4M3_CODES_PER_OCTAVE / 2
 # A number of steps times these two factors, one after the other, is the same quantity in
 # the units of the scores (their product is beyond FP32).
 STEPS_TO_NORMAL = 2.0**100
@@ -373,14 +377,14 @@ def _bounded_logits(q_sf, ksf_bounds, query_head, kv_head, row, num_queries, row
     head times the largest sum of code products of a block, in factors of two of the
     probability. The warp votes, thus its threads get one answer.
     """
-    # A row has two blocks of HEAD_DIM codes and one scale byte for each SF_VEC codes, thus 4
+    # A row has two blocks of HEAD_DIM codes and one scale byte for each NVFP4_SF_VEC codes, thus 4
     # words of scales. The scales of a query tile are 4 groups, each with 32 slots of 16 bytes.
     # Row r of the tile has one word in each group, in slot r % 32 at word r // 32.
-    groups = 2 * HEAD_DIM // SF_VEC // 4
+    groups = 2 * HEAD_DIM // NVFP4_SF_VEC // 4
     tile_bytes = PACKED_K_SCALES_BYTES
     group_words = tile_bytes // groups // 4
-    # The largest sum of the products of the E2M1 codes of one block of SF_VEC codes.
-    block_peak = SF_VEC * E2M1_MAX * E2M1_MAX
+    # The largest sum of the products of the E2M1 codes of one block of NVFP4_SF_VEC codes.
+    block_peak = NVFP4_SF_VEC * E2M1_MAX * E2M1_MAX
     # The largest score, in factors of two of the probability, of the bounded path.
     octave_limit = 4000.0
     atoms = (num_queries + TILE - 1) // TILE
@@ -1220,11 +1224,11 @@ class BlackwellPlpAttentionForward:
             cute.make_layout((s_k, w, heads), stride=(w * h_k, 1, ((0, w), w * h_k * s_k))),
         )
         q_sf = cute.make_tensor(
-            q_sf_tensor.iterator, blockscaled_utils.tile_atom_to_shape_SF(q4.shape, SF_VEC)
+            q_sf_tensor.iterator, blockscaled_utils.tile_atom_to_shape_SF(q4.shape, NVFP4_SF_VEC)
         )
         k_sf = cute.make_tensor(
             k_sf_tensor.iterator,
-            blockscaled_utils.tile_atom_to_shape_SF((s_k, w, (h_k, b)), SF_VEC),
+            blockscaled_utils.tile_atom_to_shape_SF((s_k, w, (h_k, b)), NVFP4_SF_VEC),
         )
         # Codes per value channel: pv_width per 128-key tile.
         s_v = s_kp * self.blocks
@@ -1249,7 +1253,7 @@ class BlackwellPlpAttentionForward:
             )
         v_sf = cute.make_tensor(
             v_sf_tensor.iterator,
-            blockscaled_utils.tile_atom_to_shape_SF((d, s_v, (h_k, b)), SF_VEC),
+            blockscaled_utils.tile_atom_to_shape_SF((d, s_v, (h_k, b)), NVFP4_SF_VEC),
         )
         o = cute.make_tensor(
             o_tensor.iterator,
@@ -1327,7 +1331,7 @@ class BlackwellPlpAttentionForward:
             OperandMajorMode.K,
             OperandMajorMode.K,
             self.sf_dtype,
-            SF_VEC,
+            NVFP4_SF_VEC,
             cta_group,
             self.qk_mma_tiler[:2],
         )
@@ -1337,7 +1341,7 @@ class BlackwellPlpAttentionForward:
             OperandMajorMode.K,
             OperandMajorMode.K,
             self.sf_dtype,
-            SF_VEC,
+            NVFP4_SF_VEC,
             cta_group,
             self.pv_mma_tiler[:2],
             tcgen05.OperandSource.TMEM,
@@ -1408,17 +1412,17 @@ class BlackwellPlpAttentionForward:
                 (0, 1, 2, 3),
             )
         q_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
-            qk_tiled_mma, self.qk_mma_tiler, SF_VEC, self.q_stage
+            qk_tiled_mma, self.qk_mma_tiler, NVFP4_SF_VEC, self.q_stage
         )
         k_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
-            qk_tiled_mma, self.qk_mma_tiler, SF_VEC, self.kv_stage
+            qk_tiled_mma, self.qk_mma_tiler, NVFP4_SF_VEC, self.kv_stage
         )
         v_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
-            pv_sf_mma, self.pv_mma_tiler, SF_VEC, self.kv_stage
+            pv_sf_mma, self.pv_mma_tiler, NVFP4_SF_VEC, self.kv_stage
         )
         # One stage per softmax warpgroup.
         p_sf_smem_layout_staged = blockscaled_utils.make_smem_layout_sfa(
-            pv_sf_mma, self.pv_mma_tiler, SF_VEC, 2
+            pv_sf_mma, self.pv_mma_tiler, NVFP4_SF_VEC, 2
         )
         p_tmem_layout_staged = sm100_utils.make_smem_layout_a(
             pv_tiled_mma, self.pv_mma_tiler, self.p_dtype, 1
@@ -1495,7 +1499,7 @@ class BlackwellPlpAttentionForward:
             )
             tail_sf = cute.make_tensor(
                 packed_qsf.iterator,
-                blockscaled_utils.tile_atom_to_shape_SF(tail_q.shape, SF_VEC),
+                blockscaled_utils.tile_atom_to_shape_SF(tail_q.shape, NVFP4_SF_VEC),
             )
             tail_atom_q, tail_tensor_q = cute.nvgpu.make_tiled_tma_atom_A(
                 tma_load_op, tail_q, q_smem_layout, self.qk_mma_tiler, qk_tiled_mma, cluster_shape
@@ -2398,13 +2402,13 @@ class BlackwellPlpAttentionForward:
             q_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
                 qk_tiled_mma,
                 self.qk_mma_tiler,
-                SF_VEC,
+                NVFP4_SF_VEC,
                 cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0)),
             )
             k_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
                 qk_tiled_mma,
                 self.qk_mma_tiler,
-                SF_VEC,
+                NVFP4_SF_VEC,
                 cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0)),
             )
             tCtQSF0 = cute.make_tensor(
@@ -2488,13 +2492,13 @@ class BlackwellPlpAttentionForward:
             q_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
                 qk_tiled_mma,
                 self.qk_mma_tiler,
-                SF_VEC,
+                NVFP4_SF_VEC,
                 cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0)),
             )
             k_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfb(
                 qk_tiled_mma,
                 self.qk_mma_tiler,
-                SF_VEC,
+                NVFP4_SF_VEC,
                 cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0)),
             )
             tCtQSF1 = cute.make_tensor(
@@ -3637,14 +3641,15 @@ class BlackwellPlpAttentionForward:
                 rS[e], rS[e + 1] = cute.arch.mul_packed_f32x2((rS[e], rS[e + 1]), (q_mult, q_mult))
         if cutlass.const_expr(not self.tc_bias):
             kb_handle = load_kb_consumer.wait_and_advance()
-            for base in cutlass.range_constexpr(0, TILE, SF_VEC):
-                rBias = cute.make_rmem_tensor(SF_VEC, Float32)
+            for base in cutlass.range_constexpr(0, TILE, NVFP4_SF_VEC):
+                rBias = cute.make_rmem_tensor(NVFP4_SF_VEC, Float32)
                 rBias.store(
                     cute.make_tensor(
-                        sKBias.iterator + kb_handle.index * TILE + base, cute.make_layout(SF_VEC)
+                        sKBias.iterator + kb_handle.index * TILE + base,
+                        cute.make_layout(NVFP4_SF_VEC),
                     ).load()
                 )
-                for j in cutlass.range_constexpr(0, SF_VEC, 2):
+                for j in cutlass.range_constexpr(0, NVFP4_SF_VEC, 2):
                     rS[base + j], rS[base + j + 1] = cute.arch.fma_packed_f32x2(
                         (rS[base + j], rS[base + j + 1]), (q_mult, q_mult), (rBias[j], rBias[j + 1])
                     )
@@ -3661,22 +3666,22 @@ class BlackwellPlpAttentionForward:
             # maximum. Its position there comes from the column maxima (same position in
             # every block) or, with exact value rows, from the 16 scores of that block
             # picked with selects, which is cheaper there than the column maxima.
-            blocks = TILE // SF_VEC
+            blocks = TILE // NVFP4_SF_VEC
             first_max = []
             for blk in cutlass.range_constexpr(blocks):
-                base = blk * SF_VEC
+                base = blk * NVFP4_SF_VEC
                 max_a = rS[base]
                 max_b = rS[base + 1]
-                for j in cutlass.range_constexpr(2, SF_VEC, 2):
+                for j in cutlass.range_constexpr(2, NVFP4_SF_VEC, 2):
                     max_a = cute.arch.fmax(max_a, rS[base + j])
                     max_b = cute.arch.fmax(max_b, rS[base + j + 1])
                 first_max.append(cute.arch.fmax(max_a, max_b))
             column_max = []
             if cutlass.const_expr(self.lite):
-                for pos in cutlass.range_constexpr(SF_VEC):
+                for pos in cutlass.range_constexpr(NVFP4_SF_VEC):
                     max_a = rS[pos]
                     for blk in cutlass.range_constexpr(1, blocks):
-                        max_a = cute.arch.fmax(max_a, rS[blk * SF_VEC + pos])
+                        max_a = cute.arch.fmax(max_a, rS[blk * NVFP4_SF_VEC + pos])
                     column_max.append(max_a)
             best = first_max[0]
             for blk in cutlass.range_constexpr(1, blocks):
@@ -3685,22 +3690,22 @@ class BlackwellPlpAttentionForward:
             for blk in cutlass.range_constexpr(blocks - 1, -1, -1):
                 best_blk = select_ternary(first_max[blk] == best, blk, best_blk, Int32)
             if cutlass.const_expr(not self.lite):
-                for pos in cutlass.range_constexpr(SF_VEC):
+                for pos in cutlass.range_constexpr(NVFP4_SF_VEC):
                     column_max.append(rS[pos])
                 for blk in cutlass.range_constexpr(1, blocks):
                     here = best_blk == blk
-                    for pos in cutlass.range_constexpr(SF_VEC):
+                    for pos in cutlass.range_constexpr(NVFP4_SF_VEC):
                         column_max[pos] = select_ternary(
-                            here, rS[blk * SF_VEC + pos], column_max[pos], Float32
+                            here, rS[blk * NVFP4_SF_VEC + pos], column_max[pos], Float32
                         )
             best_pos = Int32(0)
-            for pos in cutlass.range_constexpr(SF_VEC - 1, -1, -1):
+            for pos in cutlass.range_constexpr(NVFP4_SF_VEC - 1, -1, -1):
                 best_pos = select_ternary(column_max[pos] == best, pos, best_pos, Int32)
             # That one score is pushed out of P or, with exact_score_only, replaced by its
             # exact value: block indicator times the change at its position.
             change = Float32(-REMOVED_SCORE)
             if cutlass.const_expr(self.lite):
-                key = best_blk * SF_VEC + best_pos
+                key = best_blk * NVFP4_SF_VEC + best_pos
                 # The largest of the other scores: every other key is outside the best
                 # key's block or outside its column, so the block and column maxima
                 # without those two cover exactly the others.
@@ -3711,20 +3716,20 @@ class BlackwellPlpAttentionForward:
                     ]
                     + [
                         select_ternary(best_pos == pos, neg_inf, column_max[pos], Float32)
-                        for pos in range(SF_VEC)
+                        for pos in range(NVFP4_SF_VEC)
                     ]
                 )
                 change = self.exact_score(stage, lane, kv_tile, key, lite_args) - best
                 lite_max = cute.arch.fmax(others, best + change)
             else:
-                rVec_i32[2] = best_blk * SF_VEC + best_pos
+                rVec_i32[2] = best_blk * NVFP4_SF_VEC + best_pos
             penalty = []
-            for pos in cutlass.range_constexpr(SF_VEC):
+            for pos in cutlass.range_constexpr(NVFP4_SF_VEC):
                 penalty.append(select_ternary(best_pos == pos, change, 0.0, Float32))
             for blk in cutlass.range_constexpr(blocks):
                 in_blk = select_ternary(best_blk == blk, 1.0, 0.0, Float32)
-                for pos in cutlass.range_constexpr(0, SF_VEC, 2):
-                    e = blk * SF_VEC + pos
+                for pos in cutlass.range_constexpr(0, NVFP4_SF_VEC, 2):
+                    e = blk * NVFP4_SF_VEC + pos
                     rS[e], rS[e + 1] = cute.arch.fma_packed_f32x2(
                         (in_blk, in_blk), (penalty[pos], penalty[pos + 1]), (rS[e], rS[e + 1])
                     )
@@ -3750,11 +3755,11 @@ class BlackwellPlpAttentionForward:
         elif cutlass.const_expr(self.local_pv_carry):
             tile_max = thread_fmax([rS[index] for index in range(TILE)])
         elif cutlass.const_expr(not self.lite):
-            for blk in cutlass.range_constexpr(TILE // SF_VEC):
-                base = blk * SF_VEC
+            for blk in cutlass.range_constexpr(TILE // NVFP4_SF_VEC):
+                base = blk * NVFP4_SF_VEC
                 max_a = rS[base]
                 max_b = rS[base + 1]
-                for j in cutlass.range_constexpr(2, SF_VEC, 2):
+                for j in cutlass.range_constexpr(2, NVFP4_SF_VEC, 2):
                     max_a = cute.arch.fmax(max_a, rS[base + j])
                     max_b = cute.arch.fmax(max_b, rS[base + j + 1])
                 block_max.append(cute.arch.fmax(max_a, max_b))
@@ -3894,8 +3899,8 @@ class BlackwellPlpAttentionForward:
         if cutlass.const_expr(not self.own_p):
             rP = cute.make_rmem_tensor(p_shape, self.acc_dtype)
         rP_i32 = cute.recast_tensor(rP, dtype=Int32)
-        num_blocks = TILE // SF_VEC
-        words_per_block = SF_VEC // 8
+        num_blocks = TILE // NVFP4_SF_VEC
+        words_per_block = NVFP4_SF_VEC // 8
         # One scale byte per block, block 0 lowest; `sf2_bytes` belongs to the second NVFP4
         # block of P (paired variant).
         sf_bytes = Int64(0)
@@ -4099,9 +4104,9 @@ class BlackwellPlpAttentionForward:
                         rP_i32[e // 4] = _e4m3_word_of_f16(low, high)
                 return row_sum
             total = (Float32(0.0), Float32(0.0))
-            for blk in range(TILE // SF_VEC):
+            for blk in range(TILE // NVFP4_SF_VEC):
                 block_sum = None
-                for e in range(blk * SF_VEC, (blk + 1) * SF_VEC, 4):
+                for e in range(blk * NVFP4_SF_VEC, (blk + 1) * NVFP4_SF_VEC, 4):
                     halves = []
                     for j in (e, e + 2):
                         z = cute.arch.fma_packed_f32x2(
@@ -4158,7 +4163,7 @@ class BlackwellPlpAttentionForward:
         def scale(g):
             for j in range(pairs):
                 e = g * PACK_GROUP + 2 * j
-                shift = shifts[e // SF_VEC]
+                shift = shifts[e // NVFP4_SF_VEC]
                 x0, x1 = cute.arch.fma_packed_f32x2(
                     (rS[e], rS[e + 1]), (mult, mult), (shift, shift)
                 )
@@ -4186,8 +4191,8 @@ class BlackwellPlpAttentionForward:
             group_sums[g] = total
 
         self.pack_groups(rS, shifts, finish, mult)
-        groups_per_block = SF_VEC // PACK_GROUP
-        for blk in range(TILE // SF_VEC):
+        groups_per_block = NVFP4_SF_VEC // PACK_GROUP
+        for blk in range(TILE // NVFP4_SF_VEC):
             total = _f16_lanes_sum(
                 group_sums[groups_per_block * blk], group_sums[groups_per_block * blk + 1]
             )
@@ -4197,10 +4202,10 @@ class BlackwellPlpAttentionForward:
     def pack_pair(self, rS, shifts, units, sf_table, rP_i32, row_sum, mult):
         """P of one tile as two NVFP4 blocks per 16 keys (paired variant); returns the row sum
         with the tile's probabilities added and the scale bytes of the second blocks."""
-        num_blocks = TILE // SF_VEC
-        per_block = SF_VEC // 2
-        words_per_block = SF_VEC // 8
-        groups_per_block = SF_VEC // PACK_GROUP
+        num_blocks = TILE // NVFP4_SF_VEC
+        per_block = NVFP4_SF_VEC // 2
+        words_per_block = NVFP4_SF_VEC // 8
+        groups_per_block = NVFP4_SF_VEC // PACK_GROUP
         inverse_share = 1.0 / PAIR_FIRST_SHARE
         state = dict(row_sum=row_sum, sf2_bytes=Int64(0))
         firsts = [None] * num_blocks
@@ -5519,7 +5524,7 @@ def _pack_gathered_kv(
             canonical = _zero_nans(words[word]) & cutlass.Uint32(0x7F7F7F7F)
             words[word] = canonical
             for byte in cutlass.range_constexpr(4):
-                code = (canonical >> (8 * byte)) & cutlass.Uint32(0x7F)
+                code = (canonical >> (8 * byte)) & cutlass.Uint32(E4M3_MAGNITUDE_MASK)
                 max_byte = max(max_byte, code)
                 total = total + Int32(code)
         cute.copy(copy16, words, target)
@@ -5585,7 +5590,7 @@ def launch_pack_kv(
         OperandMajorMode.K,
         OperandMajorMode.K,
         fp8,
-        SF_VEC,
+        NVFP4_SF_VEC,
         tcgen05.CtaGroup.ONE,
         k_tiler[:2],
     )
