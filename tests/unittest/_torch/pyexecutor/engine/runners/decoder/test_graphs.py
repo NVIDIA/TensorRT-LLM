@@ -626,6 +626,7 @@ def test_generation_capture_agrees_on_backend_readiness(
     submitted_votes = []
     native_graph = MagicMock()
     native_graph.pool.return_value = (1, 2)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: native_graph)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (1, 2))
 
