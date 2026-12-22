@@ -5166,7 +5166,7 @@ class PrefillTarget:
         if (
             kv.k_scale is not None
             or _rowtile_takes(kv, n, step.fp8_pages, core)
-            or step.rowtile_groups is not None
+            or getattr(step, "rowtile_groups", None) is not None
         ):
             return None
         block_table = step.qsa[6]
