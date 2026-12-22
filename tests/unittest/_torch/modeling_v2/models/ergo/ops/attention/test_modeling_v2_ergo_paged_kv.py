@@ -35,7 +35,8 @@ def test_append(cell, certifying):  # noqa: F811
     ctx_kv = tuple(n + 25 for n in q)
     lengths = (*ctx_kv, 34, 0)
     g = torch.Generator(device="cuda").manual_seed(27)
-    qkv = (400 * torch.randn((sum(q) + 2 * gen_q, 1280 * h), device="cuda", generator=g)).bfloat16()
+    width = (cell.spec.get("group", 8) + 2) * h * 128
+    qkv = (400 * torch.randn((sum(q) + 2 * gen_q, width), device="cuda", generator=g)).bfloat16()
     original = qkv.clone()
     table = torch.randperm(len(lengths) * 4, device="cuda", generator=g, dtype=torch.int32).view(
         len(lengths), 2, 2

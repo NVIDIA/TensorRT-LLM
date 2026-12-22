@@ -849,15 +849,26 @@ def test_mixed_global_storage_requires_qualified_tep_layout(standalone_dspark, m
     spec = standalone_dspark.model_copy(update={"attention_backend": "TRTLLM"})
     config = _model_config(_ergo_config(), spec_config=spec, **_TEP8)
     common = dict(prefill_cuda_graph_backend="breakable", attn_backend="TRTLLM")
-    args = dict(**common, model_kwargs={"global_kv_cache_dtype": "fp8"})
-    assert (
-        modeling_v2_resolve(config, _llm_args("require", **args)).__name__
-        == "ModelingV2ErgoMixedGlobalKV"
-    )
     assert (
         modeling_v2_resolve(config, _llm_args("require", **common)).__name__
         == "ModelingV2ErgoBreakablePrefill"
     )
+    monkeypatch.setenv("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", "fp8")
+    args = common
+    assert (
+        modeling_v2_resolve(config, _llm_args("require", **args)).__name__
+        == "ModelingV2ErgoMixedGlobalKV"
+    )
+    tep16 = _model_config(
+        _ergo_config(), spec_config=spec, **dict(_DEP16, enable_attention_dp=False)
+    )
+    assert (
+        modeling_v2_resolve(tep16, _llm_args("require", **args)).__name__
+        == "ModelingV2ErgoMixedGlobalKV"
+    )
+    with monkeypatch.context() as env:
+        env.setenv("TRTLLM_KV_SWA_WARMUP", "1")
+        _assert_declined(tep16, "recovery requires a context worker", **args)
     _assert_declined(
         config,
         "fixed pool sizes",

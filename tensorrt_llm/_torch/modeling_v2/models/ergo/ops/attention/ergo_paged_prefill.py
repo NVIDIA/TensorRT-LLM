@@ -13,6 +13,7 @@ class ErgoPagedPrefill(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(why="TP16 page boundary", spec=dict(q=(16, 17), kv=(32, 65), group=4)),
         Cell(
             why="a one-row suffix whose two keys distinguish BF16 from E4M3 queries",
             spec=dict(q=(1,), kv=(2,)),
@@ -98,7 +99,8 @@ class ErgoPagedPrefill(OpWrapper):
         )
         assert (
             q.ndim == 3
-            and q.shape[1:] == (8 * k.size(1), 128)
+            and q.shape[2] == 128
+            and (k.size(1), q.size(1)) in ((1, 4), (1, 8), (2, 16))
             and out.shape == q.shape
             and out.is_contiguous()
         )
@@ -141,7 +143,9 @@ class ErgoPagedPrefill(OpWrapper):
                 x[indices].transpose(1, 2).reshape(-1, k.size(1), 128)[:length].double()
                 for x in (k, v)
             )
-            query = q[begin:end].double().reshape(end - begin, k.size(1), 8, 128)
+            query = (
+                q[begin:end].double().reshape(end - begin, k.size(1), q.size(1) // k.size(1), 128)
+            )
             scores = torch.einsum("rhgd,thd->rhgt", query, keys) * q.size(-1) ** -0.5
             right = length - (end - begin) + torch.arange(end - begin, device=q.device)
             visible = torch.arange(length, device=q.device)[None, :] <= right[:, None]

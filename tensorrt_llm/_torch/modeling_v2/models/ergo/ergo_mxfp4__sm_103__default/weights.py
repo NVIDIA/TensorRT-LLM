@@ -8,8 +8,9 @@ declared at this rank's share. Every share is computed once, in `dims`, from the
 
 * **Attention heads** are split over the attention TP group. `wqkv` packs
   `[q heads; k heads; v heads]` along its rows: a rank holds its share of the 64 q heads and of
-  the 8 kv heads (16 and 2 at TP 4, 8 and 1 at TP 8), and the matching `wo` input columns. The q
-  and k norms are per head dimension (`[head_dim]`) and replicated.
+  the 8 kv heads (16 and 2 at TP 4, 8 and 1 at TP 8), and the matching `wo` input columns.
+  At TP 16 adjacent ranks hold four queries each and replicate the corresponding KV head.
+  The q and k norms are per head dimension (`[head_dim]`) and replicated.
 
 * **Routed experts** are split over the MoE EP group: a rank holds the contiguous id window
   `[expert_offset, expert_offset + local_experts)` of `up_proj`, `down_proj`, their scales and
@@ -85,12 +86,9 @@ def _qkv_rows(t: torch.Tensor, core) -> torch.Tensor:
             f"{q_all} + 2 x {kv_all}"
         )
     q = t[d.attn_tp_rank * d.q_width : (d.attn_tp_rank + 1) * d.q_width]
-    k = t[q_all + d.attn_tp_rank * d.kv_width : q_all + (d.attn_tp_rank + 1) * d.kv_width]
-    v = t[
-        q_all + kv_all + d.attn_tp_rank * d.kv_width : q_all
-        + kv_all
-        + (d.attn_tp_rank + 1) * d.kv_width
-    ]
+    k0 = d.kv_head_offset * d.head_dim
+    k = t[q_all + k0 : q_all + k0 + d.kv_width]
+    v = t[q_all + kv_all + k0 : q_all + kv_all + k0 + d.kv_width]
     return torch.cat([q, k, v], dim=0).contiguous()
 
 
@@ -286,10 +284,11 @@ class ErgoMxfp4DefaultWeights:
             f"num_attention_heads {cfg.num_attention_heads} does not split over attention TP "
             f"{attn_tp}"
         )
-        assert cfg.num_key_value_heads % attn_tp == 0, (
+        # Each pair of adjacent TP16 ranks reads one complete KV head.
+        replicate_kv = attn_tp == 16 and cfg.num_key_value_heads == 8
+        assert replicate_kv or cfg.num_key_value_heads % attn_tp == 0, (
             f"num_key_value_heads {cfg.num_key_value_heads} does not split over attention TP "
-            f"{attn_tp}; "
-            "replicating kv heads is not implemented"
+            f"{attn_tp}; replicating kv heads is not implemented for this layout"
         )
         assert cfg.num_experts % m.moe_ep_size == 0, (
             f"num_experts {cfg.num_experts} does not split over MoE EP {m.moe_ep_size}"
@@ -303,7 +302,11 @@ class ErgoMxfp4DefaultWeights:
             f"over attention TP {attn_tp}"
         )
         heads_q = cfg.num_attention_heads // attn_tp
-        heads_kv = cfg.num_key_value_heads // attn_tp
+        heads_kv = 1 if replicate_kv else cfg.num_key_value_heads // attn_tp
+        tp_rank = 0 if attention_dp else m.tp_rank
+        kv_head_offset = tp_rank // 2 if replicate_kv else tp_rank * heads_kv
+        if replicate_kv:
+            assert heads_q * 2 * cfg.num_key_value_heads == cfg.num_attention_heads
         local_experts = cfg.num_experts // m.moe_ep_size
         replicated = core.model_config.moe_load_balancer is not None
         return SimpleNamespace(
@@ -314,7 +317,8 @@ class ErgoMxfp4DefaultWeights:
             heads_q_total=cfg.num_attention_heads,
             heads_kv_total=cfg.num_key_value_heads,
             attn_tp=attn_tp,
-            attn_tp_rank=0 if attention_dp else m.tp_rank,
+            attn_tp_rank=tp_rank,
+            kv_head_offset=kv_head_offset,
             heads_q=heads_q,
             heads_kv=heads_kv,
             q_width=heads_q * cfg.head_dim,

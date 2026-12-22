@@ -12,6 +12,8 @@ from ...kernels.paged_verify import PagedVerifyPlan
 class ErgoPagedVerify(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(why="one TP16 verify request", spec=dict(batch=1, rows=9, kv_heads=1, group=4)),
+        Cell(why="padded TP16 decode", spec=dict(batch=3, rows=1, kv_heads=1, group=4)),
         Cell(
             why="one BF16 query distinguishable from its E4M3 rounding",
             spec=dict(batch=1, rows=1, kv_heads=1),
@@ -55,7 +57,11 @@ class ErgoPagedVerify(OpWrapper):
         )
         assert lengths.ndim == 1 and lengths.dtype == table.dtype == torch.int32
         assert table.ndim == 3 and table.shape[:2] == (lengths.numel(), 2) and table.stride(-1) == 1
-        assert q.shape == out.shape == (lengths.numel() * plan.rows, 8 * plan.kv_heads, 128)
+        assert (
+            q.shape
+            == out.shape
+            == (lengths.numel() * plan.rows, plan.heads_per_kv * plan.kv_heads, 128)
+        )
         assert q.stride(0) % 128 == 0 and q.stride()[1:] == (128, 1) and out.is_contiguous()
         assert all(t.data_ptr() % 32 == 0 for t in (q, out, pool))
         for i, size in enumerate(lengths.tolist()):
@@ -87,7 +93,7 @@ class ErgoPagedVerify(OpWrapper):
                 for j in (0, 1)
             )
             rows = slice(i * plan.rows, (i + 1) * plan.rows)
-            queries = q[rows].reshape(plan.rows, plan.kv_heads, 8, 128).double()
+            queries = q[rows].reshape(plan.rows, plan.kv_heads, plan.heads_per_kv, 128).double()
             scores = torch.einsum("rhgd,thd->rhgt", queries, k) * 128**-0.5
             end = length - plan.rows + torch.arange(plan.rows, device=q.device)
             causal = torch.arange(length, device=q.device) <= end[:, None]

@@ -60,6 +60,8 @@ sharding is derived from the engine's `Mapping`. On four-GPU GB300 trays:
 * attention TP, one tray: 16 query and 2 KV heads, and 64 experts, per rank;
 * attention TP, two trays of one NVLink domain: 8 query heads, 1 KV head and 32 experts per
   rank;
+* attention TP, four trays of one NVLink domain with aggregate DSpark and global E4M3 KV
+  storage only, with 4 query heads, 1 replicated KV head and 16 experts per rank;
 * attention DP, one, two or four trays: every rank holds whole attention weights and its own
   requests, and 64, 32 or 16 experts.
 
@@ -257,10 +259,25 @@ steps use the original owners. The expert weights and activation formats do not
 change. Moving a route can change which contributions are summed before each
 rank's BF16 rounding, so the final routed sum need not be bitwise identical.
 
-### Global target KV storage on TEP4 and two-tray TEP8
+### Global target KV storage for aggregate DSpark
 
-The aggregate default is BF16. For standalone eight-token DSpark with breakable prefill, an aggregated deployment may opt in to `model_kwargs: {global_kv_cache_dtype: fp8}`. Use the TRTLLM attention backend for target and draft, the V2 cache with 32-token pages, and leave `kv_cache_config.dtype` at `auto`. The override stores only the global target layers in unit-scale E4M3. Queries, sliding-window K/V, draft K/V and draft weights stay BF16. Prefill stages cached keys and values as BF16; decode reads the global pages with BF16 queries and reduces FP32 split outputs and log-normalizers. This option is not equivalent to selecting a uniform FP8 cache.
+The default cache uses BF16. Set `TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE=fp8` at
+load time to store global target K/V in unit-scale E4M3. Queries, sliding-window
+K/V, draft K/V and draft weights stay BF16. Prefill stages cached K/V as BF16.
+Decode reduces split outputs and log-normalizers in FP32.
 
-Use the typed aggregate override on its own. An explicit Disagg `fp8` request cannot be
-combined with a typed global KV override; an explicit worker `auto` request and a typed
-`fp8` override also conflict. The loader rejects these combinations.
+Use standalone eight-token DSpark with breakable prefill, the TRTLLM attention
+backend for target and draft, and a fixed V2 cache with 32-token pages and
+`kv_cache_config.dtype: auto`. Aggregate workers have no cache transceiver or
+disaggregated role. Sliding-window recovery requires a context worker.
+
+On four-GPU trays, the 64 query heads and eight KV heads map as follows.
+
+| TP and EP size | Trays | Query heads per rank | KV heads per rank |
+| --- | --- | --- | --- |
+| 4 | 1 | 16 | 2 |
+| 8 | 2 | 8 | 1 |
+| 16 | 4 | 4 | 1 shared by each pair of adjacent ranks |
+
+At TP16, each rank loads its own copy of the complete KV head. Ranks `2r` and
+`2r + 1` serve the first and second four queries for KV head `r`, respectively.

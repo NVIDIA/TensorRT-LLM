@@ -32,6 +32,7 @@ class ErgoAppendKV(OpWrapper):
             spec=dict(ctx=(3, 5), kv_heads=2),
         ),
         Cell(why="uniform decode with no context operands", spec=dict(ctx=())),
+        Cell(why="four query heads and a replicated KV head", spec=dict(ctx=(7,), group=4)),
     )
 
     def __call__(
@@ -61,7 +62,7 @@ class ErgoAppendKV(OpWrapper):
             gen_q,
             lengths.numel(),
             max_q,
-            8 * pool.size(1),
+            qkv.size(1) // 128 - 2 * pool.size(1),
             pool.size(1),
             128,
         )
@@ -83,7 +84,8 @@ class ErgoAppendKV(OpWrapper):
     ) -> None:
         _valid_pool(pool, table)
         assert qkv.dtype == torch.bfloat16 and qkv.device == pool.device
-        assert qkv.ndim == 2 and qkv.size(1) == 1280 * pool.size(1) and qkv.stride(1) == 1
+        assert qkv.ndim == 2 and qkv.stride(1) == 1
+        assert (pool.size(1), qkv.size(1)) in ((1, 768), (1, 1280), (2, 2560))
         assert all(
             t.device == pool.device and t.dtype == torch.int32 and t.ndim == 1 and t.is_contiguous()
             for t in (lengths, cu_q, ctx_q, ctx_kv)
@@ -137,7 +139,7 @@ class ErgoAppendKV(OpWrapper):
             for j in range(q):
                 page, slot = divmod(length - q + j, 32)
                 values = (
-                    qkv[begin + j, 1024 * pool.size(1) :]
+                    qkv[begin + j, -256 * pool.size(1) :]
                     .reshape(2, pool.size(1), 128)
                     .float()
                     .clamp(-448, 448)

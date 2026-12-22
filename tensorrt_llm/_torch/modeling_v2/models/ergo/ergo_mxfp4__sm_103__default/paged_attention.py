@@ -168,7 +168,11 @@ class PageStep:
 class GlobalAttention:
     def __init__(self, config, layers, device, kv_heads: int):
         self.kv_heads = kv_heads
-        self.query_heads = 8 * kv_heads
+        self.query_heads = (
+            config.pretrained_config.num_attention_heads // config.mapping.attn_tp_size
+        )
+        if (kv_heads, self.query_heads) not in ((1, 4), (1, 8), (2, 16)):
+            raise ValueError("Unsupported rank-local query and KV head counts")
         self.layers = tuple(layers)
         max_seq = config.max_seq_len
         if not max_seq or not config.max_batch_size:
@@ -197,7 +201,10 @@ class GlobalAttention:
         )
         self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=device)
         self.counter = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
-        self.verify_plans = {r: PagedVerifyPlan.build(device, r, kv_heads) for r in (1, 9)}
+        self.verify_plans = {
+            r: PagedVerifyPlan.build(device, r, kv_heads, self.query_heads // kv_heads)
+            for r in (1, 9)
+        }
         empty = torch.zeros(1, dtype=torch.int32, device=device)
         self.decode_context = Context(empty, empty[:0], empty[:0], 0, 0, ())
         self._bindings: WeakKeyDictionary = WeakKeyDictionary()
