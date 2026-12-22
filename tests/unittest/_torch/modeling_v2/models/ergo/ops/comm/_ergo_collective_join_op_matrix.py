@@ -126,10 +126,17 @@ def check_experts(plan, replicas):
         shared = torch.randn((t, HIDDEN), generator=gen, device="cuda").bfloat16()
         shared_norm = torch.linspace(0.8, 1.2, HIDDEN, device="cuda")
         args = (plan, expert_plan, xq, ids, weights)
+        kw = {}
+        if plan.ranks == 16 and t == 9:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                shared.neg_()
+            kw["shared_stream"] = side
         tail = (shared, shared_norm, *stream)
-        ergo_collective_experts.is_valid(*args, packed, *tail)
-        out = ergo_collective_experts(*args, packed, *tail)
-        ref = ergo_collective_experts.reference(*args, checkpoint, *tail)
+        ergo_collective_experts.is_valid(*args, packed, *tail, **kw)
+        out = ergo_collective_experts(*args, packed, *tail, **kw)
+        ref = ergo_collective_experts.reference(*args, checkpoint, *tail, **kw)
         _compare(out, ref, moe=True)
 
 

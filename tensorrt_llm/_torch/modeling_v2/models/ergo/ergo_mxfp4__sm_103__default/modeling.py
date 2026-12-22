@@ -650,6 +650,7 @@ class _Target:
         self._router_logits: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor] = (
             ergo_router_logits
         )
+        self._shared_stream = None
         self._collective = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
@@ -671,6 +672,7 @@ class _Target:
                 self._router_logits = functools.partial(
                     ergo_verify_logits, RouterProjectionPlan(device, self._enable_pdl)
                 )
+                self._shared_stream = torch.cuda.Stream(device=device)
             if d.replica_offset is not None:
                 from ..kernels.replica_router import ReplicaRouterPlan
 
@@ -999,8 +1001,15 @@ class _Target:
         dtype = d.dtype
 
         pdl = self._enable_pdl
-        up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured, pdl))
-        shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured, pdl)
+        # A TP16 verification block can issue both experts from the same
+        # normalized input. The collective joins the shared stream only after
+        # the routed rows are produced. The next fork follows that join.
+        side = self._shared_stream if collective is not None and num_tokens == 9 else None
+        if side is not None:
+            side.wait_stream(torch.cuda.current_stream(x.device))
+        with torch.cuda.stream(side) if side is not None else nullcontext():
+            up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured, pdl))
+            shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured, pdl)
         # The rows the routed experts run over: this rank's, or under attention DP every
         # rank's, gathered so that the routing is the same on every rank.
         if core.attention_dp:
@@ -1044,6 +1053,7 @@ class _Target:
                 L.ffn_branch,
                 L.ffn_residual,
                 next_norm,
+                shared_stream=side,
             )
         parts = []
         for start in range(0, route_rows, _MOE_MAX_ROWS):
