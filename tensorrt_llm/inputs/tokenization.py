@@ -80,13 +80,37 @@ class MediaTokenizer(ABC):
     def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> Mapping[str, Any] | None:
         """Return the cached encoding or None to use the original tokenizer call."""
 
+    @staticmethod
+    def _supports_backend(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers import pre_tokenizers
+        from tokenizers.normalizers import NFC
+
+        backend = tokenizer.backend_tokenizer
+        pre = backend.pre_tokenizer
+        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
+        return (
+            (backend.normalizer is None or isinstance(backend.normalizer, NFC))
+            and len(parts) == 2
+            and isinstance(parts[0], pre_tokenizers.Split)
+            and isinstance(parts[1], pre_tokenizers.ByteLevel)
+            and not parts[1].add_prefix_space
+        )
+
+    @staticmethod
+    def _supports_output(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import ByteLevel
+
+        post = tokenizer.backend_tokenizer.post_processor
+        return (
+            (post is None or isinstance(post, ByteLevel))
+            and tokenizer.num_special_tokens_to_add() == 0
+            and tokenizer.pad_token_id is not None
+        )
+
     @classmethod
     def install(cls, processor: ProcessorMixin) -> None:
         """Install the adapter only for supported processor and tokenizer contracts."""
-        from tokenizers import pre_tokenizers
         from tokenizers.models import BPE
-        from tokenizers.normalizers import NFC
-        from tokenizers.processors import ByteLevel
 
         if not cls._supports(processor):
             return
@@ -95,20 +119,11 @@ class MediaTokenizer(ABC):
         if not tokenizer.is_fast:
             return
         backend = tokenizer.backend_tokenizer
-        pre = backend.pre_tokenizer
-        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
-        post = backend.post_processor
         if (
             not isinstance(backend.model, BPE)
             or backend.model.dropout is not None
-            or (backend.normalizer is not None and not isinstance(backend.normalizer, NFC))
-            or len(parts) != 2
-            or not isinstance(parts[0], pre_tokenizers.Split)
-            or not isinstance(parts[1], pre_tokenizers.ByteLevel)
-            or parts[1].add_prefix_space
-            or (post is not None and not isinstance(post, ByteLevel))
-            or tokenizer.num_special_tokens_to_add() != 0
-            or tokenizer.pad_token_id is None
+            or not cls._supports_backend(tokenizer)
+            or not cls._supports_output(tokenizer)
             or tokenizer.add_prefix_space
             or tokenizer.split_special_tokens
             or tokenizer.model_input_names != ["input_ids", "attention_mask"]
@@ -143,7 +158,9 @@ class MediaTokenizer(ABC):
 
     def __call__(self, /, *args: Any, **kwargs: Any) -> Any:
         # Check the merged HF options, including the checkpoint defaults.
-        text = args[0] if len(args) == 1 else None
+        text = args[0] if len(args) == 1 and "text" not in kwargs else None
+        if not args:
+            text = kwargs.get("text")
         if isinstance(text, list) and len(text) == 1 and isinstance(text[0], str):
             result = self._try_encode(text[0], kwargs)
             if result is not None:

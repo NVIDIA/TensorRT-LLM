@@ -53,6 +53,7 @@ from ...inputs.multimodal import (
     MultimodalParams,
     validate_multimodal_output_lengths,
 )
+from ...inputs.tokenization import MediaTokenizer
 from ...inputs.video import VideoFrameSampler, prepare_video_inputs
 from ...logger import logger
 from ...sampling_params import SamplingParams
@@ -277,6 +278,60 @@ def _gemma4_input_partitions(
     return partitions
 
 
+class _Gemma4MediaTokenizer(MediaTokenizer):
+    # A model turn can contain multiple tool calls and responses.
+    _markers = (
+        "<|turn>",
+        "<|tool_call>",
+        "<|tool_response>",
+        "<|image>",
+        "<image|>",
+        "<|audio>",
+        "<audio|>",
+    )
+
+    @staticmethod
+    def _supports(processor: "transformers.ProcessorMixin") -> bool:
+        return (
+            type(processor) is transformers.Gemma4Processor
+            and type(getattr(processor, "tokenizer", None)) is transformers.GemmaTokenizer
+        )
+
+    @staticmethod
+    def _supports_backend(tokenizer: "transformers.PreTrainedTokenizerFast") -> bool:
+        from tokenizers.normalizers import Replace
+        from tokenizers.pre_tokenizers import Split
+
+        # Both operations act on the text between isolated markers.
+        backend = tokenizer.backend_tokenizer
+        return isinstance(backend.normalizer, Replace) and isinstance(backend.pre_tokenizer, Split)
+
+    @staticmethod
+    def _supports_output(tokenizer: "transformers.PreTrainedTokenizerFast") -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        # A template can repeat the input even if it adds no special tokens.
+        post = tokenizer.backend_tokenizer.post_processor
+        identity = TemplateProcessing(single="$A", pair="$A:0 $B:1")
+        return tokenizer.pad_token_id is not None and (
+            post is None or post.__getstate__() == identity.__getstate__()
+        )
+
+    def _try_encode(
+        self, prompt: str, kwargs: dict[str, Any]
+    ) -> "transformers.BatchEncoding | None":
+        side = kwargs.get("padding_side", "left")
+        if (
+            len(prompt) >= self._min_chars
+            and kwargs.get("padding") is True
+            and isinstance(side, str)
+            and side in ("left", "right")
+            and kwargs.keys() <= {"text", "padding", "padding_side"}
+        ):
+            return transformers.BatchEncoding(self._encode(prompt))
+        return None
+
+
 class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder):
     """Preprocesses image inputs for Gemma4.
 
@@ -284,6 +339,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
     transformers; otherwise falls back to manual tokenization + image
     processing using the image processor saved in the model directory.
     """
+
+    supports_tokenization_cache = True
+    media_tokenizer = _Gemma4MediaTokenizer
 
     # Default class-level fallback. Real value computed per-instance below
     # from text_config.use_bidirectional_attention. Only 26B/31B set
@@ -311,6 +369,7 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
         config: PretrainedConfig,
         tokenizer: AutoTokenizer,
         trust_remote_code: bool = True,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -349,6 +408,9 @@ class Gemma4InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyInpu
                 "Could not load AutoProcessor for Gemma4. "
                 "Image preprocessing will use manual fallback."
             )
+
+        if enable_tokenization_cache:
+            self._init_media_tokenization_cache(self._processor)
 
         self._image_processor = None
         if self._processor is not None and hasattr(self._processor, "image_processor"):
