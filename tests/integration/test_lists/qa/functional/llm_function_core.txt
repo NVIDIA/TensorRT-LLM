@@ -555,6 +555,7 @@ disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt
 disaggregated/test_disaggregated.py::test_disaggregated_load_balance
 disaggregated/test_disaggregated.py::test_disaggregated_logprobs_serving
 disaggregated/test_disaggregated.py::test_disaggregated_mixed
+disaggregated/test_disaggregated.py::test_disaggregated_mixed_stress_test[req120-conc64-qwen3_32b_fp8_mixed_stress]
 disaggregated/test_disaggregated.py::test_disaggregated_multi_gpu
 disaggregated/test_disaggregated.py::test_disaggregated_ngram
 disaggregated/test_disaggregated.py::test_disaggregated_overlap
@@ -770,3 +771,4 @@ disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-outp
 disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-deepseek_v41_flash_nvfp4_dp_dspark_stress]
 disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-minimax_m3_nvfp4_eagle3_stress]
 stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_disagg_cancellation_marathon[marathon_python_v2_deepseek.yaml] TIMEOUT (45)
+disaggregated/test_disaggregated.py::test_disaggregated_mixed_stress_test[req10k-conc512-qwen3_32b_fp8_mixed_stress]
