@@ -426,6 +426,9 @@ def _run_worker(case: Case) -> dict:
                     outputs = sequence()
                 launches = launches[-2 * len(inputs) :]
                 for _ in range(3):
+                    if stats_per_round is not None:
+                        for stats in stats_per_round:
+                            stats.add_(1_000_000)
                     graph.replay()
             else:
                 outputs = sequence()
@@ -551,11 +554,13 @@ def _assert_results(case: Case, results: list[dict]) -> None:
             sentinel = max(spec.tokens) <= sentinel_max_tokens
             expected_launches.extend((("dispatch", sentinel), ("combine", sentinel)))
             if case.eplb:
+                replay_offset = 3_000_000 if case.graph else 0
                 expected = torch.stack(
                     [
                         torch.arange(case.model.num_experts // 2, dtype=torch.int32)
                         + r * 1000
                         + i * 100000
+                        + replay_offset
                         for r in range(case.ep_size)
                     ]
                 )

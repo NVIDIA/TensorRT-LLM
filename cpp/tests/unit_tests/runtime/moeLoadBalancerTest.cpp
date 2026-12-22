@@ -811,8 +811,14 @@ protected:
         // Verify according to expectations
         if (shouldBeUpdated)
         {
-            int const assignedExpertId
-                = mLayers[layerId]->getPlacementCpuInfo()->rankExpertIds[GetParam().epRank][slotId];
+            auto const& oldRankExpertIds = mLayers[layerId]->getPlacementCpuInfo()->oldRankExpertIds;
+            ASSERT_LT(GetParam().epRank, static_cast<int>(oldRankExpertIds.size()));
+            ASSERT_LT(slotId, static_cast<int>(oldRankExpertIds[GetParam().epRank].size()));
+            int const assignedExpertId = oldRankExpertIds[GetParam().epRank][slotId];
+            ASSERT_GE(assignedExpertId, 0)
+                << "Layer " << layerId << ", Slot " << slotId << " has invalid assigned expert at iter " << iterId;
+            ASSERT_LT(assignedExpertId, GetParam().expertCount)
+                << "Layer " << layerId << ", Slot " << slotId << " has out-of-range assigned expert at iter " << iterId;
             float const* expectedHostWeight
                 = static_cast<float const*>(mAllHostWeights[layerId][assignedExpertId].mWeightPtr);
             EXPECT_TRUE(std::equal(currentWeight.begin(), currentWeight.end(), expectedHostWeight))
