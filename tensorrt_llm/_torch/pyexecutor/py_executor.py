@@ -17443,23 +17443,21 @@ class PyExecutor:
         # rejection keeps them intact.
         route_capture = getattr(getattr(self, "model_engine", None),
                                 "route_capture", None)
-        on_cleared = None
-        if isinstance(self.kv_cache_manager, KVCacheManagerV2):
+        manager = self.kv_cache_manager
+        if isinstance(manager, KVCacheManagerV2):
             clear_routes = None
             if route_capture is not None:
-                open_ids = list(
-                    getattr(self.kv_cache_manager, "kv_cache_map", ()))
+                open_ids = list(getattr(manager, "kv_cache_map", ()))
                 clear_routes = partial(route_capture.clear_shared,
                                        open_request_ids=open_ids)
-            on_cleared = self._build_v2_reuse_clear_callback(clear_routes)
-        if on_cleared is not None and isinstance(self.kv_cache_manager,
-                                                 KVCacheManagerV2):
-            self.kv_cache_manager.reset_reuse_state(on_cleared=on_cleared)
+            manager.reset_reuse_state(
+                on_cleared=self._build_v2_reuse_clear_callback(clear_routes))
+            route_capture = None
         else:
-            self.kv_cache_manager.reset_reuse_state()
+            manager.reset_reuse_state()
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.reset_reuse_state()
-        if route_capture is not None and on_cleared is None:
+        if route_capture is not None:
             route_capture.clear_shared()
 
     def invalidate_v1_prefix_cache_for_sleep(
