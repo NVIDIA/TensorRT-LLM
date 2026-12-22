@@ -2791,7 +2791,8 @@
                             "type": "number"
                           },
                           "acceptance_rate_window_size": {
-                            "minimum": 1
+                            "minimum": 1,
+                            "type": "integer"
                           }
                         },
                         "required": [
@@ -13043,7 +13044,8 @@
                         "type": "number"
                       },
                       "acceptance_rate_window_size": {
-                        "minimum": 1
+                        "minimum": 1,
+                        "type": "integer"
                       }
                     },
                     "required": [
@@ -13708,7 +13710,8 @@
                                 "type": "number"
                               },
                               "acceptance_rate_window_size": {
-                                "minimum": 1
+                                "minimum": 1,
+                                "type": "integer"
                               }
                             },
                             "required": [
@@ -13744,7 +13747,8 @@
                             "type": "number"
                           },
                           "acceptance_rate_window_size": {
-                            "minimum": 1
+                            "minimum": 1,
+                            "type": "integer"
                           }
                         },
                         "required": [
@@ -14924,7 +14928,8 @@
                                 "type": "number"
                               },
                               "acceptance_rate_window_size": {
-                                "minimum": 1
+                                "minimum": 1,
+                                "type": "integer"
                               }
                             },
                             "required": [
@@ -14960,7 +14965,8 @@
                             "type": "number"
                           },
                           "acceptance_rate_window_size": {
-                            "minimum": 1
+                            "minimum": 1,
+                            "type": "integer"
                           }
                         },
                         "required": [

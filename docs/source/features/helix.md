@@ -153,6 +153,11 @@ the prompt of a request in a way a CP rank cannot rebuild from its slice:
 When the deployment leaves `enable_block_reuse` unset, such a server turns block
 reuse off with a warning. Options that need block reuse then fail at startup
 instead, such as branch snapshots, SWA endpoint rewind and the disk copy options.
+Such a server publishes no reusable KV cache blocks. With
+`bounded_replay_on_generation: false` (the default), conditional disaggregation
+therefore sends every request to it through a context server. Leave that
+frontend option off with such a server, because it rejects a request that
+skips the context server.
 
 Such a server also refuses the speculative settings that turn speculation off
 within a request: `max_concurrency`, `draft_len_schedule` and the acceptance-rate

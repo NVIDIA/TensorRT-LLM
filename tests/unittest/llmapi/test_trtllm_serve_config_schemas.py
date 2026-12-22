@@ -2473,6 +2473,19 @@ _HELIX_V1 = {
         (
             {
                 **_DISAGGREGATED_HELIX,
+                "speculative_config": {
+                    "decoding_type": "NGram",
+                    "max_draft_len": 3,
+                    "max_matching_ngram_size": 2,
+                    "acceptance_rate_window_size": None,
+                    "acceptance_rate_threshold": 0.5,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
                 "context_parallel_size": 1,
                 "enable_return_routed_experts": True,
             },

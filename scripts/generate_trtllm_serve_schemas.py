@@ -368,7 +368,8 @@ def _helix_launch_rules(setting: Callable[[str, dict], dict] = _is_set_to) -> li
             {
                 "type": "object",
                 "properties": {
-                    "acceptance_rate_window_size": {"minimum": 1},
+                    # A null window turns the gate off, as at runtime.
+                    "acceptance_rate_window_size": {"type": "integer", "minimum": 1},
                     "acceptance_rate_threshold": {"type": "number"},
                 },
                 "required": ["acceptance_rate_window_size", "acceptance_rate_threshold"],

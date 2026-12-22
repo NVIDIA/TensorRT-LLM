@@ -677,13 +677,14 @@ def test_disaggregated_helix_ranks_ban_what_the_whole_prompt_bans(feature: str) 
         # One new token, then several at once (accepted drafts).
         for new_tokens in ([3], [4, 9, 9]):
             index = handler._ngram_index_caches.get(request)
+            index_tokens = None if index is None else index.tokens
             for token in new_tokens:
                 request.add_new_token(token, 0)
             bans.append(handler.generate_ban_list([request], [1], [1], ngram_sizes))
             if ngram_sizes[0] and len(new_tokens) == 1:
                 # One new token extends the n-gram index in place instead of rebuilding it.
-                assert index is not None
-                assert handler._ngram_index_caches[request].tokens is index.tokens
+                assert index_tokens is not None
+                assert handler._ngram_index_caches[request].tokens is index_tokens
         # A speculative rollback retracts generated tokens only, so the index is rebuilt
         # from the whole prompt without the retracted windows.
         request.set_generated_tokens([[*generated, 3, 4]])

@@ -365,16 +365,17 @@ def test_disaggregated_helix_ranks_seed_the_watermark_from_the_whole_prompt(
         handler.observe([request])
         assert handler.is_enabled(1)
         count = handler._count[1].item()
-        # The positions that take the keyed draw: the context after 7 8 9 is a repeat.
+        # The seed each position is keyed with, and whether it takes the keyed draw: the
+        # context after 7 8 9 is a repeat.
         active = []
         for token in (8, 9, 5):
             rows = handler.plan_reference(slots, enabled)
-            active.append(rows.active[0].tolist())
+            active.append((rows.seeds[0].tolist(), rows.active[0].tolist()))
             handler.commit_reference(rows, torch.tensor([token]))
         results.append((count, active))
     assert results[0][0] > 0  # the prompt holds contexts to skip
     if deduplicate_contexts == "all" and prompt is LONG_PROMPT:
-        assert results[0][1][-1] == [False]
+        assert results[0][1][-1][1] == [False]
     assert all(result == results[0] for result in results)
 
 
