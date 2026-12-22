@@ -203,10 +203,11 @@ def _assert_ue8m0(s: torch.Tensor) -> None:
     bits = s.view(torch.int32)
     exp = (bits >> 23) & 0xFF
     exact = ((bits & 0x807FFFFF) == 0) & (exp > 0) & (exp < 255)
-    assert bool(exact.all()), (
-        f"weight_scale: {int((~exact).sum())} of {s.numel()} block scales are not a positive "
-        "normal power of two (UE8M0); the scale layouts below would change their values"
-    )
+    if not bool(exact.all()):
+        raise ValueError(
+            f"weight_scale: {int((~exact).sum())} of {s.numel()} block scales are not a positive "
+            "normal power of two (UE8M0); the scale layouts below would change their values"
+        )
 
 
 def _deepgemm_sf(s: torch.Tensor, core) -> torch.Tensor:
@@ -226,22 +227,22 @@ def _deepgemm_sf(s: torch.Tensor, core) -> torch.Tensor:
 def block_sf(s: torch.Tensor, core) -> torch.Tensor:
     """An FP8 linear's block scales as stored, fp32 `[N/128, 1, K/128, 1]`: squeezed to the
     `[N/128, K/128]` grid, then in DeepGEMM's packed UE8M0 operand."""
-    assert s.dim() == 4 and s.shape[1] == 1 and s.shape[3] == 1, (
-        f"FP8 block scale stored as {tuple(s.shape)}, not [N/128, 1, K/128, 1]"
-    )
+    if not (s.dim() == 4 and s.shape[1] == 1 and s.shape[3] == 1):
+        raise ValueError(f"FP8 block scale stored as {tuple(s.shape)}, not [N/128, 1, K/128, 1]")
     return _deepgemm_sf(s.reshape(s.shape[0], s.shape[2]), core)
 
 
 def shared_scalar(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
     """One per-tensor scalar the checkpoint stores several times (`w1`'s and `w3`'s, or every
-    expert's of the window): asserted the same value everywhere, then that value."""
+    expert's of the window): verified equal everywhere, then that value."""
     first = t[0]
     if not first.is_meta:
         values = torch.stack(t)
-        assert bool((values == first).all()), (
-            f"{int((values != first).sum())} of {len(t)} copies of one shared scale differ from "
-            f"the first, {first.item()!r}"
-        )
+        if not bool((values == first).all()):
+            raise ValueError(
+                f"{int((values != first).sum())} of {len(t)} copies of one shared scale differ "
+                f"from the first, {first.item()!r}"
+            )
     return first
 
 
@@ -353,12 +354,108 @@ def _shard_files(core, weights) -> tuple[Path, dict[str, str]] | None:
     return Path(root), weight_map
 
 
+_WARM_CHUNK_BYTES = 64 << 20
+_WARM_STRIPE_ALIGN = 1 << 20
+
+
+def _local_shard_comm(core):
+    """Node-local MPI communicator shared by ranks loading together, or None when uncoordinated."""
+    mapping = getattr(getattr(core, "model_config", None), "mapping", None)
+    if mapping is None or mapping.world_size <= 1:
+        return None
+    from tensorrt_llm._utils import local_mpi_comm, mpi_disabled, mpi_world_size
+
+    if mpi_disabled() or mpi_world_size() != mapping.world_size:
+        return None
+    try:
+        comm = local_mpi_comm()
+    except RuntimeError:
+        return None
+    return comm if comm.Get_size() > 1 else None
+
+
+def _warm_shard_stripe(size: int, local_rank: int, local_size: int) -> tuple[int, int]:
+    """Contiguous, 1 MiB-aligned byte range `[start, end)` warmed by `local_rank`."""
+    if size <= 0 or local_size <= 1:
+        return 0, max(0, size)
+    per_rank = (
+        ((size + local_size - 1) // local_size + _WARM_STRIPE_ALIGN - 1)
+        // _WARM_STRIPE_ALIGN
+        * _WARM_STRIPE_ALIGN
+    )
+    start = min(size, local_rank * per_rank)
+    end = min(size, (local_rank + 1) * per_rank)
+    return start, end
+
+
+def _warm_shard(path: Path, local_rank: int = 0, local_size: int = 1) -> None:
+    """Sequentially read this rank's stripe of a shard file into the node's page cache.
+
+    Populating the shard with large sequential reads avoids fine-grained mmap page faults
+    when `safe_open` slices tensors from network or erasure-coded parallel filesystems.
+    Best-effort: `OSError` and `MemoryError` fall back to normal demand-paged reads.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        size = os.fstat(fd).st_size
+        start, end = _warm_shard_stripe(size, local_rank, local_size)
+        if start >= end:
+            return
+        try:
+            os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_SEQUENTIAL)
+        except OSError:
+            pass
+        os.lseek(fd, start, os.SEEK_SET)
+        buf = bytearray(min(_WARM_CHUNK_BYTES, end - start))
+        view = memoryview(buf)
+        remaining = end - start
+        while remaining > 0:
+            n = os.readv(fd, [view[: min(len(buf), remaining)]])
+            if n <= 0:
+                break
+            remaining -= n
+    except (OSError, MemoryError):
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _sync_local_error(
+    local_comm,
+    local_rank: int,
+    local_err: Exception | None,
+    context: str,
+    after_sync=None,
+) -> None:
+    """Synchronize node-local ranks via `allgather` and raise on every rank if any rank failed."""
+    payload = None if local_err is None else (local_rank, type(local_err).__name__, str(local_err))
+    errors = local_comm.allgather(payload)
+    if after_sync is not None:
+        try:
+            after_sync()
+        except OSError:
+            pass
+    first_err = next((e for e in errors if e is not None), None)
+    if first_err is not None:
+        if local_err is not None:
+            raise local_err
+        failed_rank, err_type, err_msg = first_err
+        raise RuntimeError(
+            f"Local rank {failed_rank} failed during {context}: {err_type}: {err_msg}"
+        )
+
+
 def _drop_page_cache(path: Path) -> None:
     """Advise the kernel to drop a consumed shard file's cached pages. Advice only: a
-    filesystem that ignores it costs memory pressure, not correctness. Every rank reads every
-    shard file, a node's ranks through that node's page cache, so the advice can also drop pages
-    a sibling rank has yet to read, which that rank then reads again from disk; the kernel keeps
-    the pages a process has mapped."""
+    filesystem that ignores it costs memory pressure, not correctness. When ranks share a
+    node-local communicator, only local rank 0 calls this after all local ranks finish the
+    shard so siblings read from the warmed page cache without re-fetching from storage."""
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError:
@@ -368,7 +465,10 @@ def _drop_page_cache(path: Path) -> None:
     except OSError:
         pass
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 # --- which layers carry a weight ---
@@ -502,24 +602,27 @@ def _check_expert_scalars(scalars: dict[str, torch.Tensor], d) -> None:
         }
         for (proj, s), t in v.items():
             bad = (~(torch.isfinite(t) & (t > 0))).nonzero().flatten()
-            assert bad.numel() == 0, (
-                f"layers.{i}: {proj}.{s} of expert {int(bad[0])} is {t[bad[0]].item()!r}, "
-                "not a positive finite scale"
-            )
+            if bad.numel() != 0:
+                raise ValueError(
+                    f"layers.{i}: {proj}.{s} of expert {int(bad[0])} is {t[bad[0]].item()!r}, "
+                    "not a positive finite scale"
+                )
         for s in EXPERT_SCALARS:
             bad = (v["w1", s] != v["w3", s]).nonzero().flatten()
-            assert bad.numel() == 0, (
-                f"layers.{i}: w1 and w3 {s} differ on {bad.numel()} of {len(experts)} experts, "
-                f"first expert {int(bad[0])}: {v['w1', s][bad[0]].item()!r} vs "
-                f"{v['w3', s][bad[0]].item()!r}"
-            )
+            if bad.numel() != 0:
+                raise ValueError(
+                    f"layers.{i}: w1 and w3 {s} differ on {bad.numel()} of {len(experts)} experts, "
+                    f"first expert {int(bad[0])}: {v['w1', s][bad[0]].item()!r} vs "
+                    f"{v['w3', s][bad[0]].item()!r}"
+                )
         for proj in ("w1", "w2"):
             isc = v[proj, "input_scale"]
             bad = (isc != isc[0]).nonzero().flatten()
-            assert bad.numel() == 0, (
-                f"layers.{i}: {proj}.input_scale is not one value over the experts: expert "
-                f"{int(bad[0])} stores {isc[bad[0]].item()!r}, expert 0 {isc[0].item()!r}"
-            )
+            if bad.numel() != 0:
+                raise ValueError(
+                    f"layers.{i}: {proj}.input_scale is not one value over the experts: expert "
+                    f"{int(bad[0])} stores {isc[bad[0]].item()!r}, expert 0 {isc[0].item()!r}"
+                )
 
 
 def _read_scalars(keys: list[str], weights, shards) -> dict[str, torch.Tensor]:
@@ -799,7 +902,20 @@ class MistralLarge4Weights(ABC):
     def load_checkpoint(self, model, checkpoint_dir) -> None:
         """Fill every declared weight from a checkpoint directory, which is what the engine
         loads: `load` over the directory's keys, every source read from its shard file."""
-        directory, weight_map = checkpoint_shards(checkpoint_dir)
+        local_comm = _local_shard_comm(model.model)
+        local_rank = local_comm.Get_rank() if local_comm is not None else 0
+        local_err: Exception | None = None
+        directory: Path | None = None
+        weight_map: dict[str, str] | None = None
+        try:
+            directory, weight_map = checkpoint_shards(checkpoint_dir)
+        except Exception as exc:
+            if local_comm is None:
+                raise
+            local_err = exc
+        if local_comm is not None:
+            _sync_local_error(local_comm, local_rank, local_err, "checkpoint index discovery")
+        assert directory is not None and weight_map is not None
         self.load(model, weight_map, shards=(directory, weight_map))
 
     def load(self, model, weights, shards=None) -> None:
@@ -816,7 +932,6 @@ class MistralLarge4Weights(ABC):
         the MoE runner's layout, so a second `load` starts again from the stored bytes.
         """
         core = model.model
-        manifest = self.manifest(core)
         consumed: set = set()
 
         def fill(param, ckpt, entry, index, transform, shard) -> None:
@@ -831,55 +946,111 @@ class MistralLarge4Weights(ABC):
                 if transform is not None:
                     # A column shard is a strided view: make it dense before a transform reads it.
                     src = transform(src.to(dst.device, non_blocking=True).contiguous(), core)
-            assert tuple(dst.shape) == tuple(src.shape), (ckpt, tuple(dst.shape), tuple(src.shape))
-            assert src.dtype == dst.dtype, (ckpt, src.dtype, dst.dtype)
+            if tuple(dst.shape) != tuple(src.shape):
+                raise ValueError(
+                    f"checkpoint tensor {ckpt!r} has shape {tuple(src.shape)}, "
+                    f"expected {tuple(dst.shape)}"
+                )
+            if src.dtype != dst.dtype:
+                raise ValueError(
+                    f"checkpoint tensor {ckpt!r} has dtype {src.dtype}, expected {dst.dtype}"
+                )
             dst.copy_(src, non_blocking=True)
             consumed.update(_keys(ckpt))
 
-        assert set(manifest.keys()) == set(core.w.keys()), (
-            "manifest/parameter drift",
-            sorted(set(manifest.keys()) ^ set(core.w.keys()))[:12],
-        )
-        d = self.dims(core)
-        plan = [
-            (core.w[param_key], ckpt, index, transform, shard)
-            for param_key, sources in manifest.items()
-            for ckpt, index, transform, shard in sources
-        ]
-        plan.append((model.lm_head.weight, "output.weight", None, None, self.lm_head_shard(d)))
-        scalar_keys = _expert_scalar_keys(d)
-        for key in (*(k for row in plan for k in _keys(row[1])), *scalar_keys):
-            assert key in weights, f"checkpoint key missing: {key}"
-        if shards is None:
-            shards = _shard_files(core, weights)
-        scalars = _read_scalars(scalar_keys, weights, shards)
-        _check_expert_scalars(scalars, d)
-
+        # Coordinate node-local ranks only when called with explicit shard files (`load_checkpoint`);
+        # dictionary-backed `load_weights` calls remain independent per rank.
+        local_comm = _local_shard_comm(core) if shards is not None else None
+        local_rank = local_comm.Get_rank() if local_comm is not None else 0
+        local_size = local_comm.Get_size() if local_comm is not None else 1
+        pre_err: Exception | None = None
+        d = None
+        scalars: dict = {}
         streamed = []
-        for param, ckpt, index, transform, shard in plan:
-            if all(k in scalars for k in _keys(ckpt)):
-                entry = tuple(scalars[k] for k in _keys(ckpt))
-                entry = entry if isinstance(ckpt, tuple) else entry[0]
-                fill(param, ckpt, entry, index, transform, shard)
-            else:
-                assert isinstance(ckpt, str), f"a key tuple of other than expert scalars: {ckpt}"
-                streamed.append((param, ckpt, index, transform, shard))
+        by_file: dict[str, list] = collections.defaultdict(list)
+        try:
+            manifest = self.manifest(core)
+            assert set(manifest.keys()) == set(core.w.keys()), (
+                "manifest/parameter drift",
+                sorted(set(manifest.keys()) ^ set(core.w.keys()))[:12],
+            )
+            d = self.dims(core)
+            plan = [
+                (core.w[param_key], ckpt, index, transform, shard)
+                for param_key, sources in manifest.items()
+                for ckpt, index, transform, shard in sources
+            ]
+            plan.append((model.lm_head.weight, "output.weight", None, None, self.lm_head_shard(d)))
+            scalar_keys = _expert_scalar_keys(d)
+            for key in (*(k for row in plan for k in _keys(row[1])), *scalar_keys):
+                if key not in weights:
+                    raise ValueError(f"checkpoint key missing: {key}")
+            if shards is None:
+                shards = _shard_files(core, weights)
+            scalars = _read_scalars(scalar_keys, weights, shards)
+            _check_expert_scalars(scalars, d)
+
+            for param, ckpt, index, transform, shard in plan:
+                if all(k in scalars for k in _keys(ckpt)):
+                    entry = tuple(scalars[k] for k in _keys(ckpt))
+                    entry = entry if isinstance(ckpt, tuple) else entry[0]
+                    fill(param, ckpt, entry, index, transform, shard)
+                else:
+                    assert isinstance(ckpt, str), (
+                        f"a key tuple of other than expert scalars: {ckpt}"
+                    )
+                    streamed.append((param, ckpt, index, transform, shard))
+            if shards is not None:
+                _, weight_map = shards
+                for row in streamed:
+                    by_file[weight_map[row[1]]].append(row)
+        except Exception as exc:
+            if local_comm is None:
+                raise
+            pre_err = exc
+        if local_comm is not None:
+            _sync_local_error(local_comm, local_rank, pre_err, "checkpoint preflight")
         if shards is None:
             for param, ckpt, index, transform, shard in streamed:
                 fill(param, ckpt, weights[ckpt], index, transform, shard)
         else:
-            directory, weight_map = shards
-            by_file: dict[str, list] = collections.defaultdict(list)
-            for row in streamed:
-                by_file[weight_map[row[1]]].append(row)
+            directory, _ = shards
             on_device = model.lm_head.weight.device.type == "cuda"
-            for name in sorted(by_file):
-                with safe_open(str(directory / name), framework="pt", device="cpu") as handle:
-                    for param, ckpt, index, transform, shard in by_file[name]:
-                        fill(param, ckpt, handle.get_slice(ckpt), index, transform, shard)
-                if on_device:
-                    torch.cuda.synchronize()
-                _drop_page_cache(directory / name)
+            shard_names = (
+                sorted({n for names in local_comm.allgather(list(by_file)) for n in names})
+                if local_comm is not None
+                else sorted(by_file)
+            )
+            for name in shard_names:
+                fpath = directory / name
+                _warm_shard(fpath, local_rank, local_size)
+                if local_comm is not None:
+                    local_comm.Barrier()
+                rows = by_file.get(name)
+                local_err: Exception | None = None
+                if rows:
+                    try:
+                        with safe_open(str(fpath), framework="pt", device="cpu") as handle:
+                            for param, ckpt, index, transform, shard in rows:
+                                fill(param, ckpt, handle.get_slice(ckpt), index, transform, shard)
+                        if on_device:
+                            torch.cuda.synchronize()
+                    except Exception as exc:
+                        if local_comm is None:
+                            raise
+                        local_err = exc
+                if local_comm is not None:
+                    _sync_local_error(
+                        local_comm,
+                        local_rank,
+                        local_err,
+                        f"loading shard {name}",
+                        after_sync=(lambda p=fpath: _drop_page_cache(p))
+                        if local_rank == 0
+                        else None,
+                    )
+                elif local_rank == 0:
+                    _drop_page_cache(fpath)
         # Every source has landed: rearrange each expert in place, one at a time.
         for entry in self._entries(d):
             if entry.layout is None:
@@ -895,10 +1066,12 @@ class MistralLarge4Weights(ABC):
             torch.cuda.synchronize()
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(core, weights)
-        assert leftover == set(expected), (
-            "checkpoint coverage: unexpected "
-            f"{sorted(leftover - set(expected))[:8]}, missed {sorted(set(expected) - leftover)[:8]}"
-        )
+        if leftover != set(expected):
+            raise ValueError(
+                "checkpoint coverage: unexpected "
+                f"{sorted(leftover - set(expected))[:8]}, "
+                f"missed {sorted(set(expected) - leftover)[:8]}"
+            )
         not_loaded = collections.Counter(expected.values())
         logger.info(
             f"modeling_v2 weights: {len(consumed)} checkpoint tensors loaded "

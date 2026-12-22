@@ -446,7 +446,11 @@ async def test_responses_request_waits_for_a_seat_at_the_prior(fleet):
         )
     service = OpenAIDisaggregatedService(config, coordinator, client_factory=_client_factory)
     gen_router = service._gen_router
-    local = gen_router._local if fleet else gen_router
+    if fleet:
+        assert isinstance(gen_router, CoordinatorDelegatingRouter)
+        local = gen_router._local
+    else:
+        local = gen_router
     assert isinstance(local, PooledLoadBalancingRouter)
     prior = olp.priority_of(olp.PRIOR_TOKENS)
     for client_priority in (0.0, 1.0):

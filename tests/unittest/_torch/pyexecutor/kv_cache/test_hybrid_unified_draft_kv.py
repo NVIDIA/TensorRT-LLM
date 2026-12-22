@@ -96,13 +96,7 @@ def _creator(
         draft_len_schedule=None,
     )
     creator._draft_config = draft
-    creator._mapping = SimpleNamespace(
-        pp_size=1,
-        cp_size=1,
-        tp_size=tp_size,
-        enable_attention_dp=True,
-        pp_layers=lambda num_layers: list(range(num_layers)),
-    )
+    creator._mapping = Mapping(world_size=tp_size, tp_size=tp_size, enable_attention_dp=True)
     creator._tokens_per_block = 128
     creator._max_seq_len = 4096
     creator._unification_max_seq_len = 4096
@@ -598,9 +592,7 @@ def test_fp4_mla_transfer_ids_of_appended_draft_layers():
 def test_helix_target_shares_only_with_a_helix_sharding_drafter(reads_helix_pages):
     # Kimi K3 helix8 generation: TP1 x CP8, no attention DP.
     creator = _creator(tp_size=1, is_disagg=True)
-    creator._mapping.cp_size = 8
-    creator._mapping.enable_attention_dp = False
-    creator._mapping.has_cp_helix = lambda: True
+    creator._mapping = Mapping(world_size=8, cp_size=8, cp_config={"cp_type": "HELIX"})
     creator._model_engine.model.draft_model.reads_helix_sharded_ctx_pages = reads_helix_pages
 
     blocker = creator._dflash_unify_blocker()

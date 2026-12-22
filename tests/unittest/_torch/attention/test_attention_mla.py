@@ -545,6 +545,43 @@ def test_mla_helix_fp4_rejected_before_context_dispatch(cached_tokens) -> None:
     backend.append_fp4_mla_context_cache.assert_not_called()
 
 
+# Pre-merge cells cover both KV cache managers, both KV cache dtypes, single
+# and multi-layer caches, standard and MTP decode (q=1, 4), and short/long/
+# large-batch/random prompt shapes while marking the remaining cross-product
+# post_merge. Partial-dict cells let pre_merge_cells.py fail collection if a
+# referenced parameter value drifts.
+# (kv_cache_dtype, num_layers, generation_seq_len_q, context_sequence_lengths index, v2_kv_cache or None for both)
+_MLA_PRE_MERGE = [
+    (torch.bfloat16, 1, 1, 0, None),
+    (torch.bfloat16, 2, 4, 1, None),
+    (torch.bfloat16, 1, 1, 4, True),
+    (torch.bfloat16, 1, 4, 2, True),
+    (torch.bfloat16, 2, 1, 3, False),
+    (torch.bfloat16, 1, 1, 5, True),
+    (torch.float8_e4m3fn, 1, 1, 0, None),
+    (torch.float8_e4m3fn, 2, 4, 3, True),
+    (torch.float8_e4m3fn, 1, 4, 1, False),
+    (torch.float8_e4m3fn, 2, 1, 5, True),
+]
+
+PRE_MERGE_CELLS = {
+    "test_attention_mla": [{
+        "scenario":
+        Scenario(kv_cache_dtype=dtype,
+                 num_layers=layers,
+                 kv_cache_tokens_per_block=tokens_per_block),
+        "context_sequence_lengths":
+        context_sequence_lengths[lens_idx],
+        "generation_seq_len_q":
+        q_len,
+        **({} if v2 is None else {
+               "v2_kv_cache": v2
+           }),
+    } for dtype, layers, q_len, lens_idx, v2 in _MLA_PRE_MERGE
+                           if dtype in kv_cache_dtype_list],
+}
+
+
 # Convert parameterized tests to pytest parametrize
 @pytest.mark.parametrize("scenario", scenarios, ids=lambda x: f"scenario: {x}")
 @pytest.mark.parametrize("context_sequence_lengths",
@@ -1026,6 +1063,7 @@ def _run_test_for_backend(backend_name,
             if key.endswith("_list"):
                 print(f"{key}: [{val[0].shape}] * {len(val)}")
             else:
+                assert isinstance(val, torch.Tensor)
                 print(f"{key}: {val.shape}")
 
     rope_cos_sin = torch.tensor(
@@ -1135,10 +1173,9 @@ def _run_test_for_backend(backend_name,
                     SamplingParams()._get_sampling_config()),
                 is_streaming=False,
             )
-            req.paged_kv_block_ids = []
             beam_width = 1
             request_list.append(req)
-            if v2_kv_cache:
+            if isinstance(kv_cache_manager, KVCacheManagerV2):
                 kv_cache = kv_cache_manager._create_kv_cache(req_id, None, None)
                 success = kv_cache.resume(
                     torch.cuda.current_stream().cuda_stream)
@@ -1169,7 +1206,7 @@ def _run_test_for_backend(backend_name,
             if step > 0:
                 for req_id in range(len(context_sequence_lengths)):
                     for _ in range(generation_seq_len_q):
-                        if v2_kv_cache:
+                        if isinstance(kv_cache_manager, KVCacheManagerV2):
                             kv_cache = kv_cache_manager.kv_cache_map[req_id]
                             kv_cache.capacity += 1
                         else:
@@ -1342,12 +1379,9 @@ def _run_test_for_backend(backend_name,
                                                     device=fused_q.device)
                         fmha_scheduler_counter = torch.empty(
                             1, dtype=torch.uint32, device=fused_q.device)
-                        has_fp8_kv_cache = gen_layers[
-                            layer_idx].has_fp8_kv_cache if hasattr(
-                                gen_layers[layer_idx],
-                                'has_fp8_kv_cache') else False
-
-                        if has_fp8_kv_cache:
+                        layer = gen_layers[layer_idx]
+                        assert isinstance(layer, mla_module.TrtllmAttention)
+                        if layer.has_fp8_kv_cache:
                             mla_bmm1_scale = torch.empty(2,
                                                          dtype=torch.float32,
                                                          device=fused_q.device)
@@ -1364,7 +1398,7 @@ def _run_test_for_backend(backend_name,
                             mla_bmm2_scale = None
                             quant_q_buffer = None
 
-                        gen_layers[layer_idx].mla_rope_generation(
+                        layer.mla_rope_generation(
                             fused_q, q_pe_for_gen, latent_cache_for_gen,
                             attn_metadata, cu_q_seqlens, cu_kv_seqlens,
                             fmha_scheduler_counter, mla_bmm1_scale,

@@ -290,6 +290,9 @@ def _run_steps(rank: int) -> list[str]:
         MoeLoadBalancerIterContext,
         maybe_create_moe_load_balancer,
     )
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.manager import (
+        PerLayerDynamicMoeLoadBalancer,
+    )
     from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
     from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import (
         BreakableCUDAGraphRunner,
@@ -379,6 +382,7 @@ def _run_steps(rank: int) -> list[str]:
             moes.append(moe)
             refs.append(ref)
         layers = [moe.layer_load_balancer for moe in moes]
+        assert isinstance(balancer, PerLayerDynamicMoeLoadBalancer)
         if (balancer.planner, balancer.auxiliary_sms) != ("halo_r", 16):
             errors.append(f"rank {rank}: planner {balancer.planner}, {balancer.auxiliary_sms} SMs")
         records = [_record_routes(layer) for layer in layers]

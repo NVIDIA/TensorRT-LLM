@@ -56,7 +56,12 @@ def prefetcher(monkeypatch):
     # These pure-logic tests may themselves run under xdist; pin the worker
     # marker off so the prefetcher's xdist guard does not disable it here.
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    p = SessionPrefetcher()
+
+    class RecordingPrefetcher(SessionPrefetcher):
+        built: list[int]
+        warmed: list[str]
+
+    p = RecordingPrefetcher()
     # Record build/warm triggers instead of spawning MPI pools/reading weights.
     built, warmed = [], []
 
@@ -664,8 +669,12 @@ def test_patch_targets_cover_all_library_construction_sites():
 
     root = Path(tensorrt_llm.__file__).parent
     # mpi_session.py defines the class (and the MGMN server path, which
-    # legitimately builds its own pool outside the bare-LLM() seams).
-    exempt = {"tensorrt_llm.executor.mpi_session"}
+    # legitimately builds its own pool outside the bare-LLM() seams);
+    # engine_controller.py manages its own wait_shutdown=False supervised pool.
+    exempt = {
+        "tensorrt_llm.executor.mpi_session",
+        "tensorrt_llm.llmapi.engine_client.engine_controller",
+    }
     offenders = []
     for py in root.rglob("*.py"):
         if re.search(r"(?<![\w.])MpiPoolSession\(", py.read_text(errors="ignore")):

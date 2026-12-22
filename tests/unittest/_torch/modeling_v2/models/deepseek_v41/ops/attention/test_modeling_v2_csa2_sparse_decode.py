@@ -461,7 +461,9 @@ def test_bf16_query_of_an_eager_step():
 
 
 @GEN_FMHA
-def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output():
+@pytest.mark.parametrize("force_cute", [False, True])
+def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output(monkeypatch, force_cute):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
         csa2_rope_table,
@@ -470,6 +472,8 @@ def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output():
         csa2_stock_rope_table,
     )
 
+    if force_cute:
+        monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _device: False)
     s = csa2_gen_fmha_decode.CELLS[0].spec
     c = _fmha_case(s, 1)
     n = c["q"].shape[0]
@@ -477,10 +481,15 @@ def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output():
     tile = csa2_gen_fmha_tile(DEV, n, n, FMHA_TOPK)
     cos_sin = csa2_stock_rope_table(csa2_rope_table(64, 8192, 0, 10000.0, 1.0, 32, 1, DEV))
     args, kw = _fmha_args(c, tile, q8.clone(), 2, group="mx")
+    # BF16 attention does not touch the counter. Only bank staging can clear it.
+    tile.prepared_counter.fill_(37)
     bf16 = csa2_gen_fmha_decode(*args, **kw)
+    assert tile.prepared_counter.item() == 0
+    tile.prepared_counter.fill_(37)
     args, kw = _fmha_args(c, tile, q8.clone(), 2, group="mx", mxfp8_out=(c["pos"], cos_sin))
     with validating(csa2_gen_fmha_decode):
         data, scales = csa2_gen_fmha_decode(*args, **kw)
+    assert tile.prepared_counter.item() == 0
     want_data, want_scales = inverse_rope_mxfp8(bf16.reshape(n, -1), c["pos"], cos_sin, 8)
     assert torch.equal(data.view(torch.uint8), want_data.view(torch.uint8).view(data.shape))
     assert torch.equal(scales.view(torch.uint8), want_scales.view(torch.uint8).reshape(-1))
@@ -579,6 +588,23 @@ def test_staged_context_cells(cell, certifying):  # noqa: F811
     assert torch.equal(again, got), (
         "a repeated forward over the same rows is the same launch sequence"
     )
+
+
+@STAGED
+def test_staged_context_keeps_the_native_backend_under_a_provider_override(monkeypatch):
+    """`TRTLLM_CSA2_COMPUTE_BACKEND=prims_ts` does not reach the operator's stock backend, which it
+    builds, from an empty cache, as the native FP8 provider: the cell still matches its reference."""
+    import importlib
+
+    staged = importlib.import_module(
+        "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context"
+    )
+    monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "prims_ts")
+    monkeypatch.setattr(staged, "_BACKENDS", {})
+    _, args = _staged_case(csa2_staged_context.CELLS[0].spec)
+    assert _rel(csa2_staged_context(*args), csa2_staged_context.reference(*args)) < 6e-2
+    (attn,) = staged._BACKENDS.values()
+    assert attn.compute_backend == "trtllm" and attn.native_fp8
 
 
 @STAGED

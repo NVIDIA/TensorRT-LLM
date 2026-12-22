@@ -222,7 +222,6 @@ def test_edge_resize_keeps_a_factor_on_each_side():
     processor = object.__new__(Cosmos3EdgeImageProcessor)
     processor.merge_size = 2
     processor.patch_size = 16
-    processor.size = {"shortest_edge": 1024, "longest_edge": 65536}
     captured = {}
 
     def capture_resize(image, size, resample):
@@ -401,6 +400,9 @@ def test_patch_merger_intermediate_width_is_optional():
 
 
 class TestCosmos3Edge(Cosmos3MropeTestBase):
+    # Eight frames at temporal patch size 1 take about 16.4k prompt tokens.
+    video_token_budget = 32768
+
     def setUp(self):
         checkpoint = cosmos3_edge_checkpoint()
         if not os.path.isdir(os.path.join(checkpoint, "transformer")):

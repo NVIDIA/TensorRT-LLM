@@ -13,7 +13,7 @@ from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._torch.models.modeling_utils import \
     resolve_recurrent_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
-    allow_long_max_model_len, infer_max_seq_len_from_config, is_hybrid_linear,
+    allow_long_max_model_len, infer_max_seq_len_from_config,
     load_pretrained_config)
 from tensorrt_llm._torch.pyexecutor.model_loader import \
     validate_and_set_kv_cache_quant
@@ -78,11 +78,10 @@ def _is_hybrid_recurrent_model(pretrained_config) -> bool:
 
     Mirrors ``get_kv_cache_manager_cls``: the model class declares the
     manager, which also covers VLM wrappers such as the composite Qwen3.5
-    config, and ``is_hybrid_linear`` covers families with no built-in class
-    to declare one.
+    config. For a family with no built-in class, the Modeling V2 routing
+    registry declares it.
     """
-    return (resolve_recurrent_kv_cache_manager_cls(pretrained_config)
-            is not None or is_hybrid_linear(pretrained_config))
+    return resolve_recurrent_kv_cache_manager_cls(pretrained_config) is not None
 
 
 def _effective_max_seq_len(llm_args_dict: dict, params: dict,

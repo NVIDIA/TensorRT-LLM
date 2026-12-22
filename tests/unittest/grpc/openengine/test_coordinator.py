@@ -12,7 +12,8 @@ import pytest
 
 grpc = pytest.importorskip("grpc", reason="gRPC runtime not installed")
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
-from grpc_health.v1 import health_pb2, health_pb2_grpc  # noqa: E402
+from grpc_health.v1 import health_pb2  # noqa: E402
+from health_client import AsyncHealthStub  # noqa: E402
 
 import tensorrt_llm.grpc.openengine.coordinator as coordination  # noqa: E402
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
@@ -202,6 +203,7 @@ async def test_generate_cleanup_failure_preserves_grpc_status(model, expected_co
 
         handle = ResultHandle()
         llm = SimpleNamespace(
+            engine_dead=False,
             llm_id="shared-engine",
             args=SimpleNamespace(guided_decoding_backend=None),
             tokenizer=None,
@@ -252,16 +254,17 @@ async def test_generate_cleanup_failure_preserves_grpc_status(model, expected_co
 async def test_standard_health_tracks_frontend_group_readiness():
     async with group() as (coordinator, (frontend, _), _):
         llm = SimpleNamespace(
+            engine_dead=False,
             llm_id="shared-engine",
             args=SimpleNamespace(guided_decoding_backend=None),
             tokenizer=None,
-            _check_health=lambda: True,
+            check_health=lambda: True,
         )
         server = OpenEngineServer("127.0.0.1", 0, llm, "test-model", frontend=frontend)
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 control = openengine_pb2_grpc.ControlStub(channel)
                 request = health_pb2.HealthCheckRequest(service="inference")
                 assert (
@@ -314,10 +317,11 @@ async def test_health_probe_cleanup_failure_is_unavailable():
                 return None
 
         llm = SimpleNamespace(
+            engine_dead=False,
             llm_id="shared-engine",
             args=SimpleNamespace(guided_decoding_backend=None),
             tokenizer=None,
-            _check_health=lambda: True,
+            check_health=lambda: True,
             generate_async=lambda *args, **kwargs: ProbeHandle(),
         )
         original_request = frontend.request
@@ -354,6 +358,7 @@ async def test_oversized_request_id_does_not_stop_group(request_id):
     """A rejected public ID must not kill unrelated requests or strand ownership."""
     async with group() as (_, (first, second), failures):
         llm = SimpleNamespace(
+            engine_dead=False,
             llm_id="shared-engine",
             args=SimpleNamespace(guided_decoding_backend=None),
             tokenizer=None,

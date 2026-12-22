@@ -6,31 +6,29 @@ import sys
 import textwrap
 from importlib import import_module
 
+import cutlass
+import cutlass.cute as cute
 import pytest
 import torch
+from cutlass.cutlass_dsl import Boolean
 
-cute = pytest.importorskip("cutlass.cute")
-
-from tensorrt_llm._torch.visual_gen.attention.backends import flash_attn4, parallel  # noqa: E402
-from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (  # noqa: E402
-    _install_cutlass_dsl_compatibility,
-    _install_flash_attn_tile_scheduler_compatibility,
-)
+from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
+from tensorrt_llm._torch.visual_gen.attention.backends import flash_attn4, parallel
 
 
-def test_cutlass_dsl_47_moved_names_are_restored(monkeypatch):
+def test_cutlass_dsl_47_moved_names_are_restored(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delattr(cute.core, "ThrCopy", raising=False)
     monkeypatch.delattr(cute.core, "ThrMma", raising=False)
     monkeypatch.delattr(cute, "make_fragment", raising=False)
 
-    _install_cutlass_dsl_compatibility()
+    install_cutlass_dsl_compatibility()
 
-    assert cute.core.ThrCopy is cute.ThrCopy
-    assert cute.core.ThrMma is cute.ThrMma
-    assert cute.make_fragment is cute.make_rmem_tensor
+    assert vars(cute.core)["ThrCopy"] is cute.ThrCopy
+    assert vars(cute.core)["ThrMma"] is cute.ThrMma
+    assert vars(cute)["make_fragment"] is cute.make_rmem_tensor
 
 
-def test_cutlass_dsl_existing_names_are_preserved(monkeypatch):
+def test_cutlass_dsl_existing_names_are_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     existing_thr_copy = object()
     existing_thr_mma = object()
     existing_make_fragment = object()
@@ -38,15 +36,14 @@ def test_cutlass_dsl_existing_names_are_preserved(monkeypatch):
     monkeypatch.setattr(cute.core, "ThrMma", existing_thr_mma)
     monkeypatch.setattr(cute, "make_fragment", existing_make_fragment)
 
-    _install_cutlass_dsl_compatibility()
+    install_cutlass_dsl_compatibility()
 
-    assert cute.core.ThrCopy is existing_thr_copy
-    assert cute.core.ThrMma is existing_thr_mma
-    assert cute.make_fragment is existing_make_fragment
+    assert vars(cute.core)["ThrCopy"] is existing_thr_copy
+    assert vars(cute.core)["ThrMma"] is existing_thr_mma
+    assert vars(cute)["make_fragment"] is existing_make_fragment
 
 
 def test_cutlass_dsl_47_aliases_allow_fa4_interface_import() -> None:
-    _install_cutlass_dsl_compatibility()
     interface = import_module("flash_attn.cute.interface")
 
     assert callable(interface._flash_attn_fwd)
@@ -56,70 +53,31 @@ def test_cutlass_dsl_47_aliases_allow_fa4_interface_import() -> None:
 
 
 def test_fa4_work_tile_info_survives_cutlass_task_scheduling_import() -> None:
-    task_scheduling = pytest.importorskip("cutlass.experimental.task_scheduling")
-    tile_scheduler = pytest.importorskip("flash_attn.cute.tile_scheduler")
-    import cutlass
-    from cutlass.cutlass_dsl import Boolean
-    from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo as CutlassWorkTileInfo
+    from flash_attn.cute.tile_scheduler import WorkTileInfo
 
-    del task_scheduling
-    _install_flash_attn_tile_scheduler_compatibility()
-    tile_idx = (cutlass.Int32(1), cutlass.Int32(2), cutlass.Int32(3), cutlass.Int32(0))
-
-    # FA4's four-axis coordinate must construct whether or not the task-scheduling
-    # import rewrote the shared CUTLASS parent class.
-    fa4_tile = tile_scheduler.WorkTileInfo(tile_idx, Boolean(True))
-
-    assert "__init__" in vars(tile_scheduler.WorkTileInfo)
-    assert fa4_tile.tile_idx == tile_idx
-    assert bool(fa4_tile.is_valid_tile)
-    assert issubclass(tile_scheduler.WorkTileInfo, CutlassWorkTileInfo)
-
-
-def test_fa4_work_tile_info_survives_task_scheduling_imported_first() -> None:
-    pytest.importorskip("cutlass.experimental.task_scheduling")
-    pytest.importorskip("flash_attn.cute.tile_scheduler")
-    script = textwrap.dedent(
-        """
-        import cutlass
-        import cutlass.experimental.task_scheduling  # noqa: F401
-        from cutlass.cutlass_dsl import Boolean
-
-        import tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4  # noqa: F401
-        from flash_attn.cute.tile_scheduler import WorkTileInfo
-
-        tile_idx = (cutlass.Int32(1), cutlass.Int32(2), cutlass.Int32(3), cutlass.Int32(0))
-        tile = WorkTileInfo(tile_idx, Boolean(True))
-        assert tile.tile_idx == tile_idx
-        assert bool(tile.is_valid_tile)
-        print("fa4-work-tile-info-ok")
-        """
-    )
-
-    result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=900, check=False
-    )
-
-    assert result.returncode == 0, result.stderr[-4000:]
-    assert result.stdout.strip().endswith("fa4-work-tile-info-ok")
+    import_module("tensorrt_llm._torch.attention.backends.prims_ts")
+    import_module("cutlass.experimental.task_scheduling")
+    tile_idx = (cutlass.Int32(1), cutlass.Int32(2), cutlass.Int32(3), cutlass.Int32(7))
+    tile = WorkTileInfo(tile_idx, Boolean(True))
+    assert tile.tile_idx == tile_idx
+    assert bool(tile.is_valid_tile)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA4 kernel tracing requires CUDA")
 def test_fa4_kernel_traces_after_task_scheduling_imported_first() -> None:
-    """Compile and run FA4 after the CUTLASS task-scheduling import.
+    """Compile and run FA4 after importing PrimTS and CUTLASS task scheduling.
 
     Construction alone does not reach ``__extract_mlir_values__`` or FA4's
     ``__new_from_mlir_values__``; only kernel tracing does. The forced split-KV
     case makes the fourth (split) coordinate non-zero, and the graph replay
     covers the captured path used by VisualGen.
     """
-    pytest.importorskip("cutlass.experimental.task_scheduling")
-    pytest.importorskip("flash_attn.cute.tile_scheduler")
     script = textwrap.dedent(
         """
-        import cutlass.experimental.task_scheduling  # noqa: F401
         import torch
 
+        import tensorrt_llm._torch.attention.backends.prims_ts  # noqa: F401
+        import cutlass.experimental.task_scheduling  # noqa: F401
         from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import _flash_attn_fwd
 
         torch.manual_seed(0)

@@ -41,11 +41,12 @@ trap is reported as such, not left waiting in the collective teardown. These
 cases fault every GPU of the node on purpose, so they run only when their own
 node id selects them (the post-merge ISOLATION entry in
 l0_gb200_multi_gpus.yml) or HALO_R_TEST_TRAPS=1; a directory-level test list
-entry skips them. Each case gets new ranks from the MPIPoolExecutor, but the
-ranks of ``trtllm-llmapi-launch`` serve every case of the pytest process, and a
-trap leaves them with a sticky CUDA error. Under the launcher only the first
-trap case runs and the others skip: run one trap kind per
-``trtllm-llmapi-launch`` step, or run without the launcher.
+entry skips them. A trap leaves its ranks with a sticky CUDA error. On one node
+each trap case gets new ranks from an MPIPoolExecutor, while the other cases
+share one pool, replaced after a case that fails. The ranks of
+``trtllm-llmapi-launch`` serve every case of the pytest process, so under the
+launcher only the first trap case runs and the others skip: run one trap kind
+per ``trtllm-llmapi-launch`` step, or run without the launcher.
 
 The ranks run on one node through an MPIPoolExecutor, or on any number of
 nodes under ``trtllm-llmapi-launch`` through the MPI session it serves.
@@ -57,6 +58,7 @@ turns every skip (too few GPUs, no MNNVL, a case built for another EP size)
 into a failure, for runs that must exercise every case.
 """
 
+import contextlib
 import ctypes
 import faulthandler
 import os
@@ -409,10 +411,12 @@ class _Kernels:
 def _init_process_group(rank: int, world: int) -> None:
     """A gloo group over the MPI world; rank 0's host serves the store, on any node."""
     store = None
+    endpoint = None
     if rank == 0:
         host = socket.gethostbyname(socket.gethostname())
         store = dist.TCPStore(host, 0, world, is_master=True, wait_for_workers=False)
-    host, port = MPI.COMM_WORLD.bcast((host, store.port) if store is not None else None, root=0)
+        endpoint = host, store.port
+    host, port = MPI.COMM_WORLD.bcast(endpoint, root=0)
     if store is None:
         store = dist.TCPStore(host, port, world, is_master=False, wait_for_workers=False)
     dist.init_process_group(backend="gloo", store=store, rank=rank, world_size=world)
@@ -1818,11 +1822,44 @@ def _run_worker(case: str) -> tuple[str | None, list[str]]:
         faulthandler.cancel_dump_traceback_later()
 
 
+# The EP ranks that the module's non-trap cases share on one node.
+_RANK_POOL: MPIPoolExecutor | None = None
+
+
+def _new_rank_pool() -> MPIPoolExecutor:
+    # Per-layer dynamic EPLB needs the larger launch queues from CUDA initialization on;
+    # the workers get them explicitly rather than by inheriting this process's environment.
+    return MPIPoolExecutor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"})
+
+
+def _shared_rank_pool() -> MPIPoolExecutor:
+    """The EP ranks the non-trap cases share; the first case that needs them starts them."""
+    global _RANK_POOL
+    if _RANK_POOL is None:
+        _RANK_POOL = _new_rank_pool()
+    return _RANK_POOL
+
+
+def _close_rank_pool() -> None:
+    """Shut the shared EP ranks down; the next case that needs them starts new ones."""
+    global _RANK_POOL
+    pool, _RANK_POOL = _RANK_POOL, None
+    if pool is not None:
+        pool.shutdown()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_rank_pool_lifetime():
+    """Shut the shared EP ranks down after the module's last case."""
+    yield
+    _close_rank_pool()
+
+
 def _run_on_every_rank(monkeypatch: pytest.MonkeyPatch, case: str) -> list:
     """Run one case on every EP rank and return each rank's (skip reason, result).
 
     Under ``trtllm-llmapi-launch`` the ranks are the launcher's MPI world, on
-    any number of nodes; otherwise an MPIPoolExecutor starts them on this node.
+    any number of nodes; otherwise an MPIPoolExecutor runs them on this node.
     """
     faulthandler.dump_traceback_later(_WORKER_TIMEOUT_S + 60, exit=True)
     try:
@@ -1841,10 +1878,23 @@ def _run_on_every_rank(monkeypatch: pytest.MonkeyPatch, case: str) -> list:
             return client.submit_sync(eval, expression, names)  # nosec B307
         if torch.cuda.device_count() < _EP_SIZE:
             _skip(f"Requires {_EP_SIZE} GPUs, or trtllm-llmapi-launch across nodes")
-        # Per-layer dynamic EPLB needs the larger launch queues from CUDA initialization on;
-        # the workers get them explicitly rather than by inheriting this process's environment.
-        with MPIPoolExecutor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"}) as executor:
-            return list(executor.map(_run_worker, [case] * _EP_SIZE))
+        if case.startswith("trap_"):
+            # A trap leaves its ranks with a sticky CUDA error, so it gets ranks of its own.
+            _close_rank_pool()
+            with _new_rank_pool() as executor:
+                return list(executor.map(_run_worker, [case] * _EP_SIZE))
+        executor = _shared_rank_pool()
+        try:
+            results = list(executor.map(_run_worker, [case] * _EP_SIZE))
+        except BaseException:
+            # A failed shutdown must not hide the case's own error.
+            with contextlib.suppress(Exception):
+                _close_rank_pool()
+            raise
+        if any(rank_result for _, rank_result in results):
+            # A failed case may leave its ranks in a bad state; the next case starts new ones.
+            _close_rank_pool()
+        return results
     finally:
         faulthandler.cancel_dump_traceback_later()
 
@@ -1856,10 +1906,13 @@ def _skip_if_any(results: list) -> None:
 
 
 def _skip(reason: str) -> None:
+    # A case that fails here gets the shared ranks replaced, as after any other failure.
     if os.environ.get("HALO_R_TEST_NO_SKIP") == "1":
+        _close_rank_pool()
         pytest.fail(f"HALO_R_TEST_NO_SKIP=1 but the case would skip: {reason}")
     if _BUILD_SKIP in reason and os.environ.get("HALO_R_TEST_ALLOW_SKIP") != "1":
         # On SM100 with CUDA 13.1+, a placeholder build is a broken build, not a reason to skip.
+        _close_rank_pool()
         pytest.fail(f"{reason} (set HALO_R_TEST_ALLOW_SKIP=1 to skip)")
     pytest.skip(reason)
 
