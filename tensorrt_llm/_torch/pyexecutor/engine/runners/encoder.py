@@ -1027,10 +1027,13 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             return None
 
         needs_padding = tuple(seq_lens) != key.seq_lens
-        # Dummy tokens can change the activation maximum used to quantize real tokens.
-        if needs_padding and (
-            not self._supports_multi_item_padding or self._has_dynamic_per_tensor_scales
+        # Python item boundaries are fixed at capture. Only device masks change on replay.
+        if not self._supports_multi_item_padding and (
+            needs_padding or multi_item_part_lens != metadata.multi_item_part_lens
         ):
+            return None
+        # Dummy tokens can change the activation maximum used to quantize real tokens.
+        if needs_padding and self._has_dynamic_per_tensor_scales:
             return None
         # The ordinary extra-input buffer only pads the end of a tensor.
         if needs_padding and any(
@@ -1171,10 +1174,14 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             parts = [[1, width - 3] for width in layout]
             metadata.prepare_multi_item_cuda_graph(list(layout), parts)
             inputs = self._stage_encoder_tokens([0] * sum(layout), layout, parts)
+            capture_inputs = {
+                **inputs,
+                "attn_metadata": metadata,
+                "seq_lens": list(layout),
+                "multi_item_part_lens": parts,
+            }
             with with_shared_pool(runner.get_graph_pool()):
-                captured = runner.capture(
-                    MultiItemEncoderKey(layout), forward, {**inputs, "attn_metadata": metadata}
-                )
+                captured = runner.capture(MultiItemEncoderKey(layout), forward, capture_inputs)
             if captured is None:
                 return
 
