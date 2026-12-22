@@ -964,6 +964,23 @@ def test_scheduled_requests_reject_multimodal_inputs() -> None:
         object.__new__(EncoderRunner)._pack_scheduled(_scheduled_inputs([request]))
 
 
+def test_multi_item_replay_trims_each_slot_including_the_last() -> None:
+    runner = object.__new__(EncoderRunner)
+    runner._encoder_cuda_graph_runner = SimpleNamespace(get_graph_pool=Mock(return_value=None))
+    logits = torch.arange(13).view(-1, 1)
+    runner._execute_encoder_cuda_graph = Mock(return_value={"logits": logits})
+    prepared = EncoderPreparedInputs(
+        {},
+        sequence_lengths=[4, 5],
+        multi_item_graph_key=encoder_module.MultiItemEncoderKey((6, 7)),
+    )
+
+    output = runner._execute_prepared(prepared, gather_context_logits=True)
+
+    logits.fill_(-1)
+    assert output["logits"].flatten().tolist() == [0, 1, 2, 3, 6, 7, 8, 9, 10]
+
+
 def test_encoder_graph_rejects_nested_outputs() -> None:
     runner = object.__new__(EncoderRunner)
     runner._encoder_cuda_graph_runner = SimpleNamespace(get_graph_pool=Mock(return_value=None))
