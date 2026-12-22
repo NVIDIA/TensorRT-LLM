@@ -579,7 +579,8 @@ class PrefixTokenCache:
         return (
             f"{self.hits}/{total} hits ({rate:.1%}, {self.divergent_hits} divergent), "
             f"{self.resync_failures} resync fallbacks, {self.routed} routed, "
-            f"{self.route_failures} route failures, {self._occupancy()}"
+            f"{self.route_failures} route failures, "
+            f"{len(self._entries)} entries, {self._total_chars} cached chars"
             + (
                 f", {self.split_encodes} texts cut into pieces"
                 + (" (no text was cut)" if self.split_encodes == 0 else "")
@@ -587,9 +588,6 @@ class PrefixTokenCache:
                 else ""
             )
         )
-
-    def _occupancy(self) -> str:
-        return f"{len(self._entries)} entries, {self._total_chars} cached chars"
 
     def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
         found = self._lookup(text)

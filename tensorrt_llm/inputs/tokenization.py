@@ -210,11 +210,19 @@ class MediaTokenizer(ABC):
             self._pending_padding_side = None
         return self._tokenizer(*args, **kwargs)
 
+    def _has_cacheable_prefix(self, prompt: str) -> bool:
+        return len(prompt) >= self._min_chars
+
     def _warn_declined(self, text: object, kwargs: dict[str, Any]) -> None:
         if self._warned:
             return
         prompts = text if isinstance(text, (list, tuple)) else (text,)
-        if any(isinstance(p, str) and m in p for p in prompts for m in self._media_markers):
+        if any(
+            marker in prompt
+            for prompt in prompts
+            if isinstance(prompt, str) and self._has_cacheable_prefix(prompt)
+            for marker in self._media_markers
+        ):
             with self._decline_lock:
                 if not self._warned:
                     self._warned = True

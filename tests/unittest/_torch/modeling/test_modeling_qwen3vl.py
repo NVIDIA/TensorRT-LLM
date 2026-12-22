@@ -1869,14 +1869,19 @@ def test_qwen_media_prefix_cache_call_options(monkeypatch: pytest.MonkeyPatch) -
 
 @pytest.mark.cpu_only
 def test_qwen_media_prefix_cache_decline_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
-    prompt = ["system " * 4 + "<|vision_start|><|image_pad|><|vision_end|>"]
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "48")
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    prompt = ["system " * 8 + frame]
     with patch.object(modeling_qwen2vl.logger, "warning") as warn:
         for count in (1, 2):
             processor = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
             processor._init_media_tokenization_cache(processor.processor)
             adapter = getattr(processor.processor, "tokenizer")
-            adapter(["system " * 4 + "<|im_start|>"], padding=False)
+            adapter(["system " * 8 + "<|im_start|>"], padding=False)
+            adapter([frame], padding=True)
+            adapter([frame + " Describe this image."], padding=True)
+            adapter([frame + "<|im_start|>assistant"], padding=True)
+            assert adapter._cache.requests == 0
             adapter(prompt, padding=True)
             assert warn.call_count == count - 1
             for _ in range(2):

@@ -367,6 +367,11 @@ class _QwenMediaTokenizer(MediaTokenizer):
         tokenizer = getattr(processor, "tokenizer")
         return type(tokenizer) in (Qwen2Tokenizer, PreTrainedTokenizerFast)
 
+    def _has_cacheable_prefix(self, prompt: str) -> bool:
+        vision = prompt.rfind(self._VISION)
+        message = prompt.rfind(self._MESSAGE)
+        return vision >= 0 and max(vision, message) >= self._min_chars
+
     def _try_encode(self, prompt: str,
                     kwargs: dict[str, Any]) -> "BatchEncoding | None":
         # Padding to the longest sequence adds nothing to one prompt.
@@ -378,9 +383,7 @@ class _QwenMediaTokenizer(MediaTokenizer):
                     "padding", "padding_side", "return_token_type_ids",
                     "return_tensors"
                 }):
-            vision = prompt.rfind(self._VISION)
-            message = prompt.rfind(self._MESSAGE)
-            if vision >= 0 and max(vision, message) >= self._min_chars:
+            if self._has_cacheable_prefix(prompt):
                 from transformers import BatchEncoding
 
                 return BatchEncoding(self._encode(prompt))

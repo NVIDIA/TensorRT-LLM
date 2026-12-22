@@ -294,7 +294,7 @@ def test_nemotron_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> N
     from tensorrt_llm.inputs.tokenization import MediaTokenizer
     from tensorrt_llm.tokenizer import TransformersTokenizer
 
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "20")
     config = _make_processor().config
 
     def make(tokenizer: object, enabled: bool = True) -> NemotronHMultimodalInputProcessor:
@@ -319,11 +319,18 @@ def test_nemotron_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> N
     original = TransformersTokenizer(raw)
     assert NemotronHMultimodalInputProcessor.supports_tokenization_cache
     assert make(original, False).tokenizer is original
-    local = make(original).tokenizer
-    assert type(local) is TransformersTokenizer and original.tokenizer is raw
-    cached = local.tokenizer
     options = dict(add_special_tokens=False, return_tensors="pt")
     prompt = f"history<SPECIAL_11>{image}"
+    with mock.patch("tensorrt_llm.inputs.tokenization.logger.warning") as warn:
+        local = make(original).tokenizer
+        assert type(local) is TransformersTokenizer and original.tokenizer is raw
+        cached = local.tokenizer
+        torch.testing.assert_close(cached.encode(image, **options), raw.encode(image, **options))
+        warn.assert_not_called()
+        for _ in range(2):
+            cached.encode(prompt, add_special_tokens=True, return_tensors="pt")
+        warn.assert_called_once()
+        assert "Media token cache declined" in warn.call_args.args[0]
     for text in (prompt, f"history<SPECIAL_11>edit{image}"):
         torch.testing.assert_close(local.encode(text, **options), raw.encode(text, **options))
     assert (cached._cache.requests, cached._cache.hits) == (2, 1)
