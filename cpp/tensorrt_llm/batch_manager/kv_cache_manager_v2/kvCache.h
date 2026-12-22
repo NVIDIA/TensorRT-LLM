@@ -288,6 +288,11 @@ public:
     // Priority callback: (blockOrdinal, lifeCycleId) → Priority.
     using PriorityCb = std::function<Priority(BlockOrdinal, LifeCycleId)>;
 
+    struct ScratchTag
+    {
+    };
+
+    KvCache(KvCacheManager& manager, ScratchTag);
     KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<LocalityDomainId> localityDomainId,
         std::optional<BlockRadixTree::ReuseMatch> reuseMatch, std::optional<RequestIdType> id, PriorityCb priorityCb,
         std::optional<int> expectedPromptLength = std::nullopt, std::optional<bool> textOnly = std::nullopt,
@@ -729,6 +734,16 @@ public:
 
 private:
     friend class KvCacheManager;
+    enum class Use
+    {
+        kRequest,
+        kScratch
+    };
+    KvCache(Use use, KvCacheManager& manager, ReuseScope reuseScope, std::optional<LocalityDomainId> localityDomainId,
+        std::optional<BlockRadixTree::ReuseMatch> reuseMatch, std::optional<RequestIdType> id, PriorityCb priorityCb,
+        std::optional<int> expectedPromptLength, std::optional<bool> textOnly, bool enableRequestStats,
+        std::optional<executor::KvCacheRetentionConfig> retentionConfig, bool isPrefetch,
+        int optionalReuseMaxBacktrack);
     friend class KvCacheIntrospection;
     friend class Batch;
     friend std::vector<SharedPageLock> batchedLockPages(
@@ -970,6 +985,7 @@ private:
     int mNumReusableTokensBeforePruning;
     int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
+    bool const mIsScratch;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
     //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.

@@ -938,6 +938,15 @@ std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, To
         std::move(retentionConfig), false, optionalReuseMaxBacktrack);
 }
 
+std::shared_ptr<KvCache> KvCacheManager::createScratchCache()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for allocation");
+    TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1, "Scratch caches require a single locality domain");
+    return std::make_shared<KvCache>(*this, KvCache::ScratchTag{});
+}
+
 void KvCacheManager::_unlinkPagesIfARemoteLevelFailed()
 {
     if (mStorage->numFailedRemoteClients() <= mNumFailedRemoteClientsUnlinked.load(std::memory_order_acquire))

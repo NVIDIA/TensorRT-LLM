@@ -2062,6 +2062,9 @@ class KVCacheManager:
         """
         ...
     def refresh_retention(self) -> None: ...
+    def _create_scratch_cache(self) -> _KVCache:
+        """Create anonymous noncommitting pages, excluded from request statistics and tuning samples."""
+        ...
     def prefetch_reuse(
         self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt], target: CacheLevel
     ) -> bool:

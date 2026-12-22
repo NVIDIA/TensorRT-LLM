@@ -3839,6 +3839,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("text_only") = std::nullopt, nb::arg("enable_request_stats") = false,
             nb::arg("kv_cache_retention_config") = std::nullopt, nb::arg("locality_domain_id").none() = std::nullopt,
             nb::arg("optional_reuse_max_backtrack") = 0)
+        .def("_create_scratch_cache",
+            [](std::shared_ptr<kv::KvCacheManager> self)
+            {
+                nb::gil_scoped_release release;
+                return self->createScratchCache();
+            })
         .def(
             "probe_reuse",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens)

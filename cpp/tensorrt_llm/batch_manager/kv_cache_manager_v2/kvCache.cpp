@@ -63,6 +63,23 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     std::optional<BlockRadixTree::ReuseMatch> reuseMatch, std::optional<RequestIdType> mId, PriorityCb priorityCb,
     std::optional<int> expectedPromptLength, std::optional<bool> textOnly, bool enableRequestStats,
     std::optional<executor::KvCacheRetentionConfig> retentionConfig, bool isPrefetch, int optionalReuseMaxBacktrack)
+    : KvCache(Use::kRequest, manager, std::move(reuseScope), localityDomainId, std::move(reuseMatch), mId,
+        std::move(priorityCb), expectedPromptLength, textOnly, enableRequestStats, std::move(retentionConfig),
+        isPrefetch, optionalReuseMaxBacktrack)
+{
+}
+
+KvCache::KvCache(KvCacheManager& manager, ScratchTag)
+    : KvCache(Use::kScratch, manager, {}, std::nullopt, std::nullopt, std::nullopt, {}, std::nullopt, std::nullopt,
+        false, std::nullopt, false, 0)
+{
+}
+
+KvCache::KvCache(Use use, KvCacheManager& manager, ReuseScope reuseScope,
+    std::optional<LocalityDomainId> localityDomainId, std::optional<BlockRadixTree::ReuseMatch> reuseMatch,
+    std::optional<RequestIdType> mId, PriorityCb priorityCb, std::optional<int> expectedPromptLength,
+    std::optional<bool> textOnly, bool enableRequestStats,
+    std::optional<executor::KvCacheRetentionConfig> retentionConfig, bool isPrefetch, int optionalReuseMaxBacktrack)
     : id(mId)
     , mManager(manager.shared_from_this())
     , mReuseScope(std::move(reuseScope))
@@ -70,7 +87,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     , mPriorityCb(priorityCb ? std::move(priorityCb) : [](BlockOrdinal, LifeCycleId) { return kPriorityDefault; })
     , mRetentionConfig(std::move(retentionConfig))
     , mStatus(Status::SUSPENDED)
-    , mCommitState(CommitState::ALLOWED)
+    , mCommitState(use == Use::kScratch ? CommitState::USER_STOP : CommitState::ALLOWED)
     , mBeamWidth(BeamIndex{1})
     , mCapacity(0)
     , mHistoryLength(0)
@@ -81,6 +98,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     , mNumReusableTokensBeforePruning(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforePruning : 0)
     , mNumReusableTokensBeforeAlignment(reuseMatch.has_value() ? reuseMatch->numReusableTokensBeforeAlignment : 0)
     , mEnableRequestStats(enableRequestStats)
+    , mIsScratch(use == Use::kScratch)
     , mNumCommittedBlocks(0)
     , mTokensPerBlock(manager.tokensPerBlock())
 {
@@ -120,7 +138,7 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
         beam.resize(numLc); // default-constructs to monostate
     }
 
-    mEnableSwaScratchReuse = manager.isSwaScratchReuseEnabled();
+    mEnableSwaScratchReuse = !mIsScratch && manager.isSwaScratchReuseEnabled();
     mScratchSlots.resize(manager.storage().numLifeCycles());
 
     TLLM_CHECK_WITH_INFO(!(manager.textOnly() && textOnly == std::optional<bool>{false}),
@@ -140,7 +158,10 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
     mAvgHistoryLength.update(static_cast<double>(mHistoryLength));
 
     mManager->registerKvCache(this);
-    mManager->updateAvgReusedLength(static_cast<double>(mHistoryLength));
+    if (!mIsScratch)
+    {
+        mManager->updateAvgReusedLength(static_cast<double>(mHistoryLength));
+    }
     TLLM_CHECK_DEBUG(_checkSanity());
 }
 
@@ -1359,7 +1380,7 @@ void KvCache::close()
     // sequence length, and mAvgSqrCapacity is an RMS -- so a handful of them dominates the
     // statistic outright and the tuner sizes pools for sequences that never arrive. They are
     // already tracked as stats-excluded at creation; honour that here too.
-    if (mCapacity > 0 && !mManager->isStatsExcluded(id))
+    if (mCapacity > 0 && !mIsScratch && !mManager->isStatsExcluded(id))
     {
         mAvgCapacity.update(static_cast<double>(mCapacity));
         mManager->updateAvgSqrCapacity(mAvgCapacity.value() * mAvgCapacity.value());
@@ -1456,7 +1477,7 @@ bool KvCache::_shouldRecordStats() const
 
 bool KvCache::_shouldRecordManagerStats() const
 {
-    return mManager->config().enableStats && !mManager->isStatsExcluded(id);
+    return !mIsScratch && mManager->config().enableStats && !mManager->isStatsExcluded(id);
 }
 
 bool KvCache::_shouldRecordRequestStats() const
@@ -1464,7 +1485,7 @@ bool KvCache::_shouldRecordRequestStats() const
     // Manager stats historically also produced the request delta returned by
     // commitPendingStats().  Preserve that contract while allowing callers to
     // opt in to request-only accounting through mEnableRequestStats.
-    return (mManager->config().enableStats || mEnableRequestStats) && !mManager->isStatsExcluded(id);
+    return !mIsScratch && (mManager->config().enableStats || mEnableRequestStats) && !mManager->isStatsExcluded(id);
 }
 
 void KvCache::_refreshStatsDirtyState()
