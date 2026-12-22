@@ -47,7 +47,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--transport", choices=TRANSPORTS, default="nixl")
     parser.add_argument(
-        "--ucx-devices", default=None, help="NIXL only; {GPU} is this rank's GPU index"
+        "--ucx-devices", default=None, help="Comma-separated UCX device names for NIXL"
     )
     parser.add_argument("--name", default=None)
     parser.add_argument(

@@ -878,12 +878,12 @@
         "ucx_devices": {
           "anyOf": [
             {
-              "pattern": "^\\s*[^\\s,:][^,:]*(:1?)?\\s*(,\\s*[^\\s,:][^,:]*(:1?)?\\s*)*$",
+              "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
               "type": "string"
             },
             {
               "additionalProperties": {
-                "pattern": "^\\s*[^\\s,:][^,:]*(:1?)?\\s*(,\\s*[^\\s,:][^,:]*(:1?)?\\s*)*$",
+                "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
                 "type": "string"
               },
               "minProperties": 1,
@@ -897,7 +897,7 @@
             }
           ],
           "default": null,
-          "description": "Select devices for the Python transceiver's C++ NIXL UCX agent. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Only port 1 is supported. {GPU} uses the map key or the original CUDA_VISIBLE_DEVICES numbering for a string. {SIBLING_GPU} uses that index XOR 1. None keeps the UCX defaults.",
+          "description": "Select devices for the Python transceiver's C++ NIXL UCX agent. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Use literal device names with optional port :1. None keeps the UCX defaults.",
           "status": "prototype",
           "title": "Ucx Devices"
         }
@@ -7973,12 +7973,12 @@
         "ucx_devices": {
           "anyOf": [
             {
-              "pattern": "^\\s*[^\\s,:][^,:]*(:1?)?\\s*(,\\s*[^\\s,:][^,:]*(:1?)?\\s*)*$",
+              "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
               "type": "string"
             },
             {
               "additionalProperties": {
-                "pattern": "^\\s*[^\\s,:][^,:]*(:1?)?\\s*(,\\s*[^\\s,:][^,:]*(:1?)?\\s*)*$",
+                "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
                 "type": "string"
               },
               "minProperties": 1,
@@ -7992,7 +7992,7 @@
             }
           ],
           "default": null,
-          "description": "Select devices for the remote cache reader and donor. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Only port 1 is supported. {GPU} uses the map key or the original CUDA_VISIBLE_DEVICES numbering for a string. {SIBLING_GPU} uses that index XOR 1. None keeps the UCX defaults.",
+          "description": "Select devices for the remote cache reader and donor. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Use literal device names with optional port :1. None keeps the UCX defaults.",
           "status": "prototype",
           "title": "Ucx Devices"
         }

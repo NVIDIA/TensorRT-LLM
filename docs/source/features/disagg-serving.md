@@ -249,10 +249,7 @@ cache_transceiver_config:
 Include every GPU that uses the agent. A missing entry fails initialization.
 Workers can share this mapping across nodes with the same GPU and NIC layout.
 
-A fixed string gives each agent the same device list. Existing string templates keep their numbering.
-`{GPU}` uses the numeric entry in `CUDA_VISIBLE_DEVICES`, the CUDA ordinal if unset, or the NVML index for UUIDs.
-`{SIBLING_GPU}` applies XOR 1 to that number. Within a map entry, both tokens use the selected map key.
-
+A fixed string such as `"mlx5_0:1,mlx5_1:1"` gives every rank the same device list.
 The mapping limits the devices available to each agent. It does not balance traffic between them.
 Compare throughput and tail latency with the UCX defaults for each workload, especially when GPUs share NICs.
 

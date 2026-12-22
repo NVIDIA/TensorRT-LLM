@@ -45,7 +45,7 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
-from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import nixl_ucx_backend_params
+from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import resolve_nixl_ucx_device_list
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
@@ -13353,7 +13353,10 @@ class KVCacheManagerV2(BaseResourceManager):
         nixl = isinstance(transport, RemoteNixlTransportConfig)
         agent_backend_params = {}
         if remote_config.level is not None and nixl:
-            agent_backend_params = nixl_ucx_backend_params(transport.ucx_devices)
+            if transport.ucx_devices is not None:
+                agent_backend_params["device_list"] = resolve_nixl_ucx_device_list(
+                    transport.ucx_devices
+                )
             if transport.num_workers is not None:
                 agent_backend_params["num_workers"] = str(transport.num_workers)
         if remote_config.donor is not None and self._remote_donor is None:

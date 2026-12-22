@@ -7276,10 +7276,9 @@ REMOTE_CACHE_CHUNK_BYTES = 1 << 30
 # Default of RemoteCacheConfig.donor_reserve_size.
 REMOTE_CACHE_DONOR_RESERVE_BYTES = 24 << 30
 # NIXL uses port 1 for each device.
-_UCX_DEVICE_ENTRY = r"\s*[^\s,:][^,:]*(:1?)?\s*"
-_UcxDeviceList = Annotated[
-    str,
-    PydanticField(pattern=rf"^{_UCX_DEVICE_ENTRY}(,{_UCX_DEVICE_ENTRY})*$")]
+_UCX_DEVICE_ENTRY = r"\s*[^\s,:{}]+(:1?)?\s*"
+UCX_DEVICES_PATTERN = rf"^{_UCX_DEVICE_ENTRY}(,{_UCX_DEVICE_ENTRY})*$"
+_UcxDeviceList = Annotated[str, PydanticField(pattern=UCX_DEVICES_PATTERN)]
 _GPU_INDEX_PATTERN = r"^(0|[1-9][0-9]*)$"
 
 
@@ -7309,9 +7308,8 @@ UcxDevices: TypeAlias = _UcxDeviceList | _UcxDeviceMap
 _UCX_DEVICES_DESCRIPTION = (
     "Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') "
     "or map each active GPU's local nvidia-smi index to a list. "
-    "Only port 1 is supported. {GPU} uses the map key or the original "
-    "CUDA_VISIBLE_DEVICES numbering for a string. {SIBLING_GPU} uses "
-    "that index XOR 1. None keeps the UCX defaults.")
+    "Use literal device names with optional port :1. "
+    "None keeps the UCX defaults.")
 
 
 class RemoteNixlTransportConfig(StrictBaseModel):

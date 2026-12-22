@@ -14,7 +14,6 @@
 # limitations under the License.
 """UCX device selection and NIXL backend parameters for remote cache."""
 
-import os
 import shutil
 import sys
 import tempfile
@@ -25,90 +24,33 @@ from unittest import mock
 import pytest
 
 from tensorrt_llm._torch.disaggregation.nixl import ucx_devices
-from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import (
-    nixl_ucx_backend_params,
-    resolve_ucx_devices,
-)
+from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import resolve_nixl_ucx_device_list
 from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import make_donor
 
 
-def _visible(value=None):
-    env = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
-    if value is not None:
-        env["CUDA_VISIBLE_DEVICES"] = value
-    return mock.patch.dict(os.environ, env, clear=True)
+@pytest.mark.cpu_only
+def test_ucx_device_list_uses_physical_gpu():
+    nvml = mock.Mock()
+    nvml.nvmlDeviceGetIndex.return_value = 3
+    cuda_core = mock.Mock()
+    cuda_core.Device.return_value.pci_bus_id = "0000:41:00.0"
+    with mock.patch.dict(sys.modules, {"cuda.core": cuda_core, "pynvml": nvml}):
+        devices = {0: "mlx5_0", 3: "mlx5_7:1,mlx5_2"}
+        assert resolve_nixl_ucx_device_list(devices, cuda_ordinal=0) == "mlx5_7, mlx5_2"
+        cuda_core.Device.assert_called_once_with(0)
+        nvml.nvmlDeviceGetHandleByPciBusId.assert_called_once_with("0000:41:00.0")
+        with pytest.raises(ValueError, match="physical GPU 3"):
+            resolve_nixl_ucx_device_list({0: "mlx5_0"}, cuda_ordinal=0)
 
 
 @pytest.mark.cpu_only
-class TestRemoteUcxDevices(unittest.TestCase):
-    def test_unset_and_literal_values_pass_through(self):
-        self.assertIsNone(resolve_ucx_devices(None, device=0))
-        self.assertEqual(
-            resolve_ucx_devices("rdma_vf_rail0:1,rdma_vf_rail2:1", device=3),
-            "rdma_vf_rail0:1,rdma_vf_rail2:1",
-        )
-
-    def test_gpu_token_maps_the_device_through_cuda_visible_devices(self):
-        # A TP2 CTX instance on GPUs 2,3: its second rank (CUDA device 1) is GPU 3 and uses rail 3.
-        with _visible("2,3"):
-            self.assertEqual(
-                resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=1), "rdma_vf_rail3:1"
-            )
-            self.assertEqual(resolve_ucx_devices("rail{SIBLING_GPU}", device=0), "rail3")
-            self.assertEqual(resolve_ucx_devices("rail{SIBLING_GPU}", device=1), "rail2")
-            self.assertEqual(
-                resolve_ucx_devices("rail{GPU},rail{SIBLING_GPU}", device=1), "rail3,rail2"
-            )
-        with _visible():
-            self.assertEqual(
-                resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=2), "rdma_vf_rail2:1"
-            )
-
-    def test_gpu_token_maps_a_uuid_through_the_pci_bus_id(self):
-        with (
-            _visible("GPU-1a2b,GPU-3c4d"),
-            mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=5) as nvml,
-        ):
-            self.assertEqual(
-                resolve_ucx_devices("rdma_vf_rail{GPU}:1", device=1), "rdma_vf_rail5:1"
-            )
-        nvml.assert_called_once_with(1)
-
-    def test_missing_physical_gpu_raises(self):
-        with _visible(), mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=3):
-            with self.assertRaisesRegex(ValueError, "physical GPU 3"):
-                resolve_ucx_devices({0: "mlx5_7"}, device=0)
-
-    def test_unresolvable_tokens_raise(self):
-        cases = [
-            ("rdma_vf_rail{GPU}:1", "0"),  # device 1 not visible
-            ("rdma_vf_rail{RANK}:1", None),
-            ("rdma_vf_railGPU}:1", None),
-        ]
-        for devices, visible in cases:
-            with self.subTest(devices=devices, visible=visible), _visible(visible):
-                with self.assertRaises(ValueError):
-                    resolve_ucx_devices(devices, device=1)
+def test_ucx_device_list_rejects_invalid_strings():
+    for devices in ("mlx5_0:2", "mlx5_0:1,", ":1", "rail{GPU}:1", "rail{SIBLING_GPU}"):
+        with pytest.raises(ValueError, match="ucx_devices"):
+            resolve_nixl_ucx_device_list(devices)
 
 
 class TestNixlUcxBackendParams(unittest.TestCase):
-    """NIXL 1.5.2's UCX backend reads `device_list` (names split on ", ", port 1 appended); `ucx_devices` is ignored."""
-
-    @pytest.mark.cpu_only
-    def test_devices_become_the_device_list_nixl_reads(self):
-        self.assertEqual(nixl_ucx_backend_params(None), {})
-        self.assertEqual(nixl_ucx_backend_params("mlx5_0:1"), {"device_list": "mlx5_0"})
-        self.assertEqual(
-            nixl_ucx_backend_params("rdma_vf_rail0:1, rdma_vf_rail2:1,mlx5_3"),
-            {"device_list": "rdma_vf_rail0, rdma_vf_rail2, mlx5_3"},
-        )
-
-    @pytest.mark.cpu_only
-    def test_a_port_other_than_1_raises(self):
-        for devices in ("mlx5_0:2", "mlx5_0:1,", ":1"):
-            with self.subTest(devices=devices), self.assertRaises(ValueError):
-                nixl_ucx_backend_params(devices)
-
     # Not cpu_only: the NIXL donor registers its memory with a CUDA context current.
     def test_the_donor_agent_gets_the_device_list(self):
         """The donor's NIXL agent is created with `device_list` in its backend parameters."""

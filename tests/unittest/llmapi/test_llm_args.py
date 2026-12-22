@@ -3688,10 +3688,12 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
                   },
                   transport={
                       "kind": "nixl",
-                      "ucx_devices": "rdma_vf_rail{GPU}:1, mlx5_1"
+                      "ucx_devices": {
+                          "3": "rdma_vf_rail0:1, mlx5_1"
+                      }
                   }).transport
     assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
-    assert nixl.ucx_devices
+    assert nixl.ucx_devices == {3: "rdma_vf_rail0:1, mlx5_1"}
     with pytest.raises(ValidationError):
         KvCacheConfig(remote_cache_config={
             "directory": str(tmp_path),

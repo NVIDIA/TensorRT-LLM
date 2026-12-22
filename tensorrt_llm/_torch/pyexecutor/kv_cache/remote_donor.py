@@ -54,7 +54,7 @@ from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Optional
 
-from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import nixl_ucx_backend_params
+from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import resolve_nixl_ucx_device_list
 from tensorrt_llm.llmapi.llm_args import (
     REMOTE_CACHE_CHUNK_BYTES,
     REMOTE_CACHE_DONOR_RESERVE_BYTES,
@@ -742,7 +742,7 @@ def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
 class AgentDonorTransport(DonorTransport):
     """Anonymous memory registered with the donor's own transfer agent, through the ``BaseTransferAgent`` interface
     only (``make_agent``, default a NIXL agent); ``donor.<name>.desc`` holds the agent's ``AgentDesc``.
-    ``ucx_devices`` (``{GPU}`` and ``{SIBLING_GPU}`` resolved at start) selects the agent's UCX devices. Before
+    ``ucx_devices`` selects the donor agent's UCX devices at start. Before
     fault-in, an explicit ``donor.numa_node`` is bound with ``MPOL_BIND``; otherwise, on multi-NUMA hosts when
     ``donor.prefer_gpu_numa_node`` is true and ``_launcher_allows_auto_numa`` permits it (default policy or a
     full-allowed-host ``MPOL_BIND`` / ``MPOL_PREFERRED_MANY`` mask), memory is placed with ``MPOL_PREFERRED`` on
@@ -788,7 +788,11 @@ class AgentDonorTransport(DonorTransport):
         )
 
         ensure_rendezvous_directory(donor.directory)
-        backend_params = nixl_ucx_backend_params(self.ucx_devices, donor.device)
+        backend_params = {}
+        if self.ucx_devices is not None:
+            backend_params["device_list"] = resolve_nixl_ucx_device_list(
+                self.ucx_devices, cuda_ordinal=donor.device
+            )
         self._name = donor.name
         self._nbytes = donor.nbytes
         self._device = donor.device
