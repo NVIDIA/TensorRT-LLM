@@ -115,12 +115,28 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.typing import Int32, Int64, Float32
 
 from ....helpers import fmha_helpers as fmha_utils
+from ..constants import (
+    E4M3_MAX,
+    ORIG_PITCH,
+    PACKED_K_BYTES,
+    PACKED_K_SCALES_BYTES,
+    PACKED_KV_SLOT,
+    PACKED_QUERY_ROWS_PER_HEAD,
+    PACKED_V_OFFSET,
+    PAIR_FIRST_SHARE,
+    PARTIAL_ROW_PITCH,
+    SCORE_STEPS,
+    SEED_WIDTH,
+    SF_UNIT,
+    SF_VEC,
+    SUM_ROWS,
+    TILE,
+    V8_SCALE,
+    VALUE_ROWS,
+)
 from . import tile_scheduler
 from .common import (
     select_ternary,
-    PACKED_QUERY_ROWS_PER_HEAD,
-    PARTIAL_ROW_PITCH,
-    TILE,
     cp_async_bulk_1d_global2shared,
     _pack_float8_codes,
     thread_fmax,
@@ -132,20 +148,17 @@ from .common import (
 )
 from .tail_plan import TailLimits
 
-LOG2_E = 1.4426950408889634
-# Stored scale factor = true scale factor * 2688, so each NVFP4 product carries 2688^2.
-SF_UNIT = 2688.0
+LOG2_E = math.log2(math.e)
+LN_2 = math.log(2.0)
+# Stored scale factor = true scale factor * SF_UNIT, so each NVFP4 product carries its square.
 MMA_UNIT = SF_UNIT * SF_UNIT
 # FP8 PV: P is stored as E4M3 of p * P8_SCALE (p <= 1, and 256 is the largest power of two
 # inside the E4M3 range) and V as E4M3 of v / v_scale * V8_SCALE.
 P8_SCALE = 256.0
-LOG2_P8_SCALE = 8.0
+LOG2_P8_SCALE = math.log2(P8_SCALE)
 # Weights without an exponential: a row's tensor-core score times its integer multiplier is the
 # score in steps of 1 / SCORE_STEPS of a factor of two of the weight. STEP is one step as an
 # FP32 subnormal, where a number of steps is its own bit pattern.
-# Columns behind a PV accumulator that take the row sums of P.
-SUM_COLS = 16
-SCORE_STEPS = 1024.0
 STEP = 2.0**-149
 # Steps of the weight P8_SCALE as FP16 bits (exponent bias 15), plus half of the 128 steps
 # between E4M3 values so that dropping the low seven bits rounds to nearest.
@@ -154,21 +167,14 @@ STEPS_OF_P8_SCALE = (LOG2_P8_SCALE + 15.0) * SCORE_STEPS + 64.0
 # the units of the scores (their product is beyond FP32).
 STEPS_TO_NORMAL = 2.0**100
 NORMAL_TO_SCORE = 1.0 / (LOG2_E * SCORE_STEPS * STEP * STEPS_TO_NORMAL)
-V8_SCALE = 448.0
 # FP8 P: which key pairs of every 16 take exp2 as a polynomial on the FP pipe (within 1e-4)
 # instead of the exp2 instruction. Measured choices: the time depends on the positions,
 # not only on their number.
 EXP2_POLY_PAIRS = (0, 1, 2, 8, 9, 10)
 EXP2_POLY_PAIRS_SCORE_ONLY = (1, 2, 5, 10, 12)
-# Width of the BF16 product that adds the bias to the scores.
-SEED_WIDTH = 16
-SF_VEC = 16
 TAIL_LIMITS = TailLimits(cluster_ctas=2, min_keys=8, max_splits=8, helpers=True)
 # Query heads of a KV head whose leftover rows fill one packed query tile.
 PACKED_QUERY_HEADS = (2 * TILE) // PACKED_QUERY_ROWS_PER_HEAD
-PACKED_K_BYTES = 16384
-PACKED_V_OFFSET = PACKED_K_BYTES + 2048
-PACKED_KV_SLOT = PACKED_V_OFFSET + 136 * TILE
 # The row maximum tracks the scores that stay in P, so an exact score may exceed it. Its
 # weight exp(exact - maximum) is capped at exp(EXACT_LOGIT_CAP) so that the PV accumulator,
 # which also carries MMA_UNIT, stays finite in FP32.
@@ -178,7 +184,7 @@ EXACT_LOGIT_CAP = 60.0
 ROW_REFERENCE_MARGIN = 2.0
 # The same with FP8 P: two octaves, so that the probability of the score that moved the
 # reference is exactly 1/4, which E4M3 stores without rounding.
-ROW_REFERENCE_MARGIN_FP8 = 2.0 * 0.6931471805599453
+ROW_REFERENCE_MARGIN_FP8 = 2.0 * LN_2
 ROW_HEADROOM_OCTAVES = 2.75
 # An E4M3 weight code is affine in the score: the weight is exact where the score falls on an
 # octave edge of the row's reference and up to 6% high in between. The rows of a tile put their
@@ -186,7 +192,7 @@ ROW_HEADROOM_OCTAVES = 2.75
 # of the score in every row: one E4M3 code (an eighth of an octave) apart, which keeps the code
 # of a row's peak exact, from 3/8 of an octave below ROW_HEADROOM_OCTAVES upwards.
 ROW_REFERENCE_PHASES = 8
-ROW_REFERENCE_MARGIN_SPLIT = ROW_HEADROOM_OCTAVES * 0.6931471805599453
+ROW_REFERENCE_MARGIN_SPLIT = ROW_HEADROOM_OCTAVES * LN_2
 LOG2_P8_SCALE_SPLIT = 8.75
 # The kernel stores a probability as an E4M3 float: one sign bit, four exponent bits and three
 # mantissa bits. Its code is that bit pattern read as an integer. The lowest exponent bit has
@@ -201,12 +207,6 @@ PROBABILITY_CODES_PER_OCTAVE = 8.0
 # Added (negated) to a score to take it out of P; exp2 of it is 0 and it cannot be reached by
 # a finite score of the kernel's inputs.
 REMOVED_SCORE = 1.0e30
-# Row pitch (BF16 elements) of the original K, V and Q rows in shared memory. Threads of a
-# warp read the same columns of different rows; 272 B puts consecutive rows 4 banks apart,
-# where 256 B would put every row on the same bank.
-ORIG_PITCH = 136
-# Paired variant: the first block of a left operand holds this share of the value.
-PAIR_FIRST_SHARE = 0.75
 LOG2_PAIR_FIRST_SHARE = math.log2(PAIR_FIRST_SHARE)
 # Largest magnitude of a factor that is applied in FP16.
 F16_FACTOR_CAP = 3.0e4
@@ -699,7 +699,7 @@ def _e4m3_word_of_f16(low: Int32, high: Int32) -> Int32:
 def _scale_byte(magnitude: Float32) -> Int32:
     """Stored E4M3 scale of an NVFP4 block whose largest magnitude is `magnitude`."""
     return _e4m3_byte(
-        cute.arch.fmin(cute.arch.fmax(magnitude * 448.0, Float32(2.0**-9)), Float32(448.0))
+        cute.arch.fmin(cute.arch.fmax(magnitude * E4M3_MAX, Float32(2.0**-9)), Float32(E4M3_MAX))
     )
 
 
@@ -908,7 +908,7 @@ class BlackwellPlpAttentionForward:
             are recomputed in FP32 from the original rows.
         :param is_persistent: one CTA per SM walking the work tiles, instead of one CTA per tile.
         :param bias_in_values: the scores take no bias. The value tile of a KV head is
-            (head_dim + SUM_COLS) rows over its keys: the value channels, each key's row
+            (head_dim + SUM_ROWS) rows over its keys: the value channels, each key's row
             already times the key's weight factor, then two rows whose sum is V8_SCALE times
             that factor. The PV product then leaves the weighted row sums of P behind the
             accumulator, and no product adds a bias to the scores.
@@ -1057,7 +1057,7 @@ class BlackwellPlpAttentionForward:
             self.tmem_o0_offset = 240 if self.bias_in_values else 224
             self.tmem_sum0_offset = self.tmem_o0_offset + self.head_dim
             self.tmem_o1_offset = self.tmem_o0_offset + (
-                self.pv_cols if self.bias_in_values else self.head_dim + SUM_COLS
+                self.pv_cols if self.bias_in_values else self.head_dim + SUM_ROWS
             )
             self.tmem_sum1_offset = self.tmem_o1_offset + self.head_dim
         # A stage's P waits for the other stage's softmax to have read the scores it replaces.
@@ -1094,18 +1094,11 @@ class BlackwellPlpAttentionForward:
 
         # Registers per thread by role; every warp starts with 128 and the softmax warps
         # wait for what the others give up. The correction and the MMA warps share 128
-        # between them (other sums hang the kernel): the correction warps need most with
-        # value rows and least without exact keys, and the MMA warp takes the rest to keep
-        # its operand descriptors out of local memory.
+        # between them (other sums hang the kernel). Measured: the two product warps run with
+        # 72 registers; with 80 or more the kernel does not start.
         self.num_regs_softmax = 192
-        self.num_regs_mma = 48 if self.value_keys > 0 else 56
-        if exact_keys == 0:
-            self.num_regs_mma = 80
-        self.num_regs_correction = 128 - self.num_regs_mma
-        # Measured: the two product warps run with 72 registers; with 80 or more the kernel
-        # does not start.
         self.num_regs_mma = 72
-        self.num_regs_correction = 56
+        self.num_regs_correction = 128 - self.num_regs_mma
         self.buffer_align_bytes = 1024
 
         self.q_stage = 2
@@ -1229,7 +1222,7 @@ class BlackwellPlpAttentionForward:
             )
         if cutlass.const_expr(self.bias_in_values):
             # Per KV head the value channels and the sum rows, each over the padded keys.
-            rows = d + SUM_COLS
+            rows = d + SUM_ROWS
             v4 = cute.make_tensor(
                 v4_tensor.iterator,
                 cute.make_layout(
@@ -3365,7 +3358,7 @@ class BlackwellPlpAttentionForward:
             idesc = (
                 (1 << 4)
                 | (1 << 16)
-                | (((self.head_dim + SUM_COLS) >> 3) << 17)
+                | (((self.head_dim + SUM_ROWS) >> 3) << 17)
                 | ((TILE >> 4) << 24)
                 | ((1 << 29) if keys == 64 else 0)
             )
@@ -3933,7 +3926,7 @@ class BlackwellPlpAttentionForward:
             cute.arch.mbarrier_arrive(p_tail_barrier)
         elif cutlass.const_expr(self.pv_fp8):
             if cutlass.const_expr(self.full_range_probability):
-                scale = Float32(448.0)
+                scale = Float32(E4M3_MAX)
                 for index in cutlass.range_constexpr(0, TILE, 4):
                     w0 = cute.math.exp2((rS[index] - row_max) * octave_mult, fastmath=True) * scale
                     w1 = (
@@ -5264,9 +5257,7 @@ BlackwellPlpAttentionForward.kernel.set_name_prefix(
 # Repacking of the prepared K and V into the per-tile slots the attention kernel reads.
 # ---------------------------------------------------------------------------------------------
 
-PACK_V_INPUT_ROWS = 144
-PACK_V_ROWS = 136
-PACK_KSF_BYTES = TILE * 16
+PACK_V_INPUT_ROWS = TILE + SUM_ROWS
 PACK_THREADS = 256
 
 
@@ -5318,12 +5309,14 @@ def _pack_query_tail(query_pack, kv_head, query_group_head, heads_k):
         if source_row0 + scale_row < queries:
             atoms = (queries + TILE - 1) // TILE
             source_atom = Int64(source_head) * atoms + atoms - 1
-            byte_offset = source_atom * PACK_KSF_BYTES + (group * 32 + scale_row) * 16
+            byte_offset = source_atom * PACKED_K_SCALES_BYTES + (group * 32 + scale_row) * 16
             source = cute.recast_ptr(q_sf.iterator + cute.assume(byte_offset, divby=4), dtype=Int32)
             word = cute.make_tensor(source, cute.make_layout(1))[0]
         target_atom = kv_head * 2 + query_group_head // 4
         offset = (
-            target_atom * PACK_KSF_BYTES + (group * 32 + scale_row) * 16 + query_group_head % 4 * 4
+            target_atom * PACKED_K_SCALES_BYTES
+            + (group * 32 + scale_row) * 16
+            + query_group_head % 4 * 4
         )
         target = cute.recast_ptr(packed_qsf.iterator + cute.assume(offset, divby=4), dtype=Int32)
         cute.make_tensor(target, cute.make_layout(1))[0] = word
@@ -5470,7 +5463,7 @@ def _pack_gathered_kv(
             cute.group_modes(k_smem, 0, 3),
             cute.group_modes(k_mma.get_slice(0).partition_B(k_gmem), 0, 3),
         )
-        v_gmem = cute.flat_divide(v_tensor, (PACK_V_ROWS, TILE))
+        v_gmem = cute.flat_divide(v_tensor, (VALUE_ROWS, TILE))
         v_smem, v_gmem = cute.nvgpu.cpasync.tma_partition(
             v_atom,
             0,
@@ -5483,14 +5476,14 @@ def _pack_gathered_kv(
         cute.copy(k_atom, k_gmem[None, tile, 0, (head, batch)], k_smem, tma_bar_ptr=barrier)
         cute.copy(v_atom, v_gmem[None, 0, tile, (head, batch)], v_smem, tma_bar_ptr=barrier)
         with cute.arch.elect_one():
-            origin = k_sf.iterator + cute.assume(slot * PACK_KSF_BYTES, divby=16)
+            origin = k_sf.iterator + cute.assume(slot * PACKED_K_SCALES_BYTES, divby=16)
             cute.arch.inline_ptx(
                 "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
                 "[{$r0}], [{$r1}], {$r2}, [{$r3}];",
                 read_only_args=[
                     Int32(scale_dest.toint()),
                     Int64(origin.toint()),
-                    Int32(PACK_KSF_BYTES),
+                    Int32(PACKED_K_SCALES_BYTES),
                     Int32(barrier.toint()),
                 ],
             )
@@ -5504,11 +5497,11 @@ def _pack_gathered_kv(
         row = first_row + wave * (PACK_THREADS // 8)
         _fix_gathered_k(copy16, data, scale_dest, row, vector, wide_qk)
         _fix_gathered_v(copy16, value_dest, row, vector)
-    if thread < (PACK_V_ROWS - TILE) * 8:
+    if thread < (VALUE_ROWS - TILE) * 8:
         _fix_gathered_v(copy16, value_dest, first_row + TILE, vector)
     # All key-code sign corrections have read the original scale bytes.
     cute.arch.sync_threads()
-    if thread < PACK_KSF_BYTES // 16:
+    if thread < PACKED_K_SCALES_BYTES // 16:
         words = cute.make_rmem_tensor(4, cutlass.Uint32)
         target = _words16(scale_dest, thread * 16)
         cute.copy(copy16, target, words)
@@ -5619,7 +5612,7 @@ def launch_pack_kv(
     )
     v_layout = cute.tile_to_shape(
         tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, fp8),
-        (PACK_V_ROWS, TILE, 1),
+        (VALUE_ROWS, TILE, 1),
         (0, 1, 2),
     )
     v_gmem = cute.make_tensor(
@@ -5637,7 +5630,7 @@ def launch_pack_kv(
         cute.nvgpu.cpasync.CopyBulkTensorTileG2SOp(),
         v_gmem,
         v_layout,
-        (PACK_V_ROWS, TILE),
+        (VALUE_ROWS, TILE),
     )
     q_tiles = 0
     if cutlass.const_expr(query_pack is not None):

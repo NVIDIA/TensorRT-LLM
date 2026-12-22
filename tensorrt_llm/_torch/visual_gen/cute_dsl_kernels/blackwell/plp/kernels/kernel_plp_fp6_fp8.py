@@ -47,10 +47,9 @@ from cutlass.cute.nvgpu.common import OperandMajorMode
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from ..constants import E4M3_MAX, PARTIAL_ROW_PITCH, SCORE_STEPS, TILE, VALUE_ROWS
 from . import tile_scheduler
 from .common import (
-    PARTIAL_ROW_PITCH,
-    TILE,
     _pack_float8_codes,
     _tmem_acquire,
     _tmem_release,
@@ -64,8 +63,6 @@ from .common import (
 )
 from .tail_plan import TailLimits
 
-VALUE_ROWS = 136
-SCORE_STEPS = 1024.0
 LOG2_P8_SCALE_SPLIT = 15.75
 # The kernel stores a probability as an E5M2 float: one sign bit, five exponent bits and two
 # mantissa bits. Its code is that bit pattern read as an integer. The lowest exponent bit has
@@ -81,11 +78,40 @@ ROW_HEADROOM_OCTAVES = 10.0
 CODE_TOP = (LOG2_P8_SCALE_SPLIT + PROBABILITY_EXPONENT_BIAS) * PROBABILITY_CODES_PER_OCTAVE
 LOAD_POLL_NS = 32
 
-FP8_KEY_TILE = 96
-FP6_KEY_TILE = 160
+THREADS_PER_WARP = 32
+WARPS_PER_CTA = 16
+# The kernel has no code that is specific to one architecture: the name selects the size of
+# tensor memory.
+ARCH = "sm_100"
+QUERY_STAGES = 2
+# Keys of one block of the values, which one P.V product multiplies.
+KEY_BLOCK = 32
+# One box of the output store: the rows of one warp, half of the channels.
+OUTPUT_BOX = (THREADS_PER_WARP, TILE // 2)
+# First tensor memory column of the output of each query stage: the outputs are the last
+# columns.
+OUTPUT_COLUMN = tuple(
+    cute.arch.get_max_tmem_alloc_cols(ARCH) - (QUERY_STAGES - stage) * VALUE_ROWS
+    for stage in range(QUERY_STAGES)
+)
+
+
+def _key_tile(fp16_scores: bool) -> int:
+    """Keys of a key tile: the largest number of blocks of keys whose scores and probabilities
+    fit in the tensor memory columns in front of the outputs. A key has one column of FP32
+    scores for each query stage, or one column of FP16 scores for all query stages, and a
+    quarter of a column of probabilities for each query stage."""
+    quarter_columns_per_key = (4 if fp16_scores else 4 * QUERY_STAGES) + QUERY_STAGES
+    return 4 * OUTPUT_COLUMN[0] // quarter_columns_per_key // KEY_BLOCK * KEY_BLOCK
+
+
+FP8_KEY_TILE = _key_tile(fp16_scores=False)
+FP6_KEY_TILE = _key_tile(fp16_scores=True)
 # FP16 code arithmetic of the FP6 kernel: score * scale + (CODE_OFFSET + CODE_TOP - anchor),
-# clamped below at CODE_OFFSET, whose FP16 bits carry the code in the low byte.
+# clamped below at CODE_OFFSET, whose FP16 bits carry the code in the low byte. CODE_OFFSET is
+# thus a multiple of 256 from 1024 to 1792: FP16 numbers from 1024 to 2048 are integers.
 CODE_OFFSET = 1536.0
+assert CODE_OFFSET % 256 == 0 and 1024 <= CODE_OFFSET and CODE_OFFSET + 256 <= 2048
 # The FP6 kernel stores queries and keys as E2M3: the largest rotated element of a query row,
 # and of a K/V head's keys, at 7.5.
 FP6_MAX = {"e2m3": 7.5, "e3m2": 28.0}
@@ -246,20 +272,23 @@ class _BlackwellRotatedAttention:
     """The attention kernel of the two formats. `attend` is the body of the kernel; a class for
     one format has the kernel that runs it, so that the kernel carries the name of its class."""
 
-    arch_str = "sm_100"
+    arch_str = ARCH
     head_dim = TILE
     acc_dtype = Float32
-    query_stages = 2
-    threads_per_cta = 512
-    softmax_threads = 128
-    correction_warp = 8
-    mma_warp = 12
-    load_warp = 13
-    mma_warp_b = 14
+    query_stages = QUERY_STAGES
+    threads_per_cta = THREADS_PER_WARP * WARPS_PER_CTA
+    # A softmax thread and a correction thread for each row of a query tile. The softmax warps
+    # of the query stages are the first warps, then the correction warps, then the others.
+    softmax_threads = TILE
+    correction_warp = QUERY_STAGES * TILE // THREADS_PER_WARP
+    mma_warp = correction_warp + TILE // THREADS_PER_WARP
+    load_warp = mma_warp + 1
+    mma_warp_b = mma_warp + 2
+    # The correction warps and the warps from mma_warp on share 128 registers between them.
     registers_softmax = 192
     registers_mma = 72
-    registers_correction = 56
-    output_column = (240, 376)
+    registers_correction = 128 - registers_mma
+    output_column = OUTPUT_COLUMN
 
     # A class for one format sets these.
     # Keys of a key tile.
@@ -275,9 +304,11 @@ class _BlackwellRotatedAttention:
     # The largest stored magnitude of a query element and of a key element.
     q_max: float
     k_max: float
-    # A key is stored as key * key_gain / extent. The rotation is not normalized: q_norm and
-    # key_norm are the shares of the queries and of the keys in its normalization.
+    # A key is stored as key * key_gain / extent. The rotation over `rotation` channels is not
+    # normalized: q_norm and key_norm are the shares of the queries and of the keys in its
+    # normalization, and their product is `rotation`.
     key_gain: float
+    rotation: int
     q_norm: float
     key_norm: float
     # Rows whose scores could exceed this many octaves take the FP32 relative path.
@@ -314,7 +345,7 @@ class _BlackwellRotatedAttention:
         # The copy engine drops the rows of a box that lie past the end of the output, so the last
         # query tile needs no separate store path.
         self.tma_store = True
-        self.last_pv_phases = ((keys - 1) % self.key_tile) // 32 + 1
+        self.last_pv_phases = ((keys - 1) % self.key_tile) // KEY_BLOCK + 1
         self.tmem_alloc_barrier = pipeline.NamedBarrier(2, self.threads_per_cta)
         self.tmem_free_barrier = pipeline.NamedBarrier(7, self.softmax_threads)
         clusters = (self.cluster_ctas, self.fallback_cluster_ctas) if multicast else (1, 1)
@@ -335,8 +366,7 @@ class _BlackwellRotatedAttention:
         out,
         stream: cuda.CUstream,
     ):
-        # One box of the output store: the rows of one warp, half of the channels.
-        output_tile = (32, 64)
+        output_tile = OUTPUT_BOX
         rows = self.queries
         # A compile-time row count that fits in one store box divides into a single box, and
         # every box index then addresses that box. Such a count is a run-time value: the
@@ -444,7 +474,8 @@ class _BlackwellRotatedAttention:
             tmem_base: Int32
             references: cute.struct.MemRange[Float32, 2 * TILE * 2]
             output_stage: cute.struct.Align[
-                cute.struct.MemRange[cutlass.BFloat16, 4 * 32 * 64], 1024
+                cute.struct.MemRange[cutlass.BFloat16, self.softmax_threads * OUTPUT_BOX[1]],
+                1024,
             ]
             q: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Float8E4M3FN, cute.cosize(q_layout)], 1024
@@ -609,7 +640,7 @@ class _BlackwellRotatedAttention:
         out_writer1, _ = out_pipe.make_participants()
 
         # Both softmax groups run one program; these are their ends of the pipelines above.
-        stage = warp // 4
+        stage = warp // (self.softmax_threads // THREADS_PER_WARP)
         first_stage = stage == 0
         _, read_scores = select_ternary_pipeline(first_stage, score0, score1).make_participants()
         send_prob, _ = select_ternary_pipeline(first_stage, prob0, prob1).make_participants()
@@ -935,10 +966,10 @@ class _BlackwellRotatedAttention:
         # The extra eight columns include the denominator generated by the same FP8 MMA.
         # FP32 output, E5M2 probabilities, E4M3 values, VALUE_ROWS output columns, TILE rows.
         idesc = (1 << 4) | (1 << 7) | ((VALUE_ROWS >> 3) << 17) | ((TILE >> 4) << 24)
-        # One block of V is VALUE_ROWS rows of 32 keys, K-major with 32-byte swizzle.
+        # One block of V is VALUE_ROWS rows of KEY_BLOCK keys, K-major with 32-byte swizzle.
         block_layout = tcgen05.tile_to_mma_shape(
             tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW32, cutlass.Float8E4M3FN),
-            ((VALUE_ROWS, 32), 1, 1),
+            ((VALUE_ROWS, KEY_BLOCK), 1, 1),
         )
         v_start = cute.make_ptr(
             cutlass.Float8E4M3FN, v_addr, cute.AddressSpace.smem, assumed_align=16
@@ -951,9 +982,9 @@ class _BlackwellRotatedAttention:
             tcgen05.make_umma_smem_desc(first_block.iterator, first_block.layout, "k")
         )
         # The low bits of a descriptor hold the start address in units of 16 bytes.
-        block_step = VALUE_ROWS * 32 // 16
+        block_step = VALUE_ROWS * KEY_BLOCK // 16
         with cute.arch.elect_one():
-            for block in cutlass.range_constexpr(self.key_tile // 32):
+            for block in cutlass.range_constexpr(self.key_tile // KEY_BLOCK):
                 issue = True
                 if cutlass.const_expr(phases is not None and block >= self.last_pv_phases):
                     issue = block < phases
@@ -1045,9 +1076,12 @@ class _BlackwellRotatedAttention:
                 )
                 previous.release()
             phases = None
-            if cutlass.const_expr(self.last_pv_phases < self.key_tile // 32):
+            if cutlass.const_expr(self.last_pv_phases < self.key_tile // KEY_BLOCK):
                 phases = select_ternary(
-                    first + count == self.key_tiles, self.last_pv_phases, self.key_tile // 32, Int32
+                    first + count == self.key_tiles,
+                    self.last_pv_phases,
+                    self.key_tile // KEY_BLOCK,
+                    Int32,
                 )
             p_reader = self.issue_pv(
                 p_addr,
@@ -1436,8 +1470,8 @@ class _BlackwellRotatedAttention:
     ):
         tid, _, _ = cute.arch.thread_idx()
         local_thread = tid % TILE
-        warp = local_thread // 32
-        staged = output_smem + warp * (32 * 64)
+        warp = local_thread // THREADS_PER_WARP
+        staged = output_smem + warp * (OUTPUT_BOX[0] * OUTPUT_BOX[1])
         coords = pv_thr.partition_C(cute.make_identity_tensor((TILE, TILE)))
         coords = cute.make_tensor(
             coords.iterator, cute.composition(coords.layout, cute.make_layout((TILE, 16)))
@@ -1708,12 +1742,12 @@ class _BlackwellRotatedAttention:
                     start = (
                         output
                         + (row_clamp + first_row - lane) * row_stride
-                        + (chunk // 4) * 64
+                        + (chunk // 4) * OUTPUT_BOX[1]
                         + 8 * segment
                     )
                     for i in cutlass.range_constexpr(8):
                         row = first_row + 4 * i
-                        offset = row * 64 + 8 * (segment ^ (row & 7))
+                        offset = row * OUTPUT_BOX[1] + 8 * (segment ^ (row & 7))
                         data = make_aligned_tensor(
                             staged + offset, cutlass.BFloat16, cute.AddressSpace.smem, 8
                         ).load()
@@ -1739,7 +1773,7 @@ class _BlackwellRotatedAttention:
             )
             source = cute.make_tensor(pointer, layout)
             target_rows = o_tensor[None, None, warp_head]
-            target = cute.local_tile(target_rows, (32, 64), (warp_row // 32, half))
+            target = cute.local_tile(target_rows, OUTPUT_BOX, (warp_row // OUTPUT_BOX[0], half))
             source_part, target_part = cute.nvgpu.cpasync.tma_partition(
                 atom,
                 0,
@@ -1762,12 +1796,13 @@ class BlackwellRotatedFp8Attention(_BlackwellRotatedAttention):
     fallback_cluster_ctas = None
     tail_limits = TailLimits(cluster_ctas=2, min_keys=4, max_splits=32, helpers=True)
     fp16_scores = False
-    q_max = 448.0
-    k_max = 448.0
+    q_max = E4M3_MAX
+    k_max = E4M3_MAX
     key_gain = 28.0
     # A 16-channel rotation: q.k = (Hq).(Hk) / 16.
+    rotation = 16
     q_norm = 4.0
-    key_norm = 4.0
+    key_norm = rotation / q_norm
     absolute_mode_octaves = 262144.0
     poll_kv_slots = True
     output_poll_ns = 64
@@ -1793,8 +1828,9 @@ class BlackwellRotatedFp6Attention(_BlackwellRotatedAttention):
     k_max = FP6_MAX[FP6_K_FORMAT]
     key_gain = FP6_MAX[FP6_K_FORMAT]
     # A 128-channel rotation: q.k = (Hq).(Hk) / 128.
+    rotation = TILE
     q_norm = 8.0
-    key_norm = 16.0
+    key_norm = rotation / q_norm
     absolute_mode_octaves = 8192.0
     poll_kv_slots = False
     output_poll_ns = None

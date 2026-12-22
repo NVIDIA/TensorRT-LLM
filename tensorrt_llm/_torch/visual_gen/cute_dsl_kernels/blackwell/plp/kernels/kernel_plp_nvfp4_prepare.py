@@ -42,32 +42,32 @@ from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from ..constants import (
+    BALANCE_RIDGE,
+    BALANCE_TOKENS,
+    E4M3_MAX,
+    HEAD_DIM,
+    PACKED_K_BYTES,
+    PACKED_KV_SLOT,
+    PACKED_V_OFFSET,
+    PAIR_FIRST_SHARE,
+    PAIR_HEADROOM,
+    QUERY_SCALE_FITS,
+    ROW_MULT_BITS,
+    SCORE_STEPS,
+    SF_UNIT,
+    SF_VEC,
+    SUM_ROWS,
+    TILE,
+    V8_SCALE,
+    VALUE_ROWS,
+)
 from .common import make_aligned_tensor
 
-HEAD_DIM = 128
-SF_VEC = 16
-SF_UNIT = 2688.0
-PAIR_FIRST_SHARE = 0.75
-PAIR_HEADROOM = 2.0
-SCORE_STEPS = 1024.0
-ROW_MULT_BITS = 9
-ROWS_PER_CTA = 128
+ROWS_PER_CTA = TILE
 # PlpPrepareWeightedLargest: keys and channels per thread.
 LARGEST_ROWS = 16
 LARGEST_CHANNELS = 8
-# Balanced operands (see the launcher, ../nvfp4.py): rows sampled per head
-# for the pair statistics, the ridge added to their covariances and the scale factors the
-# query blocks choose from.
-BALANCE_TOKENS = 64
-BALANCE_RIDGE = 0.04
-QUERY_SCALE_FITS = (0.9375, 1.0625)
-# The slot of a (KV head, 128-key tile) that the attention kernel loads (PACKED_KV_SLOT of
-# kernel_plp_nvfp4.py in this directory): the key codes, the key scales, then PACKED_V_ROWS
-# value rows of ROWS_PER_CTA bytes. Offsets and size in bytes.
-PACKED_K_SCALES = 16384
-PACKED_V_OFFSET = PACKED_K_SCALES + 2048
-PACKED_V_ROWS = 136
-PACKED_KV_SLOT = PACKED_V_OFFSET + PACKED_V_ROWS * ROWS_PER_CTA
 # Per (KV head, tile), words of (largest scale byte << 16) | sum of the scale bytes, one per
 # warp of the key packing: the key bound of the tile is reduced from them.
 KEY_PARTIALS = 16
@@ -138,7 +138,9 @@ def _sum_tree(values) -> Float32:
 def _scale_of(magnitude: Float32):
     """Stored E4M3 scale of an NVFP4 block whose largest magnitude is `magnitude`: its byte
     and its value."""
-    clamped = cute.arch.fmin(cute.arch.fmax(magnitude * 448.0, Float32(2.0**-9)), Float32(448.0))
+    clamped = cute.arch.fmin(
+        cute.arch.fmax(magnitude * E4M3_MAX, Float32(2.0**-9)), Float32(E4M3_MAX)
+    )
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .b16 a, lo, hi;\n"
@@ -535,10 +537,6 @@ def _pow2_ceil_exponent(x: Float32) -> Int32:
     return exponent + cutlass.select_((bits & 0x7FFFFF) != 0, Int32(1), Int32(0))
 
 
-SUM_ROWS = 16
-V8_SCALE = 448.0
-
-
 def _e4m3_digit(x: Float32):
     """E4M3 encoding of x (round to nearest even, saturating): its byte and its value."""
     return cute.arch.inline_ptx(
@@ -785,7 +783,7 @@ def _hadamard_warp(values, lane: Int32):
 # tile of MMA_ROWS rows X gives M X^T in tensor memory: a TMEM lane (an epilogue thread) per
 # rotated channel and a column per row, so that a thread keeps the sum and the extremes of its
 # channel.
-MMA_ROWS = 128
+MMA_ROWS = TILE
 STATS = 3 * HEAD_DIM
 
 
@@ -2201,7 +2199,7 @@ def _key_scale_pair(largest: Float32, first: float, second: float):
     """448 times the block maximum times each of two scale factors, at least 2**-9: the values
     whose E4M3 rounding gives the stored scale bytes."""
     magnitudes = cute.arch.mul_packed_f32x2((largest, largest), (Float32(first), Float32(second)))
-    scaled = cute.arch.mul_packed_f32x2(magnitudes, (Float32(448.0), Float32(448.0)))
+    scaled = cute.arch.mul_packed_f32x2(magnitudes, (Float32(E4M3_MAX), Float32(E4M3_MAX)))
     floor = Float32(2.0**-9)
     return cute.arch.fmax(scaled[0], floor), cute.arch.fmax(scaled[1], floor)
 
@@ -2210,7 +2208,7 @@ def _key_scale_candidates(largest: Float32, fits):
     """The E4M3 scale bytes of the five factors `fits` of a block with largest magnitude
     `largest`: (byte of the first, word of the other four)."""
     first = largest if fits[0] == 1.0 else largest * Float32(fits[0])
-    first = cute.arch.fmax(first * Float32(448.0), Float32(2.0**-9))
+    first = cute.arch.fmax(first * Float32(E4M3_MAX), Float32(2.0**-9))
     lo0, lo1 = _key_scale_pair(largest, fits[1], fits[2])
     hi0, hi1 = _key_scale_pair(largest, fits[3], fits[4])
     # The E4M3 conversion saturates at 448, the upper bound of `_scale_of`; the lower bound
@@ -2504,7 +2502,7 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         other1 = cute.arch.shuffle_sync_bfly(mine1, offset=1)
         word = cutlass.select_(odd, other1 | (mine1 << 16), mine0 | (other0 << 16))
         if cutlass.const_expr(self.packed):
-            codes[base + PACKED_K_SCALES // 4 + sf_word] = word
+            codes[base + PACKED_K_BYTES // 4 + sf_word] = word
             local_peak = max(max(bytes0[0], bytes0[1]), max(bytes1[0], bytes1[1]))
             local_sum = bytes0[0] + bytes0[1] + bytes1[0] + bytes1[1]
             peak = cute.arch.warp_redux_sync(local_peak, "max")
@@ -2902,9 +2900,7 @@ class _ValueTileStorage:
     gain: cute.struct.MemRange[Float32, ROWS_PER_CTA]
     to_units: cute.struct.MemRange[Float32, HEAD_DIM]
     data: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, ROWS_PER_CTA * HEAD_DIM], 1024]
-    encoded: cute.struct.Align[
-        cute.struct.MemRange[cutlass.Uint8, PACKED_V_ROWS * ROWS_PER_CTA], 16
-    ]
+    encoded: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, VALUE_ROWS * ROWS_PER_CTA], 16]
 
 
 def _bf16_pair_values(packed):
@@ -2938,7 +2934,7 @@ class PlpPreparePackedValueTiles:
     and of the key scales, bit for bit. Slot t of a KV head holds the keys order[128 t ...] of
     that head (`order`: (H, keys) int32, from PlpPartitionOrder), and `key_bias` their weight
     factors. One CTA per (KV head, 128-key tile) gathers the tile's BF16 value rows into shared
-    memory, encodes them from there and stores its PACKED_V_ROWS rows of 128 bytes (128-byte
+    memory, encodes them from there and stores its VALUE_ROWS rows of 128 bytes (128-byte
     swizzled) in bulk."""
 
     threads = 256
@@ -3025,7 +3021,7 @@ class PlpPreparePackedValueTiles:
         encoded = storage.encoded.data_ptr()
         gain = storage.gain.get_tensor(cute.make_layout(ROWS_PER_CTA))
         to_units = storage.to_units.get_tensor(cute.make_layout(HEAD_DIM))
-        out_bytes = storage.encoded.get_tensor(cute.make_layout(PACKED_V_ROWS * ROWS_PER_CTA))
+        out_bytes = storage.encoded.get_tensor(cute.make_layout(VALUE_ROWS * ROWS_PER_CTA))
         # Gather each BF16 key row in aligned 16-byte vectors into its destination tile.
         for j in cutlass.range_constexpr(ROWS_PER_CTA * HEAD_DIM // (8 * self.threads)):
             vec = tid + j * self.threads
@@ -3081,10 +3077,10 @@ class PlpPreparePackedValueTiles:
             out_bytes[first_offset] = cutlass.Uint8(_zero_e4m3_nans(first))
             out_bytes[second_offset] = cutlass.Uint8(_zero_e4m3_nans(second))
         # The rows behind the digits are zero (a swizzle only permutes them): a word each.
-        if tid < (PACKED_V_ROWS - HEAD_DIM - 2) * ROWS_PER_CTA // 4:
+        if tid < (VALUE_ROWS - HEAD_DIM - 2) * ROWS_PER_CTA // 4:
             zero_words = cute.make_tensor(
                 cute.recast_ptr(encoded, dtype=Uint32),
-                cute.make_layout(PACKED_V_ROWS * ROWS_PER_CTA // 4),
+                cute.make_layout(VALUE_ROWS * ROWS_PER_CTA // 4),
             )
             zero_words[(HEAD_DIM + 2) * ROWS_PER_CTA // 4 + tid] = Uint32(0)
 
@@ -3137,7 +3133,7 @@ class PlpPreparePackedValueTiles:
                 read_only_args=[
                     Int64(out.toint()),
                     Int32(encoded.toint()),
-                    Int32(PACKED_V_ROWS * ROWS_PER_CTA),
+                    Int32(VALUE_ROWS * ROWS_PER_CTA),
                 ],
             )
             cute.arch.cp_async_bulk_commit_group()

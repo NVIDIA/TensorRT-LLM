@@ -33,14 +33,6 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64
 
-# Rows and columns of a tile.
-TILE = 128
-# BF16 elements of a partial row of the last wave of work tiles: 128 values, then the FP32
-# denominator, softmax reference and scale of the reference.
-PARTIAL_ROW_PITCH = 136
-# Rows a query head has in a packed query tail.
-PACKED_QUERY_ROWS_PER_HEAD = 32
-
 
 def select_ternary_pipeline(cond, if_pipe, else_pipe):
     """`if_pipe` when `cond` is true, `else_pipe` when it is not, selected at run time.

@@ -42,7 +42,28 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
 )
 from tensorrt_llm.logger import logger
 
-from . import HEAD_DIM, plp_gpu_arch
+from . import plp_gpu_arch
+from .constants import (
+    BALANCE_RIDGE,
+    BALANCE_TOKENS,
+    E4M3_MAX,
+    HEAD_DIM,
+    ORIG_PITCH,
+    PACKED_KV_SLOT,
+    PACKED_QUERY_ROWS_PER_HEAD,
+    PAIR_FIRST_SHARE,
+    PAIR_HEADROOM,
+    PARTIAL_ROW_PITCH,
+    QUERY_SCALE_FITS,
+    ROW_MULT_BITS,
+    SCORE_STEPS,
+    SEED_WIDTH,
+    SF_UNIT,
+    SF_VEC,
+    SUM_ROWS,
+    TILE,
+    V8_SCALE,
+)
 
 if _cute_dsl_import_error is None:
     import cutlass
@@ -53,9 +74,6 @@ if _cute_dsl_import_error is None:
 
     from .kernels import kernel_plp_nvfp4_prepare as nvfp4_prepare
     from .kernels.kernel_plp_nvfp4 import (
-        PACKED_KV_SLOT,
-        PACKED_QUERY_ROWS_PER_HEAD,
-        PARTIAL_ROW_PITCH,
         TAIL_LIMITS,
         BlackwellPlpAttentionForward,
         launch_pack_kv,
@@ -64,19 +82,6 @@ if _cute_dsl_import_error is None:
     from .kernels.tail_merge import launch_merge_tail
     from .kernels.tail_plan import tail_config
 
-    if nvfp4_prepare.PACKED_KV_SLOT != PACKED_KV_SLOT:
-        raise ImportError("The PLP preparation and attention kernels disagree on the K/V slot.")
-
-TILE = 128
-SF_VEC = 16
-# Stored scale factor = true scale factor * SF_UNIT: a block of magnitude 1 uses the top of
-# the E4M3 range (448) and of the E2M1 range (6).
-SF_UNIT = 2688.0
-# Row width of the original K and V rows of `plp_pack`, which the kernel takes and does not
-# read.
-ORIG_PITCH = 136
-# Paired operands: share of a left operand carried by its first block.
-PAIR_FIRST_SHARE = 0.75
 # Paired operands: the right operand's second block is y + gain * (y - y0), with y0 the first
 # block. With PAIR_EXACT_GAIN the product x0 * y0 + x1 * y1 holds none of the first block's
 # rounding error at first order.
@@ -85,12 +90,6 @@ PAIR_EXACT_GAIN = PAIR_FIRST_SHARE / (1 - PAIR_FIRST_SHARE)
 # rounding error stays in the score, and the second block spans a smaller range, so its own
 # rounding error is smaller; the error of the attention output is lowest near this value.
 PAIR_KEY_GAIN = 2.75
-# Paired operands: right operands are packed at 1 / PAIR_HEADROOM of full scale so that their
-# second block, which adds the first block's rounding error times its gain, stays inside the
-# NVFP4 range.
-PAIR_HEADROOM = 2.0
-# FP8 PV: V is stored as E4M3 of v / v_scale * V8_SCALE (the top of the E4M3 range).
-V8_SCALE = 448.0
 # Key bias in the values: the queries are centered with this share of the mean query of their
 # KV head's group of query heads.
 GROUP_CENTER_SHARE = 0.75
@@ -102,20 +101,10 @@ KEY_BIAS_SPAN = math.log(V8_SCALE / 2.0**-6)
 # of its largest magnitude times these factors, that rounds the block with the least squared
 # error.
 KEY_SCALE_FITS = (1.0, 0.875, 0.9375, 1.0625, 1.125)
-# Balanced operands: adjacent channel pairs of Q and K are transformed by a symmetric 2 x 2
-# matrix and its inverse, estimated per KV head from up to BALANCE_TOKENS equally spaced rows
-# with BALANCE_RIDGE of the mean variance added to each covariance, so that both operands of
-# the pair have the same spread; the dot product is unchanged.
-BALANCE_TOKENS = 64
-BALANCE_RIDGE = 0.04
 # Balanced operands: after the Hadamard transform, channel c of the packed row is channel
 # (c % 16) * 8 + c // 16 of the rotated row (for Q and K alike), so that a 16-element block
 # takes one channel out of every eight.
-BALANCE_ORDER = tuple((c % 16) * 8 + c // 16 for c in range(128))
-# Balanced operands: every 16-element block of both query codewords takes the stored scale,
-# out of its largest magnitude times these factors, that rounds the block with the least
-# squared error.
-QUERY_SCALE_FITS = (0.9375, 1.0625)
+BALANCE_ORDER = tuple((c % SF_VEC) * (HEAD_DIM // SF_VEC) + c // SF_VEC for c in range(HEAD_DIM))
 # Balanced operands: the query statistics (center and largest magnitude) come from every
 # ceil(S_q / QUERY_SAMPLES)-th query.
 QUERY_SAMPLES = 512
@@ -126,18 +115,8 @@ QUERY_PACK_MIN_TILES = 16
 # 96-channel score product is the faster one (measured on B300).
 WIDE_QK_ARCH = "sm_103a"
 WIDE_QK_MIN_WORK = 1.5e9
-# Key bias in the values: rows behind the value channels of a key tile; the first two hold the
-# two E4M3 digits of V8_SCALE times the key's weight factor, the others are zero.
-SUM_ROWS = 16
-# Operands of a bias product, which the kernel takes and does not read: their width, and the
-# bias of the keys that pad the last tile.
-SEED_WIDTH = 16
+# The bias of the keys that pad the last tile.
 PADDED_KEY_BIAS = -1.0e30
-# Unit scores: the tensor-core score of a row times the row's integer multiplier is its score
-# in steps of 1 / SCORE_STEPS of a factor of two of the weight; the multiplier has at least
-# ROW_MULT_BITS bits.
-SCORE_STEPS = 1024.0
-ROW_MULT_BITS = 9
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 
@@ -157,7 +136,7 @@ def nvfp4_pack(
     mid = x.new_tensor(_E2M1_MIDPOINTS)
     code = sf = error = None
     for fit in fits:
-        fit_sf = (448 * fit * blocks.abs().amax(-1, keepdim=True)).clamp(2**-9, 448)
+        fit_sf = (E4M3_MAX * fit * blocks.abs().amax(-1, keepdim=True)).clamp(2**-9, E4M3_MAX)
         fit_sf = fit_sf.to(torch.float8_e4m3fn).float()
         values = blocks * (SF_UNIT / fit_sf)
         mag = values.abs().contiguous()

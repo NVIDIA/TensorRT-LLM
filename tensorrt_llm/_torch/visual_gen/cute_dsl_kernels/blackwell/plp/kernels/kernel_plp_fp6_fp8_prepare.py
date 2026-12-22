@@ -30,14 +30,13 @@ import cutlass.utils as utils
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64
 
+from ..constants import E4M3_MAX, HEAD_DIM, SCORE_STEPS, VALUE_ROWS
 from .common import select_ternary
 from .kernel_plp_fp6_fp8 import BlackwellRotatedFp6Attention, BlackwellRotatedFp8Attention
 
 SCAN_ROWS = 256
-DIM = 128
-TILE = 128
-V_ROWS = 136
-LOG2_SCORE_STEPS = math.log2(math.e) * 1024.0 / math.sqrt(DIM)
+DIM = HEAD_DIM
+LOG2_SCORE_STEPS = math.log2(math.e) * SCORE_STEPS / math.sqrt(DIM)
 
 
 def _format(fp6: bool) -> type:
@@ -61,7 +60,7 @@ def round_fp8_word(a, b, c, d):
     )
 
 
-ROTATION = 16
+ROTATION = BlackwellRotatedFp8Attention.rotation
 ROW_THREADS = DIM // ROTATION
 
 
@@ -511,11 +510,11 @@ def pack_value_tile(
     warp = thread // 32
     smem = utils.SmemAllocator()
     packed = smem.allocate_tensor(Int32, cute.make_layout(4 * 256), byte_alignment=128)
-    output_panel = smem.allocate_tensor(Int32, cute.make_layout(V_ROWS * 8), byte_alignment=128)
+    output_panel = smem.allocate_tensor(Int32, cute.make_layout(VALUE_ROWS * 8), byte_alignment=128)
     raw = staged_value_rows(raw, thread)
     if cutlass.const_expr(v_center is not None):
         head_offset = head * DIM
-    gain = Float32(448.0) / cute.arch.fmax(v_extent[head], Float32(1e-30))
+    gain = Float32(E4M3_MAX) / cute.arch.fmax(v_extent[head], Float32(1e-30))
 
     sector = lane % 4
     if cutlass.const_expr(v_center is not None):
@@ -551,7 +550,7 @@ def pack_value_tile(
                     cute.arch.fmax(abs(normalized[4]), abs(normalized[5])),
                     cute.arch.fmax(abs(normalized[6]), abs(normalized[7])),
                 )
-                value_overflow = value_overflow | (cute.arch.fmax(peak0, peak1) > Float32(448.0))
+                value_overflow = value_overflow | (cute.arch.fmax(peak0, peak1) > Float32(E4M3_MAX))
         swizzled = sector ^ (((local_key >> 2) & 1) * 2)
         position = warp * 256 + local_key * 8 + swizzled * 2
         packed[position], packed[position + 1] = p0, p1
@@ -576,7 +575,7 @@ def pack_value_tile(
         store_value_word(output_panel, c, column, first_sector + 1, word)
         store_value_word(output_panel, d, column + 8, first_sector + 1, word)
 
-    if thread < (V_ROWS - DIM) * 8:
+    if thread < (VALUE_ROWS - DIM) * 8:
         extra = thread // 8
         key_word = thread % 8
         word = Int32(0)
@@ -590,13 +589,13 @@ def pack_value_tile(
     cute.arch.fence_view_async_shared()
     cute.arch.sync_threads()
     if thread == 0:
-        dest = dst + (_format(fp6).packed_v_offset // 4 + segment * V_ROWS * 8)
+        dest = dst + (_format(fp6).packed_v_offset // 4 + segment * VALUE_ROWS * 8)
         cute.arch.inline_ptx(
             "cp.async.bulk.global.shared::cta.bulk_group [{$r0}], [{$r1}], {$r2};",
             read_only_args=[
                 Int64(dest.toint()),
                 Int32(output_panel.iterator.toint()),
-                Int32(V_ROWS * 32),
+                Int32(VALUE_ROWS * 32),
             ],
         )
         cute.arch.cp_async_bulk_commit_group()
@@ -675,7 +674,7 @@ def _pack_key_value(
             else:
                 values = _rotated_key_group(raw_keys, band, k_zero)
             if cutlass.const_expr(check_range):
-                key_overflow = key_overflow | (fragment_max(values) * k_gain > Float32(448.0))
+                key_overflow = key_overflow | (fragment_max(values) * k_gain > Float32(E4M3_MAX))
             if cutlass.const_expr(fp6):
                 store_group_e2m3_r2g(target, values, k_gain, fmt.k_format)
             else:

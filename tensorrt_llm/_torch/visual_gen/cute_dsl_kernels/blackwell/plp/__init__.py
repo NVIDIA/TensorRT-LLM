@@ -25,7 +25,8 @@ from collections.abc import Callable
 
 import torch
 
-HEAD_DIM = 128
+from .constants import HEAD_DIM
+
 # The GPU architectures the kernels run on.
 GPU_ARCHS = ("sm_100a", "sm_103a")
 

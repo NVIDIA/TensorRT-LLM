@@ -35,7 +35,8 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
 )
 from tensorrt_llm.logger import logger
 
-from . import HEAD_DIM, plp_gpu_arch
+from . import plp_gpu_arch
+from .constants import HEAD_DIM, PARTIAL_ROW_PITCH, TILE
 
 if _cute_dsl_import_error is None:
     import cutlass
@@ -44,7 +45,6 @@ if _cute_dsl_import_error is None:
     from cutlass.cute.runtime import from_dlpack
 
     from .kernels import kernel_plp_fp6_fp8_prepare as prepare
-    from .kernels.common import PARTIAL_ROW_PITCH
     from .kernels.kernel_plp_fp6_fp8 import (
         BlackwellRotatedFp6Attention,
         BlackwellRotatedFp8Attention,
@@ -118,9 +118,8 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     fp6 = kernel.qk_dtype == "fp6"
     queries, heads = q.shape[:2]
     keys, kv_heads = k.shape[:2]
-    tile = prepare.TILE
     k_tiles = (keys + attention.key_tile - 1) // attention.key_tile
-    q_tiles = (queries + 2 * tile - 1) // (2 * tile)
+    q_tiles = (queries + 2 * TILE - 1) // (2 * TILE)
     device = q.device
     main = torch.cuda.current_stream(device)
     side = _SIDE_STREAMS.get(device)
@@ -151,7 +150,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
         q
         if tail is None
         else torch.empty(
-            (tail.partial_tiles * 2 * tile * PARTIAL_ROW_PITCH,),
+            (tail.partial_tiles * 2 * TILE * PARTIAL_ROW_PITCH,),
             dtype=torch.bfloat16,
             device=device,
         )

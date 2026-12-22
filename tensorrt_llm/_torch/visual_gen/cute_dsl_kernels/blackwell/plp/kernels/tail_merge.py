@@ -36,7 +36,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64
 
-from .common import PACKED_QUERY_ROWS_PER_HEAD, PARTIAL_ROW_PITCH, TILE
+from ..constants import HEAD_DIM, PACKED_QUERY_ROWS_PER_HEAD, PARTIAL_ROW_PITCH, TILE
 
 MERGE_WARPS = 4
 
@@ -48,7 +48,7 @@ def _partial_row(partials, offset):
 
 @cute.jit
 def _read_partial_stats(partials, offset):
-    pointer = _partial_row(partials, offset) + 128
+    pointer = _partial_row(partials, offset) + HEAD_DIM
     stats = cute.make_tensor(cute.recast_ptr(pointer, dtype=Float32), cute.make_layout(4))
     values = cute.make_rmem_tensor(4, Float32)
     values.store(stats.load())
@@ -118,13 +118,13 @@ def _merge_tail(
             den = den + weight * sums[split]
 
         if cutlass.const_expr(channel_scale or v_center is not None):
-            value_offset = cute.assume(kv_head * 128 + channel, divby=4)
+            value_offset = cute.assume(kv_head * HEAD_DIM + channel, divby=4)
         if cutlass.const_expr(channel_scale):
             scale = cute.make_tensor(v_scale.iterator + value_offset, cute.make_layout(4))
         else:
             scale = Float32(v_scale[kv_head])
         out_row = Int64(batch_index) * queries + Int64(row)
-        out_offset = (out_row * heads_q + head_in_batch) * 128 + channel
+        out_offset = (out_row * heads_q + head_in_batch) * HEAD_DIM + channel
         output = cute.make_tensor(
             out.iterator + cute.assume(out_offset, divby=4), cute.make_layout(4)
         )
