@@ -1032,27 +1032,29 @@ def generate_visual_gen_schema() -> dict:
         }
     )
     # Mirror ParallelConfig._validate_tp_layout: model validators are not emitted by Pydantic.
-    schema["$defs"]["ParallelConfig"]["allOf"] = [
-        {
-            "if": _is_set_to("tp_layout", {"const": "token_sharded"}),
-            "then": {
-                "properties": {
-                    "tp_size": {"minimum": 2},
-                    "ulysses_size": {"const": 1},
-                    "ring_size": {"const": 1},
-                    "attn2d_size": {"const": [1, 1]},
-                    "async_ulysses": {"const": False},
+    schema["$defs"]["ParallelConfig"].setdefault("allOf", []).extend(
+        [
+            {
+                "if": _is_set_to("tp_layout", {"const": "token_sharded"}),
+                "then": {
+                    "properties": {
+                        "tp_size": {"minimum": 2},
+                        "ulysses_size": {"const": 1},
+                        "ring_size": {"const": 1},
+                        "attn2d_size": {"const": [1, 1]},
+                        "async_ulysses": {"const": False},
+                    },
+                    "required": ["tp_size"],
                 },
-                "required": ["tp_size"],
-            },
-            "else": {
-                "properties": {
-                    "tp_gather_mode": {"const": "nccl"},
-                    "tp_reduce_scatter_mode": {"const": "nccl"},
+                "else": {
+                    "properties": {
+                        "tp_gather_mode": {"const": "nccl"},
+                        "tp_reduce_scatter_mode": {"const": "nccl"},
+                    },
                 },
             },
-        }
-    ]
+        ]
+    )
 
     # Mirror ParallelConfig's Ulysses mode validation for YAML editor feedback.
     schema["$defs"]["ParallelConfig"].setdefault("allOf", []).extend(
