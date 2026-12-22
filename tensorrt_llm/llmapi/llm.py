@@ -1744,6 +1744,7 @@ class BaseLLM:
                     "\"multi_item_part_lens\" must either be provided for all prompts or for none"
                 )
             forward_inputs["multi_item_part_lens"] = batch_multi_item_part_lens
+            forward_kwargs["prefer_host_logits"] = copy_logits_to_host
 
         # Single forward pass
         outputs = self._encoder_executor.batch_forward(forward_inputs,
@@ -1751,7 +1752,7 @@ class BaseLLM:
 
         # Package as EncoderOutput.
         logits = outputs['logits']
-        if copy_logits_to_host:
+        if copy_logits_to_host and logits.device.type != "cpu":
             logits = logits.cpu()
         if return_raw_logits:
             return logits

@@ -385,9 +385,9 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
             replay(graph)
 
         monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", count_replay)
+        runner = graph_llm._encoder_executor._runner._encoder_cuda_graph_runner
         cases = [(inputs, True)]
         if extra_dim is None:
-            runner = graph_llm._encoder_executor._runner._encoder_cuda_graph_runner
             first, second = (entry["attn_metadata"] for entry in runner.graph_metadata.values())
             assert first.workspace_buffer is not None
             assert first.workspace_buffer is second.workspace_buffer
@@ -432,6 +432,40 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
             prepared.append((prompts, should_replay, lengths, model_inputs, expected))
 
         results = []
+        if extra_dim is None:
+            # A host return must own its storage without cloning the captured CUDA logits.
+            changed_prompts, _, changed_lengths, _, changed_expected = prepared[2]
+            previous_replays = replays
+            with monkeypatch.context() as guard:
+                for output in runner.graph_outputs.values():
+                    guard.setattr(output["logits"], "clone", lambda: pytest.fail("CUDA clone"))
+                with torch.inference_mode(False):
+                    raw = cast(
+                        torch.Tensor,
+                        graph_llm.encode(
+                            inputs, batch_indexed_model_output=False, return_raw_logits=True
+                        ),
+                    )
+                with torch.inference_mode():
+                    packaged = cast(
+                        list[EncoderOutput],
+                        graph_llm.encode(changed_prompts, batch_indexed_model_output=False),
+                    )
+            assert replays == previous_replays + 2
+            assert raw.device.type == "cpu" and not raw.is_inference()
+            assert all(
+                item.logits.device.type == "cpu" and item.logits.is_inference() for item in packaged
+            )
+            assert raw.data_ptr() != packaged[0].logits.data_ptr()
+            results.append((raw, prepared[0][-1]))
+            results.extend(
+                zip(
+                    (item.logits for item in packaged),
+                    changed_expected.split(changed_lengths),
+                    strict=True,
+                )
+            )
+
         for prompts, should_replay, lengths, model_inputs, expected in prepared:
             previous_replays = replays
             eager_lengths = None
@@ -465,7 +499,7 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                     )
             assert replays == previous_replays + 2
 
-        # Retain the exact replay's device logits across subsequent calls.
+        # Retain host and device results across replays of the same graph.
         for actual, expected in results:
             torch.testing.assert_close(actual.cpu(), expected, rtol=2e-2, atol=0.125)
 

@@ -51,6 +51,8 @@ class PackedInputs:
     multi_item_part_lens: list[list[int]] | None = None
     model_inputs: dict[str, Any] = field(default_factory=dict)
     gather_context_logits: bool = False
+    # None keeps device ownership. Otherwise create host logits in the caller's inference mode.
+    host_logits_inference_mode: bool | None = None
 
 
 @dataclass(frozen=True)
