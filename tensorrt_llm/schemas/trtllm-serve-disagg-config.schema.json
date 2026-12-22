@@ -1917,6 +1917,12 @@
     "DecodeCudaGraphConfig": {
       "additionalProperties": false,
       "description": "CUDA graph configuration for decode requests.",
+      "not": {
+        "required": [
+          "mode",
+          "multi_item_seq_lens"
+        ]
+      },
       "properties": {
         "batch_sizes": {
           "anyOf": [
@@ -1953,6 +1959,9 @@
           "description": "CUDA graph configuration mode.",
           "title": "Mode",
           "type": "string"
+        },
+        "multi_item_seq_lens": {
+          "type": "null"
         },
         "sampling_variants": {
           "anyOf": [
@@ -2946,6 +2955,33 @@
               "properties": {
                 "speculative_config": {
                   "type": "null"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "encode_only": {
+                "const": true
+              }
+            },
+            "required": [
+              "encode_only"
+            ]
+          },
+          "then": {
+            "properties": {
+              "cuda_graph_config": {
+                "if": {
+                  "required": [
+                    "multi_item_seq_lens"
+                  ],
+                  "type": "object"
+                },
+                "then": {
+                  "$ref": "#/$defs/EncodeCudaGraphConfig"
                 }
               }
             }
@@ -13474,6 +13510,33 @@
           "properties": {
             "speculative_config": {
               "type": "null"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "encode_only": {
+            "const": true
+          }
+        },
+        "required": [
+          "encode_only"
+        ]
+      },
+      "then": {
+        "properties": {
+          "cuda_graph_config": {
+            "if": {
+              "required": [
+                "multi_item_seq_lens"
+              ],
+              "type": "object"
+            },
+            "then": {
+              "$ref": "#/$defs/EncodeCudaGraphConfig"
             }
           }
         }
