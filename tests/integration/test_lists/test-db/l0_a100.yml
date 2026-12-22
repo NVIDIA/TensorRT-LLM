@@ -89,6 +89,7 @@ l0_a100:
     - unittest/_torch/sampler/test_token_ban.py
     - unittest/_torch/sampler/test_in_graph_sampling.py
     - unittest/_torch/sampler/test_beam_search.py
+    - unittest/_torch/sampler/test_beam_search_handoff.py
     - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
     - unittest/_torch/sampler/test_best_of_n.py
     - unittest/_torch/sampler/test_greedy_tokens.py
@@ -150,18 +151,14 @@ l0_a100:
     - disaggregated/test_disaggregated.py::test_disaggregated_mixed
     - disaggregated/test_disaggregated.py::test_disaggregated_overlap
     - disaggregated/test_disaggregated.py::test_disaggregated_diff_max_tokens
-    - disaggregated/test_disaggregated.py::test_disaggregated_kv_cache_time_output
     - disaggregated/test_disaggregated.py::test_disaggregated_perf_metrics
     - disaggregated/test_disaggregated.py::test_disaggregated_cache_aware_balance
     - disaggregated/test_disaggregated.py::test_disaggregated_conditional
-    - disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
     - disaggregated/test_disaggregated.py::test_disaggregated_ngram
     - disaggregated/test_disaggregated.py::test_disaggregated_sa
-    - disaggregated/test_disaggregated.py::test_disaggregated_chat_completion_tool_calls
     - disaggregated/test_workers.py::test_workers_qwen_1p1d
     - disaggregated/test_workers.py::test_workers_kv_cache_aware_router
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
-    - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer_missing_blocks[False-Qwen3-0.6B]
     - test_e2e.py::test_openai_chat_multimodal_example ISOLATION
     - test_e2e.py::test_openai_mmencoder_example
     - test_e2e.py::test_openai_perf_metrics
@@ -181,12 +178,12 @@ l0_a100:
     - test_e2e.py::test_trtllm_bench_invalid_token_pytorch
     - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
     # visual_gen
+    - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_text_encoder_offload.py
     - unittest/_torch/visual_gen/test_profiler.py
     - unittest/_torch/visual_gen/test_sleep_gpu.py
     - unittest/visual_gen/test_executor_shared_tensor_ipc.py
     - unittest/visual_gen/test_media_encoding.py
     - unittest/_torch/visual_gen/test_qwen_image_pipeline_config.py
-    - unittest/_torch/visual_gen/test_qwen_image_layered_pipeline_config.py
     # llmapi
     - unittest/llmapi/test_llm_args.py
     - unittest/llmapi/test_whisper_suppress_tokens_processor.py

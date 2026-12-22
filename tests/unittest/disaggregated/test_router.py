@@ -3399,10 +3399,13 @@ _REJECTED_BY_THE_HISTORY_HOOK = "Reject this conversation."
 
 
 def _responses_request_with_a_split_result(instructions: str = "Be brief.",
+                                           leading_input: tuple[dict[str, Any],
+                                                                ...] = (),
                                            **fields: Any) -> ResponsesRequest:
     return ResponsesRequest(model="m",
                             instructions=instructions,
                             input=[
+                                *leading_input,
                                 _message("user", "run it"),
                                 {
                                     "type": "function_call",
@@ -3479,13 +3482,16 @@ async def test_responses_routing_tokens_follow_the_workers_extension(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "rejection,exc_type", [
-        (dict(temperature=1.5), ValueError),
-        (dict(top_p=0.0), KeyError),
-        (dict(instructions=_REJECTED_BY_THE_HISTORY_HOOK), ValueError),
-    ],
-    ids=["request hook", "non-ValueError hook", "history hook"])
+@pytest.mark.parametrize("rejection,exc_type", [
+    (dict(temperature=1.5), ValueError),
+    (dict(top_p=0.0), KeyError),
+    (dict(leading_input=(_message("system", _REJECTED_BY_THE_HISTORY_HOOK), )),
+     ValueError),
+],
+                         ids=[
+                             "request hook", "non-ValueError hook",
+                             "history hook"
+                         ])
 async def test_responses_routing_falls_back_to_the_request_as_sent_when_rejected(
         servers: list[str], responses_extension_model: str,
         rejection: dict[str, Any], exc_type: type[Exception]) -> None:

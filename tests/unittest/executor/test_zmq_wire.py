@@ -1749,6 +1749,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1860,6 +1861,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1929,7 +1931,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
     if not include_stop:
         # 2. prompt_ignore_length > original prompt length clamps to original prompt length on
         # phase-two continuation; non-empty handoff DisaggregatedParams is still rejected.
-        with pytest.raises(StrictProtoWireError, match="aggregated decoder-only"):
+        with pytest.raises(StrictProtoWireError, match="disaggregated handoff state"):
             proxy.submit(
                 GenerationRequest(
                     [1, 28],
@@ -2129,6 +2131,7 @@ def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:

@@ -147,7 +147,7 @@ class TestConversionWithTheDefaultExtension:
 
     def test_the_async_wrapper_takes_the_extension(self) -> None:
         messages = asyncio.run(_create_input_messages(_request(), self.HISTORY, None))
-        assert messages == self.EXPECTED
+        assert messages == self.EXPECTED[1:]
 
 
 # ---------------------------------------------------------------------------
@@ -213,15 +213,16 @@ class TestConversionDispatch:
 
         messages = chat_messages_from_responses_input(_request(), [USER_TURN], extension)
 
-        # Prepared once, with instructions, replayed history and input in order.
+        # Prepared once, with replayed history and input in order (instructions
+        # apply to the turn only and are prepended outside stored conversation).
         assert extension.prepared == [
             [
-                {"role": "system", "content": "Be brief."},
                 {"role": "user", "content": "replayed:earlier question"},
                 {"role": "user", "content": "hi"},
             ]
         ]
         assert messages == [
+            {"role": "system", "content": "Be brief."},
             *extension.prepared[0],
             {"role": "user", "content": extension.history_note},
         ]
@@ -240,9 +241,7 @@ class TestConversionDispatch:
 
         chat_messages_from_responses_input(request, [], extension)
 
-        assert extension.prepared == [
-            [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "go"}]
-        ]
+        assert extension.prepared == [[{"role": "user", "content": "go"}]]
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +424,6 @@ class TestRequestPreprocess:
         )
 
         expected = [
-            {"role": "system", "content": "Be brief."},
             {"role": "user", "content": "replayed:first"},
             {"role": "user", "content": "replayed:note from the extension"},
             {"role": "user", "content": "next"},
@@ -473,7 +471,6 @@ class TestRequestPreprocess:
             "<|user|>note from the extension<|assistant|>"
         )
         assert asyncio.run(store.get_conversation_history(followup.request_id)) == [
-            {"role": "system", "content": "Be brief."},
             {"role": "user", "content": "replayed:first"},
             {"role": "user", "content": "replayed:note from the extension"},
             {"role": "user", "content": "next"},
@@ -519,7 +516,6 @@ class TestRequestPreprocess:
 
             assert calls == [
                 [
-                    {"role": "system", "content": "Be brief."},
                     {"role": "user", "content": "hi"},
                 ]
             ]

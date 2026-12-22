@@ -3695,6 +3695,171 @@ class Fp8BlockScaleGemmAllreduceRunner:
         return self.runner.run_gemm(mat1, mat2, mat1_scale, mat2_scale, tactic)
 
 
+class Fp8RowwiseGemmAllreduceRunner:
+    """ProcessGroup-bound FP8 rowwise GEMM + all-reduce runner (SM90).
+
+    One kernel computes ``AllReduce(act_scale[m] * weight_scale[n] *
+    act @ weight.T + bias[n])``. Only group rank 0 adds ``bias``.
+
+    The collective ordering and workspace lifetime rules of
+    :class:`GemmAllreduceRunner` apply. Call prepare() on all ranks together
+    before inference or capture. All ranks must issue calls in the same order,
+    with the same row count and tactic. A prepared binding fixes its tactic.
+    All GEMM + all-reduce runners share the 16 bindings of each device.
+    """
+
+    runner_dict = dict()
+
+    def __init__(self, output_dtype: torch.dtype,
+                 process_group: torch.distributed.ProcessGroup,
+                 device: torch.device) -> None:
+        """Bind the runner to a process group and a device.
+
+        Args:
+            output_dtype: ``torch.bfloat16`` or ``torch.float16``.
+            process_group: Group of two to eight ranks to reduce over. It needs
+                a CPU collective backend, such as Gloo, next to NCCL for CUDA.
+            device: CUDA device of the operands. A device without an index
+                resolves to the current CUDA device.
+        """
+        device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
+        instance_key = (output_dtype, device.index, process_group)
+        if instance_key not in self.runner_dict:
+            with torch.cuda.device(device):
+                self.runner_dict[instance_key] = (
+                    torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
+                        output_dtype, process_group.boxed()))
+        self.runner = self.runner_dict[instance_key]
+
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
+        """Collectively prepare an immutable binding before inference or capture.
+
+        Args:
+            columns: Positive shared output width N, matching all ranks and
+                subsequent calls. N must be a multiple of 8.
+            tactic: Launch-configuration index; negative values select this
+                runner's default, the configuration with the largest tile
+                along the rows of ``act``. The effective configuration must
+                match across ranks and subsequent prepared calls.
+
+        Returns:
+            False if every rank agreed to fall back because no binding slot or
+            TorchDist allocation memory is available. Other setup failures raise.
+        """
+        token = self.runner.prepare_gemm(columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
+
+    def __call__(self,
+                 act: torch.Tensor,
+                 weight: torch.Tensor,
+                 act_scale: torch.Tensor,
+                 weight_scale: torch.Tensor,
+                 bias: Optional[torch.Tensor] = None,
+                 tactic: int = -1,
+                 prepared_token: int = -1) -> torch.Tensor:
+        """Run the fused GEMM + all-reduce on the current stream.
+
+        All tensors must be on one CUDA device. Every rank must pass the same
+        M, N and ``tactic``.
+
+        Args:
+            act: ``torch.float8_e4m3fn`` activations of shape [M, K],
+                contiguous and 16-byte aligned. K must be a multiple of 16.
+            weight: ``torch.float8_e4m3fn`` weights of shape [N, K], contiguous
+                and 16-byte aligned. N must be a multiple of 8.
+            act_scale: float32 per-token scales with M elements.
+            weight_scale: float32 per-channel scales with N elements.
+            bias: Optional bias with N elements in the output dtype. Only
+                group rank 0 adds it.
+            tactic: Launch-configuration index. A negative value selects the
+                runner's default, as in prepare().
+            prepared_token: Token of a prepared binding. A negative value uses
+                the binding of this runner's prepare(). Without one, the call
+                takes the checked unprepared path.
+
+        Returns:
+            The reduced output of shape [M, N] in the output dtype.
+        """
+        if prepared_token < 0 and self._prepared_token is not None:
+            prepared_token = self._prepared_token
+        if prepared_token >= 0:
+            return self.runner.run_prepared(act, weight, act_scale,
+                                            weight_scale, bias, tactic,
+                                            prepared_token)
+        return self.runner.run_gemm(act, weight, act_scale, weight_scale, bias,
+                                    tactic)
+
+
+@torch.library.custom_op("trtllm::fp8_rowwise_gemm_allreduce", mutates_args=())
+def fp8_rowwise_gemm_allreduce(
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    group_name: str,
+    bias: Optional[torch.Tensor] = None,
+    tactic: int = -1,
+    prepared_token: int = -1,
+) -> torch.Tensor:
+    """All-reduce of a row-parallel FP8 rowwise GEMM over ``group_name``.
+
+    See :class:`Fp8RowwiseGemmAllreduceRunner` for the collective rules. Every
+    rank must pass the same M, N and ``tactic``. Taking the group by name lets
+    a compiled forward trace this op without a graph break. The op runs any M
+    that fits the workspace. ``Linear`` sends FP8 rowwise calls with fewer than
+    128 rows to the unfused path instead.
+
+    Args:
+        act: ``torch.float8_e4m3fn`` activations of shape [M, K], contiguous
+            and 16-byte aligned. K must be a multiple of 16.
+        weight: ``torch.float8_e4m3fn`` weights of shape [N, K], contiguous and
+            16-byte aligned. N must be a multiple of 8.
+        act_scale: float32 per-token scales with M elements.
+        weight_scale: float32 per-channel scales with N elements.
+        output_dtype: ``torch.bfloat16`` or ``torch.float16``.
+        group_name: Name of the process group to reduce over. The group must
+            meet the requirements of :class:`Fp8RowwiseGemmAllreduceRunner`.
+        bias: Optional bias with N elements in ``output_dtype``. Only group
+            rank 0 adds it.
+        tactic: Launch-configuration index. A negative value selects the
+            runner's default.
+        prepared_token: Token that :meth:`Fp8RowwiseGemmAllreduceRunner.prepare`
+            bound for this group, width and tactic. A negative value runs the
+            checked unprepared path.
+
+    Returns:
+        The reduced output of shape [M, N] in ``output_dtype``.
+    """
+    # Key on the group object: c10d reuses names after a group is destroyed.
+    process_group = torch.distributed.distributed_c10d._resolve_process_group(
+        group_name)
+    runner = Fp8RowwiseGemmAllreduceRunner(output_dtype, process_group,
+                                           act.device)
+    return runner(act, weight, act_scale, weight_scale, bias, tactic,
+                  prepared_token)
+
+
+@fp8_rowwise_gemm_allreduce.register_fake
+def _(
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    group_name: str,
+    bias: Optional[torch.Tensor] = None,
+    tactic: int = -1,
+    prepared_token: int = -1,
+) -> torch.Tensor:
+    return act.new_empty((act.size(0), weight.size(0)), dtype=output_dtype)
+
+
 class Fp4GemmAllreduceRunner(TunableRunner):
     """FP4 runner using GemmAllreduceRunner's collective preparation contract.
 
@@ -3923,7 +4088,9 @@ class QuantizeE4M3PerTensorRunner(TunableRunner):
     def _quantize_trtllm(
             self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """TensorRT-LLM backend."""
-        return torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(input)
+        quantized_data, scale = torch.ops.tensorrt_llm.quantize_e4m3_per_tensor(
+            input)
+        return quantized_data, scale.to(torch.float32)
 
     def _quantize_te(self,
                      input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -3940,7 +4107,7 @@ class QuantizeE4M3PerTensorRunner(TunableRunner):
         quantized_data = fp8_tensor._data.view(torch.float8_e4m3fn)
 
         scale_shape = [1] * input.dim()
-        scale = fp8_tensor._scale_inv.to(input.dtype).reshape(scale_shape)
+        scale = fp8_tensor._scale_inv.to(torch.float32).reshape(scale_shape)
 
         return quantized_data, scale
 
@@ -3955,7 +4122,7 @@ def quantize_e4m3_per_tensor(
         input: Input tensor to quantize
 
     Returns:
-        (quantized_tensor, scale): Quantized FP8 tensor and per-tensor scale
+        (quantized_tensor, scale): Quantized FP8 tensor and FP32 per-tensor scale
 
     Note:
         - AutoTuner will profile all backends and select the faster one
@@ -3982,7 +4149,7 @@ def _(input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     scale_shape = [1] * input.dim()
     return (
         input.new_empty(input.shape, dtype=torch.float8_e4m3fn),
-        input.new_empty(scale_shape, dtype=input.dtype),
+        input.new_empty(scale_shape, dtype=torch.float32),
     )
 
 

@@ -1094,7 +1094,16 @@ async def _create_input_messages(
     prev_msgs: list[ChatCompletionMessageParam],
     extension: Optional[ServingExtension] = None,
 ) -> list[ChatCompletionMessageParam]:
-    return chat_messages_from_responses_input(request, prev_msgs, extension)
+    """The turn's conversation, without its instructions: see `_conversation_messages`."""
+    return _conversation_messages(request, prev_msgs, extension=extension)
+
+
+def _instructions_messages(
+        request: ResponsesRequest) -> list[ChatCompletionMessageParam]:
+    """The system message a request's ``instructions`` render as, if any."""
+    if not request.instructions:
+        return []
+    return [{"role": "system", "content": request.instructions}]
 
 
 def chat_messages_from_responses_input(
@@ -1110,14 +1119,27 @@ def chat_messages_from_responses_input(
     its renderer (``prepare_responses_history``). Without one the generic
     defaults apply.
     """
+    return [
+        *_instructions_messages(request),
+        *_conversation_messages(request, prev_msgs, extension=extension),
+    ]
+
+
+def _conversation_messages(
+    request: ResponsesRequest,
+    prev_msgs: list[ChatCompletionMessageParam],
+    extension: Optional[ServingExtension] = None,
+) -> list[ChatCompletionMessageParam]:
+    """A Responses turn's replayed history and input as chat messages.
+
+    This is the history a stored turn keeps. The request's ``instructions`` are
+    not part of it: they apply to that response only, and a follow-up through
+    ``previous_response_id`` sends its own. A system or developer message sent
+    in ``input`` is part of the conversation and is kept.
+    """
     if extension is None:
         extension = get_serving_extension(None)
     messages: list[ChatCompletionMessageParam] = []
-    if request.instructions:
-        messages.append({
-            "role": "system",
-            "content": request.instructions,
-        })
 
     # Prepend the conversation history, each stored message as the model's
     # extension replays it. By default the reasoning output is skipped and
@@ -1530,14 +1552,15 @@ async def _render_input_tokens(
         hf_config=model_config,
         processor=processor,
         default_chat_template=chat_template)
-    messages = await _create_input_messages(
+    conversation_messages = await _create_input_messages(
         request=request,
         prev_msgs=prev_msgs,
         extension=render_resources.extension,
     )
 
     if enable_store and request.store:
-        request._messages_to_store = messages
+        request._messages_to_store = conversation_messages
+    messages = [*_instructions_messages(request), *conversation_messages]
 
     flat_tool_dicts = [
         render_resources.extension.serialize_tool(tool)
@@ -1748,7 +1771,7 @@ async def request_preprocess(
                                                 prev_response,
                                                 prev_msgs=prev_msgs))
             else:
-                request._messages_to_store = chat_messages_from_responses_input(
+                request._messages_to_store = _conversation_messages(
                     request, prev_msgs, extension=extension)
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(

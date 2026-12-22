@@ -206,8 +206,9 @@ class ServingExtension:
         """Adapt the chat messages converted from a Responses request to the model's renderer.
 
         ``messages`` is the converted conversation before developer-to-system
-        fallback: the instructions, the replayed history and the request's
-        input, in order. On templates without a developer role, developer
+        fallback: the replayed history and the request's input, in order
+        (without the request's ``instructions``, which are not stored and are
+        prepended when rendering). On templates without a developer role, developer
         messages are converted to system messages after this hook runs, and
         native Harmony rendering bypasses this hook. The returned list is what
         is stored and passed to subsequent rendering steps; the default returns

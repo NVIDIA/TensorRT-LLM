@@ -83,7 +83,9 @@ from ..._router_index import (
     NoTarget,
     engine_kv_cache_quant_algo,
     input_processor_for,
+    recurrent_kv_cache_managers,
     recurrent_state_dtypes,
+    recurrent_state_specs,
     routes,
 )
 from .config import FROZEN_PP4_MOE_EP_SIZES
@@ -1675,6 +1677,11 @@ def route(
 
     if llm_args.enable_return_routed_experts:
         raise NoTarget("Kimi K3.1 does not support enable_return_routed_experts")
+    if llm_args.kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        raise NoTarget(
+            "Kimi K3.1 keeps FP32 KDA states and does not support "
+            "kv_cache_config.mamba_state_config.kda_2fp4_replay"
+        )
     overrides = llm_args.env_overrides or {}
     for name, required in (("TRTLLM_ENABLE_PDL", "1"), ("TRTLLM_DISABLE_FUSED_DSA_METADATA", "0")):
         value = str(overrides.get(name, os.environ.get(name, required)))
@@ -2049,3 +2056,20 @@ def input_processor_class(config) -> type:
     )
     K31InputProcessor._registered_model_type = "kimi_k31"
     return K31InputProcessor
+
+
+@recurrent_state_specs("KimiK31ForConditionalGeneration")
+def recurrent_state_spec(config: Any, *, quant_config: Any = None) -> Any:
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import get_kimi_cache_params
+    from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_spec_from_mamba_params
+
+    text_config = getattr(config, "text_config", None) or config
+    params = get_kimi_cache_params(text_config, quant_config=quant_config)
+    return recurrent_state_spec_from_mamba_params(params, conv_sections="q_k_v")
+
+
+@recurrent_kv_cache_managers("KimiK31ForConditionalGeneration")
+def recurrent_kv_cache_manager(config: Any) -> type:
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KimiK3HybridCacheManager
+
+    return KimiK3HybridCacheManager

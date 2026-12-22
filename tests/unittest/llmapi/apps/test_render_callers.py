@@ -1117,6 +1117,7 @@ class TestResponsesInputTokens:
         )
         request = mock.Mock()
         request.tools = None
+        request.instructions = None
         request.store = False
 
         async def tokens(chat_template):

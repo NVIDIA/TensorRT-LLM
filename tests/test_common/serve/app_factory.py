@@ -53,6 +53,7 @@ from tensorrt_llm._torch.memory.monitor.settings import (
     resolve_environment as resolve_memory_monitor_environment,
 )
 from tensorrt_llm.inputs.media_io import BaseMediaIO
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.llmapi.disagg_utils import (
     CtxGenServerConfig,
     DisaggClusterConfig,
@@ -80,6 +81,7 @@ __all__ = [
     "CoordinatorConfig",
     "DisaggConfig",
     "ServeTestEnv",
+    "VisualGenConfig",
     "isolated_serve_env",
 ]
 
@@ -98,6 +100,7 @@ _CLEARED_ENV_VARS = (
     "TLLM_MEM_MONITOR",
     "TRTLLM_RUNTIME_CONTROL_API_KEY",
     "TRTLLM_PROMPT_EMBEDS_MAX_BYTES",
+    "TRTLLM_MM_EMBEDS_MAX_BYTES",
 )
 
 
@@ -126,6 +129,7 @@ class AggConfig:
     multi_frontend_attached: bool = False
     enable_prompt_embeds: bool = False  # OpenAIServer(enable_prompt_embeds=...)
     hidden_size: Optional[int] = None  # written to the fake config.json when set
+    multimodal_server_config: Optional[MultimodalServerConfig] = None  # passed through
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,17 @@ class CoordinatorConfig:
     """One ``CoordinatorServer`` configuration (the fleet-mode coordinator app)."""
 
     http_cluster_storage: bool = False
+
+
+@dataclass(frozen=True)
+class VisualGenConfig:
+    """One standalone ``VisualGenServer`` configuration."""
+
+    model_name: str = "fake-visual-gen"
+    memory_report: bool = False
+    runtime_control_api_key: Optional[str] = None
+    media_load_workers: int = 8
+    env: tuple = ()
 
 
 def _make_disagg_server_config(
@@ -263,13 +278,7 @@ class ServeTestEnv:
         executor = FakeExecutor(resource_governor_queue=object() if config.governor_queue else None)
         if config.checkpoint:
             executor = FakeCheckpointExecutor()
-        if config.role is ServerRole.VISUAL_GEN:
-            # Lazy import: only VisualGen tests pay the visual_gen import cost,
-            # and importing it is what lets _is_visual_gen_instance say yes.
-            from test_common.serve.fakes_visual_gen import FakeVisualGen
-
-            generator = FakeVisualGen(model=config.model_name)
-        elif config.role is ServerRole.MM_ENCODER:
+        if config.role is ServerRole.MM_ENCODER:
             generator = FakeMultimodalEncoder(args=args, executor=executor)
         elif config.role in (ServerRole.EMBEDDING, ServerRole.RERANK):
             generator = FakeEncodeOnlyLLM(args=args)
@@ -307,6 +316,31 @@ class ServeTestEnv:
             enable_checkpoint_mode=config.checkpoint,
             multi_frontend_serving=multi_frontend_serving,
             enable_prompt_embeds=config.enable_prompt_embeds,
+            multimodal_server_config=config.multimodal_server_config,
+        )
+        self._servers.append(server)
+        return server
+
+    def build_visual_gen_server(self, config: VisualGenConfig):
+        # Lazy imports: non-VisualGen tests never load visual_gen modules.
+        from tensorrt_llm.serve.api.visual_gen.server import VisualGenServer
+        from test_common.serve.fakes_visual_gen import FakeVisualGen
+
+        for name, value in config.env:
+            os.environ[name] = value
+        if config.memory_report and "TLLM_MEM_MONITOR" not in os.environ:
+            os.environ["TLLM_MEM_MONITOR"] = "full"
+
+        api_key = config.runtime_control_api_key
+        if api_key is None and config.memory_report:
+            api_key = "test-key"
+
+        generator = FakeVisualGen(model=config.model_name)
+        server = VisualGenServer(
+            generator=generator,
+            model=config.model_name,
+            media_load_workers=config.media_load_workers,
+            runtime_control_api_key=api_key,
         )
         self._servers.append(server)
         return server

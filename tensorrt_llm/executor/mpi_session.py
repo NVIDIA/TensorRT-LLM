@@ -12,8 +12,9 @@ import time
 import traceback
 from collections import deque
 from collections.abc import Callable, Mapping
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future
 from concurrent.futures import wait as futures_wait
+from queue import SimpleQueue
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeVar
 
 import zmq
@@ -318,15 +319,109 @@ class MpiSession(abc.ABC):
     def is_comm_session(self) -> bool:
         return isinstance(self, (MpiCommSession, RemoteMpiCommSessionClient))
 
+    def _is_abandoned(self) -> bool:
+        return bool(
+            getattr(self, '_pool_dead', False)
+            or getattr(self, '_abandoned', False))
+
+    def _get_abandon_cond(self) -> threading.Condition:
+        cond = getattr(self, '_abandon_cond', None)
+        if cond is None:
+            with _SESSION_SYNC_INIT_LOCK:
+                cond = getattr(self, '_abandon_cond', None)
+                if cond is None:
+                    cond = threading.Condition()
+                    self._abandon_cond = cond
+        return cond
+
+    def _notify_abandoned(self) -> None:
+        cond = getattr(self, '_abandon_cond', None)
+        if cond is not None:
+            with cond:
+                cond.notify_all()
+
+    def _get_abort_lock(self) -> threading.Lock:
+        lock = getattr(self, '_abort_lock', None)
+        if lock is None:
+            with _SESSION_SYNC_INIT_LOCK:
+                lock = getattr(self, '_abort_lock', None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._abort_lock = lock
+        return lock
+
+    def _shutdown_owned_executor(self, resource, wait: bool) -> None:
+        if wait and not self._is_abandoned():
+            claim_lock = threading.Lock()
+            claimed = False
+
+            def _claim() -> bool:
+                nonlocal claimed
+                with claim_lock:
+                    if claimed:
+                        return False
+                    claimed = True
+                    return True
+
+            def _join() -> None:
+                if _claim():
+                    resource.shutdown(wait=True)
+
+            try:
+                if self._run_interruptible_join(_join):
+                    return
+            except BaseException:
+                if _claim():
+                    resource.shutdown(wait=False)
+                raise
+            if _claim():
+                resource.shutdown(wait=False)
+            return
+        resource.shutdown(wait=False)
+
+    def _run_interruptible_join(self, fn: Callable[[], None]) -> bool:
+        if self._is_abandoned():
+            return False
+        cond = self._get_abandon_cond()
+        finished = False
+        err_box: List[BaseException] = []
+
+        def _runner() -> None:
+            nonlocal finished
+            try:
+                fn()
+            except BaseException as exc:
+                err_box.append(exc)
+            finally:
+                with cond:
+                    finished = True
+                    cond.notify_all()
+
+        t = threading.Thread(target=_runner, name="MpiSessionJoin", daemon=True)
+        t.start()
+        with cond:
+            while not finished and not self._is_abandoned():
+                cond.wait()
+        if finished:
+            t.join()
+            if err_box and not self._is_abandoned():
+                raise err_box[0]
+        return finished
+
     def _abort_on_timeout(self, fut: Future, timeout: float, reason=None):
         try:
             fut.result(timeout=timeout)
         except TimeoutError:
+            if fut.done() or self._is_abandoned():
+                return
             logger.critical(f"MpiSession shutdown timeout after {timeout}s; "
                             "calling MPI_Abort to force-kill stuck ranks...")
             if reason is not None:
                 logger.info(f"Reason to shutdown: {reason!r}")
-            self.abort()
+            with self._get_abort_lock():
+                if fut.done() or self._is_abandoned():
+                    return
+                self.abort()
             logger.critical("MpiSession MPI_Abort returned")
 
     def shutdown_abort(self, grace: float = 60, reason=None):
@@ -344,10 +439,14 @@ class MpiSession(abc.ABC):
                                   name="MpiSessionTimeoutKiller",
                                   args=(fut, grace, reason))
         killer.start()
-        self.shutdown()
-        logger.info("MpiSession.shutdown_abort: workers exited cleanly")
-        fut.set_result(None)
-        killer.join()
+        try:
+            self.shutdown()
+            logger.info("MpiSession.shutdown_abort: workers exited cleanly")
+        finally:
+            with self._get_abort_lock():
+                if not fut.done():
+                    fut.set_result(None)
+            killer.join()
 
     def release_exit_joins(self):
         """Mark the worker world dead and release anything that would join it.
@@ -364,21 +463,8 @@ class MpiSession(abc.ABC):
         self.shutdown(wait=False)
 
 
-def _abandon_mpi_pool_threads(mpi_pool) -> None:
-    """Let interpreter exit proceed despite a wedged pool manager thread.
-
-    When the worker world dies abruptly, the ``MPIPoolExecutor`` manager
-    thread stays blocked in an MPI call forever, and process exit hangs on
-    it twice: mpi4py's exit hook joins every registered manager thread, and
-    CPython joins every non-daemon thread. Deregister the thread from both;
-    it is reaped with the process.
-
-    Best-effort: the touched names are private to mpi4py (``THREADS_QUEUES``
-    in ``_lib``/3.x and ``_core``/4.x) and CPython
-    (``threading._shutdown_locks``, 3.9-3.12). Where a name is absent, that
-    mechanism is left alone and exit may still block on it.
-    """
-    thread = getattr(getattr(mpi_pool, '_pool', None), 'thread', None)
+def _abandon_mpi_thread(thread) -> None:
+    """Deregister a wedged MPI pool manager thread from exit hooks."""
     if thread is None:
         return
     # mpi4py's own exit hook (joins all registered manager threads).
@@ -398,6 +484,61 @@ def _abandon_mpi_pool_threads(mpi_pool) -> None:
             shutdown_locks.discard(tstate_lock)
         except Exception as e:  # noqa: BLE001 - best-effort cleanup
             logger.debug(f"_shutdown_locks cleanup failed (ignored): {e!r}")
+
+
+def _abandon_mpi_pool_threads(mpi_pool) -> None:
+    """Let interpreter exit proceed despite a wedged pool manager thread.
+
+    When the worker world dies abruptly, the ``MPIPoolExecutor`` manager
+    thread stays blocked in an MPI call forever, and process exit hangs on
+    it twice: mpi4py's exit hook joins every registered manager thread, and
+    CPython joins every non-daemon thread. Deregister the thread from both;
+    it is reaped with the process.
+
+    Best-effort: the touched names are private to mpi4py (``THREADS_QUEUES``
+    in ``_lib``/3.x and ``_core``/4.x) and CPython
+    (``threading._shutdown_locks``, 3.9-3.12). Where a name is absent, that
+    mechanism is left alone and exit may still block on it.
+    """
+    _abandon_mpi_thread(
+        getattr(getattr(mpi_pool, '_pool', None), 'thread', None))
+
+
+def _abandon_thread_pool_threads(executor) -> None:
+    """Deregister ThreadPoolExecutor worker threads from CPython's exit hooks.
+
+    When rank 0's dispatcher worker is blocked inside a collective on a dead
+    communicator, ``shutdown(wait=False)`` cannot interrupt it and
+    ``concurrent.futures.thread._python_exit`` would otherwise join it forever
+    at interpreter shutdown. Deregistering the thread from ``_threads_queues``
+    (and ``threading._shutdown_locks``) lets process exit proceed without
+    closing a shared executor.
+    """
+    if executor is None:
+        return
+    raw_threads = getattr(executor, '_threads', None)
+    if not isinstance(raw_threads, (set, list, tuple)):
+        return
+    threads = []
+    for _ in range(3):
+        try:
+            threads = list(raw_threads)
+            break
+        except RuntimeError:
+            continue
+    if not threads:
+        return
+    cft = sys.modules.get('concurrent.futures.thread')
+    threads_queues = getattr(cft, '_threads_queues', None) if cft else None
+    for thread in threads:
+        if threads_queues is not None:
+            try:
+                threads_queues.pop(thread, None)
+            except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                logger.debug(
+                    f"concurrent.futures _threads_queues cleanup failed (ignored): {e!r}"
+                )
+        _abandon_mpi_thread(thread)
 
 
 def _process_start_time(pid: int) -> Optional[bytes]:
@@ -481,7 +622,8 @@ def _run_on_each_worker(task: Callable[..., T], *args, **kwargs) -> T:
     return task(*args, **kwargs)
 
 
-def _run_on_each_rank(task: Callable[..., T], *args, **kwargs) -> T:
+def _run_on_each_rank(task: Callable[..., T], args: Tuple[Any, ...],
+                      kwargs: Dict[str, Any]) -> T:
     """``MpiCommSession`` counterpart of ``_run_on_each_worker``.
 
     Runs on every rank of the session communicator, rank 0 included, so the
@@ -492,6 +634,79 @@ def _run_on_each_rank(task: Callable[..., T], *args, **kwargs) -> T:
     """
     _utils.comm.Barrier()
     return task(*args, **kwargs)
+
+
+class _Rank0Executor:
+    """Single-worker daemon executor for rank 0 tasks.
+
+    Using a daemon thread means CPython never blocks interpreter exit on a
+    rank-0 worker wedged inside an MPI collective on a dead communicator (on
+    any Python version, including 3.14+ where non-daemon shutdown handles live
+    in C). Healthy callers still synchronize via ``shutdown(wait=True)`` (owned
+    pools) or ``_wait_rank0_futures()`` (shared pools).
+    """
+
+    def __init__(self, thread_name_prefix: str = "MpiCommSessionRank0") -> None:
+        self._thread_name_prefix = thread_name_prefix
+        self._lock = threading.Lock()
+        self._queue: SimpleQueue = SimpleQueue()
+        self._thread: Optional[threading.Thread] = None
+        self._shutdown = False
+        self._sentinel_sent = False
+
+    def _ensure_started_locked(self) -> None:
+        if self._shutdown:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        if self._thread is None:
+            thread = threading.Thread(
+                target=self._run,
+                name=f"{self._thread_name_prefix}_0",
+                daemon=True,
+            )
+            thread.start()
+            self._thread = thread
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            self._ensure_started_locked()
+
+    def submit(self, fn: Callable[..., T], /, *args, **kwargs) -> Future[T]:
+        with self._lock:
+            self._ensure_started_locked()
+            fut: Future[T] = Future()
+            self._queue.put((fut, fn, args, kwargs))
+            return fut
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fut, fn, args, kwargs = item
+            item = None
+            if not fut.set_running_or_notify_cancel():
+                del fut, fn, args, kwargs
+                continue
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as exc:
+                fut.set_exception(exc)
+            else:
+                fut.set_result(result)
+                del result
+            finally:
+                del fut, fn, args, kwargs
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self._lock:
+            self._shutdown = True
+            thread = self._thread
+            if thread is not None and not self._sentinel_sent:
+                self._sentinel_sent = True
+                self._queue.put(None)
+        if wait and thread is not None and thread is not threading.current_thread(
+        ):
+            thread.join()
 
 
 class _Rank0Dispatcher:
@@ -507,14 +722,16 @@ class _Rank0Dispatcher:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="MpiCommSessionRank0")
+        self.executor = _Rank0Executor(thread_name_prefix="MpiCommSessionRank0")
 
 
 def _worker_identity() -> tuple[int, Optional[bytes]]:
     """Runs inside a pool worker; module-level so it is picklable."""
     pid = os.getpid()
     return pid, _process_start_time(pid)
+
+
+_SESSION_SYNC_INIT_LOCK = threading.Lock()
 
 
 class MpiPoolSession(MpiSession):
@@ -554,14 +771,47 @@ class MpiPoolSession(MpiSession):
         self._env_overrides = dict(env_overrides) if env_overrides else {}
         self._mpi_info = mpi_info
         self._worker_identities: Tuple = ()
-        # Keeps the copies of one submission contiguous in the pool's queue.
+        # Keeps the copies of one submission contiguous in the pool's queue
+        # and prevents destructive shutdown from splitting a multi-rank submit.
         self._submit_lock = threading.Lock()
+        self._shutting_down = False
+        self._shutdown_done = threading.Event()
+        self._shutdown_wait_claimed = False
+        self._shutdown_wait_done = threading.Event()
+        self._shutdown_error: Optional[BaseException] = None
+        self._shutdown_wait_error: Optional[BaseException] = None
+        self._shutdown_pool: Optional[MPIPoolExecutor] = None
+        self._shutdown_pool_thread = None
         self.mpi_pool: Optional[MPIPoolExecutor] = None
         self._start_mpi_pool()
         if wait_shutdown:
             self._worker_identities = self._collect_worker_identities()
         if ENABLE_MULTI_DEVICE:
             self.comm = mpi4py.MPI.COMM_WORLD
+
+    def _get_submit_lock(self) -> threading.Lock:
+        lock = getattr(self, '_submit_lock', None)
+        if lock is None:
+            with _SESSION_SYNC_INIT_LOCK:
+                lock = getattr(self, '_submit_lock', None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._submit_lock = lock
+        return lock
+
+    def _get_shutdown_done(self) -> threading.Event:
+        done = getattr(self, '_shutdown_done', None)
+        if done is None:
+            done = threading.Event()
+            self._shutdown_done = done
+        return done
+
+    def _get_shutdown_wait_done(self) -> threading.Event:
+        done = getattr(self, '_shutdown_wait_done', None)
+        if done is None:
+            done = threading.Event()
+            self._shutdown_wait_done = done
+        return done
 
     def get_comm(self):
         return self.comm
@@ -576,11 +826,18 @@ class MpiPoolSession(MpiSession):
         Returns:
             One future per worker, in arbitrary order.
         """
-        with self._submit_lock:
-            return [
-                self.mpi_pool.submit(_run_on_each_worker, task, *args, **kwargs)
-                for i in range(self.n_workers)
-            ]
+        with MpiPoolSession._get_submit_lock(self):
+            if getattr(self, '_shutting_down', False) or self.mpi_pool is None:
+                raise RuntimeError("MpiPoolSession is already shut down")
+            pool = self.mpi_pool
+            try:
+                return [
+                    pool.submit(_run_on_each_worker, task, *args, **kwargs)
+                    for i in range(self.n_workers)
+                ]
+            finally:
+                if getattr(self, '_pool_dead', False):
+                    _abandon_mpi_pool_threads(pool)
 
     def submit_sync(self, task: Callable[..., T], *args, **kwargs) -> List[T]:
         """See ``MpiSession.submit_sync``.
@@ -592,19 +849,124 @@ class MpiPoolSession(MpiSession):
         return [future.result() for future in futures]
 
     def shutdown(self, wait=True):
+        submit_lock = self._get_submit_lock()
+        pool = None
+        with submit_lock:
+            shutdown_done = self._get_shutdown_done()
+            wait_done = self._get_shutdown_wait_done()
+            pool_dead = getattr(self, '_pool_dead', False)
+            if getattr(self, '_shutting_down', False):
+                is_owner = False
+                is_wait_owner = False
+            elif self.mpi_pool is None:
+                return
+            else:
+                self._shutting_down = True
+                pool = self.mpi_pool
+                self._shutdown_pool = pool
+                pool_thread = getattr(getattr(pool, '_pool', None), 'thread',
+                                      None)
+                if pool_thread is not None:
+                    self._shutdown_pool_thread = pool_thread
+                is_owner = True
+                if pool_dead:
+                    # A dead pool can never be joined; never block on it, no matter
+                    # what the caller asked for. Re-checked under submit_lock so a
+                    # concurrent release_exit_joins() while waiting for submit() is
+                    # never missed, and re-deregister in case the first submit()
+                    # lazily created the pool manager thread after release_exit_joins().
+                    wait = False
+                    self._shutdown_wait_claimed = True
+                    wait_done.set()
+                    _abandon_mpi_pool_threads(pool)
+                    _abandon_mpi_thread(pool_thread)
+                is_wait_owner = bool(wait) and not pool_dead
+                if is_wait_owner:
+                    self._shutdown_wait_claimed = True
+        if is_owner and pool is not None:
+            try:
+                try:
+                    logger.info(
+                        f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
+                        f"(wait={wait})")
+                    pool_thread = getattr(getattr(pool, '_pool', None),
+                                          'thread', None)
+                    if pool_thread is not None:
+                        self._shutdown_pool_thread = pool_thread
+                    if getattr(self, '_pool_dead', False):
+                        wait = False
+                        _abandon_mpi_pool_threads(pool)
+                        _abandon_mpi_thread(
+                            getattr(self, '_shutdown_pool_thread', None))
+                    self._shutdown_owned_executor(pool, wait=wait)
+                    logger.info("MpiPoolSession.shutdown: done")
+                finally:
+                    with submit_lock:
+                        if self.mpi_pool is pool:
+                            self.mpi_pool = None
+                if (wait and getattr(self, '_wait_shutdown', False)
+                        and not getattr(self, '_pool_dead', False)):
+                    self._wait_workers_exit()
+            except BaseException as exc:
+                self._shutdown_error = exc
+                if is_wait_owner:
+                    self._shutdown_wait_error = exc
+                raise
+            finally:
+                shutdown_done.set()
+                if is_wait_owner:
+                    wait_done.set()
+            return
+
+        if not wait or getattr(self, '_pool_dead', False):
+            return
+        shutdown_done.wait()
         if getattr(self, '_pool_dead', False):
-            # A dead pool can never be joined; never block on it, no matter
-            # what the caller asked for.
-            wait = False
-        if self.mpi_pool is not None:
-            logger.info(
-                f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
-                f"(wait={wait})")
-            self.mpi_pool.shutdown(wait=wait)
-            logger.info("MpiPoolSession.shutdown: done")
-            self.mpi_pool = None
-            if self._wait_shutdown:
-                self._wait_workers_exit()
+            return
+        with submit_lock:
+            if getattr(self, '_pool_dead', False):
+                return
+            if not getattr(self, '_shutdown_wait_claimed', False):
+                self._shutdown_wait_claimed = True
+                is_wait_owner = True
+                saved_pool = getattr(self, '_shutdown_pool', None)
+            else:
+                is_wait_owner = False
+                saved_pool = None
+        if not is_wait_owner:
+            wait_done.wait()
+            if getattr(self, '_pool_dead', False):
+                return
+            wait_err = getattr(self, '_shutdown_wait_error', None)
+            if wait_err is not None:
+                raise wait_err
+            return
+        try:
+            shutdown_err = getattr(self, '_shutdown_error', None)
+            if shutdown_err is not None:
+                self._shutdown_wait_error = shutdown_err
+                raise shutdown_err
+            if saved_pool is not None and not getattr(self, '_pool_dead',
+                                                      False):
+                pool_thread = getattr(getattr(saved_pool, '_pool', None),
+                                      'thread', None)
+                if pool_thread is not None:
+                    self._shutdown_pool_thread = pool_thread
+                if getattr(self, '_pool_dead', False):
+                    _abandon_mpi_pool_threads(saved_pool)
+                    _abandon_mpi_thread(
+                        getattr(self, '_shutdown_pool_thread', None))
+                    return
+                self._run_interruptible_join(
+                    lambda: saved_pool.shutdown(wait=True))
+                if (getattr(self, '_wait_shutdown', False)
+                        and not getattr(self, '_pool_dead', False)):
+                    self._wait_workers_exit()
+        except BaseException as exc:
+            self._shutdown_wait_error = exc
+            raise
+        finally:
+            wait_done.set()
 
     def _collect_worker_identities(self) -> Tuple:
         """(pid, start_time) of every worker, recorded right after spawn.
@@ -678,6 +1040,8 @@ class MpiPoolSession(MpiSession):
             if start is None:
                 continue
             while _process_start_time(pid) == start:
+                if getattr(self, '_pool_dead', False):
+                    return
                 if time.monotonic() >= deadline:
                     logger.warning(
                         f"MpiPoolSession.shutdown: worker pid {pid} still "
@@ -698,9 +1062,24 @@ class MpiPoolSession(MpiSession):
             "MPI pool manager thread died (worker spawn failed?)")
 
     def release_exit_joins(self):
-        if self.mpi_pool is not None:
-            _abandon_mpi_pool_threads(self.mpi_pool)
-        self._pool_dead = True
+        # Publish _pool_dead BEFORE inspecting mpi_pool so concurrent submit()
+        # (in its finally) and shutdown() (under _submit_lock) can never miss a
+        # lazily spawned manager thread regardless of thread interleaving.
+        with self._get_abort_lock():
+            self._pool_dead = True
+        self._notify_abandoned()
+        pool = self.mpi_pool or getattr(self, '_shutdown_pool', None)
+        if pool is not None:
+            _abandon_mpi_pool_threads(pool)
+        saved_thread = getattr(self, '_shutdown_pool_thread', None)
+        if saved_thread is not None:
+            _abandon_mpi_thread(saved_thread)
+        done = getattr(self, '_shutdown_done', None)
+        if done is not None:
+            done.set()
+        wait_done = getattr(self, '_shutdown_wait_done', None)
+        if wait_done is not None:
+            wait_done.set()
 
     def abort(self):
         self.get_comm().Abort(1)
@@ -712,6 +1091,11 @@ class MpiPoolSession(MpiSession):
             key: value
             for key, value in os.environ.items() if _is_forwarded_env(key)
         }
+        # Drop parent-managed per-worker local cache paths so each spawned MPI
+        # worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping
+        # explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.
+        from tensorrt_llm._local_cache import strip_managed_env
+        strip_managed_env(env)
         workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
         # Apply explicit worker overrides after removing the parent's generated settings.
         _clear_inherited_flashinfer_ccache(env)
@@ -762,6 +1146,9 @@ class MpiPoolSession(MpiSession):
                                         mpi_info=self._mpi_info)
 
     def __del__(self):
+        if (getattr(self, '_shutdown_wait_error', None) is not None
+                or getattr(self, '_shutdown_error', None) is not None):
+            return
         self.shutdown_abort()
 
     def __reduce__(self):
@@ -781,6 +1168,18 @@ class MpiCommSession(MpiSession):
         # Shared by every session on the same mpi_pool.
         self._rank0_dispatcher: Optional[_Rank0Dispatcher] = None
         self._rank0_futures: set[Future] = set()
+        self._shutting_down = False
+        self._abandoned = False
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done = threading.Event()
+        self._shutdown_wait_claimed = False
+        self._shutdown_wait_done = threading.Event()
+        self._shutdown_error: Optional[BaseException] = None
+        self._shutdown_wait_error: Optional[BaseException] = None
+        self._shutdown_pool = None
+        self._shutdown_pool_thread = None
+        self._shutdown_dispatcher: Optional[_Rank0Dispatcher] = None
+        self._shutdown_rank0_futures: List[Future] = []
 
         if n_workers <= 0:
             raise ValueError(
@@ -824,18 +1223,33 @@ class MpiCommSession(MpiSession):
         Returns:
             One future per rank, in arbitrary order.
         """
-        assert self.mpi_pool is not None, 'MPI session not started'
         dispatcher = self._rank0_dispatcher
+        if dispatcher is None or getattr(self, '_shutting_down', False):
+            raise RuntimeError("MpiCommSession is already shut down")
         with dispatcher.lock:
-            worker_futures = [
-                self.mpi_pool.submit(_run_on_each_rank, task, *args, **kwargs)
-                for i in range(self.n_workers - 1)
-            ]
-            rank0_future = dispatcher.executor.submit(_run_on_each_rank, task,
-                                                      *args, **kwargs)
-        self._rank0_futures.add(rank0_future)
-        rank0_future.add_done_callback(self._rank0_futures.discard)
-        return [rank0_future] + worker_futures
+            pool = self.mpi_pool
+            if (getattr(self, '_shutting_down', False) or pool is None
+                    or self._rank0_dispatcher is not dispatcher):
+                raise RuntimeError("MpiCommSession is already shut down")
+            try:
+                ensure_started = getattr(dispatcher.executor, 'ensure_started',
+                                         None)
+                if callable(ensure_started):
+                    ensure_started()
+                worker_futures = [
+                    pool.submit(_run_on_each_rank, task, args, kwargs)
+                    for i in range(self.n_workers - 1)
+                ]
+                rank0_future = dispatcher.executor.submit(
+                    _run_on_each_rank, task, args, kwargs)
+                self._rank0_futures.add(rank0_future)
+                rank0_future.add_done_callback(self._rank0_futures.discard)
+                return [rank0_future] + worker_futures
+            finally:
+                if getattr(self, '_abandoned', False):
+                    _abandon_mpi_pool_threads(pool)
+                    _abandon_thread_pool_threads(
+                        getattr(dispatcher, 'executor', None))
 
     def submit_sync(self, task: Callable[..., T], *args, **kwargs) -> List[T]:
         """See ``MpiSession.submit_sync``.
@@ -846,22 +1260,221 @@ class MpiCommSession(MpiSession):
         futures = self.submit(task, *args, **kwargs)
         return [future.result() for future in futures]
 
+    def _get_shutdown_lock(self) -> threading.Lock:
+        lock = getattr(self, '_shutdown_lock', None)
+        if lock is None:
+            with _SESSION_SYNC_INIT_LOCK:
+                lock = getattr(self, '_shutdown_lock', None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._shutdown_lock = lock
+        return lock
+
+    def _get_shutdown_done(self) -> threading.Event:
+        done = getattr(self, '_shutdown_done', None)
+        if done is None:
+            done = threading.Event()
+            self._shutdown_done = done
+        return done
+
+    def _get_shutdown_wait_done(self) -> threading.Event:
+        done = getattr(self, '_shutdown_wait_done', None)
+        if done is None:
+            done = threading.Event()
+            self._shutdown_wait_done = done
+        return done
+
+    def _wait_rank0_futures(self, futures: List[Future]) -> None:
+        if not futures:
+            return
+        pending = list(futures)
+        while pending and not getattr(self, '_abandoned', False):
+            _, not_done = futures_wait(pending, timeout=0.05)
+            pending = list(not_done)
+
+    def _has_pending_rank0_futures(self) -> bool:
+        for attr in ('_rank0_futures', '_shutdown_rank0_futures'):
+            for _ in range(3):
+                try:
+                    futs = list(getattr(self, attr, ()) or ())
+                    break
+                except RuntimeError:
+                    futs = []
+            if any(not f.done() for f in futs):
+                return True
+        return False
+
+    def release_exit_joins(self):
+        with self._get_abort_lock():
+            self._abandoned = True
+        self._notify_abandoned()
+        pool = self.mpi_pool or getattr(self, '_shutdown_pool', None)
+        if pool is not None:
+            _abandon_mpi_pool_threads(pool)
+        saved_thread = getattr(self, '_shutdown_pool_thread', None)
+        if saved_thread is not None:
+            _abandon_mpi_thread(saved_thread)
+        owns_pool = getattr(self, 'owns_mpi_pool', False)
+        dispatcher = (getattr(self, '_rank0_dispatcher', None)
+                      or getattr(self, '_shutdown_dispatcher', None))
+        if dispatcher is not None and (owns_pool
+                                       or self._has_pending_rank0_futures()):
+            _abandon_thread_pool_threads(getattr(dispatcher, 'executor', None))
+        done = getattr(self, '_shutdown_done', None)
+        if done is not None:
+            done.set()
+        wait_done = getattr(self, '_shutdown_wait_done', None)
+        if wait_done is not None:
+            wait_done.set()
+
     def shutdown(self, wait=True):
-        # Only shutdown the mpi_pool if this instance created it
-        # For shared global mpi_pool, we don't shut it down
-        if self.mpi_pool is not None and self.owns_mpi_pool:
-            logger.info(
-                f"MpiCommSession.shutdown: joining {self.n_workers - 1} worker(s) "
-                f"(wait={wait})")
-            self.mpi_pool.shutdown(wait=wait)
-            logger.info("MpiCommSession.shutdown: mpi_pool done")
-        self.mpi_pool = None
-        if self._rank0_dispatcher is not None:
-            if self.owns_mpi_pool:
-                self._rank0_dispatcher.executor.shutdown(wait=wait)
-            elif wait:
-                futures_wait(list(self._rank0_futures))
-            self._rank0_dispatcher = None
+        shutdown_lock = self._get_shutdown_lock()
+        pool = None
+        dispatcher: Optional[_Rank0Dispatcher] = None
+        rank0_futures: List[Future] = []
+        with shutdown_lock:
+            shutdown_done = self._get_shutdown_done()
+            wait_done = self._get_shutdown_wait_done()
+            abandoned = getattr(self, '_abandoned', False)
+            if getattr(self, '_shutting_down', False):
+                is_owner = False
+                is_wait_owner = False
+            else:
+                dispatcher = self._rank0_dispatcher
+                if dispatcher is not None:
+                    with dispatcher.lock:
+                        self._shutting_down = True
+                        pool = self.mpi_pool
+                        self.mpi_pool = None
+                        self._rank0_dispatcher = None
+                        rank0_futures = list(self._rank0_futures)
+                else:
+                    self._shutting_down = True
+                    pool = self.mpi_pool
+                    self.mpi_pool = None
+                self._shutdown_pool = pool
+                pool_thread = getattr(getattr(pool, '_pool', None), 'thread',
+                                      None)
+                if pool_thread is not None:
+                    self._shutdown_pool_thread = pool_thread
+                self._shutdown_dispatcher = dispatcher
+                self._shutdown_rank0_futures = rank0_futures
+                is_owner = True
+                if abandoned:
+                    wait = False
+                    self._shutdown_wait_claimed = True
+                    wait_done.set()
+                    owns_pool = getattr(self, 'owns_mpi_pool', False)
+                    if pool is not None:
+                        _abandon_mpi_pool_threads(pool)
+                        _abandon_mpi_thread(pool_thread)
+                    if dispatcher is not None and (owns_pool or any(
+                            not f.done() for f in rank0_futures)):
+                        _abandon_thread_pool_threads(
+                            getattr(dispatcher, 'executor', None))
+                is_wait_owner = bool(wait) and not abandoned
+                if is_wait_owner:
+                    self._shutdown_wait_claimed = True
+        if is_owner:
+            try:
+                pool_thread = getattr(getattr(pool, '_pool', None), 'thread',
+                                      None)
+                if pool_thread is not None:
+                    self._shutdown_pool_thread = pool_thread
+                if getattr(self, '_abandoned', False):
+                    wait = False
+                    owns_pool = getattr(self, 'owns_mpi_pool', False)
+                    if pool is not None:
+                        _abandon_mpi_pool_threads(pool)
+                        _abandon_mpi_thread(
+                            getattr(self, '_shutdown_pool_thread', None))
+                    if dispatcher is not None and (owns_pool or any(
+                            not f.done() for f in rank0_futures)):
+                        _abandon_thread_pool_threads(
+                            getattr(dispatcher, 'executor', None))
+                # Only shutdown the mpi_pool if this instance created it
+                # For shared global mpi_pool, we don't shut it down
+                if pool is not None and self.owns_mpi_pool:
+                    logger.info(
+                        f"MpiCommSession.shutdown: joining {self.n_workers - 1} worker(s) "
+                        f"(wait={wait})")
+                    self._shutdown_owned_executor(pool, wait=wait)
+                    logger.info("MpiCommSession.shutdown: mpi_pool done")
+                if dispatcher is not None:
+                    if self.owns_mpi_pool:
+                        self._shutdown_owned_executor(dispatcher.executor,
+                                                      wait=wait)
+                    elif wait and not getattr(self, '_abandoned', False):
+                        self._wait_rank0_futures(rank0_futures)
+            except BaseException as exc:
+                self._shutdown_error = exc
+                if is_wait_owner:
+                    self._shutdown_wait_error = exc
+                raise
+            finally:
+                shutdown_done.set()
+                if is_wait_owner:
+                    wait_done.set()
+            return
+
+        if not wait or getattr(self, '_abandoned', False):
+            return
+        shutdown_done.wait()
+        if getattr(self, '_abandoned', False):
+            return
+        with shutdown_lock:
+            if getattr(self, '_abandoned', False):
+                return
+            if not getattr(self, '_shutdown_wait_claimed', False):
+                self._shutdown_wait_claimed = True
+                is_wait_owner = True
+                saved_pool = getattr(self, '_shutdown_pool', None)
+                saved_disp = getattr(self, '_shutdown_dispatcher', None)
+                saved_futures = list(
+                    getattr(self, '_shutdown_rank0_futures', ()))
+            else:
+                is_wait_owner = False
+                saved_pool = None
+                saved_disp = None
+                saved_futures = []
+        if not is_wait_owner:
+            wait_done.wait()
+            if getattr(self, '_abandoned', False):
+                return
+            wait_err = getattr(self, '_shutdown_wait_error', None)
+            if wait_err is not None:
+                raise wait_err
+            return
+        try:
+            shutdown_err = getattr(self, '_shutdown_error', None)
+            if shutdown_err is not None:
+                self._shutdown_wait_error = shutdown_err
+                raise shutdown_err
+            if (saved_pool is not None and self.owns_mpi_pool
+                    and not getattr(self, '_abandoned', False)):
+                pool_thread = getattr(getattr(saved_pool, '_pool', None),
+                                      'thread', None)
+                if pool_thread is not None:
+                    self._shutdown_pool_thread = pool_thread
+                if getattr(self, '_abandoned', False):
+                    _abandon_mpi_pool_threads(saved_pool)
+                    _abandon_mpi_thread(
+                        getattr(self, '_shutdown_pool_thread', None))
+                    return
+                self._run_interruptible_join(
+                    lambda: saved_pool.shutdown(wait=True))
+            if (saved_disp is not None
+                    and not getattr(self, '_abandoned', False)):
+                if self.owns_mpi_pool:
+                    self._run_interruptible_join(
+                        lambda: saved_disp.executor.shutdown(wait=True))
+                else:
+                    self._wait_rank0_futures(saved_futures)
+        except BaseException as exc:
+            self._shutdown_wait_error = exc
+            raise
+        finally:
+            wait_done.set()
 
     def abort(self):
         self.get_comm().Abort(1)
@@ -903,6 +1516,9 @@ class MpiCommSession(MpiSession):
             self.owns_mpi_pool = True
 
     def __del__(self):
+        if (getattr(self, '_shutdown_wait_error', None) is not None
+                or getattr(self, '_shutdown_error', None) is not None):
+            return
         self.shutdown_abort()
 
     def __reduce__(self):

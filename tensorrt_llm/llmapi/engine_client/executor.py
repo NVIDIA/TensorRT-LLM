@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
 from queue import Empty, Queue
-from typing import (TYPE_CHECKING, AsyncIterable, Dict, Generator, List,
+from typing import (TYPE_CHECKING, Any, AsyncIterable, Dict, Generator, List,
                     Optional, Union)
 
 import numpy as np
@@ -104,6 +104,7 @@ class GenerationExecutor(ABC):
         self._fatal_error: Optional[BaseException] = None
 
         self._last_client_id: int = 1
+        self._results: Dict[int, Any] = {}
 
         # whether it's the executor instance of LLM API
         self._is_llm_executor = is_llm_executor
@@ -627,6 +628,18 @@ class GenerationExecutor(ABC):
         # world_size against model_world_size.
         attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
         engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
+        supervised = args.pop("_supervised_attach_info", None)
+        if supervised is not None:
+            if attach_env or engine_endpoint is not None or supervised.get(
+                    "mode") != "supervised":
+                raise ValueError(
+                    "Invalid or conflicting supervised attach settings")
+            from .proxy import GenerationExecutorFrontendProxy
+            return GenerationExecutorFrontendProxy(
+                supervised,
+                frontend_id=supervised["lane_id"],
+                postproc_worker_config=postproc_worker_config,
+                is_llm_executor=is_llm_executor)
         if attach_env and engine_endpoint is not None:
             raise ValueError(
                 "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot be "
@@ -871,7 +884,9 @@ class GenerationExecutor(ABC):
         # wait remaining active requests
         while len(wait_set) > 0:
             fut = wait_set.pop()
-            if fut.request_id not in self._results:
+            published = getattr(fut, "_postproc_terminal_published", None)
+            if fut.request_id not in self._results and (published is None
+                                                        or published.is_set()):
                 yield fut
             else:
                 wait_set.add(fut)
