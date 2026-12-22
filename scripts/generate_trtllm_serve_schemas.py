@@ -476,55 +476,6 @@ def _stripped_whitespace() -> str:
     return "[" + "".join(f"\\u{ord(char):04x}" for char in spaces) + "]"
 
 
-def _digits_at_most(limit: int) -> str:
-    """A pattern of the digit strings, leading zeros included, whose value is at most ``limit``."""
-    digits = str(limit)
-    branches = [f"[0-9]{{1,{len(digits) - 1}}}"] if len(digits) > 1 else []
-    for index, digit in enumerate(digits):
-        # A shorter number, zero included, matches the first branch.
-        lowest = 1 if index == 0 and len(digits) > 1 else 0
-        highest = int(digit) - 1
-        if highest < lowest:
-            continue
-        rest = len(digits) - index - 1
-        branches.append(
-            digits[:index]
-            + (f"[{lowest}-{highest}]" if highest > lowest else str(lowest))
-            + (f"[0-9]{{{rest}}}" if rest else "")
-        )
-    branches.append(digits)
-    return "0*(" + "|".join(branches) + ")"
-
-
-def _byte_size_schema(minimum: int, maximum: int) -> dict:
-    """A byte count, or the digits and binary unit that ``_parse_binary_byte_string()`` reads.
-
-    A byte string matches only when its value after the unit conversion is at most ``maximum``.
-    """
-    space = _stripped_whitespace()
-    sizes = [
-        f"{_digits_at_most(maximum >> (10 * power))}{space}*{unit}"
-        for power, unit in enumerate(
-            ("([bB])?", "[kK][iI]?[bB]", "[mM][iI]?[bB]", "[gG][iI]?[bB]", "[tT][iI]?[bB]")
-        )
-    ]
-    return {
-        "anyOf": [
-            {"type": "integer", "minimum": minimum, "maximum": maximum},
-            {"type": "string", "pattern": rf"^{space}*({'|'.join(sizes)}){space}*$"},
-        ]
-    }
-
-
-def _direct_peer_copy_schema(direct_peer_copy: dict) -> None:
-    """Accept the byte strings of ``parse_copy_engine_min_bytes()`` in the schema, in place."""
-    min_bytes = direct_peer_copy["properties"]["copy_engine_min_bytes"]
-    minimum = min_bytes.pop("minimum")
-    maximum = min_bytes.pop("maximum")
-    min_bytes.pop("type")
-    min_bytes.update(_byte_size_schema(minimum, maximum))
-
-
 def _moe_tactic_schema() -> dict:
     """The MoE tactics the runtime accepts, as far as patterns can tell.
 
@@ -838,7 +789,6 @@ def _serve_schema() -> dict:
             "else": unset(_TURBOQUANT_COLD_PAGE_OPTIONS),
         }
     )
-    _direct_peer_copy_schema(schema["$defs"]["DirectPeerCopyConfig"])
     # These object/Any annotations are Python API hooks, not arbitrary YAML mappings.
     # Update these restrictions when hooks are added or gain YAML construction support.
     for name in ("batched_logits_processor", "checkpoint_loader", "_mpi_session"):

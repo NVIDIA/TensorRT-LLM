@@ -43,11 +43,11 @@ __device__ __forceinline__ bool isAligned(CopyUnit const& unit)
 
 constexpr std::uint32_t kRegisterThreads = 512;
 //! 16-byte loads each lane keeps in flight before it stores them.
-constexpr std::uint32_t kUnroll = 4;
+constexpr std::uint32_t kLoadsInFlight = 4;
 
-//! One warp copies `unit`. For an aligned unit, each lane keeps kUnroll 16-byte loads in flight, then stores them to
-//! the destination, which can be peer memory. The source is read once, so the loads are cache-streaming and do not
-//! displace other data in L2. A unit that is not aligned is copied byte by byte.
+//! One warp copies `unit`. For an aligned unit, each lane keeps kLoadsInFlight 16-byte loads in flight, then stores
+//! them to the destination, which can be peer memory. The source is read once, so the loads are cache-streaming and do
+//! not displace other data in L2. A unit that is not aligned is copied byte by byte.
 __device__ __forceinline__ void copyUnit(CopyUnit const& unit, std::uint32_t lane)
 {
     if (isAligned(unit))
@@ -56,16 +56,16 @@ __device__ __forceinline__ void copyUnit(CopyUnit const& unit, std::uint32_t lan
         auto* d4 = reinterpret_cast<uint4*>(unit.dst);
         auto const n4 = static_cast<std::uint32_t>(unit.size / kVectorBytes);
         std::uint32_t i = lane;
-        for (; i + (kUnroll - 1) * kWarpSize < n4; i += kUnroll * kWarpSize)
+        for (; i + (kLoadsInFlight - 1) * kWarpSize < n4; i += kLoadsInFlight * kWarpSize)
         {
-            uint4 v[kUnroll];
+            uint4 v[kLoadsInFlight];
 #pragma unroll
-            for (std::uint32_t u = 0; u < kUnroll; ++u)
+            for (std::uint32_t u = 0; u < kLoadsInFlight; ++u)
             {
                 v[u] = __ldcs(s4 + i + u * kWarpSize);
             }
 #pragma unroll
-            for (std::uint32_t u = 0; u < kUnroll; ++u)
+            for (std::uint32_t u = 0; u < kLoadsInFlight; ++u)
             {
                 d4[i + u * kWarpSize] = v[u];
             }
@@ -362,11 +362,11 @@ __global__ void __launch_bounds__(kRingThreads) ringCopyKernel(CopyUnit const* _
 #endif
 }
 
-std::string driverErrorName(CUresult result)
+//! The least dynamic shared memory of a CTA that keeps more than kCopyKernelMaxCtasPerSm CTAs off an SM that has
+//! `sharedPerSm` bytes.
+std::uint32_t ctaCapSharedBytes(int sharedPerSm)
 {
-    char const* name = "an unknown error";
-    (void) cuGetErrorName(result, &name);
-    return name;
+    return static_cast<std::uint32_t>(sharedPerSm / (kCopyKernelMaxCtasPerSm + 1) + 1);
 }
 
 //! Sets `kernel` to the kernel `kind` with its launch shape. Returns an empty string, or what failed.
@@ -393,7 +393,8 @@ std::string setUpKernel(CopyKernelKind kind, int sharedPerSm, CopyKernel* kernel
         {
             return std::string("reading the attributes of the ") + name + " failed: " + cudaGetErrorName(error);
         }
-        if (attributes.ptxVersion / 10 < kRingMinComputeMajor)
+        int const virtualArchitectureMajor = attributes.ptxVersion / 10;
+        if (virtualArchitectureMajor < kRingMinComputeMajor)
         {
             return std::string("the loaded ") + name + " is compiled for compute_"
                 + std::to_string(attributes.ptxVersion) + ", which has no ring code";
@@ -402,13 +403,13 @@ std::string setUpKernel(CopyKernelKind kind, int sharedPerSm, CopyKernel* kernel
     kernel->kind = kind;
     kernel->function = reinterpret_cast<CUfunction>(runtimeFunction);
     kernel->threads = ring ? kRingThreads : kRegisterThreads;
-    auto const capBytes = static_cast<std::uint32_t>(sharedPerSm / (kCopyKernelMaxCtasPerSm + 1) + 1);
+    auto const capBytes = ctaCapSharedBytes(sharedPerSm);
     kernel->sharedBytes = ring ? std::max(kRingSharedBytes, capBytes) : capBytes;
     CUresult const result = cuFuncSetAttribute(
         kernel->function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(kernel->sharedBytes));
     return result == CUDA_SUCCESS
         ? std::string{}
-        : std::string("setting the shared memory of the ") + name + " failed: " + driverErrorName(result);
+        : std::string("setting the shared memory of the ") + name + " failed: " + cuResultName(result);
 }
 
 } // namespace
@@ -487,7 +488,7 @@ std::string getCopyKernel(CUdevice device, CopyKernel* kernel)
         : result;
     if (result != CUDA_SUCCESS)
     {
-        return "reading the device attributes failed: " + driverErrorName(result);
+        return "reading the device attributes failed: " + cuResultName(result);
     }
     if (major >= kRingMinComputeMajor)
     {
@@ -519,7 +520,7 @@ CUresult createPlanPool(CUdevice device, CUmemoryPool* pool)
         : result;
 }
 
-KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
+EnqueueResult enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
     std::uint32_t maxCtas, CUstream uploadStream, CUstream stream) noexcept
 {
     // A request has far fewer than 2^32 units of 32 KiB.
@@ -529,7 +530,7 @@ KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, Kern
     CUresult result = cuMemAllocFromPoolAsync(&buffer, bytes, pool, uploadStream);
     if (result != CUDA_SUCCESS)
     {
-        return {result, "cuMemAllocFromPoolAsync"};
+        return {"cuMemAllocFromPoolAsync", result};
     }
     // The call reads `plan` before it returns, so the caller can free `plan` at once. Do not set
     // CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE: it breaks CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL.
@@ -565,11 +566,19 @@ KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, Kern
     {
         // After the upload in stream order.
         (void) cuMemFreeAsync(buffer, uploadStream);
-        return {result, failedCall};
+        return {failedCall, result};
     }
     // A failed free only keeps the buffer in the pool. The copy is not affected.
     (void) cuMemFreeAsync(buffer, stream);
     return {};
+}
+
+std::string cuResultName(CUresult result)
+{
+    char const* name = nullptr;
+    return cuGetErrorName(result, &name) == CUDA_SUCCESS && name != nullptr
+        ? std::string(name)
+        : "CUresult(" + std::to_string(static_cast<int>(result)) + ")";
 }
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

@@ -90,10 +90,6 @@ class NixlTransferStatus(TransferStatus):
             sleep_time = min(sleep_time * 2, max_sleep_time)
         return status == TransferState.DONE
 
-    def is_unquiesced(self) -> bool:
-        """This agent has no direct peer copy, so no transfer is unquiesced."""
-        return False
-
 
 class NixlTransferAgent(BaseTransferAgent):
     """NixlTransferAgent using Python nixl library."""
@@ -216,15 +212,6 @@ class NixlTransferAgent(BaseTransferAgent):
     def set_scatter_order_stream(self, stream_handle: int) -> bool:
         """No transfer-agent bounce here, so there are no receive scatters to order."""
         return False
-
-    @property
-    def direct_peer_copy_enabled(self) -> bool:
-        """This agent has no direct peer copy."""
-        return False
-
-    def direct_peer_copy_stop(self) -> bool:
-        """This agent has no direct peer copy, so no copy is in flight."""
-        return True
 
     def notify_sync_message(self, name: str, sync_message: str):
         raise NotImplementedError

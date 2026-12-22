@@ -576,9 +576,9 @@ class RuntimeHooks:
     # its GPU's NUMA node; host threading is the executor's.
     executor_thread_pin_cores: int = 0
     # Default of cache_transceiver_config.direct_peer_copy.enable: the transfer agent maps the KV pools of its peers
-    # and writes KV with an SM kernel or the copy engine instead of one NIXL operation for each fragment. Read once
-    # when the executor is created, before the KV cache transceiver, so the context and generation workers of the
-    # model agree; an explicit direct_peer_copy.enable overrides it.
+    # and writes KV with the copy engine (unless direct_peer_copy.copy_method is set) instead of one NIXL operation
+    # for each fragment. Read once when the executor is created, before the KV cache transceiver, so the context and
+    # generation workers of the model agree; an explicit direct_peer_copy.enable overrides it.
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_direct_peer_copy: direct peer copy KV writes to mapped peers;
     # both disagg sides must agree before the transceiver is built.
     kv_direct_peer_copy: bool = False

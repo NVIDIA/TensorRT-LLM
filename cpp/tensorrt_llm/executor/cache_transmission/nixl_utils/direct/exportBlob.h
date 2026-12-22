@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -40,6 +41,9 @@ enum class HandleKind : std::uint32_t
 [[nodiscard]] char const* handleKindName(HandleKind kind) noexcept;
 
 using FabricHandle = std::array<std::uint8_t, 64>;
+
+//! The size of a PCI bus id that cuDeviceGetPCIBusId writes, with its terminating NUL.
+constexpr std::size_t kPciBusIdBytes = 32;
 
 //! A random secret of each agent. Only the holders of its export know it. The POSIX_FD handle exchange uses its first
 //! half to prove the client and its second half to prove the server (see fdExchange.h).

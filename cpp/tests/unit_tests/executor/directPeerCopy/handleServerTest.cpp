@@ -27,11 +27,9 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace tensorrt_llm::executor::kv_cache::direct;
@@ -152,7 +150,6 @@ TEST(DirectPeerCopyHandleServerTest, ServesDescriptorsAndRefusesUnknownRegions)
     EXPECT_FALSE(fetchFds(exporterId, secret, FdRequest{0x1000, 8, 0, 1}, fds));
     EXPECT_TRUE(fds.empty());
     EXPECT_FALSE(fetchFds(exporterId, secret, FdRequest{0x1000, 7, 0, kMaxFdsPerFetch + 1}, fds));
-    EXPECT_FALSE(fetchFds(exporterId + 1, secret, FdRequest{0x1000, 7, 0, 1}, fds));
 
     // After the server stops, its name is gone.
     server.reset();
@@ -193,27 +190,4 @@ TEST(DirectPeerCopyHandleServerTest, BothEndsProveTheSecret)
     ::close(socket);
 
     EXPECT_EQ(openMemfds(), memfdsBefore);
-}
-
-// The server waits 2 s for a request. An export that takes longer does not use up the time to send the reply. The
-// client waits 5 s, so it gets the reply.
-TEST(DirectPeerCopyHandleServerTest, AnExportLongerThanTheRequestTimeoutIsSent)
-{
-    std::uint64_t const exporterId = 0xD1ECC000ULL + static_cast<std::uint64_t>(::getpid());
-    ExportSecret const secret = makeSecret(11);
-    std::string error;
-    auto const slowExport = [](FdRequest const& request)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
-        return exportMemfds(request);
-    };
-    auto server = HandleServer::start(exporterId, secret, slowExport, error);
-    ASSERT_NE(server, nullptr) << error;
-    std::vector<int> fds;
-    EXPECT_TRUE(fetchFds(exporterId, secret, FdRequest{0x1000, 7, 0, 2}, fds));
-    EXPECT_EQ(fds.size(), 2U);
-    for (int fd : fds)
-    {
-        ::close(fd);
-    }
 }

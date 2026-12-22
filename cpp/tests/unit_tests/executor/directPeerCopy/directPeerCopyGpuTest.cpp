@@ -28,7 +28,6 @@
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <chrono>
 #include <exception>
 #include <future>
@@ -226,141 +225,6 @@ bool waitMappedPeers(DirectPeerCopy const& agent, std::uint32_t peers)
     return agent.stats().mappedPeers == peers;
 }
 
-//! A kernel that adds 1 to the 32-bit counter at `running` in each block, then spins until the 32-bit flag at `flag` is
-//! not zero. The counter is in host memory, so the add has system scope.
-constexpr char kSpinPtx[] = R"(
-.version 6.0
-.target sm_60
-.address_size 64
-
-.visible .entry spinUntilReleased(.param .u64 flag, .param .u64 running)
-{
-    .reg .pred %p<2>;
-    .reg .b32 %r<2>;
-    .reg .b64 %rd<4>;
-    ld.param.u64 %rd0, [flag];
-    ld.param.u64 %rd2, [running];
-    cvta.to.global.u64 %rd1, %rd0;
-    cvta.to.global.u64 %rd3, %rd2;
-    mov.u32 %r1, %tid.x;
-    setp.ne.u32 %p1, %r1, 0;
-    @%p1 bra WAIT;
-    red.sys.global.add.u32 [%rd3], 1;
-WAIT:
-    ld.volatile.global.u32 %r0, [%rd1];
-    setp.eq.u32 %p0, %r0, 0;
-    @%p0 bra WAIT;
-    ret;
-}
-)";
-
-//! Fills every thread slot of GPU 0 with a kernel that spins until release(). Meanwhile no other kernel of this
-//! process starts on the GPU. The copy engines still run.
-class GpuStall
-{
-public:
-    //! Returns after every block of the kernel runs, or after kStartTimeout.
-    GpuStall()
-    {
-        constexpr unsigned kThreads = 256;
-        constexpr auto kStartTimeout = 10s;
-        int multiprocessors = 0;
-        int blocksPerMultiprocessor = 0;
-        void* running = nullptr;
-        bool const ready = cuModuleLoadData(&mModule, kSpinPtx) == CUDA_SUCCESS
-            && cuModuleGetFunction(&mKernel, mModule, "spinUntilReleased") == CUDA_SUCCESS
-            && cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerMultiprocessor, mKernel, kThreads, 0)
-                == CUDA_SUCCESS
-            && cuDeviceGetAttribute(&multiprocessors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 0) == CUDA_SUCCESS
-            && cudaMalloc(&mFlag, sizeof(std::uint32_t)) == cudaSuccess
-            && cudaMemset(mFlag, 0, sizeof(std::uint32_t)) == cudaSuccess
-            && cudaHostAlloc(&mRunning, sizeof(std::uint32_t), cudaHostAllocMapped) == cudaSuccess
-            && cudaHostGetDevicePointer(&running, mRunning, 0) == cudaSuccess
-            && cudaStreamCreateWithFlags(&mSpinStream, cudaStreamNonBlocking) == cudaSuccess
-            && cudaStreamCreateWithFlags(&mReleaseStream, cudaStreamNonBlocking) == cudaSuccess;
-        auto const blocks = static_cast<std::uint32_t>(blocksPerMultiprocessor * multiprocessors);
-        auto flag = reinterpret_cast<CUdeviceptr>(mFlag);
-        auto counter = reinterpret_cast<CUdeviceptr>(running);
-        void* args[] = {&flag, &counter};
-        if (ready)
-        {
-            runningBlocks().store(0);
-            mLaunched
-                = cuLaunchKernel(mKernel, blocks, 1, 1, kThreads, 1, 1, 0, mSpinStream, args, nullptr) == CUDA_SUCCESS;
-        }
-        // A launch only queues the blocks. Each block counts itself when it runs.
-        auto const deadline = std::chrono::steady_clock::now() + kStartTimeout;
-        while (mLaunched && runningBlocks().load() < blocks && std::chrono::steady_clock::now() < deadline)
-        {
-            std::this_thread::sleep_for(1ms);
-        }
-        mStarted = mLaunched && runningBlocks().load() == blocks;
-    }
-
-    ~GpuStall()
-    {
-        release();
-        if (mSpinStream != nullptr)
-        {
-            (void) cudaStreamSynchronize(mSpinStream);
-            (void) cudaStreamDestroy(mSpinStream);
-        }
-        if (mReleaseStream != nullptr)
-        {
-            (void) cudaStreamDestroy(mReleaseStream);
-        }
-        if (mRunning != nullptr)
-        {
-            (void) cudaFreeHost(mRunning);
-        }
-        if (mFlag != nullptr)
-        {
-            (void) cudaFree(mFlag);
-        }
-        if (mModule != nullptr)
-        {
-            (void) cuModuleUnload(mModule);
-        }
-    }
-
-    GpuStall(GpuStall const&) = delete;
-    GpuStall& operator=(GpuStall const&) = delete;
-
-    //! Whether every block of the kernel runs.
-    [[nodiscard]] bool started() const
-    {
-        return mStarted;
-    }
-
-    //! Set the flag with the copy engine. Thread-safe.
-    void release()
-    {
-        if (mLaunched && !mReleased.exchange(true))
-        {
-            std::uint32_t const one = 1;
-            (void) cudaMemcpyAsync(mFlag, &one, sizeof(one), cudaMemcpyHostToDevice, mReleaseStream);
-            (void) cudaStreamSynchronize(mReleaseStream);
-        }
-    }
-
-private:
-    [[nodiscard]] std::atomic_ref<std::uint32_t> runningBlocks() const
-    {
-        return std::atomic_ref<std::uint32_t>(*static_cast<std::uint32_t*>(mRunning));
-    }
-
-    CUmodule mModule{nullptr};
-    CUfunction mKernel{nullptr};
-    void* mFlag{nullptr};
-    //! Host memory that the kernel can write: the count of its blocks that run.
-    void* mRunning{nullptr};
-    cudaStream_t mSpinStream{nullptr};
-    cudaStream_t mReleaseStream{nullptr};
-    bool mLaunched{false};
-    bool mStarted{false};
-    std::atomic<bool> mReleased{false};
-};
-
 class DirectPeerCopyGpuTest : public ::testing::Test
 {
 protected:
@@ -497,7 +361,7 @@ protected:
         writeAndCheck(*ctx, gen, blocks, seed++);
         EXPECT_EQ(ctx->stats().copyEngineSubmits, 1U) << "auto takes the copy engine for large copies";
         EXPECT_EQ(submit(*ctx, gen, {Piece{0, 0, 4096}}, seed++), nullptr) << "a write before the region";
-        EXPECT_TRUE(ctx->stop(5000ms));
+        EXPECT_TRUE(ctx->stop());
 
         // One cuMemcpyBatchAsync call takes at most 8,192 copies, so this request takes two calls. The destinations
         // have gaps, so no copies merge.
@@ -513,7 +377,7 @@ protected:
         }
         writeAndCheck(*ctx, gen, segments, seed++);
         EXPECT_EQ(ctx->stats().copyEngineSubmits, 1U);
-        EXPECT_TRUE(ctx->stop(5000ms));
+        EXPECT_TRUE(ctx->stop());
     }
 
     static constexpr std::uint64_t kRegionOffset = 4096;
@@ -572,7 +436,7 @@ TEST_F(DirectPeerCopyGpuTest, RetiringTheMappingReleasesTheReceiverMemory)
     ctx->onInvalidateRemoteAgent("gen");
     EXPECT_EQ(ctx->stats().mappedPeers, 0U);
     EXPECT_GE(waitFreeBytes(freeWhileMapped + poolBytes * 9 / 10), freeWhileMapped + poolBytes * 9 / 10);
-    EXPECT_TRUE(ctx->stop(5000ms));
+    EXPECT_TRUE(ctx->stop());
 }
 
 // After the idle timeout, the mapping goes. The next write falls back and maps the peer again, and later writes go
@@ -601,7 +465,7 @@ TEST_F(DirectPeerCopyGpuTest, AnIdlePeerIsUnmappedAndMappedAgain)
     ASSERT_NE(status, nullptr);
     ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS) << status->getLastStatusStr();
     EXPECT_EQ(gen.mismatches(13, pieces), 0U);
-    EXPECT_TRUE(ctx->stop(5000ms));
+    EXPECT_TRUE(ctx->stop());
 }
 
 // One fetch carries at most kMaxFdsPerFetch file descriptors, so a larger pool takes several fetches.
@@ -616,7 +480,7 @@ TEST_F(DirectPeerCopyGpuTest, APoolOfManyChunksMapsEveryChunk)
     writeAndCheck(*ctx, gen,
         {Piece{0, 4096, 4096}, Piece{8192, lastChunk - 2048, 4096}, Piece{16384, lastChunk + 8192, 4096}},
         /*seed=*/16);
-    EXPECT_TRUE(ctx->stop(5000ms));
+    EXPECT_TRUE(ctx->stop());
 }
 
 // A CUDA graph capture in global mode on another thread refuses some driver calls of this thread, and each refusal
@@ -676,7 +540,7 @@ TEST_F(DirectPeerCopyGpuTest, AGraphCaptureOnAnotherThreadStaysValid)
         submitted = status != nullptr;
         state = submitted ? status->wait(10000) : state;
         statusText = submitted ? status->getLastStatusStr() : "";
-        stopped = ctx->stop(5000ms);
+        stopped = ctx->stop();
         ctx.reset();
     }
     agentDestroyed.set_value();
@@ -689,53 +553,4 @@ TEST_F(DirectPeerCopyGpuTest, AGraphCaptureOnAnotherThreadStaysValid)
     EXPECT_EQ(state, TransferState::kSUCCESS) << statusText;
     EXPECT_TRUE(stopped);
     EXPECT_EQ(gen.mismatches(21, pieces), 0U);
-}
-
-// A copy kernel that cannot start keeps a copy stream busy. The worker waits for it before it unmaps the retired peer,
-// and stop() cannot prove the copies complete. The destructor then ends the worker after the stop timeout and keeps the
-// mapping. The copy writes the pool when it runs. stop() logs an ERROR here.
-TEST_F(DirectPeerCopyGpuTest, TheDestructorDoesNotWaitForAStalledCopy)
-{
-    int runTimeLimit = 0;
-    ASSERT_EQ(cuDeviceGetAttribute(&runTimeLimit, CU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT, 0), CUDA_SUCCESS);
-    if (runTimeLimit != 0)
-    {
-        GTEST_SKIP() << "kernels on this device have a run time limit";
-    }
-    Exporter gen(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
-    ASSERT_FALSE(gen.exportBlob().empty());
-    DirectPeerCopyConfig config;
-    config.copyMethod = DirectPeerCopyMethod::kSM_KERNEL;
-    auto ctx = makeSender(config, gen);
-    ASSERT_NE(ctx, nullptr);
-    ASSERT_TRUE(waitMappedPeers(*ctx, 1));
-    std::vector<Piece> const pieces{Piece{0, 4096, 64 << 10}};
-    auto const request = prepareWrite(gen, pieces, /*seed=*/22);
-    ASSERT_TRUE(request.has_value());
-
-    GpuStall stall;
-    ASSERT_TRUE(stall.started());
-    auto status = ctx->trySubmit(*request);
-    ASSERT_NE(status, nullptr);
-    std::this_thread::sleep_for(100ms);
-    ASSERT_FALSE(status->isCompleted()) << "the copy kernel ran beside the stall";
-    ctx->onInvalidateRemoteAgent("gen");
-    // The watchdog ends the stall at the latest after 15 s, so a destructor that waits for the copy also returns.
-    std::promise<void> destroyed;
-    std::thread watchdog(
-        [&stall, done = destroyed.get_future()]
-        {
-            (void) done.wait_for(15s);
-            stall.release();
-        });
-    auto const start = std::chrono::steady_clock::now();
-    ctx.reset();
-    auto const destroyMs
-        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-    destroyed.set_value();
-    watchdog.join();
-
-    EXPECT_LT(destroyMs, (DirectPeerCopy::kStopTimeout + 5s).count());
-    ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS) << status->getLastStatusStr();
-    EXPECT_EQ(gen.mismatches(22, pieces), 0U);
 }

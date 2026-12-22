@@ -66,6 +66,7 @@ from tensorrt_llm._torch.disaggregation.lifecycle.retirement import (
     QuiescenceFatalEvent,
     RetirementDeadline,
     RetirementWatchdog,
+    fail_stop,
 )
 from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBuffer,
@@ -113,8 +114,6 @@ from tensorrt_llm.inputs.prompt_embeds import prompt_embeds_transfer_identity
 from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS
 
 if TYPE_CHECKING:
-    from mpi4py import MPI
-
     from tensorrt_llm._torch.disaggregation.base.agent import TransferStatus
     from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
     from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
@@ -776,70 +775,44 @@ def _withdraw_kv_write_locked(session: Optional["TxSession"], task: "SendTaskBas
         writing.discard(peer)
 
 
-# The longest time that a fail-stop waits for its log. A blocked log handler or stream cannot delay
-# the kill longer.
-_FAIL_STOP_LOG_JOIN_TIMEOUT_S = 0.5
+def _fail_stop(reason: str) -> None:
+    """Stop the process, because a copy can still access memory that a caller would release.
 
-
-def _log_fail_stop(reason: str) -> None:
+    Never returns. When the kill returns or raises, the caller still waits, so the memory stays
+    reserved.
+    """
     try:
-        logger.critical(f"KV transfer fail-stop: {reason}")
-    except Exception:  # noqa: BLE001 - a failed log cannot change the fail-stop
-        pass
-
-
-def _hard_kill(reason: str, communicator: Optional["MPI.Comm"]) -> None:
-    """Log the fail-stop on a separate thread, then abort the executor world."""
-    from tensorrt_llm._torch.pyexecutor.hang_detector import propagate_hard_kill
-
-    try:
-        log_thread = threading.Thread(
-            target=_log_fail_stop, args=(reason,), name="kv-fail-stop-log", daemon=True
-        )
-        log_thread.start()
-        log_thread.join(timeout=_FAIL_STOP_LOG_JOIN_TIMEOUT_S)
+        fail_stop(logger.critical, f"KV transfer fail-stop: {reason}")
     finally:
-        propagate_hard_kill(diagnostics=False, communicator=communicator)
+        threading.Event().wait()
 
 
-# Tests replace both hooks: the kill with its log, and the wait that follows it.
-_fail_stop_hook: Callable[[str, Optional["MPI.Comm"]], None] = _hard_kill
-_fail_stop_wait: Callable[[], bool] = threading.Event().wait
+def _fail_stop_unquiesced(task: "SendTaskBase", detail: Optional[str]) -> None:
+    """Stop the process, because the failed copy of ``task`` has no proof that it stopped.
 
-
-def _fail_stop_unquiesced(
-    task: "SendTaskBase", detail: Optional[str], communicator: Optional["MPI.Comm"]
-) -> None:
-    """Stop the process because a failed copy has no proof that it stopped. Never returns.
-
-    The copy can still write into the destination pages, so no caller may release the request.
-
-    Args:
-        task: The task of the failed copy.
-        detail: The status text of the failed copy.
-        communicator: The executor world to abort, or None for the communicator of this thread.
+    Never returns. The copy can still write into the destination pages of the request.
     """
     _fail_stop(
-        f"the copy for request {getattr(task, '_unique_rid', '?')} failed without proof that "
-        f"it stopped: {detail}",
-        communicator,
+        f"the copy for request {task._unique_rid} failed without proof that it stopped: {detail}"
     )
 
 
-def _fail_stop(reason: str, communicator: Optional["MPI.Comm"]) -> None:
-    """Stop the process because a copy can still access memory that a caller would release.
+def _retire_unreleased_statuses(
+    statuses: list[tuple[TransferStatus, "SendTaskBase", threading.Event]],
+) -> None:
+    """Return the in-flight reservations of handles whose agent was shut down.
 
-    Never returns.
-
-    Args:
-        reason: Why the process stops.
-        communicator: The executor world to abort, or None for the communicator of this thread.
+    A failed copy without proof that it stopped stops the process instead, before any reservation
+    returns.
     """
-    try:
-        _fail_stop_hook(reason, communicator)
-    finally:
-        # Also when the kill returns or raises, the memory stays reserved.
-        _fail_stop_wait()
+    for status, task, _retired in statuses:
+        if status.is_unquiesced() is True:
+            _fail_stop_unquiesced(task, getattr(status, "last_status_str", lambda: None)())
+    for _status, task, retired in statuses:
+        with task.lock:
+            task._native_inflight -= 1
+        retired.set()
+    statuses.clear()
 
 
 @dataclass
@@ -996,8 +969,6 @@ class Sender(SenderBase):
     # long after the context side gave up on it (its request may wait in the generation queue
     # for minutes), so this outlives the stale-request-info TTL.
     _RETIRED_SESSION_TTL_S = 600.0
-    # The executor world that a fail-stop aborts, or None for the communicator of the failing thread.
-    _fail_stop_mpi_comm: Optional["MPI.Comm"] = None
 
     def __init__(
         self,
@@ -1006,10 +977,8 @@ class Sender(SenderBase):
         enforce_physical_ownership: bool = False,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
         context_first_ownership: bool = False,
-        fail_stop_mpi_comm: Optional["MPI.Comm"] = None,
     ) -> None:
         self._registrar = peer_registrar
-        self._fail_stop_mpi_comm = fail_stop_mpi_comm
         self._device_id = peer_registrar.self_rank_info.device_id
         self._agent = agent
         self._enforce_physical_ownership = enforce_physical_ownership
@@ -1975,22 +1944,6 @@ class Sender(SenderBase):
             raise SystemExit("NIXL agent retirement timed out")
         return completed, detail
 
-    def _retire_unreleased_statuses(self) -> None:
-        """Return the in-flight reservations of the handles whose agent was shut down.
-
-        A failed copy without proof that it stopped stops the process instead, before any
-        reservation returns.
-        """
-        for status, task, _retired in self._unreleased_statuses:
-            if status.is_unquiesced() is True:
-                detail = getattr(status, "last_status_str", lambda: None)()
-                _fail_stop_unquiesced(task, detail, self._fail_stop_mpi_comm)
-        for _status, task, retired in self._unreleased_statuses:
-            with task.lock:
-                task._native_inflight -= 1
-            retired.set()
-        self._unreleased_statuses.clear()
-
     def _fail_agent_recovery(self, generation: int, request_id: int, started_at: float) -> None:
         """Retain native roots and report fatal expiry through the captured executor handler."""
         callback = self._recovery_fatal_callback
@@ -2086,7 +2039,7 @@ class Sender(SenderBase):
                     if not status.wait():
                         detail = getattr(status, "last_status_str", lambda: None)()
                         if status.is_unquiesced() is True:
-                            _fail_stop_unquiesced(task, detail, self._fail_stop_mpi_comm)
+                            _fail_stop_unquiesced(task, detail)
                         # The drain ACK may take a transfer timeout; the caller retains
                         # the status for _poll_in_doubt_transfers instead of blocking here.
                         if (
@@ -7027,13 +6980,11 @@ class TransferWorkerConfig:
     # Pin NIXL agent/backend initialization to the active GPU's local host NUMA node (only applied
     # when worker-level TLLM_NUMA_AWARE_WORKER_AFFINITY is opted out, e.g. =0).
     agent_enable_numa_affinity: bool = False
-    # Enabled direct peer copy settings (CacheTransceiverConfig.direct_peer_copy), or None when
-    # direct peer copy is off.
-    direct_peer_copy: Optional[DirectPeerCopyConfig] = None
+    # The direct peer copy settings that resolve_direct_peer_copy() decided, or None when direct peer
+    # copy is off.
+    resolved_direct_peer_copy: Optional[DirectPeerCopyConfig] = None
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
-    # The executor world that a fail-stop aborts, or None for the communicator of the failing thread.
-    fail_stop_mpi_comm: Optional["MPI.Comm"] = None
 
 
 class TransferWorker:
@@ -7236,7 +7187,7 @@ class TransferWorker:
             progress_thread_delay_us=self._config.agent_progress_thread_delay_us,
             num_workers=self._config.agent_num_workers,
             enable_numa_affinity=effective_enable_numa,
-            direct_peer_copy=self._config.direct_peer_copy,
+            direct_peer_copy=self._config.resolved_direct_peer_copy,
         )
 
     def _setup_transfer_engine(self):
@@ -7266,7 +7217,6 @@ class TransferWorker:
                 enforce_physical_ownership=self._config.enforce_physical_ownership,
                 retirement_watchdog=self._retirement_watchdog,
                 context_first_ownership=self._config.context_first_ownership,
-                fail_stop_mpi_comm=self._config.fail_stop_mpi_comm,
             )
             self._receiver = Receiver(
                 self._peer_registrar,
@@ -7460,7 +7410,7 @@ class TransferWorker:
                     check_deadline()
                     # Only terminal handles may reach teardown. Interrupted writes
                     # remain rooted and are polled above until they are terminal.
-                    sender._retire_unreleased_statuses()
+                    _retire_unreleased_statuses(sender._unreleased_statuses)
                     getattr(sender, "_fenced_probe_statuses", {}).clear()
                     if sender._shutdown_requested:
                         self._registered_mem.clear()
@@ -7605,7 +7555,7 @@ class TransferWorker:
                     self._stop_direct_peer_copy()
                     self._agent.shutdown()
                     self._agent = None
-                sender._retire_unreleased_statuses()
+                _retire_unreleased_statuses(sender._unreleased_statuses)
                 self._registered_mem.clear()
         watchdog = getattr(self, "_retirement_watchdog", None)
         if watchdog is not None:
@@ -7635,13 +7585,11 @@ class TransferWorker:
         process instead, so that no caller releases the pool.
         """
         agent = getattr(self, "_agent", None)
-        # True at once when direct peer copy is off.
-        if agent is None or agent.direct_peer_copy_stop():
+        if agent is None or agent.stop_direct_peer_copy():
             return
         _fail_stop(
             f"direct peer copies of agent {agent.name} are not proven complete, so the KV pool "
-            "cannot be released",
-            self._config.fail_stop_mpi_comm,
+            "cannot be released"
         )
 
     def shutdown(self) -> None:
@@ -7661,7 +7609,7 @@ class TransferWorker:
                         f"TransferWorker.shutdown: agent {agent.name} bounce_submit_count="
                         f"{agent.bounce_submit_count} bounce_reject_count={agent.bounce_reject_count}"
                     )
-                if getattr(agent, "direct_peer_copy_enabled", False) is True:
+                if agent.direct_peer_copy_enabled:
                     logger.info(
                         f"TransferWorker.shutdown: agent {agent.name} direct_peer_copy_stats="
                         f"{agent.direct_peer_copy_stats()}"

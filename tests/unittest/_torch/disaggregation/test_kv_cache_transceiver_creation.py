@@ -22,7 +22,6 @@ transceiver creation — these tests pin those creation-time errors.
 """
 
 import inspect
-from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -357,58 +356,42 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
 
 
 @pytest.mark.parametrize(
-    ("direct_peer_copy", "runtime", "model_default", "enabled"),
+    ("direct_peer_copy", "runtime", "model_default", "resolved"),
     [
-        # An unset enable takes the model default; an explicit one wins.
-        (None, "PYTHON", True, True),
-        ({"enable": False}, "PYTHON", True, False),
-        ({"enable": True, "copy_method": "sm_kernel"}, "PYTHON", False, True),
+        # An unset enable takes the model default, which copies with the copy engine.
+        (None, "PYTHON", True, {"copy_method": "copy_engine"}),
+        # An explicit enable wins over the model default.
+        ({"enable": False}, "PYTHON", True, None),
+        (
+            {"enable": True, "copy_method": "sm_kernel"},
+            "PYTHON",
+            False,
+            {"copy_method": "sm_kernel"},
+        ),
         # The C++ transceiver has no direct peer copy, so the model default does not turn it on.
-        (None, None, True, False),
+        (None, None, True, None),
     ],
 )
 def test_direct_peer_copy_is_decided_from_the_config_and_the_model(
-    direct_peer_copy: dict | None, runtime: str | None, model_default: bool, enabled: bool
+    direct_peer_copy: dict | None, runtime: str | None, model_default: bool, resolved: dict | None
 ) -> None:
     from tensorrt_llm._torch.pyexecutor.config_utils import resolve_direct_peer_copy
 
     config = CacheTransceiverConfig(
         backend="NIXL", transceiver_runtime=runtime, direct_peer_copy=direct_peer_copy
     )
-    requested = config.model_copy(deep=True).direct_peer_copy
     resolve_direct_peer_copy(config, model_default)
-
-    # The request does not change. The consumers read one decision: None is off.
-    assert config.direct_peer_copy == requested
-    expected = (requested or DirectPeerCopyConfig()).model_copy(update={"enable": True})
-    assert config._direct_peer_copy_settings == (expected if enabled else None)
+    assert config._resolved_direct_peer_copy == (
+        None if resolved is None else DirectPeerCopyConfig(enable=True, **resolved)
+    )
 
 
-@pytest.mark.parametrize("copy", ["same", "deep_copy", "round_trip"])
-@pytest.mark.parametrize("enable", [None, False], ids=["model_default", "explicit_off"])
-def test_direct_peer_copy_is_decided_again_for_each_executor(
-    enable: bool | None, copy: str
-) -> None:
-    """Executors that share the arguments, or get a copy of them, each decide from the request."""
+def test_direct_peer_copy_is_decided_again_for_each_executor() -> None:
+    """Executors that share the arguments each decide from the request and their model."""
     from tensorrt_llm._torch.pyexecutor.config_utils import resolve_direct_peer_copy
 
-    config = CacheTransceiverConfig(
-        backend="NIXL",
-        transceiver_runtime="PYTHON",
-        direct_peer_copy={"enable": enable, "copy_method": "sm_kernel"},
-    )
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
     resolve_direct_peer_copy(config, model_default=True)
-    first = config._direct_peer_copy_settings
-    if copy == "deep_copy":
-        config = deepcopy(config)
-    elif copy == "round_trip":
-        config = CacheTransceiverConfig.model_validate(config.model_dump())
-    # A copy keeps the decision. A serialization keeps only the request, so it is off until the
-    # next decision.
-    assert config._direct_peer_copy_settings == (None if copy == "round_trip" else first)
-    for model_default in (False, True):
-        resolve_direct_peer_copy(config, model_default)
-        on = enable is None and model_default
-        assert config._direct_peer_copy_settings == (
-            DirectPeerCopyConfig(enable=True, copy_method="sm_kernel") if on else None
-        )
+    assert config._resolved_direct_peer_copy is not None
+    resolve_direct_peer_copy(config, model_default=False)
+    assert config._resolved_direct_peer_copy is None

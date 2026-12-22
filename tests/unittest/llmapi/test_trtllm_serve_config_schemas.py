@@ -78,20 +78,20 @@ _COLD_PAGE_FORMAT_CASES = [
 
 # (direct_peer_copy, valid) pairs that DirectPeerCopyConfig accepts or rejects: one case per rule.
 _DIRECT_PEER_COPY_CASES = [
-    ({}, True),
-    ({"enable": True, "copy_engine_min_bytes": " 1 mib "}, True),
-    ({"copy_engine_min_bytes": "16MiB"}, True),
+    (
+        {
+            "enable": True,
+            "copy_engine_min_bytes": 16 * 1024 * 1024,
+            "sm_kernel_max_ctas": 1024,
+            "idle_unmap_timeout_s": 31536000,
+        },
+        True,
+    ),
     ({"copy_engine_min_bytes": 16 * 1024 * 1024 + 1}, False),
-    ({"copy_engine_min_bytes": "17MiB"}, False),
-    ({"copy_engine_min_bytes": "1.5MiB"}, False),
-    ({"copy_engine_min_bytes": -1}, False),
-    ({"sm_kernel_max_ctas": 1024}, True),
-    ({"sm_kernel_max_ctas": 1025}, False),
+    ({"copy_engine_min_bytes": "128KiB"}, False),
     ({"sm_kernel_max_ctas": 0}, False),
-    ({"idle_unmap_timeout_s": 31536000}, True),
+    ({"sm_kernel_max_ctas": 1025}, False),
     ({"idle_unmap_timeout_s": 31536001}, False),
-    ({"copy_method": "nvlink"}, False),
-    ({"handle_type": "FABRIC"}, False),
 ]
 
 

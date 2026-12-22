@@ -15,7 +15,7 @@
 
 # Direct peer copy tests. The host tests cover the export format, the copy plan
 # and the handle server; the GPU test runs two agents on one GPU. Its cases run
-# serially: one reads the free memory of the device, and one fills every SM.
+# serially, because one reads the free memory of the device.
 add_tllm_gtest(
   directPeerCopyExportBlobTest
   OWNER

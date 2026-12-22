@@ -385,7 +385,7 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 nb::gil_scoped_release release;
                 return self.isDirectPeerCopyEnabled();
             })
-        .def("direct_peer_copy_stop", &kvc::NixlTransferAgent::stopDirectPeerCopy,
+        .def("stop_direct_peer_copy", &kvc::NixlTransferAgent::stopDirectPeerCopy,
             nb::call_guard<nb::gil_scoped_release>(),
             "Stop direct peer copy for good. It waits a bounded time for the copies in flight. True when it is off, "
             "or when every copy is proven complete and every peer is unmapped.")

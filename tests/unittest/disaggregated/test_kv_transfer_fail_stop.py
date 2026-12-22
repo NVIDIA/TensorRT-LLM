@@ -413,33 +413,22 @@ def test_failed_sender_write_retains_roots_until_fatal_deadline() -> None:
 
 
 class _FailStop(BaseException):
-    """Raised in place of the endless wait after the process kill.
+    """Raised in place of the fail-stop, which never returns.
 
-    Like that wait, it passes through the handlers of ordinary errors.
+    Like the endless wait after the kill, it passes through the handlers of ordinary errors.
     """
 
 
-@pytest.fixture
-def fail_stop(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    """Replace the kill with a recorder that raises, and the endless wait after it with _FailStop.
-
-    A kill that raises must not unwind into the release of the request.
-    """
-    hook = Mock(side_effect=OSError("kill failed"))
-    monkeypatch.setattr(transfer_mod, "_fail_stop_hook", hook)
-    monkeypatch.setattr(transfer_mod, "_fail_stop_wait", Mock(side_effect=_FailStop))
-    return hook
-
-
-@pytest.mark.parametrize("bounce_enabled", [False, True], ids=["nixl", "bounce"])
 def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
-    fail_stop: Mock, bounce_enabled: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without physical ownership, a failed result lets both sides release the request's pages.
 
     A failed direct peer copy without proof that it stopped must not return that result, also
     when the bounce drain of the destination is unproven.
     """
+    fail_stop = Mock(side_effect=_FailStop)
+    monkeypatch.setattr(transfer_mod, "_fail_stop", fail_stop)
     task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=12))
     status = Mock(wait=Mock(return_value=False), is_unquiesced=Mock(return_value=True))
     status.last_status_str.return_value = "copy fault"
@@ -447,9 +436,8 @@ def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
     sender = object.__new__(transfer_mod.Sender)
     sender.shutdown = Mock()  # No sockets or worker threads were created by this fixture.
     sender._enforce_physical_ownership = False
-    sender._fail_stop_mpi_comm = communicator = Mock()
     sender._agent = Mock(
-        bounce_enabled=bounce_enabled,
+        bounce_enabled=True,
         submit_transfer_requests=Mock(return_value=status),
         check_remote_descs=Mock(return_value=True),
     )
@@ -457,9 +445,8 @@ def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
 
     with pytest.raises(_FailStop):
         sender._submit_transfer(task, 7, request)
-    (reason, used_communicator) = fail_stop.call_args.args
+    (reason,) = fail_stop.call_args.args
     assert "request 12" in reason and "copy fault" in reason
-    assert used_communicator is communicator
 
 
 @pytest.mark.parametrize("kill_raises", [False, True])

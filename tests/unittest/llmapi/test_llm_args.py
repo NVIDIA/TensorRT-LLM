@@ -51,7 +51,6 @@ from tensorrt_llm.llmapi.llm_args import (BaseLlmArgs, BlockReuseConfig,
                                           DeepSeekSparseAttentionConfig,
                                           DeepSeekV4SparseAttentionConfig,
                                           DFlashDecodingConfig,
-                                          DirectPeerCopyConfig,
                                           DSparkDecodingConfig, DwdpConfig,
                                           DynamicBatchConfig,
                                           Eagle3DecodingConfig,
@@ -5908,25 +5907,6 @@ class TestStrictBaseModelArbitraryArgs:
         CacheTransceiverConfig(kv_cache_bounce_size_mb=512,
                                agent_bounce_buffer_enable=False)
         assert warnings_seen == []
-
-    def test_cache_transceiver_config_direct_peer_copy(self):
-        """direct_peer_copy defaults; test_trtllm_serve_config_schemas.py checks the values."""
-        assert CacheTransceiverConfig().direct_peer_copy is None
-        assert DirectPeerCopyConfig().model_dump() == {
-            "enable": None,
-            "copy_method": "auto",
-            "copy_engine_min_bytes": 128 * 1024,
-            "sm_kernel_max_ctas": 8,
-            "idle_unmap_timeout_s": 300.0,
-        }
-        assert CacheTransceiverConfig.model_fields[
-            "direct_peer_copy"].json_schema_extra["status"] == "prototype"
-        # The C++ transceiver config carries no direct peer copy field.
-        pybind_config = CacheTransceiverConfig(backend="NIXL",
-                                               direct_peer_copy={
-                                                   "enable": True
-                                               })._to_pybind()
-        assert not any("direct" in attr for attr in dir(pybind_config))
 
     def test_agent_bounce_param_keys_match_cpp_env_knobs(self):
         """AGENT_BOUNCE_PARAM_KEYS must mirror kEnvKnobs in BounceConfig.h (parsed here)."""

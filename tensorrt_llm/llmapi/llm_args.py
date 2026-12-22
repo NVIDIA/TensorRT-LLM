@@ -8352,9 +8352,10 @@ _CACHE_TRANSCEIVER_BACKEND_ENV_VARS = (
 )
 
 # A merged copy holds at most 16 MiB, so a larger copy_engine_min_bytes acts the same.
-_DIRECT_PEER_COPY_MAX_MIN_BYTES = 16 << 20
+_DIRECT_PEER_COPY_MAX_COALESCED_BYTES = 16 << 20
 # At most two CTAs share an SM, so 1024 CTAs exceed what any current GPU runs at once.
 _DIRECT_PEER_COPY_MAX_CTAS = 1024
+_ONE_YEAR_S = 365 * 24 * 3600
 
 
 class DirectPeerCopyConfig(StrictBaseModel):
@@ -8385,17 +8386,18 @@ class DirectPeerCopyConfig(StrictBaseModel):
         "average descriptor size of a request is at least "
         "copy_engine_min_bytes, and the SM kernel otherwise. The average "
         "counts adjacent descriptors that merge as one descriptor. "
-        "'copy_engine' and 'sm_kernel' use only that method.")
+        "'copy_engine' and 'sm_kernel' use only that method. When the model "
+        "default turns direct peer copy on, an unset copy_method is "
+        "'copy_engine'.")
 
     copy_engine_min_bytes: NonNegativeInt = Field(
         default=131_072,  # 128 KiB.
-        le=_DIRECT_PEER_COPY_MAX_MIN_BYTES,
+        le=_DIRECT_PEER_COPY_MAX_COALESCED_BYTES,
         description=
-        "With copy_method 'auto', the smallest average descriptor size, after "
-        "merge, that uses the copy engine. An integer byte count or a string "
-        "with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean "
-        "1024 bytes). The largest value is 16 MiB, the size limit of a merged "
-        "copy. The other copy methods ignore it.")
+        "With copy_method 'auto', the smallest average descriptor size in "
+        "bytes, after merge, that uses the copy engine. The largest value is "
+        "16777216 (16 MiB), the size limit of a merged copy. The other copy "
+        "methods ignore it.")
 
     sm_kernel_max_ctas: PositiveInt = Field(
         default=8,
@@ -8403,27 +8405,18 @@ class DirectPeerCopyConfig(StrictBaseModel):
         description=
         "The maximum number of CTAs that the SM kernel of a transfer agent "
         "uses at a time. Each rank has one transfer agent. Each CTA runs on "
-        "one SM, and at most two CTAs share an SM. The SM kernel uses TMA "
-        "loads on compute capability 9.0 and newer and a register copy loop "
-        "on older GPUs. On GB300, 8 CTAs write about 410 GB/s alone. Beside "
-        "a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 "
-        "to 3%. Set a larger value for more bandwidth at a larger cost to "
-        "compute. The largest value is 1024. copy_method 'copy_engine' "
-        "ignores it.")
+        "one SM, and at most two CTAs share an SM. Set a larger value for "
+        "more bandwidth at a larger cost to compute. The largest value is "
+        "1024. copy_method 'copy_engine' ignores it.")
 
     idle_unmap_timeout_s: NonNegativeFloat = Field(
         default=300.0,
-        le=365 * 24 * 3600,
+        le=_ONE_YEAR_S,
         allow_inf_nan=False,
         description="Unmap the mapping of a peer that no copy used for this many "
         "seconds, so that a peer that stopped does not keep its GPU memory "
         "allocated. The next copy to that peer maps it again. 0 never unmaps "
         "an idle peer. The largest value is one year (31536000 seconds).")
-
-    @field_validator('copy_engine_min_bytes', mode='before')
-    @classmethod
-    def parse_copy_engine_min_bytes(cls, value):
-        return _parse_binary_byte_string(value)
 
 
 @PybindMirror.mirror_pybind_fields(_CacheTransceiverConfig)
@@ -8431,9 +8424,9 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     """Configuration for the cache transceiver."""
 
     _rank_info_auth_key: Optional[bytes] = PrivateAttr(default=None)
-    # The decision of resolve_direct_peer_copy(): the settings with enable=True when direct peer
-    # copy is on, None when it is off. direct_peer_copy keeps the request.
-    _direct_peer_copy_settings: Optional[DirectPeerCopyConfig] = PrivateAttr(
+    # The settings that resolve_direct_peer_copy() decided, or None when direct peer copy is off.
+    # direct_peer_copy keeps the request of the user.
+    _resolved_direct_peer_copy: Optional[DirectPeerCopyConfig] = PrivateAttr(
         default=None)
 
     backend: Optional[Literal[

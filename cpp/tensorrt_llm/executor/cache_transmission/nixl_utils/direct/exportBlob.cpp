@@ -30,7 +30,7 @@ namespace
 struct Header
 {
     std::uint64_t exporterId;
-    char pciBusId[32];
+    char pciBusId[kPciBusIdBytes];
     std::uint32_t regionCount;
     std::uint32_t reserved;
     ExportSecret secret;

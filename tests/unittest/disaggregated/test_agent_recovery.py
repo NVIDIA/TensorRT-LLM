@@ -61,7 +61,7 @@ def worker(monkeypatch):
             agent_progress_thread_delay_us=2000,
             agent_num_workers=2,
             agent_enable_numa_affinity=True,
-            direct_peer_copy=None,
+            resolved_direct_peer_copy=None,
             kv_cache_manager=SimpleNamespace(mapping=SimpleNamespace(rank=0, world_size=1)),
         ),
         _rank_info=SimpleNamespace(
@@ -168,7 +168,7 @@ def test_new_agent_gates_nixl_numa_on_worker_affinity_policy(
     warnings: list[str] = []
     monkeypatch.setattr(transfer.logger, "warning_once", lambda msg, *a, **kw: warnings.append(msg))
 
-    worker._config.direct_peer_copy = direct_peer_copy = object()
+    worker._config.resolved_direct_peer_copy = direct_peer_copy = object()
     worker._new_agent()
     assert create_agent.call_args.kwargs["enable_numa_affinity"] is expected_enable_numa
     assert bool(warnings) is expect_warn
@@ -199,9 +199,9 @@ def test_recovery_retains_owners_until_they_are_physically_retired(worker, task,
 
 
 class _FailStop(BaseException):
-    """Raised in place of the endless wait after the process kill.
+    """Raised in place of the fail-stop, which never returns.
 
-    Like that wait, it passes through the handlers of ordinary errors.
+    Like the endless wait after the kill, it passes through the handlers of ordinary errors.
     """
 
 
@@ -209,9 +209,8 @@ def test_direct_write_fail_stops_on_a_failed_copy_without_proof_that_it_stopped(
     worker, task, monkeypatch
 ):
     """The failed copy goes from the direct submission through agent recovery to the fail-stop."""
-    fail_stop = Mock()
-    monkeypatch.setattr(transfer, "_fail_stop_hook", fail_stop)
-    monkeypatch.setattr(transfer, "_fail_stop_wait", Mock(side_effect=_FailStop))
+    fail_stop = Mock(side_effect=_FailStop)
+    monkeypatch.setattr(transfer, "_fail_stop", fail_stop)
     sender, old = worker._sender, worker._agent
     sender._agent_failed = False
     sender._recover_agent.side_effect = worker._recover_transfer_agent
@@ -226,9 +225,8 @@ def test_direct_write_fail_stops_on_a_failed_copy_without_proof_that_it_stopped(
         submit(sender, task, 0)
     ((_status, retained_task, retired),) = sender._unreleased_statuses
     assert retained_task is task
-    (reason, communicator) = fail_stop.call_args.args
+    (reason,) = fail_stop.call_args.args
     assert "request 73" in reason and "copy fault" in reason
-    assert communicator is None
     # No new agent comes up, and the reservation stays, so no page of the request is released.
     transfer._create_nixl_agent.assert_not_called()
     assert task._native_inflight == 1 and not retired.is_set()

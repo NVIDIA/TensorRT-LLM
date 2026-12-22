@@ -283,7 +283,9 @@ def worker_fn(
                 tx_overall_timeout_s=60 if context_first_ownership else None,
                 rx_timeout_s=60 if context_first_ownership else None,
                 quiescence_fatal_callback=fatal_events.append if context_first_ownership else None,
-                direct_peer_copy=DirectPeerCopyConfig(enable=True) if direct_peer_copy else None,
+                resolved_direct_peer_copy=(
+                    DirectPeerCopyConfig(enable=True) if direct_peer_copy else None
+                ),
             )
         )
 

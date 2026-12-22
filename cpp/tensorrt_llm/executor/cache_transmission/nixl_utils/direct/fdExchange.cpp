@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include <exception>
+#include <optional>
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
@@ -40,7 +40,9 @@ using Clock = std::chrono::steady_clock;
 //! The server closes a connection that sends nothing for this long, so a stalled client cannot hold it. A reply that
 //! the server cannot send in this time also closes the connection.
 constexpr std::chrono::milliseconds kServerTimeout{2000};
-constexpr std::chrono::milliseconds kClientTimeout{5000};
+//! When accept fails, for example with EMFILE, the listen socket stays readable. The server waits this long before the
+//! next accept.
+constexpr std::chrono::milliseconds kAcceptRetryDelay{10};
 constexpr std::size_t kControlBytes = CMSG_SPACE(sizeof(int) * kMaxFdsPerFetch);
 constexpr std::size_t kProofBytes = std::tuple_size_v<ExportSecret> / 2;
 
@@ -149,6 +151,20 @@ void sendReply(int connection, Clock::time_point deadline, ExportSecret const& s
     (void) callBefore(connection, deadline, [&] { return ::sendmsg(connection, &header, MSG_NOSIGNAL); });
 }
 
+//! The request that a client of this user sends on `connection` before kServerTimeout, or nullopt. A valid request asks
+//! for 1 to kMaxFdsPerFetch file descriptors and carries the client proof of `secret`.
+std::optional<FdRequest> receiveRequest(int connection, ExportSecret const& secret)
+{
+    RequestMessage message{};
+    bool const valid = peerIsThisUser(connection)
+        && callBefore(connection, Clock::now() + kServerTimeout,
+               [&] { return ::recv(connection, &message, sizeof(message), 0); })
+            == static_cast<ssize_t>(sizeof(message))
+        && sameProof(message.proof, clientProof(secret)) && message.request.count > 0
+        && message.request.count <= kMaxFdsPerFetch;
+    return valid ? std::optional<FdRequest>{message.request} : std::nullopt;
+}
+
 } // namespace
 
 std::unique_ptr<HandleServer> HandleServer::start(
@@ -167,22 +183,8 @@ std::unique_ptr<HandleServer> HandleServer::start(
         }
         return nullptr;
     }
-    std::unique_ptr<HandleServer> server;
-    try
-    {
-        server.reset(new HandleServer(listenFd, secret, std::move(exporter)));
-        server->mThread = std::thread([raw = server.get()] { raw->serve(); });
-    }
-    catch (std::exception const& e)
-    {
-        // A server that exists closes the socket.
-        if (!server)
-        {
-            ::close(listenFd);
-        }
-        error = std::string("starting the server failed: ") + e.what();
-        return nullptr;
-    }
+    std::unique_ptr<HandleServer> server(new HandleServer(listenFd, secret, std::move(exporter)));
+    server->mThread = std::thread([raw = server.get()] { raw->serve(); });
     return server;
 }
 
@@ -215,32 +217,17 @@ void HandleServer::serve()
             {
                 return;
             }
-            // For example EMFILE: wait a little, because the listen socket stays readable.
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::this_thread::sleep_for(kAcceptRetryDelay);
             continue;
         }
-        auto const requestDeadline = Clock::now() + kServerTimeout;
-        RequestMessage message{};
-        std::vector<int> fds;
         // A client without the secret gets no reply, so it does not learn the proof of the server.
-        if (peerIsThisUser(connection)
-            && callBefore(connection, requestDeadline, [&] { return ::recv(connection, &message, sizeof(message), 0); })
-                == static_cast<ssize_t>(sizeof(message))
-            && sameProof(message.proof, clientProof(mSecret)) && message.request.count > 0
-            && message.request.count <= kMaxFdsPerFetch)
+        if (auto const request = receiveRequest(connection, mSecret))
         {
-            try
-            {
-                fds = mExporter(message.request);
-            }
-            catch (std::exception const&)
-            {
-                // The empty reply refuses the request.
-            }
+            std::vector<int> fds = mExporter(*request);
             // The export can take long, so the reply has a deadline of its own.
             sendReply(connection, Clock::now() + kServerTimeout, mSecret, fds);
+            closeAll(fds);
         }
-        closeAll(fds);
         ::close(connection);
     }
 }
@@ -258,7 +245,7 @@ bool fetchFds(std::uint64_t exporterId, ExportSecret const& secret, FdRequest co
     {
         return false;
     }
-    auto const deadline = Clock::now() + kClientTimeout;
+    auto const deadline = Clock::now() + kFetchTimeout;
     RequestMessage const sent{clientProof(secret), request};
     ReplyMessage reply{};
     iovec data{&reply, sizeof(reply)};

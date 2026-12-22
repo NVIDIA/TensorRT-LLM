@@ -128,6 +128,19 @@ class BaseTransferAgent(ABC):
         """Quiesce backend resources; idempotent; drains in-flight ops before returning."""
         ...
 
+    @property
+    def direct_peer_copy_enabled(self) -> bool:
+        """Whether direct peer copy is on. Only the C++ NIXL agent has direct peer copy."""
+        return False
+
+    def stop_direct_peer_copy(self) -> bool:
+        """Stop direct peer copy for the rest of the life of this agent.
+
+        Returns:
+            True when no direct peer copy can still access local or peer memory.
+        """
+        return True
+
 
 def _force_py_nixl_kv_transfer() -> bool:
     env_value = os.getenv("TRTLLM_USE_PY_NIXL_KVCACHE", "0")

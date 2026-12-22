@@ -92,9 +92,10 @@ using KernelPlan = std::vector<CopyUnit>;
 //! CTAs for `units` plan units: one per `unitsPerCta` units, at most `maxCtas`, at least 1.
 [[nodiscard]] std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t unitsPerCta, std::uint32_t maxCtas) noexcept;
 
-//! The SM copy kernels. Both copy a plan with one warp per unit. The TMA-load ring kernel keeps its loads in flight in
-//! shared memory. Thus it keeps its rate while compute kernels make loads slow. Its bulk loads need compute capability
-//! 9.0, so older GPUs use the register kernel.
+//! The SM copy kernels. Both copy a plan with one warp per unit. Both copy a unit whose source, destination and size
+//! are 16-byte aligned in 16-byte vectors, and any other unit byte by byte. The TMA-load ring kernel keeps its loads
+//! in flight in shared memory. Thus it keeps its rate while compute kernels make loads slow. Its bulk loads need
+//! compute capability 9.0, so older GPUs use the register kernel.
 enum class CopyKernelKind
 {
     kTmaRing,
@@ -125,21 +126,24 @@ struct CopyKernel
 //! pool that the caller destroys.
 [[nodiscard]] CUresult createPlanPool(CUdevice device, CUmemoryPool* pool);
 
-//! The result of enqueueCopyKernel. When `failedCall` is nullptr, the kernel is on the stream. Otherwise the calls
-//! wrote only the plan buffer, and `result` tells why `failedCall` failed.
-struct KernelLaunch
+//! The result of the stream calls that enqueue a write: `failedCall` names the call that failed, or is nullptr, and
+//! `result` is its result.
+struct EnqueueResult
 {
-    CUresult result{CUDA_SUCCESS};
     char const* failedCall{nullptr};
+    CUresult result{CUDA_SUCCESS};
 };
 
 //! Copy `plan`, which has at least one unit, with one launch of `kernel` on `stream`. The plan goes to a buffer from
 //! `pool` on `uploadStream`, and the kernel waits for it with an event. An upload from pageable memory above 64 KiB
 //! can block the caller until the earlier work on its stream is done. `uploadStream` runs only uploads, so the caller
-//! does not wait for the earlier copies on `stream`. Both kernels copy a unit whose source, destination and size are
-//! 16-byte aligned in 16-byte vectors, and any other unit byte by byte. Call it in relaxed capture mode: a CUDA graph
-//! capture in global mode on another thread refuses the plan allocation and the upload from pageable memory.
-[[nodiscard]] KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
+//! does not wait for the earlier copies on `stream`. When a call fails, the calls wrote only the plan buffer. Call it
+//! in relaxed capture mode: a CUDA graph capture in global mode on another thread refuses the plan allocation and the
+//! upload from pageable memory.
+[[nodiscard]] EnqueueResult enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
     std::uint32_t maxCtas, CUstream uploadStream, CUstream stream) noexcept;
+
+//! The name of a driver result, for example CUDA_ERROR_INVALID_VALUE.
+[[nodiscard]] std::string cuResultName(CUresult result);
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

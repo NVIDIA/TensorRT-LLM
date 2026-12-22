@@ -147,18 +147,12 @@ if(TARGET tensorrt_llm_ucx_wrapper)
   target_link_libraries(ucxCommTest PRIVATE tensorrt_llm_ucx_wrapper)
 endif()
 
-# NIXL::nixl is visible only in the directory that finds NIXL and below it. With
-# ENABLE_UCX off, only nixl_utils finds NIXL, so the NIXL tests find it here.
-if(NIXL_ROOT)
-  find_package(NIXL REQUIRED)
-endif()
-
 # NIXL bounce-buffer v2 KV-cache transfer tests live in their own subdirectory
 # (mirrors the source layout under nixl_utils/bounce/). It self-gates on zmq and
 # NIXL_ROOT, so it is safe to descend unconditionally.
 add_subdirectory(bounce)
 
-# Direct peer copy (nixl_utils/direct/): host tests and a two-process GPU test.
+# Direct peer copy (nixl_utils/direct/): host tests and a GPU test.
 add_subdirectory(directPeerCopy)
 
 # Skip MOONCAKE related tests on Rocky8
@@ -191,9 +185,7 @@ if(NIXL_ROOT OR (MOONCAKE_ROOT AND NOT IS_ROCKY8))
     "unit;executor;transfer;gpu")
 
   if(NIXL_ROOT)
-    # NIXL::nixl: the direct peer copy test uses NixlTransferAgent itself.
-    target_link_libraries(transferAgentTest PRIVATE tensorrt_llm_nixl_wrapper
-                                                    NIXL::nixl)
+    target_link_libraries(transferAgentTest PRIVATE tensorrt_llm_nixl_wrapper)
     target_link_libraries(agentCommTest PRIVATE tensorrt_llm_nixl_wrapper)
     target_compile_definitions(transferAgentTest PRIVATE TEST_NIXL_BACKEND=1)
     target_compile_definitions(agentCommTest PRIVATE TEST_NIXL_BACKEND=1)

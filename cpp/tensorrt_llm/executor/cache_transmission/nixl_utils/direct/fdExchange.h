@@ -19,6 +19,7 @@
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/exportBlob.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -37,6 +38,9 @@ namespace tensorrt_llm::executor::kv_cache::direct
 
 //! Most file descriptors that one SCM_RIGHTS message carries (Linux SCM_MAX_FD).
 constexpr std::uint32_t kMaxFdsPerFetch = 253;
+
+//! The longest time that fetchFds takes.
+constexpr std::chrono::milliseconds kFetchTimeout{5000};
 
 //! Chunks [first, first + count) of the POSIX_FD region at `regionBase` that was registered with `epoch`.
 struct FdRequest
@@ -75,8 +79,8 @@ private:
     std::thread mThread;
 };
 
-//! Fetch the file descriptors of `request` from the handle server of `exporterId`, which has `secret`. The fetch takes
-//! at most 5 s. Returns false, with `fds` empty, when the server cannot be reached, runs as another user, refuses, or
+//! Fetch the file descriptors of `request` from the handle server of `exporterId`, which has `secret`, in at most
+//! kFetchTimeout. Returns false, with `fds` empty, when the server cannot be reached, runs as another user, refuses, or
 //! does not prove the secret. Then every received file descriptor is closed.
 [[nodiscard]] bool fetchFds(
     std::uint64_t exporterId, ExportSecret const& secret, FdRequest const& request, std::vector<int>& fds);

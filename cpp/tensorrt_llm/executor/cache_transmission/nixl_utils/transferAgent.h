@@ -44,11 +44,12 @@ namespace bounce
 struct NixlBounceState;
 
 /// Why NixlTransferAgent::shouldUseBounce declined a request (bounce enabled + built). `!mBounce`
-/// is "disabled", not a rejection, and is not counted. A request that is not a VRAM-to-VRAM write
-/// without a sync message is not a fast-path candidate: it never reaches the gate and is not
-/// counted either. Order is the evaluation order of the gate.
+/// is "disabled", not a rejection, and is not counted. Order is the evaluation order of the gate.
 enum class BounceRejectReason : std::uint8_t
 {
+    kNotWrite,
+    kNotVram,
+    kSyncMessage,
     kNoPeerHandshake,
     kDescriptorCount,
     kSourceDevice,

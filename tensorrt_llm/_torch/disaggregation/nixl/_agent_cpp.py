@@ -118,11 +118,9 @@ class BindingsNixlTransferStatus(TransferStatus):
     def is_unquiesced(self) -> bool:
         """Whether a failed direct peer copy ended without proof that its copy stopped.
 
-        NIXL and bounce transfers always return False, and so does a binding without direct peer
-        copy.
+        NIXL and bounce transfers always return False.
         """
-        is_unquiesced = getattr(self._cpp_status, "is_unquiesced", None)
-        return is_unquiesced is not None and is_unquiesced()
+        return self._cpp_status.is_unquiesced()
 
     def last_status_str(self) -> str:
         get = getattr(self._cpp_status, "get_last_status_str", None)
@@ -378,7 +376,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         writes that direct peer copy did not take, and mapped peers."""
         return self._cpp_agent.direct_peer_copy_stats()
 
-    def direct_peer_copy_stop(self) -> bool:
+    def stop_direct_peer_copy(self) -> bool:
         """Stop direct peer copy for the rest of this agent's life.
 
         Later requests use bounce or NIXL. The call waits, bounded, for the copies in flight.
@@ -387,7 +385,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             True when direct peer copy is off, or when every copy is proven complete and every
             peer is unmapped.
         """
-        return self._cpp_agent.direct_peer_copy_stop()
+        return self._cpp_agent.stop_direct_peer_copy()
 
     @property
     def progress_thread_delay_us(self) -> int:
