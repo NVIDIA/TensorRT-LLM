@@ -1090,10 +1090,10 @@ kv_connector_config:
   `kv_cache_compression_config` may supply a cold-page codec (skipped for `triattention` and when
   NVFP4 cold-page quantization is configured on an active NVFP4 KV cache), and checks the arenas'
   real size again before pinning them.
-- A page missing at load time restarts only its request, as for raw pages (see
-  [Restrictions](#restrictions)); any other failed read fails the server, and one that may still
-  be writing the arena keeps it, and the store, through shutdown. `async_load` is refused at
-  startup, since its load threads move only raw pages.
+- The [restart rules](#restrictions) for missing pages and expired read leases also apply to
+  encoded pages. Other read failures stop the server. If a transfer might still write to the arena,
+  the worker keeps the arena and the store through shutdown. The worker rejects `async_load`
+  at startup because load threads move only raw pages.
 - `mixed_precision_first_n` and `mixed_precision_last_n` stay rejected with any connector.
 
 ### Restrictions
@@ -1110,21 +1110,27 @@ sliding-window attention, `sparse_attention_config` with an index-V cache unless
 one-model MTP or EAGLE3 sharing the target KV cache; it bypasses individual requests that carry a
 LoRA adapter or multimodal content without hashes, leaving the rest of the deployment served.
 
-A page offered at lookup can still be gone at load time, evicted from a full pool or left behind by
-a put that never completed, whether the load runs synchronously or on a
-[load thread](#asynchronous-loads). The worker declares
-[`reports_failed_loads`](#2-worker-interface-kvcacheconnectorworker), so on a single-rank server or
-an attention-DP owner only the affected request restarts, without the offered prefix, and the rest
-of its batch runs. Under tensor parallelism every rank holds a shard of the same page and cannot
-restart the request alone, so a missing page fails the executor there.
+A page can disappear between lookup and load, or its read lease can expire.
+On a single rank or an attention-DP owner, the worker reports these failures through
+[`reports_failed_loads`](#2-worker-interface-kvcacheconnectorworker).
+The executor restarts only the affected request without the offered prefix.
+This applies to both synchronous and [asynchronous loads](#asynchronous-loads).
 
-Only a failed read after which nothing can still write the page restarts a request: a miss
-Mooncake reports before it submits a transfer (`OBJECT_NOT_FOUND` or `INVALID_REPLICA`), and an
-expired read lease (`LEASE_EXPIRED`), which Mooncake reports before it submits a transfer or once
-the transfer has completed after the lease (`--default_kv_lease_ttl`) ran out, when the bytes it
-landed may be stale. Any other failed read, or an answer that does not cover every page, fails the
-executor in every layout: Mooncake can report such a failure before the transfer stops writing,
-and a restart would recompute into pages that write may still reach.
+A restart is safe only when no transfer can still write the page.
+Mooncake reports `OBJECT_NOT_FOUND` and `INVALID_REPLICA` before it submits a transfer.
+It reports `LEASE_EXPIRED` before submission or after a transfer that outlasted the read lease
+(`--default_kv_lease_ttl`). In the latter case, the transferred bytes may be stale.
+Other read failures and incomplete responses stop the executor in every layout.
+A transfer could still overwrite the recomputed page.
+
+Under tensor parallelism, each rank holds a shard of the same page.
+No rank can restart the request alone. A synchronous load failure stops only the rank that
+detects it. Peers can wait in their next collective until the watchdog terminates the job.
+For background failures, all ranks share their status at the completion poll and stop together.
+
+If `store.close()` fails during shutdown, the executor keeps the worker and registered buffers
+until process exit. Mooncake drops the native client even on failure, so the worker cannot retry
+the close.
 
 Aggregated serving under attention data parallelism rejects saving roles (`producer`, `both`)
 at startup. When the attention-DP gate skips a forward pass after the batch was prepared, the
@@ -1215,14 +1221,15 @@ disable_overlap_scheduler: true
 | Zero copy (default) | The NIC writes into the registered KV pools, from the load thread. |
 | `stage_through_host` | Each load thread has its own CUDA stream and `staging_buffer_bytes / async_load_workers` of pinned slots, and scatters each batch on that stream. That share is a target: each thread pins at least one page, so with a share below one page the load threads together pin more than `staging_buffer_bytes`. No separate synchronous load buffer is pinned. |
 
-A load thread first waits for the KV cache manager's allocation fence for the request's pages,
-so the executor never blocks on it. A page that is gone by load time restarts only that request,
-without the offered prefix, on a single-rank server or an attention-DP owner, and fails the
-server under tensor parallelism, as for synchronous loads; any other failed read fails the
-server (see [Restrictions](#restrictions)). An exception raised by Mooncake on a
-load thread always fails the server: at the next executor call on a single rank or under attention
-DP, and under tensor parallelism at the next completion poll, which every rank enters, so all ranks
-stop together. Under attention DP a parked load
+A load thread waits for the KV cache manager's allocation fence without blocking the executor.
+On a single rank or an attention-DP owner, a missing page or expired read lease restarts only
+the affected request. Under tensor parallelism, either failure stops all ranks at the next
+completion poll (see [Restrictions](#restrictions)).
+
+Other read failures and load-thread exceptions stop the server.
+Single ranks and attention-DP owners raise the error at the next batch start or completion poll.
+Tensor-parallel ranks raise it together at the next completion poll.
+Under attention DP a parked load
 counts toward `kv_connector_config.transfer_timeout_sec` (see
 [Attention data parallelism](#attention-data-parallelism)). Asynchronous loads are tested only
 with `disable_overlap_scheduler: true`. Running them under the overlap scheduler, the default, is
