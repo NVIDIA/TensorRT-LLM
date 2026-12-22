@@ -13,9 +13,10 @@ import numpy as np
 import torch
 
 import tensorrt_llm.bindings
+from tensorrt_llm._startup_errors import out_of_memory_kind
 from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import prefer_pinned, wait_event
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
@@ -118,23 +119,22 @@ class LogitsStorage:
     _fallback_warning_message: str = (
         "Not enough GPU memory for complete context logits; storing them "
         "in host memory, so RequestOutput.context_logits is a CPU tensor.")
-    _host_pin_memory: bool | None = None
-    _has_pending_device_copy: bool = False
+    _chunk_copy_event: torch.cuda.Event | None = None
 
     def __init__(
         self,
         *,
         seq_length: int,
-        use_device_memory=True,
-        extra_token_for_overlap_scheduler=False,
-        use_chunked_generation_logits=False,
-        chunk_size=8,
+        use_device_memory: bool = True,
+        extra_token_for_overlap_scheduler: bool = False,
+        use_chunked_generation_logits: bool = False,
+        chunk_size: int = 8,
         cpu_fallback: bool = False,
         fallback_warning_key: str = "context_logits_host_fallback",
         fallback_warning_message: str = (
             "Not enough GPU memory for complete context logits; storing them "
             "in host memory, so RequestOutput.context_logits is a CPU tensor."),
-    ):  # logic adpted from HandleGenerationLogits.cpp to use chunked transfer
+    ) -> None:  # logic adpted from HandleGenerationLogits.cpp to use chunked transfer
         if extra_token_for_overlap_scheduler:
             # Exclude last logits is used when overlap scheduler is used, that generates one extra token,
             # so we should make sure there's memory for that extra +1.
@@ -157,8 +157,7 @@ class LogitsStorage:
         if use_chunked_generation_logits:
             self._device_fragments: List[torch.Tensor] = []
             self._current_position = 0
-            self._host_pin_memory = None
-            self._has_pending_device_copy = False
+            self._chunk_copy_event = None
 
     def _allocate_host_storage(
         self,
@@ -178,11 +177,9 @@ class LogitsStorage:
                                device="cpu",
                                pin_memory=prefer_pinned(),
                                requires_grad=False)
-        except (torch.OutOfMemoryError, RuntimeError) as exc:
-            if not isinstance(exc, torch.OutOfMemoryError):
-                msg = str(exc).lower()
-                if "out of memory" not in msg and "memoryallocation" not in msg:
-                    raise
+        except RuntimeError as exc:
+            if out_of_memory_kind(exc) is None:
+                raise
             logger.warning_once(
                 "Not enough pinned host memory for logits storage; falling back "
                 "to pageable host memory.",
@@ -252,45 +249,35 @@ class LogitsStorage:
         self.beam_width = beam_width
         self.vocab_size = vocab_size
 
-    def _init_chunked_storage(self, logits: torch.Tensor):
+    def _init_chunked_storage(self, logits: torch.Tensor) -> None:
         # With chunked mode, store transferred chunks on host memory and grow
         # capacity on demand so requests finishing early do not pin max_new_tokens.
         _, beam_width, vocab_size = logits.shape
         initial_capacity = min(self.seq_length,
                                max(self.chunk_size, logits.size(0)))
         shape = (initial_capacity, beam_width, vocab_size)
-        storage = self._allocate_host_storage(shape,
-                                              logits.dtype,
-                                              pin_memory=prefer_pinned())
-        self._storage = storage
-        self._host_pin_memory = storage.is_pinned()
+        self._storage = self._allocate_host_storage(shape,
+                                                    logits.dtype,
+                                                    pin_memory=prefer_pinned())
         self.beam_width = beam_width
         self.vocab_size = vocab_size
 
     def _ensure_chunked_capacity(self, required_pos: int,
                                  dtype: torch.dtype) -> None:
-        if required_pos > self.seq_length:
-            raise ValueError(
-                f"LogitsStorage overflow. This storage can only hold {self.seq_length} logits "
-                f"({self._current_position} already filled) but trying to append "
-                f"{required_pos - self._current_position} more logits")
         assert self._storage is not None, "Storage should be initialized"
         current_cap = self._storage.size(0)
         if required_pos <= current_cap:
             return
         new_cap = min(self.seq_length, max(required_pos, current_cap * 2))
-        pin_memory = bool(self._host_pin_memory)
         new_storage = self._allocate_host_storage(
             (new_cap, self.beam_width, self.vocab_size),
             dtype,
-            pin_memory=pin_memory)
-        self._host_pin_memory = new_storage.is_pinned()
+            pin_memory=self._storage.is_pinned())
         if self._current_position > 0:
-            # Synchronize any pending non-blocking D2H writes into old storage
-            # before copying it into the grown buffer.
-            if self._has_pending_device_copy and torch.cuda.is_initialized():
-                torch.cuda.current_stream().synchronize()
-                self._has_pending_device_copy = False
+            # Wait only for pending D2H writes into the old host buffer before
+            # copying it into the grown buffer.
+            if self._chunk_copy_event is not None:
+                wait_event(self._chunk_copy_event)
             new_storage[:self._current_position].copy_(
                 self._storage[:self._current_position])
         self._storage = new_storage
@@ -366,7 +353,6 @@ class LogitsStorage:
         if not self._device_fragments:
             return
 
-        # Allocate host storage if needed
         assert self._storage is not None, "Storage should be initialized"
 
         # Merge fragments on device first
@@ -378,7 +364,9 @@ class LogitsStorage:
         self._storage[self._current_position:end_pos].copy_(merged_logits,
                                                             non_blocking=True)
         if merged_logits.is_cuda:
-            self._has_pending_device_copy = True
+            if self._chunk_copy_event is None:
+                self._chunk_copy_event = torch.cuda.Event()
+            self._chunk_copy_event.record()
 
         # Update position and clear fragments
         self._logits_indices.append((self._current_position, end_pos))
@@ -490,8 +478,8 @@ class PyResult:
         self._chunk_size = chunk_size
         self._exclude_last_generation_logits = exclude_last_generation_logits
 
-        # Note that in C++ implemnetation both context logits and generation logits are stored on host memory.
-        # Here we only use host memory for generation logits if in chunked model.
+        # Context logits live on device when they fit (falling back to CPU storage
+        # on CUDA OOM); chunked generation logits accumulate on host memory.
         # Prompt logprobs reduced on the executor (``reduce_prompt_logprobs``
         # rows); the worker builds the user-facing values from them.
         self.context_prompt_logprob_rows: list[torch.Tensor] | None = None
@@ -514,7 +502,7 @@ class PyResult:
             fallback_warning_key="generation_logits_host_fallback",
             fallback_warning_message=
             ("Not enough GPU memory for generation logits; storing them "
-             "in host memory, so RequestOutput.generation_logits is a CPU tensor."
+             "in host memory, so CompletionOutput.generation_logits is a CPU tensor."
              ),
         ) if return_generation_logits else None
         self._log_probs = LogProbStorage() if return_log_probs else None
@@ -587,6 +575,8 @@ class PyResult:
             )
         if self._generation_logits is not None:
             result._generation_logits = copy(self._generation_logits)
+            # CUDA events cannot be pickled when queued responses cross IPC.
+            result._generation_logits._chunk_copy_event = None
             result._generation_logits._logits_indices = (
                 self._generation_logits._logits_indices[-2:] if self._streaming
                 else self._generation_logits._logits_indices.copy())
@@ -640,7 +630,14 @@ class PyResult:
         if self._context_logits is not None and self._context_logits._storage is not None:
             self.diff.context_logits_on_cpu = self.context_logits_on_cpu
         for i, context_logits in enumerate(self.diff.context_logits_list):
-            self.diff.context_logits_list[i] = context_logits.to("cpu")
+            if (not context_logits.is_cuda
+                    and context_logits.untyped_storage().nbytes()
+                    > context_logits.nbytes):
+                # Clone partial views of a larger host-fallback buffer so PP
+                # pickling relays only this chunk's rows, not the full prompt buffer.
+                self.diff.context_logits_list[i] = context_logits.clone()
+            else:
+                self.diff.context_logits_list[i] = context_logits.to("cpu")
         for i, generation_logits in enumerate(self.diff.generation_logits_list):
             self.diff.generation_logits_list[i] = generation_logits.to("cpu")
         if self.diff.encoder_output is not None:
@@ -749,14 +746,15 @@ class PyResult:
                               retain_owned: bool = False) -> None:
         """Store context logits and record the current chunk for rank updates.
 
+        A pending host copy completes before ``context_logits`` is read or
+        ``snapshot``, ``get_diff``, or ``drop_context_logits`` returns.
+
         Args:
             context_logits: Logits with shape [tokens, vocab] or
                 [tokens, beam_width, vocab].
             reusable: The source can be overwritten immediately after this
                 call, so a host copy must complete before returning.
             retain_owned: Keep the stored destination view in the rank diff.
-                A pending host copy completes before context_logits is read or
-                snapshot, get_diff, or drop_context_logits returns.
         """
         if self._context_logits:
             self._context_logits.append(context_logits, reusable=reusable)
@@ -777,10 +775,35 @@ class PyResult:
             self._context_logits_copy_event.synchronize()
             self._context_logits_copy_event = None
 
-    def append_generation_logits(self, generation_logits: torch.Tensor):
+    def append_generation_logits(self,
+                                 generation_logits: torch.Tensor,
+                                 *,
+                                 record_diff: bool = True) -> None:
         if self._generation_logits:
             self._generation_logits.append(generation_logits)
-            self.diff.generation_logits_list.append(generation_logits)
+            if record_diff:
+                self.diff.generation_logits_list.append(generation_logits)
+
+    def reset_generation_logits(self) -> None:
+        """Replace generation logits storage with a fresh empty buffer.
+
+        Existing response snapshots may still reference the old ``_storage``,
+        so a new ``LogitsStorage`` is allocated rather than mutating in place.
+        """
+        old = self._generation_logits
+        if old is None:
+            return
+        self._generation_logits = LogitsStorage(
+            seq_length=old.seq_length,
+            use_device_memory=old.use_device_memory,
+            extra_token_for_overlap_scheduler=False,
+            use_chunked_generation_logits=old.use_chunked_generation_logits,
+            chunk_size=old.chunk_size,
+            cpu_fallback=old._cpu_fallback,
+            fallback_warning_key=old._fallback_warning_key,
+            fallback_warning_message=old._fallback_warning_message,
+        )
+        self.diff.generation_logits_list = []
 
     def append_log_probs(self,
                          log_probs: list[TokenLogprobs]
@@ -1619,6 +1642,13 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_csa2_remote_tail_split = None
         self._cached_tokens = 0
         self._cached_tokens_set = False
+
+    def pause(self, max_input_len: int) -> None:
+        """Pause the request; for beam search, drop stale generation logits that replay will regenerate."""
+        super().pause(max_input_len)
+        if getattr(self, "py_beam_width", 1) > 1 and getattr(
+                self, "py_result", None) is not None:
+            self.py_result.reset_generation_logits()
 
     def reset_for_recompute(self, max_input_len: int) -> None:
         """Reset Python-side execution state so the request can replay prefill."""
