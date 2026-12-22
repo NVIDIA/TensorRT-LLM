@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Ergo MXFP4 with DSpark on GB300. Pair the TP4 context and TP8 generation workers.
+# Set the worker role and mixed KV storage before the loader resolves the model.
+env_overrides:
+  TRTLLM_DISAGG_ROLE: context
+  TRTLLM_DISAGG_SHARED_DRAFT_KV: "1"
+  TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE: fp8
+  TRTLLM_KV_SWA_WARMUP: "0"
+modeling_v2: require
+tensor_parallel_size: 4
+moe_expert_parallel_size: 4
+moe_tensor_parallel_size: 1
+pipeline_parallel_size: 1
+gpus_per_node: 4
+enable_attention_dp: false
+attn_backend: TRTLLM
+max_seq_len: 1048576
+max_num_tokens: 8192
+max_batch_size: 16
+enable_chunked_prefill: true
+disable_overlap_scheduler: true
+prefill_cuda_graph_backend: breakable
+prefill_capture_num_tokens: [32, 64, 96, 128, 192, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 3072]
+cuda_graph_config: null
+scheduler_config:
+  context_scheduling_policy: shortest_uncached_first
+  context_starvation_iterations: 32
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  tokens_per_block: 32
+  dtype: auto
+  enable_swa_scratch_reuse: false
+  enable_kv_pool_rebalance: false
+  # The four-layer target pattern repeats. The drafter supplies its own window.
+  max_attention_window: [512, 512, 512, 1048576]
+  # Byte shares for sliding, global and draft KV at about 92 GiB per rank.
+  pool_ratio: [0.079695, 0.7476325, 0.1726725]
+  free_gpu_memory_fraction: 0.86
+  host_cache_size: 206158430208
+  enable_block_reuse: true
+  enable_partial_reuse: true
+  block_reuse_config:
+    policy: all_reusable
+    swa_endpoint_rewind_tokens: 64
+cache_transceiver_config:
+  backend: NIXL
+  transceiver_runtime: PYTHON
+  kv_cache_bounce_size_mb: 1024
+  kv_transfer_timeout_ms: 600000
+speculative_config:
+  decoding_type: DSpark
+  speculative_model: Amazon-FMR/Ergo-dspark
+  max_draft_len: 8
+  block_size: 8
+  attention_backend: TRTLLM
+  enable_confidence_scheduling: false
+  use_rejection_sampling: true
+  rejection_sample_method: block
+  use_ancestral_draft_sampling: true
+  enable_penalty: true
+reasoning_parser: ergo
+stream_interval: 20

@@ -248,3 +248,15 @@
   config_path: examples/configs/curated/musespark-open-agentic-balanced.yaml
   scenario: Agentic Balanced
   gpu_compatibility: "GB300"
+- model: Amazon-FMR/Ergo
+  arch: ErgoForCausalLM
+  config_path: examples/configs/curated/ergo-gb300-agentic-prefill.yaml
+  scenario: Agentic Disaggregated Prefill
+  gpu_compatibility: "GB300"
+  disagg: true
+- model: Amazon-FMR/Ergo
+  arch: ErgoForCausalLM
+  config_path: examples/configs/curated/ergo-gb300-agentic-decode.yaml
+  scenario: Agentic Disaggregated Decode
+  gpu_compatibility: "GB300"
+  disagg: true
