@@ -2030,7 +2030,9 @@ class FusedCommMoEScheduler(MoEScheduler):
 
         # ----- routing -----
         # int32 matches the EPLB stats kernel contract used by the external-comm
-        # path; the fused-comm backend casts to int64 internally. A replica plan
+        # path; the fused-comm backend casts to int64 internally. Routes the
+        # backend handed out of its launch staging stay as they are when nothing
+        # reads them as int32 (no load balancer or route recorder). A replica plan
         # remaps the routes after routing, so its layers route separately unless
         # the backend's fused launch hands the planner the expert IDs.
         fuses_route_quant = not uses_replica_plan or moe.backend.replica_plan_fuses_route_quant
@@ -2071,7 +2073,15 @@ class FusedCommMoEScheduler(MoEScheduler):
                     input_ids_chunk_real,
                     _leading_rows(routing_aux, num_tokens),
                 )
-            if token_selected_experts.dtype != torch.int32:
+            # Routes the backend handed out of its launch staging go to the launch as they are (it reads them
+            # there), unless a load balancer or a route recorder reads them, as int32.
+            routes_handed_out = getattr(moe.backend, "routes_handed_out", None)
+            if token_selected_experts.dtype != torch.int32 and not (
+                not moe.layer_load_balancer
+                and not _routes_recorded()
+                and routes_handed_out is not None
+                and routes_handed_out(token_selected_experts)
+            ):
                 token_selected_experts = token_selected_experts.to(torch.int32)
             token_selected_experts = moe._maybe_get_perfect_router_expert_ids(
                 token_selected_experts
