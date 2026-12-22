@@ -218,7 +218,7 @@ jenkins-aarch64_%: IMAGE_WITH_TAG = $(shell . ../jenkins/current_image_tags.prop
 jenkins-aarch64_%: STAGE = tritondevel
 
 # For x86_64
-jenkins-rockylinux8_%: PYTHON_VERSION_TAG_ID = $(if $(findstring 3.12,${PYTHON_VERSION}),PY312,$(error Unknown PYTHON_VERSION specified))
+jenkins-rockylinux8_%: PYTHON_VERSION_TAG_ID = $(if $(findstring 3.12,${PYTHON_VERSION}),PY312,$(if $(findstring 3.14,${PYTHON_VERSION}),PY314,$(error Unknown PYTHON_VERSION specified)))
 jenkins-rockylinux8_%: IMAGE_WITH_TAG = $(shell . ../jenkins/current_image_tags.properties && echo $$LLM_ROCKYLINUX8_${PYTHON_VERSION_TAG_ID}_DOCKER_IMAGE)
 jenkins-rockylinux8_%: STAGE = tritondevel
 jenkins-rockylinux8_%: BASE_IMAGE = nvcr.io/nvidia/cuda
@@ -241,6 +241,12 @@ ubuntu24_%: STAGE = tritondevel
 ubuntu24_%: BASE_IMAGE = nvcr.io/nvidia/cuda
 ubuntu24_%: BASE_TAG = $(CUDA_TOOLKIT_VERSION)-devel-ubuntu24.04
 ubuntu24_%: CUDA_COMPAT_TAG = $(BASE_TAG)
+
+# For aarch64
+ubuntu26_%: STAGE = tritondevel
+ubuntu26_%: BASE_IMAGE = nvcr.io/nvidia/cuda
+ubuntu26_%: BASE_TAG = $(CUDA_TOOLKIT_VERSION)-devel-ubuntu26.04
+ubuntu26_%: CUDA_COMPAT_TAG = $(BASE_TAG)
 
 trtllm_%: STAGE = tritonrelease
 trtllm_%: PUSH_TO_STAGING := 0

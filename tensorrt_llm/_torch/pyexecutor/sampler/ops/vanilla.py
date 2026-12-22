@@ -45,10 +45,11 @@ def greedy_search_sampling_batch(
     *,
     return_probs: bool = True,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Select argmax tokens and, when ``return_probs``, a float32 one-hot distribution."""
     next_tokens = torch.argmax(logits, dim=-1)
     softmax: Optional[torch.Tensor] = None
     if return_probs:
-        softmax = torch.zeros_like(logits)
+        softmax = torch.zeros(logits.shape, device=logits.device, dtype=torch.float32)
         softmax.scatter_(1, next_tokens.unsqueeze(-1), 1.0)
     return next_tokens, softmax
 
@@ -126,36 +127,6 @@ class Fusions:
         torch._dynamo.mark_dynamic(group_logprobs_cuda, 0)
         torch._dynamo.mark_dynamic(sampled_logprobs_cuda, 0)
         return Fusions._determine_sampled_rank_impl(group_logprobs_cuda, sampled_logprobs_cuda)
-
-    @staticmethod
-    @torch.compile(
-        dynamic=None,
-        fullgraph=True,
-        options=dict(
-            online_softmax=True,
-            split_reductions=False,
-        ),
-    )
-    def _gather_log_softmax_impl(
-        inputs_cuda: torch.Tensor,
-        indices_cuda: torch.Tensor,
-        out: torch.Tensor,
-    ) -> None:
-        # NB: helper function for TorchSampler._process_logprobs, torch.compile is expected to avoid
-        #     materializing the index select and output the results directly into the destination tensor.
-        out[...] = torch.nn.functional.log_softmax(
-            inputs_cuda[indices_cuda],
-            dim=-1,
-        )
-
-    @staticmethod
-    def gather_log_softmax_with_output(
-        inputs_cuda: torch.Tensor, indices_cuda: torch.Tensor, out: torch.Tensor
-    ) -> None:
-        torch._dynamo.mark_dynamic(inputs_cuda, 0)
-        torch._dynamo.mark_dynamic(indices_cuda, 0)
-        torch._dynamo.mark_dynamic(out, 0)
-        Fusions._gather_log_softmax_impl(inputs_cuda, indices_cuda, out)
 
     # --- Top-P Decay ops ---------------------------------------------------
     # Host-launch-bound per-step ops (a few dozen elements per row), fused with
@@ -616,39 +587,4 @@ class Fusions:
             request_num_beams,
             max_beam_width,
             fold_pending,
-        )
-
-    @staticmethod
-    @torch.compile(
-        dynamic=None,
-        fullgraph=True,
-        options=dict(
-            split_reductions=False,
-        ),
-    )
-    def _gather_masked_inplace_add_impl(
-        summands_cuda: torch.Tensor,
-        summand_indices_cuda: torch.Tensor,
-        output_cuda: torch.Tensor,
-        output_mask_cuda: torch.Tensor,
-    ) -> None:
-        output_cuda[output_mask_cuda, ...] += torch.index_select(
-            summands_cuda, 0, summand_indices_cuda
-        )
-
-    @staticmethod
-    def gather_masked_inplace_add(
-        summands_cuda: torch.Tensor,
-        summand_indices_cuda: torch.Tensor,
-        output_cuda: torch.Tensor,
-        output_mask_cuda: torch.Tensor,
-    ) -> None:
-        # NB: helper function for apply_embedding_bias, torch.compile is expected to reduce
-        #     data movement.
-        torch._dynamo.mark_dynamic(summands_cuda, 0)
-        torch._dynamo.mark_dynamic(summand_indices_cuda, 0)
-        torch._dynamo.mark_dynamic(output_cuda, 0)
-        torch._dynamo.mark_dynamic(output_mask_cuda, 0)
-        Fusions._gather_masked_inplace_add_impl(
-            summands_cuda, summand_indices_cuda, output_cuda, output_mask_cuda
         )

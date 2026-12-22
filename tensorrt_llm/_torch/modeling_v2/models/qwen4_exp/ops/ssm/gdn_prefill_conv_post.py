@@ -574,7 +574,7 @@ class _ConvPassKernel:
                 _st_v2(o_base + cutlass.Int64(t) * o_stride, p01, p23)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _gdn_gates_kernel(
     a_ptr,
     stride_at,

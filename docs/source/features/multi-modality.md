@@ -99,6 +99,19 @@ Supported entries use TensorRT-LLM's `Attention` and apply encoder overrides exp
 
 Please refer to the latest multimodal [support matrix](../models/supported-models.md#multimodal-feature-support-matrix-pytorch-backend).
 
+### Image and video inputs for Nemotron Shortcut
+
+BF16, MXFP8 and NVFP4 multimodal checkpoints support image chat with the shipped template and raw image captioning. For a raw caption, place `A photo of` on the line immediately
+after the `<nemo:img>` placeholder.
+The processor uses [OpenCV](#optional-dependencies) to resize images and video frames,
+so image requests for this model need that package too.
+
+For video, checkpoints with a single-frame video processor (`video_temporal_patch_size == 1`) support the chat template with a video content item.
+When decoding video files or paths without caller-supplied sampling overrides, TensorRT-LLM samples video frames uniformly (by default, 2 FPS and up to 64 frames).
+The model adds timestamps from the source frame indices to the prompt. Set
+`multimodal_config.video_pruning_rate` to `0.0` to keep all visual tokens or
+`0.5` to prune half of them.
+
 ## Adding a Model
 
 See the [multimodal onboarding guide](../developer-guide/multimodal.md#onboarding-a-model)
@@ -106,13 +119,13 @@ for processor metadata, payload selection, model hooks, and encoder/prefill hand
 
 ## Optional dependencies
 
-Video input decoding uses OpenCV (`cv2`) and is not installed by default. Install it only for models with video inputs:
+Video input decoding uses OpenCV (`cv2`) and is not installed by default. Install it for models with video inputs or image processors that resize with OpenCV (including Nemotron Shortcut):
 
 ```bash
 pip install opencv-python-headless
 ```
 
-Image-only and text-only workflows do not require this package.
+Text-only workflows (and image-only workflows for models that do not resize with OpenCV) do not require this package.
 
 ## Examples
 
@@ -141,6 +154,10 @@ trtllm-serve Qwen/Qwen2-VL-7B-Instruct  --backend pytorch
 You can then send OpenAI-compatible requests, such as via curl or API clients, to the server endpoint. See [curl chat client for multimodal script](source:examples/serve/curl_chat_client_for_multimodal.sh) as an example.
 
 `trtllm-serve` renders the chat template itself and marks the resulting `TextPrompt` with `chat_template_applied`, as do the multimodal prompt builders in `tensorrt_llm.inputs.utils`. An input processor that would otherwise apply the chat template to a raw `prompt` should use such a prompt verbatim; see `TextPrompt` in `tensorrt_llm/inputs/data.py`.
+
+### Precomputed embeddings
+
+Qwen2.5-VL, Qwen3-VL and Qwen3.5 accept image and video encoder output computed ahead of time in place of the raw media: `multi_modal_embeddings` in the LLM API (see [Prompt Embeddings](prompt-embeds.md#precomputed-image-and-video-embeddings)) and `image_embeds` / `video_embeds` chat parts in [`trtllm-serve`](../../source/commands/trtllm-serve/trtllm-serve.rst).
 
 ### Input processing and encoder metrics
 

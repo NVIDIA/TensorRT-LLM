@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
-from typing import List
+from typing import TYPE_CHECKING, List
 
 import torch
 from strenum import StrEnum
@@ -24,7 +24,8 @@ from tensorrt_llm._utils import mpi_disabled
 
 
 class CpType(StrEnum):
-    # CP type for ulysses parallelism
+    # Ulysses splits token-wise work across CP ranks. During attention,
+    # each rank processes the full sequence for its share of the heads.
     ULYSSES = "ULYSSES"
     # CP type for ring attention
     RING = "RING"
@@ -38,6 +39,8 @@ class MappingBase:
     tp_rank: int
     pp_rank: int
     cp_rank: int
+    # Physical MPI rank owning logical rank zero in this mapping's world.
+    _mpi_rank_offset = 0
 
     def __init__(
             self,
@@ -59,7 +62,8 @@ class MappingBase:
             enable_lm_head_tp_in_adp=False,
             dwdp_size=0,
             dwdp_rank=0,
-            helix_repurposed_cp_size=1):
+            helix_repurposed_cp_size=1,
+            helix_adp_local_tp: bool = False):
         # Validate and store DWDP configuration
         if dwdp_size < 0 or dwdp_size == 1:
             raise ValueError(
@@ -92,7 +96,12 @@ class MappingBase:
                 cp_config["cp_type"] = CpType(cp_type_str)
             cp_type = cp_config.get("cp_type", CpType.ULYSSES)
 
-        moe_world_size = tp_size if cp_type == CpType.ULYSSES else tp_size * cp_size
+        self._cp_type = cp_type
+        if cp_size > 1 and cp_type == CpType.ULYSSES and enable_attention_dp:
+            raise ValueError(
+                "Ulysses context parallelism does not support attention DP. "
+                "Set enable_attention_dp=False.")
+        moe_world_size = tp_size * cp_size
 
         # DWDP override: when dwdp_size > 1, decouple the fused-MoE EP layout
         # from DWDP. Setting ``moe_ep_size = 1`` makes the fused MoE backend
@@ -169,7 +178,8 @@ class MappingBase:
         if not (dwdp_size
                 > 1) and self.moe_tp_cluster_ep_size != moe_world_size:
             raise ValueError(
-                "moe_tp_size * moe_ep_size * moe_cluster_size must equal to moe_world_size, "
+                "moe_tp_size * moe_ep_size * moe_cluster_size must equal to moe_world_size "
+                "(tp_size * cp_size), "
                 f"but got {self.moe_tp_cluster_ep_size} != {moe_world_size}")
 
         attn_tp_cp_size = attn_tp_size * attn_cp_size
@@ -179,7 +189,7 @@ class MappingBase:
                 f"but got {tp_size} * {cp_size} != {attn_tp_size} * {attn_cp_size}"
             )
 
-        if moe_ep_size != 1 and cp_size > 1 and cp_type != CpType.HELIX:
+        if moe_ep_size != 1 and cp_size > 1 and cp_type == CpType.RING:
             raise NotImplementedError(
                 f"CP {cp_type} doesn't support MoE tp/ep yet")
 
@@ -198,6 +208,7 @@ class MappingBase:
         self.attn_cp_size = attn_cp_size
         self.world_size = world_size
         self.enable_attention_dp = enable_attention_dp
+        self.helix_adp_local_tp = helix_adp_local_tp
         if enable_lm_head_tp_in_adp:
             assert enable_attention_dp, "enable_lm_head_tp_in_adp requires enable_attention_dp"
         self.enable_lm_head_tp_in_adp = enable_lm_head_tp_in_adp
@@ -217,6 +228,7 @@ class MappingBase:
 
         return (self.world_size == other.world_size and self.rank == other.rank
                 and self.gpus_per_node == other.gpus_per_node
+                and self._mpi_rank_offset == other._mpi_rank_offset
                 and self.cp_size == other.cp_size
                 and self.tp_size == other.tp_size
                 and self.moe_cluster_size == other.moe_cluster_size
@@ -233,6 +245,7 @@ class MappingBase:
     def __hash__(self):
         return hash((
             self.world_size,
+            self._mpi_rank_offset,
             self.rank,
             self.gpus_per_node,
             self.cp_size,
@@ -258,25 +271,38 @@ class MappingBase:
     def rank(self, rank: int):
         # TODO(qijun): skip check for enable_attention_dp temporarily, will support attention_dp_size
         if not self.enable_attention_dp:
-            if not isinstance(rank, int) or rank < 0 or rank >= self.world_size:
+            start = self._mpi_rank_offset
+            end = start + self.world_size
+            if not isinstance(rank, int) or not start <= rank < end:
                 raise ValueError(
-                    f"Rank should be an integer between 0 and {self.world_size-1}, but got {rank}."
+                    f"Rank should be an integer between {start} and {end-1}, but got {rank}."
                 )
         self._rank = rank
 
     @property
+    def moe_group_rank(self) -> int:
+        """This rank's index in its pipeline stage's MoE TP x cluster x EP group.
+
+        The TP rank, except under Ulysses CP, whose MoE group spans the TP x CP
+        ranks: there it is the TP-major, CP-minor flat rank.
+        """
+        if self.has_cp_ulysses():
+            return self.tp_rank * self.cp_size + self.cp_rank
+        return self.tp_rank
+
+    @property
     def moe_tp_rank(self):
-        return self.tp_rank // (self.moe_ep_size * self.moe_cluster_size)
+        return self.moe_group_rank // (self.moe_ep_size * self.moe_cluster_size)
 
     @property
     def moe_cluster_rank(self):
-        return self.tp_rank % self.moe_cluster_size
+        return self.moe_group_rank % self.moe_cluster_size
 
     @property
     def moe_ep_rank(self):
         if self._dwdp_size > 1:
             return self._dwdp_moe_ep_rank
-        return self.tp_rank % self.moe_ep_size
+        return self.moe_group_rank % self.moe_ep_size
 
     @property
     def dwdp_size(self) -> int:
@@ -335,13 +361,12 @@ class MappingBase:
         mapping.enable_lm_head_tp_in_adp = False
         return mapping
 
-    def has_cp_ulysses(self):
-        return self.cp_size > 1 and self.cp_config.get(
-            "cp_type") == CpType.ULYSSES
+    def has_cp_ulysses(self) -> bool:
+        # cp_type defaults to ULYSSES when cp_config does not name one.
+        return self.cp_size > 1 and self._cp_type == CpType.ULYSSES
 
-    def has_cp_helix(self):
-        return self.cp_size > 1 and self.cp_config.get(
-            "cp_type") == CpType.HELIX
+    def has_cp_helix(self) -> bool:
+        return self.cp_size > 1 and self._cp_type == CpType.HELIX
 
     def get_node_rank(self, rank: int):
         return rank // self.gpus_per_node
@@ -369,13 +394,13 @@ class MappingBase:
 
     def prev_pp_rank(self):
         p = self.rank - self.tp_size * self.cp_size
-        if p < 0:
+        if p < self._mpi_rank_offset:
             p = p + self.world_size
         return p
 
     def next_pp_rank(self):
         p = self.rank + self.tp_size * self.cp_size
-        if p >= self.world_size:
+        if p >= self._mpi_rank_offset + self.world_size:
             p = p - self.world_size
         return p
 
@@ -469,11 +494,19 @@ class MappingBase:
     def from_dict(cls, mapping: dict):
         return cls(**mapping)
 
-    def to_dict(self):
-        return {
+    def _world_args(self) -> dict:
+        args = {
             'world_size': self.world_size,
             'rank': self.rank,
             'gpus_per_node': self.gpus_per_node,
+        }
+        if self._mpi_rank_offset:
+            args['mpi_rank_offset'] = self._mpi_rank_offset
+        return args
+
+    def to_dict(self):
+        args = {
+            **self._world_args(),
             'cp_size': self.cp_size,
             'tp_size': self.tp_size,
             'pp_size': self.pp_size,
@@ -489,10 +522,18 @@ class MappingBase:
             'dwdp_rank': self._dwdp_rank,
             'helix_repurposed_cp_size': self._helix_repurposed_cp_size,
         }
+        if self.helix_adp_local_tp:
+            args['helix_adp_local_tp'] = True
+        return args
 
 
 class Mapping(MappingBase):
-    """
+    """Map process ranks to parallel groups.
+
+    With Helix and attention DP, set ``helix_adp_local_tp`` to shard recurrent
+    state across the local CP group. Cache transfer does not support this
+    layout when TP exceeds one.
+
     A node with 8 GPUs, tp_size = 4, cp_size = 1, pp_size = 2
 
     2 tp groups:
@@ -587,6 +628,8 @@ class Mapping(MappingBase):
     - [3, 7]
     """
 
+    moe_ep_group: list[int]
+
     def __new__(cls, *args, **kwargs):
         if mpi_disabled():
             return super().__new__(DeviceMeshTopology)
@@ -614,7 +657,8 @@ class Mapping(MappingBase):
             enable_lm_head_tp_in_adp=False,
             dwdp_size=0,
             dwdp_rank=0,
-            helix_repurposed_cp_size=1):
+            helix_repurposed_cp_size=1,
+            helix_adp_local_tp: bool = False):
         super().__init__(world_size=world_size,
                          rank=rank,
                          gpus_per_node=gpus_per_node,
@@ -632,16 +676,15 @@ class Mapping(MappingBase):
                          enable_lm_head_tp_in_adp=enable_lm_head_tp_in_adp,
                          dwdp_size=dwdp_size,
                          dwdp_rank=dwdp_rank,
-                         helix_repurposed_cp_size=helix_repurposed_cp_size)
+                         helix_repurposed_cp_size=helix_repurposed_cp_size,
+                         helix_adp_local_tp=helix_adp_local_tp)
 
     def repurpose_helix_cp_to_tp(self):
         # In helix parallelism, CP is relevant only for the attention layer. These ranks are repurposed to TP
         # for FFN layers.
         assert self.has_cp_helix()
         return Mapping(
-            world_size=self.world_size,
-            rank=self.rank,
-            gpus_per_node=self.gpus_per_node,
+            **self._world_args(),
             cp_size=1,
             cp_config={},
             tp_size=self.tp_size * self.cp_size,
@@ -680,12 +723,32 @@ class Mapping(MappingBase):
             raise NotImplementedError(
                 "Splitting the TP group with context parallel size > 1 "
                 "requires one rank per group.")
-        return Mapping(world_size=self.world_size,
-                       rank=self.rank,
-                       gpus_per_node=self.gpus_per_node,
+        return Mapping(**self._world_args(),
                        tp_size=tp_size,
                        pp_size=self.world_size // tp_size,
                        enable_attention_dp=enable_attention_dp)
+
+    if TYPE_CHECKING:
+        # Both concrete topologies provide these rank groups.
+        @property
+        def tp_group(self) -> list[int]:
+            ...
+
+        @property
+        def pp_group(self) -> list[int]:
+            ...
+
+        @property
+        def cp_group(self) -> list[int]:
+            ...
+
+        @property
+        def moe_tp_group(self) -> list[int]:
+            ...
+
+        @property
+        def moe_ep_group(self) -> list[int]:
+            ...
 
     # DeviceMesh specific methods
     @property
@@ -713,23 +776,28 @@ class Mapping(MappingBase):
 
 
 class MpiTopology(Mapping):
-    '''MPI-based mapping implementation'''
+    """MPI mapping. ``mpi_rank_offset`` is the MPI rank of logical rank zero."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, mpi_rank_offset: int = 0, **kwargs):
+        self._mpi_rank_offset = mpi_rank_offset
         super().__init__(*args, **kwargs)
         self._init_parallel_groups()
 
     @property
+    def _logical_rank(self) -> int:
+        return self.rank - self._mpi_rank_offset
+
+    @property
     def tp_rank(self) -> int:
-        return self.rank % (self.tp_size * self.cp_size) // self.cp_size
+        return self._logical_rank // self.cp_size % self.tp_size
 
     @property
     def pp_rank(self) -> int:
-        return self.rank // (self.tp_size * self.cp_size)
+        return self._logical_rank // (self.tp_size * self.cp_size)
 
     @property
     def cp_rank(self) -> int:
-        return self.rank % self.cp_size
+        return self._logical_rank % self.cp_size
 
     @property
     def tp_group(self) -> List[int]:
@@ -813,6 +881,13 @@ class MpiTopology(Mapping):
                         j * self.moe_cluster_size * self.moe_ep_size +
                         (k + 1) * self.moe_ep_size)
                     self.moe_ep_groups.append(list(ranks))
+
+        if self._mpi_rank_offset:
+            for groups in (self.pp_groups, self.cp_groups, self.tp_groups,
+                           self.moe_tp_groups, self.moe_cluster_groups,
+                           self.moe_ep_groups):
+                for i, group in enumerate(groups):
+                    groups[i] = [self._mpi_rank_offset + rank for rank in group]
 
 
 class DeviceMeshTopology(DeviceMeshTopologyImpl, Mapping):

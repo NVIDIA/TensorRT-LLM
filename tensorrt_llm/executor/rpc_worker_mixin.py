@@ -14,8 +14,9 @@
 # limitations under the License.
 
 import asyncio
+import os
 import time
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event
 from typing import AsyncGenerator, Optional
 
@@ -24,7 +25,7 @@ from ..llmapi.utils import logger_debug
 from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
-from .utils import ErrorResponse, RequestError
+from .utils import ErrorResponse, RequestError, RequestRejectedError
 
 
 class RpcWorkerMixin:
@@ -85,11 +86,27 @@ class RpcWorkerMixin:
 
         import zmq
 
+        from ..llmapi.engine_client.postproc_worker import PostprocWorker, postproc_worker_main
         from .ipc import IpcQueue
-        from .postproc_worker import PostprocWorker, postproc_worker_main
 
         num = self.postproc_config.num_postprocess_workers
         assert num > 0
+        if os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip():
+            from .shm_postproc_relay import is_shm_postproc_relay_enabled
+
+            try:
+                relay_enabled = is_shm_postproc_relay_enabled()
+            except ValueError as err:
+                logger.warning(
+                    f"Ignoring invalid TRTLLM_SHM_POSTPROC_RELAY on RPC/Ray worker ({err}); "
+                    "the SHM postproc relay is only supported on the MPI/IPC worker_main path."
+                )
+            else:
+                if relay_enabled:
+                    logger.warning(
+                        "TRTLLM_SHM_POSTPROC_RELAY is only supported on the MPI/IPC worker_main "
+                        "path and is ignored on RPC/Ray workers."
+                    )
         self._postproc_collector_stop.clear()
 
         self._postproc_input_queues = [
@@ -161,21 +178,29 @@ class RpcWorkerMixin:
             fut.add_done_callback(_make_on_postproc_worker_done(i))
             self._postproc_futures.append(fut)
 
+        collector = self._postproc_collector
+
         def _collect_postproc_outputs() -> None:
-            # IpcQueue.get() has no timeout, so poll the underlying socket
-            # (the same pattern as IpcQueue.drain) to keep the loop observing
-            # the stop events; a live PostprocWorker also forwards a None
-            # sentinel on shutdown, either wakes the loop.
-            self._postproc_collector.setup_lazily()
-            while not (self.shutdown_event.is_set() or self._postproc_collector_stop.is_set()):
-                if not self._postproc_collector.socket.poll(timeout=1000):
-                    continue
-                batch = self._postproc_collector.get()
-                if batch is None:
-                    break
-                # fetch_responses drains _response_queue batch-wise; Output
-                # batches ride the RPC stream exactly like final responses.
-                self._response_queue.put(batch)
+            # Bounded get() keeps the loop observing stop events even if invalid
+            # frames are dropped; a live PostprocWorker also forwards a None
+            # sentinel on shutdown.
+            try:
+                collector.setup_lazily()
+                while not (self.shutdown_event.is_set() or self._postproc_collector_stop.is_set()):
+                    try:
+                        batch = collector.get(timeout=1.0)
+                    except Empty:
+                        continue
+                    if batch is None:
+                        break
+                    # fetch_responses drains _response_queue batch-wise; Output
+                    # batches ride the RPC stream exactly like final responses.
+                    self._response_queue.put(batch)
+            finally:
+                try:
+                    collector.close()
+                except zmq.ZMQError as exc:
+                    logger.debug(f"Closing postproc collector queue failed ({exc})")
 
         self._postproc_collector_thread = threading.Thread(
             target=_collect_postproc_outputs, name="rpc_worker_postproc_collector", daemon=True
@@ -193,13 +218,17 @@ class RpcWorkerMixin:
         if self._postproc_pool is not None:
             self._postproc_pool.shutdown(wait=False)
             self._postproc_pool = None
-        if self._postproc_collector_thread is not None:
+        collector_thread = self._postproc_collector_thread
+        collector_alive = False
+        if collector_thread is not None:
             # The collector loop polls with a 1s timeout and re-checks this
             # event, so it self-terminates even if every child died without
             # forwarding the None sentinel.
             self._postproc_collector_stop.set()
-            self._postproc_collector_thread.join(timeout=5)
-            self._postproc_collector_thread = None
+            collector_thread.join(timeout=5)
+            collector_alive = collector_thread.is_alive()
+            if not collector_alive:
+                self._postproc_collector_thread = None
         if self._postproc_input_queues:
             for q in self._postproc_input_queues:
                 try:
@@ -208,11 +237,14 @@ class RpcWorkerMixin:
                     pass
             self._postproc_input_queues = None
         if self._postproc_collector is not None:
-            try:
-                self._postproc_collector.close()
-            except Exception:
-                pass
-            self._postproc_collector = None
+            if collector_thread is None:
+                try:
+                    self._postproc_collector.close()
+                except Exception:
+                    pass
+                self._postproc_collector = None
+            elif not collector_alive:
+                self._postproc_collector = None
 
     def start_rpc_server(self):
         if self.rank == 0:
@@ -233,9 +265,16 @@ class RpcWorkerMixin:
                     raise
                 # The proxy sends submit without waiting for a reply, so the
                 # rejection reaches the client on the response stream instead.
-                logger.error(f"Failed to submit request {request.id}: {e}")
+                if isinstance(e, RequestRejectedError):
+                    # A client error: its type tells the server so. A fresh
+                    # one, as e's traceback would keep the request alive.
+                    logger.debug(f"Failed to submit request {request.id}: {e}")
+                    error = RequestRejectedError(str(e))
+                else:
+                    logger.error(f"Failed to submit request {request.id}: {e}")
+                    error = str(e)
                 self._await_response_helper.temp_error_responses.put(
-                    ErrorResponse(request.id, str(e), request.id)
+                    ErrorResponse(request.id, error, request.id)
                 )
                 return None
             logger_debug(f"[worker] Submitted request {request.id}", color="green")

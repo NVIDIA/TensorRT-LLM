@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Disaggregated Serving
 
 - [Motivation](#motivation)
@@ -157,6 +160,9 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  nixl_progress_thread_delay_us: <int>
+  nixl_num_workers: <int>
+  enable_nixl_numa_affinity: <bool>
 ```
 
 `backend` selects the communication library used to transfer the KV cache. Set it to `NIXL`, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.
@@ -201,9 +207,25 @@ The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) r
 
 By default, only writes with at least 1024 descriptors averaging at most 16 KiB use the bounce buffer, so head-matched layouts (MLA, symmetric TP) stay on standard NIXL. To change this, set `agent_bounce_params`: lower `min_descriptor_count` (`0` means no minimum) or raise `max_average_descriptor_size` (for example `4MB`). Setting `max_average_descriptor_size: 0` stops this worker from sending through the bounce buffer; it still allocates the buffer and still receives bounced writes from peers. To turn the feature off entirely, set `kv_cache_bounce_size_mb: 0`.
 
-The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, or the two sides run releases with different bounce protocols, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+
+A worker scatters bounced data only into the GPU memory it registered for KV cache transfer. A bounce message that asks a worker to receive data must carry the worker's receive token. The token is a random value the worker publishes in its transfer-agent metadata, next to the NIXL metadata that already lets a peer write that memory. Every reply must carry the random token of the request it answers. The tokens need no configuration.
+
+Security notes:
+
+- Set `internal_request_auth_key` when untrusted parties can connect to the workers. The rank-0 worker of each instance serves its transfer-agent metadata, receive token included, to every peer that passes the rank-info exchange, which without the key is anyone who can connect to it.
+- Nothing is encrypted, so neither the key nor the tokens protect against a party that can observe the traffic.
+- A holder of a worker's receive token can claim a request id at that worker before another sender uses it, so that sender's request is dropped as a duplicate and fails. While the worker has not registered a sender's current metadata (generation workers usually never load it), the holder can also intercept or forge the replies addressed to that sender.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
+
+#### NIXL transfer agent tuning (Python transceiver)
+
+The following `cache_transceiver_config` fields configure the C++ NIXL bindings agent (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) used by the Python (v2) transceiver (`transceiver_runtime: PYTHON`). They are ignored with a warning when explicitly set on the deprecated C++ transceiver or pure-Python NIXL agent.
+
+- `nixl_progress_thread_delay_us` (default `null`, range `0..2147483647`): sets the event-wait timeout (in microseconds) for the disaggregated transceiver's NIXL progress thread. When `null` (default), it resolves to `2000` us on UCX and `0` us on LIBFABRIC. On UCX, a positive delay arms UCX worker event fds and waits in `poll()` for `ceil(delay_us / 1000)` ms — armed worker events wake immediately and active status checks progress UCX directly without waiting for the progress thread, eliminating idle CPU spin-polling. On LIBFABRIC, the progress thread sleeps for the full duration after each idle pass, so `null` keeps `0` us on LIBFABRIC/EFA and an explicit positive value logs a warning. Set to `0` for zero-timeout spin-polling; scoped per agent so remote-cache NIXL agents in the same process keep `0` us polling.
+- `nixl_num_workers` (default `null`, range `1..256`): sets the number of **shared** UCX workers for the C++ NIXL transfer agent (added on top of dedicated `TRTLLM_NIXL_NUM_THREADS` workers when `num_threads > 0` so shared workers are never clamped to 1). Ignored with a one-time warning on non-UCX backends such as LIBFABRIC. When `null`, it falls back to `TRTLLM_NIXL_NUM_WORKERS` (raw total UCX worker count) if set, otherwise the backend default (`1` shared worker). An explicit positive integer overrides `TRTLLM_NIXL_NUM_WORKERS`.
+- `enable_nixl_numa_affinity` (default `false`): opt-in NUMA pinning for `nixlAgent` and backend initialization to the host NUMA node local to the rank's GPU, intersected with the calling thread's existing CPU affinity mask (fail-closed if disjoint). Only takes effect when worker-level NUMA affinity is opted out (`TLLM_NUMA_AWARE_WORKER_AFFINITY=0`); when worker-level affinity is active (unset or `1`), the worker affinity policy already governs thread placement and setting this flag to `true` logs a one-time warning and has no effect.
 
 #### KV transfer lifecycle enforcement (PACT)
 
@@ -329,7 +351,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 
 The two roles split as follows:
 
-- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)). The API has no authentication: any client that reaches the coordinator's port can reserve and release servers, and through `/output_length` record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation's later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients' requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers.
+- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)) on `hostname:port - 1` (plus an owner-only Unix socket for a co-located fleet). Set `internal_request_auth_key` to require signed requests on both listeners (see [Example: external coordinator](#example-external-coordinator)); without it, the API has no authentication, so keep the coordinator port reachable only from fleet workers (any caller reaching `/select` or `/output_length` can reserve/release servers or skew output-length predictions). A fleet's public `/cluster_info` exposes only `is_ready`. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
 - **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
@@ -403,6 +425,9 @@ port: 8000
 backend: pytorch
 num_workers: 4
 disagg_coordinator_url: "http://coordinator-host:7999"
+# Optional: set the same shared secret on the coordinator, fleets, and workers
+# registering in the coordinator's HTTP cluster storage to require signed requests.
+internal_request_auth_key: "<shared secret>"
 context_servers:
   num_instances: 2
   urls:
@@ -418,8 +443,17 @@ generation_servers:
     type: kv_cache_aware
 ```
 
+**Authenticating coordinator requests (optional):**
+
+`internal_request_auth_key` is optional — omitting it leaves coordinator requests unauthenticated, as in earlier releases. When set to the same non-empty secret on the coordinator, its fleets, and any workers registering in the coordinator's HTTP cluster storage:
+
+- **How it works:** clients sign every coordinator request with HMAC-SHA256 (derived from `internal_request_auth_key`; the key itself is never sent). The coordinator rejects unsigned, mismatched, replayed, or stale (>60 s) requests on both UDS and TCP, so keep node clocks synchronized (e.g., NTP) and use a distinct key per deployment. Replay windows are kept in memory per coordinator process, so a request recorded within 60 s before a coordinator restart can be accepted once more after restart.
+- **Fail-fast startup:** a fleet worker, or a context/generation worker registering directly at the coordinator port, exits immediately at startup if the coordinator rejects its key or does not enforce the key while the client has one.
+- **Scope and network boundary:** signing authenticates requests but does not encrypt traffic. On a fleet's public port, relayed HTTP cluster storage routes are public (the fleet does not verify incoming worker signatures and re-signs forwarded requests with its own key, so direct-port fail-fast mismatch checks apply only when registering at the coordinator port). Restrict the coordinator port to fleet nodes on untrusted networks, and use etcd with TLS and `record_auth_key` on shared nodes.
+- **Upgrades and health probes:** upgrade the coordinator, fleets, and registering workers together when enabling the key, and point health probes at the fleet's public `/health` (which requires no signature). When `internal_request_auth_key` is set, a fleet's public `/cluster_info` returns only `{"is_ready": ...}` (omitting internal worker topology such as `server_lists`); when unset, `/cluster_info` preserves its full response.
+
 ```{note}
-A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
+A fleet worker fails fast if its coordinator is unreachable: on startup it probes `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request. Authentication mismatches exit immediately without waiting for the timeout.
 ```
 
 ### DeepSeek-V4.1 DSpark context KV
@@ -458,8 +492,8 @@ With `bounded_replay_on_generation: false` (the default), a generation-only
 DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects
 the mismatched layout at handoff. To migrate, enable the same DSpark configuration
 on both roles or disable it on both, and run the same TensorRT-LLM release on every
-worker. Restart generation workers after updating the context workers because
-generation caches the failed handshake per context endpoint.
+worker. After correcting the context configuration, a new request revalidates
+the native handshake once the generation worker's cached rejection expires.
 
 ### DeepSeek-V4.1 context decoder weights
 
@@ -498,6 +532,45 @@ safely replay or cancel the paired transfer. Context-first context requests and
 requests that bypass the handoff retain the configured retry policy. With
 remote-tail replay disabled, ordinary disaggregated requests retain their
 configured retry policy, including the transient TCP retry budget.
+
+### Video fast seek
+
+`trtllm-serve` decodes a video in order unless the server sets
+`--media_io_kwargs '{"video": {"enable_fast_seek": true}}'`. For some streams a
+seek returns other pixels than an in-order decode, so a server keys the KV
+cache and the encoder outputs it computes from frames decoded through fast seek
+apart from those of an in-order decode.
+
+Enable fast seek only for trusted inputs: a crafted file can make each seek
+decode most of the file again.
+
+With `schedule_style: generation_first`, the generation server decodes the
+video itself and stores the KV it receives from the context server under its
+own key. The context and generation servers of such a deployment must decode
+videos alike:
+
+- the same `enable_fast_seek`,
+- the same `OPENCV_FFMPEG_CAPTURE_OPTIONS` (a server where it is not empty
+  never seeks),
+- one OpenCV build (a seek needs the FFmpeg backend and `CAP_PROP_PTS`).
+
+Otherwise a repeated request for a video can reuse KV that a context server
+computed from other frames. To change the setting, restart the context servers
+first and the generation servers last: a generation server that ran while the
+two roles differed can keep that KV until it restarts. Until then, a request
+for a video can be answered from either decode.
+
+Matching settings do not cover an error on one server. A server that cannot
+read a video's index, or whose seek fails, decodes that video in order while
+the other server can still seek, and a repeated request for that video can
+then reuse KV from the other decode. The handoff does not compare how the two
+servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
+deployment that cannot accept this.
+
+Servers started with `--grpc` and the servers that
+`trtllm-serve disaggregated_mpi_worker` launches do not apply
+`--media_io_kwargs` and always decode in order. Keep `enable_fast_seek` off on
+every server of a deployment that includes them.
 
 ### Generation slot preemption (prototype)
 
@@ -594,11 +667,23 @@ Two prototype options of a generation server's configuration:
   rejected together with KV cache block reuse, KV cache events, a KV cache
   connector, routed-expert capture, context parallelism, the SA, NGram or AUTO
   drafters, KV cache manager V1, or a cache transceiver runtime other than
-  `PYTHON`.
+  `PYTHON`. For Helix context parallelism, see
+  `TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS` in [Environment Variables](#environment-variables).
 
 ## Environment Variables
 
 TRT-LLM uses some environment variables to control the behavior of disaggregated service.
+
+* `TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS` defaults to `0` (off). Set it to `1` to skip unused
+  prompt IDs when a disaggregated Helix generation worker broadcasts requests across ranks.
+  The frontend still sends the full prompt to rank zero.
+  The worker requires KV cache manager V2, the Python transceiver, disabled block reuse, and no KV cache connector.
+  The target and any separate drafter or draft model must opt in through `RuntimeHooks.supports_disagg_gen_skip_prompt_tokens`.
+  The worker keeps the full prompt when a feature needs the IDs, such as watermarking or repetition penalties.
+
+* `TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES` sets the minimum prompt size for this optimization.
+  Each prompt ID occupies four bytes. The default is `4096` bytes (1,024 IDs).
+  Set it to `0` to include all eligible nonempty prompts.
 
 * `TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT`: Set to `1` to request [PACT protection](#kv-transfer-lifecycle-enforcement-pact) for a supported Python/NIXL profile. Unset or `0` leaves context-first protection off; the existing FP4 bridge opt-in remains supported as described above. This setting is fixed at executor startup and does not release outstanding ownership claims.
 
@@ -621,6 +706,13 @@ TRT-LLM uses some environment variables to control the behavior of disaggregated
 * `TRTLLM_NIXL_KVCACHE_BACKEND`: Selects the transport NIXL itself uses. Valid values are `UCX` (default) and `LIBFABRIC`; an unsupported value logs a warning and falls back to `UCX`. `LIBFABRIC` additionally requires a NIXL build carrying the libfabric plugin — see the [disaggregated serving examples](source:examples/disaggregated/README.md).
 
 * `TRTLLM_GPU_KEEPALIVE`: If set to `1`, a generation worker that is waiting at the benchmark fill gate (`TLLM_BENCHMARK_REQ_QUEUES_SIZE`) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is `0`.
+
+* `TRTLLM_SHM_POSTPROC_RELAY`: Opt-in Rank-0 shared-memory relay subprocess for local postprocess workers in the MPI/IPC `worker_main` path (`1 <= num_postprocess_workers <= 64`, Linux only). Accepts `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no` (raises `ValueError` for unrecognized values on the MPI/IPC `worker_main` path); defaults to `0` (off), keeping `FusedIpcQueue` unchanged with no extra subprocess or `/dev/shm` usage. Ignored with a warning (including unrecognized values) on RPC/Ray workers, and inactive with a warning when `TLLM_ENGINE_PROTO_MODE` is not `off` (frontend postprocessing).
+  * **Container `/dev/shm` sizing**: The ring plus a 4 KiB header is preallocated in `/dev/shm` via `posix_fallocate`. The relay child unlinks the name immediately after attaching (with Rank 0 also unlinking after the startup handshake as a fallback), leaving only a brief startup window before child attach where killing the entire job can leave a named segment behind on persistent `/dev/shm`. Because the default 64 MiB ring plus header exceeds Docker's and Kubernetes' default 64 MiB `/dev/shm`, run with `--ipc=host` or `--shm-size` with headroom (for example `--shm-size=128m`); otherwise initialization logs a warning and falls back to `FusedIpcQueue`.
+  * **Frame size and timeout limits**: Only with the relay enabled, a single serialized response larger than `capacity - 56` bytes fails that request with an `ErrorResponse` (increase `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB` if large logprobs or payloads hit this limit). Ring pushes use a fixed 5 s timeout (not configurable); a push timeout is fatal, failing all in-flight requests and recording a sticky fatal error on the executor (the worker exits when the next request arrives, and health remains green until then).
+  * **Fault isolation scope**: Each postprocess worker runs in its own single-worker pool so a crashed or exited worker, or a transport-level send stall/disconnect after the worker's first accepted delivery, isolates only that lane and routes new requests to the remaining healthy lanes (if all lanes fault, the executor stops). A `PostprocWorker` that remains alive with a blocked Python loop is not detected because its receive socket uses an unbounded libzmq receive queue (`HWM=0`, matching `FusedIpcQueue`), and final responses already handed to a worker beyond the 256-entry per-lane recovery window before a crash may receive no `ErrorResponse` (also matching `FusedIpcQueue`).
+
+* `TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB`: Size in MiB of the POSIX `/dev/shm` ring when `TRTLLM_SHM_POSTPROC_RELAY=1` is enabled. Defaults to `64` (valid integer range `1`–`2048`).
 
 There are some other useful environment variables that may help when encountering failures or performance issues.
 
@@ -823,14 +915,46 @@ the MPI executor containment path; other launchers retain their existing path.
 It requires bindings that
 expose `TransferStatus.release`; older bindings log
 `NIXL agent recovery requires rebuilt request-release bindings` and retain the
-legacy path. Released terminal peer errors remain request scoped; an unretirable
-native handle fences the local agent and starts recovery. If replaying a peer's
-metadata fails, healthy peers remain available. The sender retains the failed
-descriptor and retries it on a later request, at most once per second per peer,
-without requiring the receiver to send a new registration message. After three
-consecutive failures for one peer, the sender rebuilds its local agent and replays
-every retained descriptor, because a failed load can leave state that blocks
-later loads of the same peer on that agent.
+legacy path. Released terminal peer errors other than `NIXL_ERR_REMOTE_DISCONNECT` remain request
+scoped; an unretirable native handle fences the local agent and starts recovery.
+When a released transfer fails with `NIXL_ERR_REMOTE_DISCONNECT`, the sender keeps
+recovery peer-local: once active transfers to that peer drain, it defers the peer to
+invalidate and reload its retained descriptor with capped exponential backoff
+(`1 s` to `60 s`) and single-flight probing (at most one probe write in flight per
+disconnected rank and per generation instance). With more than one sender thread
+(`TRTLLM_KV_TRANSFER_NUM_THREADS` > 1), while a disconnected generation rank's probe
+write is in flight, writes to that rank, or to another disconnected rank of the same
+generation instance, that run on another sender thread fail at once with
+`is probing after disconnect`; healthy sibling ranks continue unaffected. With one
+sender thread, nothing is refused for probing, because writes run one at a time.
+
+From a generation instance's second disconnect or post-disconnect reload failure
+onward, the sender also holds further probes for disconnected ranks of that instance
+for `9 × wait_s` (uncapped; up to `9 × kv_transfer_timeout_ms` after a probe that
+times out, e.g. 9 minutes at the 60 s default). Disconnect counts, deferrals, and
+active instance holds are preserved across local-agent rebuilds—the rebuild skips
+replaying disconnected ranks until their backoff and hold pass—and clear once a probe
+write succeeds or when every disconnected rank of the instance registers a new
+descriptor. While a generation rank is unreachable over RDMA, each probe is a real KV
+or AUX write that blocks one of the context rank's sender threads
+(`TRTLLM_KV_TRANSFER_NUM_THREADS`, default 1) until it fails. With several such
+generation instances, probes take about a tenth of a sender thread per instance once
+their holds apply, and more right after the outage starts. Sends queued behind them,
+including sends to healthy generation instances, fail once they pass
+`kv_transfer_timeout_ms`. A probe that outlasts `kv_transfer_timeout_ms` also fences
+and rebuilds the local agent, which fails the context rank's in-flight sends.
+
+If replaying or loading a peer's metadata fails, healthy peers remain available. The
+sender retains the failed descriptor and retries it on a later request (at most once
+per second per peer outside disconnect backoff), without requiring the receiver to
+send a new registration message. After three counted load failures for one peer, the
+sender rebuilds its local agent and replays every eligible retained descriptor,
+because a failed load can leave state that blocks later loads of the same peer on
+that agent. For a disconnected rank, a failed reload counts toward that three-failure
+threshold only if the rank has sent a message (`REGISTER_RANK_INFO` or `REQUEST_DATA`)
+since its disconnect or its previous failed reload; unheard reload failures stay
+peer-local under disconnect backoff without resetting the count, so the counted
+failures need not be consecutive.
 
 The fence closes new send and receive admission. Pending GEN admissions remain
 queued and return speculative allocations while the agent recovers. New CTX

@@ -4,7 +4,6 @@
 
 import asyncio
 import json
-import os
 import re
 import time
 import uuid
@@ -18,7 +17,6 @@ from typing import (Any, Callable, List, Literal, Optional, OrderedDict, Tuple,
 
 import anyio
 from fastapi.responses import StreamingResponse
-from jinja2.exceptions import TemplateError
 from openai.types.responses import (ResponseCompletedEvent,
                                     ResponseContentPartAddedEvent,
                                     ResponseContentPartDoneEvent,
@@ -52,7 +50,6 @@ from openai_harmony import (Author, Conversation, DeveloperContent,
                             StreamState, SystemContent, TextContent,
                             ToolDescription, load_harmony_encoding)
 from transformers import AutoProcessor, PretrainedConfig
-from transformers.utils.chat_template_utils import render_jinja_template
 
 from tensorrt_llm._utils import \
     get_steady_clock_now_in_seconds  # noqa: F401  (re-export)
@@ -62,48 +59,43 @@ from tensorrt_llm.inputs import PromptInputs, prompt_inputs
 from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-from tensorrt_llm.inputs.utils import (rendered_hf_chat_template_source,
-                                       resolve_hf_chat_template)
+from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
 from tensorrt_llm.llmapi.llm import RequestOutput
-from tensorrt_llm.llmapi.reasoning_parser import (BaseReasoningParser,
-                                                  ReasoningParserFactory,
-                                                  ReasoningParserResult)
+from tensorrt_llm.llmapi.reasoning import (BaseReasoningParser,
+                                           ReasoningParserFactory,
+                                           ReasoningParserResult)
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase, TransformersTokenizer
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
-from tensorrt_llm.serve.openai_protocol import (ChatCompletionMessageParam,
-                                                ChatCompletionToolsParam,
-                                                FunctionDefinition,
-                                                InputTokensDetails,
-                                                NamespacedFunctionToolParam,
-                                                OpenAIBaseModel,
-                                                OutputTokensDetails,
-                                                ReasoningAssistantMessage,
-                                                ResponseInputOutputItem,
-                                                ResponsesRequest,
-                                                ResponsesResponse,
-                                                ResponseUsage,
-                                                StreamingResponsesResponse,
-                                                UCompletionRequest,
-                                                UCompletionResponse,
-                                                to_disaggregated_params)
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
+    InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
+    OutputTokensDetails, ReasoningAssistantMessage, ResponseInputOutputItem,
+    ResponsesRequest, ResponsesResponse, ResponseUsage,
+    StreamingResponsesResponse, UCompletionRequest, UCompletionResponse,
+    _response_format_text_config_to_guided_decoding_params,
+    to_disaggregated_params)
+from tensorrt_llm.serve.parsers.tool.base_tool_parser import (
+    BaseToolParser, warn_if_tool_call_unparsed)
+from tensorrt_llm.serve.parsers.tool.core_types import ToolCallItem
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.render import (RenderResources,
+                                       prefer_native_ids_for_chat,
                                        render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
-from tensorrt_llm.serve.serving_extensions import normalize_reasoning_effort
-from tensorrt_llm.serve.tool_parser.base_tool_parser import (
-    BaseToolParser, warn_if_tool_call_unparsed)
-from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
+from tensorrt_llm.serve.serving_extensions import (
+    get_serving_extension, normalize_reasoning_effort,
+    resolve_structured_output_format, validate_tools_for)
 from tensorrt_llm.serve.web_search import load_web_search_config
-from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
-from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
@@ -116,12 +108,6 @@ REASONING_EFFORT = {
     "medium": ReasoningEffort.MEDIUM,
     "low": ReasoningEffort.LOW,
 }
-
-# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
-# prompt handed to the model. Off by default: it prints whole
-# conversations, so it is a debugging aid rather than something to leave
-# enabled on a shared server.
-ENABLE_RESPONSES_DEBUG_MSG = os.environ.get("TRTLLM_RESPONSES_DEBUG") == "1"
 
 # The parameter a freeform custom tool is described with; see
 # _get_chat_completion_function_tools and _tool_call_output_item.
@@ -144,8 +130,12 @@ class StreamedItem:
     text: str = ""
 
 
+# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
+# prompt handed to the model. Off by default: it prints whole
+# conversations, so it is a debugging aid rather than something to leave
+# enabled on a shared server.
 def _responses_debug_log(msg):
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         logger.info(msg)
 
 
@@ -262,10 +252,11 @@ class ConversationHistoryStore:
         self.conversations: OrderedDict[str, Union[
             list[Message], list[ChatCompletionMessageParam]]] = OrderedDict()
 
-        # Map from response id to conversation id. 1 to 1 mapping.
+        # Map from response id to conversation id. 1 to 1 mapping: every
+        # response owns its conversation, and no two responses share one.
         self.response_to_conversation: dict[str, str] = {}
 
-        # Map from conversation id to response id, which is the latest response in the conversation.
+        # Map from conversation id to the response that owns it.
         self.conversation_to_response: dict[str, str] = {}
 
     async def load_response(self, resp_id: str) -> ResponsesResponse | None:
@@ -286,8 +277,9 @@ class ConversationHistoryStore:
                              prev_resp_id: Optional[str] = None) -> None:
         """Store a response and its model-output messages.
 
-        If the previous response ID is provided, the messages are appended to
-        that conversation. Otherwise, a new conversation is created.
+        Every response owns its conversation. If the response has a
+        conversation, the messages extend it. Otherwise the store starts one
+        from a copy of the previous response's history, if given.
 
         Args:
             resp: ResponsesResponse
@@ -300,32 +292,28 @@ class ConversationHistoryStore:
         resp_id = resp.id
         _responses_debug_log(
             f"ConversationHistoryStore storing resp: {resp_id}")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             _responses_debug_log(f" -> resp_msgs:")
             for msg in resp_msgs:
                 _responses_debug_log(f" -> {msg}")
-
-        async with self.responses_lock:
-            self.responses[resp_id] = resp
-            if len(self.responses) > self.response_capacity:
-                self._pop_response()
 
         async with self.conversations_lock:
             conversation_id: str
             if resp_id in self.response_to_conversation:
                 conversation_id = self.response_to_conversation[resp_id]
                 self.conversations[conversation_id].extend(resp_msgs)
-            elif prev_resp_id is not None:
-                if prev_resp_id not in self.response_to_conversation:
-                    logger.warning(
-                        f"Previous response id {prev_resp_id} not found in conversation store"
-                    )
-
-                conversation_id = self.response_to_conversation[prev_resp_id]
-                self.conversations[conversation_id].extend(resp_msgs)
             else:
+                history = []
+                if prev_resp_id is not None:
+                    if prev_resp_id in self.response_to_conversation:
+                        history = list(self.conversations[
+                            self.response_to_conversation[prev_resp_id]])
+                    else:
+                        logger.warning(
+                            f"Previous response id {prev_resp_id} not found in conversation store"
+                        )
                 conversation_id = _random_uuid()
-                self.conversations[conversation_id] = resp_msgs
+                self.conversations[conversation_id] = history + list(resp_msgs)
 
             _responses_debug_log(
                 f" * storing at conversation id: {conversation_id}")
@@ -334,6 +322,13 @@ class ConversationHistoryStore:
             self.conversation_to_response[conversation_id] = resp_id
             self._trim_conversation(conversation_id)
             self._update_visited_conversation(conversation_id)
+
+        # After the copy above: this may evict the previous response.
+        async with self.responses_lock:
+            self.responses[resp_id] = resp
+            self.responses.move_to_end(resp_id)
+            if len(self.responses) > self.response_capacity:
+                self._pop_response()
 
     async def pop_response(self, resp_id: Optional[str] = None) -> bool:
         async with self.responses_lock:
@@ -351,27 +346,27 @@ class ConversationHistoryStore:
         Args:
             resp_id: str
             msgs: Union[list[Message], list[ChatCompletionMessageParam]]: The messages to store.
-            prev_resp_id: Optional[str]: The previous response id. If not provided, a new conversation will be created.
+            prev_resp_id: Optional[str]: The previous response id. Unused for placement: `msgs` is the whole history, and every response owns its conversation.
 
         Returns:
             None
         """
         _responses_debug_log(f"ConversationHistoryStore storing msg:")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             for msg in msgs:
                 _responses_debug_log(f" -> {msg}")
 
         async with self.conversations_lock:
-            conversation_id: str
-            if prev_resp_id is not None and prev_resp_id in self.response_to_conversation:
-                conversation_id = self.response_to_conversation[prev_resp_id]
-            else:
+            # A reused response id keeps its conversation id. The new history
+            # replaces the old one.
+            conversation_id = self.response_to_conversation.get(resp_id)
+            if conversation_id not in self.conversations:
                 conversation_id = _random_uuid()
 
             _responses_debug_log(
                 f" * storing at conversation: {conversation_id}")
-            # A copy: trimming the stored conversation must not shorten the
-            # caller's list, which is rendered next.
+            # A copy, so trimming the stored conversation never shortens the
+            # caller's list.
             self.conversations[conversation_id] = list(msgs)
 
             self.response_to_conversation[resp_id] = conversation_id
@@ -499,8 +494,12 @@ class ConversationHistoryStore:
         else:
             resp_id, _ = self.responses.popitem(last=False)
 
-        if resp_id in self.response_to_conversation:
-            self.response_to_conversation.pop(resp_id)
+        # The response owns its conversation, so the history goes with it
+        # and a later turn stored under the same id does not leave it behind.
+        conversation_id = self.response_to_conversation.pop(resp_id, None)
+        if conversation_id is not None:
+            self.conversations.pop(conversation_id, None)
+            self.conversation_to_response.pop(conversation_id, None)
 
         return True
 
@@ -609,7 +608,7 @@ def _construct_harmony_messages(
 
 def _render_for_completion(messages: list[Message]) -> list[int]:
     conversation = Conversation.from_messages(messages)
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log("Rendering conversation:")
         _responses_debug_log(conversation.to_json())
     token_ids = _get_encoding().render_conversation_for_completion(
@@ -908,73 +907,6 @@ def _tool_output_content(output):
     if isinstance(output, str):
         return output
     return str(output)
-
-
-def _render_developer_as_system(
-    messages: list[ChatCompletionMessageParam],
-    tokenizer: Optional[TokenizerBase],
-    processor: Optional[AutoProcessor],
-    tools: Optional[list[dict[str, Any]]],
-    chat_template: Optional[str] = None,
-) -> list[ChatCompletionMessageParam]:
-    """Render ``developer`` messages as ``system`` where the template lacks them.
-
-    A chat template that does not render a ``developer`` message (it has no
-    branch for the role, or rejects it) loses that message unless it is sent
-    as ``system``. The DeepSeek tokenizers render ``developer`` themselves.
-    """
-    if not any(message.get("role") == "developer" for message in messages):
-        return messages
-    if isinstance(tokenizer, (DeepseekV32Tokenizer, DeepseekV4Tokenizer)):
-        return messages
-    template = resolve_hf_chat_template(getattr(tokenizer, "tokenizer",
-                                                tokenizer),
-                                        processor,
-                                        chat_template=chat_template,
-                                        tools=tools)
-    if not isinstance(template, str) or _template_renders(
-            template, "developer"):
-        return messages
-    if not _template_renders(template, "system"):
-        # The probe cannot tell what the template does; leave the roles alone.
-        return messages
-    return [{
-        **message, "role": "system"
-    } if message.get("role") == "developer" else message
-            for message in messages]
-
-
-_ROLE_PROBE = "trtllm-chat-template-role-probe"
-_TEMPLATE_RENDERS_ROLE: dict[tuple[str, str], bool] = {}
-
-
-def _template_renders(template: str, role: str) -> bool:
-    """Whether ``template`` renders the content of a message with ``role``.
-
-    Decided by rendering one such message rather than by searching the source
-    for the role's name: a template may name a role only to reject it. A
-    template that raises renders nothing. Cached per template and role.
-    """
-    key = (template, role)
-    renders = _TEMPLATE_RENDERS_ROLE.get(key)
-    if renders is None:
-        conversation = [{
-            "role": role,
-            "content": _ROLE_PROBE
-        }, {
-            "role": "user",
-            "content": "hi"
-        }]
-        try:
-            rendered, _ = render_jinja_template(conversations=[conversation],
-                                                chat_template=template,
-                                                add_generation_prompt=True)
-            renders = _ROLE_PROBE in rendered[0]
-        except (TemplateError, TypeError, KeyError, IndexError, ValueError,
-                AttributeError):
-            renders = False
-        _TEMPLATE_RENDERS_ROLE[key] = renders
-    return renders
 
 
 def _response_output_item_to_chat_completion_message(
@@ -1569,7 +1501,7 @@ def _tools_for_chat_template(
     return _native_tools_for_chat_template(tools)
 
 
-async def _create_input_tokens(
+async def _render_input_tokens(
     request: ResponsesRequest,
     prev_response: Optional[ResponsesResponse],
     prev_msgs: list[ChatCompletionMessageParam],
@@ -1580,26 +1512,17 @@ async def _create_input_tokens(
     processor: AutoProcessor,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
-) -> PromptInputs:
-    """Create the model input for a Responses request.
-
-    Text-only input is rendered straight to token ids. Input that carries
-    media is rendered to a text prompt and returned together with its
-    multimodal data, the form the chat completions route submits: the model's
-    input processor expands each media placeholder into the tokens the media
-    occupies, which pre-tokenized input would skip.
-
-    Returns:
-        PromptInputs: The token ids, or a prompt dict with the multimodal data.
-    """
+    input_processor: Optional[Any] = None,
+    media_processor: Any = None,
+) -> tuple[PromptInputs, Optional[str]]:
+    """Render the model input and template text for a Responses request."""
     messages = await _create_input_messages(
         request=request,
         prev_msgs=prev_msgs,
     )
 
     if enable_store and request.store:
-        await conversation_store.store_messages(request.request_id, messages,
-                                                request.previous_response_id)
+        request._messages_to_store = messages
 
     model_type = resolve_top_level_model_type(model_config)
     # Same pipeline as the chat route: the server template and the model
@@ -1614,10 +1537,11 @@ async def _create_input_tokens(
         render_resources.extension.serialize_tool(tool)
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
-    messages = _render_developer_as_system(messages, tokenizer, processor,
-                                           flat_tool_dicts, chat_template)
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
-        messages, model_config, multimodal_server_config)
+        messages,
+        model_config,
+        multimodal_server_config,
+        processor=media_processor)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
     # the native-vs-flattened choice and the reasoning-kwargs injection.
@@ -1659,6 +1583,11 @@ async def _create_input_tokens(
         model_type=model_type,
     )
 
+    prefer_native = prefer_native_ids_for_chat(
+        conversation,
+        input_processor,
+        disaggregated_params=getattr(request, "disaggregated_params", None),
+    )
     rendered, (mm_data, mm_embeddings) = await render_conversation_with_media(
         render_resources,
         mm_coroutines,
@@ -1670,11 +1599,13 @@ async def _create_input_tokens(
         injected_chat_template_kwargs=reasoning_injected_chat_template_keys(
             request),
         # Media is rendered to text for the model's input processor to expand,
-        # unless the renderer tokenizes it itself.
+        # unless the renderer tokenizes it itself or the processor expands IDs.
         tokenize=not has_media,
+        prefer_native_ids=has_media and prefer_native,
     )
+    template_text = getattr(rendered, "template_text", None)
     if not has_media:
-        return rendered.token_ids
+        return rendered.token_ids, template_text
 
     if mm_data and mm_embeddings:
         raise ValueError(
@@ -1688,6 +1619,11 @@ async def _create_input_tokens(
             inputs["mm_item_order"] = mm_item_order
     if mm_embeddings:
         inputs["multi_modal_embeddings"] = mm_embeddings
+    return inputs, template_text
+
+
+async def _create_input_tokens(*args, **kwargs) -> PromptInputs:
+    inputs, _ = await _render_input_tokens(*args, **kwargs)
     return inputs
 
 
@@ -1703,13 +1639,17 @@ async def _create_input_tokens_harmony(
                                            prev_msgs=prev_msgs)
 
     if enable_store and request.store:
-        # Remove reasoning messages to save token usage during multi-turn conversation
-        msgs_to_store = [msg for msg in messages if msg.channel != "analysis"]
-        await conversation_store.store_messages(request.request_id,
-                                                msgs_to_store,
-                                                request.previous_response_id)
+        request._messages_to_store = _harmony_messages_to_store(messages)
 
     return _render_for_completion(messages)
+
+
+def _harmony_messages_to_store(messages: list[Message]) -> list[Message]:
+    """Return the messages a stored Harmony turn keeps.
+
+    Reasoning messages are dropped to save tokens in later turns.
+    """
+    return [msg for msg in messages if msg.channel != "analysis"]
 
 
 async def request_preprocess(
@@ -1724,20 +1664,33 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, SamplingParams]:
-
+    """Prepare prompt inputs and sampling parameters for a Responses request."""
+    model_type = (None if use_harmony else
+                  resolve_top_level_model_type(model_config))
+    validate_tools_for(reasoning_parser, request.tools)
+    structured_output_format = resolve_structured_output_format(
+        use_harmony=use_harmony,
+        extension=get_serving_extension(
+            "gpt_oss" if use_harmony else model_type),
+        reasoning_parser=reasoning_parser)
     sampling_params = request.to_sampling_params(
         default_sampling_params={
             "stop_token_ids":
             get_harmony_adapter().get_stop_tokens() if use_harmony else []
         },
-        reasoning_parser=reasoning_parser,
+        structured_output_format=structured_output_format,
+        chat_template_kwargs=(None if use_harmony else
+                              reasoning_chat_template_kwargs(
+                                  request, model_type=model_type)),
     )
 
     prev_response_id = request.previous_response_id
 
     # TODO: better way to enable metrics
-    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+    if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
         sampling_params.return_perf_metrics = True
 
     prev_msgs = []
@@ -1752,8 +1705,20 @@ async def request_preprocess(
     # A generation worker in disaggregated serving gets the context worker's
     # tokens: rendering again could produce a prompt that was never prefilled.
     pretokenized = request.relayed_prompt_token_ids()
+    rendered_prompt: Optional[str] = None
     if pretokenized is not None:
         input_tokens = pretokenized
+        if enable_store and request.store:
+            # The history is built as a rendered turn builds it; only the
+            # prompt tokens come from the context worker.
+            if use_harmony:
+                request._messages_to_store = _harmony_messages_to_store(
+                    _construct_harmony_messages(request,
+                                                prev_response,
+                                                prev_msgs=prev_msgs))
+            else:
+                request._messages_to_store = chat_messages_from_responses_input(
+                    request, prev_msgs)
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(
             request=request,
@@ -1764,7 +1729,7 @@ async def request_preprocess(
         )
 
     else:
-        input_tokens = await _create_input_tokens(
+        input_tokens, rendered_prompt = await _render_input_tokens(
             request=request,
             prev_response=prev_response,
             prev_msgs=prev_msgs,
@@ -1773,14 +1738,38 @@ async def request_preprocess(
             tokenizer=tokenizer,
             model_config=model_config,
             processor=processor,
+            media_processor=media_processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
+            input_processor=input_processor,
         )
 
-    if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
-        # A multimodal prompt is submitted as text; token ids are decoded.
-        prompt_text = (input_tokens.get("prompt") if isinstance(
-            input_tokens, dict) else _decode_tokens(input_tokens, tokenizer))
+    if (not use_harmony and reasoning_parser
+            and ReasoningParserFactory.resolves_thinking_from_prompt(
+                reasoning_parser)):
+        thinking = (ReasoningParserFactory.resolve_prefilled_thinking(
+            reasoning_parser, rendered_prompt) if rendered_prompt else None)
+        if thinking is None and request.disaggregated_params is not None:
+            thinking = request.disaggregated_params.resolved_thinking
+        if thinking is not None:
+            request._resolved_thinking = thinking
+            if request.text is not None and request.text.format is not None:
+                sampling_params.guided_decoding = (
+                    _response_format_text_config_to_guided_decoding_params(
+                        request.text.format,
+                        structured_output_format=structured_output_format,
+                        chat_template_kwargs=reasoning_chat_template_kwargs(
+                            request, model_type=model_type),
+                    ))
+
+    if envs.TRTLLM_RESPONSES_DEBUG:  # decoding is not free; skip it otherwise
+        if isinstance(input_tokens, dict):
+            prompt_text = (input_tokens.get("prompt")
+                           if "prompt" in input_tokens else _decode_tokens(
+                               input_tokens.get("prompt_token_ids", []),
+                               tokenizer))
+        else:
+            prompt_text = _decode_tokens(input_tokens, tokenizer)
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")
@@ -1826,28 +1815,32 @@ def reasoning_chat_template_kwargs(request,
     kwargs = dict(raw) if isinstance(raw, Mapping) else {}
     client_keys = frozenset(kwargs)
     reasoning = getattr(request, "reasoning", None)
-    if reasoning is None:
-        return kwargs
-    effort = getattr(reasoning, "effort", None)
-    if isinstance(effort, str) and effort:
-        # Serve-derived, so it goes through the model's normalizer (identity
-        # unless the model registers one). None means "leave the template
-        # default"; a model whose template cannot turn reasoning off maps
-        # `none` to one of its levels instead.
-        effort = normalize_reasoning_effort(effort, model_type)
-    if effort == "none":
-        kwargs.setdefault("thinking", False)
-        return kwargs
-    if isinstance(effort, str) and effort:
-        # A kwarg the client wrote stays verbatim.
-        kwargs.setdefault("reasoning_effort", effort)
-    # A `reasoning` object asks a reasoning model to reason; without an
-    # effort it reasons at the model's default effort.
-    kwargs.setdefault("thinking", True)
-    if template_source is not None:
-        injected = [key for key in kwargs if key not in client_keys]
-        for key in unreferenced_chat_template_kwargs(template_source, injected):
-            del kwargs[key]
+    if reasoning is not None:
+        effort = getattr(reasoning, "effort", None)
+        if isinstance(effort, str) and effort:
+            # Serve-derived, so it goes through the model's normalizer (identity
+            # unless the model registers one). None means "leave the template
+            # default"; a model whose template cannot turn reasoning off maps
+            # `none` to one of its levels instead.
+            effort = normalize_reasoning_effort(effort, model_type)
+        if effort == "none":
+            kwargs.setdefault("thinking", False)
+        else:
+            if isinstance(effort, str) and effort:
+                # A kwarg the client wrote stays verbatim.
+                kwargs.setdefault("reasoning_effort", effort)
+            # A `reasoning` object asks a reasoning model to reason; without an
+            # effort it reasons at the model's default effort.
+            kwargs.setdefault("thinking", True)
+            if template_source is not None:
+                injected = [key for key in kwargs if key not in client_keys]
+                for key in unreferenced_chat_template_kwargs(
+                        template_source, injected):
+                    del kwargs[key]
+    resolved = getattr(request, "_resolved_thinking", None)
+    if template_source is None and isinstance(resolved, bool):
+        kwargs["thinking"] = resolved
+        kwargs["enable_thinking"] = resolved
     return kwargs
 
 
@@ -2193,7 +2186,7 @@ def _create_output_content_harmony(
     output_messages = _parse_output_tokens(final_res.outputs[0].token_ids)
     output_content = []
 
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log(f"output messages: {len(output_messages)}")
         for msg in output_messages:
             _responses_debug_log(f" -> {msg.to_json()}")
@@ -2466,6 +2459,10 @@ def _create_response(
         response.finish_reason = finish_reason
         response.disaggregated_params = to_disaggregated_params(
             final_res.outputs[0].disaggregated_params)
+        resolved_thinking = getattr(request, "_resolved_thinking", None)
+        if (response.disaggregated_params is not None
+                and isinstance(resolved_thinking, bool)):
+            response.disaggregated_params.resolved_thinking = resolved_thinking
         response.prompt_token_ids = getattr(final_res, "prompt_token_ids", None)
 
     _responses_debug_log("========== Response ===========")
@@ -2495,7 +2492,6 @@ async def create_response(
     final_res: Optional[RequestOutput] = None
     response_creation_time = create_time if create_time is not None else int(
         time.time())
-    prev_response_id = request.previous_response_id
 
     if generation_result is not None:
         final_res = generation_result
@@ -2520,9 +2516,13 @@ async def create_response(
     )
 
     if enable_store and request.store:
+        # Store the turn only after generation returns, so a refused request
+        # stores nothing. The turn gets its own copy of the history. Only a
+        # request that reuses a response id replaces that id's history.
+        await conversation_store.store_messages(
+            request.request_id, request._messages_to_store or [], None)
         await conversation_store.store_response(resp=response,
-                                                resp_msgs=output_messages,
-                                                prev_resp_id=prev_response_id)
+                                                resp_msgs=output_messages)
 
     return response
 
@@ -3020,6 +3020,7 @@ def _generate_streaming_event(
     if calls:
         yield from _close_open_item(streaming_events_helper)
 
+    call_fragments = None
     if incremental_calls:
         call_fragments = streaming_events_helper.tool_call_fragments(output_idx)
         _accumulate_tool_call_fragments(call_fragments, calls)
@@ -3325,7 +3326,7 @@ class ResponsesStreamingProcessor:
             event_generator = _generate_streaming_event(
                 output=output,
                 request=self.request,
-                finished_generation=res._done,
+                finished_generation=res.finished,
                 streaming_events_helper=self.streaming_events_helper,
                 reasoning_parser_id=self.reasoning_parser,
                 tool_parser_id=self.tool_parser,
@@ -3423,7 +3424,7 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     name internal hosts.
     """
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
-        return f"{type(exc).__name__}: {exc}"
+        return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
     return type(exc).__name__
 
 
@@ -3463,6 +3464,7 @@ async def guard_responses_stream(
                 text = tail + chunk
                 delimiter, markers = _sse_delimiter_and_markers(text)
                 events_sent += text.count(delimiter) - tail.count(delimiter)
+                frame_rest = 0
                 if in_terminal_frame:
                     # A delimiter that ends the frame takes a byte of this chunk.
                     frame_rest = max(len(tail) - len(delimiter) + 1, 0)
@@ -3483,13 +3485,15 @@ async def guard_responses_stream(
             raise
         cause = classify_stream_termination(exc)
         logger.error("Responses stream terminated before completion "
-                     f"({cause}): {type(exc).__name__}: {exc}")
+                     f"({cause}): {type(exc).__name__}: "
+                     f"{sanitize_opaque_state_text(str(exc))}")
         try:
             frames = terminal_events(cause,
                                      describe_stream_termination(exc, cause),
                                      events_sent)
         except Exception as report_error:  # noqa: BLE001 - keep the original error
-            logger.error(f"Failed to build the terminal event: {report_error}")
+            logger.error("Failed to build the terminal event: "
+                         f"{sanitize_opaque_state_text(str(report_error))}")
             frames = []
         if frames and tail:
             delimiter, _ = _sse_delimiter_and_markers(tail)

@@ -5,6 +5,7 @@ with optional fused static-scale FP8 output quantization."""
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
 
 import torch
@@ -15,7 +16,7 @@ import triton
 # torch.ops.trtllm.rms_norm_gated_token_major resolve.
 import tensorrt_llm._torch.modules.mamba.layernorm_gated as _layernorm_gated
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS, fast_path
 
 #: The checkpoint's GDN epilogue: 48 value heads of 128, `output_gate_type: sigmoid`.
 _CKPT = dict(heads=48, width=128, dtype=torch.bfloat16, eps=1e-6, gate_activation="sigmoid")
@@ -25,9 +26,17 @@ _TP4 = dict(_CKPT, heads=12, z="in_proj", z_row_stride=4120)
 #: A dep4 rank: all 48 heads, `z` in the full 16480-wide projection.
 _DEP4 = dict(_CKPT, z="in_proj", z_row_stride=16480)
 #: Prefill-sized launches (at least this many rows, i.e. 683 tokens of 48 heads) run
-#: the multi-row kernel at `_PREFILL_ROWS` rows a program.
+#: the multi-row kernel at `_PREFILL_ROWS` rows a program, or at `_FAST_PREFILL_ROWS` on the
+#: GPUs of the `gated_norm_16_row_prefill` fast path when a row is at least 256 bytes.
 _PREFILL_MIN_ROWS = 32768  # capacity: fixed: a dispatch threshold, not a buffer size
 _PREFILL_ROWS = 8
+_FAST_PREFILL_ROWS = 16
+
+
+@functools.cache
+def _fast_prefill_gpu() -> bool:
+    """Whether this process's GPU takes the `gated_norm_16_row_prefill` fast path."""
+    return fast_path("gated_norm_16_row_prefill", torch.cuda.get_device_capability())
 
 
 def _multirow(x: torch.Tensor, z: torch.Tensor, gate_activation: str) -> bool:
@@ -62,13 +71,37 @@ def _direct_launch(x, z, weight, eps, gate_activation):
     return out
 
 
-def _prefill_launch(x, z, weight, eps, gate_activation):
-    """The multi-row kernel at `_PREFILL_ROWS` rows a program (no PDL: the grid covers every SM)."""
+def _pdl_launch(x, z, weight, eps, gate_activation):
+    """The registered op's 4-row launch with PDL whatever the grid: the same kernel, one tile a
+    program, the same fast-path hints (`CONTIG`, `EVEN`) and early trigger, plus the
+    programmatic wait the registered op skips once its grid covers the SMs. The weight is read
+    before the wait, `x` and `z` after it, so the values are the registered op's."""
     rows, n = x.shape
     out = torch.empty_like(x)
-    _layernorm_gated._rms_norm_gated_fwd_multirow_kernel[(triton.cdiv(rows, _PREFILL_ROWS),)](
+    rows_per_program = _layernorm_gated._MULTIROW_ROWS
+    _layernorm_gated._rms_norm_gated_fwd_multirow_kernel[(triton.cdiv(rows, rows_per_program),)](
         x, out, weight, z, None, None, x.stride(0), out.stride(0), z.stride(0), rows, eps,
-        N=n, ROWS=_PREFILL_ROWS, HEADS_PER_TOK=z.shape[1], GATE_SIGMOID=gate_activation == "sigmoid",
+        N=n, ROWS=rows_per_program, HEADS_PER_TOK=z.shape[1],
+        GATE_SIGMOID=gate_activation == "sigmoid", WEIGHT_IS_DELTA=False, LAUNCH_WITH_PDL=True,
+        EARLY_TRIGGER=True, CONTIG=x.stride(0) == n and out.stride(0) == n,
+        EVEN=rows % rows_per_program == 0, GROUPS=1, num_warps=_layernorm_gated._MULTIROW_NUM_WARPS,
+        launch_pdl=True,
+    )  # fmt: skip
+    return out
+
+
+def _prefill_launch(x, z, weight, eps, gate_activation):
+    """The multi-row kernel at `_PREFILL_ROWS` or `_FAST_PREFILL_ROWS` rows a program (no PDL:
+    the grid covers every SM)."""
+    rows, n = x.shape
+    out = torch.empty_like(x)
+    # Rows of at least 256 bytes are split across a program's threads the same way at both
+    # heights, so both add a row's mean square in the same order: the height moves no output bit.
+    fast = n * x.element_size() >= 256 and _fast_prefill_gpu()
+    height = _FAST_PREFILL_ROWS if fast else _PREFILL_ROWS
+    _layernorm_gated._rms_norm_gated_fwd_multirow_kernel[(triton.cdiv(rows, height),)](
+        x, out, weight, z, None, None, x.stride(0), out.stride(0), z.stride(0), rows, eps,
+        N=n, ROWS=height, HEADS_PER_TOK=z.shape[1], GATE_SIGMOID=gate_activation == "sigmoid",
         WEIGHT_IS_DELTA=False, LAUNCH_WITH_PDL=False, num_warps=4,
     )  # fmt: skip
     return out
@@ -106,11 +139,11 @@ class RmsNormGatedTokenMajor(OpWrapper):
             spec=dict(tokens=128, z="in_proj", **_CKPT),
         ),
         Cell(
-            why="prefill: z the in_proj column view, 16384 tokens at 8 rows a program",
+            why="prefill: z the in_proj column view, 16384 tokens at 8 rows a program (sm_107: 16)",
             spec=dict(tokens=16384, z="in_proj", **_CKPT),
         ),
         Cell(
-            why="683 tokens: the first launch at 8 rows a program",
+            why="683 tokens: the first launch at 8 rows a program (sm_107: 16)",
             spec=dict(tokens=683, z="in_proj", **_CKPT),
         ),
         Cell(
@@ -130,12 +163,24 @@ class RmsNormGatedTokenMajor(OpWrapper):
             spec=dict(tokens=1024, **_TP4),
         ),
         Cell(
-            why="tp4/tep4 prefill at max_num_tokens 8192: 98304 rows on the 8-row kernel",
+            why="tp4/tep4, 2731 tokens: the first 8-row launch (sm_107: 16), its last program masked",
+            spec=dict(tokens=2731, **_TP4),
+        ),
+        Cell(
+            why="tp4/tep4 prefill at max_num_tokens 8192: 98304 rows at 8 a program (sm_107: 16)",
             spec=dict(tokens=8192, **_TP4),
         ),
         Cell(
             why="dep4 decode: 48 heads at token stride 16480, a rank's 32 tokens",
             spec=dict(tokens=32, **_DEP4),
+        ),
+        Cell(
+            why="dep lean verify: 48 heads, 20 tokens, PDL forced (grid 240 past the SMs)",
+            spec=dict(tokens=20, pdl=True, **_DEP4),
+        ),
+        Cell(
+            why="dep lean verify: 48 heads, 256 tokens (64 requests x 4), PDL forced",
+            spec=dict(tokens=256, pdl=True, **_DEP4),
         ),
     )
 
@@ -152,7 +197,16 @@ class RmsNormGatedTokenMajor(OpWrapper):
     launch is made here (`_direct_launch`, through the registered op's own
     launch helper), skipping only the custom-op dispatch: 24 instead of 39 us of
     host time a call on GB300. The test holds it bitwise equal to the op at the
-    direct-launch cells and more shapes.
+    direct-launch cells and more shapes. `pdl=True` (the NVFP4 target's attention-DP
+    lean verify step, behind the replay) takes the same 4-row launch with PDL at every
+    grid size (`_pdl_launch`): the weight before the programmatic wait, `x` and `z` after
+    it, so its output is the op's, which the test holds bitwise at 20..256 tokens of 48
+    heads (grids of 240..3072 programs, where the op itself drops PDL).
+
+    On sm_107 (the `gated_norm_16_row_prefill` fast path) the 8-row launches
+    run 16 rows a program instead when a row is at least 256 bytes. Such rows
+    are split across a program's threads as at 8 rows, so the 16-row launch
+    returns the 8-row launch's bytes (the test pins it).
 
     Loud (measured), so not guarded: 3-D `x` (ValueError), a `z` not covering `x`
     (AssertionError "does not match x shape"; 2-D `z` ValueError), an unknown
@@ -169,23 +223,23 @@ class RmsNormGatedTokenMajor(OpWrapper):
     the cells ran that JIT path on sm_103 and sm_107.
 
     Certified: bf16 `x` with the sigmoid gate over the in_proj column view of
-    `z`, N = 128.
+    `z`, N = 128. On sm_107 the cells from 32768 rows run 16 rows a program.
       48 heads, token stride 16480 (tp1 and dep4): 128 and 32 tokens on the
         4-row kernel without PDL; 683 tokens (the first 8-row launch) and
         16384 tokens on the 8-row kernel.
       12 heads, token stride 4120 (a tp4/tep4 rank): 1 and 4 tokens on the
         4-row kernel with PDL (grids of 3 and 12 programs); 128 and 1024 tokens
-        on it without; 8192 tokens (98304 rows) on the 8-row kernel.
+        on it without; 2731 tokens (32772 rows: the first 8-row launch, its
+        last program masked) and 8192 tokens (98304 rows) on the 8-row kernel.
       24 heads, token stride 8240 (the FP8 target's tp2/tep2 rank, with
         `direct_launch`, cells in the test): 1 and 683 tokens on the 4-row
-        kernel, 8192 tokens on the 8-row kernel.
+        kernel, 1367 tokens (32808 rows, a half-full last program at 16 rows)
+        and 8192 tokens on the 8-row kernel.
     A one-token `z` view reports the dense token stride (1536 at 12 heads);
     only token 0 is read, so it computes the same.
     Not certified: fp8 output, the silu gate, the generic fallback kernel,
-    fp16/fp32 operands, a strided `x`. At 12 heads, the 8-row kernel's first
-    launch (2731 tokens) and its masked last program, which an odd token count
-    from 2731 up leaves half full (no 48-head row count does, and the 4-row
-    kernel never has one at either width): a prompt's last prefill chunk.
+    fp16/fp32 operands, a strided `x`. No 48-head row count leaves a program
+    masked, and the 4-row kernel never has one at these widths.
 
     Numerics: bf16 inside the default tolerance against the fp32 reference.
     Measured on sm_103: at most one bf16 ulp from the bf16-rounded reference,
@@ -197,7 +251,7 @@ class RmsNormGatedTokenMajor(OpWrapper):
     Hard limits
       N * itemsize  fallback holds a row in 64 KB  boundary 65536 B
       probed at bf16 N = 32768 (returns) and 40960 (RuntimeError)
-      offsets       the multi-row kernel (4 and 8 rows a program) indexes x, z
+      offsets       the multi-row kernel (4, 8 and 16 rows a program) indexes x, z
                     and out in int64; the widest call the envelope makes (8192
                     tokens x 48 heads x 128, z at stride 16480) stays below
                     2^31 elements on every operand anyway
@@ -212,17 +266,20 @@ class RmsNormGatedTokenMajor(OpWrapper):
         fp8_scale: Optional[torch.Tensor] = None,
         gate_activation: str = "silu",
         direct_launch: bool = False,
+        pdl: bool = False,
     ) -> torch.Tensor:
         if fp8_scale is None and z.dim() == 3 and _prefill_multirow(x, z, gate_activation):
             return _prefill_launch(x, z, weight, eps, gate_activation)
         if (
-            direct_launch
+            (direct_launch or pdl)
             and fp8_scale is None
             and x.dim() == 2
             and z.dim() == 3
             and weight.is_contiguous()
             and _multirow(x, z, gate_activation)
         ):
+            if pdl:
+                return _pdl_launch(x, z, weight, eps, gate_activation)
             return _direct_launch(x, z, weight, eps, gate_activation)
         return torch.ops.trtllm.rms_norm_gated_token_major(
             x, z, weight, eps, fp8_scale, gate_activation
@@ -237,9 +294,10 @@ class RmsNormGatedTokenMajor(OpWrapper):
         fp8_scale: Optional[torch.Tensor] = None,
         gate_activation: str = "silu",
         direct_launch: bool = False,
+        pdl: bool = False,
     ) -> torch.Tensor:
-        """fp32 throughout; row `t * heads + h` pairs with `z[t, h]`. `direct_launch` does
-        not change the result.
+        """fp32 throughout; row `t * heads + h` pairs with `z[t, h]`. `direct_launch` and
+        `pdl` do not change the result.
 
         With `fp8_scale` the gated value is rounded to `x.dtype` first, then
         multiplied by the fp32 reciprocal of the scale, as the kernel does.
@@ -265,6 +323,7 @@ class RmsNormGatedTokenMajor(OpWrapper):
         fp8_scale: Optional[torch.Tensor] = None,
         gate_activation: str = "silu",
         direct_launch: bool = False,
+        pdl: bool = False,
     ) -> None:
         assert weight.shape == (x.shape[-1],), (
             f"weight must be 1-D of length x.shape[-1]={x.shape[-1]}; got "

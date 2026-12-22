@@ -16,6 +16,7 @@
 
 #include "DevKernel.h"
 #include "routing/RoutingKernel.h"
+#include "routing/RoutingMiniMax2SingleCta.h"
 #include "runner.h"
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/batchedGemm/KernelRunner.h"
@@ -231,6 +232,12 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
         routingData.mLocalExpertsStrideLog2 = 0;
         routingData.mNumLocalExperts = localNumExperts;
 
+        // Small decode batches of the 128-expert / top-4 case on SM100 / SM103 take one single-CTA kernel with
+        // the same outputs; every other call keeps the routingCustom kernels.
+        if (moe::dev::routing::routingMiniMax2SingleCta::run(routingData, numFusedSharedExpert, nGroup, stream))
+        {
+            return;
+        }
         moe::dev::routing::routingCustom::run(routingData, stream);
     }
     else if (routingMethodType == RoutingMethodType::DeepSeekV3)
@@ -768,6 +775,15 @@ std::tuple<int32_t, int32_t> Runner::getWorkspaceSizeInBytes(MoERunnerArgs const
     auto workspace_size_fc2 = static_cast<int32_t>(mGemm2.getWorkspaceSizeInBytes(totalExpertsPerToken,
         args.hidden_size, args.intermediate_size, totalLocalExperts, args.num_tokens, config.gemm2Config));
     return std::make_tuple(workspace_size_fc1, workspace_size_fc2);
+}
+
+std::string Runner::getConfigName(int64_t configIndex) const
+{
+    TLLM_CHECK_WITH_INFO(configIndex >= 0 && configIndex < static_cast<int64_t>(mPassingConfigs.size()),
+        "MoE config index %ld is out of range [0, %zu).", static_cast<long>(configIndex), mPassingConfigs.size());
+    auto const& config = mPassingConfigs[configIndex];
+    return mPermuteGemm1.getKernelNameFromConfigIndex(static_cast<int32_t>(config.gemm1Config)) + " | "
+        + mGemm2.getKernelNameFromConfigIndex(static_cast<int32_t>(config.gemm2Config));
 }
 
 std::vector<int64_t> Runner::getValidConfigIndices(int32_t topK, int32_t hiddenSize, int32_t intermediateSize,

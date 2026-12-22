@@ -48,6 +48,7 @@ from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
+from tensorrt_llm._torch.disaggregation.resource.page import AttentionLayerGroup
 from tensorrt_llm._torch.disaggregation.resource.utils import get_global_layer_ids
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
@@ -212,6 +213,11 @@ class KvCacheConfigV2:
     # Mirrors KvCacheConfig.remote_cache_config; read by KVCacheManagerV2.__init__.
     remote_cache_config: Optional[RemoteCacheConfig] = None
     enable_kv_pool_rebalance: bool = False
+    # Stand-in for KvCacheConfig.enable_disagg_completion_reservation, which
+    # KVCacheManagerV2.__init__() reads.
+    enable_disagg_completion_reservation: bool = False
+    # Mirror the KvCacheConfig fields that KVCacheManagerV2.__init__ reads.
+    disagg_gen_prealloc_tokens: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -823,6 +829,7 @@ def _get_layer_to_window_size(
 
         page_table = KVRegionExtractorV1(manager).page_table
         for lg in page_table.layer_groups:
+            assert isinstance(lg, AttentionLayerGroup)
             for layer_id in get_global_layer_ids(lg):
                 layer_to_window[layer_id] = lg.sliding_window_size
 

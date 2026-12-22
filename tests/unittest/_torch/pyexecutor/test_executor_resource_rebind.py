@@ -38,6 +38,7 @@ def executor(monkeypatch):
     events = []
     engine = _Engine(
         _attn_metadata=object(),
+        cuda_graph_config=None,
         _release_cuda_graphs=lambda: events.append("graphs"),
     )
 
@@ -119,6 +120,8 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
 
     draft_engine.release_executor_resources = Mock(side_effect=release_draft_resources)
     ex.draft_model_engine = draft_engine
+    ex.guided_decoder = SimpleNamespace(close=lambda: events.append("guided_close"))
+    ex.capturable_guided_decoder = SimpleNamespace(close=lambda: events.append("capturable_close"))
     ex.sampler = Mock(spec=AsyncWorkerMixin)
     ex.sampler.async_worker_enabled.return_value = True
     ex.sampler.async_worker_stop.side_effect = lambda: events.append("sampler_stop")
@@ -146,6 +149,8 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
         "graphs",
         "draft_graphs",
         "synchronize",
+        "guided_close",
+        "capturable_close",
         "drain",
         "slots",
         "cache",

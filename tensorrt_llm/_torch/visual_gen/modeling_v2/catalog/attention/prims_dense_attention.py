@@ -9,13 +9,16 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ..quantization.fp8_quantize import native_fp8_per_tensor_quantize
+from ._key_padding import AttentionOpWrapper
 
 
 class VcTokenPermutation(OpWrapper):
     """Group BSHD values by three FP32 k-means updates with K=min(64, S).
     Matching [B*H,K,D] centroids warm-start the groups. Cold starts use shared token indices
     from the supplied generator or a fixed seed. Return stable int64 [B,H,S] indices
-    ordered by the last assignment and FP32 [B*H,K,D] centroids. Empty clusters retain their center.
+    ordered by the last assignment, with whole 128-token tiles spread across the sequence
+    by a coprime golden-ratio stride when S >= 256, and FP32 [B*H,K,D] centroids.
+    Empty clusters retain their center.
     """
 
     ARCHS = frozenset({Arch.SM_100})
@@ -23,6 +26,7 @@ class VcTokenPermutation(OpWrapper):
         Cell("Fixed cold start across batches and heads", dict(tokens=97, warm=False, fixed=True)),
         Cell("Seeded token rows across batches and heads", dict(tokens=97, warm=False)),
         Cell("Short sequence with warm and empty clusters", dict(tokens=37, warm=True)),
+        Cell("Whole tiles spread across sequence", dict(tokens=400, warm=False, fixed=True)),
     )
 
     def __call__(
@@ -62,7 +66,14 @@ class VcTokenPermutation(OpWrapper):
             means = ((membership @ rows) / counts.clamp_min(1)).float().double()
             centers = torch.where(counts > 0, means, centers)
 
-        return labels.argsort(dim=-1, stable=True).reshape(b, h, s), centers.float()
+        order = labels.argsort(dim=-1, stable=True)
+        tiles = s // 128
+        if tiles > 1:
+            stride = next(g for g in range(round(0.618 * tiles), tiles) if math.gcd(g, tiles) == 1)
+            spread = (torch.arange(tiles, device=v.device) * stride) % tiles
+            whole = tiles * 128
+            order[:, :whole] = order[:, :whole].view(b * h, tiles, 128)[:, spread].flatten(1)
+        return order.reshape(b, h, s), centers.float()
 
     def is_valid(self, v, *, init_centroids=None, generator=None):
         assert v.ndim == 4 and min(v.shape) > 0 and v.is_floating_point()
@@ -97,7 +108,7 @@ def _vc_operands(q, k, v, quantize_qk, permutation, demean, repair_budget):
     return vc_quantize(k, v, perm=permutation, demean=demean)
 
 
-class PrimsDenseAttention(OpWrapper):
+class PrimsDenseAttention(AttentionOpWrapper):
     """Noncausal BSHD attention with per-tensor FP8 or per-channel value compression.
 
     A token permutation selects VC grouping; a positive repair budget selects VC repair tiles.

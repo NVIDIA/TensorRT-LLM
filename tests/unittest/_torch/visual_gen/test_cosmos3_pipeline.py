@@ -69,8 +69,8 @@ from tensorrt_llm.visual_gen.args import CompilationConfig, TorchCompileConfig, 
 
 pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
 
-QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["image"]
-ACTION_GENERATION_DEFAULTS = COSMOS3_DEFAULTS["qwen3"]["action"]["common"]
+QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["base"]["image"]
+ACTION_GENERATION_DEFAULTS = COSMOS3_DEFAULTS["base"]["action"]["common"]
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -79,8 +79,24 @@ def _cleanup_mpi_env():
     os.environ.pop("TLLM_DISABLE_MPI", None)
 
 
+@pytest.fixture(scope="module")
+def _pipeline_cache() -> Generator[dict[str, Cosmos3OmniMoTPipeline], None, None]:
+    pipelines: dict[str, Cosmos3OmniMoTPipeline] = {}
+    yield pipelines
+    pipelines.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 @pytest.fixture(autouse=True)
-def _cleanup_gpu():
+def _cleanup_gpu(
+    request: pytest.FixtureRequest, _pipeline_cache: dict[str, Cosmos3OmniMoTPipeline]
+):
+    # Share weights across consecutive smoke tests. Release them before other
+    # tests load independent pipelines, including the FP8 and warmup variants.
+    if "cosmos3_pipeline" not in request.fixturenames:
+        _pipeline_cache.clear()
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -716,16 +732,15 @@ class TestDefaultNegativePrompt:
             assert resolved == ""
 
 
-@pytest.fixture(scope="class")
-def cosmos3_pipeline() -> Generator[Cosmos3OmniMoTPipeline, None, None]:
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.delenv(TRTLLM_USE_DIFFUSER_VAE_ENV, raising=False)
-        checkpoint = _require_checkpoint()
-        pipeline = _load_pipeline(checkpoint)
-        yield pipeline
-        del pipeline
-        gc.collect()
-        torch.cuda.empty_cache()
+@pytest.fixture
+def cosmos3_pipeline(
+    _pipeline_cache: dict[str, Cosmos3OmniMoTPipeline], monkeypatch: pytest.MonkeyPatch
+) -> Cosmos3OmniMoTPipeline:
+    monkeypatch.delenv(TRTLLM_USE_DIFFUSER_VAE_ENV, raising=False)
+    checkpoint = _require_checkpoint()
+    if checkpoint not in _pipeline_cache:
+        _pipeline_cache[checkpoint] = _load_pipeline(checkpoint)
+    return _pipeline_cache[checkpoint]
 
 
 @pytest.mark.integration

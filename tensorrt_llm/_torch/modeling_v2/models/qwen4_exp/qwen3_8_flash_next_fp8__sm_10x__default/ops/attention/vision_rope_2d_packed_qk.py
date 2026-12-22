@@ -31,7 +31,7 @@
 # `flash_attn/ops/triton/rotary.py`: `rotary_kernel` and `apply_rotary`.
 """Vision-tower 2-D rotary, in place on the q|k prefix of the packed qkv projection.
 
-The caller builds the per-token `cos` / `sin` table once per tower forward from `grid_thw`.
+The caller builds the per-token `cos` / `sin` table once per `grid_thw` and reuses it.
 The kernel is flash-attn 2's `rotary_kernel` (header above) cut down to one sequence, NeoX
 pairing, int64 token offsets and in-place writes; the registered rope ops take 1-D positions only.
 """

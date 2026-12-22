@@ -24,10 +24,13 @@ from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
 from ..hostfunc import HOSTFUNC_USER_DATA_HANDLES, record_hostfunc_graph_replay
-from ..memory_buffer_utils import Buffers, get_memory_buffers
+from ..memory.monitor.claims import claim_attention_metadata, claim_buffer_pool
+from ..memory_buffer_utils import (Buffers, get_memory_buffers, release_guard,
+                                   retire_memory_buffers_for_pool)
 from ..modules.multi_stream_utils import with_multi_stream
 from ..moe.expert_statistic import ExpertStatistic
-from ..nccl_window_graph import (nccl_window_graph_capture,
+from ..nccl_window_graph import (abandon_nccl_window_graph_owner,
+                                 nccl_window_graph_capture,
                                  release_nccl_window_graph_owner)
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative.interface import SpecMetadata
@@ -48,6 +51,8 @@ if TYPE_CHECKING:
     from ..attention.backends.sparse.qsa.prims_ts_core import \
         PrimsTSGraphResources
     from ..modules.engram import EngramPreReplayHook
+    from .multistep_decode_graph import (DecodeGraphInputs, DecodeGraphOutputs,
+                                         MultistepDecodeGraph)
 
 
 # Opt-in: catches attn_metadata/spec_metadata tensors rebound between capture
@@ -178,6 +183,15 @@ def sampling_variant(spec_metadata: Optional[SpecMetadata]) -> str:
     return "advanced"
 
 
+def _capture_warmup_steps(runner: "CUDAGraphRunner") -> int:
+    """The eager forwards ``CUDAGraphRunner.capture`` runs of a shape: before capturing it, or
+    instead of capturing it in a warmup-only pass. A capture pass that skips them
+    (``skip_capture_warmup``) runs none."""
+    if runner.skip_capture_warmup and not runner.is_warmup_only:
+        return 0
+    return runner.WARMUP_STEPS
+
+
 def _decoder_graph_workflow_metadata(
         runner: "CUDAGraphRunner", key: KeyType, inputs: dict[str, Any],
         operation: str) -> dict[str, MetadataValue]:
@@ -198,7 +212,7 @@ def _decoder_graph_workflow_metadata(
         "workflow.graph.padding_enabled":
         runner.padding_enabled,
         "workflow.graph.warmup_steps":
-        runner.WARMUP_STEPS if operation != "replay" else 0,
+        _capture_warmup_steps(runner) if operation != "replay" else 0,
         "workflow.graph.batch_capacity":
         key.batch_size,
         "workflow.graph.token_capacity":
@@ -390,6 +404,15 @@ class CUDAGraphRunner:
     _adp_graph_batch_hint: Optional[List[Tuple[bool, int, int]]] = None
     # Whether _agree_graph_shape can agree on a replay key (config.skip_adp_count_gather).
     _agreement_carries_replay_key = True
+    # Set for a capture pass whose shapes were all warmed by the warmup-only
+    # pass: capture() then starts without an eager forward.
+    skip_capture_warmup: bool = False
+    multistep_enabled = False
+    last_multistep_replay_key: KeyType | None = None
+    _multistep_chain: "MultistepDecodeGraph | None" = None
+    _multistep_chain_key: KeyType | None = None
+    _multistep_chain_signature: tuple | None = None
+    _multistep_capture_failure: tuple[tuple, int] | None = None
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -423,6 +446,10 @@ class CUDAGraphRunner:
         self._pre_replay_hooks: List[Callable[
             [KeyType, int, Dict[str, Any], Dict[str, Any]], None]] = []
         self._pre_replay_position_ids: Optional[torch.Tensor] = None
+        # What the MRoPE delta read-slot buffer is known to hold: (buffer address, the dummy seq
+        # slot, leading rows). Only replay() writes the buffer; it skips refilling rows that
+        # already hold the dummy slot.
+        self._mrope_dummy_rows: Optional[Tuple[int, int, int]] = None
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
@@ -446,11 +473,14 @@ class CUDAGraphRunner:
 
         self.shared_static_tensors: Dict[str, torch.Tensor] = {}
         self.forward_scratch_buffers = Buffers()
+        claim_buffer_pool(self.forward_scratch_buffers)
         if self.enabled:
             self._create_shared_static_tensors()
         self.cuda_graph_meta_buffers = (Buffers()
                                         if config.private_metadata_buffers else
                                         get_memory_buffers())
+        if self.cuda_graph_meta_buffers is not get_memory_buffers():
+            claim_buffer_pool(self.cuda_graph_meta_buffers)
 
         # On-the-fly capture is disabled by default to prevent workspace
         # tensor reallocation from invalidating addresses baked into existing
@@ -684,6 +714,15 @@ class CUDAGraphRunner:
             return self.sparse_config.seq_len_threshold
         return None
 
+    @property
+    def short_seq_len_limit(self) -> int | None:
+        """Last total length the short graph can serve, including speculative headroom."""
+        threshold = self.short_long_seq_len_threshold
+        if threshold is None:
+            return None
+        from ..speculative import get_num_extra_kv_tokens
+        return threshold - get_num_extra_kv_tokens(self.spec_config)
+
     def _get_seq_len_mode(
         self,
         batch: ScheduledRequests,
@@ -696,26 +735,9 @@ class CUDAGraphRunner:
         that the decoder runner temporarily placed in the generation list. It is
         empty for the existing generation-only path.
         """
-        if self.short_long_seq_len_threshold is not None:
-            # Some sparse attention algorithms need to use different forward paths for short and long sequences.
-            # For example, the DSA can skip the MQA and Top-K in the indexer for short sequences to reduce the
-            # computational overhead. To support this feature, we need to capture separate CUDA graphs for short
-            # and long sequences. We need to first collect the sequence length of the requests and then determine
-            # the sequence length mode. For long sequences, use the default maximum sequence length. For short
-            # sequences, use the sequence length threshold as the maximum sequence length.
-            # Determine the sequence length mode.
-            from ..speculative import get_num_extra_kv_tokens
-            num_extra_kv_tokens = get_num_extra_kv_tokens(self.spec_config)
-            max_seq_len = self._max_total_seq_len(batch, new_tensors_device,
-                                                  promoted_context_request_ids)
-            if max_seq_len <= self.short_long_seq_len_threshold - num_extra_kv_tokens:
-                short_seq_len_mode = True
-            else:
-                short_seq_len_mode = False
-        else:
-            # For non-sparse attention or sparse attention that does not need separate short and long CUDA graphs,
-            # use the default sequence length mode.
-            short_seq_len_mode = False
+        limit = self.short_seq_len_limit
+        short_seq_len_mode = limit is not None and self._max_total_seq_len(
+            batch, new_tensors_device, promoted_context_request_ids) <= limit
         return short_seq_len_mode
 
     def get_graph_key(
@@ -974,10 +996,10 @@ class CUDAGraphRunner:
         the step's shape and the variants already settled, whatever the
         earlier ones are.
         """
+        if self._capture_allowed or key in self.graph_metadata:
+            return key
         shape = key._replace(variants=())
         for index in reversed(range(len(key.variants))):
-            if self._capture_allowed or key in self.graph_metadata:
-                return key
             settled = key.variants[index + 1:]
             captured = sorted({
                 captured_key.variants[index]
@@ -991,6 +1013,8 @@ class CUDAGraphRunner:
                 key.variants[index], captured))
             key = key._replace(variants=key.variants[:index] + (value, ) +
                                settled)
+            if index and key in self.graph_metadata:
+                return key
         return key
 
     def _ragged_verify_bucket(self, batch: ScheduledRequests) -> Optional[int]:
@@ -1238,12 +1262,13 @@ class CUDAGraphRunner:
             return None, None, None
         if is_mixed_encoder_decoder:
             key = self._get_compatible_mixed_encoder_decoder_key(key)
-        if key.variants:
+        graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is None and key.variants and not self._capture_allowed:
             key = self._get_compatible_variant_key(key)
-
-        if key in self.graph_metadata:
-            return self.graph_metadata[key][
-                "attn_metadata"], self.graph_metadata[key]["spec_metadata"], key
+            graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is not None:
+            return graph_metadata["attn_metadata"], graph_metadata[
+                "spec_metadata"], key
 
         # Capturing a mixed graph on a live batch would execute its KV-cache
         # writes during graph warmup/capture and could resize shared attention
@@ -1276,6 +1301,7 @@ class CUDAGraphRunner:
             )
             graph_attn_metadata.num_contexts = key.num_contexts
         assert graph_attn_metadata.is_cuda_graph
+        claim_attention_metadata(graph_attn_metadata)
 
         if enable_spec_decode:
             graph_spec_metadata = spec_metadata.create_cuda_graph_metadata(
@@ -1327,9 +1353,16 @@ class CUDAGraphRunner:
         """
         return self.memory_pool
 
+    def _get_capture_stream(self) -> torch.cuda.Stream:
+        """Use the same cached stream for eager warmup and graph capture."""
+        if self._capture_stream is None:
+            priority = (decode_stream_priority(self.config.max_num_tokens)
+                        if self.config.prioritize_decode_graphs else 0)
+            self._capture_stream = torch.cuda.Stream(priority=priority)
+        return self._capture_stream
+
     def _priority_capture_stream(self) -> Optional[torch.cuda.Stream]:
-        """The stream decode graphs are captured on: a high-priority one for a small engine whose
-        model opted in, else PyTorch's capture stream (None)."""
+        """Use a high-priority stream for eligible decode graphs, else PyTorch's capture stream."""
         if not self.config.prioritize_decode_graphs:
             return None
         priority = decode_stream_priority(self.config.max_num_tokens)
@@ -1428,6 +1461,9 @@ class CUDAGraphRunner:
             # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
             # This also lets us initialize states in the attn_metadata and
             # resize the shared attention workspace before any graph is captured.
+            # With skip_capture_warmup, the warmup-only pass has already run
+            # this shape's forward and its state is kept, so capture starts
+            # without one.
             def run_warmup():
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
@@ -1436,21 +1472,42 @@ class CUDAGraphRunner:
                                                    saved_kv_lens_cuda)
                 return result
 
-            for _ in range(self.WARMUP_STEPS):
-                if self.is_warmup_only:
-                    output = run_warmup()
-                else:
-                    with discard_nccl_window_tensor_outputs(capture_inputs):
-                        run_warmup()
+            caller_stream = torch.cuda.current_stream()
+            capture_stream = None
+            warmup_scope: contextlib.AbstractContextManager = contextlib.nullcontext(
+            )
+            if os.environ.get("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED",
+                              "0") == "1":
+                # Fused GEMM/all-reduce workspaces belong to their CUDA stream.
+                # Reuse it across warmup-only and capture passes.
+                capture_stream = self._get_capture_stream()
+                capture_stream.wait_stream(caller_stream)
+                warmup_scope = torch.cuda.stream(capture_stream)
+            try:
+                with warmup_scope:
+                    for _ in range(_capture_warmup_steps(self)):
+                        if self.is_warmup_only:
+                            output = run_warmup()
+                        else:
+                            with discard_nccl_window_tensor_outputs(
+                                    capture_inputs):
+                                run_warmup()
+            finally:
+                if capture_stream is not None:
+                    caller_stream.wait_stream(capture_stream)
 
             if self.is_warmup_only:
                 return output
 
-            graph = torch.cuda.CUDAGraph()
+            keep_graph = self._multistep_key_eligible(key)
+            graph = torch.cuda.CUDAGraph(
+                keep_graph=True) if keep_graph else torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
             # setup/capture; release its reference before entering.
             output = None
-            graph_pool = self.memory_pool or torch.cuda.graph_pool_handle()
+            created_pool = self.memory_pool is None
+            graph_pool = (torch.cuda.graph_pool_handle()
+                          if created_pool else self.memory_pool)
             num_hostfuncs = len(HOSTFUNC_USER_DATA_HANDLES)
             qsa_resources: "PrimsTSGraphResources" = {}
             qsa_scope: contextlib.AbstractContextManager = contextlib.nullcontext(
@@ -1461,8 +1518,10 @@ class CUDAGraphRunner:
                 qsa_scope = prims_ts_core.capture_prims_ts_graph_resources(
                     qsa_resources)
             with capture_scope(), nccl_window_graph_capture(
-                    graph, graph_pool,
-                    stream=self._priority_capture_stream()), qsa_scope:
+                    graph,
+                    graph_pool,
+                    stream=capture_stream if capture_stream is not None else
+                    self._priority_capture_stream()), qsa_scope:
                 # A pre-replay hook reads the static inputs before the replay, so their copies must land before it.
                 prologue_pack = (None if self._pre_replay_hooks else
                                  step_inputs.capture_prologue())
@@ -1473,19 +1532,32 @@ class CUDAGraphRunner:
                 if prologue_copier is not None:
                     self._prologue_copiers[key] = prologue_copier
                 output = forward_fn(capture_inputs)
-            if len(HOSTFUNC_USER_DATA_HANDLES) > num_hostfuncs:
-                self._hostfunc_graph_keys.add(key)
-            if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
-                self._record_graph_tensor_ptrs(key)
-            _restore_spec_decode_capture_state(attn_metadata,
-                                               saved_kv_lens_cuda)
+
+            try:
+                if keep_graph:
+                    graph.instantiate()
+                if len(HOSTFUNC_USER_DATA_HANDLES) > num_hostfuncs:
+                    self._hostfunc_graph_keys.add(key)
+                if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
+                    self._record_graph_tensor_ptrs(key)
+                _restore_spec_decode_capture_state(attn_metadata,
+                                                   saved_kv_lens_cuda)
+                graph_output = make_weak_ref(output)
+                adopted_pool = graph.pool()
+            except BaseException:
+                graph.reset()
+                self._hostfunc_graph_keys.discard(key)
+                self._step_input_prologue_keys.pop(key, None)
+                self._prologue_copiers.pop(key, None)
+                if created_pool and not self.graphs:
+                    abandon_nccl_window_graph_owner(graph_pool)
+                raise
 
         self.graphs[key] = graph
         if qsa_resources:
             self.graph_metadata[key]["qsa_prims_ts_resources"] = qsa_resources
-        graph_output = make_weak_ref(output)
         self.graph_outputs[key] = graph_output
-        self.memory_pool = graph.pool()
+        self.memory_pool = adopted_pool
         return graph_output
 
     @staticmethod
@@ -1497,6 +1569,31 @@ class CUDAGraphRunner:
             device_copy.copy(site, dst, src)
         else:
             step_inputs.copy_(dst, src)
+
+    def on_engine_memory_change(self) -> None:
+        """Forget cached buffer contents when the backing memory can change at the same address."""
+        self._mrope_dummy_rows = None
+
+    def _fill_mrope_dummy_slots(self, buf: torch.Tensor, num_slots: int,
+                                dummy_slot: int) -> None:
+        """Fill the first ``num_slots`` MRoPE delta read slots with the dummy seq slot, unless
+        they already hold it: a generation-only decode step without multimodal requests
+        omits the slots on every replay, and the fill is then a launch a step that rewrites
+        the same values. Every other write of the buffer is replay()'s copy, which forgets
+        what it held; a capture never writes it."""
+        known = self._mrope_dummy_rows
+        if (known is not None and known[0] == buf.data_ptr()
+                and known[1] == dummy_slot and known[2] >= num_slots
+                and not torch.cuda.is_current_stream_capturing()):
+            return
+        buf[:num_slots].fill_(dummy_slot)
+        if torch.cuda.is_current_stream_capturing():
+            return
+        rows = num_slots
+        if (known is not None and known[0] == buf.data_ptr()
+                and known[1] == dummy_slot):
+            rows = max(rows, known[2])
+        self._mrope_dummy_rows = (buf.data_ptr(), dummy_slot, rows)
 
     @record_workflow_scope("trtllm::cuda_graph_replay",
                            metadata_factory=_decoder_replay_workflow_metadata)
@@ -1601,6 +1698,7 @@ class CUDAGraphRunner:
                                                   shape[0]].copy_(
                                                       mrope_delta_read_seq_slots,
                                                       non_blocking=True)
+                self._mrope_dummy_rows = None
             else:
                 # Omission means every slot reads the dummy seq slot's
                 # permanently-zero delta (DecoderInputPreparer's mrope_dummy_seq_slot
@@ -1611,7 +1709,8 @@ class CUDAGraphRunner:
                     "dummy seq slot instead of copying real values.")
                 mrope_dummy_seq_slot = get_mrope_dummy_seq_slot(
                     self.config.max_num_tokens, self.config.mapping.pp_size)
-                static_tensors['mrope_delta_read_seq_slots'][:num_slots].fill_(
+                self._fill_mrope_dummy_slots(
+                    static_tensors['mrope_delta_read_seq_slots'], num_slots,
                     mrope_dummy_seq_slot)
         else:
             expected_position_ids_shape = (1, seqlen)
@@ -1682,13 +1781,67 @@ class CUDAGraphRunner:
         finally:
             if prologue_pack is not None:
                 prologue_pack.on_graph_replay()
-            if prologue_copier is not None:
-                prologue_copier.on_graph_replay()
+        if prologue_copier is not None:
+            prologue_copier.on_graph_replay()
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
         output_ref = self.graph_outputs[key]
+        if self.multistep_enabled:
+            self.last_multistep_replay_key = key if self._multistep_key_eligible(
+                key) else None
 
         return output_ref
+
+    def _multistep_key_eligible(self, key: KeyType) -> bool:
+        return (self.multistep_enabled and key.batch_size == 1
+                and key.draft_len > 0 and key.num_contexts == 0
+                and key.is_all_greedy_sample and not key.temperature_only
+                and key.ragged_verify_bucket is None and not key.use_lora_graph)
+
+    def prepare_multistep_chain(
+            self, inputs: "DecodeGraphInputs", outputs: "DecodeGraphOutputs",
+            tensors: tuple[torch.Tensor, ...],
+            followups: int) -> "MultistepDecodeGraph | None":
+        """Prepare a bounded chain for the last replay without launching additional work."""
+        from .multistep_decode_graph import MultistepDecodeGraph
+
+        key = self.last_multistep_replay_key
+        if (key is None or key not in self.graphs or self._pre_replay_hooks
+                or key in self._hostfunc_graph_keys
+                or key in self._step_input_prologue_keys
+                or key in self._prologue_copiers):
+            logger.info_once(
+                "Multi-step graph requires a child without host callbacks or input copies",
+                key="multistep_requires_self_contained_child")
+            return None
+        signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
+        if signature != self._multistep_chain_signature:
+            failure = self._multistep_capture_failure
+            attempts = failure[
+                1] if failure is not None and failure[0] == signature else 0
+            if attempts >= 2:
+                return None
+            self._close_multistep_chain()
+            try:
+                self._multistep_chain = MultistepDecodeGraph(
+                    self.graphs[key], inputs, outputs, followups)
+                # Instantiation can fail and leave a parent that still needs cleanup.
+                self._multistep_chain_key = key
+                self._multistep_chain.instantiate()
+            except Exception:
+                self._multistep_capture_failure = (signature, attempts + 1)
+                raise
+            self._multistep_chain_signature = signature
+            self._multistep_capture_failure = None
+        return self._multistep_chain
+
+    def _close_multistep_chain(self) -> None:
+        # A partial close can destroy the executable but leave the parent.
+        self._multistep_chain_signature = None
+        if self._multistep_chain is not None:
+            self._multistep_chain.close()
+            self._multistep_chain = None
+            self._multistep_chain_key = None
 
     def _max_padded_batch_size(self) -> int:
         """Largest padded batch size ``_get_padded_batch`` may choose.
@@ -2325,8 +2478,54 @@ class CUDAGraphRunner:
                 scheduled_requests.generation_requests = scheduled_requests.generation_requests[:
                                                                                                 -padding_size]
 
+    def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
+        """Retire selected captures after their last replay has completed."""
+        if self._multistep_chain_key is not None and matches(
+                self._multistep_chain_key):
+            self._close_multistep_chain()
+        if (self._multistep_capture_failure is not None
+                and matches(self._multistep_capture_failure[0][0])):
+            self._multistep_capture_failure = None
+        if self.last_multistep_replay_key is not None and matches(
+                self.last_multistep_replay_key):
+            self.last_multistep_replay_key = None
+        for key in tuple(self.graphs):
+            if not matches(key):
+                continue
+            self.graphs[key].reset()
+            del self.graphs[key]
+            self.graph_outputs.pop(key, None)
+            with release_guard():
+                self.graph_metadata.pop(key, None)
+            self._step_input_prologue_keys.pop(key, None)
+            self._prologue_copiers.pop(key, None)
+            self._hostfunc_graph_keys.discard(key)
+            if self._adp_replay_key == key:
+                self._adp_replay_key = None
+
+    @staticmethod
+    def _drop_retired_block_offset_copies(
+            graph_metadata: Dict[Any, Dict[str, Any]]) -> None:
+        """Drop unchanged-copy entries pinning retired graph block-offset buffers."""
+        for metadata in graph_metadata.values():
+            attn_metadata = metadata.get("attn_metadata")
+            if attn_metadata is None:
+                continue
+            for manager_attr, offsets_attr in (
+                ("kv_cache_manager", "kv_cache_block_offsets"),
+                ("draft_kv_cache_manager", "draft_kv_cache_block_offsets"),
+            ):
+                manager = getattr(attn_metadata, manager_attr, None)
+                offsets = getattr(attn_metadata, offsets_attr, None)
+                forget = getattr(manager, "forget_block_offsets", None)
+                if callable(forget) and isinstance(offsets, torch.Tensor):
+                    forget(offsets)
+
     def clear(self, *, release_nccl_window_owners: bool = True):
         """Releases all captured graphs and the associated memory pool."""
+        self._close_multistep_chain()
+        self._multistep_capture_failure = None
+        self.last_multistep_replay_key = None
         graph_pool = self.memory_pool
         # PrimTS scratch was allocated before capture and can still be in use
         # by asynchronously queued replays.
@@ -2338,21 +2537,31 @@ class CUDAGraphRunner:
         }
         for device in devices:
             torch.cuda.synchronize(device)
+        self._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
             graph.reset()
         self.graphs.clear()
         self.graph_outputs.clear()
-        self.graph_metadata.clear()
-        self.forward_scratch_buffers.buffers.clear()
+        with release_guard():
+            self.graph_metadata.clear()
+        self.forward_scratch_buffers.clear_all()
+        meta_buffers = getattr(self, "cuda_graph_meta_buffers", None)
+        if meta_buffers is not None and meta_buffers is not get_memory_buffers(
+        ):
+            meta_buffers.clear_all()
         self._hostfunc_graph_keys.clear()
         self._pre_replay_position_ids = None
+        self._mrope_dummy_rows = None
         self._step_input_prologue_keys.clear()
         self._prologue_copiers.clear()
         self.reset_padding_dummies()
         del self.memory_pool
         self.memory_pool = None
-        if release_nccl_window_owners and graph_pool is not None:
-            release_nccl_window_graph_owner(graph_pool)
+        if graph_pool is not None:
+            if release_nccl_window_owners:
+                release_nccl_window_graph_owner(graph_pool)
+            else:
+                retire_memory_buffers_for_pool(graph_pool)
         torch.cuda.empty_cache()
 
 
@@ -2803,6 +3012,8 @@ class EncoderCUDAGraphRunner:
             self._create_shared_static_tensors()
         self.cuda_graph_meta_buffers = (Buffers() if self.is_encoder_decoder
                                         else get_memory_buffers())
+        if self.cuda_graph_meta_buffers is not get_memory_buffers():
+            claim_buffer_pool(self.cuda_graph_meta_buffers)
 
         self._capture_allowed = False
         self.is_warmup_only = False
@@ -3427,6 +3638,7 @@ class EncoderCUDAGraphRunner:
             encode_only=True,
         )
         assert graph_attn_metadata.is_cuda_graph
+        claim_attention_metadata(graph_attn_metadata)
 
         # Lock FMHA kernel launch params to the padded max_seq_len so the
         # cubin + grid dims stay constant across replays for this key.
@@ -3683,7 +3895,9 @@ class EncoderCUDAGraphRunner:
             # Do not keep the eager result live from this runner across graph
             # setup/capture; release its reference before entering.
             output = None
-            graph_pool = self.memory_pool or torch.cuda.graph_pool_handle()
+            created_pool = self.memory_pool is None
+            graph_pool = (torch.cuda.graph_pool_handle()
+                          if created_pool else self.memory_pool)
             with nccl_window_graph_capture(graph,
                                            graph_pool,
                                            stream=self._get_capture_stream(),
@@ -3693,14 +3907,22 @@ class EncoderCUDAGraphRunner:
                         capture_h2d()
                     output = forward_fn(capture_inputs)
 
-        if self._contains_nested_tensor(output):
-            raise TypeError(
-                "Encoder CUDA graph does not support nested tensor outputs. "
-                "Disable encoder CUDA graphs for models with ragged outputs.")
+        try:
+            if self._contains_nested_tensor(output):
+                raise TypeError(
+                    "Encoder CUDA graph does not support nested tensor outputs. "
+                    "Disable encoder CUDA graphs for models with ragged outputs."
+                )
+            graph_output = make_weak_ref(output)
+            adopted_pool = graph.pool()
+        except BaseException:
+            graph.reset()
+            if created_pool and not self.graphs:
+                abandon_nccl_window_graph_owner(graph_pool)
+            raise
         self.graphs[key] = graph
-        graph_output = make_weak_ref(output)
         self.graph_outputs[key] = graph_output
-        self.memory_pool = graph.pool()
+        self.memory_pool = adopted_pool
         return graph_output
 
     def _prepare_token_capture(
@@ -3892,9 +4114,17 @@ class EncoderCUDAGraphRunner:
             graph.reset()
         self.graphs.clear()
         self.graph_outputs.clear()
-        self.graph_metadata.clear()
+        with release_guard():
+            self.graph_metadata.clear()
+        meta_buffers = getattr(self, "cuda_graph_meta_buffers", None)
+        if meta_buffers is not None and meta_buffers is not get_memory_buffers(
+        ):
+            meta_buffers.clear_all()
         del self.memory_pool
         self.memory_pool = None
-        if release_nccl_window_owners and graph_pool is not None:
-            release_nccl_window_graph_owner(graph_pool)
+        if graph_pool is not None:
+            if release_nccl_window_owners:
+                release_nccl_window_graph_owner(graph_pool)
+            else:
+                retire_memory_buffers_for_pool(graph_pool)
         torch.cuda.empty_cache()

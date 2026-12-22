@@ -33,6 +33,7 @@ from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.quantization.mode import QuantMode
 
@@ -67,6 +68,16 @@ class _V1LikeManager:
     """A non-V2 manager: predates the appended-draft layer specs."""
 
 
+class _TargetFactorManager(KVCacheManagerV2):
+    """A manager outside the hybrid family whose appended draft layers take its kv_factor."""
+
+    appended_draft_layers_use_target_kv_factor = True
+
+    @classmethod
+    def accepts_appended_draft_layers(cls) -> bool:
+        return True
+
+
 def _mla_model_config(*, kv_quant_algo=None):
     """An MLA target: one K-only head per rank holding the latent."""
     pretrained = SimpleNamespace(
@@ -95,13 +106,7 @@ def _creator(*, is_disagg, target, draft, tp_size=1, draft_windows=None):
         draft_len_schedule=None,
     )
     creator._draft_config = draft
-    creator._mapping = SimpleNamespace(
-        pp_size=1,
-        cp_size=1,
-        tp_size=tp_size,
-        enable_attention_dp=False,
-        pp_layers=lambda num_layers: list(range(num_layers)),
-    )
+    creator._mapping = Mapping(world_size=tp_size, tp_size=tp_size)
     creator._max_seq_len = 4096
     creator._get_draft_max_attention_window = lambda max_seq_len, kv_cache_config: draft_windows
     creator._llm_args = SimpleNamespace(attn_backend="TRTLLM", kv_cache_compression_config=None)
@@ -226,7 +231,9 @@ def test_non_v2_target_manager_keeps_separate_cache(is_disagg: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "manager_cls", [KVCacheManagerV2, KimiK3HybridCacheManager], ids=["plain_v2", "mamba_hybrid"]
+    "manager_cls",
+    [KVCacheManagerV2, KimiK3HybridCacheManager, _TargetFactorManager],
+    ids=["plain_v2", "mamba_hybrid", "declared_target_factor"],
 )
 @pytest.mark.parametrize("target_is_mla", [True, False])
 @pytest.mark.parametrize("is_disagg", [False, True])
