@@ -51,8 +51,6 @@ MODEL_PATH_DICT = {
     "qwen3_235b_a22b_fp4_eagle3": "Qwen3/saved_models_Qwen3-235B-A22B_nvfp4_hf",
     "gpt_oss_120b_fp4": "gpt_oss/gpt-oss-120b",
     "gpt_oss_20b_fp4": "gpt_oss/gpt-oss-20b",
-    "gpt_oss_120b_eagle3": "gpt_oss/gpt-oss-120b",
-    "gpt_oss_120b_eagle3_throughput": "gpt_oss/gpt-oss-120b",
     "nemotron_nano_3_30b_fp8": "Nemotron-Nano-3-30B-A3.5B-FP8-KVFP8-dev",
     "nemotron_nano_12b_v2": "NVIDIA-Nemotron-Nano-12B-v2",
     "nvidia_nemotron_nano_9b_v2_nvfp4": "NVIDIA-Nemotron-Nano-9B-v2-NVFP4",
@@ -107,6 +105,7 @@ MODEL_PATH_DICT = {
     "glm_5.3_fp8": "GLM-5.3",
     "deepseek_v41_flash_nvfp4": "DeepSeek-V4.1-Flash-NVFP4",
     "deepseek_v41_flash_nvfp4_dspark": "DeepSeek-V4.1-Flash-NVFP4",
+    "deepseek_v41_flash_1017_nvfp4_dspark": "DeepSeek-V4.1-Flash-1017-NVFP4",
     # GLM-5 FP8 (MoE)
     "glm_5_fp8": "GLM-5-FP8",
     # GLM-5.2 NVFP4 (MoE, MLA + DSA on the DeepSeek-V3.2 code path)
@@ -129,6 +128,10 @@ MODEL_PATH_DICT = {
     # is the separate Inferact-Kimi-K3-DSpark checkpoint, given per config as
     # `speculative_model`.
     "kimi_k3_nvfp4": "Kimi-K3-NVFP4",
+    # Kimi K3.1 Pro (KDA linear attention + DSA sparse MLA MoE, MXFP4 routed experts).
+    # Its DFlash2 drafter is the separate Kimi-K3.1-Dflash2-Preview checkpoint, given per
+    # config as `speculative_model`.
+    "kimi_k3.1_pro_mxfp4": "Kimi-K3.1-Pro",
     # Keys below are sanity-side aliases; some point to the same weights as
     # entries above but are kept under sanity's historical naming.
     "deepseek_v32_fp4": "DeepSeek-V3.2-Exp-FP4-v2",

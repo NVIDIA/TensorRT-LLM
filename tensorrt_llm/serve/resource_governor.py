@@ -27,6 +27,7 @@ from fastapi import FastAPI
 from starlette.responses import JSONResponse, Response
 
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.utils import ConversationMessage
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.chat_utils import (
@@ -42,7 +43,9 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.render import RenderResources, render_conversation_with_media
 
 
-def _chat_route_request(request: KVCacheTruncateRequest, extension: Any) -> ChatCompletionRequest:
+def _chat_route_request(
+    request: KVCacheTruncateRequest, extension: Any, res: Any = None
+) -> ChatCompletionRequest:
     """The chat request the chat route renders ``request``'s messages from.
 
     The model's serving extension derives chat-template kwargs from request-level fields (a
@@ -59,7 +62,7 @@ def _chat_route_request(request: KVCacheTruncateRequest, extension: Any) -> Chat
     if request.reasoning_effort is not None:
         fields["reasoning_effort"] = request.reasoning_effort
     chat_request = ChatCompletionRequest(**fields)
-    extension.apply_chat_extensions(chat_request)
+    extension.apply_chat_extensions_with_resources(chat_request, res)
     return chat_request
 
 
@@ -81,11 +84,16 @@ class ResourceGovernor:
         allow_request_chat_template: bool = False,
         harmony_adapter_factory: Optional[Callable] = None,
         chat_template: Optional[str] = None,
+        input_processor=None,
+        multimodal_server_config: Optional[MultimodalServerConfig] = None,
     ):
         self.resource_governor_queue = resource_governor_queue
+        # Carries the server's embeddings limit for the truncate routes.
+        self.multimodal_server_config = multimodal_server_config
         self.tokenizer = tokenizer
         self.model_config = model_config
         self.processor = processor
+        self.input_processor = input_processor
         # Server-side ``--chat_template``: the truncation must tokenize the
         # prompt the chat route executes, so it renders with the same template.
         self.chat_template = chat_template
@@ -164,7 +172,10 @@ class ResourceGovernor:
         """Convert chat messages to token IDs via chat template + tokenization."""
         conversation: List[ConversationMessage] = []
         conversation, mm_coroutines, mm_placeholder_counts, _ = parse_chat_messages_coroutines(
-            messages, self.model_config, None
+            messages,
+            self.model_config,
+            self.multimodal_server_config,
+            processor=self.input_processor,
         )
         rendered, _ = await render_conversation_with_media(
             self._render_resources(),
@@ -184,13 +195,14 @@ class ResourceGovernor:
     async def _truncate_kv_cache(self, request: KVCacheTruncateRequest) -> Response:
         try:
             ensure_request_chat_template_allowed(request, self.allow_request_chat_template)
-            extension = self._render_resources().extension
+            res = self._render_resources()
+            extension = res.extension
             tool_dicts = (
                 None
                 if request.tools is None
                 else [extension.serialize_tool(tool) for tool in request.tools]
             )
-            chat_request = _chat_route_request(request, extension)
+            chat_request = _chat_route_request(request, extension, res)
 
             messages_to_retain = (
                 await self._convert_messages(

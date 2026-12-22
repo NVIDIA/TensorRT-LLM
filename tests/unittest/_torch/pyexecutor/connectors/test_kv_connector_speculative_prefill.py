@@ -42,6 +42,7 @@ def _request(
     context_only: bool = True,
     generation_only: bool = False,
     dummy: bool = False,
+    max_new_tokens: int = 8,
 ) -> MagicMock:
     return connector_request(
         request_id,
@@ -49,6 +50,7 @@ def _request(
         generation_only=generation_only,
         dummy=dummy,
         attention_dp_dummy=dummy,
+        max_new_tokens=max_new_tokens,
     )
 
 
@@ -58,6 +60,7 @@ def _manager(
     stack: Optional[ExitStack] = None,
     capacity_only: bool = False,
     speculative_prefill_only: bool = True,
+    context_only: bool = False,
 ) -> KvCacheConnectorManager:
     """Build a manager; a tensor-parallel one enters its MPI patches into `stack`."""
     worker = SpecMock(capacity_only=capacity_only)
@@ -71,12 +74,16 @@ def _manager(
                 worker,
                 scheduler,
                 enable_attention_dp=True,
+                context_only=context_only,
                 speculative_prefill_only=speculative_prefill_only,
             )
     assert stack is not None, "a tensor-parallel manager needs MPI patches for the whole test"
     stack.enter_context(connector_mpi())
     return KvCacheConnectorManager(
-        worker, scheduler, speculative_prefill_only=speculative_prefill_only
+        worker,
+        scheduler,
+        context_only=context_only,
+        speculative_prefill_only=speculative_prefill_only,
     )
 
 
@@ -102,6 +109,42 @@ def test_speculative_prefill_rejects_generation_before_lookup(
     if not attention_dp:
         # Every rank raises, so none waits in the broadcast.
         _broadcast(manager).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "context_only, generation_only, max_new_tokens, rejected",
+    [
+        (False, False, 1, False),
+        (False, False, 4, True),
+        (False, True, 1, True),
+        (True, False, 4, False),
+    ],
+    ids=["one_token", "multi_token", "generation_only", "context_only"],
+)
+def test_a_context_server_admits_one_token_requests_through_every_check(
+    exit_stack: ExitStack,
+    context_only: bool,
+    generation_only: bool,
+    max_new_tokens: int,
+    rejected: bool,
+) -> None:
+    """With context_only and speculative_prefill_only both set, a one-token request finishes."""
+    manager = _manager(
+        attention_dp=False, stack=exit_stack, context_only=True, speculative_prefill_only=True
+    )
+    executor = object.__new__(PyExecutor)
+    executor.model_engine = None
+    executor.kv_connector_manager = manager
+    request = _request(
+        7, context_only=context_only, generation_only=generation_only, max_new_tokens=max_new_tokens
+    )
+
+    if rejected:
+        with pytest.raises(ValueError, match="context"):
+            PyExecutor._validate_request(executor, request)
+        return
+    _validate_connector_admission(manager, request)
+    assert manager.query_num_new_matched_tokens(request, 0) == (4, False)
 
 
 @pytest.mark.parametrize("capacity_only", [False, True])

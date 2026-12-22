@@ -22,7 +22,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import os
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 from typing import Mapping as TMapping
 
 import torch
@@ -30,7 +30,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import PretrainedConfig
 
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -41,9 +41,9 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
-from ..attention.backends.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from ..attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from ..attention.backends.fmha.registry import get_enabled_fmha_lib_classes
+from ..attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from ..attention.backends.interface import (
     AttentionForwardArgs,
     PositionalEmbeddingParams,
@@ -448,9 +448,9 @@ def _validate_sparse_attention_runtime_config(
             raise ValueError(
                 "MiniMax-M3 fuse_qkv_index_projection=True requires the 'msa' implementation."
             )
-        if getattr(sparse_config, "indexer_kv_dtype", None) != "fp8":
+        if getattr(sparse_config, "indexer_kv_dtype", None) not in ("fp8", "nvfp4"):
             raise ValueError(
-                "MiniMax-M3 fuse_qkv_index_projection=True requires indexer_kv_dtype='fp8'."
+                "MiniMax-M3 fuse_qkv_index_projection=True requires indexer_kv_dtype='fp8' or 'nvfp4'."
             )
         if (
             quant_config is None
@@ -699,6 +699,34 @@ class MiniMaxM3Gate(nn.Module):
         )
 
 
+def _build_gate(config: PretrainedConfig) -> MiniMaxM3Gate:
+    return MiniMaxM3Gate(
+        hidden_size=config.hidden_size,
+        num_experts=config.num_local_experts,
+        top_k=config.num_experts_per_tok,
+        routed_scaling_factor=float(getattr(config, "routed_scaling_factor", 1.0)),
+    )
+
+
+def _build_shared_expert(model_config: ModelConfig, layer_idx: int | None) -> GatedMLP | None:
+    config = model_config.pretrained_config
+    count = int(getattr(config, "n_shared_experts", 0) or 0)
+    if count <= 0:
+        return None
+    width = int(getattr(config, "shared_intermediate_size", None) or config.intermediate_size)
+    return _build_swiglu_oai_dense_mlp(
+        model_config=model_config,
+        intermediate_size=width * count,
+        layer_idx=layer_idx,
+        is_shared_expert=True,
+    )
+
+
+_MoEFactory = Callable[
+    [ModelConfig, int, torch.cuda.Stream, MiniMaxM3Gate, GatedMLP | None], nn.Module
+]
+
+
 class MiniMaxM3MoE(nn.Module):
     """M3 routed MoE block + shared expert.
 
@@ -762,11 +790,7 @@ class MiniMaxM3MoE(nn.Module):
     ):
         super().__init__()
         config = model_config.pretrained_config
-        self.hidden_dim = config.hidden_size
         self.ffn_dim = config.intermediate_size
-        self.num_experts = config.num_local_experts
-        self.top_k = config.num_experts_per_tok
-        self.routed_scaling_factor = float(getattr(config, "routed_scaling_factor", 1.0))
         self.enable_attention_dp = model_config.mapping.enable_attention_dp
         self.use_dp = self.enable_attention_dp
         self.mapping = model_config.mapping
@@ -788,12 +812,11 @@ class MiniMaxM3MoE(nn.Module):
         # ``e_score_correction_bias``, and the ``routing_method`` it
         # exposes to ``create_moe`` — same convention as DeepSeekV3 /
         # Laguna / Qwen3.
-        self.gate = MiniMaxM3Gate(
-            hidden_size=self.hidden_dim,
-            num_experts=self.num_experts,
-            top_k=self.top_k,
-            routed_scaling_factor=self.routed_scaling_factor,
-        )
+        self.gate = _build_gate(config)
+        self.hidden_dim = self.gate.hidden_size
+        self.num_experts = self.gate.num_experts
+        self.top_k = self.gate.top_k
+        self.routed_scaling_factor = self.gate.routed_scaling_factor
 
         # Routed branch produces local partial outputs; the external
         # AllReduce below combines routed + shared in a single round
@@ -821,20 +844,7 @@ class MiniMaxM3MoE(nn.Module):
         # (the external AllReduce below performs the combined
         # reduction) and so the LoRA module types match the shared-
         # expert convention.
-        n_shared = int(getattr(config, "n_shared_experts", 0) or 0)
-        if n_shared > 0:
-            shared_intermediate = (
-                int(getattr(config, "shared_intermediate_size", None) or config.intermediate_size)
-                * n_shared
-            )
-            self.shared_experts = _build_swiglu_oai_dense_mlp(
-                model_config=model_config,
-                intermediate_size=shared_intermediate,
-                layer_idx=layer_idx,
-                is_shared_expert=True,
-            )
-        else:
-            self.shared_experts = None
+        self.shared_experts = _build_shared_expert(model_config, layer_idx)
 
         # External AllReduce on the combined routed + shared output.
         # Skipped under Attention DP (each rank's tokens are independent
@@ -1343,20 +1353,17 @@ class MiniMaxM3Attention(Attention):
         if self.main_kv_is_fp8 or self.main_kv_is_nvfp4:
             return
         enabled_libs = get_enabled_fmha_lib_classes()
-        if FlashInferTrtllmGenFmha not in enabled_libs:
+        if TrtllmGenFmha not in enabled_libs:
             return
         first_native = next(
             (index for index, lib in enumerate(enabled_libs) if lib in NATIVE_FMHA_LIBS), None
         )
-        if first_native is not None and first_native < enabled_libs.index(FlashInferTrtllmGenFmha):
-            # A fallback-first policy cannot serve P128 cached prefill safely.
+        if first_native is not None and first_native < enabled_libs.index(TrtllmGenFmha):
+            # Only trtllm_gen among the native libraries serves P128 cached prefill.
             return
-        if not FlashInferTrtllmGenFmha.is_environment_available():
-            return
-        if get_sm_version() == 107:
-            # SM107 admits the library only for the KV manager's extra page sizes
-            # (the Eagle3 draft layers at 128-token pages). Dense layers keep SDPA
-            # there, as before SM107 was admitted.
+        if not is_blackwell_datacenter():
+            # SM107 runs only the Eagle3 draft layers (128-token pages) on trtllm-gen;
+            # the dense layers keep SDPA there.
             return
         # Q/K norm and partial RoPE run in the model before backend dispatch.
         native_attn = TrtllmAttention(
@@ -1369,7 +1376,7 @@ class MiniMaxM3Attention(Attention):
             pos_embd_params=None,
             skip_create_weights_in_init=model_config.skip_create_weights_in_init,
         )
-        if not FlashInferTrtllmGenFmha.is_available(native_attn):
+        if not TrtllmGenFmha.is_available(native_attn):
             return
         self.attn = native_attn
         self.support_fused_qkv = self.attn.support_fused_qkv()
@@ -2680,6 +2687,7 @@ class MiniMaxM3DecoderLayer(DecoderLayer):
         model_config: "ModelConfig[PretrainedConfig]",
         layer_idx: int,
         aux_stream_dict: Dict[AuxStreamType, torch.cuda.Stream],
+        moe_factory: _MoEFactory | None = None,
     ):
         super().__init__()
         config = model_config.pretrained_config
@@ -2703,11 +2711,18 @@ class MiniMaxM3DecoderLayer(DecoderLayer):
 
         _, moe_layer_ids = get_moe_layer_ids(config)
         if layer_idx in moe_layer_ids:
-            self.block_sparse_moe = MiniMaxM3MoE(
-                model_config=model_config,
-                aux_stream_dict=aux_stream_dict,
-                layer_idx=layer_idx,
-            )
+            if moe_factory is None:
+                self.block_sparse_moe = MiniMaxM3MoE(
+                    model_config=model_config, aux_stream_dict=aux_stream_dict, layer_idx=layer_idx
+                )
+            else:
+                self.block_sparse_moe = moe_factory(
+                    model_config,
+                    layer_idx,
+                    aux_stream_dict[AuxStreamType["MoeShared"]],
+                    _build_gate(config),
+                    _build_shared_expert(model_config, layer_idx),
+                )
             self.mlp = None
         else:
             dense_intermediate = int(
@@ -2942,7 +2957,9 @@ class MiniMaxM3DecoderLayer(DecoderLayer):
 class MiniMaxM3Model(DecoderModel):
     """M3 text decoder model."""
 
-    def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
+    def __init__(
+        self, model_config: "ModelConfig[PretrainedConfig]", moe_factory: _MoEFactory | None = None
+    ):
         _validate_sparse_attention_runtime_config(model_config)
         super().__init__(model_config)
         quant_config = model_config.quant_config
@@ -2971,7 +2988,9 @@ class MiniMaxM3Model(DecoderModel):
 
         self.layers = nn.ModuleList(
             [
-                MiniMaxM3DecoderLayer(model_config, layer_idx, self.aux_stream_dict)
+                MiniMaxM3DecoderLayer(
+                    model_config, layer_idx, self.aux_stream_dict, moe_factory=moe_factory
+                )
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
@@ -3125,6 +3144,9 @@ def _fold_gemma_boundary_norm_weights(weights):
 class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, PretrainedConfig]):
     """Text-only M3 model."""
 
+    supports_prompt_embeds = True
+    _moe_factory: _MoEFactory | None = None
+
     # Preserve M3's hand-fused eager decode and above-ceiling prefill paths,
     # including MXFP8 decode-graph backend tuning, instead of the FX fallback.
     use_fx_for_pcg_fallback = False
@@ -3160,7 +3182,7 @@ class MiniMaxM3ForCausalLM(SpecDecOneEngineForCausalLM[MiniMaxM3Model, Pretraine
             # Keep its modules and shared draft cache on their established FP8
             # representation while the target remains NVFP4.
             model_config.extra_attrs["draft_kv_cache_quant_algo_override"] = QuantAlgo.FP8
-        super().__init__(MiniMaxM3Model(model_config), model_config)
+        super().__init__(MiniMaxM3Model(model_config, type(self)._moe_factory), model_config)
 
     def load_weights(
         self,
@@ -3296,6 +3318,9 @@ class MiniMaxM3VLForConditionalGeneration(MiniMaxM3ForCausalLM):
     ``multi_modal_projector.*`` and ``patch_merge_mlp.*`` checkpoint
     blobs under that namespace.
     """
+
+    # forward fuses images only when inputs_embeds is None.
+    supports_prompt_embeds = False
 
     # The vision encoder calls SDPA directly.
     supported_encoder_attention_backends = {"vision": frozenset()}

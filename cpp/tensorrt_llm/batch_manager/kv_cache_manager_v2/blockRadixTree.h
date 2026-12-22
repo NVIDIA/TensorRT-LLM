@@ -339,6 +339,10 @@ struct Block : NodeBase, EnableSharedFromThis<Block>
     static std::vector<SharedPtr<Block>> clearStaleBlocksAfterPageUnlink(
         Block& block, LifeCycleId lcIdx, LifeCycle const& lc);
 
+    // Whether unlinking a page of life cycle `lc` from `block` removes the block's subtree in
+    // clearStaleBlocksAfterPageUnlink(): the page covers a prefix its descendants need.
+    static bool unlinkRemovesSubtree(Block const& block, LifeCycle const& lc);
+
     // Reclaim every page held by this block: null each page's back-pointer and, for
     // DROPPABLE pages still scheduled for eviction, remove them from the eviction
     // controller (releasing their storage slots). Idempotent. Cleanup is normally

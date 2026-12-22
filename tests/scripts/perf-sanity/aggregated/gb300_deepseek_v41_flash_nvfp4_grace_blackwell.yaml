@@ -3,7 +3,7 @@
 
 # DeepSeek-V4.1-Flash NVFP4 on one 4xGB300 tray, 8k/1k, embedded DSpark k=5.
 # Two shapes, the same ones the CI accuracy gate
-# TestDeepSeekV41::test_gsm8k_dspark[nvfp4-tp4 / nvfp4-dp4] runs: TEP4
+# TestDeepSeekV41::test_gsm8k_dspark runs with the 1017 checkpoint: TEP4
 # (attention TP) at low concurrency and DEP4 (attention DP) at high
 # concurrency. Engine settings follow that gate: TRTLLM MoE, NCCL all-reduce,
 # CSA2 sparse attention, FP8 KV cache, V4.1 chat renderer.
@@ -11,7 +11,7 @@
 # the DSpark k=5 golden value with thinking on), as in the AgentX recipe, so
 # the numbers measure the runtime rather than draft quality on random prompts.
 metadata:
-  model_name: deepseek_v41_flash_nvfp4_dspark
+  model_name: deepseek_v41_flash_1017_nvfp4_dspark
   supported_gpus:
   - GB300
 hardware:
@@ -19,8 +19,8 @@ hardware:
 server_configs:
   # 8k1k - TEP4 (attention TP4, MoE EP4), DSpark k=5, low concurrency
   - name: "v41_flash_nvfp4_tep4_dspark5_8k1k"
-    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51"
-    model_name: "deepseek_v41_flash_nvfp4_dspark"
+    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1"
+    model_name: "deepseek_v41_flash_1017_nvfp4_dspark"
     tensor_parallel_size: 4
     moe_expert_parallel_size: 4
     pipeline_parallel_size: 1
@@ -48,7 +48,7 @@ server_configs:
       decoding_type: 'DSpark'
       max_draft_len: 5
       block_size: 5
-      speculative_model: DeepSeek-V4.1-Flash-NVFP4
+      speculative_model: DeepSeek-V4.1-Flash-1017-NVFP4
     client_configs:
       - name: "con8_iter10_8k1k"
         concurrency: 8
@@ -59,8 +59,8 @@ server_configs:
 
   # 8k1k - DEP4 (attention DP4, MoE EP4), DSpark k=5, high concurrency
   - name: "v41_flash_nvfp4_dep4_dspark5_8k1k"
-    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51"
-    model_name: "deepseek_v41_flash_nvfp4_dspark"
+    server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51 TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1"
+    model_name: "deepseek_v41_flash_1017_nvfp4_dspark"
     tensor_parallel_size: 4
     moe_expert_parallel_size: 4
     pipeline_parallel_size: 1
@@ -92,7 +92,7 @@ server_configs:
       decoding_type: 'DSpark'
       max_draft_len: 5
       block_size: 5
-      speculative_model: DeepSeek-V4.1-Flash-NVFP4
+      speculative_model: DeepSeek-V4.1-Flash-1017-NVFP4
     client_configs:
       - name: "con256_iter5_8k1k"
         concurrency: 256

@@ -22,12 +22,26 @@ Scope: this directory and its descendants. Supplements the repository-root
 ## CPU-only pytest thread budget
 
 Keep `TESTER_CPU_ONLY_CORES` as the single CPU-only worker budget: it controls
-both the test container's CPU requests/limits and the pytest process's
+both the test container's CPU limit and the pytest process's
 `OMP_NUM_THREADS` / `MKL_NUM_THREADS`, inherited by unittest subprocesses.
+`TESTER_CPU_ONLY_CORES_REQUEST` is the CPU the scheduler reserves for the pod;
+keep it at or below the budget. Tests size their threads for the budget, which
+the pod reaches when its node has idle CPU.
+A unittest entry that runs with N pytest-xdist workers gives each worker an
+equal share of that budget, `max(1, budget // N)` threads; its serial phases
+keep the whole budget (`tests/integration/defs/test_unittests.py`).
 Keep this setting a positive whole-number CPU count, not a millicore value such
 as `1500m`: it is also passed directly to the native thread-count variables.
 Apply these startup limits only to `CPU-` test stages. GPU-stage thread policy
 is outside this setting's scope; a shared pod CPU limit is not a per-rank budget.
+
+## Coverage reports
+
+- Keep `cbts_pystart_report.tar.gz` and its `cbts_touchmap.sqlite` and
+  `cbts_report/index.html` members: the selector, web publisher, and history reader consume them.
+- Generate only the summary by default; use `pystart-report --out-dir=<dir> --full-html`
+  when per-file pages are needed. Keep AI analysis parallel with artifact tasks by running
+  its HTTP request on the agent through `sh`, with bounded connection and request times.
 
 ## Stage maintenance
 

@@ -509,6 +509,7 @@ def _run_large_address_gap_int32_safe_test():
     )
 
     # Verify: all valid SWA indices are int32-safe and relative to swa_pool
+    assert isinstance(global_indices, torch.Tensor)
     assert global_indices.dtype == torch.int32, f"Expected int32 output, got {global_indices.dtype}"
     swa_region = global_indices[:, :window_size]
     compress_region = global_indices[:, window_size:]

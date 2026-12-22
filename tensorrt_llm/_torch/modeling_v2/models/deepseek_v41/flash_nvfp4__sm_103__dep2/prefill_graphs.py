@@ -32,6 +32,7 @@ from typing import Callable, Optional, Sequence, Tuple
 import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.configs.deepseek_v41 import decoder_pass_buckets
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     BreakableCUDAGraph,
     BreakableCUDAGraphCapture,
@@ -57,15 +58,6 @@ def forks_in_capture() -> bool:
     return getattr(_capture, "forks", False)
 
 
-def decoder_pass_buckets(window: int, max_rows: int) -> Tuple[int, ...]:
-    """Multiples of the replay window at most 1.5x apart, up to `max_rows` (stock's `decoder_pass_buckets`)."""
-    buckets, units = [], 1
-    while units * window < max_rows:
-        buckets.append(units * window)
-        units = units + 1 if units < 4 else units * 3 // 2
-    return (*buckets, max_rows)
-
-
 @dataclass
 class PassLive:
     """What the eager breaks of a pass graph read at each replay: the live rows of this rank, the step context their
@@ -88,16 +80,46 @@ class PassGraphPool:
     def __init__(self):
         self._handle = None
         self._holders = 0
+        self._abandoned = False
         self._stream: Optional[torch.cuda.Stream] = None
 
     def acquire(self):
         if not self._holders:  # a pool whose graphs are all gone cannot be shared again
             self._handle = torch.cuda.graph_pool_handle()
+            self._abandoned = False
         self._holders += 1
         return self._handle
 
-    def release(self) -> None:
+    def release(
+        self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
+    ) -> None:
+        """Release one pass holder and finalize NCCL window ownership on the last release.
+
+        Args:
+            release_nccl_window_owners: Release shared NCCL window ownership on
+                the final holder release unless the pool was abandoned.
+            abandon_nccl_window_owners: Mark the pool abandoned so the final
+                holder release drops ownership without collective release.
+        """
+        if abandon_nccl_window_owners:
+            self._abandoned = True
         self._holders -= 1
+        if self._holders <= 0:
+            self._holders = 0
+            pool = self._handle
+            self._handle = None
+            abandoned = self._abandoned
+            self._abandoned = False
+            if pool is not None:
+                from tensorrt_llm._torch.nccl_window_graph import (
+                    abandon_nccl_window_graph_owner,
+                    release_nccl_window_graph_owner,
+                )
+
+                if abandoned:
+                    abandon_nccl_window_graph_owner(pool)
+                elif release_nccl_window_owners:
+                    release_nccl_window_graph_owner(pool)
 
     def stream(self, device: torch.device) -> torch.cuda.Stream:
         if self._stream is None:
@@ -148,13 +170,24 @@ class _PassGraph:
     def captured(self) -> bool:
         return bool(self._graphs)
 
-    def reset(self) -> None:
+    def reset(
+        self, *, release_nccl_window_owners: bool = True, abandon_nccl_window_owners: bool = False
+    ) -> None:
+        """Reset captured graphs and release this pass's hold on the shared pool.
+
+        Args:
+            release_nccl_window_owners: Forwarded to ``PassGraphPool.release``.
+            abandon_nccl_window_owners: Forwarded to ``PassGraphPool.release``.
+        """
         for captured in self._graphs.values():
             captured.graph.reset()
         self._graphs.clear()
         self._inputs = self._row_ids = self._live_rows = None
         if self._pool is not None:
-            self._pool_source.release()
+            self._pool_source.release(
+                release_nccl_window_owners=release_nccl_window_owners,
+                abandon_nccl_window_owners=abandon_nccl_window_owners,
+            )
         self._pool = None
 
     def _tuning(self) -> bool:
@@ -234,8 +267,8 @@ class _PassGraph:
                     self._graphs[bucket] = _Captured(
                         graph, tuple(make_weak_ref(t) for t in outputs)
                     )
-        except Exception:
-            self.reset()
+        except BaseException:
+            self.reset(release_nccl_window_owners=False, abandon_nccl_window_owners=True)
             raise
         finally:
             _capture.forks = False

@@ -14,7 +14,8 @@
 # limitations under the License.
 """TensorRT-LLM text implementation for Qwen3.8-Flash-Next checkpoints."""
 
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+import inspect
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
 import torch
 from torch import nn
@@ -23,12 +24,16 @@ from transformers import PretrainedConfig
 if TYPE_CHECKING:
     from ...models.modeling_utils import QuantConfig
 
+from ..._errors import UnsupportedError
 from ...inputs import (
     ContentFormat,
+    ExtraProcessedInputs,
     MultimodalPlaceholderMetadata,
     MultimodalPlaceholderPlacement,
+    TextPrompt,
     register_input_processor,
 )
+from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.sparse.qsa.indexer import QSAIndexer
 from ..attention.backends.sparse.qsa.params import QSASparseParams
@@ -76,6 +81,7 @@ from .modeling_utils import (
     register_auto_model,
     register_vision_encoder,
     remove_weights,
+    resolve_text_recurrent_state_dtype,
 )
 
 _PendingBlockOutput = torch.Tensor | _DeferredSharedExpertFinalize
@@ -619,6 +625,7 @@ class Qwen4ExpModel(DecoderModel):
         # ``input_ids``), so no decode information is lost. Prefill reuses the
         # device mirror already owned by attention metadata below.
         uniform_row_width = None
+        sequence_lengths = None
         if is_decode:
             input_ids = input_ids[:num_seq]
             seq_lens = None
@@ -1159,14 +1166,37 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
     # The GDN layers' Mamba metadata, whichever cache manager serves the model.
     mamba_metadata_cls = GDNMambaMetadata
 
+    supports_prompt_embeds = True
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Per-layer n-gram embeddings read ids; embedding rows use their placeholder id."""
+        return {"orig_input_ids": input_ids}
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         _normalize_qwen35_exclude_modules(model_config)
         _normalize_qwen35_quant_config_dict(model_config)
         spec_config = getattr(model_config, "spec_config", None)
-        if spec_config is not None and spec_config.spec_dec_mode.is_mtp_one_model():
-            # The checkpoint contains one trained layer. Multi-token drafting
-            # replays that layer recurrently rather than expecting distinct weights.
-            model_config.pretrained_config.num_nextn_predict_layers = 1
+        if spec_config is not None:
+            mode = spec_config.spec_dec_mode
+            if mode.is_mtp_one_model() and not spec_config.use_dynamic_tree:
+                # The checkpoint contains one trained layer, replayed for each draft token.
+                model_config.pretrained_config.num_nextn_predict_layers = 1
+            elif mode.use_one_engine() or mode.has_spec_drafter():
+                if mode.is_mtp_vanilla():
+                    reason = (
+                        "does not support dynamic trees with vanilla MTP (use_dynamic_tree=True)"
+                    )
+                else:
+                    name = spec_config.decoding_type
+                    if mode.is_mtp_eagle_one_model():
+                        name = "MTP-Eagle (use_dynamic_tree=True)"
+                    reason = f"cannot roll back PLE and QSA state with {name}"
+                raise UnsupportedError(
+                    f"Qwen4-Exp {reason}. "
+                    "Use vanilla MTP or linear MTP-Eagle with use_dynamic_tree=False."
+                )
         SpecDecOneEngineForCausalLM.__init__(
             self,
             Qwen4ExpModel(model_config),
@@ -1211,26 +1241,29 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         """
         params = get_gdn_cache_params(pretrained_config, quant_config=quant_config)
         ple = extract_qwen4_exp_ple_cache_params(pretrained_config)
-        ple_planes = (
-            StatePlaneSpec(
-                role=PLE_CONV_STATE,
-                shape=(ple.short_conv_channels, ple.short_conv_state_len),
-                dtype=ple.conv_state_dtype,
-            ),
-            StatePlaneSpec(
-                role=PLE_NGRAM_CONTEXT,
-                shape=(ple.ngram_context_len,),
-                dtype=torch.int64,
-            ),
-        )
-        return recurrent_state_spec_from_mamba_params(
-            params,
-            conv_sections="q_k_v",
-            extra_planes={
+        extra_planes: dict[int, tuple[StatePlaneSpec, ...]] = {}
+        if any(ple.ple_layer_mask):
+            ple_planes = (
+                StatePlaneSpec(
+                    role=PLE_CONV_STATE,
+                    shape=(ple.short_conv_channels, ple.short_conv_state_len),
+                    dtype=ple.conv_state_dtype,
+                ),
+                StatePlaneSpec(
+                    role=PLE_NGRAM_CONTEXT,
+                    shape=(ple.ngram_context_len,),
+                    dtype=torch.int64,
+                ),
+            )
+            extra_planes = {
                 layer_idx: ple_planes
                 for layer_idx, has_ple in enumerate(ple.ple_layer_mask)
                 if has_ple
-            },
+            }
+        return recurrent_state_spec_from_mamba_params(
+            params,
+            conv_sections="q_k_v",
+            extra_planes=extra_planes,
         )
 
     @staticmethod
@@ -1239,6 +1272,14 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
         return Qwen4ExpHybridCacheManager
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the flattened hyper-connection hidden width passed to MTP."""
+        hidden_size = getattr(pretrained_config, "hidden_size", None)
+        if hidden_size is None:
+            return None
+        return hidden_size * getattr(pretrained_config, "hc_count", 1)
 
     def load_weights(
         self,
@@ -1284,11 +1325,148 @@ _QWEN4_EXP_VL_PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 )
 
 
+def _processor_process_images(self: Any, images: Any, **kwargs: Any):
+    """Fallback for transformers 5.10 ``ProcessorMixin._process_images``."""
+    from transformers.image_utils import make_flat_list_of_images
+
+    processed = self.image_processor(images, **kwargs)
+    replacements = (
+        [
+            self.replace_image_token(processed, image_idx=idx, **kwargs)
+            for idx in range(len(make_flat_list_of_images(images)))
+        ]
+        if getattr(self, "image_token", None) is not None
+        else []
+    )
+    return processed, replacements
+
+
+def _processor_process_videos(self: Any, videos: Any, **kwargs: Any):
+    """Fallback for transformers 5.10 ``ProcessorMixin._process_videos``."""
+    from transformers.video_utils import make_batched_videos
+
+    # Keep video_metadata for replace_video_token; the outer processor strips it if requested.
+    processed = self.video_processor(videos, **{**kwargs, "return_metadata": True})
+    replacements = (
+        [
+            self.replace_video_token(processed, video_idx=idx, **kwargs)
+            for idx in range(len(make_batched_videos(videos)))
+        ]
+        if getattr(self, "video_token", None) is not None
+        else []
+    )
+    return processed, replacements
+
+
+# ``ProcessorMixin`` members added in transformers 5.10 that remote checkpoint processors
+# (e.g. Qwen4-35B-A3B) call on older releases (repo currently pins transformers==5.5.4).
+# Safe to remove once transformers>=5.10 is required.
+_PROCESSOR_MIXIN_FALLBACKS: Dict[str, Any] = {
+    "skip_tensor_conversion": ["video_metadata", "text_replacement_offsets"],
+    "unused_input_names": property(lambda self: []),
+    "_process_images": _processor_process_images,
+    "_process_videos": _processor_process_videos,
+}
+
+
+def _add_processor_mixin_helpers(processor_cls: type) -> None:
+    """Backfill missing transformers 5.10 ``ProcessorMixin`` helpers on a remote processor class.
+
+    Only classes loaded from checkpoint remote code (``transformers_modules.*``) are modified,
+    and existing attributes are never overwritten.
+    """
+    if not processor_cls.__module__.startswith("transformers_modules."):
+        return
+    for name, member in _PROCESSOR_MIXIN_FALLBACKS.items():
+        if not hasattr(processor_cls, name):
+            setattr(processor_cls, name, list(member) if isinstance(member, list) else member)
+
+
+def _has_media_items(value: Any) -> bool:
+    """Return whether a multimodal modality payload carries at least one item without truth-testing tensors."""
+    if value is None:
+        return False
+    if isinstance(value, (list, tuple)):
+        return len(value) > 0
+    return True
+
+
+class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
+    """Qwen3-VL input processor with compatibility shims and native input_ids multimodal support."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _add_processor_mixin_helpers(type(self.processor))
+        processor_call = getattr(self.processor, "__call__", None)
+        try:
+            self._supports_token_id_mm_expansion = (
+                callable(processor_call)
+                and "input_ids" in inspect.signature(processor_call).parameters
+            )
+        except (TypeError, ValueError):
+            self._supports_token_id_mm_expansion = False
+
+    @property
+    def supports_token_id_mm_expansion(self) -> bool:
+        return self._supports_token_id_mm_expansion
+
+    @property
+    def prefers_native_mm_token_ids(self) -> bool:
+        return self._supports_token_id_mm_expansion
+
+    @torch.inference_mode()
+    def call_with_token_ids(
+        self,
+        inputs: TextPrompt,
+        sampling_params: SamplingParams,
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        if not self.supports_token_id_mm_expansion:
+            return super().call_with_token_ids(inputs, sampling_params)
+        prompt_token_ids = list(inputs["prompt_token_ids"])
+        mm_data = inputs.get("multi_modal_data") or {}
+        if not _has_media_items(mm_data.get("image")) and not _has_media_items(
+            mm_data.get("video")
+        ):
+            if sampling_params is not None and sampling_params.truncate_prompt_tokens is not None:
+                prompt_token_ids = prompt_token_ids[-sampling_params.truncate_prompt_tokens :]
+            for modality, token_id in (
+                ("image", getattr(self.config, "image_token_id", None)),
+                ("video", getattr(self.config, "video_token_id", None)),
+            ):
+                if token_id is not None and token_id in prompt_token_ids:
+                    count = prompt_token_ids.count(token_id)
+                    raise ValueError(
+                        f"got 0 {modality}(s) but input_ids carry {count} {modality} placeholder(s)"
+                    )
+            return prompt_token_ids, None
+        processed = self._preprocess(
+            None, mm_data, inputs.get("mm_processor_kwargs") or {}, input_ids=prompt_token_ids
+        )
+        return self._package_processed_inputs(processed)
+
+    def _attach_multimodal_embeddings_impl(
+        self,
+        inputs: TextPrompt,
+        multimodal_embedding: Dict[str, Any],
+        sampling_params: SamplingParams,
+    ) -> Tuple[List[int], Optional[ExtraProcessedInputs]]:
+        if inputs.get("prompt_token_ids") is not None and inputs.get("prompt") is None:
+            inputs = self._detokenize_to_text_prompt(inputs, sampling_params)
+        return super()._attach_multimodal_embeddings_impl(
+            inputs, multimodal_embedding, sampling_params
+        )
+
+
 @register_vision_encoder(Qwen3VisionModelBase, vlm_base_model=Qwen3VisionModel)
 @register_auto_model("Qwen4ExpForConditionalGeneration")
 @register_input_processor(
-    Qwen3VLInputProcessorBase,
+    Qwen4ExpInputProcessor,
     model_type="qwen4_exp",
+    placeholder_metadata=_QWEN4_EXP_VL_PLACEHOLDER_METADATA,
+)
+@register_input_processor(
+    Qwen4ExpInputProcessor,
+    model_type="qwen4_moe",
     placeholder_metadata=_QWEN4_EXP_VL_PLACEHOLDER_METADATA,
 )
 class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
@@ -1299,6 +1477,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     supports_encoder_cache = True
     # The inner decoder's GDN layers read it.
     mamba_metadata_cls = Qwen4ExpForCausalLM.mamba_metadata_cls
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
@@ -1311,20 +1490,31 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         return "V2"
 
     @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the Qwen4-Exp text config nested under ``text_config``."""
+        return getattr(pretrained_config, "text_config", None) or pretrained_config
+
+    @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
     ) -> RecurrentStateSpec:
         """Return the text core's declaration, read from ``text_config``."""
-        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
         return Qwen4ExpForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the text core's cache manager class."""
-        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
         return Qwen4ExpForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the text core's MTP hidden width, read from ``text_config``."""
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
+        return Qwen4ExpForCausalLM.get_mtp_hidden_size(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs) -> None:
         kwargs["vision_model_class"] = Qwen3VisionModel

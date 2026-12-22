@@ -11,7 +11,7 @@ fused in, under TP), the q projections (``q_a``, its RMSNorm, ``q_b``), the q ro
 block with per-token KV bounds (every block row sees the whole block), ``v_b`` un-absorption, ``o_proj`` and its
 all-reduce with the residual add and the post-attention RMSNorm, the SiLU-and-mul MLP; then the final norm. These are
 the ops of the built-in ``MLADSparkForCausalLM`` on its CUTEDSL backend, in its order. Its other two backends match
-the built-in ones too: TRTLLM stores the block's latents the same way, runs ``k3_dspark_mla_paged_decode`` (flashinfer
+the built-in ones too: TRTLLM stores the block's latents the same way, runs ``k3_dspark_mla_paged_decode`` (native
 TRTLLM-Gen, causal over the block) and merges in the block's strict upper triangle, attended eagerly, by
 log-sum-exp; VANILLA runs an eager torch attention over the gathered context and the block (the block's latents not
 stored).
@@ -49,7 +49,7 @@ from .ops.attention.k3_dspark_mla import (
     k3_dspark_rope_into,
 )
 
-# The flashinfer / CuTe DSL scratch the block decode reserves (the built-in MLA DSpark drafter's size).
+# The TRTLLM-Gen and CuTe DSL block decoders use the same workspace size as the built-in drafter.
 _MLA_DECODE_WORKSPACE_BYTES = 256 * 1024 * 1024
 
 
@@ -76,43 +76,28 @@ def _block_upper_triangle(block_size: int, device) -> torch.Tensor:
     return (idx.view(1, block_size) > idx.view(block_size, 1)).view(1, block_size, 1, block_size)
 
 
-def _attention_backend_unavailability_reason(backend: str) -> Optional[str]:
-    """Why this build cannot run ``backend``'s block decode, or None: CUTEDSL's CuTe DSL decode with KV bounds,
-    TRTLLM's flashinfer MLA decode; VANILLA, the eager torch decode, always runs."""
-    if backend == "CUTEDSL":
-        return _mla_ops.mla_decode_unavailability_reason()
-    if backend == "TRTLLM":
-        return _mla_ops.mla_paged_decode_unavailability_reason()
-    return None
-
-
 def resolve_attention_backend(requested: str) -> str:
-    """The block decode for ``attention_backend`` ``requested``, resolved as the built-in MLA DSpark drafter resolves
-    it: AUTO is CUTEDSL (``drafter_config.MLA_DEFAULT_ATTENTION_BACKEND``), with no fallback; a backend must be one of
-    ``drafter_config.MLA_ATTENTION_BACKENDS`` and runnable here. ``route`` checks the same refusals first
-    (``drafter_config.mla_attention_backend_refusal``), except whether the CuTe DSL decode is registered.
+    """Resolve the MLA block decode. AUTO requires CUTEDSL with per-token KV bounds.
 
     Raises:
-        ValueError: AUTO with CUTEDSL unavailable, an unknown backend, or an explicit backend unavailable here.
+        ValueError: Unknown backend or unavailable CuTe DSL decode for AUTO or CUTEDSL.
     """
-    name = "K3MLADSparkDrafter"
-    backend = requested
-    if requested == "AUTO":
-        default = _drafter_config.MLA_DEFAULT_ATTENTION_BACKEND
-        reason = _attention_backend_unavailability_reason(default)
-        if reason is not None:
-            raise ValueError(
-                f"{name} has no usable attention backend: its default {default!r} is unavailable "
-                f"({reason}) and this family does not degrade."
-            )
-        backend = default
-    reason = _drafter_config.mla_unknown_attention_backend(backend)
+    reason = _drafter_config.mla_unknown_attention_backend(requested)
     if reason is not None:
         raise ValueError(reason)
-    reason = _attention_backend_unavailability_reason(backend)
-    if reason is not None:
-        raise ValueError(_drafter_config.requested_backend_unavailable(name, backend, reason))
-    return backend
+    backend = _drafter_config.MLA_DEFAULT_ATTENTION_BACKEND if requested == "AUTO" else requested
+    if backend != "CUTEDSL":
+        return backend
+    reason = _mla_ops.mla_decode_unavailability_reason()
+    if reason is None:
+        return backend
+    name = "K3MLADSparkDrafter"
+    if requested == "AUTO":
+        raise ValueError(
+            f"{name} has no usable attention backend: its default {backend!r} is unavailable "
+            f"({reason}) and this family does not degrade."
+        )
+    raise ValueError(_drafter_config.requested_backend_unavailable(name, backend, reason))
 
 
 def _yarn_get_mscale(scale: float, mscale: float = 1.0) -> float:
@@ -674,14 +659,12 @@ class K3MLADSparkDrafter(nn.Module):
         self._cute_dsl_checked_shape = key
 
     def _block_decode_variant(self, paged: bool) -> str:
-        """The block decode this step runs (the built-in ``_mla_block_decode_variant``): ``eager`` on VANILLA or on the
-        private arena (no page table for a kernel); ``cute_dsl`` on CUTEDSL; on TRTLLM ``trtllm_gen`` where
-        flashinfer's MLA decode imports, else ``eager``."""
+        """Use eager attention for VANILLA and the private arena, which lacks page tables."""
         if not paged or self.dflash_attention_backend == "VANILLA":
             return "eager"
         if self.dflash_attention_backend == "CUTEDSL":
             return "cute_dsl"
-        return "trtllm_gen" if _mla_ops.mla_paged_decode_kernel() is not None else "eager"
+        return "trtllm_gen"
 
     def _eager_attention(self, query, ctx, blk_kv, key_valid, batch: int) -> torch.Tensor:
         """Absorbed-MLA attention of ``query`` [B, T, H, 576] over the context latents ``ctx`` [B, C, 576] and the

@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Metadata-push routing and fused non-deterministic token communication."""
 
 import dataclasses
@@ -179,6 +181,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
         self._validate_desc_inputs(problem_desc, impl_desc)
 
+        self.poll_ns = 32 if impl_desc.get("tight_spin", False) else 150
         self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
         self.world_size = problem_desc["world_size"]
         self.ranks_per_node = impl_desc.get("ranks_per_node", self.world_size)
@@ -726,7 +729,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             source_base_ready = self._device_workspace.ptr(self.source_base_ready_region)
             if self._router_thread_idx == Int32(0):
                 while cute.arch.load(source_base_ready, Int32, sem="acquire", scope="gpu") != Int32(1):
-                    nanosleep(150)
+                    nanosleep(self.poll_ns)
             cute.arch.sync_threads()
             iket.range_pop()
 
@@ -769,7 +772,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             while cute.arch.load(histogram_done, Int32, sem="acquire", scope="gpu") != Int32(
                 self.router_data_cta_count
             ):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
         cute.arch.sync_threads()
         iket.range_pop()
 
@@ -836,9 +839,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             while cute.arch.load(sorted_metadata_ready, Int32, sem="acquire", scope="gpu") != Int32(
                 self.router_data_cta_count
             ):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
             while cute.arch.load(push_table_ready, Int32, sem="acquire", scope="gpu") != Int32(1):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
         cute.arch.sync_threads()
 
         # Partition the push by route index, not by expert: one warp per expert serialises that expert's whole route
@@ -1031,7 +1034,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         iket.range_push("router.wait_sizes_ready")
         if self._router_thread_idx == Int32(0):
             while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.ranks_per_node):
-                nanosleep(150)
+                nanosleep(self.poll_ns)
             # The acquire made the peers' rows visible to this thread's generic proxy; the bulk
             # copy below reads them through the async proxy (fence.proxy.async.global orders the two).
             cute.arch.fence_proxy("async.global")
@@ -1178,7 +1181,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         for register_idx in cutlass.range_constexpr(elements_per_thread):
             if cutlass.const_expr(topk_indices.dtype.width == 64):
                 expert_registers[register_idx] = raw_indices_i32[2 * register_idx]
-            token_idx, _ = self._router_value_coordinate(register_idx, topk_indices.dtype)
+            token_idx, topk_slot = self._router_value_coordinate(register_idx, topk_indices.dtype)
             if cutlass.const_expr(self.adaptive_route_experts > 0):
                 # Expert ids: count the live rows' picks and route each through the layer's tables; any other
                 # id becomes -1, which the slot test below drops.
@@ -1193,6 +1196,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                         token_idx,
                         self._router_local_rank,
                     )
+                    if cutlass.const_expr(self.dropped_pick_cells is not None):
+                        if expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count):
+                            self._zero_dropped_pick_cells(self._device_workspace, token_idx * Int32(self.topk) + topk_slot)
                 else:
                     expert_registers[register_idx] = Int32(-1)
                 is_invalid = expert_registers_u32[register_idx] >= cutlass.Uint32(self.expert_count)
@@ -1368,6 +1374,13 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         return device_workspace.tensor(self.fc1_activation_scales_region)
 
 
+_MetadataPushRouter._router_kernel.set_name_prefix(
+    _MetadataPushRouter.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class TokenCommNonDeterministic(KernelComponent):
     """Public fused-kernel token communication component."""
 
@@ -1445,6 +1458,8 @@ class TokenCommNonDeterministic(KernelComponent):
             "ring_token_blocks": OptionalRequirement(Optional[int]),
             "ring_retire_region": OptionalRequirement(Optional[str]),
             "ring_retire_threshold": OptionalRequirement(Optional[int]),
+            "nvlink_barrier_mode": OptionalRequirement(str),
+            "grid_sync_spin_ns": OptionalRequirement(int),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -1522,13 +1537,29 @@ class TokenCommNonDeterministic(KernelComponent):
         self.dispatch_sf_group = impl_desc.get("dispatch_sf_group", 1)
         self.token_in_stage_split = impl_desc.get("token_in_stage_split", False)
         self._token_in_stage_chunk_count = 2 if self.token_in_stage_split else 1
-        # One-round push dispatch (``_OneRoundRouter``): the router launch pushes payloads and records, and
-        # ``token_in`` copies rows from the local received plane instead of pulling them from the peers.
+        # One-round pull uses the peer addresses of the metadata path. Only push allocates a local payload plane.
+        self.one_round_pull = bool(impl_desc.get("one_round_pull", False))
         self.one_round_dispatch = bool(impl_desc.get("one_round_dispatch", False))
         # Tail parity (the kernel enables it on its workspace): the shared tail-reset counters are kept twice and
         # selected by a per-rank call epoch. Call n zeroes the copy call n + 1 uses right after its pulls, so the
         # tail needs only the drain barrier: no shared reset and no publish barrier after it.
         self.tail_parity = bool(impl_desc.get("tail_parity", False))
+        requested_barrier_mode = str(impl_desc.get("nvlink_barrier_mode", "standard"))
+        if requested_barrier_mode not in ("standard", "lockfree", "lockfree_double_buffered"):
+            raise ValueError(
+                f"Unsupported nvlink_barrier_mode {requested_barrier_mode!r}; "
+                "expected 'standard', 'lockfree', or 'lockfree_double_buffered'."
+            )
+        # Fail-closed guard: lock-free warp-ballot NVLink barrier supports at most 32 ranks.
+        if self.world_size > NvlinkBarrier.max_lockfree_world_size:
+            self.nvlink_barrier_mode = "standard"
+        elif requested_barrier_mode == "lockfree_double_buffered" and not self.tail_parity:
+            self.nvlink_barrier_mode = "lockfree"
+        else:
+            self.nvlink_barrier_mode = requested_barrier_mode
+        self.use_lockfree_barrier = self.nvlink_barrier_mode in ("lockfree", "lockfree_double_buffered")
+        self.use_local_tail_parity = self.nvlink_barrier_mode == "lockfree_double_buffered"
+        self.grid_sync_spin_ns = max(0, int(impl_desc.get("grid_sync_spin_ns", 0)))
 
         self._validate_configuration()
         self._router = (
@@ -1536,7 +1567,26 @@ class TokenCommNonDeterministic(KernelComponent):
             if self.one_round_dispatch
             else _MetadataPushRouter(problem_desc, impl_desc)
         )
-        self._nvlink_barrier = NvlinkBarrier(world_size=self.world_size, barrier_id=self.grid_sync_barrier_id)
+        if self._router.adaptive_route_experts > 0 and not self.reduce_topk_in_kernel:
+            quantized = self.combine_format.is_quantized
+            cell_bytes = self.hidden_size * self.combine_format.act_dtype.width // 8
+            sf_bytes = self.combine_sf_hidden_padded * self.combine_format.scale_dtype.width // 8 if quantized else 0
+            if cell_bytes <= 0 or cell_bytes % 8 != 0 or (quantized and (sf_bytes <= 0 or sf_bytes % 8 != 0)):
+                raise ValueError(
+                    f"Adaptive route combine cells must be positive multiples of 8 bytes, got cell={cell_bytes}, sf={sf_bytes}."
+                )
+            self._router.dropped_pick_cells = (
+                self.pre_reduced_activation_region,
+                cell_bytes,
+                self.pre_reduced_activation_sf_region if quantized else None,
+                sf_bytes,
+            )
+        self._nvlink_barrier = NvlinkBarrier(
+            world_size=self.world_size,
+            barrier_id=self.grid_sync_barrier_id,
+            lockfree_barrier=self.use_lockfree_barrier,
+            grid_sync_spin_ns=self.grid_sync_spin_ns,
+        )
         self._device_workspace = None
         self._token_comm_args = None
         self._local_rank = None
@@ -1884,11 +1934,9 @@ class TokenCommNonDeterministic(KernelComponent):
         activation_scales: Optional[cute.Tensor] = None,
         adaptive_route: Optional[tuple] = None,  # iff adaptive_route_experts > 0 (_MetadataPushRouter.launch_router)
         tmp_buffer: Optional[cute.Pointer] = None,  # caller-owned tmp buffer; None: the data stays in local_workspace
+        router_pdl: cutlass.Constexpr = False,
     ) -> None:
         if cutlass.const_expr(self.one_round_dispatch):
-            if cutlass.const_expr(adaptive_route is not None):
-                # TensorRT-LLM local patch: the one-round router (TensorRT-LLM local) has no adaptive route.
-                raise ValueError("The one-round dispatch router has no adaptive route.")
             self._router.launch_router(
                 topk_indices,
                 topk_scores,
@@ -1901,6 +1949,9 @@ class TokenCommNonDeterministic(KernelComponent):
                 device_workspace,
                 stream,
                 tmp_buffer=tmp_buffer,
+                router_pdl=router_pdl,
+                # Only an adaptive-route build passes it: every other router keeps its signature.
+                **({} if adaptive_route is None else {"adaptive_route": adaptive_route}),
             )
         else:
             self._router.launch_router(
@@ -2090,7 +2141,9 @@ class TokenCommNonDeterministic(KernelComponent):
             linear_cta_idx,
             combine_cta_ordinal,
         )
-        self._nvlink_barrier.assign_device_members(device_workspace, token_comm_args.peer_rank_ptr_mapper)
+        self._nvlink_barrier.assign_device_members(
+            device_workspace, token_comm_args.peer_rank_ptr_mapper, local_rank=local_rank
+        )
 
     @property
     def name_token(self) -> str:
@@ -2954,7 +3007,7 @@ class TokenCommNonDeterministic(KernelComponent):
                     token_metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes),
                     wide_topk=self.wide_topk_records,
                 )
-                if cutlass.const_expr(self.one_round_dispatch):
+                if cutlass.const_expr(self.one_round_dispatch and not self.one_round_pull):
                     # The source rank already pushed this row into its plane of the local workspace.
                     plane_row = Int64(metadata.src_rank) * Int64(self.max_tokens_per_rank) + Int64(metadata.src_token)
                     remote_activation_address = (
@@ -3091,6 +3144,10 @@ class TokenCommNonDeterministic(KernelComponent):
             self._device_workspace.reset_next_tail_shared(
                 global_warp_idx * Int32(32) + lane_idx, self.dispatch_cta_count * self.dispatch_warp_count * 32
             )
+            if cutlass.const_expr(self.use_local_tail_parity):
+                self._device_workspace.reset_next_tail_local(
+                    global_warp_idx * Int32(32) + lane_idx, self.dispatch_cta_count * self.dispatch_warp_count * 32
+                )
             iket.range_pop()
         if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):  # nosec B105
             iket.range_push("token_in.transfer_barrier")
@@ -3700,14 +3757,14 @@ class TokenCommNonDeterministic(KernelComponent):
         return current_token + global_worker_count
 
     @cute.jit
-    def reset_tail(self) -> None:
+    def reset_tail(self, pdl_after_drain: bool = False) -> None:
         """Reset communication state with the four token-in transfer warps."""
         transfer_warp_idx = self._transfer_warp_idx
         lane_idx = self._lane_idx
         transfer_thread_idx = transfer_warp_idx * Int32(32) + lane_idx
         if cutlass.const_expr(self.tail_parity):
-            # Tail parity keeps the cross-rank drain: its zeroing of the next call's shared copy in token_in is
-            # ordered by this rank's drain arrival (fence.acq_rel.sys + release).
+            # Tail parity keeps the cross-rank drain: its zeroing of the next call's shared (and under
+            # local_tail_parity, local) copy in token_in is ordered by this rank's drain arrival.
             iket.range_push("tail.nvlink_drain")
             self._nvlink_barrier.arrive_and_wait(
                 self.transfer_thread_count,
@@ -3716,8 +3773,11 @@ class TokenCommNonDeterministic(KernelComponent):
                 transfer_thread_idx,
                 prologue_grid_sync=True,
                 epilogue_grid_sync=False,
+                arrive_only_gather=self.use_lockfree_barrier,
             )
             iket.range_pop()
+            if cutlass.const_expr(pdl_after_drain):
+                cute.arch.griddepcontrol_launch_dependents()
         else:
             # Only a local drain before the reset. Peers write this rank's shared tail counters (sizes,
             # sizes_ready, metadata_ready) solely from their routers, each push ending in a system-fenced
@@ -3736,11 +3796,20 @@ class TokenCommNonDeterministic(KernelComponent):
         global_reset_thread = self._linear_cta_idx * Int32(self.transfer_thread_count) + transfer_thread_idx
         if cutlass.const_expr(self.tail_parity):
             # Shared tail-reset counters: this call's copy is zeroed during call n + 1 (as that call's "next" copy),
-            # the next call's copy was zeroed after this call's pulls, so only the rank-local counters are reset here
-            # and no publish barrier follows (the next launch on this rank is stream-ordered after this one).
-            iket.range_push("tail.reset_local")
-            self._device_workspace.reset_tail_space("local", global_reset_thread, total_reset_threads)
-            iket.range_pop()
+            # the next call's copy was zeroed after this call's pulls, so only the rank-local counters (if not also
+            # double-buffered) are reset here and no publish barrier follows (the next launch on this rank is
+            # stream-ordered after this one).
+            if cutlass.const_expr(self.use_local_tail_parity):
+                pass
+            elif cutlass.const_expr(self.use_lockfree_barrier):
+                if self._linear_cta_idx == Int32(0):
+                    iket.range_push("tail.reset_local_cta0")
+                    self._device_workspace.reset_tail_space("local", transfer_thread_idx, self.transfer_thread_count)
+                    iket.range_pop()
+            else:
+                iket.range_push("tail.reset_local")
+                self._device_workspace.reset_tail_space("local", global_reset_thread, total_reset_threads)
+                iket.range_pop()
             if self._linear_cta_idx == Int32(0):
                 if transfer_thread_idx == Int32(0):
                     self._device_workspace.advance_epoch(self._device_workspace.epoch_value + Int32(1))
@@ -3759,6 +3828,8 @@ class TokenCommNonDeterministic(KernelComponent):
                 epilogue_grid_sync=False,
             )
             iket.range_pop()
+            if cutlass.const_expr(pdl_after_drain):
+                cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(os.environ.get("MEGA_USE_NCU", "0") == "1"):
             iket.range_push("tail.ncu_finalize")
             self._nvlink_barrier.finalize(

@@ -264,6 +264,7 @@ def test_build_attention_metadata_helix_mla_preparation_lifecycle(
         num_pools=1,
         max_blocks_per_seq=8,
         max_seq_len=128,
+        keeps_recurrent_state=False,
         host_kv_cache_block_offsets=torch.zeros((1, 3, 2, 8), dtype=torch.int32),
         copy_batch_block_offsets=Mock(),
     )
