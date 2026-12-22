@@ -1194,6 +1194,36 @@ def test_nvfp4_grouped_gemm_finalize_blackwell(
     match_ratio = torch.isclose(c, c_ref, rtol=1.6e-2, atol=1e-5).sum().item() / c.numel()
     assert match_ratio > 0.99
 
+    # Reuse a large top-1 reference so every cluster drains and reuses accumulator stages.
+    if (num_tokens, top_k, ep_size) == (8192, 1, 1):
+        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+            Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner,
+        )
+
+        runner = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner(
+            num_experts, top_k, num_local_experts, 0, tile_size, c.dtype, sf_vec_size
+        )
+        inputs = [
+            a,
+            b,
+            a_sf,
+            b_sf,
+            alpha,
+            c,
+            tile_idx_to_group_idx,
+            tile_idx_to_mn_limit,
+            permuted_idx_to_expanded_idx,
+            num_non_exiting_tiles,
+            token_final_scales,
+        ]
+        tactics = runner.get_valid_tactics(inputs, None)
+        assert {(tile_size // 128, 1), (tile_size // 128, 2)} <= {t[1] for t in tactics}
+        for tactic in tactics:
+            c.zero_()
+            runner.forward(inputs, tactic=tactic)
+            match = torch.isclose(c, c_ref, rtol=1.6e-2, atol=1e-5)
+            assert match.float().mean().item() > 0.99, tactic
+
 
 @pytest.mark.skipif(
     get_sm_version() not in (100, 103),
@@ -5109,6 +5139,40 @@ def test_nvfp4_fc12_fused_rubin_matches_two_op_path(mma_n: int):
     assert out_two_op.abs().mean() > 0
     match = torch.isclose(out_fused, out_two_op, rtol=1.6e-2, atol=1e-5).float().mean()
     assert match > 0.999, f"fused vs two-op match ratio {match:.5f}"
+
+    if mma_n == 256:
+        # The Kimi copy owns its scheduler and accumulator handoff. Reuse the
+        # same two-op reference and quantized inputs for its two-CTA path.
+        from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kernels.k3r_moe.fc12_runner import (
+            K3Fc12Runner,
+        )
+
+        k3_out = torch.empty_like(out_fused)
+        runner = K3Fc12Runner(num_experts, top_k, num_experts, 0, tile_size)
+        runner(
+            [
+                a,
+                b1_kernel,
+                a_sf_unswizzled.view(torch.uint8),
+                b1_sf_kernel.view(torch.uint8),
+                fc1_alpha,
+                tile_idx_to_group_idx,
+                tile_idx_to_mn_limit,
+                permuted_idx_to_expanded_idx,
+                num_non_exiting_tiles,
+                global_sf_tensor,
+                b2,
+                b2_sf.view(torch.uint8),
+                fc2_alpha,
+                k3_out,
+                token_final_scales,
+                expanded_idx_to_permuted_idx,
+            ],
+            tactic=((tile_size, mma_n, 256), (tile_size, mma_n, 128), (2, 1)),
+        )
+        assert torch.isfinite(k3_out).all()
+        k3_match = torch.isclose(k3_out, out_two_op, rtol=1.6e-2, atol=1e-5).float().mean()
+        assert k3_match > 0.999, f"Kimi fused vs two-op match ratio {k3_match:.5f}"
 
 
 @pytest.mark.parametrize("locality_domain", [False, True], ids=["leaf", "locality_domain"])

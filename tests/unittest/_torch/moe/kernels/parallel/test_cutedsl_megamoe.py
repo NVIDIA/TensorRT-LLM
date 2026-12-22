@@ -10,14 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from tensorrt_llm._torch.moe import live_rows
-
 pytestmark = pytest.mark.cpu_only
 
 ROOT = Path(__file__).resolve().parents[6]
 
 
 def test_kernel_rule_is_the_engine_rule():
+    from tensorrt_llm._torch.moe import live_rows
     from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.live_rows import (
         live_row_count_host,
     )
@@ -158,3 +157,74 @@ def test_role_join_precedes_tail_reset() -> None:
         ast.literal_eval(call.args[0]) for call in _calls(helper, "workspace.reset_tail_space")
     }
     assert spans == {"shared", "local"}
+
+
+def test_accumulator_release_elects_after_warp_sync() -> None:
+    """An elected arrival must cover the loads issued by the entire warp."""
+    path = ROOT / "tensorrt_llm/_torch/kernels/tmem_pipeline.py"
+    release = next(
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "release_accumulator_warp"
+    )
+    drain, fence, sync, election = release.body[-4:]
+    assert _calls(drain, "cute.arch.fence_view_async_tmem_load")
+    assert _calls(fence, "prims.tcgen05_fence")
+    assert ast.unparse(fence.value.args[0]) == "prims.Tcgen05Fence.BEFORE_THREAD_SYNC"
+    assert _calls(sync, "cute.arch.sync_warp")
+    assert isinstance(election, ast.With) and _calls(election, "cute.arch.elect_one")
+    assert _calls(election, "pipe.consumer_release")
+
+
+@pytest.mark.parametrize("arch", ["blackwell", "rubin"])
+def test_megamoe_tmem_handoffs(arch: str) -> None:
+    """Check the FC1, FC2 and deduplicated FC2 paths, including early releases."""
+    directory = _MEGA.parents[2] / arch / "inference/mega"
+    for suffix in ("", "_dedup"):
+        tree = ast.parse((directory / f"{_EPI.stem}{suffix}.py").read_text())
+        events = []
+        for node in sorted(
+            (n for n in ast.walk(tree) if isinstance(n, ast.Call)), key=lambda n: n.lineno
+        ):
+            name = ast.unparse(node.func)
+            if name == "prims.tcgen05_fence":
+                events.append(ast.unparse(node.args[0]).split(".")[-1])
+            elif name in (
+                "acc_pipeline.consumer_wait",
+                "acc_pipeline.consumer_release",
+                "cute.arch.fence_view_async_tmem_load",
+            ):
+                events.append(name.split(".")[-1])
+        assert "consumer_wait" in events
+        if not suffix:
+            assert events.count("consumer_release") >= 2
+        for i, event in enumerate(events):
+            if event == "consumer_release":
+                assert events[i - 2 : i] == ["fence_view_async_tmem_load", "BEFORE_THREAD_SYNC"]
+
+
+def test_two_cta_accumulator_scope() -> None:
+    """Keep full-barrier acquires on probe hits and return the stage to the peer at cluster scope."""
+    helpers = _MEGA.parents[3] / "helpers/cluster_pipeline.py"
+    tree = ast.parse(helpers.read_text())
+    assert not any(
+        isinstance(node, ast.ImportFrom) and (node.module or "").startswith("tensorrt_llm")
+        for node in ast.walk(tree)
+    )
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    base = classes["_AccumulatorPipeline"]
+    peer = classes["_TwoCtaUmmaPipeline"]
+    assert ast.unparse(peer.bases[0]) == base.name
+    base_methods = {n.name: n for n in base.body if isinstance(n, ast.FunctionDef)}
+    peer_methods = {n.name: n for n in peer.body if isinstance(n, ast.FunctionDef)}
+    for methods in (base_methods, peer_methods):
+        assert "consumer_try_wait" not in methods
+        assert "AFTER_THREAD_SYNC" in ast.unparse(methods["producer_acquire"].body[-1])
+    assert "consumer_wait" not in peer_methods
+    wait = base_methods["consumer_wait"]
+    assert _calls(wait.body[-2], "super().consumer_wait")
+    assert "AFTER_THREAD_SYNC" in ast.unparse(wait.body[-1])
+    (arrive,) = _calls(peer_methods["consumer_release"], "cute.arch.mbarrier_arrive")
+    assert any(
+        kw.arg == "scope" and ast.unparse(kw.value).endswith(".CLUSTER") for kw in arrive.keywords
+    )
