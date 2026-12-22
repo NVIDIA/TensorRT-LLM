@@ -25,6 +25,7 @@ from tensorrt_llm import LLM
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForCausalLM, Qwen3Model
+from tensorrt_llm._torch.pyexecutor.engine.cuda_graph import cuda_graph_disabled
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.llmapi import EncodeCudaGraphConfig, EncodeExtraInputSpec
@@ -197,7 +198,7 @@ def force_fa2() -> Generator[None, None, None]:
 _QWEN3_PATH = get_model_path("Qwen3/Qwen3-0.6B")
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def llm(force_fa2: None) -> Generator[LLM, None, None]:
     llm = LLM(model=_QWEN3_PATH, encode_only=True, attn_backend="FLASHINFER")
     with llm:
@@ -322,7 +323,7 @@ def test_multi_item_and_single_item_agreement(
 
 @pytest.mark.parametrize("extra_dim", [None, "batch_size", "num_tokens"])
 def test_multi_item_cuda_graph_replays_and_falls_back(
-    llm: LLM,
+    force_fa2: None,
     monkeypatch: pytest.MonkeyPatch,
     extra_dim: Literal["batch_size", "num_tokens"] | None,
 ):
@@ -420,16 +421,19 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                 bias_size = len(lengths) if extra_dim == "batch_size" else sum(lengths)
                 bias = torch.arange(bias_size, dtype=torch.float32) + 4 * (index + 1)
                 model_inputs["score_bias"] = bias.cuda() if index == 1 else bias
-            expected = cast(
-                torch.Tensor,
-                llm.encode(
-                    prompts,
-                    batch_indexed_model_output=False,
-                    return_raw_logits=True,
-                    **model_inputs,
-                ),
-            )
+            # Use the same weights for the eager reference without retaining a second model.
+            with cuda_graph_disabled(runner):
+                expected = cast(
+                    torch.Tensor,
+                    graph_llm.encode(
+                        prompts,
+                        batch_indexed_model_output=False,
+                        return_raw_logits=True,
+                        **model_inputs,
+                    ),
+                )
             prepared.append((prompts, should_replay, lengths, model_inputs, expected))
+        assert replays == 0
 
         results = []
         if extra_dim is None:
