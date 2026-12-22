@@ -26,6 +26,7 @@ from tensorrt_llm.llmapi._name_registry import NameRegistry
 from tensorrt_llm.llmapi.reasoning import REASONING_PARSERS, ReasoningParserFactory
 
 if TYPE_CHECKING:
+    from transformers import PretrainedConfig
     from xgrammar.structural_tag import StructuralTag
 
     from tensorrt_llm.sampling_params import GuidedDecodingParams
@@ -77,6 +78,14 @@ class ServingExtension:
     # Whether this model's chats are rendered without a Jinja chat template, so
     # a server-level ``chat_template`` is ignored with a warning.
     ignores_server_chat_template: bool = False
+
+    def validate_embedding_dimensions(
+        self, dimensions: int, config: "PretrainedConfig | None"
+    ) -> None:
+        """Reject dimensions unless the extension supports the encoder configuration."""
+        raise ValueError(
+            "`dimensions` is only supported by Matryoshka-trained text-embedding models."
+        )
 
     def render_prompt(
         self, request: "ChatCompletionRequest", res: Any = None

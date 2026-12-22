@@ -38,6 +38,7 @@ from . import (
     musespark,
     nemotron,
     qwen3_8,
+    qwen3_embedding,
     qwen4,
 )
 
@@ -54,6 +55,7 @@ __all__ = [
     "mistral_native",
     "musespark",
     "nemotron",
+    "qwen3_embedding",
     "qwen3_8",
     "qwen4",
 ]

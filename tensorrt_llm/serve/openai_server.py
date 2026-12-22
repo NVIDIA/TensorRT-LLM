@@ -1984,20 +1984,20 @@ class OpenAIServer:
     async def openai_embedding(self, request: EmbeddingRequest,
                                raw_request: Request) -> Response:
         try:
-            # `dimensions` is a Matryoshka-embedding knob (truncate-then-renormalize
-            # a sentence-embedding vector), matching vLLM, which rejects it for
-            # non-Matryoshka models. None of the models served here are
-            # Matryoshka-trained: BERT classifiers / reward models emit raw
-            # [num_labels] / [seq_len, num_labels] tensors, and Qwen3-Embedding emits
-            # a fixed-width pooled vector with no nested sub-dimensions. Truncating
-            # any of these is meaningless, so reject. (Honoring `dimensions` for a
-            # genuinely Matryoshka model would be a fast-follow.)
             if request.dimensions is not None:
-                return self.create_error_response(
-                    "`dimensions` is only supported by Matryoshka-trained "
-                    "text-embedding models; none of the models served by this "
-                    "endpoint are Matryoshka-trained.",
-                    status_code=HTTPStatus.BAD_REQUEST)
+                assert isinstance(
+                    self.generator,
+                    LLM), ("Embedding dimensions require an encode-only LLM.")
+                config = self.generator._encoder_executor.pretrained_config
+                model_type = (resolve_top_level_model_type(config)
+                              if config is not None else None)
+                try:
+                    get_serving_extension(
+                        model_type).validate_embedding_dimensions(
+                            request.dimensions, config)
+                except ValueError as error:
+                    return self.create_error_response(
+                        str(error), status_code=HTTPStatus.BAD_REQUEST)
 
             items = self._normalize_embedding_input(request.input)
             if not items:
@@ -2034,7 +2034,13 @@ class OpenAIServer:
             for idx, encoder_output in enumerate(results):
                 # Model-agnostic: serialize whatever per-request tensor encode()
                 # emits (classification logits, reward score, pooled vector, ...).
-                embedding = encoder_output.logits.flatten().tolist()
+                embedding_tensor = encoder_output.logits.flatten()
+                if request.dimensions is not None:
+                    embedding_tensor = torch.nn.functional.normalize(
+                        embedding_tensor[:request.dimensions].float(),
+                        p=2,
+                        dim=0)
+                embedding = embedding_tensor.tolist()
                 if request.encoding_format == "base64":
                     embedding = base64.b64encode(
                         array.array("f", embedding).tobytes()).decode("utf-8")
