@@ -24,6 +24,7 @@ from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_fl
 from tensorrt_llm._torch.speculative import dspark as _spec_dspark
 from tensorrt_llm._torch.speculative import interface as _spec_interface
 
+from ... import m31_dspark_norms
 from . import (
     block_verify,
     drafter_fused_mxfp8,
@@ -78,7 +79,8 @@ def process_state():
 
 def install(model, plan) -> Dict[str, int]:
     """The target's and the drafter's logits processors, the DSpark worker with its step tail, block verification,
-    batched slot writes and vocab-parallel Markov block, and the drafter's FP8 E4M3 KV pool."""
+    batched slot writes and vocab-parallel Markov block, and the drafter's FP8 E4M3 KV pool and plain backbone norms
+    (their weights folded at load, `ModelCore.load_draft_weights`)."""
     counts = {
         "logits processors": logits.install(model),
         "DSpark worker": int(worker.install(model)),
@@ -89,6 +91,9 @@ def install(model, plan) -> Dict[str, int]:
     }
     model.draft_model.draft_kv_dtype = torch.float8_e4m3fn
     counts["FP8 draft KV pool"] = 1
+    counts["plain drafter backbone norms"] = m31_dspark_norms.build_backbone_norms_plain(
+        model.draft_model
+    )
     return counts
 
 

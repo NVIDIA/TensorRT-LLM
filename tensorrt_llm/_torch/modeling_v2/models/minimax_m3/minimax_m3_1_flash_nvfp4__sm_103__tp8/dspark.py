@@ -31,6 +31,7 @@ from tensorrt_llm._torch.speculative.interface import (
 )
 from tensorrt_llm.logger import logger
 
+from .. import m31_dspark_norms as _dspark_norms
 from ..ops import m31_block_verify_fast as _fast_block_verify
 from ..ops.step_copy import rows_copy
 from .dspark_drafter_glue import DrafterMlp, DrafterPrep, PrepOverlap, merge_later_keys_
@@ -691,6 +692,11 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
 
             n_od = _od_route(draft_model, self.mapping, True, True)
             od = f", o_proj / down_proj GEMV pushing into it on {n_od} projections"
+        else:
+            od = (
+                " (the DSpark worker declined it: it needs a TP group, no block convolutions, plain RMSNorms "
+                "and Linears that own their all-reduce)"
+            )
         logger.info(
             f"M3.1 DSpark: drafter multicast all-reduce + norm {'on' if ar else 'off'}{od} on rank {rank}"
         )
@@ -1413,6 +1419,8 @@ def build_dspark(
     draft_config.extra_attrs = model_config.extra_attrs
     use_separate = should_use_separate_draft_kv_cache(spec)
     draft = get_draft_model(model_config, draft_config, shell.lm_head, shell.model)
+    # The drafter's backbone norms run plain, their checkpoint weights folded at load (`load_dspark_draft_weights`).
+    _dspark_norms.build_backbone_norms_plain(draft)
     draft.logits_processor = shell.logits_processor
     worker = M3DSparkWorker(spec, model_config.mapping, use_separate_draft_kv_cache=use_separate)
     worker.set_draft_model(draft)
@@ -1447,7 +1455,9 @@ def load_dspark_draft_weights(shell, weights, weight_mapper=None) -> None:
         raise ValueError(
             f"the DSpark drafter checkpoint ships tensors this target lends it (embedding / head): {borrowed[:4]}"
         )
-    shell.draft_model.load_weights(weights=weights, weight_mapper=weight_mapper)
+    shell.draft_model.load_weights(
+        weights=_dspark_norms.fold_backbone_norm_weights(weights), weight_mapper=weight_mapper
+    )
     shell.draft_model.load_weights_from_target_model(shell)
     if (
         shell.draft_model.lm_head is not shell.lm_head

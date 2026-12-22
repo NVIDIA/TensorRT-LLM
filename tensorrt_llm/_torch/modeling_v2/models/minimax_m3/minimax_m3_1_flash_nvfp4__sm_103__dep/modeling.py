@@ -19,6 +19,7 @@ from tensorrt_llm._torch.models.modeling_minimaxm3 import (
 from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind
 from tensorrt_llm.logger import logger
 
+from .. import m31_dspark_norms as _dspark_norms
 from . import attention as _attention
 from . import layers as _layers
 from . import megamoe as _megamoe
@@ -58,7 +59,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep(MiniMaxM3VLForConditionalGeneration
     * `layers`: the layer-boundary and pre-MoE norms with their MXFP8 / NVFP4 hand-offs, the router chain, the fused
       top-k reduce tail, the shared expert's MXFP8 hand-offs and the pinned MXFP8 GEMM tactics.
     * `spec`: the vocab-parallel LM head, the sampler's top-p renorm and padding rows, the DSpark worker's ancestral
-      block and drafter glue, the drafter's MXFP8 projections and the speculative step fold.
+      block and drafter glue, the drafter's MXFP8 projections and plain backbone norms (`load_draft_weights` folds
+      their weights) and the speculative step fold.
 
     Every value that differs between DEP16 and DEP32 is keyed on the world size at load (`deployment.DepPlan`).
     Built only for a deployment that sets `modeling_v2` itself (`@disable_v2_by_default`).
@@ -113,6 +115,11 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep(MiniMaxM3VLForConditionalGeneration
             raise
         self._dep_transformed: Dict[str, int] = {}
         self._dep_finalized: Dict[str, Dict[str, int]] = {}
+
+    def load_draft_weights(self, weights: Dict, weight_mapper=None) -> None:
+        """The built-in drafter load, with ``1 + weight`` folded into the drafter's backbone norm tensors (`spec`
+        builds those norms plain)."""
+        super().load_draft_weights(_dspark_norms.fold_backbone_norm_weights(weights), weight_mapper)
 
     def transform_weights(self) -> None:
         """The built-in model's weight transforms, then the shared experts' interleaved gate_up weights (once per

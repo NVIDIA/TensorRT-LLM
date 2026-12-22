@@ -12,7 +12,8 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-from tensorrt_llm._torch.models.modeling_dspark import _DSparkHeadMixin
+from tensorrt_llm._torch.models.modeling_dspark import MiniMaxDSparkForCausalLM
+from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep import (  # noqa: E501
@@ -117,12 +118,27 @@ class _MegaMoeArea:
         return {}
 
 
-class _DSparkHeads(_DSparkHeadMixin):
-    """A DSpark drafter's head set as the drafter's constructor leaves it: its config declares the Markov head, whose
-    weights `load_weights` loads later."""
+def _drafter_backbone():
+    """The drafter's backbone norms as the shared loader builds them, Gemma; the spec area builds them plain."""
 
-    def __init__(self):
-        self._init_dspark_heads(SimpleNamespace(dspark_markov_rank=256))
+    def norm():
+        return RMSNorm(hidden_size=8, eps=1e-6, dtype=torch.bfloat16, use_gemma=True)
+
+    return SimpleNamespace(
+        norm=norm(),
+        layers=[SimpleNamespace(input_layernorm=norm(), post_attention_layernorm=norm())],
+    )
+
+
+class _Drafter(MiniMaxDSparkForCausalLM):
+    """The MiniMax DSpark drafter as its constructor leaves it, for what the construction reads: its backbone norms
+    and, with ``markov_head``, its head set, whose config declares the Markov head that `load_weights` loads later."""
+
+    def __init__(self, markov_head: bool = False):
+        torch.nn.Module.__init__(self)
+        if markov_head:
+            self._init_dspark_heads(SimpleNamespace(dspark_markov_rank=256))
+        self.model = _drafter_backbone()
 
 
 class _Ops:
@@ -245,11 +261,11 @@ def construct(monkeypatch, prepared_sums):
                 ),
                 enable_batch_slot_writes=lambda enabled: True,
             )
-            self.draft_model = SimpleNamespace()
+            self.draft_model = _Drafter()
             if dspark:
                 self.spec_worker = spec_dspark.DSparkWorker.__new__(spec_dspark.DSparkWorker)
                 self.spec_worker.spec_config = SimpleNamespace(max_draft_len=_DRAFT_LEN)
-                self.draft_model = _DSparkHeads()
+                self.draft_model = _Drafter(markov_head=True)
 
         def refusals(*args):
             if fail == "refusal":
@@ -334,6 +350,11 @@ def test_successful_construction_keeps_its_process_wide_values(construct, previo
     assert prepared_sums == [(1, _DRAFT_LEN - 1)]
     assert model.draft_model.draft_kv_dtype is torch.float8_e4m3fn
     assert model._dep_installed["spec"]["FP8 draft KV pool"] == 1
+    assert model._dep_installed["spec"]["plain drafter backbone norms"] == 3
+    backbone = model.draft_model.model
+    for norm in (backbone.norm, *vars(backbone.layers[0]).values()):
+        assert not norm.use_gemma
+        assert torch.equal(norm.weight, torch.ones_like(norm.weight))
     assert op.BlackwellInferenceMegaMoE is _DepKernel
 
 

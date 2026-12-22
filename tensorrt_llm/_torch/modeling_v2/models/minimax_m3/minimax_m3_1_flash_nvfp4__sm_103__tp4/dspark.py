@@ -44,6 +44,7 @@ from torch import nn
 
 from tensorrt_llm._torch.distributed import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import m31_dspark_norms as _dspark_norms
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import gumbel_draft
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import (
     m31_block_verify_fast as _fast_block_verify,
@@ -469,18 +470,28 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         """Each drafter boundary's all-reduce + add + RMSNorm in one launch (`DraftArNorm`) as the drafter's fused AR
         + norm op. Eligibility is decided by the model and the mapping alone (the same on every rank); then the
         collective build. `DraftArNorm` runs the stock pair for any call it does not serve, so the fused AR + norm's
-        own fallback (the Linear's fused all-reduce) never runs."""
+        own fallback (the Linear's fused all-reduce) never runs. The outcome is logged once, with the reason when
+        off."""
+        on, why = self._build_ar_norm_fold(draft_model)
+        logger.info(
+            "M3.1 DSpark: drafter all-reduce + add + RMSNorm in one launch "
+            f"{'on' if on else f'off ({why})'} on rank {self.mapping.tp_rank}"
+        )
+        return on
+
+    def _build_ar_norm_fold(self, draft_model) -> Tuple[bool, str]:
+        """`_prebuild_ar_norm_fold`'s work: (installed, why not)."""
         model = getattr(draft_model, "model", None)
         layers = list(getattr(model, "layers", []) or [])
         if not layers or getattr(draft_model, "has_block_conv", False):
-            return False
+            return False, "the drafter has no plain decoder layers"
         norms = [getattr(model, "norm", None)] + [
             n for layer in layers for n in (layer.input_layernorm, layer.post_attention_layernorm)
         ]
         linears = [m for layer in layers for m in (layer.self_attn.o_proj, layer.mlp.down_proj)]
         ars = [getattr(m, "all_reduce", None) for m in linears]
         if not all(stock_norm_applies(n) for n in norms):
-            return False
+            return False, "a drafter norm is not flashinfer's plain bf16 add + RMSNorm"
         if not (
             ars[0] is not None
             and all(
@@ -493,14 +504,16 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             )
             and all(getattr(m, "reduce_output", False) for m in linears)
         ):
-            return False
+            return False, "the drafter's row-parallel projections do not share one all-reduce"
         if not self.enable_fused_ar_norm(draft_model):
-            return False
+            return False, "the DSpark worker declined the fused all-reduce + norm"
         fold = DraftArNorm.build(self.mapping, ars[0], True)
         if fold is None:
             self.enable_fused_ar_norm(draft_model, False)
-            return False
-        return self.enable_fused_ar_norm_op(draft_model, fold)
+            return False, "no TP4 group"
+        return self.enable_fused_ar_norm_op(
+            draft_model, fold
+        ), "the draft model takes no fused AR + norm op"
 
     def _prebuild_a1(self, lm_head: nn.Module):
         """The verify logits' multicast all-gather workspace and its verify-row compiles, or None on every rank: without
@@ -979,6 +992,8 @@ def build_dspark(
     draft_config.extra_attrs = model_config.extra_attrs
     use_separate = should_use_separate_draft_kv_cache(spec)
     draft = get_draft_model(model_config, draft_config, shell.lm_head, shell.model)
+    # The drafter's backbone norms run plain, their checkpoint weights folded at load (`load_dspark_draft_weights`).
+    _dspark_norms.build_backbone_norms_plain(draft)
     # A parallel drafter (DSpark) projects its block rows through the target's logits processor, as the one-engine
     # construction sets it.
     draft.logits_processor = shell.logits_processor
@@ -1002,7 +1017,9 @@ def load_dspark_draft_weights(shell, weights, weight_mapper=None) -> None:
         raise ValueError(
             f"the DSpark drafter checkpoint ships tensors this target lends it (embedding / head): {borrowed[:4]}"
         )
-    shell.draft_model.load_weights(weights=weights, weight_mapper=weight_mapper)
+    shell.draft_model.load_weights(
+        weights=_dspark_norms.fold_backbone_norm_weights(weights), weight_mapper=weight_mapper
+    )
     shell.draft_model.load_weights_from_target_model(shell)
     if shell.draft_model.lm_head is not shell.lm_head or (
         shell.draft_model.draft_model_full.model.embed_tokens is not shell.model.embed_tokens
