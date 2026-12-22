@@ -2876,7 +2876,7 @@ def test_input_schemas_come_from_runtime_validators(schemas: dict[str, dict]) ->
 def test_inferred_cuda_graph_mode(
     schemas: dict[str, dict], tmp_path: Path, graph: dict, mode: str
 ) -> None:
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import DecodeCudaGraphConfig, TorchLlmArgs
 
     values = {"cuda_graph_config": copy.deepcopy(graph)}
     if "sampling_variants" in graph:
@@ -2884,11 +2884,13 @@ def test_inferred_cuda_graph_mode(
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         Draft202012Validator(schemas[filename]).validate(values)
     config = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values).cuda_graph_config
+    assert config is not None
     assert config.mode == mode
     assert values["cuda_graph_config"] == graph
     if "batch_sizes" in graph:
         assert config.batch_sizes == graph["batch_sizes"]
     if "sampling_variants" in graph:
+        assert isinstance(config, DecodeCudaGraphConfig)
         assert config.sampling_variants == graph["sampling_variants"]
 
 
