@@ -110,6 +110,7 @@ class CollectiveResidualPlan:
         local_experts: int,
         *,
         check_sums: bool = False,
+        enable_pdl: bool = False,
         comm=None,
     ) -> "CollectiveResidualPlan":
         if comm is None:
@@ -190,6 +191,7 @@ class CollectiveResidualPlan:
                             local_experts,
                             ranks,
                             sum_out=sums,
+                            enable_pdl=enable_pdl,
                         )
                         launchers[a.kind, a.two_shot, fold, quant, sums] = cute.compile(
                             kernel, *signature

@@ -18,6 +18,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.kernels.blackwell import mnnvl_allreduce_norm as _m
 from tensorrt_llm._torch.kernels.blackwell import mnnvl_slot_allreduce_norm as _s
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
 
 HIDDEN = 8192
 CTAS = 8
@@ -261,6 +265,7 @@ class ErgoCollectiveResidualKernel:
         local_experts: int,
         ranks: int,
         sum_out: bool = False,
+        enable_pdl: bool = False,
     ):
         assert ranks in (CTAS, 2 * CTAS)
         self.ranks = ranks
@@ -276,12 +281,15 @@ class ErgoCollectiveResidualKernel:
         self.local_offset = local_offset
         self.local_experts = local_experts
         self.sum_out = sum_out
+        self.use_pdl = enable_pdl and ranks == 16 and two_shot
+        self.sink_words = THREADS if self.use_pdl else 0
 
     def smem_bytes(self) -> int:
         def up16(n):
             return (n + 15) // 16 * 16
 
         need = up16(4 * self.nph * WARPS) + up16(4 * self.nph * CTAS) + 32 + 8 * (self.nph + 1)
+        need += 4 * self.sink_words
         if self.fold:
             need += up16(4 * TOPK * WARPS) + up16(4 * TOPK * CTAS)
         return max(1024, up16(need) + 64)
@@ -352,7 +360,7 @@ class ErgoCollectiveResidualKernel:
             cluster=(CTAS, 1, 1),
             smem=self.smem_bytes(),
             stream=stream,
-            use_pdl=False,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -473,7 +481,9 @@ class ErgoCollectiveResidualKernel:
         smem = cutlass.utils.SmemAllocator()
         red = smem.allocate_tensor(Float32, cute.make_layout((NPH * WARPS,)), byte_alignment=16)
         csum = smem.allocate_tensor(Float32, cute.make_layout((NPH * CTAS,)), byte_alignment=16)
-        fl = smem.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
+        fl = smem.allocate_tensor(
+            Int32, cute.make_layout((8 + self.sink_words,)), byte_alignment=16
+        )
         mb = smem.allocate_tensor(Int64, cute.make_layout((NPH + 1,)), byte_alignment=8)
         red_addr = _smem_addr(red.iterator)
         csum_addr = _smem_addr(csum.iterator)
@@ -509,6 +519,9 @@ class ErgoCollectiveResidualKernel:
         swv = pw
         if const_expr(self.kind == KIND_MOE):
             swv = ld8f(sharedw + col * Int64(4))
+
+        if const_expr(self.use_pdl):
+            griddepcontrol_wait()
 
         # ---- inputs (written by earlier kernels) ----
         r0, r1, r2, r3 = _ld_v4(res + rowe * Int64(4))
@@ -653,6 +666,15 @@ class ErgoCollectiveResidualKernel:
                     words[4 * row + 2],
                     words[4 * row + 3],
                 )
+            if const_expr(self.use_pdl):
+                # Consume each input before a dependent grid can reuse its storage.
+                sink = [r0 ^ r4 ^ msg[0], r1 ^ r5 ^ msg[1], r2 ^ r6 ^ msg[2], r3 ^ r7 ^ msg[3]]
+                if const_expr(self.kind == KIND_MOE):
+                    sink = [sink[i] ^ msg[4 + i] for i in range(4)]
+                addr = _smem_addr(fl.iterator) + Int32(32) + Int32(4) * tidx
+                _m._sink4(addr, sink[0], sink[1], sink[2], sink[3])
+                cute.arch.sync_threads()
+                griddepcontrol_launch_dependents()
             if tidx == Int32(0):
                 _st_s32(ctl + Int64(bid) * Int64(STATE_STRIDE), (n + Int32(1)) % Int32(3))
             bclr = (
