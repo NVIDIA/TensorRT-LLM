@@ -3077,3 +3077,326 @@ def test_launcher_uds_long_ipc_dir_uses_short_private_dir_and_cleans_up(
         t.join(timeout=5.0)
         if uds_dir_seen and os.path.exists(uds_dir_seen):
             shutil.rmtree(uds_dir_seen, ignore_errors=True)
+
+
+@pytest.mark.skipif(
+    not (sys.platform.startswith("linux") and os.path.isdir("/proc")),
+    reason="Requires Linux procfs to inspect zombie leader and worker threads",
+)
+def test_check_verified_worker_state_zombie_leader_task_scan(tmp_path: Path) -> None:
+    """Matching zombie leader must inspect /proc/<pid>/task before declaring worker dead."""
+    import contextlib
+    import io
+
+    from tensorrt_llm.serve._supervised import proc_manager as pm_mod
+
+    def _read_state_and_start(pid: int) -> tuple[str, int] | None:
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return pm_mod._parse_proc_stat_state_and_start(raw)
+
+    def _reap_proc(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+    def _make_pm(instance_id: str) -> ProcManager:
+        pm = ProcManager(
+            SupervisorSpec(
+                instance_id=instance_id,
+                mode="local_mpi",
+                frontend_kind="python",
+                frontend_cmd=[sys.executable, "-c", "pass"],
+                num_frontends=1,
+                host="127.0.0.1",
+                port=0,
+                kill_grace_s=1.0,
+                engine_config={
+                    "dead_marker_path": str(tmp_path / "missing.marker"),
+                    "request_shm_token": "reqtok1234",
+                },
+            )
+        )
+        pm._response_shm_token = "resptok1234"
+        return pm
+
+    # 1. Pure zombie-only worker (all threads exited) -> dead; inconclusive task scans -> unknown.
+    with contextlib.ExitStack() as stack:
+        zombie_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        stack.callback(_reap_proc, zombie_proc)
+        _wait_until(
+            lambda: (_read_state_and_start(zombie_proc.pid) or ("", 0))[0] in ("Z", "X", "x"),
+            timeout=5.0,
+        )
+        info = _read_state_and_start(zombie_proc.pid)
+        assert info is not None
+        _, z_start = info
+
+        assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start) == "dead"
+        # Mismatched start_time must return dead without inspecting /proc/<pid>/task.
+        with mock.patch("os.listdir", side_effect=AssertionError("must not scan tasks")):
+            assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start + 1) == "dead"
+
+        real_listdir = os.listdir
+        real_open = open
+        task_dir = f"/proc/{zombie_proc.pid}/task"
+
+        # PermissionError, ENOENT/ESRCH on task dir (with matching zombie leader), and empty task
+        # dir must all return unknown (never dead).
+        for exc_or_val in (
+            PermissionError("EACCES"),
+            FileNotFoundError("ENOENT"),
+            ProcessLookupError("ESRCH"),
+            [],
+        ):
+
+            def _task_dir_override(path, _v=exc_or_val):
+                if path == task_dir:
+                    if isinstance(_v, BaseException):
+                        raise _v
+                    return list(_v)
+                return real_listdir(path)
+
+            with mock.patch("os.listdir", side_effect=_task_dir_override):
+                assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start) == "unknown"
+
+        # Second listdir ENOENT/ESRCH with matching zombie leader -> unknown.
+        calls_err = 0
+
+        def _second_listdir_err(path):
+            nonlocal calls_err
+            if path == task_dir:
+                calls_err += 1
+                if calls_err == 2:
+                    raise ProcessLookupError("ESRCH")
+            return real_listdir(path)
+
+        with mock.patch("os.listdir", side_effect=_second_listdir_err):
+            assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start) == "unknown"
+
+        # Unreadable, truncated, or unknown-state task stat -> unknown.
+        for bad_task_stat in (
+            PermissionError("EACCES"),
+            f"{zombie_proc.pid} (worker) Z\n",
+            f"{zombie_proc.pid} (worker) Z " + "0 " * 18 + f"{z_start}\n",
+            f"{zombie_proc.pid} (worker) Z " + "0 " * 18 + f"{z_start} 0",
+            f"{zombie_proc.pid} (worker) ? " + "0 " * 18 + f"{z_start} 0\n",
+        ):
+
+            def _bad_task_open(path, *args, _v=bad_task_stat, **kwargs):
+                if str(path).startswith(f"{task_dir}/"):
+                    if isinstance(_v, BaseException):
+                        raise _v
+                    return io.StringIO(_v)
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=_bad_task_open):
+                assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start) == "unknown"
+
+        # Truncated leader stat at field 22 (start_time) must return unknown, NOT dead (PID reuse).
+        truncated_leader = f"{zombie_proc.pid} (w) S " + "0 " * 18 + str(z_start)[:-1]
+        for bad_leader in (truncated_leader, truncated_leader + "\n"):
+
+            def _truncated_leader_open(path, *args, _v=bad_leader, **kwargs):
+                if str(path) == f"/proc/{zombie_proc.pid}/stat":
+                    return io.StringIO(_v)
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=_truncated_leader_open):
+                assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start) == "unknown"
+
+        # Non-quiescent task listing (TID set changes between pass 1 and pass 2) -> unknown.
+        calls = 0
+
+        def _mutating_listdir(path):
+            nonlocal calls
+            entries = real_listdir(path)
+            if path == task_dir:
+                calls += 1
+                if calls == 2:
+                    return list(entries) + ["99999999"]
+            return entries
+
+        with mock.patch("os.listdir", side_effect=_mutating_listdir):
+            assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start) == "unknown"
+
+        # Non-leader execve() turning leader runnable on re-read -> alive; PID reuse (changed
+        # start_time) on re-read -> dead without killing recycled PID.
+        leader_z = f"{zombie_proc.pid} (w) Z " + "0 " * 18 + f"{z_start} 0\n"
+        leader_r = f"{zombie_proc.pid} (w) R " + "0 " * 18 + f"{z_start} 0\n"
+        leader_reused = f"{zombie_proc.pid} (new) S " + "0 " * 18 + f"{z_start + 99} 0\n"
+        for second_leader, expected in ((leader_r, "alive"), (leader_reused, "dead")):
+            stat_reads = 0
+
+            def _transition_open(path, *args, _second=second_leader, **kwargs):
+                nonlocal stat_reads
+                if str(path) == f"/proc/{zombie_proc.pid}/stat":
+                    stat_reads += 1
+                    return io.StringIO(leader_z if stat_reads == 1 else _second)
+                if str(path).startswith(f"{task_dir}/"):
+                    return io.StringIO(leader_z)
+                return real_open(path, *args, **kwargs)
+
+            with (
+                mock.patch("builtins.open", side_effect=_transition_open),
+                mock.patch("os.listdir", return_value=[str(zombie_proc.pid)]),
+            ):
+                assert pm_mod._check_verified_worker_state(zombie_proc.pid, z_start) == expected
+
+    # 2. Zombie leader (main thread called pthread_exit()) with a live worker thread ->
+    #    _check_verified_worker_state returns "alive", _cleanup_resources() skips BOTH request &
+    #    response SHM sweeps while alive or unknown, abnormal-crash teardown terminates the
+    #    worker, and once dead _cleanup_resources() sweeps both SHM tokens.
+    with contextlib.ExitStack() as stack:
+        threaded = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent(
+                    """\
+                    import ctypes, threading, time
+                    threading.Thread(target=time.sleep, args=(30,)).start()
+                    ctypes.CDLL(None).pthread_exit(None)
+                    """
+                ),
+            ],
+            start_new_session=True,
+        )
+        stack.callback(_reap_proc, threaded)
+
+        _wait_until(
+            lambda: (_read_state_and_start(threaded.pid) or ("", 0))[0] == "Z",
+            timeout=5.0,
+        )
+        info = _read_state_and_start(threaded.pid)
+        assert info is not None
+        _, t_start = info
+
+        assert pm_mod._check_verified_worker_state(threaded.pid, t_start) == "alive"
+        assert pm_mod._verified_worker_is_alive(threaded.pid, t_start) is True
+
+        eng_dead = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"])
+        stack.callback(_reap_proc, eng_dead)
+        eng_dead.wait(timeout=5.0)
+
+        def _attach_dead_engine(pm: ProcManager) -> None:
+            p_sock, c_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            c_sock.close()
+            ch = ControlChannel(p_sock)
+            stack.callback(ch.close)
+            pm._engine = pm_mod._EngineSlot(
+                proc=eng_dead,
+                pgid=eng_dead.pid,
+                channel=ch,
+                ready=True,
+                exited=True,
+                returncode=1,
+                shutdown_sent=False,
+            )
+            pm._engine_worker_identities = [(threaded.pid, t_start)]
+            pm._engine_worker_identities_complete = True
+
+        # 2a. Cleanup while zombie leader has a live worker thread must NOT sweep either SHM token.
+        pm_alive = _make_pm("zombie-leader-alive-shm")
+        stack.callback(pm_alive._selector.close)
+        _attach_dead_engine(pm_alive)
+        assert pm_alive._workers_confirmed_dead() is False
+        swept_alive: list[str] = []
+        with mock.patch.object(pm_mod, "_sweep_shm_token", side_effect=swept_alive.append):
+            pm_alive._cleanup_resources()
+        assert swept_alive == []
+
+        # 2b. Cleanup when task scan is inconclusive ("unknown") must NOT sweep either SHM token.
+        pm_unk = _make_pm("zombie-leader-unknown-shm")
+        stack.callback(pm_unk._selector.close)
+        _attach_dead_engine(pm_unk)
+        swept_unk: list[str] = []
+        real_listdir = os.listdir
+        with (
+            mock.patch(
+                "os.listdir",
+                side_effect=lambda p: (
+                    (_ for _ in ()).throw(PermissionError("EACCES"))
+                    if p == f"/proc/{threaded.pid}/task"
+                    else real_listdir(p)
+                ),
+            ),
+            mock.patch.object(pm_mod, "_sweep_shm_token", side_effect=swept_unk.append),
+        ):
+            assert pm_mod._check_verified_worker_state(threaded.pid, t_start) == "unknown"
+            pm_unk._cleanup_resources()
+        assert swept_unk == []
+
+        # 2c. Abnormal-exit teardown terminates the live-thread worker, and post-exit cleanup
+        #     sweeps both response and request SHM tokens.
+        pm_kill = _make_pm("zombie-leader-kill-shm")
+        stack.callback(pm_kill._selector.close)
+        _attach_dead_engine(pm_kill)
+        real_kill = os.kill
+        sent_signals: list[tuple[int, int]] = []
+
+        def _record_kill(pid: int, sig: int) -> None:
+            sent_signals.append((pid, sig))
+            real_kill(pid, sig)
+
+        with mock.patch("os.kill", side_effect=_record_kill):
+            pm_kill._shutdown_all(drain_timeout_ms=100)
+        assert any(pid == threaded.pid for pid, _ in sent_signals)
+        threaded.wait(timeout=5.0)
+        assert pm_mod._check_verified_worker_state(threaded.pid, t_start) == "dead"
+        assert pm_kill._workers_confirmed_dead() is True
+        swept_dead: list[str] = []
+        with mock.patch.object(pm_mod, "_sweep_shm_token", side_effect=swept_dead.append):
+            pm_kill._cleanup_resources()
+        assert set(swept_dead) == {"resptok1234", "reqtok1234"}
+
+        # 2d. Truncated leader stat must also defer BOTH SHM sweeps via _cleanup_resources().
+        pm_trunc = _make_pm("zombie-leader-trunc-shm")
+        stack.callback(pm_trunc._selector.close)
+        _attach_dead_engine(pm_trunc)
+        swept_trunc: list[str] = []
+        real_open_2 = open
+        trunc_payload = f"{threaded.pid} (w) S " + "0 " * 18 + str(t_start)[:-1]
+        with (
+            mock.patch(
+                "builtins.open",
+                side_effect=lambda p, *a, **kw: (
+                    io.StringIO(trunc_payload)
+                    if str(p) == f"/proc/{threaded.pid}/stat"
+                    else real_open_2(p, *a, **kw)
+                ),
+            ),
+            mock.patch.object(pm_mod, "_sweep_shm_token", side_effect=swept_trunc.append),
+        ):
+            pm_trunc._cleanup_resources()
+        assert swept_trunc == []
+
+        # 2e. Transient "unknown" worker must stay in teardown retry loop (SIGTERM + SIGKILL).
+        for states_seq, grace_s, expected_sig in (
+            (["unknown", "unknown", "alive", "dead"], 1.0, signal.SIGTERM),
+            (["unknown", "unknown", "unknown", "alive", "dead"], 0.0, signal.SIGKILL),
+        ):
+            pm_retry = _make_pm(f"zombie-leader-retry-{expected_sig.name}")
+            pm_retry.spec.kill_grace_s = grace_s
+            stack.callback(pm_retry._selector.close)
+            _attach_dead_engine(pm_retry)
+            pm_retry._engine_worker_identities = [(424242, 777)]
+            state_iter = iter(states_seq)
+            last_state = states_seq[-1]
+
+            def _next_state(_pid: int, _st: int, _it=state_iter, _last=last_state) -> str:
+                return next(_it, _last)
+
+            retry_sigs: list[tuple[int, int]] = []
+            with (
+                mock.patch.object(pm_mod, "_check_verified_worker_state", side_effect=_next_state),
+                mock.patch("os.kill", side_effect=lambda pid, sig: retry_sigs.append((pid, sig))),
+            ):
+                pm_retry._shutdown_all(drain_timeout_ms=50)
+            assert retry_sigs == [(424242, expected_sig)]

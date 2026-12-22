@@ -622,37 +622,130 @@ _sweep_response_shm_token = _sweep_shm_token
 _WORKER_ALIVE = "alive"
 _WORKER_DEAD = "dead"
 _WORKER_UNKNOWN = "unknown"
+_PROC_DEAD_STATES = frozenset(("Z", "X", "x"))
+_PROC_LIVE_STATES = frozenset(("R", "S", "D", "T", "t", "W", "K", "P", "I"))
+_PROC_KNOWN_STATES = _PROC_DEAD_STATES | _PROC_LIVE_STATES
+
+
+def _parse_proc_stat_state_and_start(raw: str) -> tuple[str, int] | None:
+    """Parse ``(state, start_time)`` from a Linux ``/proc/<pid>/stat`` payload."""
+    if not raw.endswith("\n"):
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    rest = raw[rparen + 2 :].split()
+    # Field 3 is state (rest[0]), field 22 is starttime (rest[19]). Require at
+    # least one following field plus a trailing newline so a truncated read can
+    # never produce a bogus start_time that masquerades as PID reuse.
+    if len(rest) <= 20 or rest[0] not in _PROC_KNOWN_STATES:
+        return None
+    try:
+        return rest[0], int(rest[19])
+    except ValueError:
+        return None
+
+
+def _read_proc_stat_state_and_start(pid: int) -> tuple[str, tuple[str, int] | None]:
+    """Return ``("ok", (state, start_time))``, ``("missing", None)``, or ``("unknown", None)``."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fp:
+            raw = fp.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return "missing", None
+    except OSError:
+        return "unknown", None
+    parsed = _parse_proc_stat_state_and_start(raw)
+    if parsed is None:
+        return "unknown", None
+    return "ok", parsed
 
 
 def _check_verified_worker_state(pid: int, start_time: int) -> str:
     """Return tri-state worker liveness (``alive``, ``dead``, or ``unknown``).
 
-    Only ``FileNotFoundError``/``ProcessLookupError``, zombie/dead state, or a
-    mismatched Linux ``/proc/<pid>/stat`` start time prove the original worker
-    exited. Any other ``OSError`` (e.g. ``PermissionError``) or malformed stat
-    line returns ``unknown`` so SHM sweep conservatively defers.
+    Only ``FileNotFoundError``/``ProcessLookupError`` on ``/proc/<pid>/stat``,
+    a mismatched Linux ``/proc/<pid>/stat`` start time, or a matching
+    zombie/dead leader whose ``/proc/<pid>/task`` snapshot is confirmed
+    quiescent with no live threads proves the original worker exited. If a
+    matching zombie leader still has a live worker thread, returns ``alive`` so
+    teardown terminates it and defers SHM unlink. Any unreadable ``/proc``
+    entry, missing task directory with a still-matching zombie leader,
+    malformed/truncated stat line, or non-quiescent task scan returns
+    ``unknown`` so SHM sweep conservatively defers.
     """
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fp:
-            raw = fp.read()
-    except (FileNotFoundError, ProcessLookupError):
+    status, parsed = _read_proc_stat_state_and_start(pid)
+    if status == "missing":
         return _WORKER_DEAD
+    if status != "ok" or parsed is None:
+        return _WORKER_UNKNOWN
+    state, cur_start = parsed
+    if cur_start != start_time:
+        return _WORKER_DEAD
+    if state not in _PROC_DEAD_STATES:
+        return _WORKER_ALIVE
+
+    # Leader is zombie/dead with a matching start_time (e.g. main thread called
+    # pthread_exit() while another worker thread is still alive). Inspect
+    # /proc/<pid>/task before declaring the worker dead. Missing /proc/<pid>/task
+    # alone cannot prove exit (proc_pid_task(5)); fall through to re-verify the
+    # leader stat before deciding dead vs unknown.
+    task_dir = f"/proc/{pid}/task"
+    seen_tids: set[str] = set()
+    saw_live_task = False
+    saw_inconclusive = False
+    try:
+        tids = os.listdir(task_dir)
     except OSError:
-        return _WORKER_UNKNOWN
-    rparen = raw.rfind(")")
-    if rparen < 0:
-        return _WORKER_UNKNOWN
-    rest = raw[rparen + 2 :].split()
-    # Field 3 is state (rest[0]), field 22 is starttime (rest[19]).
-    if len(rest) <= 19:
-        return _WORKER_UNKNOWN
-    try:
-        cur_start = int(rest[19])
-    except ValueError:
-        return _WORKER_UNKNOWN
-    if rest[0] in ("Z", "X", "x") or cur_start != start_time:
+        saw_inconclusive = True
+    else:
+        seen_tids = {tid for tid in tids if tid.isdigit()}
+        if not seen_tids:
+            saw_inconclusive = True
+        for tid in sorted(seen_tids):
+            try:
+                with open(f"{task_dir}/{tid}/stat", encoding="utf-8", errors="replace") as fp:
+                    task_raw = fp.read()
+            except OSError:
+                saw_inconclusive = True
+                continue
+            task_parsed = _parse_proc_stat_state_and_start(task_raw)
+            if task_parsed is None:
+                saw_inconclusive = True
+                continue
+            if task_parsed[0] not in _PROC_DEAD_STATES:
+                saw_live_task = True
+                break
+
+    # When all observed tasks were zombie/dead, re-enumerate once to require a
+    # quiescent /proc/<pid>/task snapshot so a concurrent thread handoff cannot
+    # slip past.
+    tids_changed = False
+    if not saw_live_task and not saw_inconclusive:
+        try:
+            tids2 = os.listdir(task_dir)
+        except OSError:
+            saw_inconclusive = True
+        else:
+            current_tids = {tid for tid in tids2 if tid.isdigit()}
+            tids_changed = current_tids != seen_tids
+
+    # Re-verify /proc/<pid>/stat after scanning tasks to rule out PID reuse,
+    # distinguish a vanished process from an unavailable /proc/<pid>/task dir,
+    # and catch leader state transitions (e.g. non-leader execve()).
+    status2, parsed2 = _read_proc_stat_state_and_start(pid)
+    if status2 == "missing":
         return _WORKER_DEAD
-    return _WORKER_ALIVE
+    if status2 != "ok" or parsed2 is None:
+        return _WORKER_UNKNOWN
+    state2, cur_start2 = parsed2
+    if cur_start2 != start_time:
+        return _WORKER_DEAD
+    if saw_live_task or state2 not in _PROC_DEAD_STATES:
+        return _WORKER_ALIVE
+    if saw_inconclusive or tids_changed:
+        return _WORKER_UNKNOWN
+    return _WORKER_DEAD
 
 
 def _verified_worker_is_alive(pid: int, start_time: int) -> bool:
@@ -1409,38 +1502,54 @@ class ProcManager:
             # pairs and any survived in a separate process group after abnormal exit,
             # terminate only PIDs whose Linux start_time still matches (no PID-reuse risk).
             if self._engine_worker_identities:
-                alive_workers = [
+                remaining_workers = [
                     (pid, st)
                     for pid, st in self._engine_worker_identities
-                    if _verified_worker_is_alive(pid, st)
+                    if _check_verified_worker_state(pid, st) != _WORKER_DEAD
                 ]
-                if alive_workers:
-                    self._teardown_error = True
-                    for pid, st in alive_workers:
+                if remaining_workers:
+                    sigterm_sent: set[tuple[int, int]] = set()
+                    for pid, st in remaining_workers:
                         if _verified_worker_is_alive(pid, st):
+                            self._teardown_error = True
+                            sigterm_sent.add((pid, st))
                             with contextlib.suppress(OSError):
                                 os.kill(pid, signal.SIGTERM)
                     deadline_w = time.monotonic() + self.spec.kill_grace_s
-                    while alive_workers and time.monotonic() < deadline_w:
-                        alive_workers = [
-                            (pid, st)
-                            for pid, st in alive_workers
-                            if _verified_worker_is_alive(pid, st)
-                        ]
-                        if alive_workers:
+                    while remaining_workers and time.monotonic() < deadline_w:
+                        next_remaining: list[tuple[int, int]] = []
+                        for pid, st in remaining_workers:
+                            w_state = _check_verified_worker_state(pid, st)
+                            if w_state == _WORKER_DEAD:
+                                continue
+                            next_remaining.append((pid, st))
+                            if w_state == _WORKER_ALIVE and (pid, st) not in sigterm_sent:
+                                self._teardown_error = True
+                                sigterm_sent.add((pid, st))
+                                with contextlib.suppress(OSError):
+                                    os.kill(pid, signal.SIGTERM)
+                        remaining_workers = next_remaining
+                        if remaining_workers:
                             time.sleep(0.05)
-                    for pid, st in alive_workers:
+                    for pid, st in remaining_workers:
                         if _verified_worker_is_alive(pid, st):
+                            self._teardown_error = True
                             with contextlib.suppress(OSError):
                                 os.kill(pid, signal.SIGKILL)
                     deadline_k = time.monotonic() + 2.0
-                    while alive_workers and time.monotonic() < deadline_k:
-                        alive_workers = [
-                            (pid, st)
-                            for pid, st in alive_workers
-                            if _verified_worker_is_alive(pid, st)
-                        ]
-                        if alive_workers:
+                    while remaining_workers and time.monotonic() < deadline_k:
+                        next_remaining = []
+                        for pid, st in remaining_workers:
+                            w_state = _check_verified_worker_state(pid, st)
+                            if w_state == _WORKER_DEAD:
+                                continue
+                            next_remaining.append((pid, st))
+                            if w_state == _WORKER_ALIVE:
+                                self._teardown_error = True
+                                with contextlib.suppress(OSError):
+                                    os.kill(pid, signal.SIGKILL)
+                        remaining_workers = next_remaining
+                        if remaining_workers:
                             time.sleep(0.05)
 
         self._phase = "STOPPED"
