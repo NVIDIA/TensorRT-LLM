@@ -322,11 +322,6 @@ class FmhaConfig:
         )
 
     @property
-    def gmem_o_store_wait_after_write(self) -> bool:
-        """Return whether each O store must wait for the matching SMEM write."""
-        return self.head_paired or self.stage_o_by_head_dim
-
-    @property
     def has_tile_aligned_uniform_q_offset(self) -> bool:
         """Whether a uniform causal shift preserves K/V tile boundaries.
 
