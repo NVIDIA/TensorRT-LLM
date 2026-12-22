@@ -318,11 +318,11 @@ def layer_decline_reason(attn) -> Optional[str]:
     return None
 
 
-def install(layers: Iterable[torch.nn.Module]) -> Tuple[int, int, int]:
-    """On every sparse layer: the family-derived MSA backend (`backend.use_dep_backend`), the producer, the
-    attention core with the MXFP8 output request and the o_proj hand-off method. Returns (layers, backends rebuilt,
-    o_proj hand-offs); raises for a sparse layer that admits none (its NVFP4 index-K would have no writer)."""
-    count = rebuilt = handoffs = 0
+def install(layers: Iterable[torch.nn.Module]) -> Tuple[int, int]:
+    """On every sparse layer: the family-derived MSA backend (`backend.use_dep_backend`), the producer and the
+    attention core with the MXFP8 output request. Returns (layers, backends rebuilt); raises for a sparse layer that
+    admits none (its NVFP4 index-K would have no writer)."""
+    count = rebuilt = 0
     for layer in layers:
         attn = getattr(layer, "self_attn", None)
         if attn is None or not getattr(attn, "is_sparse_attention_layer", False):
@@ -334,11 +334,20 @@ def install(layers: Iterable[torch.nn.Module]) -> Tuple[int, int, int]:
         attn._fused_fp8_qkv_indexer_norm_rope_kv_insert = types.MethodType(_producer_forward, attn)
         attn._sparse_forward = types.MethodType(_sparse_forward, attn)
         attn._forward_attention_core = types.MethodType(_forward_attention_core, attn)
-        handoffs += int(_handoff.install(attn.o_proj))
         count += 1
     if count:
         _pins.set_weight_first_epilogue(_fold.take)
-    return count, rebuilt, handoffs
+    return count, rebuilt
+
+
+def install_handoffs(layers: Iterable[torch.nn.Module]) -> int:
+    """Once the projections carry their quant methods (created with the weights, after construction): the MXFP8
+    hand-off method on every sparse layer's o_proj. Returns how many carry it."""
+    return sum(
+        int(_handoff.install(layer.self_attn.o_proj))
+        for layer in layers
+        if getattr(getattr(layer, "self_attn", None), "is_sparse_attention_layer", False)
+    )
 
 
 def warm(device: torch.device) -> None:
@@ -351,6 +360,7 @@ __all__ = [
     "L32_MAX_ROWS",
     "cache_layout_decline_reason",
     "install",
+    "install_handoffs",
     "launch_shape",
     "layer_decline_reason",
     "run_producer",

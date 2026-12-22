@@ -59,11 +59,12 @@ class DepDSparkWorker(DSparkWorker):
 
 
 def declines(worker, draft_model) -> str:
-    """Why `worker` / `draft_model` do not take `DepDSparkWorker`, or ''."""
+    """Why `worker` / `draft_model` do not take `DepDSparkWorker`, or ''. Decided at construction, from what the
+    drafter declares: its Markov head's weights load later (`check_loaded`)."""
     if type(worker) is not DSparkWorker:
         return f"the spec worker is {type(worker).__name__}, not the in-tree DSparkWorker"
-    if draft_model is None or not getattr(draft_model, "has_markov_head", False):
-        return "the drafter has no Markov head"
+    if draft_model is None or not getattr(draft_model, "declares_markov_head", False):
+        return "the drafter declares no Markov head"
     if getattr(draft_model, "logit_multiplier", 1.0) != 1.0 or (
         getattr(draft_model, "logit_softcap", None) is not None
     ):
@@ -83,4 +84,13 @@ def install(model) -> bool:
     # override two documented hooks: DSparkWorker._try_fused_draft_head_and_refine (a model's own draft head) and
     # SpecWorkerBase._forward_impl (the step).
     worker.__class__ = DepDSparkWorker
+    return True
+
+
+def check_loaded(draft_model) -> bool:
+    """Once the weights are real: True when the drafter loaded the Markov head it declared; raises otherwise."""
+    if not getattr(draft_model, "has_markov_head", False):
+        raise RuntimeError(
+            "the MiniMax-M3.1 sm_103 DEP ModelCore's drafter declared a Markov head but loaded none"
+        )
     return True

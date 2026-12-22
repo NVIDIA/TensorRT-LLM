@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.models.modeling_dspark import _DSparkHeadMixin
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep import (  # noqa: E501
@@ -115,6 +116,14 @@ class _MegaMoeArea:
         return {}
 
 
+class _DSparkHeads(_DSparkHeadMixin):
+    """A DSpark drafter's head set as the drafter's constructor leaves it: its config declares the Markov head, whose
+    weights `load_weights` loads later."""
+
+    def __init__(self):
+        self._init_dspark_heads(SimpleNamespace(dspark_markov_rank=256))
+
+
 class _Ops:
     """The family ops the sampler, the ancestral block and the router chain take at load."""
 
@@ -156,7 +165,10 @@ def _changed(values, contents):
 def construct(monkeypatch):
     """Construct the ModelCore with the base model, the deployment checks and the device-only steps stubbed. Returns
     (run(fail), the MegaMoE op stand-in, what was set when the failing step ran); `fail` is the step that raises:
-    "base", "refusal", "install" (the spec area's, the last) or "none"."""
+    "base", "refusal", "install" (the spec area's, the last) or "none". `run(..., dspark=True)` builds the model with
+    an in-tree `DSparkWorker` and a drafter whose Markov head is declared but not loaded, and installs the real DSpark
+    worker on them."""
+    install_dspark_worker = worker.install
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 3))
     monkeypatch.setattr(modeling, "deployment_mismatch", lambda *args: None)
     monkeypatch.setattr(modeling, "megamoe_cap_refusal", lambda *args: None)
@@ -180,7 +192,6 @@ def construct(monkeypatch):
     # own modules left as they are.
     monkeypatch.setattr(producer, "layer_decline_reason", lambda attn: None)
     monkeypatch.setattr(attention_backend, "use_dep_backend", lambda attn: False)
-    monkeypatch.setattr(handoff, "install", lambda linear: False)
     monkeypatch.setattr(decoder, "install", lambda layers: {"layers": len(layers)})
     monkeypatch.setattr(worker, "install", lambda model: True)
     monkeypatch.setattr(tail, "install", lambda spec_worker: True)
@@ -196,7 +207,7 @@ def construct(monkeypatch):
 
     at_failure = {}
 
-    def run(fail: str, values=None, contents=None):
+    def run(fail: str, values=None, contents=None, dspark=False):
         def record():
             if values is not None:
                 at_failure["changed"] = _changed(values, contents)
@@ -217,6 +228,10 @@ def construct(monkeypatch):
                 enable_batch_slot_writes=lambda enabled: True,
             )
             self.draft_model = SimpleNamespace()
+            if dspark:
+                self.spec_worker = spec_dspark.DSparkWorker.__new__(spec_dspark.DSparkWorker)
+                self.spec_worker.spec_config = SimpleNamespace(max_draft_len=_DRAFT_LEN)
+                self.draft_model = _DSparkHeads()
 
         def refusals(*args):
             if fail == "refusal":
@@ -238,6 +253,8 @@ def construct(monkeypatch):
         monkeypatch.setattr(modeling, "moe_identity_refusals", refusals)
         if fail == "install":
             monkeypatch.setattr(worker, "install", failing_install)
+        elif dspark:
+            monkeypatch.setattr(worker, "install", install_dspark_worker)
         model_config = SimpleNamespace(
             mapping=None,
             moe_backend=None,
@@ -298,6 +315,18 @@ def test_successful_construction_keeps_its_process_wide_values(construct, previo
     assert model.draft_model.draft_kv_dtype is torch.float8_e4m3fn
     assert model._dep_installed["spec"]["FP8 draft KV pool"] == 1
     assert op.BlackwellInferenceMegaMoE is _DepKernel
+
+
+def test_construction_installs_the_dspark_worker_before_the_drafter_loads(construct, previous):
+    # The drafter's Markov head weights arrive with load_weights, after the construction installs the worker.
+    run, _, _ = construct
+    model = run("none", dspark=True)
+    assert type(model.spec_worker) is worker.DepDSparkWorker
+    assert model.draft_model.declares_markov_head and not model.draft_model.has_markov_head
+    assert model._dep_installed["spec"]["DSpark worker"] == 1
+    assert markov_vp._NUM_POS == [_DRAFT_LEN]
+    with pytest.raises(RuntimeError, match="declared a Markov head but loaded none"):
+        worker.check_loaded(model.draft_model)
 
 
 def test_areas_declare_the_values_their_construction_sets():

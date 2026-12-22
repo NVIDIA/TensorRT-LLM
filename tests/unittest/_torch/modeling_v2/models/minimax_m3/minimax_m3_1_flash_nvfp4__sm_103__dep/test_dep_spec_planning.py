@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.models.modeling_dspark import _DSparkHeadMixin
 
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.spec import (  # noqa: E501
@@ -58,17 +59,42 @@ def test_dspark_worker_preconditions():
     class _Worker:
         pass
 
-    drafter = SimpleNamespace(has_markov_head=True, logit_multiplier=1.0, logit_softcap=None)
+    drafter = SimpleNamespace(declares_markov_head=True, logit_multiplier=1.0, logit_softcap=None)
     assert "not the in-tree DSparkWorker" in worker.declines(_Worker(), drafter)
     assert "logit transform" in worker.declines(
         worker.DSparkWorker.__new__(worker.DSparkWorker),
-        SimpleNamespace(has_markov_head=True, logit_multiplier=2.0, logit_softcap=None),
+        SimpleNamespace(declares_markov_head=True, logit_multiplier=2.0, logit_softcap=None),
     )
     assert "Markov head" in worker.declines(
         worker.DSparkWorker.__new__(worker.DSparkWorker),
-        SimpleNamespace(has_markov_head=False),
+        SimpleNamespace(declares_markov_head=False),
     )
     assert worker.declines(worker.DSparkWorker.__new__(worker.DSparkWorker), drafter) == ""
+
+
+class _DSparkHeads(_DSparkHeadMixin):
+    """A DSpark drafter's head set as the drafter's constructor leaves it: declared by its config, loaded later."""
+
+    def __init__(self, markov_rank: int):
+        self._init_dspark_heads(SimpleNamespace(dspark_markov_rank=markov_rank))
+
+
+def test_dspark_worker_takes_a_declared_markov_head_before_it_loads():
+    # The ModelCore installs the worker at construction, before load_weights loads the head's weights.
+    dspark = worker.DSparkWorker.__new__(worker.DSparkWorker)
+    drafter = _DSparkHeads(markov_rank=256)
+    assert drafter.declares_markov_head and not drafter.has_markov_head
+    assert worker.declines(dspark, drafter) == ""
+    assert worker.install(SimpleNamespace(spec_worker=dspark, draft_model=drafter))
+    assert type(dspark) is worker.DepDSparkWorker
+    with pytest.raises(RuntimeError, match="declared a Markov head but loaded none"):
+        worker.check_loaded(drafter)
+    drafter.markov_w1 = drafter.markov_w2 = torch.zeros(4, 256, dtype=torch.bfloat16)
+    assert worker.check_loaded(drafter)
+
+    assert "declares no Markov head" in worker.declines(
+        worker.DSparkWorker.__new__(worker.DSparkWorker), _DSparkHeads(markov_rank=0)
+    )
 
 
 @pytest.mark.parametrize("rows", [1, 80, 1100])

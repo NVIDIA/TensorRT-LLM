@@ -94,5 +94,7 @@ def adopt_routing(moe, backend) -> DepRoutingMethod:
                 f"expected the MiniMax-M3 routing method, got {type(method).__name__}"
             )
         method.__class__ = DepRoutingMethod
-        method.backend = backend
+        # Kept out of the method's submodules: the backend is the layer's (it holds the method as its own submodule),
+        # and a registered one would be shadowed by the class default and close a module cycle.
+        object.__setattr__(method, "backend", backend)
     return moe.routing_method

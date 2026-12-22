@@ -99,13 +99,15 @@ def forward_start(model, attn_metadata, spec_metadata) -> None:
 
 
 def finalize(model, plan) -> Dict[str, int]:
-    """The drafter's MXFP8 projections with their producers' hand-offs and step glue, and the renorm workspace on
-    the model's device. Once per model."""
+    """The check that the drafter loaded the Markov head the DSpark worker was installed for, the drafter's MXFP8
+    projections with their producers' hand-offs and step glue, and the renorm workspace on the model's device. Once
+    per model."""
     if getattr(model, "_dep_spec_finalized", None) is not None:
         return model._dep_spec_finalized
     draft = model.draft_model
     device = next(model.parameters()).device
     counts = {
+        "drafter Markov head": int(worker.check_loaded(draft)),
         "drafter MXFP8 projections": drafter_mxfp8.install(draft),
         "drafter MXFP8 hand-offs": drafter_fused_mxfp8.install(model.spec_worker, draft),
         "drafter glue": sum(glue.install(model.spec_worker, draft, plan.world_size).values()),
