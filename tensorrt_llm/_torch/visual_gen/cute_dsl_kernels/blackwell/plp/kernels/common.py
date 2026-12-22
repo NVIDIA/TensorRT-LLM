@@ -86,48 +86,6 @@ def select_pipeline(index, pipe0, pipe1):
     )
 
 
-@cute.jit
-def _busy_poll_free_slot(producer, sleep_ns):
-    free = producer.try_acquire()
-    while not free:
-        cute.arch.inline_ptx(f"nanosleep.u32 {sleep_ns};")
-        free = producer.try_acquire()
-    return free
-
-
-@cute.jit
-def _busy_poll_ready_data(consumer, sleep_ns):
-    ready = consumer.try_wait()
-    while not ready:
-        cute.arch.inline_ptx(f"nanosleep.u32 {sleep_ns};")
-        ready = consumer.try_wait()
-    return ready
-
-
-def acquire_and_advance_busy_poll(producer, sleep_ns):
-    """Acquire the next free buffer of `producer` and return its handle.
-
-    The thread sleeps `sleep_ns` nanoseconds between the checks for a free buffer. It does not
-    wake on each barrier event of the CTA, as a thread in a blocking wait does. With `sleep_ns`
-    None the wait is a blocking wait.
-    """
-    if sleep_ns is None:
-        return producer.acquire_and_advance()
-    return producer.acquire_and_advance(_busy_poll_free_slot(producer, sleep_ns))
-
-
-def wait_and_advance_busy_poll(consumer, sleep_ns):
-    """Wait for the data in the next buffer of `consumer` and return its handle.
-
-    The thread sleeps `sleep_ns` nanoseconds between the checks for the data. It does not wake
-    on each barrier event of the CTA, as a thread in a blocking wait does. With `sleep_ns` None
-    the wait is a blocking wait.
-    """
-    if sleep_ns is None:
-        return consumer.wait_and_advance()
-    return consumer.wait_and_advance(_busy_poll_ready_data(consumer, sleep_ns))
-
-
 def acquire_next_slot(producer, stage: int, stages: int):
     """Acquire the next buffer of `stage` in a pipeline that `stages` stages share, and return
     its handle.

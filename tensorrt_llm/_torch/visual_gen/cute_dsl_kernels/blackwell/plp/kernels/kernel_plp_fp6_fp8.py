@@ -55,7 +55,6 @@ from .common import (
     _pack_float8_codes,
     _tmem_acquire,
     _tmem_release,
-    acquire_and_advance_busy_poll,
     acquire_next_slot,
     cp_async_bulk_1d_global2shared,
     make_aligned_tensor,
@@ -65,7 +64,6 @@ from .common import (
     tcgen05_mma_f8f6f4,
     thread_fmax,
     tma_partition_tiles,
-    wait_and_advance_busy_poll,
     wait_next_slot,
 )
 from .tail_plan import TailLimits
@@ -921,9 +919,14 @@ class _BlackwellRotatedAttention:
                 tma_bar_ptr=q1.barrier,
             )
             for i in cutlass.range(ahead, count, unroll=1):
-                kv = acquire_and_advance_busy_poll(
-                    load_kv, LOAD_POLL_NS if self.poll_kv_slots else None
-                )
+                if cutlass.const_expr(self.poll_kv_slots):
+                    free_slot = load_kv.try_acquire()
+                    while not free_slot:
+                        cute.arch.inline_ptx(f"nanosleep.u32 {LOAD_POLL_NS};")
+                        free_slot = load_kv.try_acquire()
+                    kv = load_kv.acquire_and_advance(free_slot)
+                else:
+                    kv = load_kv.acquire_and_advance()
                 self.load_slot(
                     kv_base, source + Int64(i) * self.packed_kv_slot, kv, peer, leader, mc_mask
                 )
@@ -1665,7 +1668,16 @@ class _BlackwellRotatedAttention:
             ref_handle = ref_reader.wait_and_advance()
             row_anchor, anchor_scale = reference[0], reference[1]
             ref_handle.release()
-        consumed = wait_and_advance_busy_poll(pv_ready, self.output_poll_ns)
+        if cutlass.const_expr(self.output_poll_ns is None):
+            # A blocking wait suspends the warp in hardware instead of polling for the whole
+            # work tile.
+            consumed = pv_ready.wait_and_advance()
+        else:
+            ready = pv_ready.try_wait()
+            while not ready:
+                cute.arch.inline_ptx(f"nanosleep.u32 {self.output_poll_ns};")
+                ready = pv_ready.try_wait()
+            consumed = pv_ready.wait_and_advance(ready)
         _tmem_acquire()
         sums = cute.make_tensor(accum.iterator + TILE, accum.layout)
         sum_load, _, sum_src, _, sum_shape = self.o_chunk_copies(pv_thr, sums, 2)

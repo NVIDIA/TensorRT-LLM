@@ -146,8 +146,6 @@ from .common import (
     MMA_TILE_MODES,
     make_aligned_tensor,
     tma_partition_tiles,
-    acquire_and_advance_busy_poll,
-    wait_and_advance_busy_poll,
     select_pipeline,
     subgroup_sync,
 )
@@ -2358,7 +2356,11 @@ class BlackwellPlpAttentionForward:
                 for kv_coord in cutlass.range(1, kv_tiles, 1, unroll=1):
                     # The ring runs a few tiles ahead of the products: poll for a free slot
                     # with a short sleep instead of waking on every barrier event.
-                    k_handle = acquire_and_advance_busy_poll(load_kv_producer, LOAD_POLL_NS)
+                    slot_free = load_kv_producer.try_acquire()
+                    while not slot_free:
+                        cute.arch.inline_ptx(f"nanosleep.u32 {LOAD_POLL_NS};")
+                        slot_free = load_kv_producer.try_acquire()
+                    k_handle = load_kv_producer.acquire_and_advance(slot_free)
                     src_slot = self.key_tile_slot(first_kv + kv_coord, prime)
                     self.load_packed_slot(
                         kv_base,
@@ -5108,7 +5110,11 @@ class BlackwellPlpAttentionForward:
 
         # The correction warps wait here for the last PV product of the work tile: they
         # poll with a sleep instead of waking on every barrier event of the CTA.
-        oi_handle = wait_and_advance_busy_poll(mma_corr_consumer, EPILOG_POLL_NS)
+        oi_ready = mma_corr_consumer.try_wait()
+        while not oi_ready:
+            cute.arch.inline_ptx(f"nanosleep.u32 {EPILOG_POLL_NS};")
+            oi_ready = mma_corr_consumer.try_wait()
+        oi_handle = mma_corr_consumer.wait_and_advance(oi_ready)
         if cutlass.const_expr(self.bias_in_values):
             _tmem_acquire()
         if cutlass.const_expr(self.shared_s):
