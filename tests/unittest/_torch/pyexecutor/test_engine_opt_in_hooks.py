@@ -17,7 +17,6 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     check_adp_group_sampling_agreement,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     PyExecutor,
     _num_inflight_kv_sends,
@@ -29,119 +28,6 @@ from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 pytestmark = pytest.mark.cpu_only
-
-
-# ---- adp_resize_guard ----------------------------------------------------------------------------
-
-
-def _guarded_manager() -> KVCacheManagerV2:
-    manager = object.__new__(KVCacheManagerV2)
-    manager.is_draft = False
-    manager.enable_generation_resize_guard()
-    return manager
-
-
-@pytest.mark.parametrize(
-    "history, new_capacity, new_history, expected, counts",
-    [
-        (20, 36, 30, (36, 30, False), (0, 0)),  # Fits: unchanged.
-        (25, 36, 20, (36, 25, False), (1, 0)),  # History behind the live one: raised to it.
-        (20, 30, 35, (None, 35, False), (1, 0)),  # Shrink below the history: capacity kept.
-    ],
-)
-def test_the_resize_guard_clamps_or_skips_an_update_that_does_not_fit(
-    history, new_capacity, new_history, expected, counts
-):
-    manager = _guarded_manager()
-    cache = SimpleNamespace(capacity=40, history_length=history)
-    request = SimpleNamespace(py_request_id=7, is_dummy_request=False)
-
-    assert manager._guard_generation_resize(request, cache, new_capacity, new_history) == expected
-    assert (
-        manager._resize_guard_counts["clamped"],
-        manager._resize_guard_counts["skipped"],
-    ) == counts
-
-
-@pytest.mark.parametrize("guarded", [False, True])
-def test_growth_blocks_are_kept_only_without_the_resize_guard(guarded):
-    manager = object.__new__(KVCacheManagerV2)
-    manager.is_draft = False
-    manager._has_cp_helix = False
-    manager.mapping = SimpleNamespace(enable_attention_dp=False)
-    if guarded:
-        manager.enable_generation_resize_guard()
-    manager.keep_growth_blocks()
-
-    assert manager._keep_growth_block is not guarded
-
-
-class _Cache:
-    def __init__(self, capacity, history_length):
-        self.is_active = True
-        self.capacity = capacity
-        self.history_length = history_length
-        self.resizes = []
-
-    def resize(self, capacity, history_length=None):
-        self.resizes.append((capacity, history_length))
-        if capacity is not None:
-            self.capacity = capacity
-        if history_length is not None:
-            self.history_length = history_length
-        return True
-
-
-def _update_manager(cache, histories, dummy: bool):
-    manager = _guarded_manager()
-    manager.is_draft = True  # Leaves out the target's draft-token relocation.
-    manager.kv_cache_type = None
-    manager._keep_growth_block = False
-    manager._sharing = None
-    manager.kv_cache_map = {7: cache}
-    manager._inflight_draft_lens = {7: [3, 3]}
-    manager._allocated_draft_lens = {7: 3}
-    commits = []
-    manager.try_commit_generation_blocks = commits.append
-    histories = iter(histories)
-    manager._generation_history_length = lambda req: next(histories)
-    request = SimpleNamespace(
-        py_request_id=7,
-        is_attention_dp_dummy=dummy,
-        is_dummy_request=dummy,
-        state=kvcm2.LlmRequestState.GENERATION_IN_PROGRESS,
-        py_num_accepted_draft_tokens=1,
-        py_rewind_len=0,
-    )
-    return manager, SimpleNamespace(generation_requests=[request]), request, commits
-
-
-def test_a_live_request_shorter_than_its_history_grows_to_it():
-    cache = _Cache(capacity=60, history_length=50)
-    manager, batch, request, commits = _update_manager(cache, [61], dummy=False)
-
-    manager.update_resources(batch)
-    # Grown to the history first, so the next three-draft step grows to 61 + 1 + 3 = 65 slots.
-    assert cache.resizes == [(61, None), (None, 61)] and commits == [request]
-    assert cache.capacity == 61 and cache.history_length == 61
-    assert manager._resize_guard_counts["grown"] == 1
-
-
-def test_a_skipped_dummy_update_consumes_its_step_and_leaves_the_next_one_usable():
-    cache = _Cache(capacity=40, history_length=20)
-    manager, batch, request, commits = _update_manager(cache, [45, 22], dummy=True)
-
-    # The dummy's cache (capacity 40) is shorter than the requested history (45): skipped.
-    manager.update_resources(batch)
-    assert cache.resizes == [] and commits == []
-    assert manager._inflight_draft_lens == {7: [3]}
-    assert 7 not in manager._allocated_draft_lens
-    assert manager._resize_guard_counts["skipped"] == manager._resize_guard_counts["dummy"] == 1
-
-    # The next step's update fits and goes through, with its own in-flight width.
-    manager.update_resources(batch)
-    assert cache.resizes == [(40 - 2, 22)] and commits == [request]
-    assert manager._inflight_draft_lens == {}
 
 
 # ---- kv_send_reap --------------------------------------------------------------------------------

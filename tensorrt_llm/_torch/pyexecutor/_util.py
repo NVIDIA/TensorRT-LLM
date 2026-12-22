@@ -2942,7 +2942,6 @@ class KvCacheCreator:
             **managed_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
-        _arm_generation_resize_guard(kv_cache_manager, self._model_engine.model)
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
@@ -4180,8 +4179,6 @@ class KvCacheCreator:
         )
         _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
                                     self._model_engine.model)
-        _arm_generation_resize_guard(draft_kv_cache_manager,
-                                     self._model_engine.model)
         return draft_kv_cache_manager
 
     def _get_target_and_draft_cache_costs(
@@ -5373,15 +5370,6 @@ def _honours_guaranteed_no_evict(
             and "capacity_scheduler_policy" in scheduler_config.model_fields_set
             and scheduler_config.capacity_scheduler_policy
             == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT)
-
-
-def _arm_generation_resize_guard(manager, model) -> None:
-    """Turn on a KV cache manager V2's generation resize guard when `model`'s hooks ask for it
-    (RuntimeHooks.adp_resize_guard); every other manager keeps raising on an update that does not fit."""
-    if not isinstance(manager, KVCacheManagerV2):
-        return
-    if runtime_hooks_of(model).adp_resize_guard:
-        manager.enable_generation_resize_guard()
 
 
 def _create_kv_cache_manager(

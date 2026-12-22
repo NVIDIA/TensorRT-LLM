@@ -2968,9 +2968,6 @@ class KVCacheManagerV2(BaseResourceManager):
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
     _draft_pool_fixes: bool = False
-    # Generation resize guard (enable_generation_resize_guard, RuntimeHooks.adp_resize_guard): None when off, else
-    # the guard's counts by outcome ("clamped", "skipped", "dummy").
-    _resize_guard_counts: Optional[dict[str, int]] = None
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -8474,9 +8471,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 ineligible_reason = "enable_kv_pool_rebalance=True"
             elif self.enable_swa_scratch_reuse:
                 ineligible_reason = "enable_swa_scratch_reuse=True"
-            elif self._resize_guard_counts is not None:
-                # The deferred update resizes outside _guard_generation_resize.
-                ineligible_reason = "generation resize guard enabled"
             self._defer_decode_resize_flag = ineligible_reason is None
             if self.mapping.rank == 0:
                 if self._defer_decode_resize_flag:
@@ -14674,80 +14668,6 @@ class KVCacheManagerV2(BaseResourceManager):
         """Return the cached prompt length after which allocations count as generation."""
         return req.total_input_len_cp if self._has_cp_helix else req.prompt_len
 
-    def enable_generation_resize_guard(self) -> None:
-        """Fit a generation update to its cache instead of raising (RuntimeHooks.adp_resize_guard; see
-        `_guard_generation_resize`). Call before any request runs: deferred decode resizing stays off."""
-        if self._resize_guard_counts is None:
-            self._resize_guard_counts = {"clamped": 0, "grown": 0, "skipped": 0, "dummy": 0}
-
-    def _guard_generation_resize(
-        self, req: LlmRequest, kv_cache, new_capacity: Optional[int], history_length: int
-    ) -> tuple[Optional[int], int, bool]:
-        """Fit one generation update to the cache it resizes: `(new_capacity, history_length, skip)`.
-
-        The update was computed when its batch was scheduled. Under attention DP a vetoed iteration can revert the
-        capacity growth (`revert_allocate_generation`) or recycle the pad dummy's cache before the held batch is
-        processed, so the history the update carries can exceed the cache's capacity, which `resize` refuses.
-
-        * A history behind the live cache's (`resize` never moves history back) is raised to the live one.
-        * A cache at least `history_length` long whose shrink would go below it is not shrunk (capacity None; the
-          history still moves). Growth is relative to the capacity, so shrinking to the history could leave the
-          request one slot short; not shrinking keeps at most the draft width of slack.
-        * A live request's cache shorter than `history_length` grows to it before the history moves, so the
-          next step's growth, which is relative to the capacity, covers its tokens. A failed growth raises as an
-          unguarded update does.
-        * A pad dummy's cache shorter than `history_length` skips the update; the dummy is never read back.
-
-        Target and draft managers decide independently, each from its own cache. Only this update's resize
-        changes; no token, sampling or ordering path is touched.
-        """
-        effective_cap = kv_cache.capacity if new_capacity is None else new_capacity
-        live_history = kv_cache.history_length
-        if live_history <= history_length <= effective_cap:
-            return new_capacity, history_length, False
-        counts = self._resize_guard_counts
-        if history_length < live_history:
-            history_length = live_history
-            if history_length <= effective_cap:
-                counts["clamped"] += 1
-                return new_capacity, history_length, False
-        if history_length <= kv_cache.capacity:
-            counts["clamped"] += 1
-            self._log_resize_guard("clamped", req, kv_cache, new_capacity, history_length)
-            return None, history_length, False
-        if not getattr(req, "is_dummy_request", False):
-            if not self._resize_with_prealloc_reclaim(req.py_request_id, kv_cache, history_length):
-                raise ValueError(
-                    f"Failed to grow KV cache for request {req.py_request_id} from capacity "
-                    f"{kv_cache.capacity} to history length {history_length} at generation update"
-                )
-            counts["grown"] += 1
-            self._log_resize_guard("grew", req, kv_cache, new_capacity, history_length)
-            return None, history_length, False
-        counts["dummy"] += 1
-        counts["skipped"] += 1
-        self._log_resize_guard("skipped", req, kv_cache, new_capacity, history_length)
-        return new_capacity, history_length, True
-
-    def _log_resize_guard(
-        self,
-        action: str,
-        req: LlmRequest,
-        kv_cache,
-        new_capacity: Optional[int],
-        history_length: int,
-    ) -> None:
-        counts = self._resize_guard_counts
-        total = counts["clamped"] + counts["grown"] + counts["skipped"]
-        # The first few, then at powers of two.
-        if total <= 3 or (total & (total - 1)) == 0:
-            logger.warning(
-                f"Generation resize guard {action} the update of request {req.py_request_id} "
-                f"(draft pool {self.is_draft}, dummy {getattr(req, 'is_dummy_request', None)}): "
-                f"capacity {kv_cache.capacity}, history {kv_cache.history_length}, "
-                f"requested capacity {new_capacity}, requested history {history_length}; counts {counts}"
-            )
-
     def _generation_history_length(self, req: LlmRequest) -> int | None:
         """Return the history length a generation update records, or None to keep it."""
         # Under helix, reuse advances history itself through commit(), and
@@ -14927,16 +14847,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
             else:
                 new_capacity = kv_cache.capacity - rewind_len
-            if (
-                getattr(self, "_resize_guard_counts", None) is not None
-                and history_length is not None
-            ):
-                new_capacity, history_length, skip = self._guard_generation_resize(
-                    req, kv_cache, new_capacity, history_length
-                )
-                if skip:
-                    self._allocated_draft_lens.pop(rid, None)
-                    continue
             batch_reqs.append(req)
             batch_caches.append(kv_cache)
             batch_caps.append(new_capacity)
@@ -14995,14 +14905,12 @@ class KVCacheManagerV2(BaseResourceManager):
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),
         except in a draft pool, under helix, under attention DP or under GUARANTEED_NO_EVICT, whose
-        completion bounds do not count the kept slack, and with the generation resize guard, which can
-        clamp or skip an update after its kept slack is recorded. Call before any request runs."""
+        completion bounds do not count the kept slack. Call before any request runs."""
         self._keep_growth_block = (
             not self.is_draft
             and not self._has_cp_helix
             and not self.mapping.enable_attention_dp
             and not self._reserves_completion
-            and self._resize_guard_counts is None
         )
 
     def _kept_generation_update(
