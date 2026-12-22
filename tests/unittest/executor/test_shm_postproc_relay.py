@@ -288,15 +288,33 @@ def test_shm_ring_wrap_timeout_wakeup_fork_and_gc_unlink() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX SHM relay is Linux-only")
-def test_shm_relay_e2e_split_and_boundary() -> None:
+def test_shm_relay_e2e_split_and_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify burst delivery, multi-item splitting, exact cap-56 boundary, and quit drain."""
-    r1 = ShmPostprocRelay(2, 1, socket_sndhwm=1, lane_stall_timeout_s=3.0)
+    from tensorrt_llm.executor import shm_postproc_relay as relay_mod
+
+    real_ring_cls = relay_mod._load_shm_ring_cls()
+
+    class _NoParentUnlinkWriter:
+        def __init__(self, name: str, cap: int) -> None:
+            self._inner = real_ring_cls(name, cap)
+
+        def unlink_shm(self) -> None:
+            pass
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(relay_mod, "_load_shm_ring_cls", lambda: _NoParentUnlinkWriter)
+        r1 = ShmPostprocRelay(2, 1, socket_sndhwm=1, lane_stall_timeout_s=3.0)
     c0 = _open_rx(r1.proxy_queues[0].address, "s0")
     c1 = _open_rx(r1.proxy_queues[1].address, "s1")
     ipc_dir = Path(r1.ipc_dir or "")
     try:
+        # Child unlinks /dev/shm/<name> right after attach and runs in its own session.
         assert not (Path("/dev/shm") / r1.shm_name.lstrip("/")).exists()
-        assert r1.child_pid is not None and ipc_dir.is_dir()
+        assert r1.child_pid is not None and os.getsid(r1.child_pid) == r1.child_pid
+        assert ipc_dir.is_dir()
         burst = [f"slow_{i}_" + ("x" * 16384) for i in range(40)]
         for i, item in enumerate(burst):
             r1.proxy_queues[0].put([item])
@@ -335,7 +353,9 @@ def test_shm_relay_e2e_split_and_boundary() -> None:
         rg.proxy_queues[0].put(["drain_before_exit"])
         closer = threading.Thread(target=lambda: rg.close(timeout_s=2.0))
         closer.start()
-        time.sleep(0.08)
+        assert _wait_until(
+            lambda: rg._res.closed and rg._res.writer.is_writer_closed(), timeout_s=2.0
+        )
         rg_rx = _open_rx(rg.proxy_queues[0].address, "graceful_drain")
         assert _recv(rg_rx, lambda xs: len(xs) >= 1) == ["drain_before_exit"]
         closer.join(timeout=3.0)
@@ -1153,6 +1173,13 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
             if mode == "live_pub"
             else None
         )
+        captured_workers: list[_DummyWorker] = []
+
+        def _make_worker(_lt=live_t, _out=captured_workers, **kw):
+            w = _DummyWorker(live_thread=_lt, **kw)
+            _out.append(w)
+            return w
+
         with monkeypatch.context() as mp:
             mp.setenv("TRTLLM_SHM_POSTPROC_RELAY", "1")
             mp.setattr(wm, "mpi_rank", lambda: 0)
@@ -1167,9 +1194,13 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
                 worker_queues=WorkerCommIpcAddrs(addr, addr, addr),
                 log_level="info",
                 postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=2),
-                worker_cls=lambda **kw: _DummyWorker(live_thread=live_t, **kw),
+                worker_cls=_make_worker,
             )
         assert r_n.close.call_count == 1
+        assert len(captured_workers) == 1
+        assert getattr(captured_workers[0], "_publisher_stop_timed_out", False) is (
+            mode == "live_pub"
+        )
         if mode == "partial_fail":
             assert quits == [0, 1] and len(waited) == 1
             pools_n[0]._processes[0].terminate.assert_called_once()

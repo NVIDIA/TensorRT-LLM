@@ -30,7 +30,6 @@ import os
 import pickle  # nosec B403
 import selectors
 import shutil
-import signal
 import subprocess  # nosec B404 - launches fixed relay child with sys.executable, no shell
 import sys
 import tempfile
@@ -438,7 +437,6 @@ class ShmPostprocRelay:
                     alive_rfd,
                     socket_sndhwm,
                     lane_stall_timeout_s,
-                    threading.current_thread() is threading.main_thread(),
                     self._res.ipc_dir,
                     pending_cap,
                 ]
@@ -467,12 +465,20 @@ class ShmPostprocRelay:
                 TRT_LLM_NO_LIB_INIT="1",
                 CUDA_VISIBLE_DEVICES="",
             )
+            bootstrap = (
+                "import sys; sys.path.pop(0) if sys.path and sys.path[0] == '' else None; "
+                "import runpy; p = sys.argv[1]; sys.argv = sys.argv[1:]; "
+                "runpy.run_path(p, run_name='__main__')"
+            )
+            # Isolate the relay child in its own session so process-group signals aimed at
+            # rank 0 during startup do not stop the child before it attaches and unlinks /dev/shm.
             proc = subprocess.Popen(  # nosec B603 - fixed argv using sys.executable, no shell
-                [sys.executable, "-P", "-u", os.path.abspath(__file__), cfg],
+                [sys.executable, "-u", "-c", bootstrap, os.path.abspath(__file__), cfg],
                 env=child_env,
                 pass_fds=(wfd, alive_rfd),
                 close_fds=True,
                 stdin=subprocess.DEVNULL,
+                start_new_session=True,
             )
             self._res.proc = proc
             os.close(wfd)
@@ -588,8 +594,13 @@ class ShmPostprocRelay:
 
     def _drain_lane_undelivered(self, wid: int) -> list[tuple[int, int]]:
         self._faulted.add(wid)
+        # Read the native fault mask before lane_ack_seq: the child acks every sent
+        # frame before setting a lane's fault bit, so only lanes in the native mask
+        # on an open ring have a known-unconsumed unacked tail safe to release.
+        mask = 0 if self._res.closed else int(self._res.writer.faulted_mask())
         if not self._res.closed:
             self._trim_acked(wid)
+        release = bool((mask >> wid) & 1)
         out: list[tuple[int, int]] = []
         while self._in_flight[wid]:
             out.extend(self._in_flight[wid].popleft()[1])
@@ -597,12 +608,14 @@ class ShmPostprocRelay:
             out.append(self._recent_terminals[wid].popleft())
         eqs = getattr(self, "_in_flight_exports", None)
         if eqs is not None and eqs[wid]:
-            release_fn = getattr(self, "_release_response", None)
-            if release_fn is None:
-                with suppress(ImportError):
-                    from .._torch.pyexecutor.llm_request import (
-                        release_undelivered_response as release_fn,
-                    )
+            release_fn = None
+            if release:
+                release_fn = getattr(self, "_release_response", None)
+                if release_fn is None:
+                    with suppress(ImportError):
+                        from .._torch.pyexecutor.llm_request import (
+                            release_undelivered_response as release_fn,
+                        )
             while eqs[wid]:
                 _, rsps = eqs[wid].popleft()
                 if release_fn is not None:
@@ -1141,12 +1154,9 @@ def _run_child(cfg: list[Any]) -> None:
         alive_fd,
         sndhwm,
         stall_s,
-        is_main_thread,
         ipc_dir,
         max_lane_pending_bytes,
     ) = cfg
-    if is_main_thread:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
     import zmq
 
     ring_cls = _load_shm_ring_cls()
@@ -1202,6 +1212,7 @@ def _run_child(cfg: list[Any]) -> None:
 
     try:
         reader = ring_cls(shm_name, 0)
+        reader.unlink_shm()
         addrs: list[list[str | None]] = []
         for i in range(num_workers):
             s = ctx.socket(zmq.PAIR)

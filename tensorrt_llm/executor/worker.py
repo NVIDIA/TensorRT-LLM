@@ -996,6 +996,8 @@ def worker_main(
             pub_stopped = not resp_t.is_alive()
             worker_publisher_stopped = pub_stopped
         if not pub_stopped:
+            if worker is not None:
+                worker._publisher_stop_timed_out = True
             logger.error(
                 "await_response_thread did not stop within the shutdown "
                 "timeout; skipping postproc quit sentinels and terminating "
