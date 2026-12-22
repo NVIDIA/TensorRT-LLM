@@ -160,7 +160,10 @@ Three class-level hooks serve `MultimodalEncoder.encode_media`:
 - `exports_attachable_metadata`: set it to True when
   `multimodal_embedding_metadata` holds everything that
   `attach_multimodal_embeddings` needs besides the rows. `encode_media` refuses
-  other processors.
+  other processors. The list holds one dict per item, in `item_refs` order,
+  with exactly the keys the model's attach path takes. The processor or the
+  encoder may fill it. Each `encode_media` item is that dict, as the
+  encoder-to-prefill handoff carries it, plus the rows under `mm_embeddings`.
 - `vision_weight_prefixes`: the name prefixes of the vision tensors in the
   checkpoint. `encoder_identity` is computed from them. Leave it empty for a
   processor whose vision tower is stored elsewhere.

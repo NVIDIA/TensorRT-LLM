@@ -204,8 +204,8 @@ class MultimodalEncoder(_TorchLLM):
         default: this process opens the rows the worker exports.
 
         Raises:
-            ValueError: For a model whose processor does not export verified
-                item metadata. Qwen2.5-VL, Qwen3-VL and Qwen3.5 export it.
+            ValueError: For a model whose processor does not set
+                `exports_attachable_metadata`.
                 Also with `video_pruning_rate` set, with the encoder worker in
                 this process, for mixed float and byte media within one
                 modality, and for processor options that change token ids,

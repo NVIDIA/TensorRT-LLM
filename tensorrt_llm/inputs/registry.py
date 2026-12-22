@@ -279,6 +279,13 @@ class BaseMultimodalInputProcessor(ABC):
     # Whether `multimodal_embedding_metadata` holds, for every item, all
     # metadata that `attach_multimodal_embeddings` needs besides the rows, so
     # that `MultimodalEncoder.encode_media` returns attachable items.
+    # The list holds one dict per item, in the order of the item metadata's
+    # `item_refs`. Each dict's keys are exactly those this model's attach path
+    # takes with the rows, such as Qwen-VL's grid and video timing. The
+    # processor or the encoder may fill it. The framework adds
+    # `encoder_identity` to each dict and strips it before the attach path and
+    # the cache key see the item. The same dicts travel as the metadata of
+    # the encoder-to-prefill handoff.
     exports_attachable_metadata: ClassVar[bool] = False
 
     def item_processor_kwargs(
