@@ -2651,6 +2651,11 @@
       "path": "use_fine_grained_sync"
     },
     {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "wait_device_before_request_release"
+    },
+    {
       "allowed_values": [
         "gumbel",
         "gumbel_dual_key"

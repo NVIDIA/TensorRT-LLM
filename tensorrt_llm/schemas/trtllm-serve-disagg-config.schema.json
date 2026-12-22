@@ -4710,6 +4710,13 @@
           "status": "prototype",
           "title": "Video Pruning Rate"
         },
+        "wait_device_before_request_release": {
+          "default": false,
+          "description": "Under the overlap scheduler without attention DP, wait for the device before a finished request's KV cache, sampler and drafter state are freed, because the next step may still be running on the GPU. Turn it on when a tensor-parallel rank stalls in an all-reduce after requests finish. It costs one device synchronization per finished request; the tokens are unchanged.",
+          "status": "prototype",
+          "title": "Wait Device Before Request Release",
+          "type": "boolean"
+        },
         "watermark_config": {
           "anyOf": [
             {
@@ -14824,6 +14831,13 @@
       "description": "Pruning rate for video frames in multimodal models for Efficient Video Sampling (EVS). NOTE: this is currently only implemented in nemotron multimodal models. None (default) disables EVS, values in [0, 1) enable pruning.",
       "status": "prototype",
       "title": "Video Pruning Rate"
+    },
+    "wait_device_before_request_release": {
+      "default": false,
+      "description": "Under the overlap scheduler without attention DP, wait for the device before a finished request's KV cache, sampler and drafter state are freed, because the next step may still be running on the GPU. Turn it on when a tensor-parallel rank stalls in an all-reduce after requests finish. It costs one device synchronization per finished request; the tokens are unchanged.",
+      "status": "prototype",
+      "title": "Wait Device Before Request Release",
+      "type": "boolean"
     },
     "watermark_config": {
       "anyOf": [

@@ -10169,6 +10169,17 @@ class TorchLlmArgs(BaseLlmArgs):
         "-1 never reads it and reports 0.",
         status="prototype")
 
+    wait_device_before_request_release: bool = Field(
+        default=False,
+        description=
+        "Under the overlap scheduler without attention DP, wait for the device "
+        "before a finished request's KV cache, sampler and drafter state are "
+        "freed, because the next step may still be running on the GPU. Turn it "
+        "on when a tensor-parallel rank stalls in an all-reduce after requests "
+        "finish. It costs one device synchronization per finished request; the "
+        "tokens are unchanged.",
+        status="prototype")
+
     print_iter_log: bool = Field(
         default=False,
         description="Print the iteration log: every iteration, or every "

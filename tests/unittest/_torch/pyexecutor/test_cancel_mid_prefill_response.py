@@ -153,13 +153,19 @@ def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
 
 
 @pytest.mark.parametrize(
-    ("attention_dp", "overlap", "waits"),
-    [(False, True, True), (True, True, False), (False, False, False)],
+    ("enabled", "attention_dp", "overlap", "waits"),
+    [
+        (True, False, True, True),
+        (True, True, True, False),
+        (True, False, False, False),
+        (False, False, True, False),
+    ],
 )
-def test_release_waits_for_the_device_only_under_overlap_without_attention_dp(
-    monkeypatch, attention_dp, overlap, waits
+def test_release_waits_for_the_device_only_when_enabled_under_overlap_without_attention_dp(
+    monkeypatch, enabled, attention_dp, overlap, waits
 ):
     executor = object.__new__(PyExecutor)
+    executor._wait_device_on_release = enabled
     executor.enable_attention_dp = attention_dp
     executor.disable_overlap_scheduler = not overlap
     synchronize = Mock()

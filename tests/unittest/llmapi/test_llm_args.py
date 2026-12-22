@@ -129,6 +129,8 @@ def test_context_admission_and_memory_fields_reject_invalid_values() -> None:
                        match="iter_perf_stats_gpu_mem_refresh_iters"):
         TorchLlmArgs(model=llama_model_path,
                      iter_perf_stats_gpu_mem_refresh_iters=-2)
+    assert TorchLlmArgs(
+        model=llama_model_path).wait_device_before_request_release is False
 
 
 @pytest.mark.cpu_only

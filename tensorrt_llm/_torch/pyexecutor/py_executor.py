@@ -1104,6 +1104,8 @@ class PyExecutor:
     disagg_gen_prefetch_requests = 0
     # Prefetch slots per attention-DP rank in this pass (_adp_prefetch_slots).
     _adp_prefetch_extra = 0
+    # TorchLlmArgs.wait_device_before_request_release; set at construction.
+    _wait_device_on_release = False
     # The executor-thread CPU pin's remask thread and its stop event; set by
     # host_stall.arm_executor_thread.
     _pin_remask_stop: Optional[threading.Event] = None
@@ -2087,6 +2089,8 @@ class PyExecutor:
         self.stats = []
         self._gpu_mem_usage_sampler = _GpuMemUsageSampler(refresh_iters=getattr(
             self.llm_args, "iter_perf_stats_gpu_mem_refresh_iters", 0))
+        self._wait_device_on_release = bool(
+            getattr(self.llm_args, "wait_device_before_request_release", False))
         self._pending_rank_observations: Dict[int, dict] = {}
         self._latest_kv_iter_stats = None
         self._last_kv_iter_stats_fetch_iter = None
@@ -15738,9 +15742,11 @@ class PyExecutor:
         and drafter state, and preparing the next request's inputs over the
         same per-slot buffers, must wait for that step. Otherwise one tensor
         parallel rank can stall while the others wait in an all-reduce. This
-        changes only the order: the tokens stay the same.
+        changes only the order: the tokens stay the same. Off unless
+        ``wait_device_before_request_release`` is set.
         """
-        if (getattr(self, "enable_attention_dp", False)
+        if (not self._wait_device_on_release
+                or getattr(self, "enable_attention_dp", False)
                 or getattr(self, "disable_overlap_scheduler", True)
                 or getattr(request, "is_dummy_request", False) is True
                 or not torch.cuda.is_available()
