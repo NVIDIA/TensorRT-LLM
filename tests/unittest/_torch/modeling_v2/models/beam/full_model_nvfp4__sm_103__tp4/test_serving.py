@@ -541,9 +541,13 @@ def _scale_table(path, target=None, **extra):
 def test_read_kv_cache_scales_returns_validated_per_layer_scales(tmp_path):
     import hashlib
 
-    path = _scale_table(tmp_path / "scales.json", draft={"layers": 5})
+    expected = tuple(float(i + 1) for i in range(52))
+    scales = {str(i): expected[i] for i in reversed(range(52))}
+    path = _scale_table(
+        tmp_path / "scales.json", target={"layers": 52, "scales": scales}, draft={"layers": 5}
+    )
     table = read_kv_cache_scales(path)
-    assert table["target"] == (1.0,) * 52
+    assert table["target"] == expected
     uniform = _scale_table(tmp_path / "uniform.json", target={"layers": 52, "scale": 0.5})
     assert read_kv_cache_scales(uniform)["target"] == (0.5,) * 52
     assert "draft" not in table  # Ignore legacy draft scales in staged tables.
