@@ -1194,6 +1194,7 @@ def test_validate_video_artifact_accepts_valid_variants(
         encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
     )
     assert seen_cmds[-1][0] == "/usr/bin/ffprobe"
+    assert seen_cmds[-1][seen_cmds[-1].index("-read_intervals") + 1] == "%+2"
     assert "-count_frames" in seen_cmds[-1]
 
     # Rounded dimensions/frames/fps do not false-fail; audio present is checked when present.
@@ -1362,6 +1363,58 @@ def test_pre_benchmark_auto_validation_and_skip_conditions(
 
     asyncio.run(_run_with_fake_video_server(content_handler, drive_tensor_skip))
     assert seen_cmds == []
+
+    server_file = tmp_path / "private.mp4"
+    server_file.write_bytes(_VALID_X264_BYTES)
+    real_access = os.access
+    monkeypatch.setattr(
+        bvg.os,
+        "access",
+        lambda p, mode: False if Path(p) == server_file else real_access(p, mode),
+    )
+
+    async def path_content_handler(
+        request: web.Request, submitted: list[dict[str, Any]]
+    ) -> web.StreamResponse:
+        return web.json_response({"output_path": str(server_file)}, headers=_timing_headers())
+
+    async def drive_unreadable_path_skip(base_url: str, _submitted: list[dict[str, Any]]) -> None:
+        await run_pre_benchmark(
+            backend="openai-videos",
+            base_url=base_url,
+            model="test-model",
+            workload=probe_workload,
+            response_format="path",
+            output_format="mp4",
+            no_test_input=False,
+            request_timeout=30.0,
+            poll_interval=0.001,
+            output_media_dir=None,
+        )
+
+    asyncio.run(_run_with_fake_video_server(path_content_handler, drive_unreadable_path_skip))
+    assert seen_cmds == []
+
+    monkeypatch.chdir(tmp_path)
+    rel_dir = Path("2026-12-21T10:30:00")
+
+    async def drive_colon_relative_dir(base_url: str, _submitted: list[dict[str, Any]]) -> None:
+        await run_pre_benchmark(
+            backend="openai-videos",
+            base_url=base_url,
+            model="test-model",
+            workload=warmup_workload,
+            response_format="file",
+            output_format="mp4",
+            no_test_input=False,
+            request_timeout=30.0,
+            poll_interval=0.001,
+            output_media_dir=rel_dir,
+            fsync_media=True,
+        )
+
+    asyncio.run(_run_with_fake_video_server(content_handler, drive_colon_relative_dir))
+    assert seen_cmds[-1][-1] == str(tmp_path / rel_dir / "warmup0000_0.mp4")
 
 
 def test_main_wires_warmup_fsync_and_result_json(

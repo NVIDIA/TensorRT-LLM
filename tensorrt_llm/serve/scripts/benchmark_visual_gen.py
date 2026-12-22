@@ -1344,12 +1344,14 @@ def _validate_video_artifact(
                 resolved_ffprobe,
                 "-v",
                 "error",
+                "-read_intervals",
+                "%+2",
                 "-count_frames",
                 "-show_format",
                 "-show_streams",
                 "-of",
                 "json",
-                str(path),
+                str(path.absolute()),
             ],
             capture_output=True,
             text=True,
@@ -1462,9 +1464,9 @@ async def _maybe_validate_video_artifact(
     if ffprobe_path is None:
         return
 
-    local_path = Path(record.output_paths[0]) if record.output_paths else None
+    local_path = Path(record.output_paths[0]).absolute() if record.output_paths else None
     if local_path is not None:
-        if not local_path.is_file():
+        if not (os.path.isfile(local_path) and os.access(local_path, os.R_OK)):
             return
         if not encoder_params and local_path.suffix.lstrip(".").lower() in _TENSOR_FORMATS:
             return
