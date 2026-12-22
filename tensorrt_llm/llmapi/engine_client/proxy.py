@@ -815,6 +815,8 @@ class GenerationExecutorProxy(GenerationExecutor):
     doing_shutdown: bool = False
     _request_shutdown_deadline: Optional[float] = None
     _request_transport_closed: bool = False
+    _engine_dead_signal: bool = False
+    _worker_confirmed_dead_signal: bool = False
     _request_queue_closed: bool = False
     _worker_init_status_queue_closed: bool = False
     _resource_governor_queue_closed: bool = False
@@ -846,6 +848,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._request_send_lock = threading.RLock()
         self._request_shutdown_deadline = None
         self._request_transport_closed = False
+        self._engine_dead_signal = False
+        self._worker_confirmed_dead_signal = False
+        self._engine_dead_interrupt_tokens: set[object] = set()
         self._request_queue_closed = False
         self._worker_init_status_queue_closed = False
         self._resource_governor_queue_closed = False
@@ -895,13 +900,23 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _engine_unreachable(self) -> bool:
         """Return whether the engine can no longer accept requests."""
-        return bool(getattr(self, "_engine_dead", False))
+        return bool(
+            getattr(self, "_engine_dead", False)
+            or getattr(self, "_engine_dead_signal", False))
 
     def _request_send_stopped(self) -> bool:
-        if self._engine_unreachable() or self._request_transport_closed:
+        if (self._engine_unreachable()
+                or (getattr(self, "_is_supervised", False) and
+                    (getattr(self, "_worker_confirmed_dead", False)
+                     or getattr(self, "_worker_confirmed_dead_signal", False)))
+                or self._request_transport_closed):
             return True
         deadline = self._request_shutdown_deadline
         return deadline is not None and time.monotonic() >= deadline
+
+    def _direct_request_send_stopped(self) -> bool:
+        return bool(getattr(self, "_engine_dead_interrupt_tokens",
+                            None)) or self._request_send_stopped()
 
     def _profile_send_stopped(self) -> bool:
         return self._profile_control_cancelled or self._request_send_stopped()
@@ -1481,14 +1496,45 @@ class GenerationExecutorProxy(GenerationExecutor):
                           *,
                           unlink_pending_shm: bool = True) -> None:
         """Set the sticky flag and push EngineDeadError onto pending results."""
-        with self._get_admission_lock():
-            already_dead = self._engine_dead
-            self._engine_dead = True
-            if unlink_pending_shm:
-                self._worker_confirmed_dead = True
-            pool = getattr(self, "_frontend_postproc_pool", None)
-            pending_results = [] if already_dead else _unique_results(
-                self._results.values())
+        if getattr(self, "_engine_dead", False) and not unlink_pending_shm:
+            return
+        self._engine_dead_signal = True
+        if unlink_pending_shm:
+            self._worker_confirmed_dead_signal = True
+        interrupt_token = object()
+        interrupt_tokens = self.__dict__.setdefault(
+            "_engine_dead_interrupt_tokens", set())
+        interrupt_tokens.add(interrupt_token)
+        try:
+            with self._get_admission_lock():
+                already_dead = self._engine_dead
+                self._engine_dead = True
+                if unlink_pending_shm:
+                    self._worker_confirmed_dead = True
+                thinking_lock = getattr(self, "_thinking_lock", None)
+                if thinking_lock is not None:
+                    thinking_lock.acquire()
+                try:
+                    if unlink_pending_shm and getattr(self, "_is_supervised",
+                                                      False):
+                        deferred = getattr(self, "_deferred_abort_ids", None)
+                        if deferred is not None:
+                            deferred.clear()
+                    pool = getattr(self, "_frontend_postproc_pool", None)
+                    if already_dead:
+                        pending_results = []
+                    else:
+                        record_deferred = getattr(
+                            self, "_record_deferred_aborts_locked", None)
+                        if record_deferred is not None:
+                            record_deferred()
+                        pending_results = _unique_results(
+                            self._results.values())
+                finally:
+                    if thinking_lock is not None:
+                        thinking_lock.release()
+        finally:
+            interrupt_tokens.discard(interrupt_token)
         if not already_dead:
             dead_error = EngineDeadError(error)
             # Snapshot to avoid mutation-during-iteration; deduplicate across
@@ -1742,12 +1788,30 @@ class GenerationExecutorProxy(GenerationExecutor):
     def resource_governor_queue(self):
         return self._resource_governor_queue
 
+    def _record_deferred_abort_id(self, request_id: int) -> None:
+        pass
+
+    def _discard_deferred_abort_id(self, request_id: int) -> None:
+        deferred = getattr(self, "_deferred_abort_ids", None)
+        if deferred is not None:
+            deferred.discard(request_id)
+
     def _cancel_thinking_candidate(self, request_id: int) -> bool:
         try:
-            return self._send_request(
+            sent = self._send_request(
                 CancellingRequest(request_id)) is not False
-        except (OSError, RequestSendCancelled, StrictProtoWireError,
-                zmq.ZMQError) as exc:
+            if sent:
+                self._discard_deferred_abort_id(request_id)
+            else:
+                self._record_deferred_abort_id(request_id)
+            return sent
+        except RequestSendCancelled as exc:
+            self._record_deferred_abort_id(request_id)
+            logger.debug(
+                f"Unable to cancel thinking-budget candidate {request_id}: {exc}"
+            )
+            return True
+        except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
             logger.debug(
                 f"Unable to cancel thinking-budget candidate {request_id}: {exc}"
             )
@@ -1786,27 +1850,37 @@ class GenerationExecutorProxy(GenerationExecutor):
         # NOTE, it just sends a cancelling request to the request queue, but it
         # may take a while for the request to be cancelled in the worker and
         # send back a finished result.
-        if not getattr(self, "_thinking_requests", None):
+        thinking_lock = getattr(self, "_thinking_lock", None)
+        with (thinking_lock
+              if thinking_lock is not None else contextlib.nullcontext()):
+            thinking_requests = getattr(self, "_thinking_requests", None)
+            thinking = (thinking_requests.get(request_id)
+                        if thinking_requests else None)
             try:
-                sent = self._send_request(CancellingRequest(request_id))
-            except RequestSendCancelled:
-                return
-        else:
-            thinking_lock = getattr(self, "_thinking_lock", None)
-            with (thinking_lock
-                  if thinking_lock is not None else contextlib.nullcontext()):
-                thinking = self._thinking_requests.get(request_id)
-                try:
-                    if thinking is None:
-                        sent = self._send_request(CancellingRequest(request_id))
+                if thinking is None:
+                    sent = self._send_request(CancellingRequest(request_id))
+                    if sent is not False:
+                        res = getattr(self, "_results", {}).get(request_id)
+                        if res is not None:
+                            try:
+                                res._aborted = True
+                            except AttributeError:
+                                pass
+                        self._discard_deferred_abort_id(request_id)
                     else:
-                        sent = self._abort_thinking_candidates(
-                            thinking, mark_on_reject=False)
-                except RequestSendCancelled:
-                    if thinking is not None:
-                        for budget in thinking.values():
-                            budget.aborted = True
-                    return
+                        self._record_deferred_abort_id(request_id)
+                else:
+                    sent = self._abort_thinking_candidates(thinking,
+                                                           mark_on_reject=False)
+            except RequestSendCancelled:
+                if thinking is not None:
+                    for active_id, budget in thinking.items():
+                        if budget.submitted and not budget.aborted:
+                            self._record_deferred_abort_id(active_id)
+                        budget.aborted = True
+                else:
+                    self._record_deferred_abort_id(request_id)
+                return
         if sent is False:
             sender = getattr(self, "_request_sender", None)
             if (sender is not None and not getattr(sender, "_closed", False)
@@ -2495,6 +2569,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                             try:
                                 cancel_sent = self._send_request(
                                     CancellingRequest(client_id)) is not False
+                                if cancel_sent:
+                                    budget.submitted = False
+                                    self._discard_deferred_abort_id(client_id)
                             except EngineDeadError as dead_exc:
                                 dead_continuation_error = dead_exc
                             except RequestSendCancelled as cancel_exc:
@@ -2528,6 +2605,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 continuation = None
                         if (dead_continuation_error is None
                                 and continuation is not None):
+                            if (getattr(self, "_engine_dead", False)
+                                    or getattr(self, "doing_shutdown", False)):
+                                release_undelivered_response(res)
+                                return
                             next_id = self._get_next_client_id()
                             continuation.set_id(next_id)
                             # Publish the mapping before sending: dispatch can see
@@ -2561,6 +2642,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 thinking.pop(next_id, None)
                                 raise
                             else:
+                                budget.submitted = True
                                 self._results.pop(client_id, None)
                                 thinking.pop(client_id)
                                 if self._wire_decode_logged_handles is not None:
@@ -3070,8 +3152,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             (MpiCommSession, RemoteMpiCommSessionClient),
         )
 
-    def _abort_all_requests(self):
+    def _abort_all_requests(self) -> set[int]:
         # The results can be finished during this loop, so self._results may be changed.
+        aborted_ids: set[int] = set()
         thinking_lock = getattr(self, "_thinking_lock", None)
         with (thinking_lock
               if thinking_lock is not None else contextlib.nullcontext()):
@@ -3092,6 +3175,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                 if thinking is not None:
                     self._abort_thinking_candidates(thinking,
                                                     mark_on_reject=False)
+                    deferred = getattr(self, "_deferred_abort_ids", None) or ()
+                    for active_id, budget in thinking.items():
+                        if budget.aborted and active_id not in deferred:
+                            aborted_ids.add(active_id)
                     try:
                         result._aborted = True
                     except AttributeError:
@@ -3099,8 +3186,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                     continue
             try:
                 result.abort()
+                if key not in (getattr(self, "_deferred_abort_ids", None)
+                               or ()):
+                    aborted_ids.add(key)
             except RequestSendCancelled:
                 break
+        return aborted_ids
 
     def pre_shutdown(self):
         if not self.workers_started:
@@ -3125,6 +3216,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         # case (a); keep both behaviours explicit.
         send_sentinel = not self.mpi_futures or any(not f.done()
                                                     for f in self.mpi_futures)
+        if not self.doing_shutdown:
+            self._arm_request_shutdown_deadline()
         with self._get_admission_lock():
             lock = getattr(self, "_thinking_lock", None)
             if lock is not None:
@@ -3258,7 +3351,12 @@ class GenerationExecutorProxy(GenerationExecutor):
             dropped because the request transport or ``_request_sender`` is
             already closed or ``deadline`` expired.
         """
-        stop = should_stop if should_stop is not None else self._request_send_stopped
+        if should_stop is not None:
+            stop = should_stop
+        elif self._request_sender is not None:
+            stop = self._request_send_stopped
+        else:
+            stop = self._direct_request_send_stopped
         is_submission = isinstance(request, GenerationRequest)
         dedup_key: Optional[tuple[str,
                                   int]] = (("cancel", request.id) if isinstance(
@@ -4348,6 +4446,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 raise bg_err
             return
 
+        if not self.doing_shutdown:
+            self._arm_request_shutdown_deadline()
         with self._get_admission_lock():
             needs_pre_shutdown = not self.doing_shutdown
         if needs_pre_shutdown:
@@ -4829,9 +4929,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 self._abort_thinking_candidates(thinking)
                                 submitted = True
                                 break
-                            if self.doing_shutdown:
+                            if (self.doing_shutdown
+                                    or getattr(self, "_engine_dead", False)):
                                 self._abort_thinking_candidates(thinking)
-                                shutdown_rejected = True
+                                shutdown_rejected = bool(self.doing_shutdown)
+                                send_rejected = not shutdown_rejected
                                 break
                             if frontend_postproc is not None:
                                 available, finalize_unavailable = (
@@ -5732,7 +5834,48 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         """Return False because a local frontend error does not establish shared engine death."""
         return False
 
+    def _record_deferred_abort_id(self, request_id: int) -> None:
+        if getattr(self, "_shutdown_aborts_completed", False):
+            return
+        if (getattr(self, "_is_supervised", False)
+                and (getattr(self, "_worker_confirmed_dead", False)
+                     or getattr(self, "_worker_confirmed_dead_signal", False))):
+            return
+        deferred = getattr(self, "_deferred_abort_ids", None)
+        if deferred is None:
+            deferred = set()
+            self._deferred_abort_ids = deferred
+        deferred.add(request_id)
+
+    def _record_deferred_aborts_locked(self) -> None:
+        if getattr(self, "_shutdown_aborts_completed", False):
+            return
+        if (getattr(self, "_is_supervised", False)
+                and getattr(self, "_worker_confirmed_dead", False)):
+            return
+        deferred = getattr(self, "_deferred_abort_ids", None)
+        if deferred is None:
+            deferred = set()
+            self._deferred_abort_ids = deferred
+        thinking_requests = getattr(self, "_thinking_requests", None)
+        seen_results: set[int] = set()
+        for key, result in list(getattr(self, "_results", {}).items()):
+            if id(result) in seen_results:
+                continue
+            seen_results.add(id(result))
+            req_id = getattr(result, "request_id", None)
+            thinking = (thinking_requests.get(req_id)
+                        if thinking_requests and req_id is not None else None)
+            if thinking is not None:
+                for active_id, budget in thinking.items():
+                    if budget.submitted and not budget.aborted:
+                        deferred.add(active_id)
+            elif not getattr(result, "_aborted", False):
+                deferred.add(key)
+
     def pre_shutdown(self):
+        if not self.doing_shutdown:
+            self._arm_request_shutdown_deadline()
         thinking_lock = getattr(self, "_thinking_lock", None)
         with self._get_admission_lock():
             if thinking_lock is not None:
@@ -5754,8 +5897,34 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # Abort this frontend's in-flight requests so the engine frees their
         # slots. Never send the None engine-shutdown sentinel: the launcher
         # frontend owns the engine lifecycle (see the class docstring).
+        aborted_ids: set[int] = set()
         if getattr(self, "_results", None):
-            self._abort_all_requests()
+            aborted_ids = self._abort_all_requests() or set()
+        with self._get_admission_lock():
+            with (thinking_lock
+                  if thinking_lock is not None else contextlib.nullcontext()):
+                self._shutdown_aborts_completed = True
+                deferred = getattr(self, "_deferred_abort_ids", None)
+                supervised_dead = (getattr(self, "_is_supervised", False)
+                                   and getattr(self, "_worker_confirmed_dead",
+                                               False))
+                if deferred and not supervised_dead:
+                    pending_cancels = sorted(deferred - aborted_ids)
+                    deferred.clear()
+                else:
+                    if deferred:
+                        deferred.clear()
+                    pending_cancels = []
+        for req_id in pending_cancels:
+            if (self._engine_unreachable() or self._request_transport_closed
+                    or (getattr(self, "_is_supervised", False)
+                        and getattr(self, "_worker_confirmed_dead", False))):
+                break
+            try:
+                self._send_request(CancellingRequest(req_id),
+                                   should_stop=self._request_send_stopped)
+            except RequestSendCancelled:
+                break
 
     def shutdown(self):
         with self._get_shutdown_lock():

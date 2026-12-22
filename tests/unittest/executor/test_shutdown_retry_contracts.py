@@ -107,6 +107,7 @@ def _llm_args(per_layer_dynamic=True, mode=None, **fields):
     if mode is None and per_layer_dynamic:
         mode = "per_layer_dynamic"
     load_balancer = SimpleNamespace(mode=mode) if mode is not None else None
+    fields.setdefault("env_overrides", None)
     return SimpleNamespace(moe_config=SimpleNamespace(load_balancer=load_balancer), **fields)
 
 
@@ -1568,6 +1569,7 @@ def test_rpc_rank_local_shared_session_releases_exit_joins_at_interpreter_exit(
         {
             "Optional": Optional,
             "EngineDeadError": RuntimeError,
+            "_unique_results": lambda results: list({id(r): r for r in list(results)}.values()),
             "logger": SimpleNamespace(debug=lambda *args, **kwargs: None),
         },
     )
@@ -1879,12 +1881,37 @@ else:
         )
 
 
-def test_clean_shutdown_releases_atexit_strong_refs_for_gc() -> None:
+def test_clean_shutdown_releases_atexit_strong_refs_for_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Clean shutdown releases strong atexit/threading-atexit refs so proxies can be GC'd."""
     import atexit
     import concurrent.futures
     import gc
+    import importlib.util
+    import types
     import weakref
+
+    fhr_name = "tensorrt_llm._torch.pyexecutor.forward_hot_reload"
+    if fhr_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            fhr_name, _ROOT / "tensorrt_llm/_torch/pyexecutor/forward_hot_reload.py"
+        )
+        assert spec is not None and spec.loader is not None
+        fhr_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fhr_mod)
+        for pkg in (
+            "tensorrt_llm",
+            "tensorrt_llm._torch",
+            "tensorrt_llm._torch.pyexecutor",
+            "tensorrt_llm.llmapi",
+            "tensorrt_llm.llmapi.engine_client",
+        ):
+            if pkg not in sys.modules:
+                stub_pkg = types.ModuleType(pkg)
+                stub_pkg.__path__ = []
+                monkeypatch.setitem(sys.modules, pkg, stub_pkg)
+        monkeypatch.setitem(sys.modules, fhr_name, fhr_mod)
 
     # 1. RpcProxy clean shutdown (shared pool): releases both atexit and shared-pool exit holder.
     proxy = _rpc_proxy(per_layer_dynamic=False)
@@ -1998,6 +2025,8 @@ def test_clean_shutdown_releases_atexit_strong_refs_for_gc() -> None:
             "_shutdown_rank_local",
         },
         {
+            "__name__": "tensorrt_llm.llmapi.engine_client.rpc_proxy",
+            "__package__": "tensorrt_llm.llmapi.engine_client",
             "_InitBase": _InitBase,
             "Any": Any,
             "Optional": Optional,
@@ -3386,3 +3415,529 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
     assert has_live()
     live_set.discard(open_ex)
     assert not has_live()
+
+
+def _extract_proxy_abort_classes():
+    import contextlib
+    import time
+    from typing import Callable, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _RequestSendCancelled(Exception):
+        pass
+
+    class _StrictProtoWireError(Exception):
+        pass
+
+    class _GenerationRequest:
+        pass
+
+    class _CancellingRequest:
+        def __init__(self, request_id: int) -> None:
+            self.id = request_id
+
+    shared_ns = {
+        "Callable": Callable,
+        "Optional": Optional,
+        "contextlib": contextlib,
+        "pickle": SimpleNamespace(
+            HIGHEST_PROTOCOL=5,
+            dumps=lambda obj, _proto=None: f"cancel:{obj.id}".encode(),
+        ),
+        "threading": threading,
+        "time": time,
+        "RequestSendCancelled": _RequestSendCancelled,
+        "StrictProtoWireError": _StrictProtoWireError,
+        "EngineDeadError": RuntimeError,
+        "GenerationRequest": _GenerationRequest,
+        "CancellingRequest": _CancellingRequest,
+        "_REQUEST_SEND_LOCK_POLL_S": 0.01,
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+        "logger_debug": lambda *a, **k: None,
+    }
+    base_methods = {
+        "_engine_unreachable",
+        "_request_send_stopped",
+        "_direct_request_send_stopped",
+        "_get_request_send_lock",
+        "_acquire_request_send_lock",
+        "_send_request",
+        "_arm_request_shutdown_deadline",
+        "_get_admission_lock",
+        "_mark_engine_dead",
+        "_record_deferred_abort_id",
+        "_discard_deferred_abort_id",
+        "_cancel_thinking_candidate",
+        "_abort_thinking_candidates",
+        "abort_request",
+        "_abort_all_requests",
+        "pre_shutdown",
+        "_shutdown_locked_with_deadline",
+    }
+    front_methods = {
+        "_engine_unreachable",
+        "_record_deferred_abort_id",
+        "_record_deferred_aborts_locked",
+        "pre_shutdown",
+    }
+    base_cls = _extract_class(proxy_src, "GenerationExecutorProxy", base_methods, shared_ns)
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        front_methods,
+        shared_ns,
+        bases=("GenerationExecutorProxy",),
+    )
+    return base_cls, front_cls, _RequestSendCancelled
+
+
+@pytest.mark.parametrize(
+    ("is_frontend", "op"),
+    [
+        (False, "death"),
+        (False, "pre_shutdown"),
+        (False, "shutdown"),
+        (True, "death"),
+        (True, "pre_shutdown"),
+    ],
+)
+@pytest.mark.parametrize("contend_lock", [False, True])
+def test_proxy_contended_death_and_shutdown_unblock_direct_sends(is_frontend, op, contend_lock):
+    import time
+
+    base_cls, front_cls, cancel_cls = _extract_proxy_abort_classes()
+    proxy_cls = front_cls if is_frontend else base_cls
+
+    class _StopAfterAdmission(Exception):
+        pass
+
+    p = proxy_cls()
+    p.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=0.03,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={1: SimpleNamespace(request_id=1, _aborted=False)},
+        _thinking_requests={},
+        _request_sender=None,
+        _serve_engine_wire_mode="off",
+        _adapt_legacy_whisper_request=lambda r: r,
+        doing_shutdown=False,
+        workers_started=True,
+        mpi_futures=[],
+        _shutdown_sentinel_dispatched=True,
+        _request_queue_closed=False,
+    )
+    entered = threading.Event()
+    b_acquired = threading.Event()
+    release_fallback = threading.Event()
+    a_done = threading.Event()
+    sweeps = []
+    p._fail_results_once = lambda *a, **k: sweeps.append(1)
+    p._wait_inflight_submits = lambda: (_ for _ in ()).throw(_StopAfterAdmission())
+
+    def _put_interruptible(req, stop):
+        entered.set()
+        while not stop() and not release_fallback.wait(0.001):
+            pass
+        raise cancel_cls()
+
+    p.request_queue = SimpleNamespace(put_interruptible=_put_interruptible)
+    send_lock = p._get_request_send_lock()
+    if contend_lock:
+        send_lock.acquire()
+        orig_stop = p._direct_request_send_stopped
+
+        def _stop_with_signal():
+            entered.set()
+            return orig_stop()
+
+        p._direct_request_send_stopped = _stop_with_signal
+
+    def _thread_a():
+        p.abort_request(1)
+        a_done.set()
+
+    def _thread_b():
+        with p._admission_lock:
+            b_acquired.set()
+            with p._thinking_lock:
+                pass
+
+    def _thread_c():
+        try:
+            if op == "death":
+                p._mark_engine_dead(RuntimeError("death"), unlink_pending_shm=False)
+            elif op == "pre_shutdown":
+                p.pre_shutdown()
+            else:
+                p._shutdown_locked_with_deadline(
+                    workers_started=True,
+                    request_lane_deadline=time.monotonic() + 0.03,
+                )
+        except _StopAfterAdmission:
+            pass
+
+    t_a = threading.Thread(target=_thread_a, daemon=True)
+    t_b = threading.Thread(target=_thread_b, daemon=True)
+    t_c = threading.Thread(target=_thread_c, daemon=True)
+    try:
+        t_a.start()
+        assert entered.wait(1.0)
+        t_b.start()
+        assert b_acquired.wait(1.0)
+        t_c.start()
+        assert a_done.wait(0.5), (
+            f"3-thread {proxy_cls.__name__} {op} lock={contend_lock} deadlocked"
+        )
+        t_a.join(0.5)
+        t_b.join(0.5)
+        t_c.join(0.5)
+        assert not t_a.is_alive() and not t_b.is_alive() and not t_c.is_alive()
+    finally:
+        release_fallback.set()
+        if contend_lock:
+            send_lock.release()
+
+    if op == "death":
+        p._mark_engine_dead(RuntimeError("duplicate"), unlink_pending_shm=False)
+        assert len(sweeps) == 1
+        if is_frontend:
+            assert p._engine_unreachable() is False
+            assert p._deferred_abort_ids == {1}
+            assert not p._request_send_stopped()
+
+
+def test_attached_frontend_interrupted_aborts_preserve_deferred_cancels():
+    base_cls, front_cls, cancel_cls = _extract_proxy_abort_classes()
+    _ = base_cls
+
+    # 1. Normal request: GenerationResult.abort() calls abort_request() then sets _aborted = True.
+    f_norm = front_cls()
+    entered = threading.Event()
+    delivered = []
+
+    class _FakeResult:
+        def __init__(self, req_id: int) -> None:
+            self.request_id = req_id
+            self._aborted = False
+
+        def abort(self) -> None:
+            f_norm.abort_request(self.request_id)
+            self._aborted = True
+
+    res_norm = _FakeResult(7)
+
+    def _put_norm(req, stop):
+        if not f_norm.doing_shutdown:
+            entered.set()
+            while not stop():
+                threading.Event().wait(0.001)
+            raise cancel_cls()
+        if stop():
+            raise cancel_cls()
+        delivered.append(req.id)
+
+    f_norm.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=0.5,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={7: res_norm},
+        _thinking_requests={},
+        _request_sender=None,
+        _serve_engine_wire_mode="off",
+        _adapt_legacy_whisper_request=lambda r: r,
+        doing_shutdown=False,
+        request_queue=SimpleNamespace(put_interruptible=_put_norm),
+        _fail_results_once=lambda *a, **k: f_norm._results.clear(),
+        _wait_inflight_submits=lambda: None,
+    )
+    t_abort = threading.Thread(target=res_norm.abort, daemon=True)
+    t_abort.start()
+    assert entered.wait(1.0)
+    f_norm._mark_engine_dead(RuntimeError("local frontend err"), unlink_pending_shm=False)
+    t_abort.join(1.0)
+    assert not t_abort.is_alive()
+    assert res_norm._aborted is True
+    assert f_norm._deferred_abort_ids == {7}
+    assert not f_norm._request_send_stopped()
+    f_norm.pre_shutdown()
+    assert delivered == [7]
+
+    # 2. Multi-candidate thinking-budget request: candidate 101 delivered before interrupt,
+    #    102 blocked & interrupted, 103 submitted-but-unattempted, 104 not submitted.
+    f_think = front_cls()
+    entered_102 = threading.Event()
+    delivered_think = []
+    budgets = {
+        101: SimpleNamespace(submitted=True, aborted=False),
+        102: SimpleNamespace(submitted=True, aborted=False),
+        103: SimpleNamespace(submitted=True, aborted=False),
+        104: SimpleNamespace(submitted=False, aborted=False),
+    }
+    res_think = SimpleNamespace(request_id=100, _aborted=False)
+
+    def _put_think(req, stop):
+        if not f_think.doing_shutdown and req.id == 102:
+            entered_102.set()
+            while not stop():
+                threading.Event().wait(0.001)
+            raise cancel_cls()
+        if stop():
+            raise cancel_cls()
+        delivered_think.append(req.id)
+
+    f_think.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=0.5,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={101: res_think, 102: res_think, 103: res_think, 104: res_think},
+        _thinking_requests={100: budgets},
+        _request_sender=None,
+        _serve_engine_wire_mode="off",
+        _adapt_legacy_whisper_request=lambda r: r,
+        doing_shutdown=False,
+        request_queue=SimpleNamespace(put_interruptible=_put_think),
+        _fail_results_once=lambda *a, **k: f_think._results.clear(),
+        _wait_inflight_submits=lambda: None,
+    )
+    t_think = threading.Thread(target=f_think.abort_request, args=(100,), daemon=True)
+    t_think.start()
+    assert entered_102.wait(1.0)
+    f_think._mark_engine_dead(RuntimeError("local frontend err"), unlink_pending_shm=False)
+    t_think.join(1.0)
+    assert not t_think.is_alive()
+    assert delivered_think == [101]
+    assert f_think._deferred_abort_ids == {102, 103}
+    f_think.pre_shutdown()
+    assert delivered_think == [101, 102, 103]
+
+    # 3. Supervised frontend with confirmed worker death stays stopped and clears deferred aborts.
+    f_sup = front_cls()
+    f_sup.__dict__.update(
+        _is_supervised=True,
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=0.5,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={9: SimpleNamespace(request_id=9, _aborted=False)},
+        _thinking_requests={},
+        _request_sender=None,
+        _serve_engine_wire_mode="off",
+        _adapt_legacy_whisper_request=lambda r: r,
+        doing_shutdown=False,
+        _fail_results_once=lambda *a, **k: None,
+        _cleanup_proxy_pending_shm=lambda: None,
+    )
+    f_sup._mark_engine_dead(RuntimeError("worker confirmed dead"), unlink_pending_shm=True)
+    assert f_sup._request_send_stopped() is True
+    assert not getattr(f_sup, "_deferred_abort_ids", set())
+
+
+def test_attached_frontend_local_death_keeps_request_sender_open_for_deferred_aborts():
+    import collections
+    import pickle
+    import queue
+    import time
+    from typing import Callable, List, Optional, Tuple, Union
+
+    _, front_cls, cancel_cls = _extract_proxy_abort_classes()
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _RawServeEngineFrame:
+        pass
+
+    sender_ns = {
+        "Callable": Callable,
+        "IpcQueue": object,
+        "List": List,
+        "Optional": Optional,
+        "Queue": queue.Queue,
+        "Tuple": Tuple,
+        "Union": Union,
+        "collections": collections,
+        "pickle": pickle,
+        "sys": sys,
+        "threading": threading,
+        "time": time,
+        "RequestSendCancelled": cancel_cls,
+        "RawServeEngineFrame": _RawServeEngineFrame,
+        "_RequestSendTimeoutError": TimeoutError,
+        "_send_shutdown_sentinel": lambda *a, **k: True,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_function(proxy_src, "_join_thread_bounded", sender_ns)
+    sender_tree = ast.parse(proxy_src.read_text())
+    sender_node = next(
+        node
+        for node in sender_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "_RequestSender"
+    )
+    exec(
+        compile(ast.Module(body=[sender_node], type_ignores=[]), str(proxy_src), "exec"), sender_ns
+    )
+    request_sender_cls = sender_ns["_RequestSender"]
+
+    p = front_cls()
+    entered = threading.Event()
+    release_first = threading.Event()
+    sent_payloads = []
+
+    def _put_interruptible(payload, stop):
+        if not release_first.is_set():
+            entered.set()
+            while not release_first.wait(0.001):
+                if stop():
+                    raise cancel_cls()
+        if stop():
+            raise cancel_cls()
+        sent_payloads.append(payload)
+
+    sender = request_sender_cls(
+        SimpleNamespace(put_interruptible=_put_interruptible),
+        queue.Queue(),
+        "off",
+        batch_requests=False,
+        should_stop=p._request_send_stopped,
+    )
+    p.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={7: SimpleNamespace(request_id=7, _aborted=False)},
+        _thinking_requests={},
+        _request_sender=sender,
+        _serve_engine_wire_mode="off",
+        _adapt_legacy_whisper_request=lambda r: r,
+        doing_shutdown=False,
+        _fail_results_once=lambda *a, **k: p._results.clear(),
+        _wait_inflight_submits=lambda: None,
+    )
+
+    sender_thread = None
+    try:
+        with p._admission_lock:
+            assert sender.send(b"in_flight")
+            sender_thread = sender._thread
+            assert entered.wait(1.0)
+            t_dead = threading.Thread(
+                target=lambda: p._mark_engine_dead(
+                    RuntimeError("local frontend err"), unlink_pending_shm=False
+                ),
+                daemon=True,
+            )
+            t_dead.start()
+            # Wait until _mark_engine_dead has armed the transient interrupt token.
+            deadline = time.monotonic() + 1.0
+            while not getattr(p, "_engine_dead_interrupt_tokens", None):
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            assert p._direct_request_send_stopped() is True
+            assert p._request_send_stopped() is False
+            assert sender._closed is False
+        t_dead.join(1.0)
+        assert not t_dead.is_alive()
+        release_first.set()
+        assert sender._closed is False
+        assert p._deferred_abort_ids == {7}
+        p.pre_shutdown()
+        assert sender.close(timeout=1.0, send_sentinel=False) is False
+        assert not sender.is_alive()
+    finally:
+        release_first.set()
+        sender.close(timeout=1.0, send_sentinel=False)
+        if sender_thread is not None:
+            sender_thread.join(timeout=1.0)
+
+    assert sent_payloads == [[b"in_flight"], [b"cancel:7"]]
+
+
+def test_attached_frontend_pre_shutdown_deferred_retry_ignores_transient_death_token():
+    _, front_cls, cancel_cls = _extract_proxy_abort_classes()
+    p = front_cls()
+    entered = threading.Event()
+    armed = threading.Event()
+    resume_death = threading.Event()
+    delivered = []
+
+    class _FakeResult:
+        request_id = 7
+        _aborted = False
+
+        def abort(self) -> None:
+            p.abort_request(7)
+            self._aborted = True
+
+    def _get_admission_lock():
+        if threading.current_thread() is t_death:
+            armed.set()
+            assert resume_death.wait(2.0)
+        return p._admission_lock
+
+    def _put_interruptible(req, stop):
+        entered.set()
+        assert armed.wait(1.0)
+        if stop():
+            raise cancel_cls()
+        delivered.append(req.id)
+
+    p.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=5.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _get_admission_lock=_get_admission_lock,
+        _results={7: _FakeResult()},
+        _thinking_requests={},
+        _request_sender=None,
+        _serve_engine_wire_mode="off",
+        _adapt_legacy_whisper_request=lambda r: r,
+        doing_shutdown=False,
+        request_queue=SimpleNamespace(put_interruptible=_put_interruptible),
+        _fail_results_once=lambda *a, **k: p._results.clear(),
+        _wait_inflight_submits=lambda: None,
+    )
+
+    t_death = threading.Thread(
+        target=lambda: (
+            entered.wait(1.0),
+            p._mark_engine_dead(RuntimeError("local err"), unlink_pending_shm=False),
+        ),
+        daemon=True,
+    )
+    t_death.start()
+    try:
+        p.pre_shutdown()
+    finally:
+        resume_death.set()
+        t_death.join(2.0)
+    assert not t_death.is_alive()
+    assert delivered == [7]
+    assert p._deferred_abort_ids == set()
+    assert p._shutdown_aborts_completed is True
