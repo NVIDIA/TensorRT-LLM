@@ -500,7 +500,6 @@
    "disaggregated/test_disaggregated.py::test_disaggregated_kv_cache_time_output": 125.71857218124342,
    "disaggregated/test_disaggregated.py::test_disaggregated_load_balance": 153.50793541202674,
    "disaggregated/test_disaggregated.py::test_disaggregated_mixed": 188.70634869109946,
-   "disaggregated/test_disaggregated.py::test_disaggregated_mixed_stress_test[req120-conc64-qwen3_32b_fp8_mixed_stress]": 218.17271428571428,
    "disaggregated/test_disaggregated.py::test_disaggregated_multi_gpu": 96.5605,
    "disaggregated/test_disaggregated.py::test_disaggregated_ngram": 131.52130809674028,
    "disaggregated/test_disaggregated.py::test_disaggregated_overlap": 128.8880332502078,
@@ -4521,5 +4520,9 @@
    "visual_gen/test_quant_ignore.py::test_flux2_quant_ignore[attention_trtllm_sage_layer]": 38.18271428571428,
    "visual_gen/test_quant_ignore.py::test_ltx2_two_stage_linear_step_ignore_compile_cuda_graph": 356.83923076923077,
    "visual_gen/test_visual_gen_benchmark.py::test_offline_benchmark": 89.29907692307692,
-   "visual_gen/test_visual_gen_benchmark.py::test_online_benchmark[openai-videos]": 94.27521428571428
+   "visual_gen/test_visual_gen_benchmark.py::test_online_benchmark[openai-videos]": 94.27521428571428,
+   "disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-deepseek_v41_flash_nvfp4_dp_dspark_stress]": 12600.0,
+   "disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-glm5_2_nvfp4_tp4_ep4_dp_mtp_stress]": 12600.0,
+   "disaggregated/test_disaggregated.py::test_disaggregated_stress_test[input8k-output1k-conc512-minimax_m3_nvfp4_eagle3_stress]": 12600.0,
+   "stress_test/disagg_cancel/test_disagg_cancel_stress.py::test_disagg_cancellation_marathon[marathon_python_v2_deepseek.yaml]": 2700.0
 }
