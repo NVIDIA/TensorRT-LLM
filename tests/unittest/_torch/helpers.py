@@ -678,3 +678,47 @@ def chi_square(counts: torch.Tensor,
         return stat, 1.0
     crit = dof * (1 - 2 / (9 * dof) + z * math.sqrt(2 / (9 * dof)))**3
     return stat, crit
+
+
+class CollectiveChecks:
+    """Record rank-local assertion failures until after collective cleanup.
+
+    Raising inside a lockstep GPU-exchange loop strands peer ranks inside the
+    next collective or barrier. Record checks during the loop, run the normal
+    barrier and close calls, then call ``raise_if_failed()``.
+    """
+
+    def __init__(self, rank: int) -> None:
+        self._rank = rank
+        self._failures: List[str] = []
+
+    def require(self, cond: object, detail: object = "") -> bool:
+        ok = bool(cond)
+        if not ok:
+            self._failures.append(f"rank {self._rank}: {detail}")
+        return ok
+
+    def assert_close(self, *args, **kwargs) -> bool:
+        try:
+            torch.testing.assert_close(*args, **kwargs)
+            return True
+        except AssertionError as exc:
+            self._failures.append(f"rank {self._rank}: {exc}")
+            return False
+
+    def raises(self,
+               exc_type,
+               match: Optional[str],
+               fn: Callable[[], object],
+               detail: object = "") -> bool:
+        try:
+            with pytest.raises(exc_type, match=match):
+                fn()
+            return True
+        except (AssertionError, pytest.fail.Exception) as exc:
+            self._failures.append(f"rank {self._rank}: {detail or exc}")
+            return False
+
+    def raise_if_failed(self) -> None:
+        if self._failures:
+            raise AssertionError("; ".join(self._failures))

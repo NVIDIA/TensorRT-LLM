@@ -14,14 +14,18 @@
 # limitations under the License.
 """Run pytest for regular and isolated tests, and rerun the eligible failures."""
 
+import codecs
 import collections
+import io
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,6 +53,8 @@ _FAST_FAILURE_THRESHOLD_SECS = 120
 # failure_evidence.log, which Jenkins matches against the infra-failure signatures.
 _OUTPUT_TAIL_BYTES = 2 * 1024 * 1024
 FAILURE_EVIDENCE_LOG = "failure_evidence.log"
+_RUN_TAG_ENV = "TRTLLM_CI_RUN_TAG"
+_ORPHAN_PIPE_EOF_GRACE_SECS = 2.0
 
 
 @dataclass
@@ -98,7 +104,84 @@ def _process_group_has_live_members(pgid: int) -> bool:
     return True
 
 
-def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+def _find_tagged_pids(run_tag: str | None) -> list[int]:
+    """Return live non-zombie PIDs carrying ``TRTLLM_CI_RUN_TAG=<run_tag>``."""
+    if not run_tag:
+        return []
+    self_pid = os.getpid()
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        uid = os.getuid()
+        needle = f"{_RUN_TAG_ENV}={run_tag}".encode()
+        pids = []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == self_pid:
+                continue
+            try:
+                if entry.stat().st_uid != uid:
+                    continue
+                stat = (entry / "stat").read_text()
+                state = stat.rsplit(")", 1)[1].split()[0]
+                if state == "Z":
+                    continue
+                raw_env = (entry / "environ").read_bytes()
+            except (OSError, IndexError, ValueError):
+                continue
+            if needle in raw_env.split(b"\x00"):
+                pids.append(pid)
+        return sorted(pids)
+
+    try:
+        import psutil
+    except ImportError:
+        return []
+    pids = []
+    for proc in psutil.process_iter(["pid", "status"]):
+        pid = proc.info["pid"]
+        if pid == self_pid or proc.info.get("status") == psutil.STATUS_ZOMBIE:
+            continue
+        try:
+            if proc.environ().get(_RUN_TAG_ENV) == run_tag:
+                pids.append(pid)
+        except psutil.Error:
+            continue
+    return sorted(pids)
+
+
+def _signal_pids(pids: list[int] | set[int], sig: int) -> None:
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _cleanup_leftover_tagged_processes(run_tag: str | None) -> None:
+    """Terminate surviving detached descendants tagged with ``run_tag``."""
+    leftover = _find_tagged_pids(run_tag)
+    if not leftover:
+        return
+    print(
+        f"[ORPHAN-CLEANUP] Found {len(leftover)} surviving descendant process(es) "
+        f"after pytest exited (pids={leftover}); terminating.",
+        flush=True,
+    )
+    _signal_pids(leftover, signal.SIGTERM)
+    grace_deadline = time.monotonic() + 2.0
+    while time.monotonic() < grace_deadline and _find_tagged_pids(run_tag):
+        time.sleep(0.02)
+    survivors = _find_tagged_pids(run_tag)
+    if survivors:
+        _signal_pids(survivors, signal.SIGKILL)
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline and _find_tagged_pids(run_tag):
+            time.sleep(0.01)
+
+
+def _kill_process_tree(proc: subprocess.Popen[str], run_tag: str | None = None) -> None:
     """Request stack dumps via SIGTERM, then SIGKILL the process group and descendants."""
     children = []
     try:
@@ -110,12 +193,15 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
             children = psutil.Process(proc.pid).children(recursive=True)
         except psutil.Error:
             pass
+    tagged_pids = _find_tagged_pids(run_tag)
     try:
         # Phase-2 pytest does not install a SIGUSR1 handler, whereas CI's
         # periodic_junit plugin registers C-level faulthandler on SIGTERM.
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, OSError):
         pass
+    if tagged_pids:
+        _signal_pids(tagged_pids, signal.SIGTERM)
     grace_deadline = time.monotonic() + 2.0
     if psutil is not None and children:
         # Under shell=True, /bin/sh can exit immediately on SIGTERM while the
@@ -125,6 +211,9 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=max(0.0, grace_deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         pass
+    if tagged_pids:
+        while time.monotonic() < grace_deadline and _find_tagged_pids(run_tag):
+            time.sleep(0.02)
     if psutil is not None:
         for child in children:
             try:
@@ -137,6 +226,9 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
     except OSError:
         proc.kill()
+    remaining_tagged = _find_tagged_pids(run_tag)
+    if remaining_tagged:
+        _signal_pids(remaining_tagged, signal.SIGKILL)
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
@@ -147,8 +239,52 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
     # group to exit after SIGKILL (e.g. a worker still holding stdout after its
     # leader exited), without waiting on unreaped zombies under non-reaping PID 1.
     pg_deadline = time.monotonic() + 2.0
-    while time.monotonic() < pg_deadline and _process_group_has_live_members(proc.pid):
+    while time.monotonic() < pg_deadline and (
+        _process_group_has_live_members(proc.pid) or _find_tagged_pids(run_tag)
+    ):
         time.sleep(0.01)
+
+
+def _iter_stdout_lines(
+    proc: subprocess.Popen[bytes],
+    orphan_grace_secs: float | None = None,
+):
+    """Yield decoded lines from ``proc.stdout``, bounding post-exit orphan pipe holds."""
+    assert proc.stdout is not None
+    if orphan_grace_secs is None:
+        orphan_grace_secs = _ORPHAN_PIPE_EOF_GRACE_SECS
+    fd = proc.stdout.fileno()
+    decoder = io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder("utf-8")(errors="replace"),
+        translate=True,
+    )
+    pending = ""
+    exited_at: float | None = None
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            if exited_at is None and proc.poll() is not None:
+                exited_at = time.monotonic()
+            if exited_at is not None:
+                remaining = exited_at + orphan_grace_secs - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait_timeout = min(0.05, remaining)
+            else:
+                wait_timeout = 0.2
+            events = selector.select(timeout=wait_timeout)
+            if not events:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            pending += decoder.decode(chunk)
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                yield line + "\n"
+    pending += decoder.decode(b"", final=True)
+    if pending:
+        yield pending
 
 
 def run_pytest(
@@ -190,7 +326,8 @@ def run_pytest(
     # PYTHONUNBUFFERED=1 prevents pytest from block-buffering stdout when
     # it detects a pipe (non-tty), which would otherwise delay or lose
     # collection-error output before the process exits.
-    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    run_tag = f"ci-run-{os.getpid()}-{uuid.uuid4().hex}"
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", _RUN_TAG_ENV: run_tag}
     collection_lock = threading.Lock()
     collection_timed_out = threading.Event()
     collection_done = False
@@ -209,7 +346,7 @@ def run_pytest(
             f"{int(collection_timeout)}s; terminating process group {proc.pid}.",
             flush=True,
         )
-        _kill_process_tree(proc)
+        _kill_process_tree(proc, run_tag=run_tag)
 
     def _record_sigterm(signum: int, _frame: object) -> None:
         deferred_sigterm.append(signum)
@@ -234,9 +371,6 @@ def run_pytest(
             cwd=working_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            bufsize=1,
             env=env,
             start_new_session=True,
         )
@@ -256,7 +390,7 @@ def run_pytest(
         # Re-check after switching handlers in case SIGTERM arrived just before.
         if deferred_sigterm:
             raise SystemExit(128 + deferred_sigterm[0])
-        for line in proc.stdout:
+        for line in _iter_stdout_lines(proc):
             if not collection_done and _COLLECTION_DONE_RE.search(line):
                 with collection_lock:
                     collection_done = True
@@ -292,7 +426,9 @@ def run_pytest(
                         timer.join(timeout=20)
             finally:
                 if proc is not None and not completed and not collection_timed_out.is_set():
-                    _kill_process_tree(proc)
+                    _kill_process_tree(proc, run_tag=run_tag)
+                if proc is not None:
+                    _cleanup_leftover_tagged_processes(run_tag)
                 if proc is not None and proc.stdout is not None:
                     proc.stdout.close()
         finally:

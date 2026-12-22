@@ -25,18 +25,21 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 
 import faulthandler
 import os
+import signal
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 import pytest
 from _pytest.reports import TestReport
 
 __extra_import_path__ = ["~/tests/integration/defs/utils"]
-from periodic_junit import PeriodicJUnitXML
+from periodic_junit import PeriodicJUnitXML, _PytestTimeoutEvidencePlugin, report_test_timeout
 
 pytestmark = pytest.mark.cpu_only
 
@@ -499,3 +502,299 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     _complete_test(reporter, nodeid)
     reporter._generate_report()
     assert unfinished.read_text() == ""
+
+
+def _pid_is_live(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            state = stat_path.read_text().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return False
+        return state != "Z"
+    return True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX sleep and signals")
+def test_thread_timeout_c_watchdog_fires_while_gil_is_held(tmp_path: Path) -> None:
+    """The C faulthandler watchdog dumps stacks and exits even when native code holds the GIL."""
+    repo_root = Path(__file__).resolve().parents[3]
+    xml_path = tmp_path / "results.xml"
+    hang_path = tmp_path / "hang_traceback.txt"
+    script = f"""
+import ctypes, os, sys, types
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+
+stub_timeout = types.ModuleType("pytest_timeout")
+stub_timeout.Settings = object
+stub_timeout.is_debugging = lambda: False
+stub_timeout.timeout_timer = lambda item, settings: os._exit(99)
+sys.modules["pytest_timeout"] = stub_timeout
+
+from periodic_junit import _PytestTimeoutEvidencePlugin
+
+class _PM:
+    def getplugin(self, name):
+        return None
+    def hasplugin(self, name):
+        return False
+
+class _Cfg:
+    workerinput = {{"workerid": "gw0"}}
+    pluginmanager = _PM()
+    def getoption(self, name, default=None):
+        opts = {{
+            "--periodic-hang-traceback": True,
+            "--periodic-junit-xmlpath": {str(xml_path)!r},
+        }}
+        return opts.get(name, default)
+
+cfg = _Cfg()
+plugin = _PytestTimeoutEvidencePlugin()
+plugin.pytest_configure(cfg)
+item = types.SimpleNamespace(
+    nodeid="pkg/test_gil.py::test_hold_gil",
+    config=cfg,
+    get_closest_marker=lambda name: None,
+)
+settings = types.SimpleNamespace(
+    timeout=0.25, method="thread", disable_debugger_detection=True, func_only=False
+)
+plugin.pytest_timeout_set_timer(item, settings)
+def hold_gil_in_native_call():
+    # PyDLL keeps the GIL held across the native C sleep() call.
+    ctypes.PyDLL(None).sleep(10)
+hold_gil_in_native_call()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+    )
+    assert proc.returncode != 0
+    assert proc.returncode != 99
+    assert hang_path.is_file()
+    hang_text = hang_path.read_text(encoding="utf-8")
+    assert "Timeout (" in hang_text
+    assert "hold_gil_in_native_call" in hang_text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX process groups")
+def test_thread_timeout_cleans_up_active_subprocess_tree_before_os_exit(tmp_path: Path) -> None:
+    """Thread-mode timeout terminates tracked subprocess sessions before os._exit()."""
+    repo_root = Path(__file__).resolve().parents[3]
+    child_pid_file = tmp_path / "child.pid"
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    ready_file = tmp_path / "ready"
+    script = f"""
+import os, pathlib, subprocess, sys, time, types
+sys.path.insert(0, {str(repo_root / "tests/integration/defs/utils")!r})
+sys.path.insert(0, {str(repo_root / "tests/integration/defs")!r})
+sys.path.insert(0, {str(repo_root / "tests")!r})
+
+import trt_test_alternative
+if not hasattr(trt_test_alternative, "Popen"):
+    trt_test_alternative.Popen = subprocess.Popen
+
+stub_timeout = types.ModuleType("pytest_timeout")
+stub_timeout.Settings = object
+stub_timeout.is_debugging = lambda: False
+stub_timeout.timeout_timer = lambda item, settings: os._exit(1)
+sys.modules["pytest_timeout"] = stub_timeout
+
+from periodic_junit import _PytestTimeoutEvidencePlugin
+
+class _PM:
+    def getplugin(self, name):
+        return None
+    def hasplugin(self, name):
+        return False
+
+class _Cfg:
+    pluginmanager = _PM()
+    def getoption(self, name, default=None):
+        return default
+
+cfg = _Cfg()
+plugin = _PytestTimeoutEvidencePlugin()
+item = types.SimpleNamespace(
+    nodeid="pkg/test_outer.py::test_timeout",
+    config=cfg,
+    get_closest_marker=lambda name: None,
+)
+settings = types.SimpleNamespace(
+    timeout=0.35, method="thread", disable_debugger_detection=True, func_only=False
+)
+
+child_code = (
+    "import os, pathlib, subprocess, sys, time\\n"
+    f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()))\\n"
+    "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\\n"
+    f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid))\\n"
+    f"pathlib.Path({str(ready_file)!r}).write_text('ready')\\n"
+    "time.sleep(60)\\n"
+)
+
+with trt_test_alternative.popen([sys.executable, "-c", child_code], start_new_session=True) as p:
+    deadline = time.monotonic() + 5.0
+    while not pathlib.Path({str(ready_file)!r}).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert pathlib.Path({str(ready_file)!r}).exists(), "child did not become ready"
+    plugin.pytest_timeout_set_timer(item, settings)
+    p.wait()
+    time.sleep(5)
+"""
+    pids: list[int] = []
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        assert proc.returncode == 1, proc.stderr
+        assert "TRTLLM_PYTEST_TIMEOUT " in proc.stderr
+        assert child_pid_file.is_file()
+        child_pid = int(child_pid_file.read_text().strip())
+        pids.append(child_pid)
+        assert _wait_until(lambda: not _pid_is_live(child_pid), timeout=5.0)
+        if grandchild_pid_file.is_file():
+            grandchild_pid = int(grandchild_pid_file.read_text().strip())
+            pids.append(grandchild_pid)
+            assert _wait_until(lambda: not _pid_is_live(grandchild_pid), timeout=5.0)
+    finally:
+        for pid_file in (child_pid_file, grandchild_pid_file):
+            if pid_file.is_file():
+                try:
+                    pids.append(int(pid_file.read_text().strip()))
+                except ValueError:
+                    pass
+        for pid in set(pids):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_thread_timeout_cancel_disarms_c_watchdog_and_closes_worker_hang_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xml_path = tmp_path / "results.xml"
+    hang_path = tmp_path / "hang_traceback.txt"
+    armed: list[tuple[float, object, bool]] = []
+    cancelled: list[bool] = []
+
+    monkeypatch.setattr(
+        faulthandler,
+        "dump_traceback_later",
+        lambda timeout, repeat=False, file=sys.stderr, exit=False: armed.append(
+            (timeout, file, exit)
+        ),
+    )
+    monkeypatch.setattr(
+        faulthandler,
+        "cancel_dump_traceback_later",
+        lambda: cancelled.append(True),
+    )
+    monkeypatch.setattr(faulthandler, "register", lambda *a, **kw: None)
+    monkeypatch.setattr(faulthandler, "unregister", lambda *a, **kw: None)
+
+    stub_timeout = SimpleNamespace(
+        __name__="pytest_timeout",
+        is_debugging=lambda: False,
+        timeout_timer=lambda item, settings: None,
+    )
+    monkeypatch.setitem(sys.modules, "pytest_timeout", stub_timeout)
+
+    class _PM:
+        def getplugin(self, name: str):
+            return None
+
+        def hasplugin(self, name: str) -> bool:
+            return False
+
+    class _Cfg:
+        workerinput = {"workerid": "gw0"}
+        pluginmanager = _PM()
+
+        def getoption(self, name: str, default: object | None = None) -> object | None:
+            opts = {
+                "--periodic-hang-traceback": True,
+                "--periodic-junit-xmlpath": str(xml_path),
+            }
+            return opts.get(name, default)
+
+    cfg = _Cfg()
+    plugin = _PytestTimeoutEvidencePlugin()
+    plugin.pytest_configure(cfg)
+    assert plugin._worker_hang_file is not None
+    assert hang_path.is_file()
+
+    item = SimpleNamespace(
+        nodeid="pkg/test_ok.py::test_fast",
+        config=cfg,
+        get_closest_marker=lambda name: None,
+    )
+    settings = SimpleNamespace(
+        timeout=5.0, method="thread", disable_debugger_detection=True, func_only=False
+    )
+    plugin.pytest_timeout_set_timer(item, settings)
+    assert len(armed) == 1
+    assert armed[0][0] > 5.0
+    assert armed[0][1] is plugin._worker_hang_file
+    assert armed[0][2] is True
+
+    item.cancel_timeout()
+    assert cancelled == [True]
+
+    worker_file = plugin._worker_hang_file
+    plugin.pytest_unconfigure(cfg)
+    assert plugin._worker_hang_file is None
+    assert worker_file.closed
+
+
+def test_report_test_timeout_cleans_up_active_subprocesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, object]] = []
+
+    class _FakeEvidence(_PytestTimeoutEvidencePlugin):
+        def emit_timeout(self, item, timeout: float) -> None:
+            events.append(("emit_timeout", (item.nodeid, timeout)))
+
+    class _FakeReporter(PeriodicJUnitXML):
+        def __init__(self) -> None:
+            pass
+
+        def dump_hang(self, nodeid: str) -> None:
+            events.append(("dump_hang", nodeid))
+
+    fake_mod = SimpleNamespace(
+        cleanup_active_process_trees=lambda *, block_new=False: events.append(
+            ("cleanup", block_new)
+        )
+    )
+    monkeypatch.setitem(sys.modules, "defs.trt_test_alternative", fake_mod)
+
+    plugins = {
+        "trtllm_pytest_timeout_evidence": _FakeEvidence(),
+        "periodic_junit": _FakeReporter(),
+    }
+    pm = SimpleNamespace(getplugin=lambda name: plugins.get(name))
+    item = SimpleNamespace(
+        nodeid="pkg/test_x.py::test_timeout", config=SimpleNamespace(pluginmanager=pm)
+    )
+
+    report_test_timeout(item, 42.0)
+
+    assert events == [
+        ("emit_timeout", ("pkg/test_x.py::test_timeout", 42.0)),
+        ("dump_hang", "pkg/test_x.py::test_timeout"),
+        ("cleanup", True),
+    ]

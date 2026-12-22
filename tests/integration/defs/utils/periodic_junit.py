@@ -53,6 +53,63 @@ except ImportError:
 _TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
 _TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
 _TIMEOUT_EVIDENCE_PLUGIN_NAME = "trtllm_pytest_timeout_evidence"
+_GIL_WATCHDOG_MAX_GRACE_S = 5.0
+_TIMEOUT_CLEANUP_WATCHDOG_S = 15.0
+
+
+def _gil_watchdog_grace(timeout: float) -> float:
+    """Delay the C watchdog past the Python timeout timer for normal teardown."""
+    return min(_GIL_WATCHDOG_MAX_GRACE_S, max(0.2, timeout * 0.1))
+
+
+def _cleanup_active_subprocesses(*, block_new: bool = True) -> None:
+    """Terminate active subprocess trees before os._exit() bypasses Python teardown."""
+    seen: set[int] = set()
+    for name in (
+            "defs.trt_test_alternative",
+            "integration.defs.trt_test_alternative",
+            "trt_test_alternative",
+    ):
+        mod = sys.modules.get(name)
+        if mod is None or id(mod) in seen:
+            continue
+        seen.add(id(mod))
+        cleanup = getattr(mod, "cleanup_active_process_trees", None)
+        if callable(cleanup):
+            try:
+                cleanup(block_new=block_new)
+            except Exception:
+                pass
+
+
+def _resolve_hang_traceback_path(config) -> Optional[str]:
+    """Return the hang_traceback.txt path when --periodic-hang-traceback is enabled."""
+    try:
+        if not config.getoption("--periodic-hang-traceback", default=False):
+            return None
+    except (AttributeError, KeyError, ValueError):
+        return None
+    for opt in ("--periodic-junit-xmlpath", "--output-dir"):
+        try:
+            value = config.getoption(opt, default=None)
+        except (AttributeError, KeyError, ValueError):
+            value = None
+        if not value:
+            continue
+        base_dir = (os.path.dirname(os.path.abspath(value)) if opt
+                    == "--periodic-junit-xmlpath" else os.path.abspath(value))
+        return os.path.join(base_dir, "hang_traceback.txt")
+    return None
+
+
+def _stream_has_fileno(stream) -> bool:
+    if stream is None:
+        return False
+    try:
+        stream.fileno()
+        return True
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def _emit_timeout_record(marker, payload, config) -> None:
@@ -99,6 +156,63 @@ class _PytestTimeoutEvidencePlugin:
 
     def __init__(self):
         self._attempts = {}
+        self._worker_hang_file: Optional[TextIO] = None
+        self._worker_hang_signals: list[int] = []
+
+    def _ensure_worker_hang_file(self, config) -> Optional[TextIO]:
+        if self._worker_hang_file is not None and not self._worker_hang_file.closed:
+            return self._worker_hang_file
+        if not hasattr(config, "workerinput"):
+            return None
+        path = _resolve_hang_traceback_path(config)
+        if not path:
+            return None
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self._worker_hang_file = open(path, "a", encoding="utf-8")
+        except OSError:
+            self._worker_hang_file = None
+            return None
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            try:
+                faulthandler.register(signum,
+                                      file=self._worker_hang_file,
+                                      all_threads=True,
+                                      chain=True)
+                self._worker_hang_signals.append(signum)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return self._worker_hang_file
+
+    def _c_watchdog_dump_target(self, config) -> object:
+        reporter = config.pluginmanager.getplugin("periodic_junit")
+        if (isinstance(reporter, PeriodicJUnitXML)
+                and _stream_has_fileno(reporter._hang_file)):
+            return reporter._hang_file
+        worker_file = self._ensure_worker_hang_file(config)
+        if _stream_has_fileno(worker_file):
+            return worker_file
+        for stream in (sys.__stderr__, sys.stderr):
+            if _stream_has_fileno(stream):
+                return stream
+        return 2
+
+    def pytest_configure(self, config) -> None:
+        self._ensure_worker_hang_file(config)
+
+    def pytest_unconfigure(self, config) -> None:
+        for signum in self._worker_hang_signals:
+            try:
+                faulthandler.unregister(signum)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        self._worker_hang_signals.clear()
+        if self._worker_hang_file is not None:
+            try:
+                self._worker_hang_file.close()
+            except OSError:
+                pass
+            self._worker_hang_file = None
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item: "Item") -> None:
@@ -152,13 +266,41 @@ class _PytestTimeoutEvidencePlugin:
             signal.signal(signal.SIGALRM, handler)
             signal.setitimer(signal.ITIMER_REAL, settings.timeout)
         elif timeout_method == "thread":
+            dump_target = self._c_watchdog_dump_target(item.config)
+            c_watchdog_armed = False
+            expiring = threading.Event()
+
+            def arm_c_watchdog(delay: float) -> bool:
+                if delay <= 0:
+                    return False
+                try:
+                    faulthandler.dump_traceback_later(
+                        delay,
+                        repeat=False,
+                        file=dump_target,
+                        exit=True,
+                    )
+                    return True
+                except (OSError, OverflowError, RuntimeError, ValueError):
+                    return False
 
             def expire():
                 if timeout_is_suppressed():
+                    if c_watchdog_armed:
+                        try:
+                            faulthandler.cancel_dump_traceback_later()
+                        except (OSError, RuntimeError, ValueError):
+                            pass
                     return
+                expiring.set()
+                if c_watchdog_armed:
+                    # The timer thread holds the GIL, so extend the C watchdog
+                    # while bounded subprocess cleanup completes.
+                    arm_c_watchdog(_TIMEOUT_CLEANUP_WATCHDOG_S)
                 _emit_timeout_event(_TIMEOUT_EVIDENCE_MARKER, item,
                                     self._attempts.get(item.nodeid, 1),
                                     settings.timeout)
+                _cleanup_active_subprocesses(block_new=True)
                 pytest_timeout.timeout_timer(item, settings)
 
             timer = threading.Timer(settings.timeout, expire)
@@ -167,8 +309,17 @@ class _PytestTimeoutEvidencePlugin:
             def cancel():
                 timer.cancel()
                 timer.join()
+                if c_watchdog_armed and not expiring.is_set():
+                    try:
+                        faulthandler.cancel_dump_traceback_later()
+                    except (OSError, RuntimeError, ValueError):
+                        pass
 
             item.cancel_timeout = cancel
+            if (settings.timeout and settings.timeout > 0
+                    and not timeout_is_suppressed()):
+                c_watchdog_armed = arm_c_watchdog(
+                    settings.timeout + _gil_watchdog_grace(settings.timeout))
             timer.start()
         return True
 
@@ -187,6 +338,7 @@ def report_test_timeout(item: "Item", timeout: float) -> None:
     reporter = manager.getplugin("periodic_junit")
     if isinstance(reporter, PeriodicJUnitXML):
         reporter.dump_hang(item.nodeid)
+    _cleanup_active_subprocesses(block_new=True)
 
 
 def register_pytest_timeout_evidence(config) -> None:

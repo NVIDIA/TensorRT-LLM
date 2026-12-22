@@ -854,6 +854,106 @@ class RunPytestTest(unittest.TestCase):
                 self._assert_pid_not_live(spawned[0].pid)
                 self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
 
+    def _require_tagged_process_scan(self) -> None:
+        if Path("/proc").is_dir():
+            return
+        try:
+            import psutil  # noqa: F401
+        except ImportError:
+            self.skipTest("requires /proc or psutil to locate tagged descendants")
+
+    def test_post_exit_sweep_kills_detached_session_orphan(self) -> None:
+        self._require_tagged_process_scan()
+        for hold_stdout in (False, True):
+            with self.subTest(hold_stdout=hold_stdout):
+                output_dir = _tmp_dir(self)
+                orphan_pid_file = output_dir / "orphan.pid"
+                stdio_args = (
+                    ""
+                    if hold_stdout
+                    else "    stdout=subprocess.DEVNULL,\n    stderr=subprocess.DEVNULL,\n"
+                )
+                script = (
+                    "import os, pathlib, subprocess, sys\n"
+                    "child = subprocess.Popen(\n"
+                    "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+                    "    start_new_session=True,\n"
+                    "    stdin=subprocess.DEVNULL,\n"
+                    f"{stdio_args}"
+                    ")\n"
+                    f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
+                    "print('ORPHAN_READY', flush=True)\n"
+                    "os._exit(1)\n"
+                )
+                cmd = f"{sys.executable} -c {shlex.quote(script)}"
+                captured = io.StringIO()
+                orphan_pid = None
+                try:
+                    with (
+                        mock.patch.object(execution, "_ORPHAN_PIPE_EOF_GRACE_SECS", 0.3),
+                        mock.patch.object(execution.sys, "stdout", captured),
+                    ):
+                        rc, _, _ = execution.run_pytest(
+                            cmd, str(output_dir), collection_timeout=10.0
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertTrue(orphan_pid_file.is_file())
+                    orphan_pid = int(orphan_pid_file.read_text().strip())
+                    self._assert_pid_not_live(orphan_pid)
+                    self.assertIn("ORPHAN_READY", captured.getvalue())
+                    self.assertIn("[ORPHAN-CLEANUP]", captured.getvalue())
+                finally:
+                    if orphan_pid is not None:
+                        try:
+                            os.kill(orphan_pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+
+    def test_interrupt_cleans_up_detached_session_descendant(self) -> None:
+        self._require_tagged_process_scan()
+        output_dir = _tmp_dir(self)
+        orphan_pid_file = output_dir / "orphan.pid"
+        interrupted = False
+
+        class _InterruptOnReady(io.StringIO):
+            def write(self, s):
+                nonlocal interrupted
+                n = super().write(s)
+                if not interrupted and s.strip() == "ORPHAN_READY":
+                    interrupted = True
+                    raise KeyboardInterrupt()
+                return n
+
+        script = (
+            "import os, pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "    start_new_session=True,\n"
+            "    stdin=subprocess.DEVNULL,\n"
+            "    stdout=subprocess.DEVNULL,\n"
+            "    stderr=subprocess.DEVNULL,\n"
+            ")\n"
+            f"pathlib.Path({str(orphan_pid_file)!r}).write_text(str(child.pid))\n"
+            "print('ORPHAN_READY', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        cmd = f"{sys.executable} -c {shlex.quote(script)}"
+        orphan_pid = None
+        try:
+            with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
+                with self.assertRaises(KeyboardInterrupt):
+                    execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
+            self.assertTrue(interrupted)
+            self.assertTrue(orphan_pid_file.is_file())
+            orphan_pid = int(orphan_pid_file.read_text().strip())
+            self._assert_pid_not_live(orphan_pid)
+        finally:
+            if orphan_pid is not None:
+                try:
+                    os.kill(orphan_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
 
 class AppendTargetFilesTest(unittest.TestCase):
     def test_module_import_restores_sys_path_whether_initially_present_or_absent(self) -> None:
