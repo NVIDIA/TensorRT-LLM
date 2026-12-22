@@ -35,6 +35,154 @@ def _make_layer() -> Qwen3NextGatedDeltaNet:
     return layer
 
 
+@torch.inference_mode()
+def test_zero_draft_without_replay_updates_gdn_base_state() -> None:
+    """A target-only step must update convolution and recurrent state in place."""
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode
+
+    torch.manual_seed(42)
+    layer = _make_layer()
+    layer.layer_idx = 0
+    layer.key_dim = layer.key_dim_per_tp
+    qkv = torch.randn(1, 2048, device="cuda", dtype=torch.bfloat16) * 0.1
+    gates = torch.randn(1, 8, device="cuda", dtype=torch.bfloat16) * 0.1
+    conv = torch.randn(1, 2048, 3, device="cuda", dtype=torch.bfloat16) * 0.1
+    state = torch.randn(1, 8, 128, 128, device="cuda", dtype=torch.float32) * 0.1
+
+    def run(
+        spec_metadata: SimpleNamespace | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cache = SimpleNamespace(
+            conv=conv.clone(),
+            temporal=state.clone(),
+            intermediate_conv_window=conv.new_empty((1, 4, 2048, 3)),
+            intermediate_ssm=state.new_empty((1, 4, 8, 128, 128)),
+        )
+        manager = SimpleNamespace(
+            gdn_verify_mode=GDNVerifyMode.INTERMEDIATE,
+            is_speculative=lambda: spec_metadata is not None,
+            intermediate_state_indices=torch.zeros(1, device="cuda", dtype=torch.int32),
+            mamba_layer_cache=lambda _: cache,
+        )
+        attn = SimpleNamespace(
+            num_contexts=0,
+            seq_lens=torch.ones(1, dtype=torch.int32),
+            num_ctx_tokens=0,
+            num_tokens=1,
+            kv_cache_manager=manager,
+        )
+        metadata = GDNMambaMetadata(max_batch_size=1, chunk_size=64)
+        metadata.state_indices.zero_()
+        metadata.replay_state_indices = metadata.state_indices
+        metadata.prepare_steady_gen_step(attn)
+        output = layer.forward_core(qkv.clone(), gates, gates, attn, metadata, spec_metadata)
+        return output, cache.conv, cache.temporal
+
+    expected = run(None)
+    actual = run(SimpleNamespace(runtime_draft_len=0))
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    assert not torch.equal(actual[1], conv)
+    assert not torch.equal(actual[2], state)
+
+
+@pytest.mark.parametrize("num_prefill_tokens", [0, 1], ids=["decode-only", "mixed"])
+@torch.inference_mode()
+def test_triton_intermediate_verify_promotes_short_step(
+    monkeypatch: pytest.MonkeyPatch, num_prefill_tokens: int
+) -> None:
+    """Promote the same states from compact and maximum-width scratch buffers."""
+    from tensorrt_llm._torch.modules.fla.cache_manager import GDNIntermediateState
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        MambaAcceptanceBatch,
+    )
+
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "1")
+    torch.manual_seed(42)
+    layer = _make_layer()
+    layer.key_dim = layer.key_dim_per_tp
+    num_decodes, step_width, capacity = 2, 2, 4
+    num_tokens = num_prefill_tokens + num_decodes * step_width
+    qkv = torch.randn(num_tokens, 2048, device="cuda", dtype=torch.bfloat16) * 0.1
+    a, b = (torch.randn(num_tokens, 16, device="cuda", dtype=torch.bfloat16) * 0.1).chunk(2, dim=-1)
+    conv = torch.randn(3, 2048, 3, device="cuda", dtype=torch.bfloat16) * 0.1
+    state = torch.randn(3, 8, 128, 128, device="cuda", dtype=torch.float32) * 0.1
+    decode_indices = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    state_indices = (
+        torch.cat((decode_indices.new_tensor([1]), decode_indices))
+        if num_prefill_tokens
+        else decode_indices
+    )
+    lengths = [0, *([1] * num_prefill_tokens), step_width, step_width]
+    offsets = torch.tensor(lengths, device="cuda").cumsum(0, dtype=torch.int32)
+    accepted = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+
+    def run(cache_width: int) -> torch.Tensor:
+        ssm, conv_states = state.clone(), conv.clone()
+        policy = GDNIntermediateState()
+        policy.bind(
+            SimpleNamespace(
+                mamba_pp_layers=[0],
+                spec_config=SimpleNamespace(tokens_per_gen_step=cache_width),
+                max_batch_size=num_decodes,
+                ssm_state_shape=ssm.shape[1:],
+                conv_state_shape=conv_states.shape[1:],
+                ssm_state_dtype=ssm.dtype,
+                conv_state_dtype=conv_states.dtype,
+            ),
+            [ssm],
+            [conv_states],
+        )
+        assert policy.intermediate_indices is not None
+        cache = policy.make_layer_cache(0, conv_states, ssm)
+        spec = SimpleNamespace(runtime_draft_len=step_width - 1)
+        kwargs = dict(
+            mixed_qkv=qkv.clone(),
+            a=a,
+            b=b,
+            cache_indices=state_indices,
+            num_decodes=num_decodes,
+            query_start_loc_long=offsets.long(),
+            spec_metadata=spec,
+            is_target_verify=True,
+            intermediate_conv_states=cache.intermediate_conv_window,
+            intermediate_ssm_states=cache.intermediate_ssm,
+            intermediate_state_indices=policy.intermediate_indices,
+        )
+        if num_prefill_tokens:
+            layer.forward_extend(
+                conv_states,
+                ssm,
+                **kwargs,
+                batch_size=len(state_indices),
+                has_initial_states=torch.ones_like(state_indices, dtype=torch.bool),
+                query_start_loc=offsets,
+                num_prefill_tokens=num_prefill_tokens,
+                num_decode_tokens=num_decodes * step_width,
+                state_indices_p=state_indices[:num_prefill_tokens],
+                state_indices_d=decode_indices,
+                num_prefill=num_prefill_tokens,
+            )
+        else:
+            layer.forward_decode(conv_states, ssm, **kwargs)
+        policy.update(
+            MambaAcceptanceBatch(
+                attention_metadata=None,
+                num_contexts=num_prefill_tokens,
+                num_generations=num_decodes,
+                num_accepted_tokens=accepted,
+                accepted_positions=accepted - 1,
+                source_state_indices=policy.intermediate_indices,
+                destination_state_indices=decode_indices,
+                is_dummy_request=None,
+            )
+        )
+        return ssm[decode_indices]
+
+    expected = run(step_width)
+    torch.testing.assert_close(run(capacity), expected, rtol=0, atol=0)
+
+
 @pytest.fixture(params=["flashinfer", "triton", "flashinfer_workspace"])
 def prefill_backend(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch

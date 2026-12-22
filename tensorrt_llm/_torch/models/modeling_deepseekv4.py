@@ -2684,12 +2684,13 @@ class DeepseekV4MoE(nn.Module):
         do_finalize: Optional[bool] = True,
         image_mask: Optional[torch.Tensor] = None,
         unrouted_rows: Optional[torch.Tensor] = None,
-        defer_moe_fold: bool = False,
+        defer_moe_fold: bool | Literal["engram_fp4"] = False,
     ) -> Any:
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows the routed experts may skip.
         ``defer_moe_fold`` lets a downstream split mHC boundary fold either an unreduced BF16
         MegaMoE combine plane (:class:`MoeCombinePlane`) or ``shared + routed``
-        (:class:`MoeSharedAdd`) directly into its post-update launch."""
+        (:class:`MoeSharedAdd`) directly into its post-update launch. The Engram consumer
+        can also fold existing E2M1 rows with BF16 maxima."""
         if not do_finalize:
             assert not self.use_dp
 
@@ -2703,13 +2704,22 @@ class DeepseekV4MoE(nn.Module):
         max_chunk_tokens = (
             max(all_rank_num_tokens) if all_rank_num_tokens else int(hidden_states.shape[0])
         )
+        packed_engram = defer_moe_fold == "engram_fp4"
+        if packed_engram:
+            fold_eligible = (
+                fold_eligible
+                and self.shared_experts is not None
+                and self.top_k == 6
+                and hasattr(backend, "supports_engram_fp4_fold")
+                and backend.supports_engram_fp4_fold(max_chunk_tokens)
+            )
         defer_backend = (
             backend
             if (
                 fold_eligible
                 and backend is not None
                 and hasattr(backend, "supports_deferred_bf16_topk_reduce")
-                and backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens)
+                and (packed_engram or backend.supports_deferred_bf16_topk_reduce(max_chunk_tokens))
             )
             else None
         )
@@ -2836,9 +2846,12 @@ class DeepseekV4MoE(nn.Module):
                 from ..modules.mhc.mhc_lowm import MoeCombinePlane
 
                 u = unreduced_plane[0]
+                if (u.fp4_scales is not None) != packed_engram:
+                    raise RuntimeError("MegaMoE returned a different combine format than requested")
                 return MoeCombinePlane(
                     shared=shared_output,
                     combine_plane=u.combine_plane,
+                    fp4_scales=u.fp4_scales,
                     topk_idx=u.topk_idx,
                     num_experts=u.num_experts,
                     topk_score=u.topk_score,
@@ -3416,11 +3429,12 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         skip_allreduce: bool = False,
         trigger_allreduce_at_end: bool = True,
         unfinalized: bool = False,
-        defer_moe_fold: bool = False,
+        defer_moe_fold: bool | Literal["engram_fp4"] = False,
     ) -> Any:
         """``skip_allreduce`` / ``unfinalized``: the next mHC boundary all-reduces the partial
         output, or also combines the un-finalized expert rows, itself. ``defer_moe_fold`` lets
-        the next split mHC boundary fold an unreduced BF16 combine plane or ``shared + routed``."""
+        the next split mHC boundary fold an unreduced BF16 combine plane or ``shared + routed``.
+        Only ``"engram_fp4"`` accepts packed E2M1 rows with BF16 block maxima."""
         if hidden_states_normalized and self.fusion_config.PRE_MOE_FUSION:
             raise ValueError("Pre-normalized MoE input cannot use pre-MoE allreduce fusion")
         # A normalized input may also come quantized for the routed experts.
@@ -3448,7 +3462,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
                 image_mask=image_mask,
                 unrouted_rows=unrouted_rows,
                 **(
-                    {"defer_moe_fold": True}
+                    {"defer_moe_fold": defer_moe_fold}
                     if defer_moe_fold and not self.fusion_config.POST_MOE_FUSION
                     else {}
                 ),
@@ -3750,7 +3764,12 @@ class DeepseekV4Model(DecoderModel):
                 norm_eps=config.rms_norm_eps,
                 dtype=config.torch_dtype,
             )
-            self.engram_hash_provider = EngramHashProvider(engram_config)
+            self.engram_hash_provider = EngramHashProvider.for_model(
+                engram_config,
+                attention_dp=model_config.mapping.enable_attention_dp,
+                max_num_tokens=model_config.max_num_tokens or 0,
+                max_seq_len=model_config.max_seq_len,
+            )
             self.engram_layer_ids = engram_config.layer_ids
             # Store engram config and per-layer vocab sizes on the pretrained config so
             # DeepseekV4DecoderLayer can read them directly from model_config without extra params.
