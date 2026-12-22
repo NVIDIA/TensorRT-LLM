@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Short decode joins on two GB300 trays. All eight ranks consume the same token rows."""
+"""Short decode joins on two or four GB300 trays. All ranks consume the same token rows."""
 
 from __future__ import annotations
 
@@ -92,8 +92,8 @@ class ErgoCollectiveJoin(OpWrapper):
         *,
         quant=False,
     ):
-        """The collective reference takes the eight partials in TP rank order."""
-        assert len(partials_by_rank) == 8
+        """The collective reference takes all partials in TP rank order."""
+        assert len(partials_by_rank) == plan.ranks
         total = ergo_mnnvl_sum.reference(partials_by_rank)
         operands = (total, residual, norm, branch, residual_coeff, next_weight, plan.eps)
         if quant:
@@ -106,7 +106,8 @@ class ErgoCollectiveExperts(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
-        Cell(why="one-shot exchange of owner-routed partials", spec=dict(tokens=4, replicas=False)),
+        Cell(why="one speculative block using replica slots", spec=dict(tokens=9, replicas=True)),
+        Cell(why="four rows of owner-routed partials", spec=dict(tokens=4, replicas=False)),
         Cell(
             why="two-shot exchange with the eight route norms folded into the join",
             spec=dict(tokens=27, replicas=True),
@@ -185,8 +186,9 @@ class ErgoCollectiveExperts(OpWrapper):
         t, h = residual.shape
         dev = residual.device
         e = experts.local_experts
-        assert e == plan.local_experts and e in (32, 64)
-        assert plan.local_offset == (0 if e == 64 else plan.rank * e)
+        local = 256 // plan.ranks
+        assert e == plan.local_experts and e in (local, 2 * local)
+        assert plan.local_offset == (0 if e == 2 * local else plan.rank * e)
         data, scales = xq
         _operand(shared, (t, h), torch.bfloat16, dev)
         _operand(shared_norm, (h,), torch.float32, dev)
@@ -219,7 +221,7 @@ class ErgoCollectiveExperts(OpWrapper):
         """Use each rank's checkpoint-layout weights; gather its two BF16 partials before summing."""
         import torch.distributed as dist
 
-        assert dist.get_world_size() == 8 and dist.get_rank() == plan.rank
+        assert dist.get_world_size() == plan.ranks and dist.get_rank() == plan.rank
         partial = ergo_mxfp4_experts.reference(
             xq,
             ids,
@@ -238,7 +240,7 @@ class ErgoCollectiveExperts(OpWrapper):
             enable_pdl=False,
         )
         local = torch.stack((partial, shared))
-        all_ranks = [torch.empty_like(local) for _ in range(8)]
+        all_ranks = [torch.empty_like(local) for _ in range(plan.ranks)]
         dist.all_gather(all_ranks, local)
         routed, shared = ergo_mnnvl_sum.reference(all_ranks).unbind(0)
         return ergo_feed_forward_join.reference(

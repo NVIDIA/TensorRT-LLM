@@ -663,7 +663,7 @@ class _Target:
             self._decode_expert_plan = DecodeExpertPlan.build(device, d.local_experts)
             if d.replica_offset is not None:
                 self._replica_plan = DecodeExpertPlan.build(device, d.local_slots)
-            if mapping.tp_size == mapping.moe_ep_size == 8 and d.dtype == torch.bfloat16:
+            if mapping.tp_size == mapping.moe_ep_size and d.dtype == torch.bfloat16:
                 from ..kernels.collective_residual_plan import CollectiveResidualPlan
 
                 offset = 0 if self._replica_plan is not None else d.expert_offset

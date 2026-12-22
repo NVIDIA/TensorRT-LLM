@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Load-time storage and launchers for ordered eight-rank residual joins."""
+"""Load-time storage and launchers for ordered TP8 and TP16 residual joins."""
 
 from collections.abc import Callable
 from collections.abc import Mapping as ReadOnlyMapping
@@ -56,14 +56,15 @@ class _Arena:
         return self.tokens * CTAS * STATE_STRIDE
 
 
-def _arenas() -> tuple[_Arena, ...]:
+def _arenas(ranks: int) -> tuple[_Arena, ...]:
     result = []
     data = control = 0
     for kind, segments in ((KIND_ATTN, 1), (KIND_MOE, 2)):
-        for two in (False, True):
+        # TP16 partitions a CTA between two owners even on single-token steps.
+        for two in (True,) if ranks == 16 else (False, True):
             tokens = MAX_JOIN_TOKENS if two else _ONE_SHOT_MESSAGE_ROWS // segments
-            scatter = tokens * CTAS * segments * _VB if two else 0
-            region = scatter + tokens * CTAS * (1 if two else CTAS) * segments * _VB
+            scatter = tokens * ranks * segments * _VB if two else 0
+            region = scatter + tokens * CTAS * (1 if two else ranks) * segments * _VB
             region = ((region + 4095) // 4096) * 4096
             arena = _Arena(kind, two, tokens, scatter, region, data, control)
             result.append(arena)
@@ -88,6 +89,7 @@ class CollectiveResidualPlan:
     max_tokens: ClassVar[int] = MAX_JOIN_TOKENS
     fold_limit: ClassVar[int] = _FOLD_LIMIT
     rank: int
+    ranks: int
     eps: float
     local_offset: int
     local_experts: int
@@ -113,10 +115,17 @@ class CollectiveResidualPlan:
         if comm is None:
             comm = _get_mnnvl_workspace_comm(mapping)
         rank = mapping.tp_rank
-        owner = _mnnvl_workspace_all_succeeded(comm, local_experts == 32 and offset == rank * 32)
-        replicas = _mnnvl_workspace_all_succeeded(comm, local_experts == 64 and offset == 0)
+        ranks = mapping.tp_size
+        local_count = 256 // ranks
+        owner = _mnnvl_workspace_all_succeeded(
+            comm, local_experts == local_count and offset == rank * local_count
+        )
+        replicas = _mnnvl_workspace_all_succeeded(
+            comm, local_experts == 2 * local_count and offset == 0
+        )
         valid = (
-            mapping.tp_size == mapping.world_size == mapping.moe_ep_size == 8
+            ranks == mapping.world_size == mapping.moe_ep_size
+            and ranks in (8, 16)
             and mapping.gpus_per_node == 4
             and not torch.cuda.is_current_stream_capturing()
             and torch.cuda.get_device_capability() == (10, 3)
@@ -124,9 +133,9 @@ class CollectiveResidualPlan:
         )
         if not _mnnvl_workspace_all_succeeded(comm, valid) or not (owner or replicas):
             raise ValueError(
-                "collective joins require SM103 TEP8 and uniform owner or replica windows"
+                "collective joins require SM103 TEP8 or TEP16 and uniform owner or replica windows"
             )
-        arenas = _arenas()
+        arenas = _arenas(ranks)
         data = sum(a.bytes for a in arenas)
         control = sum(a.control_bytes for a in arenas)
         dev = torch.device("cuda", torch.cuda.current_device())
@@ -135,7 +144,7 @@ class CollectiveResidualPlan:
             handle = _make_mnnvl_mcast_buffer(comm, data, mapping, use_mnnvl_fabric_handle(mapping))
             local = handle.get_uc_buffer(rank, (data // 4,), torch.float32, 0)
             multicast = handle.get_mc_buffer((data // 4,), torch.float32, 0)
-            peers = tuple(handle.get_uc_buffer(i, (1,), torch.float32, 0) for i in range(8))
+            peers = tuple(handle.get_uc_buffer(i, (1,), torch.float32, 0) for i in range(ranks))
             with torch.inference_mode():
                 local.fill_(-0.0)
                 ctl = torch.zeros(control // 4, device=dev, dtype=torch.int32)
@@ -179,6 +188,7 @@ class CollectiveResidualPlan:
                             a.scatter,
                             offset,
                             local_experts,
+                            ranks,
                             sum_out=sums,
                         )
                         launchers[a.kind, a.two_shot, fold, quant, sums] = cute.compile(
@@ -194,6 +204,7 @@ class CollectiveResidualPlan:
             ) from failure
         return cls(
             rank,
+            ranks,
             float(eps),
             offset,
             local_experts,
@@ -205,11 +216,10 @@ class CollectiveResidualPlan:
             MappingProxyType(launchers),
         )
 
-    @staticmethod
-    def _route(kind: int, tokens: int) -> bool:
+    def _route(self, kind: int, tokens: int) -> bool:
         if not 0 < tokens <= MAX_JOIN_TOKENS:
             raise ValueError("collective residual workspace covers 1 through 36 tokens")
-        return tokens * (1 if kind == KIND_ATTN else 2) > _ONE_SHOT_MESSAGE_ROWS
+        return self.ranks == 16 or tokens * (1 if kind == KIND_ATTN else 2) > _ONE_SHOT_MESSAGE_ROWS
 
     def attn(
         self,

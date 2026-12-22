@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Reference cells for the decode joins. Run one process per GPU over two four-GPU trays."""
+"""Reference cells for the decode joins. Run one process per GPU over two or four GB300 trays."""
 
 import os
 from datetime import timedelta
@@ -60,7 +60,8 @@ def check_projection(plan):
         t = cell.spec["tokens"]
         gen = torch.Generator(device="cuda").manual_seed(cell.seed_base())
         parts = [
-            torch.randn((t, HIDDEN), generator=gen, device="cuda").bfloat16() for _ in range(8)
+            torch.randn((t, HIDDEN), generator=gen, device="cuda").bfloat16()
+            for _ in range(plan.ranks)
         ]
         args = _weights_and_stream(t, cell.seed_base() + 1)
         quant = cell.spec["quant"]
@@ -114,7 +115,7 @@ def check_experts(plan, replicas):
         ).int()
         ids[::3] = torch.arange(8, device="cuda", dtype=torch.int32)
         if replicas:
-            ids = ergo_replica_slots(ids, plan.rank)
+            ids = ergo_replica_slots(ids, plan.rank, plan.ranks)
         weights = (
             ((torch.arange(8, device="cuda", dtype=torch.float32) + 1) / 32)
             .expand(t, -1)
@@ -134,13 +135,20 @@ def check_experts(plan, replicas):
 
 @torch.no_grad()
 def check_rank(rank):
-    """Run all reference cells on a rank of the initialized two-tray group."""
+    """Run every cell on the current NVLink group."""
+    ranks = dist.get_world_size()
+    local = 256 // ranks
     mapping = Mapping(
-        world_size=8, rank=rank, tp_size=8, moe_ep_size=8, moe_tp_size=1, gpus_per_node=4
+        world_size=ranks,
+        rank=rank,
+        tp_size=ranks,
+        moe_ep_size=ranks,
+        moe_tp_size=1,
+        gpus_per_node=4,
     )
     for replicas in (False, True):
         plan = CollectiveResidualPlan.build(
-            mapping, EPS, 0 if replicas else rank * 32, 64 if replicas else 32
+            mapping, EPS, 0 if replicas else rank * local, 2 * local if replicas else local
         )
         if not replicas:
             check_projection(plan)
@@ -151,9 +159,10 @@ def check_rank(rank):
 
 def main():
     rank, local = int(os.environ["SLURM_PROCID"]), int(os.environ["SLURM_LOCALID"])
-    assert int(os.environ["SLURM_NTASKS"]) == 8
+    ranks = int(os.environ["SLURM_NTASKS"])
+    assert ranks in (8, 16)
     torch.cuda.set_device(local)
-    dist.init_process_group("nccl", rank=rank, world_size=8, timeout=timedelta(minutes=6))
+    dist.init_process_group("nccl", rank=rank, world_size=ranks, timeout=timedelta(minutes=6))
     check_rank(rank)
     dist.destroy_process_group()
     print(f"rank {rank}: collective projection and expert cells passed", flush=True)
