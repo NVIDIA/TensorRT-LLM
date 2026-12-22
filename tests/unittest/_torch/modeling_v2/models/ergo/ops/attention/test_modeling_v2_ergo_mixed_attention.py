@@ -60,7 +60,8 @@ def plans(device):
 def _paged_inputs(cell, device, rows, heads, lengths):
     """Independent physical K/V maps in a strided table with invalid unused slots."""
     rng = torch.Generator().manual_seed(cell.seed_base())
-    batch, cols = len(lengths), (max(lengths) + 31) // 32
+    # Even a fully padded batch has a table with invalid page IDs.
+    batch, cols = len(lengths), max(1, (max(lengths) + 31) // 32)
     table = torch.full((batch + 1, 2, cols + 2), -1, dtype=torch.int32)
     table[1:, :, :cols] = torch.randperm(2 * batch * cols, generator=rng).view(batch, 2, cols)
     for i, n in enumerate(lengths, 1):
@@ -185,6 +186,8 @@ def test_paged_attention(op, cell, device, plans, certifying):  # noqa: F811
             args = plan, width, q, out, pages, table, lens
     expected = op.reference(*args, **kwargs)
     assert op(*args, **kwargs) is out
+    if not any(lengths):
+        assert torch.count_nonzero(out) == 0
     error = (out.float() - expected.float()).abs()
     assert error.max() <= 0.015 and error.mean() <= 0.002
     assert torch.equal(pages.view(torch.uint8), expected_pages.view(torch.uint8))

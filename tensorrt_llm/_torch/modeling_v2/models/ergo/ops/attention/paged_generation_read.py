@@ -92,6 +92,10 @@ class PagedGenerationRead(OpWrapper):
     CELLS = (
         Cell(why="one new token with disjoint K/V pages", spec={"width": 1, "lengths": (33, 65)}),
         Cell(
+            why="all TP4 single-token lanes are padding",
+            spec={"width": 1, "lengths": (0, 0)},
+        ),
+        Cell(
             why="verify beside an inactive lane and ragged prefix",
             spec={"width": 9, "lengths": (0, 35, 9)},
         ),
