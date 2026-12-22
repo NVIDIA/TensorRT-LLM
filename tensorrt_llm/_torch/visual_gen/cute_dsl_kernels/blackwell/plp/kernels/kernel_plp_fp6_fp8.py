@@ -105,7 +105,6 @@ def _key_tile(fp16_scores: bool) -> int:
     return 4 * OUTPUT_COLUMN[0] // quarter_columns_per_key // KEY_BLOCK * KEY_BLOCK
 
 
-FP8_KEY_TILE = _key_tile(fp16_scores=False)
 FP6_KEY_TILE = _key_tile(fp16_scores=True)
 # FP16 code arithmetic of the FP6 kernel: score * scale + (CODE_OFFSET + CODE_TOP - anchor),
 # clamped below at CODE_OFFSET, whose FP16 bits carry the code in the low byte. CODE_OFFSET is
@@ -290,29 +289,32 @@ class _BlackwellRotatedAttention:
     registers_correction = 128 - registers_mma
     output_column = OUTPUT_COLUMN
 
-    # A class for one format sets these.
-    # Keys of a key tile.
-    key_tile: int
+    # A class for one format sets the attributes below.
+
+    # Facts of the format.
+    # The largest stored magnitude of a query element and of a key element.
+    q_max: float
+    k_max: float
+    # Channels that the rotation of the queries and of the keys combines.
+    rotation: int
+    # The scores accumulate in FP16 and both query stages use one score region. Without it they
+    # accumulate in FP32 and each query stage has its score region.
+    fp16_scores: bool
+
+    # Numeric recipe. The preparation kernels use the same values.
+    # A key is stored as key * key_gain / extent.
+    key_gain: float
+    # The rotation is not normalized: q_norm is the share of the queries in its normalization.
+    q_norm: float
+    # Rows whose scores could exceed this many octaves take the FP32 relative path.
+    absolute_mode_octaves: float
+
+    # Performance switches. They do not change the result.
     # CTAs of a cluster that shares one multicast K/V stream, and the size of the clusters that
     # the launch falls back to (None: the launch has no fallback).
     cluster_ctas: int
     fallback_cluster_ctas: int | None
     tail_limits: TailLimits
-    # The scores accumulate in FP16 and both query stages use one score region. Without it they
-    # accumulate in FP32 and each query stage has its score region.
-    fp16_scores: bool
-    # The largest stored magnitude of a query element and of a key element.
-    q_max: float
-    k_max: float
-    # A key is stored as key * key_gain / extent. The rotation over `rotation` channels is not
-    # normalized: q_norm and key_norm are the shares of the queries and of the keys in its
-    # normalization, and their product is `rotation`.
-    key_gain: float
-    rotation: int
-    q_norm: float
-    key_norm: float
-    # Rows whose scores could exceed this many octaves take the FP32 relative path.
-    absolute_mode_octaves: float
     # The load warp polls for a free K/V slot. Without it the warp blocks.
     poll_kv_slots: bool
     # Poll interval of the output warps for the accumulators of a stage (None: they block).
@@ -322,6 +324,10 @@ class _BlackwellRotatedAttention:
 
     def __init_subclass__(cls):
         super().__init_subclass__()
+        # Keys of a key tile.
+        cls.key_tile = _key_tile(cls.fp16_scores)
+        # The share of the keys in the normalization of the rotation.
+        cls.key_norm = cls.rotation / cls.q_norm
         cls.qk_tile = (TILE, cls.key_tile, TILE)
         cls.pv_tile = (TILE, TILE, cls.key_tile)
         score_columns = cls.key_tile if cls.fp16_scores else 2 * cls.key_tile
@@ -1791,19 +1797,19 @@ class _BlackwellRotatedAttention:
 class BlackwellRotatedFp8Attention(_BlackwellRotatedAttention):
     """E4M3 queries and keys, 96-key tiles, FP32 scores from the CuTe MMA."""
 
-    key_tile = FP8_KEY_TILE
+    q_max = E4M3_MAX
+    k_max = E4M3_MAX
+    # A 16-channel rotation: q.k = (Hq).(Hk) / 16.
+    rotation = 16
+    fp16_scores = False
+
+    key_gain = 28.0
+    q_norm = 4.0
+    absolute_mode_octaves = 262144.0
+
     cluster_ctas = 2
     fallback_cluster_ctas = None
     tail_limits = TailLimits(cluster_ctas=2, min_keys=4, max_splits=32, helpers=True)
-    fp16_scores = False
-    q_max = E4M3_MAX
-    k_max = E4M3_MAX
-    key_gain = 28.0
-    # A 16-channel rotation: q.k = (Hq).(Hk) / 16.
-    rotation = 16
-    q_norm = 4.0
-    key_norm = rotation / q_norm
-    absolute_mode_octaves = 262144.0
     poll_kv_slots = True
     output_poll_ns = 64
     follower_wait_ns = None
@@ -1817,21 +1823,21 @@ class BlackwellRotatedFp6Attention(_BlackwellRotatedAttention):
     """E2M3 queries and keys, 160-key tiles, FP16 scores from an MMA issued in PTX. Clusters of
     four CTAs share the K/V tiles, and the launch may fall back to pairs."""
 
-    key_tile = FP6_KEY_TILE
-    cluster_ctas = 4
-    fallback_cluster_ctas = 2
-    tail_limits = TailLimits(cluster_ctas=4, min_keys=4, max_splits=32, helpers=False)
-    fp16_scores = True
     q_format = FP6_Q_FORMAT
     k_format = FP6_K_FORMAT
     q_max = FP6_MAX[FP6_Q_FORMAT]
     k_max = FP6_MAX[FP6_K_FORMAT]
-    key_gain = FP6_MAX[FP6_K_FORMAT]
     # A 128-channel rotation: q.k = (Hq).(Hk) / 128.
     rotation = TILE
+    fp16_scores = True
+
+    key_gain = FP6_MAX[FP6_K_FORMAT]
     q_norm = 8.0
-    key_norm = rotation / q_norm
     absolute_mode_octaves = 8192.0
+
+    cluster_ctas = 4
+    fallback_cluster_ctas = 2
+    tail_limits = TailLimits(cluster_ctas=4, min_keys=4, max_splits=32, helpers=False)
     poll_kv_slots = False
     output_poll_ns = None
     follower_wait_ns = 10000000
