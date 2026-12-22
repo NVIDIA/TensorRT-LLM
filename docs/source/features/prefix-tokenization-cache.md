@@ -112,6 +112,7 @@ The same switch enables reuse for these compatible media processors.
 - Gemma 4 with the Hugging Face processor for image or audio prompts
 - Nemotron Nano VL and Nano Omni with the fast tokenizer
 - MiniMax-M3 with its checkpoint processor
+- Step 3.7 with its checkpoint processor and single-BOS tokenizer template
 
 The installed Transformers version must support the checkpoint processor.
 For example, Transformers 5.17.0 includes the EXAONE 4.5 processor.

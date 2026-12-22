@@ -23,7 +23,7 @@ single bf16 Linear from ``4 * width`` to ``text_config.hidden_size``.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +34,7 @@ from transformers.activations import ACT2FN
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range, prefer_pinned
@@ -70,6 +71,9 @@ from .modeling_step3p7 import (
     _normalize_torch_dtype,
 )
 from .modeling_utils import register_auto_model, register_vision_encoder
+
+if TYPE_CHECKING:
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
 
 # ---------------------------------------------------------------------------
 # Vision tower
@@ -989,6 +993,79 @@ class Step3p7VisionTower(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+class _Step3p7MediaTokenizer(MediaTokenizer):
+    _markers = (
+        "<|im_start|>",
+        "<|im_end|>",
+        "<im_start>",
+        "<im_patch>",
+        "<im_end>",
+        "<patch_start>",
+        "<patch_end>",
+        "<patch_newline>",
+    )
+    _added_token_pattern = r"<[^<>]+>"
+    _bos_id = 0
+
+    @staticmethod
+    def _supports(processor: ProcessorMixin) -> bool:
+        from transformers import PreTrainedTokenizerFast
+
+        cls = type(processor)
+        return (
+            cls.__name__ == "Step3VLProcessor"
+            and cls.__module__.endswith(".processing_step3")
+            and type(getattr(processor, "tokenizer", None)) is PreTrainedTokenizerFast
+        )
+
+    @classmethod
+    def _supports_normalized(cls, content: str) -> bool:
+        # The empty normalizer leaves other bracketed tokens intact between raw markers.
+        return content not in cls._markers
+
+    @staticmethod
+    def _supports_backend(tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers import normalizers, pre_tokenizers
+
+        backend = tokenizer.backend_tokenizer
+        pre = backend.pre_tokenizer
+        parts = tuple(pre) if isinstance(pre, pre_tokenizers.Sequence) else ()
+        return (
+            isinstance(backend.normalizer, normalizers.Sequence)
+            and backend.normalizer.__getstate__() == normalizers.Sequence([]).__getstate__()
+            and len(parts) == 4
+            and all(isinstance(part, pre_tokenizers.Split) for part in parts[:-1])
+            and isinstance(parts[-1], pre_tokenizers.ByteLevel)
+            and not parts[-1].add_prefix_space
+        )
+
+    @classmethod
+    def _supports_output(cls, tokenizer: PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import TemplateProcessing
+
+        bos = "<｜begin▁of▁sentence｜>"
+        expected = TemplateProcessing(
+            single=f"{bos} $A",
+            pair=f"{bos} $A {bos}:1 $B:1",
+            special_tokens=[(bos, cls._bos_id)],
+        )
+        post = tokenizer.backend_tokenizer.post_processor
+        return (
+            isinstance(post, TemplateProcessing) and post.__getstate__() == expected.__getstate__()
+        )
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> BatchEncoding | None:
+        if kwargs or len(prompt) < self._min_chars:
+            return None
+        from transformers import BatchEncoding
+
+        # Apply the template once, even when the chat text already starts with BOS.
+        data = self._encode(prompt)
+        data["input_ids"][0].insert(0, self._bos_id)
+        data["attention_mask"][0].insert(0, 1)
+        return BatchEncoding(data)
+
+
 class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
     """Input processor wrapping the HF ``Step3VLProcessor`` (remote code).
 
@@ -1001,12 +1078,16 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
     embeds those normally.
     """
 
+    supports_tokenization_cache = True
+    media_tokenizer = _Step3p7MediaTokenizer
+
     def __init__(
         self,
         model_path: str,
         config: PretrainedConfig,
         tokenizer: Optional[PreTrainedTokenizerBase],
         trust_remote_code: bool = True,
+        enable_tokenization_cache: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -1088,6 +1169,8 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
                 break
             special_token_ids.append(int(tok_id))
         self._mm_special_token_ids = special_token_ids
+        if enable_tokenization_cache:
+            self._init_media_tokenization_cache(self._processor)
 
     # ------- BaseMultimodalInputProcessor required properties -------------
 

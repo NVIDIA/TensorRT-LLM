@@ -82,6 +82,11 @@ class MediaTokenizer(ABC):
         """Return the cached encoding or None to use the original tokenizer call."""
 
     @staticmethod
+    def _supports_normalized(content: str) -> bool:
+        """Accept a normalized added token only if it preserves all segment boundaries."""
+        return False
+
+    @staticmethod
     def _supports_backend(tokenizer: PreTrainedTokenizerFast) -> bool:
         from tokenizers import pre_tokenizers
         from tokenizers.normalizers import NFC
@@ -133,7 +138,7 @@ class MediaTokenizer(ABC):
         # Only accept added tokens that preserve the adapter's segment boundaries.
         added = tokenizer.added_tokens_decoder.values()
         if any(
-            t.normalized
+            (t.normalized and not cls._supports_normalized(t.content))
             or t.single_word
             or t.lstrip
             or t.rstrip

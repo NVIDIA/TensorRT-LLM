@@ -699,6 +699,112 @@ class TestStep3p7VisionTower(unittest.TestCase):
 
 
 @pytest.mark.cpu_only
+def test_step3p7_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import patch
+
+    from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers, processors
+    from transformers import BatchEncoding, PreTrainedTokenizerFast, ProcessorMixin
+
+    from tensorrt_llm._torch.models.modeling_step3p7vl import Step3p7VLInputProcessor
+
+    class Step3VLProcessor(ProcessorMixin):
+        __module__ = "test.processing_step3"
+
+        def __init__(
+            self, tokenizer: PreTrainedTokenizerFast, chat_template: str | None = None
+        ) -> None:
+            self.tokenizer = tokenizer
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    class CustomProcessor(Step3VLProcessor):
+        __module__ = Step3VLProcessor.__module__
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    adapter = Step3p7VLInputProcessor.media_tokenizer
+    assert adapter is not None and Step3p7VLInputProcessor.supports_tokenization_cache
+    bos = "<｜begin▁of▁sentence｜>"
+    markers = (
+        "<|im_start|>",
+        "<|im_end|>",
+        "<im_start>",
+        "<im_patch>",
+        "<im_end>",
+        "<patch_start>",
+        "<patch_end>",
+        "<patch_newline>",
+    )
+    alphabet = [bos, *sorted(pre_tokenizers.ByteLevel.alphabet())]
+    backend = Tokenizer(models.BPE(dict(zip(alphabet, range(len(alphabet)))), []))
+    backend.normalizer = normalizers.Sequence([])
+    splits = [pre_tokenizers.Split(char, "isolated") for char in "1字 "]
+    byte = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.pre_tokenizer = pre_tokenizers.Sequence([*splits, byte])
+    backend.post_processor = processors.TemplateProcessing(
+        single=f"{bos} $A", pair=f"{bos} $A {bos}:1 $B:1", special_tokens=[(bos, 0)]
+    )
+    backend.add_tokens([AddedToken("<|EOT|>", normalized=True)])
+    backend.add_special_tokens(list(markers))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos)
+    with patch(
+        "tensorrt_llm._torch.models.modeling_step3p7vl.get_class_from_dynamic_module",
+        return_value=Step3VLProcessor,
+    ):
+        plain = Step3p7VLInputProcessor(
+            "unused", PretrainedConfig(), tokenizer, enable_tokenization_cache=False
+        )
+        assert getattr(plain.processor, "tokenizer") is tokenizer
+        proc = Step3p7VLInputProcessor(
+            "unused", PretrainedConfig(), tokenizer, enable_tokenization_cache=True
+        )
+    cached = getattr(proc.processor, "tokenizer")
+    assert isinstance(cached, adapter)
+    prompt = [bos + "<|im_start|>user\n<|EOT|>" + "".join(markers) * 2 + "字"]
+    for _ in range(2):
+        actual = cached(prompt)
+        assert isinstance(actual, BatchEncoding) and actual == tokenizer(prompt)
+        assert actual["input_ids"][0][:2] == [0, 0]
+    assert (cached._cache.requests, cached._cache.hits) == (2, 1)
+    assert set(markers) <= cached._cache._segments.keys()
+    with patch.object(cached, "_tokenizer") as original:
+        assert cached(["short"]) is original.return_value
+        assert cached(prompt, add_special_tokens=False) is original.return_value
+        original.assert_called_with(prompt, add_special_tokens=False)
+
+    def reject(tok: PreTrainedTokenizerFast) -> None:
+        hf = Step3VLProcessor(tok)
+        adapter.install(hf)
+        assert hf.tokenizer is tok
+
+    reject(CustomTokenizer(tokenizer_object=backend, bos_token=bos))
+    with patch.object(Step3VLProcessor, "__module__", "test.custom"):
+        reject(tokenizer)
+    custom = CustomProcessor(tokenizer)
+    adapter.install(custom)
+    assert custom.tokenizer is tokenizer
+    for pre in (
+        [*splits[1:], byte],
+        [pre_tokenizers.Whitespace(), *splits[1:], byte],
+        [*splits, pre_tokenizers.Whitespace()],
+        [*splits, pre_tokenizers.ByteLevel(add_prefix_space=True)],
+    ):
+        changed = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos)
+        changed.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(pre)
+        reject(changed)
+    changed = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos)
+    changed.backend_tokenizer.normalizer = normalizers.Sequence([normalizers.Lowercase()])
+    reject(changed)
+    changed = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos)
+    changed.backend_tokenizer.post_processor = processors.TemplateProcessing(single="$A $A")
+    reject(changed)
+    for token in (AddedToken("<im_patch>", normalized=True), AddedToken("extra")):
+        changed = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos)
+        changed.add_tokens([token])
+        reject(changed)
+
+
+@pytest.mark.cpu_only
 def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.models import modeling_step3p7vl
 
