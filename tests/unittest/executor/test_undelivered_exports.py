@@ -193,76 +193,45 @@ def _relay_oversize_drop(response):
     )(response)
 
 
-def _make_pushed_relay_drop(*, relay_dead: bool = False, lane_faulted: bool = True):
-    def _drop(response):
-        from tensorrt_llm.executor.shm_postproc_relay import ShmPostprocRelay, ShmProxyQueue
+def _make_pushed_relay_stub(
+    *,
+    push_results: collections.deque[bool] | None = None,
+    fault_mask: list[int],
+    dead_code: list[int | None],
+    ack_seq: list[int] | None = None,
+):
+    from tensorrt_llm.executor.shm_postproc_relay import ShmPostprocRelay, ShmProxyQueue
 
-        fault_mask = [0]
-        dead_code = [None]
-        relay = object.__new__(ShmPostprocRelay)
-        relay._num_workers = 1
-        relay._cap_bytes = 1024 * 1024
-        relay._push_timeout_ms = 5000
-        relay._proxy_addrs = None
-        relay._faulted = set()
-        relay._logged_faulted = set()
-        relay._reported_cids = set()
-        relay._exhausted_cids = set()
-        relay._pending_err_buckets = {}
-        relay._lane_seqs = [0]
-        relay._in_flight = [collections.deque()]
-        relay._in_flight_exports = [collections.deque()]
-        relay._recent_terminals = [collections.deque(maxlen=256)]
-        relay._release_response = None
-        relay._error_cls = ErrorResponse
-        relay._res = SimpleNamespace(
-            closed=False,
-            proc=SimpleNamespace(poll=lambda: dead_code[0]),
-            writer=SimpleNamespace(
-                push_frame=lambda *_: True,
-                faulted_mask=lambda: fault_mask[0],
-                lane_ack_seq=lambda _: 0,
+    relay = object.__new__(ShmPostprocRelay)
+    relay._num_workers = 1
+    relay._cap_bytes = 1024 * 1024
+    relay._push_timeout_ms = 5000
+    relay._proxy_addrs = None
+    relay._faulted = set()
+    relay._logged_faulted = set()
+    relay._reported_cids = set()
+    relay._exhausted_cids = set()
+    relay._pending_err_buckets = {}
+    relay._lane_seqs = [0]
+    relay._in_flight = [collections.deque()]
+    relay._recent_terminals = [collections.deque(maxlen=256)]
+    relay._error_cls = ErrorResponse
+    relay._res = SimpleNamespace(
+        closed=False,
+        proc=SimpleNamespace(poll=lambda: dead_code[0]),
+        writer=SimpleNamespace(
+            push_frame=(
+                (lambda *_: push_results.popleft())
+                if push_results is not None
+                else (lambda *_: True)
             ),
-        )
-        q = ShmProxyQueue(relay, 0, ("ipc:///tmp/unused", None))
-        relay._queues = [q]
-        res_stub = SimpleNamespace(
-            _params_transmitted=True,
-            _streaming=False,
-            _logprob_params=None,
-            sampling_params=SimpleNamespace(return_perf_metrics=False),
-            clear_logprob_params=lambda: None,
-        )
-        sent = []
-        errors = Queue()
-        worker = SimpleNamespace(
-            enable_postprocess_parallel=True,
-            postproc_config=SimpleNamespace(num_postprocess_workers=1),
-            postproc_queues=[q],
-            frontend_result_queues=None,
-            result_queue=SimpleNamespace(put=sent.extend),
-            _refused_client_ids=set(),
-            _results={CLIENT_ID: res_stub},
-            _client_id_to_request_id={CLIENT_ID: CLIENT_ID},
-            _error_queue=errors,
-            _fatal_error=None,
-            _has_background_error=lambda: False,
-            abort_request=lambda _: None,
-            _pop_result=lambda cid: None,
-        )
-        worker._set_fatal_error = lambda err: setattr(worker, "_fatal_error", err)
-        helper = AwaitResponseHelper(worker)
-        helper.handle_for_ipc_batched([response])
-        assert len(relay._in_flight_exports[0]) == 1
-        if lane_faulted:
-            fault_mask[0] = 1
-        if relay_dead:
-            dead_code[0] = -9
-        helper.handle_for_ipc_batched([])
-        assert not relay._in_flight_exports[0]
-        assert any(isinstance(r, ErrorResponse) and r.client_id == CLIENT_ID for r in sent)
-
-    return _drop
+            faulted_mask=lambda: fault_mask[0],
+            lane_ack_seq=lambda _: ack_seq[0] if ack_seq is not None else 0,
+        ),
+    )
+    q = ShmProxyQueue(relay, 0, ("ipc:///tmp/unused", None))
+    relay._queues = [q]
+    return relay, q
 
 
 @pytest.mark.parametrize(
@@ -276,8 +245,6 @@ def _make_pushed_relay_drop(*, relay_dead: bool = False, lane_faulted: bool = Tr
         _relay_lane_fault_drop,
         _relay_dead_drop,
         _relay_oversize_drop,
-        _make_pushed_relay_drop(relay_dead=False, lane_faulted=True),
-        _make_pushed_relay_drop(relay_dead=True, lane_faulted=True),
     ],
     ids=[
         "refused_at_worker",
@@ -288,8 +255,6 @@ def _make_pushed_relay_drop(*, relay_dead: bool = False, lane_faulted: bool = Tr
         "relay_faulted_lane",
         "relay_dead",
         "relay_oversize_singleton",
-        "relay_pushed_unacked_lane_fault",
-        "relay_pushed_unacked_child_dead_lane_faulted",
     ],
 )
 def test_a_dropped_response_releases_its_exports(drop):
@@ -303,96 +268,11 @@ def test_a_dropped_response_releases_its_exports(drop):
     assert not any(path.exists() for path in files)
 
 
-def test_pushed_relay_exports_not_released_when_unmasked_or_closed() -> None:
-    """Unmasked/closed relay drains must not release pushed exports a child may still deliver."""
+def test_pushed_relay_exports_are_never_released_by_rank0() -> None:
+    """Rank 0 releases only unpushed inputs; pushed frames stay live across faults and closes."""
     from tensorrt_llm._torch.pyexecutor.llm_request import release_undelivered_response
-    from tensorrt_llm.executor.shm_postproc_relay import ShmPostprocRelay, ShmProxyQueue
 
-    # 1. Dead child with lane outside native faulted_mask: do not release pushed exports.
-    rsp_dead, files_dead = _exporting_response()
-    try:
-        _make_pushed_relay_drop(relay_dead=True, lane_faulted=False)(rsp_dead)
-        gc.collect()
-        assert all(path.exists() for path in files_dead)
-    finally:
-        release_undelivered_response(rsp_dead)
-    assert not any(path.exists() for path in files_dead)
-
-    # 2. Drain after close(): ack cannot be read, so even a masked lane must not release.
-    rsp_closed, files_closed = _exporting_response()
-    try:
-        closed_fault_mask = [0]
-        relay = object.__new__(ShmPostprocRelay)
-        relay._num_workers = 1
-        relay._cap_bytes = 1024 * 1024
-        relay._push_timeout_ms = 5000
-        relay._proxy_addrs = None
-        relay._faulted = set()
-        relay._logged_faulted = set()
-        relay._reported_cids = set()
-        relay._exhausted_cids = set()
-        relay._pending_err_buckets = {}
-        relay._lane_seqs = [0]
-        relay._in_flight = [collections.deque()]
-        relay._in_flight_exports = [collections.deque()]
-        relay._recent_terminals = [collections.deque(maxlen=256)]
-        relay._release_response = release_undelivered_response
-        relay._error_cls = ErrorResponse
-        relay._res = SimpleNamespace(
-            closed=False,
-            proc=SimpleNamespace(poll=lambda: None),
-            writer=SimpleNamespace(
-                push_frame=lambda *_: True,
-                faulted_mask=lambda: closed_fault_mask[0],
-                lane_ack_seq=lambda _: 0,
-            ),
-        )
-        relay._queues = [ShmProxyQueue(relay, 0, ("ipc:///tmp/unused", None))]
-        relay.send_generic(0, [SimpleNamespace(rsp=rsp_closed)])
-        assert len(relay._in_flight_exports[0]) == 1
-
-        closed_fault_mask[0] = 1
-        relay._res.closed = True
-        relay.drain_all_undelivered()
-        gc.collect()
-        assert not relay._in_flight_exports[0]
-        assert all(path.exists() for path in files_closed)
-    finally:
-        release_undelivered_response(rsp_closed)
-    assert not any(path.exists() for path in files_closed)
-
-    # 3. Push timeout with live child: pushed unmasked frame stays alive; timed-out batch releases.
-    rsp_pushed, files_pushed = _exporting_response(CLIENT_ID)
-    rsp_timeout, files_timeout = _exporting_response(CLIENT_ID + 1)
-    try:
-        push_results = collections.deque([True, False])
-        relay2 = object.__new__(ShmPostprocRelay)
-        relay2._num_workers = 1
-        relay2._cap_bytes = 1024 * 1024
-        relay2._push_timeout_ms = 5000
-        relay2._proxy_addrs = None
-        relay2._faulted = set()
-        relay2._logged_faulted = set()
-        relay2._reported_cids = set()
-        relay2._exhausted_cids = set()
-        relay2._pending_err_buckets = {}
-        relay2._lane_seqs = [0]
-        relay2._in_flight = [collections.deque()]
-        relay2._in_flight_exports = [collections.deque()]
-        relay2._recent_terminals = [collections.deque(maxlen=256)]
-        relay2._release_response = None
-        relay2._error_cls = ErrorResponse
-        relay2._res = SimpleNamespace(
-            closed=False,
-            proc=SimpleNamespace(poll=lambda: None),
-            writer=SimpleNamespace(
-                push_frame=lambda *_: push_results.popleft(),
-                faulted_mask=lambda: 0,
-                lane_ack_seq=lambda _: 0,
-            ),
-        )
-        q2 = ShmProxyQueue(relay2, 0, ("ipc:///tmp/unused", None))
-        relay2._queues = [q2]
+    def _make_worker(q, cids: list[int], sent: list[object]):
         res_stub = SimpleNamespace(
             _params_transmitted=True,
             _streaming=False,
@@ -400,16 +280,15 @@ def test_pushed_relay_exports_not_released_when_unmasked_or_closed() -> None:
             sampling_params=SimpleNamespace(return_perf_metrics=False),
             clear_logprob_params=lambda: None,
         )
-        sent: list[object] = []
         worker = SimpleNamespace(
             enable_postprocess_parallel=True,
             postproc_config=SimpleNamespace(num_postprocess_workers=1),
-            postproc_queues=[q2],
+            postproc_queues=[q],
             frontend_result_queues=None,
             result_queue=SimpleNamespace(put=sent.extend),
             _refused_client_ids=set(),
-            _results={CLIENT_ID: res_stub, CLIENT_ID + 1: res_stub},
-            _client_id_to_request_id={CLIENT_ID: CLIENT_ID, CLIENT_ID + 1: CLIENT_ID + 1},
+            _results={cid: res_stub for cid in cids},
+            _client_id_to_request_id={cid: cid for cid in cids},
             _error_queue=Queue(),
             _fatal_error=None,
             _has_background_error=lambda: False,
@@ -417,67 +296,64 @@ def test_pushed_relay_exports_not_released_when_unmasked_or_closed() -> None:
             _pop_result=lambda cid: None,
         )
         worker._set_fatal_error = lambda err: setattr(worker, "_fatal_error", err)
-        helper = AwaitResponseHelper(worker)
-        helper.handle_for_ipc_batched([rsp_pushed])
-        assert len(relay2._in_flight_exports[0]) == 1
+        return worker
 
-        helper.handle_for_ipc_batched([rsp_timeout])
+    # 1. Lane fault and child death after push keep pushed exports alive on rank 0.
+    for relay_dead, lane_faulted in ((False, True), (True, True), (True, False)):
+        rsp, files = _exporting_response()
+        try:
+            fault_mask = [0]
+            dead_code: list[int | None] = [None]
+            _, q = _make_pushed_relay_stub(fault_mask=fault_mask, dead_code=dead_code)
+            sent: list[object] = []
+            helper = AwaitResponseHelper(_make_worker(q, [CLIENT_ID], sent))
+            helper.handle_for_ipc_batched([rsp])
+            if lane_faulted:
+                fault_mask[0] = 1
+            if relay_dead:
+                dead_code[0] = -9
+            helper.handle_for_ipc_batched([])
+            gc.collect()
+            assert any(isinstance(r, ErrorResponse) and r.client_id == CLIENT_ID for r in sent)
+            assert all(path.exists() for path in files)
+        finally:
+            release_undelivered_response(rsp)
+        assert not any(path.exists() for path in files)
+
+    # 2. Drain racing with relay close keeps pushed exports alive.
+    rsp_closed, files_closed = _exporting_response()
+    try:
+        fault_mask = [0]
+        relay, _ = _make_pushed_relay_stub(fault_mask=fault_mask, dead_code=[None])
+        relay.send_generic(0, [SimpleNamespace(rsp=rsp_closed)])
+        fault_mask[0] = 1
+        relay._res.closed = True
+        relay.drain_all_undelivered()
         gc.collect()
-        assert worker._fatal_error is not None
-        assert not relay2._in_flight_exports[0]
+        assert all(path.exists() for path in files_closed)
+    finally:
+        release_undelivered_response(rsp_closed)
+    assert not any(path.exists() for path in files_closed)
+
+    # 3. Push timeout with live child: pushed frame stays alive; timed-out batch releases.
+    rsp_pushed, files_pushed = _exporting_response(CLIENT_ID)
+    rsp_timeout, files_timeout = _exporting_response(CLIENT_ID + 1)
+    try:
+        _, q2 = _make_pushed_relay_stub(
+            push_results=collections.deque([True, False]),
+            fault_mask=[0],
+            dead_code=[None],
+        )
+        sent2: list[object] = []
+        worker2 = _make_worker(q2, [CLIENT_ID, CLIENT_ID + 1], sent2)
+        helper2 = AwaitResponseHelper(worker2)
+        helper2.handle_for_ipc_batched([rsp_pushed])
+        helper2.handle_for_ipc_batched([rsp_timeout])
+        gc.collect()
+        assert worker2._fatal_error is not None
         assert all(path.exists() for path in files_pushed)
         assert not any(path.exists() for path in files_timeout)
     finally:
         release_undelivered_response(rsp_pushed)
         release_undelivered_response(rsp_timeout)
     assert not any(path.exists() for path in files_pushed)
-
-
-def test_acked_relay_response_keeps_exports_until_postproc_consumes() -> None:
-    """Once the relay child acks a lane frame over ZMQ, lane fault must not double-release it."""
-    from tensorrt_llm._torch.pyexecutor.llm_request import release_undelivered_response
-    from tensorrt_llm.executor.shm_postproc_relay import ShmPostprocRelay, ShmProxyQueue
-
-    response, files = _exporting_response()
-    try:
-        ack_seq = [0]
-        fault_mask = [0]
-        relay = object.__new__(ShmPostprocRelay)
-        relay._num_workers = 1
-        relay._cap_bytes = 1024 * 1024
-        relay._push_timeout_ms = 5000
-        relay._proxy_addrs = None
-        relay._faulted = set()
-        relay._logged_faulted = set()
-        relay._reported_cids = set()
-        relay._exhausted_cids = set()
-        relay._pending_err_buckets = {}
-        relay._lane_seqs = [0]
-        relay._in_flight = [collections.deque()]
-        relay._in_flight_exports = [collections.deque()]
-        relay._recent_terminals = [collections.deque(maxlen=256)]
-        relay._release_response = release_undelivered_response
-        relay._error_cls = ErrorResponse
-        relay._res = SimpleNamespace(
-            closed=False,
-            proc=SimpleNamespace(poll=lambda: None),
-            writer=SimpleNamespace(
-                push_frame=lambda *_: True,
-                faulted_mask=lambda: fault_mask[0],
-                lane_ack_seq=lambda _: ack_seq[0],
-            ),
-        )
-        q = ShmProxyQueue(relay, 0, ("ipc:///tmp/unused", None))
-        relay._queues = [q]
-        relay.send_generic(0, [SimpleNamespace(rsp=response)])
-        assert len(relay._in_flight_exports[0]) == 1
-
-        ack_seq[0] = relay._lane_seqs[0]
-        fault_mask[0] = 1
-        relay.poll_new_faults()
-        gc.collect()
-        assert not relay._in_flight_exports[0]
-        assert all(path.exists() for path in files)
-    finally:
-        release_undelivered_response(response)
-    assert not any(path.exists() for path in files)

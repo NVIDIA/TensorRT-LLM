@@ -274,25 +274,6 @@ def _finalize_relay(
         res.err_queues.clear()
 
 
-def _has_exported_handles(rsp: Any) -> bool:
-    res = getattr(rsp, "result", None)
-    if res is None:
-        return False
-    src = getattr(res, "_py_result", None)
-    if src is None:
-        src = res
-    return bool(
-        getattr(src, "mm_embedding_handles", None)
-        or getattr(src, "mrope_position_ids_handle", None) is not None
-        or getattr(src, "mrope_position_deltas_handle", None) is not None
-    )
-
-
-def _extract_exporting_responses(batch: Sequence[Any]) -> tuple[Any, ...]:
-    out = [rsp for item in batch if _has_exported_handles(rsp := getattr(item, "rsp", item))]
-    return tuple(out)
-
-
 def _extract_batch_pairs(
     batch: Sequence[Any],
     *,
@@ -395,13 +376,9 @@ class ShmPostprocRelay:
         self._in_flight: list[collections.deque[tuple[int, list[tuple[int, int]]]]] = [
             collections.deque() for _ in range(num_workers)
         ]
-        self._in_flight_exports: list[collections.deque[tuple[int, tuple[Any, ...]]]] = [
-            collections.deque() for _ in range(num_workers)
-        ]
         self._recent_terminals: list[collections.deque[tuple[int, int]]] = [
             collections.deque(maxlen=_RECENT_TERMINALS_PER_LANE) for _ in range(num_workers)
         ]
-        self._release_response: Callable[[Any], None] | None = None
         self._error_cls: type[Any] | None = None
         with suppress(ImportError):
             from .utils import ErrorResponse
@@ -586,41 +563,16 @@ class ShmPostprocRelay:
         ack, q = int(self._res.writer.lane_ack_seq(wid)), self._in_flight[wid]
         while q and q[0][0] <= ack:
             q.popleft()
-        eqs = getattr(self, "_in_flight_exports", None)
-        if eqs is not None:
-            eq = eqs[wid]
-            while eq and eq[0][0] <= ack:
-                eq.popleft()
 
     def _drain_lane_undelivered(self, wid: int) -> list[tuple[int, int]]:
         self._faulted.add(wid)
-        # Read the native fault mask before lane_ack_seq: the child acks every sent
-        # frame before setting a lane's fault bit, so only lanes in the native mask
-        # on an open ring have a known-unconsumed unacked tail safe to release.
-        mask = 0 if self._res.closed else int(self._res.writer.faulted_mask())
         if not self._res.closed:
             self._trim_acked(wid)
-        release = bool((mask >> wid) & 1)
         out: list[tuple[int, int]] = []
         while self._in_flight[wid]:
             out.extend(self._in_flight[wid].popleft()[1])
         while self._recent_terminals[wid]:
             out.append(self._recent_terminals[wid].popleft())
-        eqs = getattr(self, "_in_flight_exports", None)
-        if eqs is not None and eqs[wid]:
-            release_fn = None
-            if release:
-                release_fn = getattr(self, "_release_response", None)
-                if release_fn is None:
-                    with suppress(ImportError):
-                        from .._torch.pyexecutor.llm_request import (
-                            release_undelivered_response as release_fn,
-                        )
-            while eqs[wid]:
-                _, rsps = eqs[wid].popleft()
-                if release_fn is not None:
-                    for rsp in rsps:
-                        release_fn(rsp)
         return out
 
     def drain_all_undelivered(self) -> list[tuple[int, int]]:
@@ -765,9 +717,6 @@ class ShmPostprocRelay:
         if term_pairs:
             self._in_flight[wid].append((seq, term_pairs))
             self._recent_terminals[wid].extend(term_pairs)
-        export_rsps = _extract_exporting_responses(batch)
-        if export_rsps and (eqs := getattr(self, "_in_flight_exports", None)) is not None:
-            eqs[wid].append((seq, export_rsps))
 
     def send_quit(self, wid: int, *, timeout_ms: int | None = None) -> None:
         """Push a quit sentinel for lane ``wid``, raising on lane fault or relay error."""
@@ -791,8 +740,6 @@ class ShmPostprocRelay:
         release_response: Callable[[Any], None] | None = None,
     ) -> None:
         """Dispatch per-lane postprocess batches and handle oversize, lane fault, and relay death."""
-        if release_response is not None:
-            self._release_response = release_response
         relay_dead = False
         for wid, batch in enumerate(postproc_batches):
             if not batch:
