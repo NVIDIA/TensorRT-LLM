@@ -1325,23 +1325,73 @@ def test_multisession_crash_retires_all_streams_before_on_fatal_error() -> None:
     assert not t_push.is_alive()
     assert a2.has_inflight_push() is False
     assert a2.has_live_entries() is False
+    assert dead_msgs == ["CUDA OOM"]
+    assert held_events[-1] == ("DEAD", "CUDA OOM")
     a2.notify_fatal_error("CUDA OOM")
     a2.notify_fatal_error("CUDA OOM")
     assert dead_msgs == ["CUDA OOM"]
-    assert held_events[-1] == ("DEAD", "CUDA OOM")
     assert any(it.is_error and it.error_cause == "engine_dead" for it in hs1.items)
     assert any(it.is_error and it.error_cause == "engine_dead" for it in hs2.items)
     a2.close()
+
+
+def test_fatal_error_promotes_generic_errors_without_runtime_thread() -> None:
+    """Adapter promotes generic errors to engine_dead once fatal error is recorded, keeping rejected."""
+    sink = _Sink()
+    with _open({"s": sink}) as (w, a):
+        c_ok_generic = a.submit_request("s", 1, _req())
+        w.deliver(
+            [LlmResponse(c_ok_generic, error_msg="transient failure", client_id=c_ok_generic)]
+        )
+        assert len(sink.items) == 1
+        assert sink.items[0].is_error and sink.items[0].error_cause == "generic"
+
+        c_dead_rsp = a.submit_request("s", 2, _req())
+        c_rejected = a.submit_request("s", 3, _req())
+        c_close = a.submit_request("s", 4, _req())
+        setattr(w.engine, "_fatal_error", RuntimeError("error budget exhausted"))
+
+        w.deliver([LlmResponse(c_dead_rsp, error_msg="step aborted", client_id=c_dead_rsp)])
+        assert len(sink.items) == 2
+        assert sink.items[1].is_error and sink.items[1].error_cause == "engine_dead"
+
+        assert w.result_queue is not None
+        w.result_queue.put(
+            [ErrorResponse(c_rejected, RequestRejectedError("prompt too long"), c_rejected)]
+        )
+        assert len(sink.items) == 3
+        assert sink.items[2].is_error and sink.items[2].error_cause == "rejected"
+
+        a.close()
+        assert len(sink.items) == 4
+        assert sink.items[3].handle == 4 and sink.items[3].is_error
+        assert sink.items[3].error_cause == "engine_dead"
+        assert c_close in w.aborted
+
+    # Submit that sets _fatal_error and raises RequestError must emit one engine_dead row.
+    def _fatal_request_error(_req_obj: GenerationRequest, worker_obj: _FakeWorker) -> None:
+        setattr(worker_obj.engine, "_fatal_error", RuntimeError("engine crashed on submit"))
+        raise RequestError("submit rejected after crash")
+
+    sink_sub = _Sink()
+    with _open({"s": sink_sub}, _fatal_request_error) as (_w_sub, a_sub):
+        a_sub.submit_request("s", 10, _req())
+        assert len(sink_sub.items) == 1
+        assert sink_sub.items[0].is_error and sink_sub.items[0].error_cause == "engine_dead"
 
 
 def test_direct_runtime_config_validation_and_stop_timeout_keeps_thread(
     native_mods: tuple[ModuleType, ModuleType],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DirectRuntimeConfig rejects drain_batch_size<=0; stop timeout retains live thread ref."""
+    """DirectRuntimeConfig rejects invalid values; stop timeout retains live thread ref."""
     for bad_batch in (0, -1):
         with pytest.raises(ValueError):
             dg.DirectRuntimeConfig(drain_batch_size=bad_batch)
+    for bad_cap in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            dg.DirectRuntimeConfig(fatal_drain_timeout_s=bad_cap)
+    assert dg.DirectRuntimeConfig(fatal_drain_timeout_s=0.0).fatal_drain_timeout_s == 0.0
 
     ring_mod, svc_mod = native_mods
     cfg = svc_mod.DirectServerConfig()

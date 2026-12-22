@@ -302,6 +302,8 @@ PushStatus SessionOutbox::tryPushRowLocked(RowInput const& input)
         .overflowTokens = std::move(ovToks),
         .rowExtra = std::move(extra),
         .accountedBytes = rowBytes,
+        .decodingIter = input.decodingIter,
+        .cachedTokens = input.cachedTokens,
         .sidecar = std::move(sidecar)};
     uint64_t expected = wRaw;
     if (!mWritePos.compare_exchange_strong(expected, wRaw + 1U, MO::acq_rel, MO::acquire))
@@ -512,6 +514,8 @@ struct StepRow
     std::vector<uint8_t> rowExtra;
     uint32_t replaceFrom = kNoReplaceFrom;
     int32_t stopIndex = kNoStopIndex;
+    uint32_t decodingIter = 0U;
+    uint32_t cachedTokens = 0U;
     std::optional<RowSidecar> sidecar;
 };
 
@@ -603,6 +607,8 @@ struct DirectRingBindingAccess
                 .replaceFrom = r.replaceFrom,
                 .stopIndex = r.stopIndex,
                 .rowExtra = r.rowExtra,
+                .decodingIter = r.decodingIter,
+                .cachedTokens = r.cachedTokens,
                 .sidecar = r.sidecar ? &(*r.sidecar) : nullptr});
         }
         nb::gil_scoped_release release;
@@ -680,9 +686,9 @@ void initDirectRingBindings(nb::module_& m)
                      std::vector<int32_t> lpTopkIds, std::vector<float> lpTopkLogprobs)
                  {
                      auto const* const raw = static_cast<uint8_t const*>(rowExtra.data());
-                     bool const hasSidecar = cumLogprob.has_value() || decodingIter != 0U || cachedTokens != 0U
-                         || avgDecodedTokensPerIter.has_value() || !lpSampled.empty() || !lpRank.empty()
-                         || !lpTopkOffsets.empty() || !lpTopkIds.empty() || !lpTopkLogprobs.empty();
+                     bool const hasSidecar = cumLogprob.has_value() || avgDecodedTokensPerIter.has_value()
+                         || !lpSampled.empty() || !lpRank.empty() || !lpTopkOffsets.empty() || !lpTopkIds.empty()
+                         || !lpTopkLogprobs.empty();
                      std::optional<RowSidecar> sidecar;
                      uint16_t effFlags = rowFlags;
                      if (hasSidecar)
@@ -693,8 +699,6 @@ void initDirectRingBindings(nb::module_& m)
                              sc.cumLogprob = *cumLogprob;
                              effFlags = static_cast<uint16_t>(effFlags | kRowFlagHasCumLogprob);
                          }
-                         sc.decodingIter = decodingIter;
-                         sc.cachedTokens = cachedTokens;
                          if (avgDecodedTokensPerIter.has_value())
                          {
                              sc.avgDecodedTokensPerIter = *avgDecodedTokensPerIter;
@@ -718,6 +722,8 @@ void initDirectRingBindings(nb::module_& m)
                          .rowExtra = std::vector<uint8_t>(raw, raw + rowExtra.size()),
                          .replaceFrom = replaceFrom,
                          .stopIndex = stopIndex,
+                         .decodingIter = decodingIter,
+                         .cachedTokens = cachedTokens,
                          .sidecar = std::move(sidecar)};
                  }),
             nb::arg("handle"), nb::arg("tokens") = std::vector<int32_t>{}, nb::arg("finish_reason") = 0U,
@@ -756,8 +762,8 @@ void initDirectRingBindings(nb::module_& m)
                 }
                 return std::nullopt;
             })
-        .def_prop_ro("decoding_iter", [](EgressRow const& r) { return r.sidecar ? r.sidecar->decodingIter : 0U; })
-        .def_prop_ro("cached_tokens", [](EgressRow const& r) { return r.sidecar ? r.sidecar->cachedTokens : 0U; });
+        .def_prop_ro("decoding_iter", [](EgressRow const& r) { return r.decodingIter; })
+        .def_prop_ro("cached_tokens", [](EgressRow const& r) { return r.cachedTokens; });
 
     nb::class_<SessionStats>(m, "SessionStats",
         "Approximate observation of SessionOutbox counters read from independent atomics (not linearizable across "

@@ -122,8 +122,6 @@ struct RowSidecar
 {
     double cumLogprob
         = std::numeric_limits<double>::quiet_NaN(); //!< Cumulative logprob (valid with kRowFlagHasCumLogprob).
-    uint32_t decodingIter = 0U;                     //!< Request decoding iteration count.
-    uint32_t cachedTokens = 0U;                     //!< Prompt tokens served from prefix cache.
     float avgDecodedTokensPerIter
         = std::numeric_limits<float>::quiet_NaN();  //!< Avg decoded tokens/iter (NaN = omitted).
     std::vector<float> lpSampled{};                 //!< Sampled token logprobs (len == numTokens when HAS_LOGPROBS).
@@ -145,6 +143,8 @@ struct RowInput
     uint32_t replaceFrom = kNoReplaceFrom; //!< Beam overwrite start position.
     int32_t stopIndex = kNoStopIndex;      //!< Matched stop sequence index.
     std::span<uint8_t const> rowExtra{};   //!< Optional serialized RowExtra bytes.
+    uint32_t decodingIter = 0U;            //!< Request decoding iteration count.
+    uint32_t cachedTokens = 0U;            //!< Prompt tokens served from prefix cache.
     RowSidecar const* sidecar = nullptr;   //!< Optional logprobs and scalar metadata sidecar.
 };
 
@@ -155,6 +155,8 @@ struct EgressRow
     std::vector<int32_t> overflowTokens{}; //!< All tokens when frame.numTokens > 8; empty otherwise.
     std::vector<uint8_t> rowExtra{};       //!< Optional serialized trtllm.engine.v1.RowExtra bytes.
     uint64_t accountedBytes = 0U;          //!< Byte charge held in pendingBytes until ackBytes().
+    uint32_t decodingIter = 0U;            //!< Request decoding iteration count.
+    uint32_t cachedTokens = 0U;            //!< Prompt tokens served from prefix cache.
     std::unique_ptr<RowSidecar> sidecar{}; //!< Optional out-of-line logprobs/metrics sidecar (null when absent).
 };
 

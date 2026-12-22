@@ -383,7 +383,7 @@ def test_multisequence_error_after_seq0_final_emits_on_open_seq(
     assert extra is not None
     assert extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
     assert extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-    assert extra.error.engine_fatal is True
+    assert extra.error.engine_fatal is False
 
 
 def test_step_seq_wraparound_across_uint32_boundary(
@@ -451,7 +451,7 @@ def test_sink_error_cause_wire_mapping(native_mods: tuple[ModuleType, ModuleType
             "CUDA OOM",
             pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
             pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
-            True,
+            False,
         ),
         (
             2,
@@ -560,3 +560,116 @@ def test_sink_prompt_info_effective_max_tokens_and_clamped(
     assert (p_admitted.max_tokens, p_admitted.max_tokens_clamped) == (8, True)
     p_none = _emit(4, req_max=9, wire_eff=None, admitted=None)
     assert (p_none.max_tokens, p_none.max_tokens_clamped) == (9, False)
+
+
+def _streaming_step_item(
+    stream_id: str,
+    handle: int,
+    token_id: int,
+    *,
+    cached_tokens: int = 0,
+    decoding_iter: int = 0,
+) -> DirectResponseItem:
+    t_res = tllm.Result()
+    t_res.is_final = False
+    t_res.is_sequence_final = False
+    t_res.output_token_ids = [[token_id]]
+    t_res.decoding_iter = decoding_iter
+    t_res.finish_reasons = [tllm.FinishReason.NOT_FINISHED]
+    llm_res = LlmResult(t_res, PyResult(prompt_len=2, max_new_tokens=8), is_final=False)
+    setattr(llm_res, "cached_tokens", cached_tokens)
+    return DirectResponseItem(
+        stream_id=stream_id,
+        handle=handle,
+        client_id=handle,
+        is_final=False,
+        token_ids=((token_id,),),
+        finish_reasons=(tllm.FinishReason.NOT_FINISHED,),
+        raw_response=LlmResponse(handle, result=llm_res, client_id=handle),
+    )
+
+
+def test_sink_streaming_intermediate_cached_tokens_decoding_iter_and_row_size(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Streaming rows carry cached_tokens and decoding_iter without allocating RowSidecar."""
+    rm, sm = native_mods
+    ob = rm.SessionOutbox(16, 1 << 16, 1 << 18)
+    coal = sm.FrameCoalescer(sm.CoalescerConfig())
+    sink = DirectSessionSink(
+        session_id=5, outbox=ob, ring_mod=rm, native_server=sm.DirectGrpcServer()
+    )
+
+    def _next_frame_and_bytes() -> tuple[wire_codec.FrameRow, int]:
+        msg = coal.build_next_message(ob)
+        assert msg.status == sm.CoalesceStatus.MESSAGE_READY and msg.is_frame
+        rows = wire_codec.decode_frame(
+            pb.session_pb2.ServerMessage.FromString(msg.wire_bytes).frame
+        )
+        assert len(rows) == 1
+        assert ob.ack_bytes(msg.accounted_bytes)
+        return rows[0], int(msg.accounted_bytes)
+
+    # 1. Non-final streaming rows with prefix-cache hit report cached_tokens=2 and 64B cost.
+    m_cache = map_request_proto(
+        pb.request_pb2.Request(
+            handle=1,
+            prompt_tokens=[10, 11],
+            streaming=True,
+            stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+        )
+    )
+    sink.register_request(m_cache.meta, m_cache.generation_request)
+    assert sink.try_push_batch(
+        [_streaming_step_item(sink.stream_id, 1, 50, cached_tokens=2, decoding_iter=3)]
+    )
+    row1, _bytes1 = _next_frame_and_bytes()
+    assert row1.cached_tokens == 2 and row1.decoding_iter == 0
+    assert sink.try_push_batch(
+        [_streaming_step_item(sink.stream_id, 1, 51, cached_tokens=2, decoding_iter=4)]
+    )
+    row2, bytes2 = _next_frame_and_bytes()
+    assert row2.cached_tokens == 2 and row2.decoding_iter == 0
+    assert bytes2 == rm.FRAME_ROW_SIZE
+
+    # 2. Request with output.metrics.decoding_stats carries decoding_iter on intermediate rows at 64B.
+    m_stats = map_request_proto(
+        pb.request_pb2.Request(
+            handle=2,
+            prompt_tokens=[10, 11],
+            streaming=True,
+            stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+            output=pb.request_pb2.OutputOptions(
+                metrics=pb.request_pb2.MetricsRequest(decoding_stats=True)
+            ),
+        )
+    )
+    sink.register_request(m_stats.meta, m_stats.generation_request)
+    assert sink.try_push_batch(
+        [_streaming_step_item(sink.stream_id, 2, 60, cached_tokens=0, decoding_iter=1)]
+    )
+    srow1, _sbytes1 = _next_frame_and_bytes()
+    assert srow1.decoding_iter == 1 and srow1.cached_tokens == 0
+    assert sink.try_push_batch(
+        [_streaming_step_item(sink.stream_id, 2, 61, cached_tokens=2, decoding_iter=3)]
+    )
+    srow2, sbytes2 = _next_frame_and_bytes()
+    assert srow2.decoding_iter == 3 and srow2.cached_tokens == 2
+    assert sbytes2 == rm.FRAME_ROW_SIZE
+
+    # 3. Plain streaming row with neither cached_tokens nor decoding_stats stays at 64 accounted bytes.
+    m_plain = map_request_proto(
+        pb.request_pb2.Request(
+            handle=3,
+            prompt_tokens=[10, 11],
+            streaming=True,
+            stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+        )
+    )
+    sink.register_request(m_plain.meta, m_plain.generation_request)
+    assert sink.try_push_batch([_streaming_step_item(sink.stream_id, 3, 70)])
+    _prow1, _pbytes1 = _next_frame_and_bytes()
+    assert sink.try_push_batch([_streaming_step_item(sink.stream_id, 3, 71)])
+    prow2, pbytes2 = _next_frame_and_bytes()
+    assert prow2.cached_tokens == 0 and prow2.decoding_iter == 0
+    assert pbytes2 == rm.FRAME_ROW_SIZE

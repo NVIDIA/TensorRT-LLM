@@ -37,7 +37,7 @@ _NATIVE_CONFIG_RENAMES: dict[str, str] = {
     "endpoint": "bind_address",
 }
 _PYTHON_ONLY_CONFIG_FIELDS: frozenset[str] = frozenset({"runtime_config"})
-_STOP_FLUSH_SLICE_MS = 400
+_STOP_FLUSH_SLICE_MS = 1000
 _STOP_POLL_STEP_S = 0.005
 
 
@@ -511,6 +511,11 @@ class DirectGrpcEngineServer:
     def stop(self, *, grace_ms: int = 2000, runtime_timeout_s: float = 10.0) -> None:
         """Idempotently drain in-flight requests and stop both Layer 1 and Layer 2.
 
+        Requests still running after the drain phase are cancelled with
+        ``CANCEL_REASON_SHUTDOWN``. Any request the engine has not cancelled
+        within the post-cancel wait window ends with ``ENGINE_DEAD`` once the
+        native transport closes session outboxes.
+
         Args:
             grace_ms: Total drain and shutdown grace budget in milliseconds.
             runtime_timeout_s: Maximum seconds to wait for the Python runtime
@@ -550,7 +555,7 @@ class DirectGrpcEngineServer:
                     self._native.cancel_all_sessions(int(pb.common_pb2.CANCEL_REASON_SHUTDOWN))
                     if flush_slice_ms > 0:
                         slice_start = time.monotonic()
-                        cancel_wait_ms = max(1, flush_slice_ms // 2)
+                        cancel_wait_ms = max(1, flush_slice_ms - min(200, flush_slice_ms // 2))
                         self._poll_inflight_zero(
                             slice_start + (cancel_wait_ms / 1000.0),
                             dead_state,

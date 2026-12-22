@@ -27,6 +27,7 @@ from .direct_adapter import (
     CancelOutcome,
     DirectResponseItem,
     DirectWorkerAdapter,
+    _engine_fatal_error,
     _worker_fatal_error,
 )
 from .request_mapper import RequestMappingMeta, map_request_bytes
@@ -84,6 +85,7 @@ class _NativeServerProto(Protocol):
     def get_session_outbox(self, session_id: int) -> _SessionOutboxProto | None: ...
     def notify_session_egress(self, session_id: int) -> None: ...
     def close_session_slow_consumer(self, session_id: int, reason: str = ...) -> None: ...
+    def enter_draining(self, message: str = ...) -> None: ...
     def enter_dead(self, message: str = ...) -> None: ...
     def update_kv_capacity_bytes(self, data: bytes) -> None: ...
     def update_load_info_bytes(self, data: bytes) -> None: ...
@@ -122,11 +124,17 @@ class DirectRuntimeConfig:
         metrics_refresh_interval_s: Interval in seconds between periodic
             KV-capacity and load-info refreshes pushed to ControlService.
             Must be finite and positive.
+        fatal_drain_timeout_s: Maximum seconds to wait after an engine fatal
+            error is observed for already-published engine responses to finish
+            draining before sweeping remaining live requests with
+            ``ENGINE_DEAD`` and transitioning the server to ``DEAD``. Must be
+            finite and non-negative.
     """
 
     drain_batch_size: int = 256
     poll_interval_s: float = 0.005
     metrics_refresh_interval_s: float = 0.5
+    fatal_drain_timeout_s: float = 1.0
 
     def __post_init__(self) -> None:
         if isinstance(self.drain_batch_size, bool) or self.drain_batch_size <= 0:
@@ -149,6 +157,15 @@ class DirectRuntimeConfig:
             raise ValueError(
                 "metrics_refresh_interval_s must be finite and positive, "
                 f"got {self.metrics_refresh_interval_s!r}"
+            )
+        if (
+            isinstance(self.fatal_drain_timeout_s, bool)
+            or not math.isfinite(self.fatal_drain_timeout_s)
+            or self.fatal_drain_timeout_s < 0
+        ):
+            raise ValueError(
+                "fatal_drain_timeout_s must be finite and non-negative, "
+                f"got {self.fatal_drain_timeout_s!r}"
             )
 
 
@@ -525,7 +542,6 @@ class DirectSessionSink:
                 if item.error_cause == "engine_dead":
                     extra_msg.error.code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
                     extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-                    extra_msg.error.engine_fatal = True
                 elif item.error_cause == "rejected":
                     extra_msg.error.code = (
                         pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
@@ -573,12 +589,12 @@ class DirectSessionSink:
             flags |= rm.ROW_FLAG_OMIT_FIRST_LOGPROB
         row_decoding_iter = (
             metrics.decoding_iter
-            if (is_seq_final and track.meta.want_decoding_stats and metrics.decoding_iter > 0)
+            if (track.meta.want_decoding_stats and metrics.decoding_iter > 0)
             else 0
         )
-        row_cached_tokens = (
-            metrics.cached_tokens if (is_seq_final and metrics.cached_tokens > 0) else 0
-        )
+        row_cached_tokens = metrics.cached_tokens if metrics.cached_tokens > 0 else 0
+        # avg_decoded_tokens_per_iter stays on final rows only (NaN denotes "not reported" per
+        # output.proto); intermediate chunks omit it to avoid per-step RowSidecar allocation.
         row_avg_decoded = (
             metrics.avg_decoded_tokens_per_iter
             if (is_seq_final and track.meta.want_decoding_stats)
@@ -783,6 +799,7 @@ class DirectRuntime:
         self._sinks: dict[int, DirectSessionSink] = {}
         self._deferred_cancels: dict[int, dict[int, tuple[int, int]]] = {}
         self._last_metrics_refresh_mono = 0.0
+        self._fatal_drain_deadline_mono: float | None = None
 
         self._stop_requested = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -933,9 +950,21 @@ class DirectRuntime:
             )
 
     def _check_fatal_error(self) -> None:
-        err = _worker_fatal_error(self._worker)
+        engine_err = _engine_fatal_error(self._worker)
+        err = engine_err if engine_err is not None else _worker_fatal_error(self._worker)
         if err is not None:
-            self._adapter.handle_fatal_error(str(err))
+            msg = str(err)
+            has_work = self._adapter.has_live_entries() or self._adapter.has_inflight_push()
+            if engine_err is not None and has_work:
+                now = time.monotonic()
+                if self._fatal_drain_deadline_mono is None:
+                    self._server.enter_draining(msg)
+                    self._fatal_drain_deadline_mono = now + float(
+                        self._config.fatal_drain_timeout_s
+                    )
+                if now < self._fatal_drain_deadline_mono:
+                    return
+            self._adapter.handle_fatal_error(msg)
             return
         pending = self._adapter.pending_fatal_message
         if (
@@ -1003,10 +1032,15 @@ class DirectRuntime:
                 if self._stop_requested.is_set():
                     break
                 self._maybe_publish_metrics(refresh_interval_s)
+                wait_s = max(0.001, float(self._config.poll_interval_s))
+                if self._fatal_drain_deadline_mono is not None:
+                    remaining_s = self._fatal_drain_deadline_mono - time.monotonic()
+                    if remaining_s > 0.0:
+                        wait_s = min(wait_s, max(0.001, remaining_s))
                 try:
                     await asyncio.wait_for(
                         wake_event.wait(),
-                        timeout=max(0.001, float(self._config.poll_interval_s)),
+                        timeout=wait_s,
                     )
                 except asyncio.TimeoutError:
                     pass

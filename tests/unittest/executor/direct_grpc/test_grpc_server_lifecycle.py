@@ -616,10 +616,11 @@ async def test_slow_consumer_close_ignored_during_graceful_finish_and_idle_cance
             seen_frame = False
             seen_dead_notice = False
             terminal_code: grpc.StatusCode | None = None
+            grpc_aio_eof = getattr(grpc.aio, "EOF", None)
             try:
                 while True:
                     msg = await asyncio.wait_for(stream.read(), timeout=5.0)
-                    if msg is grpc.aio.EOF:
+                    if msg is grpc_aio_eof:
                         break
                     kind = msg.WhichOneof("payload")
                     if kind == "frame" and msg.frame.n_rows > 0:

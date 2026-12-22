@@ -217,6 +217,10 @@ std::string serializeColumnarFrame(uint64_t frameSeq, uint64_t iterFirst, uint64
         {
             tokens.insert(tokens.end(), r.overflowTokens.begin(), r.overflowTokens.end());
         }
+        decodingIters[i] = r.decodingIter;
+        anyDecodingIter = anyDecodingIter || (r.decodingIter != 0U);
+        cachedTokens[i] = r.cachedTokens;
+        anyCachedTokens = anyCachedTokens || (r.cachedTokens != 0U);
         if (r.sidecar != nullptr)
         {
             RowSidecar const& sc = *r.sidecar;
@@ -225,10 +229,6 @@ std::string serializeColumnarFrame(uint64_t frameSeq, uint64_t iterFirst, uint64
                 cumLogprobs[i] = sc.cumLogprob;
                 anyCumLp = true;
             }
-            decodingIters[i] = sc.decodingIter;
-            anyDecodingIter = anyDecodingIter || (sc.decodingIter != 0U);
-            cachedTokens[i] = sc.cachedTokens;
-            anyCachedTokens = anyCachedTokens || (sc.cachedTokens != 0U);
             if (!std::isnan(sc.avgDecodedTokensPerIter))
             {
                 avgDecoded[i] = sc.avgDecodedTokensPerIter;

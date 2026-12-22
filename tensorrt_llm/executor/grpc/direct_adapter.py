@@ -168,19 +168,23 @@ def _base_worker_released_handles(worker: BaseWorker, exc: BaseException) -> boo
     return False
 
 
+def _engine_fatal_error(worker: object) -> object | None:
+    """Return the active engine-level fatal error, or ``None`` if none is recorded."""
+    engine = getattr(worker, "engine", None)
+    if engine is None:
+        return None
+    for attr in ("execution_error", "_event_loop_error", "_fatal_error"):
+        err = getattr(engine, attr, None)
+        if err is not None:
+            return err
+    return None
+
+
 def _worker_fatal_error(worker: object) -> object | None:
     """Return the active fatal engine/worker error, or ``None`` if healthy."""
-    engine = getattr(worker, "engine", None)
-    if engine is not None:
-        err = getattr(engine, "execution_error", None)
-        if err is not None:
-            return err
-        err = getattr(engine, "_event_loop_error", None)
-        if err is not None:
-            return err
-        err = getattr(engine, "_fatal_error", None)
-        if err is not None:
-            return err
+    err = _engine_fatal_error(worker)
+    if err is not None:
+        return err
     return getattr(worker, "_fatal_error", None)
 
 
@@ -467,7 +471,22 @@ class DirectWorkerAdapter:
         except Exception as exc:
             logger.warning(f"on_backpressure_disconnect failed for {stream.sid!r}: {exc}")
 
+    def _promote_fatal_errors(
+        self, items: Sequence[DirectResponseItem]
+    ) -> Sequence[DirectResponseItem]:
+        if _worker_fatal_error(self._worker) is None:
+            return items
+        if not any(it.is_error and it.error_cause == "generic" for it in items):
+            return items
+        return tuple(
+            it._replace(error_cause="engine_dead")
+            if (it.is_error and it.error_cause == "generic")
+            else it
+            for it in items
+        )
+
     def _push_close_items(self, stream: _Stream, items: Sequence[DirectResponseItem]) -> None:
+        items = self._promote_fatal_errors(items)
         reason: str | None = None
         try:
             if stream.sink.try_push_batch(items):
@@ -1013,6 +1032,7 @@ class DirectWorkerAdapter:
         items: Sequence[DirectResponseItem],
         retiring: Sequence[_Entry] = (),
     ) -> bool:
+        items = self._promote_fatal_errors(items)
         ok = False
         reason: str | None = None
         try:

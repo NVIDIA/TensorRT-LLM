@@ -28,10 +28,12 @@ from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.grpc import (
     DirectGrpcEngineServer,
     DirectGrpcServerConfig,
+    DirectRuntimeConfig,
     build_default_capabilities,
     make_direct_leader_runner,
 )
 from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.executor.utils import ErrorResponse
 from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase
@@ -146,6 +148,7 @@ class _FakeDirectWorker(BaseWorker):
         self,
         *,
         step_delay_s: float = 0.002,
+        abort_delay_s: float = 0.0,
         client_io_during_gpu_wait: bool = False,
         kv_capacity: dict[str, int] | None = None,
         hold_by_first_token: dict[int, threading.Event] | None = None,
@@ -172,6 +175,7 @@ class _FakeDirectWorker(BaseWorker):
         self._client_id_to_request_id: dict[int, int] = {}
         self._aborted: set[int] = set()
         self._step_delay_s = step_delay_s
+        self._abort_delay_s = abort_delay_s
         self._threads: list[threading.Thread] = []
         self.submitted_requests: list[GenerationRequest] = []
 
@@ -268,20 +272,23 @@ class _FakeDirectWorker(BaseWorker):
         if hold_ev is not None:
             while not hold_ev.wait(timeout=0.01):
                 with self._lock:
-                    if cid in self._aborted:
-                        self._emit(
-                            [
-                                self._make_llm_rsp(
-                                    cid,
-                                    [[]],
-                                    is_final=True,
-                                    is_sequence_final=True,
-                                    finish_reasons=[tllm.FinishReason.CANCELLED],
-                                    decoding_iter=0,
-                                )
-                            ]
-                        )
-                        return
+                    aborted = cid in self._aborted
+                if aborted:
+                    if self._abort_delay_s > 0.0:
+                        time.sleep(self._abort_delay_s)
+                    self._emit(
+                        [
+                            self._make_llm_rsp(
+                                cid,
+                                [[]],
+                                is_final=True,
+                                is_sequence_final=True,
+                                finish_reasons=[tllm.FinishReason.CANCELLED],
+                                decoding_iter=0,
+                            )
+                        ]
+                    )
+                    return
         sp = req.sampling_params
         max_toks = int(sp.max_tokens) if sp.max_tokens is not None else 3
         max_toks = max(1, min(max_toks, 12))
@@ -843,10 +850,11 @@ async def test_graceful_stop_drains_released_and_cancels_held_request(
             closing_notices: list[tuple[int, int, str]] = []
             seq_idx = 0
             terminal_err: grpc.aio.AioRpcError | None = None
+            grpc_aio_eof = getattr(grpc.aio, "EOF", None)
             try:
                 while True:
                     msg = await asyncio.wait_for(stream.read(), timeout=5.0)
-                    if msg is grpc.aio.EOF:
+                    if msg is grpc_aio_eof:
                         break
                     kind = msg.WhichOneof("payload")
                     if kind == "frame" and msg.frame.n_rows > 0:
@@ -881,6 +889,83 @@ async def test_graceful_stop_drains_released_and_cancels_held_request(
         srv.stop(grace_ms=500)
 
 
+@pytest.mark.asyncio
+async def test_graceful_shutdown_waits_for_slow_engine_abort(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Default stop(grace_ms=2000) gives slow engine aborts (400 ms) time to emit CANCELLED(SHUTDOWN)."""
+    ring_mod, svc_mod = native_mods
+    ev_held, ev_started = threading.Event(), threading.Event()
+    worker = _FakeDirectWorker(
+        step_delay_s=0.002,
+        abort_delay_s=0.4,
+        hold_by_first_token={84: ev_held},
+        started_by_first_token={84: ev_started},
+    )
+    srv = DirectGrpcEngineServer(
+        worker,
+        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        capabilities=build_default_capabilities(model_name="slow-abort-test", vocab_size=128),
+        ring_module=ring_mod,
+        service_module=svc_mod,
+    )
+    srv.start(mark_serving=True)
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            stream, _ = await _open_async_stream(
+                grpc_stubs.SessionServiceStub(ch), "slow-abort-stop"
+            )
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(
+                        requests=[_proto_req(1, [84, 1], streaming=True, max_tokens=4)]
+                    )
+                )
+            )
+            ack = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert ack.WhichOneof("payload") == "submit_ack" and not ack.submit_ack.rejected
+            assert await asyncio.to_thread(ev_started.wait, 5.0)
+
+            stop_task = asyncio.create_task(asyncio.to_thread(srv.stop, grace_ms=2000))
+            events: list[tuple[str, object]] = []
+            grpc_aio_eof = getattr(grpc.aio, "EOF", None)
+            terminal_err: grpc.aio.AioRpcError | None = None
+            try:
+                while True:
+                    msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                    if msg is grpc_aio_eof:
+                        break
+                    kind = msg.WhichOneof("payload")
+                    if kind == "frame" and msg.frame.n_rows > 0:
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                events.append(("done", row))
+                    elif kind == "notice":
+                        events.append(("notice", int(msg.notice.kind)))
+            except grpc.aio.AioRpcError as exc:
+                terminal_err = exc
+            await asyncio.wait_for(stop_task, timeout=10.0)
+
+            assert terminal_err is not None and terminal_err.code() == grpc.StatusCode.UNAVAILABLE
+            done_indices = [i for i, (tag, _v) in enumerate(events) if tag == "done"]
+            assert len(done_indices) == 1
+            done_idx = done_indices[0]
+            done_row = cast(wire_codec.FrameRow, events[done_idx][1])
+            assert done_row.handle == 1 and done_row.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+            extra = done_row.parsed_extra()
+            assert extra is not None
+            assert extra.final_info.cancel_reason == pb.common_pb2.CANCEL_REASON_SHUTDOWN
+            closing_notice_indices = [
+                i
+                for i, (tag, val) in enumerate(events)
+                if tag == "notice" and val == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING
+            ]
+            assert closing_notice_indices and closing_notice_indices[-1] > done_idx
+    finally:
+        ev_held.set()
+        srv.stop(grace_ms=500)
+
+
 @pytest.mark.parametrize("trigger", ["execution_error", "worker_fatal_error"])
 @pytest.mark.asyncio
 async def test_fatal_engine_error_with_live_request_fails_and_marks_dead(
@@ -897,7 +982,10 @@ async def test_fatal_engine_error_with_live_request_fails_and_marks_dead(
     )
     with DirectGrpcEngineServer(
         worker,
-        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        DirectGrpcServerConfig(
+            endpoint="127.0.0.1:0",
+            runtime_config=DirectRuntimeConfig(fatal_drain_timeout_s=0.05),
+        ),
         capabilities=build_default_capabilities(model_name="live-dead-test", vocab_size=128),
         ring_module=ring_mod,
         service_module=svc_mod,
@@ -929,6 +1017,7 @@ async def test_fatal_engine_error_with_live_request_fails_and_marks_dead(
                 assert extra is not None
                 assert extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
                 assert extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+                assert extra.error.engine_fatal is False
 
                 deadline = time.monotonic() + 5.0
                 while (
@@ -939,6 +1028,119 @@ async def test_fatal_engine_error_with_live_request_fails_and_marks_dead(
                 assert srv.native_server.health_state == svc_mod.ServerHealthState.DEAD
         finally:
             hold_ev.set()
+
+
+@pytest.mark.asyncio
+async def test_fatal_engine_error_drains_published_final_before_sweeping_dead(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Engine fatal error drains already-published finals and engine error rows before DEAD."""
+    ring_mod, svc_mod = native_mods
+    ev_h1, ev_h2 = threading.Event(), threading.Event()
+    st_h1, st_h2 = threading.Event(), threading.Event()
+    worker = _FakeDirectWorker(
+        step_delay_s=0.002,
+        hold_by_first_token={81: ev_h1, 82: ev_h2},
+        started_by_first_token={81: st_h1, 82: st_h2},
+    )
+    with DirectGrpcEngineServer(
+        worker,
+        DirectGrpcServerConfig(
+            endpoint="127.0.0.1:0",
+            runtime_config=DirectRuntimeConfig(poll_interval_s=0.005, fatal_drain_timeout_s=2.0),
+        ),
+        capabilities=build_default_capabilities(model_name="drain-dead-test", vocab_size=128),
+        ring_module=ring_mod,
+        service_module=svc_mod,
+    ) as srv:
+        try:
+            async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+                stream, _ = await _open_async_stream(
+                    grpc_stubs.SessionServiceStub(ch), "drain-before-dead"
+                )
+                await stream.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[
+                                _proto_req(1, [81, 1], streaming=True, max_tokens=4),
+                                _proto_req(2, [82, 1], streaming=True, max_tokens=4),
+                            ]
+                        )
+                    )
+                )
+                ack = await asyncio.wait_for(stream.read(), timeout=5.0)
+                assert ack.WhichOneof("payload") == "submit_ack" and not ack.submit_ack.rejected
+                assert await asyncio.to_thread(st_h1.wait, 5.0)
+                assert await asyncio.to_thread(st_h2.wait, 5.0)
+
+                cid_by_first = {
+                    int(r.prompt_token_ids[0]): int(r.id)
+                    for r in worker.submitted_requests
+                    if r.id is not None
+                }
+                cid1, cid2 = cid_by_first[81], cid_by_first[82]
+
+                setattr(worker.engine, "execution_error", RuntimeError("engine step crash"))
+                drain_wait_deadline = time.monotonic() + 2.0
+                while (
+                    srv.native_server.health_state != svc_mod.ServerHealthState.NOT_SERVING
+                    and time.monotonic() < drain_wait_deadline
+                ):
+                    await asyncio.sleep(0.005)
+                assert srv.native_server.health_state == svc_mod.ServerHealthState.NOT_SERVING
+                # Wait past several poll intervals to confirm live requests are not swept early.
+                await asyncio.sleep(0.03)
+                assert srv.native_server.health_state == svc_mod.ServerHealthState.NOT_SERVING
+
+                assert worker.result_queue is not None
+                worker.result_queue.put(
+                    [worker._make_llm_rsp(cid1, [[77]], is_final=True, is_sequence_final=True)]
+                )
+                worker.result_queue.put([ErrorResponse(cid2, "engine step crash", cid2)])
+
+                events: list[tuple[str, object]] = []
+                grpc_aio_eof = getattr(grpc.aio, "EOF", None)
+                try:
+                    while True:
+                        msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                        if msg is grpc_aio_eof:
+                            break
+                        kind = msg.WhichOneof("payload")
+                        if kind == "frame" and msg.frame.n_rows > 0:
+                            for row in wire_codec.decode_frame(msg.frame):
+                                if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                    events.append(("done", row))
+                        elif kind == "notice":
+                            events.append(("notice", int(msg.notice.kind)))
+                except grpc.aio.AioRpcError:
+                    pass
+
+                done_rows = {
+                    cast(wire_codec.FrameRow, val).handle: (idx, cast(wire_codec.FrameRow, val))
+                    for idx, (tag, val) in enumerate(events)
+                    if tag == "done"
+                }
+                assert set(done_rows) == {1, 2}
+                idx1, row1 = done_rows[1]
+                idx2, row2 = done_rows[2]
+                assert row1.finish == pb.common_pb2.FINISH_REASON_END_ID
+                assert list(row1.tokens) == [77]
+                assert row2.finish == pb.common_pb2.FINISH_REASON_ERROR
+                extra2 = row2.parsed_extra()
+                assert extra2 is not None
+                assert extra2.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+                assert extra2.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+                assert extra2.error.engine_fatal is False
+                dead_notices = [
+                    idx
+                    for idx, (tag, val) in enumerate(events)
+                    if tag == "notice" and val == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+                ]
+                assert dead_notices and dead_notices[-1] > idx1 and dead_notices[-1] > idx2
+                assert srv.native_server.health_state == svc_mod.ServerHealthState.DEAD
+        finally:
+            ev_h1.set()
+            ev_h2.set()
 
 
 def test_explicit_default_capabilities_inherits_worker_beam_width(
@@ -1000,15 +1202,19 @@ def test_metrics_refresh_not_starved_under_continuous_drain(
 
     monkeypatch.setattr(rt, "publish_metrics_once", _counting_publish)
     monkeypatch.setattr(rt, "drain_once", lambda: 1)
+    watchdog = threading.Timer(3.0, rt.request_stop)
+    watchdog.start()
     try:
-        asyncio.run(asyncio.wait_for(rt.run(), timeout=3.0))
+        asyncio.run(rt.run())
         assert publishes >= 4
     finally:
+        watchdog.cancel()
         native.stop(200)
 
 
 def test_chunked_try_push_batch_and_closed_outbox_semantics(
     native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Multi-chunk try_push_batch serializes against concurrent terminal pushes and respects CLOSED."""
     from tensorrt_llm.executor.grpc.direct_adapter import DirectResponseItem
@@ -1020,7 +1226,7 @@ def test_chunked_try_push_batch_and_closed_outbox_semantics(
     drain_lock = threading.Lock()
     drained_rows: list[tuple[int, int, int]] = []
     slow_closes: list[tuple[int, str]] = []
-    interleave_started = threading.Event()
+    interleave_acquiring = threading.Event()
     interleave_done = threading.Event()
     interleave_thread: list[threading.Thread] = []
 
@@ -1036,16 +1242,26 @@ def test_chunked_try_push_batch_and_closed_outbox_semantics(
                     interleave_thread.append(t)
                     t.start()
             if should_spawn:
-                interleave_started.wait(2.0)
-                time.sleep(0.01)
+                assert interleave_acquiring.wait(2.0)
 
         def close_session_slow_consumer(self, sid: int, reason: str) -> None:
             slow_closes.append((sid, reason))
 
     sink = DirectSessionSink(1, outbox, ring_mod, cast(_NativeServerProto, _FakeNative()))
+    orig_lock = sink._lock
+
+    class _SignalLock:
+        def __enter__(self) -> None:
+            if threading.current_thread() in interleave_thread:
+                interleave_acquiring.set()
+            orig_lock.acquire()
+
+        def __exit__(self, *args: object) -> None:
+            orig_lock.release()
+
+    monkeypatch.setattr(sink, "_lock", _SignalLock())
 
     def _interleave_error() -> None:
-        interleave_started.set()
         sink.push_direct_error(1, int(pb.common_pb2.ERROR_CODE_INTERNAL), "late error")
         interleave_done.set()
 
