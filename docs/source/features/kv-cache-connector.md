@@ -573,10 +573,14 @@ These methods run on all workers (GPU processes) and interact with the actual GP
 * **`shares_prefixes_across_ranks(self) -> bool`** (property)
   * **Description**: Optional, `False` by default; only an explicit `True` counts. Declares that every attention-DP rank can load the prompts that this server computes. The worker saves them to storage that every rank shares, except for requests that it skips. It saves a prompt when the forward pass computes it, not when a cache tier below GPU drops it. Every rank loads prefixes from that storage, and a prefix stays there after one rank loads it. Routing by uncached prefill requires it (see [Attention data parallelism](#attention-data-parallelism)). That routing charges a request only its growth over an earlier request of the same conversation. It therefore undercharges the follow-ups of requests that the worker skips, and requests that the pool does not serve. Must be the same on every rank. The runtime ignores the declaration of a `capacity_only` worker.
 
+* **`wants_private_loop_stream: bool`** (class attribute)
+  * **Description**: Optional, `False` by default; may be set per instance in `__init__`. Asks the executor to run its loop on a private CUDA stream instead of the legacy default stream. Declare it when the connector's transfer engine host-waits on its own thread's per-thread default stream, which the legacy default stream would order behind every forward (the Mooncake store sets it under EGM). Must be the same on every rank.
+
 Only an explicit `True` counts for these declarations, and a `capacity_only` worker's are ignored.
 Under tensor parallelism, startup rejects ranks that disagree on `capacity_only`,
-`requires_block_aligned_reuse`, `drops_reuse_match_backoff`, `requires_completion_reservation` or
-`reports_failed_loads`; attention-DP owners are not checked against each other. If both reuse
+`requires_block_aligned_reuse`, `drops_reuse_match_backoff`, `requires_completion_reservation`,
+`reports_failed_loads` or `wants_private_loop_stream`; attention-DP owners are not checked against
+each other. If both reuse
 declarations are true, `drops_reuse_match_backoff` takes precedence: whole local blocks need no
 additional alignment. The block-aligned declaration still disables partial reuse.
 
