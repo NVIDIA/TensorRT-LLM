@@ -738,6 +738,13 @@ def wait_for_donor(
         if time.monotonic() >= deadline:
             pytest.fail(f"MX donor did not become ready within {timeout_s}s\n{log_tail(log_path)}")
         time.sleep(0.5)
+    # A donor serves until its stop file appears. One that ended after it published, for example
+    # while the baseline ran, would otherwise show up only as a failed receiver.
+    returncode = process.poll()
+    if returncode is not None:
+        pytest.fail(
+            f"MX donor exited after publication with status {returncode}\n{log_tail(log_path)}"
+        )
 
 
 # Time that a donor gets to exit after its stop file appears.
@@ -928,6 +935,12 @@ def connect_peer_agent(required_gpus: int) -> PeerAgentInfo:
         gpu_ids=tuple(str(gpu_id) for gpu_id in agent["gpu_ids"]),
     )
     _PeerHeartbeat(spool).check()
+    # A pytest process that a time limit ended can leave a request behind. Its donor would hold
+    # the GPUs of the peer node, so the agent stops it or cancels it now.
+    for request_path in (spool / "requests").glob("*.json"):
+        if not (spool / "status" / f"{request_path.stem}.exit").exists():
+            print(f"MX E2E requests the end of the earlier request {request_path.stem}")
+            write_atomic(spool / "status" / f"{request_path.stem}.kill", "kill\n")
     if len(info.gpu_ids) < required_gpus:
         skip_or_fail(
             f"MX E2E requires {required_gpus} GPUs on the peer node {info.host}, but its "
@@ -1549,14 +1562,13 @@ def assert_cross_host_manifests(manifests: Mapping[ManifestKey, WeightManifest])
     Each manifest records the host that wrote it. A cross-node row transfers
     its weights between nodes only when the two MX roles ran on different hosts.
     """
-    hosts = {
-        role: {
-            str(manifest.context.get("hostname"))
-            for (_, manifest_role, _), manifest in manifests.items()
-            if manifest_role == role
-        }
-        for role in MX_ROLES
-    }
+    hosts: dict[str, set[str]] = {role: set() for role in MX_ROLES}
+    for (_, role, rank), manifest in manifests.items():
+        if role in hosts:
+            assert "hostname" in manifest.context, (
+                f"The {role} manifest of rank {rank} names no host"
+            )
+            hosts[role].add(str(manifest.context["hostname"]))
     for role, role_hosts in hosts.items():
         assert len(role_hosts) == 1, f"The {role} manifests name hosts {sorted(role_hosts)}"
     assert hosts["donor"] != hosts["receiver"], (

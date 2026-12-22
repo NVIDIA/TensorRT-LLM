@@ -7735,8 +7735,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         // In this Kubernetes map only, an optional 6th element `true` attaches the Redis +
         // ModelExpress server sidecars and the CI ModelExpress env to the pod
         // (`createKubernetesPodConfig(..., values[5])`). The Slurm maps read slot 6 as the
-        // node count and slot 7 as `runWithSbatch` instead. The Blackwell ModelExpress stage is in
-        // the Slurm map below, where the services run as job steps.
+        // node count and slot 7 as `runWithSbatch` instead. The B200 and the two-node GB300
+        // ModelExpress stages are in the Slurm maps below, where the services run as job steps.
         "DGX_H100-2_GPUs-PyTorch-ModelExpress-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
         "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 4, true],
         // The TP=4 rows: a TP=4 donor and a TP=4 receiver need eight GPUs, so they run on 8xH200.

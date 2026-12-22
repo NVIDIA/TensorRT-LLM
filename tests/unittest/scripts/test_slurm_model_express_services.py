@@ -25,6 +25,7 @@ import os
 import random
 import signal
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -184,8 +185,12 @@ def _is_running(pid: int) -> bool:
     return True
 
 
+# Runs a launch script, as the `launch` fixture describes.
+_Launch = Callable[..., subprocess.CompletedProcess]
+
+
 @pytest.fixture
-def launch(tmp_path: Path):
+def launch(tmp_path: Path) -> Iterator[_Launch]:
     """Run a launch script with the stubs first on PATH; extra keyword arguments set its environment."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -233,7 +238,9 @@ def launch(tmp_path: Path):
             pass
 
 
-def test_services_listen_on_the_job_port_block_until_the_job_exits(launch, tmp_path: Path) -> None:
+def test_services_listen_on_the_job_port_block_until_the_job_exits(
+    launch: _Launch, tmp_path: Path
+) -> None:
     result = launch()
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -257,7 +264,7 @@ def test_services_listen_on_the_job_port_block_until_the_job_exits(launch, tmp_p
 
 
 def test_a_service_that_ignores_sigterm_is_killed_when_the_job_exits(
-    launch, tmp_path: Path
+    launch: _Launch, tmp_path: Path
 ) -> None:
     result = launch(FAKE_SIGTERM_IGNORING_SERVICE="server", MX_STOP_TIMEOUT="1")
 
@@ -270,7 +277,7 @@ def test_a_service_that_ignores_sigterm_is_killed_when_the_job_exits(
 
 @pytest.mark.parametrize("failing_service", ["redis", "server"])
 def test_a_service_that_exits_at_startup_fails_the_job_before_the_test_step(
-    launch, tmp_path: Path, failing_service: str
+    launch: _Launch, tmp_path: Path, failing_service: str
 ) -> None:
     result = launch(FAKE_FAILING_SERVICE=failing_service)
 
@@ -283,7 +290,7 @@ def test_a_service_that_exits_at_startup_fails_the_job_before_the_test_step(
 
 @pytest.mark.parametrize("script", [_LAUNCH, _PLAIN_CALLER], ids=["launch-script", "plain-caller"])
 def test_failed_image_imports_fail_the_job_and_remove_the_credentials(
-    launch, tmp_path: Path, script: str
+    launch: _Launch, tmp_path: Path, script: str
 ) -> None:
     credentials = tmp_path / "mx-enroot-config"
     credentials.mkdir()
@@ -311,7 +318,7 @@ def test_failed_image_imports_fail_the_job_and_remove_the_credentials(
 
 @pytest.mark.parametrize("script", [_LAUNCH, _PLAIN_CALLER], ids=["launch-script", "plain-caller"])
 def test_an_imported_image_that_cannot_be_cached_fails_the_job(
-    launch, tmp_path: Path, script: str
+    launch: _Launch, tmp_path: Path, script: str
 ) -> None:
     credentials = tmp_path / "mx-enroot-config"
     credentials.mkdir()
@@ -372,7 +379,9 @@ def _two_node_environment(tmp_path: Path, **environment: str) -> dict[str, str]:
     }
 
 
-def test_single_node_services_listen_on_loopback_on_any_node(launch, tmp_path: Path) -> None:
+def test_single_node_services_listen_on_loopback_on_any_node(
+    launch: _Launch, tmp_path: Path
+) -> None:
     result = launch()
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -384,7 +393,7 @@ def test_single_node_services_listen_on_loopback_on_any_node(launch, tmp_path: P
 
 
 def test_two_node_services_run_on_the_batch_host_and_listen_on_its_address(
-    launch, tmp_path: Path
+    launch: _Launch, tmp_path: Path
 ) -> None:
     result = launch(_TWO_NODE_LAUNCH, **_two_node_environment(tmp_path))
 
@@ -405,7 +414,9 @@ def test_two_node_services_run_on_the_batch_host_and_listen_on_its_address(
     assert server_call[-2] == "0.0.0.0"
 
 
-def test_peer_step_runs_on_the_other_node_and_stops_with_the_job(launch, tmp_path: Path) -> None:
+def test_peer_step_runs_on_the_other_node_and_stops_with_the_job(
+    launch: _Launch, tmp_path: Path
+) -> None:
     spool = tmp_path / "workspace" / "mx_peer_spool"
 
     result = launch(_TWO_NODE_LAUNCH, **_two_node_environment(tmp_path))
@@ -422,7 +433,7 @@ def test_peer_step_runs_on_the_other_node_and_stops_with_the_job(launch, tmp_pat
 
 
 def test_service_steps_get_no_job_credentials_and_the_peer_step_keeps_bash_env(
-    launch, tmp_path: Path
+    launch: _Launch, tmp_path: Path
 ) -> None:
     """The server has no authentication and listens on every interface of the batch host."""
     hook = tmp_path / "bash_env.sh"
@@ -481,7 +492,7 @@ def test_service_steps_get_no_job_credentials_and_the_peer_step_keeps_bash_env(
     ],
 )
 def test_without_a_route_source_the_server_url_names_the_first_ipv4_address(
-    launch, tmp_path: Path, addresses: str, server_host: str | None
+    launch: _Launch, tmp_path: Path, addresses: str, server_host: str | None
 ) -> None:
     _write_executable(
         tmp_path / "bin" / "ip", '#!/bin/bash\necho "192.0.2.1 via 10.1.0.1 dev eth0 uid 1000"\n'
@@ -502,7 +513,7 @@ def test_without_a_route_source_the_server_url_names_the_first_ipv4_address(
 
 
 def test_a_server_bind_other_than_loopback_or_every_interface_fails_the_job(
-    launch, tmp_path: Path
+    launch: _Launch, tmp_path: Path
 ) -> None:
     result = launch(MX_SERVER_BIND="10.1.2.3")
 
@@ -511,7 +522,9 @@ def test_a_server_bind_other_than_loopback_or_every_interface_fails_the_job(
     assert not _started_services(tmp_path)
 
 
-def test_a_failed_peer_step_puts_the_end_of_its_log_in_the_job_log(launch, tmp_path: Path) -> None:
+def test_a_failed_peer_step_puts_the_end_of_its_log_in_the_job_log(
+    launch: _Launch, tmp_path: Path
+) -> None:
     result = launch(
         _TWO_NODE_LAUNCH,
         **_two_node_environment(tmp_path, FAKE_PEER_EXITS="1", FAKE_PEER_EXIT_CODE="3"),
@@ -522,7 +535,9 @@ def test_a_failed_peer_step_puts_the_end_of_its_log_in_the_job_log(launch, tmp_p
     assert "fake peer step: exiting with 3" in result.stdout
 
 
-def test_peer_step_that_ignores_the_shutdown_file_is_stopped(launch, tmp_path: Path) -> None:
+def test_peer_step_that_ignores_the_shutdown_file_is_stopped(
+    launch: _Launch, tmp_path: Path
+) -> None:
     spool = tmp_path / "workspace" / "mx_peer_spool"
 
     result = launch(
@@ -542,7 +557,7 @@ def test_peer_step_that_ignores_the_shutdown_file_is_stopped(launch, tmp_path: P
         assert not _is_running(pid), f"the {name} step outlived the job"
 
 
-def test_peer_start_clears_the_spool_of_an_earlier_run(launch, tmp_path: Path) -> None:
+def test_peer_start_clears_the_spool_of_an_earlier_run(launch: _Launch, tmp_path: Path) -> None:
     """A requeued job runs the launch script again in the same workspace."""
     spool = tmp_path / "workspace" / "mx_peer_spool"
     (spool / "requests").mkdir(parents=True)
@@ -558,7 +573,7 @@ def test_peer_start_clears_the_spool_of_an_earlier_run(launch, tmp_path: Path) -
     assert (spool / "peer_step.exit").read_text().strip() == "0"
 
 
-def test_peer_start_without_another_node_fails_the_job(launch, tmp_path: Path) -> None:
+def test_peer_start_without_another_node_fails_the_job(launch: _Launch, tmp_path: Path) -> None:
     result = launch(_TWO_NODE_LAUNCH, **_two_node_environment(tmp_path, FAKE_NODES="nodea"))
 
     assert result.returncode != 0
@@ -577,7 +592,7 @@ def _job_netrc(tmp_path: Path) -> Path:
 
 
 def test_test_step_starts_after_the_peer_step_deletes_its_netrc_copy(
-    launch, tmp_path: Path
+    launch: _Launch, tmp_path: Path
 ) -> None:
     """Each step downloads with its own netrc, and no copy is left when the test step starts."""
     netrc = _job_netrc(tmp_path)
@@ -609,7 +624,7 @@ def test_test_step_starts_after_the_peer_step_deletes_its_netrc_copy(
     ],
 )
 def test_a_netrc_copy_that_the_peer_step_keeps_is_deleted_before_the_test_step(
-    launch, tmp_path: Path, peer_environment: dict[str, str]
+    launch: _Launch, tmp_path: Path, peer_environment: dict[str, str]
 ) -> None:
     netrc = _job_netrc(tmp_path)
 
@@ -663,7 +678,7 @@ _TEST_STEP_DOWNLOAD_DURING_THE_WAIT = """sleep() {
 
 
 def test_peer_step_installs_only_after_the_test_step_deletes_the_job_netrc(
-    launch, tmp_path: Path
+    launch: _Launch, tmp_path: Path
 ) -> None:
     """The peer step deletes its copy at once, and then waits for the test step's download."""
     _job_netrc_path, _copy, _spool, environment = _peer_install_environment(tmp_path)
@@ -674,7 +689,9 @@ def test_peer_step_installs_only_after_the_test_step_deletes_the_job_netrc(
     assert result.stdout.splitlines() == ["WAIT copy=gone", "INSTALL job-netrc=gone"]
 
 
-def test_peer_step_stops_before_the_install_when_the_job_ends_first(launch, tmp_path: Path) -> None:
+def test_peer_step_stops_before_the_install_when_the_job_ends_first(
+    launch: _Launch, tmp_path: Path
+) -> None:
     job_netrc, copy, spool, environment = _peer_install_environment(tmp_path)
     (spool / "shutdown").write_text("shutdown\n", encoding="utf-8")
 

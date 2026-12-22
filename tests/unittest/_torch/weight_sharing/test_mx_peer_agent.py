@@ -328,6 +328,28 @@ def test_agent_keeps_requests_queued_behind_the_running_worker_and_cancels_later
     assert queued.wait(timeout=60) == 0
 
 
+def test_connecting_ends_the_requests_of_an_earlier_pytest_process(agent: PeerAgentInfo) -> None:
+    """A row's donor that a time limit left running does not hold the peer GPUs for the next row."""
+    orphan = RemoteWorker(agent, "orphan", ["sleep"], {}, agent.new_run_dir("orphan") / "w.log")
+    _wait_for(_status(agent, orphan, "started"))
+
+    connect_peer_agent(required_gpus=2)
+
+    assert orphan.wait(timeout=120) < 0
+
+
+def test_a_donor_that_exits_after_its_publication_fails_the_wait(tmp_path: Path) -> None:
+    class _EndedDonor:
+        def poll(self) -> int:
+            return 1
+
+    ready_file = tmp_path / "donor.ready"
+    ready_file.write_text("ready\n", encoding="utf-8")
+
+    with pytest.raises(pytest.fail.Exception, match="exited after publication with status 1"):
+        wait_for_donor(_EndedDonor(), ready_file, tmp_path / "donor.log", timeout_s=5)
+
+
 def test_stop_donor_requests_the_stop_and_the_kill_of_a_donor_whose_agent_is_lost(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

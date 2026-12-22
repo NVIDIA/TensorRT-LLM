@@ -53,6 +53,7 @@ from torch import nn
 
 from tensorrt_llm._torch.weight_sharing import (
     ArtifactIdentity,
+    WeightManifest,
     build_weight_manifest,
     manifest_file_name,
     write_weight_manifest,
@@ -68,6 +69,7 @@ from defs.model_express.mx_harness import (  # noqa: E402
     MxE2ECase,
     MxRunLayout,
     archive_run_artifacts,
+    assert_cross_host_manifests,
     assert_transfer_within_manifests,
     assert_weight_manifests,
     build_canonical_snapshot,
@@ -746,6 +748,43 @@ def test_snapshot_of_the_first_layers_holds_and_hashes_only_their_shards(tmp_pat
     expected_identity = ArtifactIdentity.from_checkpoint(_copy_of(snapshot, tmp_path / "copy"))
     assert snapshot.name == expected_identity.digest
     assert not list((tmp_path / "run" / "donor-hf-cache").glob("staging-*"))
+
+
+def _host_manifest(hostname: str | None) -> WeightManifest:
+    context = {} if hostname is None else {"hostname": hostname}
+    return WeightManifest(
+        manifest_format_version=1,
+        entries=(),
+        skipped=(),
+        alias_groups=(),
+        manifest_sha256="0" * 64,
+        context=context,
+    )
+
+
+@pytest.mark.parametrize(
+    "hosts, error",
+    [
+        pytest.param({"donor": ["a", "a"], "receiver": ["b", "b"]}, None, id="two-hosts"),
+        pytest.param({"donor": ["a"], "receiver": ["a"]}, "needs two hosts", id="one-host"),
+        pytest.param({"donor": ["a", "c"], "receiver": ["b"]}, "donor manifests name", id="split"),
+        pytest.param({"donor": [None], "receiver": ["b"]}, "names no host", id="no-host"),
+    ],
+)
+def test_cross_host_manifests_need_one_host_per_role_and_two_hosts(
+    hosts: dict[str, list[str | None]], error: str | None
+) -> None:
+    manifests = {
+        ("model", role, rank): _host_manifest(hostname)
+        for role, role_hosts in hosts.items()
+        for rank, hostname in enumerate(role_hosts)
+    }
+
+    if error is None:
+        assert_cross_host_manifests(manifests)
+    else:
+        with pytest.raises(AssertionError, match=error):
+            assert_cross_host_manifests(manifests)
 
 
 def test_snapshot_of_a_full_row_links_every_checkpoint_file(tmp_path: Path) -> None:
