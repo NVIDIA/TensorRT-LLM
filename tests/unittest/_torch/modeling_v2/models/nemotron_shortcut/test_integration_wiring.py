@@ -232,17 +232,20 @@ def test_call_experts_and_fused_nvfp4_small_m_dispatch(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize(
-    ("enable_penalty", "watermark_ready", "expect_fast"),
+    ("enable_penalty", "watermark_ready", "group_greedy", "capturing", "expect_fast"),
     [
-        (False, False, True),
-        (True, False, False),
-        (False, True, False),
+        (False, False, True, False, True),
+        (False, False, None, True, False),
+        (True, False, True, False, False),
+        (False, True, True, False, False),
     ],
 )
 def test_dep_verify_argmax_gates_penalty_and_watermark(
     monkeypatch: pytest.MonkeyPatch,
     enable_penalty: bool,
     watermark_ready: bool,
+    group_greedy: bool | None,
+    capturing: bool,
     expect_fast: bool,
 ) -> None:
     calls: list[str] = []
@@ -288,12 +291,13 @@ def test_dep_verify_argmax_gates_penalty_and_watermark(
     lm._dep_draft_head = _FakeDraftHead()
     lm.logits_processor = lambda *a, **kw: (calls.append("logits_processor"), full_logits)[1]
     monkeypatch.setattr(shortcut_decoder, "is_in_breakable_cuda_graph", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
 
     attn_md = SimpleNamespace(num_contexts=0, request_ids=[0, 1], padded_num_tokens=None)
     spec_md = SimpleNamespace(
         gather_ids=torch.tensor([0, 1]),
         is_all_greedy_sample=True,
-        group_all_greedy_sample=True,
+        group_all_greedy_sample=group_greedy,
         return_generation_logits=False,
         enable_penalty=enable_penalty,
         watermark_ready=watermark_ready,
@@ -470,8 +474,12 @@ def test_index_state_decode_plan_splits_wide_requests_within_block_m(
         "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host",
         SimpleNamespace(warmup_prefill=lambda *a, **kw: None),
     )
+
+    class _KvMgr(SimpleNamespace):
+        pass
+
     state = IndexState(topk=8, layers=[0], num_sms=1, index_dim=64, nvfp4_kv=False)
-    kv_mgr = SimpleNamespace(mixed_precision_max_seq_len=32, nvfp4_index_key=False)
+    kv_mgr = _KvMgr(mixed_precision_max_seq_len=32, nvfp4_index_key=False)
     md = SimpleNamespace(
         max_total_draft_tokens=19,
         max_num_sequences=2,

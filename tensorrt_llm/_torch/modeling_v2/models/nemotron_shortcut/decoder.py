@@ -2636,13 +2636,12 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     if position_ids is not None:
                         position_ids = position_ids[..., :live]
                 gather_hidden = hidden[spec_metadata.gather_ids]
-                # Require cross-DP-rank group agreement on greedy mode (or lockstep greedy graph
-                # capture where every rank captures the same variant) so Lamport collectives
-                # inside DepDraftHead never deadlock across mixed greedy/sampled DP batches.
+                # Require explicit cross-DP-rank greedy agreement so idle dummy-padded ranks
+                # never replay DepDraftHead against peer DepShardedLmHead graphs.
                 group_greedy = getattr(spec_metadata, "group_all_greedy_sample", None)
-                group_greedy_ok = bool(getattr(spec_metadata, "is_all_greedy_sample", False)) and (
-                    group_greedy is True
-                    or (group_greedy is None and torch.cuda.is_current_stream_capturing())
+                group_greedy_ok = (
+                    bool(getattr(spec_metadata, "is_all_greedy_sample", False))
+                    and group_greedy is True
                 )
                 dep_draft_head = getattr(self, "_dep_draft_head", None)
                 if dep_draft_head is not None:
