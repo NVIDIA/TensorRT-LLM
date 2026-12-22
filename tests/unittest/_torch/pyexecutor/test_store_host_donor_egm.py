@@ -359,6 +359,52 @@ def test_measured_lend_counts_each_egm_segment(tmp_path):
     assert unit["lent"] == 10 * GIB and unit["weight"] == 2
 
 
+@pytest.fixture
+def ssd_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(shd.shutil, "disk_usage", lambda path: SimpleNamespace(free=10**15))
+    monkeypatch.setenv(shd.SSD_STAGING_ENV, str(4 * GIB))
+    return shd.SsdTier(root=str(tmp_path), node_capacity=6400 * GIB, dram_per_node=800 * GIB)
+
+
+def test_ssd_tier_is_reserved_per_owner_in_proportion_to_its_segment(ssd_root, logs):
+    node = Node(numa_free=105 * GIB)
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    donor = make_donor([], node, driver, ssd_tier=ssd_root)
+    # The 4 GiB staging buffer is checked with the segment: 100 + 4 GiB plus
+    # the 1 GiB headroom fits the socket, 101 + 4 GiB does not.
+    with pytest.raises(shd._NoRoom):
+        donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 101 * GIB))
+    donor._open_egm_client_locked(shd._Registration("late", shd.DonorShare(0, 0, 0), 100 * GIB))
+    config = driver.stores[-1].config
+    assert config["enable_ssd_offload"] == "true"
+    assert config["ssd_egm_capacity_bytes"] == str(800 * GIB)  # 6400 x 100 / 800
+    ledger = ssd_root.root + "/" + shd.SSD_LEDGER_NAME
+    assert open(ledger).read().split()[0] == str(800 * GIB)
+    assert config["ssd_offload_path"].startswith(ssd_root.root)
+
+
+def test_owner_without_ssd_room_fails_startup_and_skips_a_late_lend(ssd_root, logs):
+    with open(f"{ssd_root.root}/{shd.SSD_LEDGER_NAME}", "w") as ledger:
+        ledger.write(f"{6396 * GIB} earlier\n")
+    node = Node()
+    driver = Driver(node, {0: 10**15, 1: 10**15})
+    donor = make_donor([], node, driver, ssd_tier=ssd_root)
+    with pytest.raises(RuntimeError, match="gets no SSD tier"):
+        donor._open_egm_client_locked(
+            shd._Registration("startup", shd.DonorShare(0, 64 * GIB, 0), 64 * GIB)
+        )
+    late = shd._Registration("late", shd.DonorShare(0, 0, 0), 64 * GIB)
+    donor._open_egm_client_locked(late)
+    assert late not in donor._registrations and driver.calls == []
+    missing = records(logs, f"{shd.EGM_TAG}_SSD_OWNER_MISSING")
+    assert [m["action"] for m in missing] == ["fail", "skip"] and missing[0]["available"] == 4 * GIB
+
+
+def test_ssd_tier_needs_egm():
+    with pytest.raises(ValueError, match="SSD tier"):
+        make_donor([], Node(), egm=False, ssd_tier=shd.SsdTier("/ssd", GIB, GIB))
+
+
 def _late_auto(margin_per_gpu=0, job_memory_limit=None):
     return shd.LateAuto(
         host_budget_per_gpu=0,

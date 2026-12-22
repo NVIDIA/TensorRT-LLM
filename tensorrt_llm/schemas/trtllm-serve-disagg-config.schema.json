@@ -11614,6 +11614,22 @@
           "title": "Protocol",
           "type": "string"
         },
+        "ssd_tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreHostDonorSsdTierConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Give every EGM segment this server lends an SSD tier.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          }
+        },
         "startup_size_per_node": {
           "anyOf": [
             {
@@ -11903,6 +11919,62 @@
         }
       },
       "title": "StoreHostDonorLateMeasuredConfig",
+      "type": "object"
+    },
+    "StoreHostDonorSsdTierConfig": {
+      "additionalProperties": false,
+      "description": "An SSD tier for every EGM segment this server lends.\n\nEach EGM owner gets a part of the node's SSD capacity in proportion to its\nsegment's share of dram_per_node, under a directory in root. Needs\nTLLM_MOONCAKE_STORE_EGM=1 and a Mooncake build with SSD offload.",
+      "properties": {
+        "dram_per_node": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "EGM bytes all owners on a node lend together, which node_capacity is split over.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Dram Per Node"
+        },
+        "node_capacity": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "SSD bytes all owners on a node may use together.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Node Capacity"
+        },
+        "root": {
+          "description": "Node-local directory the SSD tiers are created in. It must exist on every node.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Root",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "node_capacity",
+        "dram_per_node"
+      ],
+      "title": "StoreHostDonorSsdTierConfig",
       "type": "object"
     },
     "TelemetryConfig": {

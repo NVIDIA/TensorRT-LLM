@@ -3468,6 +3468,29 @@ def test_shutdown_of_a_partly_constructed_worker_is_a_no_op() -> None:
     assert worker.shutdown() is True
 
 
+def test_pages_refused_for_full_owner_staging_are_read_again(monkeypatch) -> None:
+    """An SSD-tier owner refuses a page with -10 before any transfer: it is read
+    again after a pause, and a page still refused is a clean miss."""
+    monkeypatch.setattr(worker_module, "OWNER_STAGING_RETRY_DELAYS_S", (0.0, 0.0))
+    answers = iter([[16, -10, -10], [16, -10], [-10]])
+    calls = []
+
+    def get(keys, addresses, sizes, *flags):
+        calls.append((list(keys), [a[0] for a in addresses], flags))
+        return next(answers)
+
+    worker = object.__new__(MooncakeStoreConnectorWorker)
+    worker._store = SimpleNamespace(batch_get_into_multi_buffers=get)
+    results = worker._get_with_staging_retry((["a", "b", "c"], [[1], [2], [3]], [[16]] * 3, True))
+    assert results == [16, 16, -10]
+    assert calls == [
+        (["a", "b", "c"], [1, 2, 3], (True,)),
+        (["b", "c"], [2, 3], (True,)),
+        (["c"], [3], (True,)),
+    ]
+    assert worker_module._OWNER_STAGING_FULL in worker_module._QUIESCENT_GET_FAILURES
+
+
 def _blocking_store_get(fake_store):
     """Make the store's get block until released, and say when it is reading."""
     reading = threading.Event()

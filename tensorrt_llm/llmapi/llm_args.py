@@ -4205,6 +4205,44 @@ class StoreHostDonorLateMeasuredConfig(StrictBaseModel):
         return hosts
 
 
+class StoreHostDonorSsdTierConfig(StrictBaseModel):
+    """An SSD tier for every EGM segment this server lends.
+
+    Each EGM owner gets a part of the node's SSD capacity in proportion to its
+    segment's share of dram_per_node, under a directory in root. Needs
+    TLLM_MOONCAKE_STORE_EGM=1 and a Mooncake build with SSD offload.
+    """
+    root: str = Field(
+        status="prototype",
+        telemetry=False,
+        description="Node-local directory the SSD tiers are created in. It "
+        "must exist on every node.")
+    node_capacity: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="SSD bytes all owners on a node may use together.")
+    dram_per_node: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="EGM bytes all owners on a node lend together, which "
+        "node_capacity is split over.")
+
+    @field_validator("node_capacity", "dram_per_node", mode="after")
+    @classmethod
+    def _check_size(cls, value, info: ValidationInfo):
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        try:
+            parsed = parse_size(value, strict_units=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"store_host_donor.ssd_tier.{info.field_name}: {exc}")
+        if parsed <= 0:
+            raise ValueError(
+                f"store_host_donor.ssd_tier.{info.field_name} must be > 0")
+        return value
+
+
 class StoreHostDonorConfig(StrictBaseModel):
     """Host memory, and optionally GPU memory, this server lends to a Mooncake store pool.
 
@@ -4310,6 +4348,11 @@ class StoreHostDonorConfig(StrictBaseModel):
         telemetry=False,
         description="Lend from measured host memory when late_size_per_node "
         "is 'auto'; an alternative to late_auto.")
+    ssd_tier: Optional[StoreHostDonorSsdTierConfig] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Give every EGM segment this server lends an SSD tier.")
     hbm_lend_size_per_gpu: Union[StrictInt, str] = Field(
         0,
         status="prototype",

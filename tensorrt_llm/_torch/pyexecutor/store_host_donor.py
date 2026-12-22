@@ -109,6 +109,12 @@ memory the GPUs reach through NVLink-C2C and the NVLink fabric) instead of
 RDMA. Every share, every late lend and the KV connector's own segment then
 becomes a separate Mooncake client that allocates its segment as EGM on one
 NUMA node (``enable_egm_store_pool``); the sizing above is unchanged.
+
+``ssd_tier`` gives every EGM owner an SSD tier under a node-local root, in
+proportion to its DRAM segment (see `reserve_ssd_capacity`). It needs a
+Mooncake build whose ``setup`` takes ``enable_ssd_offload``,
+``ssd_offload_path`` and ``ssd_egm_capacity_bytes``. A startup owner that gets
+no SSD tier fails startup; a late one is not lent.
 """
 
 import atexit
@@ -1042,6 +1048,71 @@ def _egm_kind(phase: str) -> str:
     return phase if phase in ("startup", "startup_adopted") else "late"
 
 
+#: Smallest SSD tier an owner gets; below it the owner gets none.
+SSD_OWNER_MIN_BYTES = 8 * _GIB
+#: Free space the SSD root keeps beyond the room its ledger leaves.
+SSD_ROOT_HEADROOM_BYTES = 256 * _GIB
+#: The ledger of the SSD tiers reserved under a root, one "<bytes> <dir>" line each.
+SSD_LEDGER_NAME = "capacity.lock"
+#: Mooncake's variable for the staging buffer an SSD-tier owner allocates beside its segment.
+SSD_STAGING_ENV = "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"
+
+
+@dataclass(frozen=True)
+class SsdTier:
+    """Byte values of ``store_host_donor.ssd_tier``."""
+
+    root: str
+    node_capacity: int
+    dram_per_node: int
+
+
+def ssd_staging_bytes(environ: Optional[Mapping[str, str]] = None) -> int:
+    """The staging bytes an SSD-tier owner allocates outside its segment."""
+    text = ((os.environ if environ is None else environ).get(SSD_STAGING_ENV) or "").strip()
+    return int(text) if text.isdigit() else 0
+
+
+def reserve_ssd_capacity(
+    tier: SsdTier, segment_bytes: int
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """Reserve the SSD tier of one EGM owner. Returns its setup keys and a record.
+
+    The owner gets the node's SSD capacity in proportion to its DRAM segment,
+    cut to the room the node ledger leaves. The setup keys are empty when that
+    is less than `SSD_OWNER_MIN_BYTES`. A reservation stays in the ledger for
+    the life of the job: the job's node teardown removes the root.
+    """
+    import fcntl
+
+    requested = tier.node_capacity * segment_bytes // tier.dram_per_node
+    with open(os.path.join(tier.root, SSD_LEDGER_NAME), "a+", encoding="ascii") as ledger:
+        fcntl.flock(ledger, fcntl.LOCK_EX)
+        ledger.seek(0)
+        available = tier.node_capacity - sum(
+            int(line.split()[0]) for line in ledger if line.strip()
+        )
+        free = shutil.disk_usage(tier.root).free
+        if free < available + SSD_ROOT_HEADROOM_BYTES:
+            raise RuntimeError(
+                f"{EGM_TAG}: the SSD root {tier.root} has {free} bytes free, under the "
+                f"{available} bytes its ledger leaves plus {SSD_ROOT_HEADROOM_BYTES} bytes headroom"
+            )
+        capacity = min(requested, available) // _GIB * _GIB
+        record = {"requested": requested, "available": available, "capacity": capacity}
+        if capacity < SSD_OWNER_MIN_BYTES:
+            return {}, record
+        path = tempfile.mkdtemp(prefix="owner-", dir=tier.root)
+        ledger.write(f"{capacity} {os.path.basename(path)}\n")
+        ledger.flush()
+    keys = {
+        "enable_ssd_offload": "true",
+        "ssd_offload_path": path,
+        "ssd_egm_capacity_bytes": str(capacity),
+    }
+    return keys, dict(record, path=path)
+
+
 # --------------------------------------------------------------------------
 # Measured late donation (late_size_per_node: auto with late_measured)
 # --------------------------------------------------------------------------
@@ -1578,6 +1649,7 @@ class StoreHostDonor:
         egm: bool = False,
         egm_usable: Callable[[int], Optional[int]] = node_egm_usable_bytes,
         hbm_lend: Optional[StoreHbmLend] = None,
+        ssd_tier: Optional[SsdTier] = None,
     ) -> None:
         if late_mode not in ("auto", "same_client", "new_client"):
             raise ValueError(f"{LOG_TAG}: unknown late_mode {late_mode!r}")
@@ -1676,6 +1748,10 @@ class StoreHostDonor:
         self._egm_late_retry_thread: Optional[threading.Thread] = None
         #: GPU memory this rank lends next to the host shares, or None.
         self.hbm_lend = hbm_lend
+        if ssd_tier is not None and not self.egm:
+            raise ValueError(f"{LOG_TAG}: an SSD tier needs {STORE_EGM_ENV}=1")
+        #: The SSD tier every EGM owner of this rank gets, or None.
+        self.ssd_tier = ssd_tier
         if self.egm:
             # The latch sets MOONCAKE_STORE_BACKEND, which mooncake.store
             # reads when the wheel check first imports it.
@@ -2058,7 +2134,9 @@ class StoreHostDonor:
             raise RuntimeError(
                 f"{EGM_TAG}: {EGM_MAX_CLIENTS} EGM clients already open on rank {self.rank}"
             )
-        before = self._check_headroom(node, reg.bytes, client=True, auto=auto)
+        # An SSD-tier owner also allocates its staging buffer beside the segment.
+        staging = ssd_staging_bytes() if self.ssd_tier is not None else 0
+        before = self._check_headroom(node, reg.bytes + staging, client=True, auto=auto)
         job_before_info = self._job_memory()
         job_before = job_before_info.get("nonfile")
         hostname = reg.hostname or self._hostname()
@@ -2069,6 +2147,23 @@ class StoreHostDonor:
             numa_node=node,
             metadata_server=self.metadata_server,
         )
+        if self.ssd_tier is not None:
+            tier, record = reserve_ssd_capacity(self.ssd_tier, reg.bytes)
+            record.update(rank=self.rank, phase=reg.phase, numa_node=node, staging=staging)
+            if not tier:
+                # A DRAM-only owner drops what it evicts instead of moving it to SSD.
+                late = _egm_kind(reg.phase) == "late"
+                record["action"] = "skip" if late else "fail"
+                logger.warning(f"{EGM_TAG}_SSD_OWNER_MISSING {json.dumps(record, sort_keys=True)}")
+                if not late:
+                    raise RuntimeError(
+                        f"{EGM_TAG}: the {reg.phase} owner on NUMA node {node} gets no SSD "
+                        f"tier: the ledger under {self.ssd_tier.root} has "
+                        f"{record['available']} bytes of room"
+                    )
+                return
+            config.update(tier)
+            logger.info(f"{EGM_TAG}_SSD_OWNER {json.dumps(record, sort_keys=True)}")
         started = time.monotonic()
 
         def work():
@@ -3265,7 +3360,16 @@ class StoreHostDonor:
         for share in self.shares:
             node = share.numa_node
             if self.egm:
-                lent += self._auto_lend_egm_locked(node, each, segments)
+                # An SSD-tier owner's staging comes out of the decided amount,
+                # so the job grows by the amount, not by amount and staging.
+                if self.ssd_tier is not None:
+                    size = (each - ssd_staging_bytes()) // m.granularity * m.granularity
+                else:
+                    size = each
+                if size < max(m.min_segment, m.granularity):
+                    segments.append({"numa_node": node, "bytes": 0, "below_min": size})
+                    continue
+                lent += self._auto_lend_egm_locked(node, size, segments)
                 continue
             base = self._late_base(node)
             # A segment that needs its own client also brings that client's
@@ -3723,6 +3827,16 @@ def _build_donor(
             "donation needs an rdma pool (a tcp segment is committed only when the pool "
             "writes it, so no room check can hold)"
         )
+    if getattr(config, "ssd_tier", None) is not None:
+        tier = config.ssd_tier
+        donor_kwargs = {
+            "ssd_tier": SsdTier(
+                root=tier.root,
+                node_capacity=_parse(tier.node_capacity),
+                dram_per_node=_parse(tier.dram_per_node),
+            ),
+            **donor_kwargs,
+        }
     hbm = _parse(config.hbm_lend_size_per_gpu)
     device_name = ""
     if (shares or hbm) and not egm:

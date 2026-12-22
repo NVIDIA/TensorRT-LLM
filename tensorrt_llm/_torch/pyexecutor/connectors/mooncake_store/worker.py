@@ -177,6 +177,9 @@ _INVALID_REPLICA = -702
 _REPLICA_IS_NOT_READY = -703
 _REPLICA_NOT_FOUND = -710
 _REPLICA_IS_GONE = -712
+#: BUFFER_OVERFLOW: an SSD-tier owner had no free staging buffer to read the
+#: page into, so it refused the page before it submitted a transfer.
+_OWNER_STAGING_FULL = -10
 _QUIESCENT_GET_FAILURES = frozenset(
     {
         _OBJECT_NOT_FOUND,
@@ -184,8 +187,12 @@ _QUIESCENT_GET_FAILURES = frozenset(
         _REPLICA_IS_NOT_READY,
         _REPLICA_NOT_FOUND,
         _REPLICA_IS_GONE,
+        _OWNER_STAGING_FULL,
     }
 )
+#: Pauses before each new read of the pages an owner refused for full staging.
+#: The pages still refused after the last one are clean misses.
+OWNER_STAGING_RETRY_DELAYS_S = (0.02, 0.05, 0.1, 0.2)
 
 #: One parked request's load, as the load threads take it off their queue: the
 #: request id, its page transfers, when it was queued, and the allocation fence
@@ -2127,7 +2134,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 get_args += (True,)
             with _timed_phase(phases, "get"):
                 try:
-                    results = self._store.batch_get_into_multi_buffers(*get_args)
+                    results = self._get_with_staging_retry(get_args)
                 except BaseException:
                     # A raise gives no result that rules out an in-flight write.
                     self._mark_unsettled_write()
@@ -2194,6 +2201,42 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._mark_unsettled_write()
                     raise
         return failed_requests, num_failed_pages, first_failure, loaded_bytes, store_calls
+
+    def _get_with_staging_retry(self, get_args: tuple) -> List[Any]:
+        """One store get, then new reads of the pages refused for full owner staging.
+
+        An SSD-tier owner refuses a page with `_OWNER_STAGING_FULL` before it
+        submits a transfer. Such pages are read again after each pause of
+        `OWNER_STAGING_RETRY_DELAYS_S`. Pages that are still refused stay
+        refused, which is a clean miss.
+        """
+        keys, addresses, sizes, *flags = get_args
+        results = list(self._store.batch_get_into_multi_buffers(*get_args))
+        if len(results) != len(keys):
+            return results
+        for delay in OWNER_STAGING_RETRY_DELAYS_S:
+            redo = [i for i, result in enumerate(results) if result == _OWNER_STAGING_FULL]
+            if not redo:
+                return results
+            time.sleep(delay)
+            again = self._store.batch_get_into_multi_buffers(
+                [keys[i] for i in redo],
+                [addresses[i] for i in redo],
+                [sizes[i] for i in redo],
+                *flags,
+            )
+            if len(again) != len(redo):
+                # Which pages landed is unknowable, so none of them counts.
+                return [-1] * len(keys)
+            for i, result in zip(redo, again):
+                results[i] = result
+        refused = results.count(_OWNER_STAGING_FULL)
+        if refused:
+            logger.warning(
+                f"mooncake-store: {refused} page(s) still refused for full owner staging "
+                f"after {len(OWNER_STAGING_RETRY_DELAYS_S)} retries; they are recomputed"
+            )
+        return results
 
     def _fanout_load_pages(
         self,

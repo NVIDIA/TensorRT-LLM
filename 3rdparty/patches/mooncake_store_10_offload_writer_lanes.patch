@@ -1,0 +1,247 @@
+diff --git a/mooncake-store/include/crc32c.h b/mooncake-store/include/crc32c.h
+index ca579d2e..91e86e7f 100644
+--- a/mooncake-store/include/crc32c.h
++++ b/mooncake-store/include/crc32c.h
+@@ -9,6 +9,22 @@
+ #define MOONCAKE_CRC32C_HAVE_SSE42 1
+ #endif
+ 
++// SSDW2: Armv8 CRC32C instructions (crc32cx/crc32cb). Same polynomial and
++// reflection as the tables, so the value is bit-identical; selected at run
++// time from HWCAP. MOONCAKE_CRC32C_SOFTWARE=1 forces the table path.
++#if defined(__aarch64__) && defined(__linux__) && \
++    (defined(__GNUC__) || defined(__clang__))
++#include <arm_acle.h>
++#include <sys/auxv.h>
++#ifndef HWCAP_CRC32
++#define HWCAP_CRC32 (1 << 7)
++#endif
++#define MOONCAKE_CRC32C_HAVE_ARM_CRC 1
++#endif
++
++#include <cstdlib>
++#include <cstring>
++
+ namespace mooncake {
+ 
+ namespace crc32c_detail {
+@@ -88,11 +104,40 @@ __attribute__((target("sse4.2"))) inline uint32_t ExtendSse42(uint32_t crc,
+ }
+ #endif
+ 
++#ifdef MOONCAKE_CRC32C_HAVE_ARM_CRC
++__attribute__((target("+crc"))) inline uint32_t ExtendArmCrc(uint32_t crc,
++                                                              const uint8_t* p,
++                                                              size_t n) {
++    uint32_t c = crc;
++    while (n >= 8) {
++        c = __crc32cd(c, LoadLittleEndian64(p));
++        p += 8;
++        n -= 8;
++    }
++    while (n > 0) {
++        c = __crc32cb(c, *p++);
++        --n;
++    }
++    return c;
++}
++
++inline bool CpuHasArmCrc() { return (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0; }
++#endif
++
++inline bool SoftwareCrcForced() {
++    const char* v = std::getenv("MOONCAKE_CRC32C_SOFTWARE");
++    return v != nullptr && std::strcmp(v, "1") == 0;
++}
++
+ using ExtendFn = uint32_t (*)(uint32_t crc, const uint8_t* p, size_t n);
+ 
+ // The fastest implementation this CPU supports. __builtin_cpu_init makes
+ // the check safe from static initializers too.
+ inline ExtendFn SelectExtend() {
++    if (SoftwareCrcForced()) return ExtendSoftware;
++#ifdef MOONCAKE_CRC32C_HAVE_ARM_CRC
++    if (CpuHasArmCrc()) return ExtendArmCrc;
++#endif
+ #ifdef MOONCAKE_CRC32C_HAVE_SSE42
+     __builtin_cpu_init();
+     if (__builtin_cpu_supports("sse4.2")) return ExtendSse42;
+diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
+index 5f42028d..dd929b1f 100644
+--- a/mooncake-store/include/storage_backend.h
++++ b/mooncake-store/include/storage_backend.h
+@@ -1657,6 +1657,17 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+     // writes (offset_parallel_write.h).
+     bool serial_offload_{true};
+     std::unique_ptr<detail::OffsetWriterPool> writer_pool_;
++    size_t writer_pool_threads_{0};
++
++    // SSDW2: write lanes while serial_offload_ (MOONCAKE_OFFLOAD_WRITERS,
++    // offset_parallel_write.h); 1 = serial loop.
++    size_t offload_writers_{1};
++    std::atomic<int64_t> lane_flushes_{0};
++    // Test-only: simulate a failed disk write (after allocation) per key.
++    std::function<bool(const std::string& key)> test_write_failure_predicate_;
++
++    // Write lanes BatchOffload uses now (1 = serial loop).
++    size_t OffloadLanes() const;
+ 
+     // R1 second chance (offset_second_chance.h); MOONCAKE_OFFSET_SECOND_CHANCE
+     // at construction, default off.
+@@ -1679,6 +1690,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
+     void SetSerialBatchLoadForTest(bool serial) { serial_batch_load_ = serial; }
+     void SetSerialOffloadForTest(bool serial) { serial_offload_ = serial; }
+     bool SerialOffloadForTest() const { return serial_offload_; }
++    void SetOffloadWritersForTest(size_t n) { offload_writers_ = n; }
++    size_t OffloadWritersForTest() const { return offload_writers_; }
++    size_t OffloadLanesForTest() const { return OffloadLanes(); }
++    int64_t LaneFlushesForTest() const {
++        return lane_flushes_.load(std::memory_order_relaxed);
++    }
++    void SetTestWriteFailurePredicate(
++        std::function<bool(const std::string& key)> predicate) {
++        test_write_failure_predicate_ = std::move(predicate);
++    }
+     bool SerialBatchLoadForTest() const { return serial_batch_load_; }
+     void SetSecondChanceForTest(bool on) { second_chance_ = on; }
+     bool SecondChanceEnabled() const { return second_chance_; }
+diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
+index 40e424c7..06efa1f7 100644
+--- a/mooncake-store/src/offset_parallel_write.h
++++ b/mooncake-store/src/offset_parallel_write.h
+@@ -41,6 +41,32 @@ inline bool offset_serial_offload_requested() {
+     return !(v && std::strcmp(v, "0") == 0);
+ }
+ 
++// SSDW2: write lanes per SSD owner while offloads are serial (the default;
++// MOONCAKE_OFFSET_SERIAL_OFFLOAD unset or 1). The serial loop writes one record at a time
++// (CRC inline, unaligned head -> bounce copy, queue depth 1), ~1.4 GB/s per
++// owner. N lanes run the parallel path above with N threads (caller + N-1)
++// instead of kOffsetWriters: same allocation/eviction/commit order, same
++// bytes at the same offsets, keys reported only after their write returned.
++// MOONCAKE_OFFLOAD_WRITERS=1 restores the serial loop exactly. Unset or
++// unparsable -> kOffloadWritersDefault. With SERIAL_OFFLOAD=0 the
++// backend keeps kOffsetWriters lanes as before (this knob is not read).
++inline constexpr size_t kOffloadWritersDefault = 2;
++inline constexpr size_t kOffloadWritersMax = 16;
++
++inline size_t offload_writers_from_value(const char* v) {
++    if (v == nullptr || *v == '\0') return kOffloadWritersDefault;
++    char* end = nullptr;
++    const long n = std::strtol(v, &end, 10);
++    if (end == v || *end != '\0') return kOffloadWritersDefault;
++    if (n < 1) return 1;
++    if (n > static_cast<long>(kOffloadWritersMax)) return kOffloadWritersMax;
++    return static_cast<size_t>(n);
++}
++
++inline size_t offload_writers_from_env() {
++    return offload_writers_from_value(std::getenv("MOONCAKE_OFFLOAD_WRITERS"));
++}
++
+ // Fixed pool; RunAll blocks until every job ran. The calling thread also
+ // runs jobs, so RunAll never waits on an idle pool.
+ class OffsetWriterPool {
+diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
+index e556925b..2af7e79c 100644
+--- a/mooncake-store/src/storage_backend.cpp
++++ b/mooncake-store/src/storage_backend.cpp
+@@ -3672,9 +3672,17 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
+     capacity_ = file_storage_config_.total_size_limit;
+     serial_batch_load_ = detail::offset_serial_batchload_requested();
+     serial_offload_ = detail::offset_serial_offload_requested();
++    offload_writers_ = detail::offload_writers_from_env();
+     LOG(INFO) << "[SsdEff] offset backend offload writes "
+               << (serial_offload_ ? "serial"
+                                   : "parallel (MOONCAKE_OFFSET_SERIAL_OFFLOAD=0)");
++    if (serial_offload_) {
++        LOG(INFO) << "[SSDW2] offset backend offload write lanes="
++                  << offload_writers_
++                  << (offload_writers_ > 1
++                          ? " (MOONCAKE_OFFLOAD_WRITERS; 1 = serial loop)"
++                          : " = serial loop (MOONCAKE_OFFLOAD_WRITERS=1)");
++    }
+     if (!serial_batch_load_) {
+         LOG(INFO) << "OffsetAllocatorStorageBackend: parallel BatchLoad "
+                      "(MOONCAKE_OFFSET_SERIAL_BATCHLOAD=0)";
+@@ -3684,6 +3692,10 @@ OffsetAllocatorStorageBackend::OffsetAllocatorStorageBackend(
+               << (second_chance_ ? "ON (MOONCAKE_OFFSET_SECOND_CHANCE=1)" : "OFF");
+ }
+ 
++size_t OffsetAllocatorStorageBackend::OffloadLanes() const {
++    return serial_offload_ ? offload_writers_ : detail::kOffsetWriters;
++}
++
+ OffsetAllocatorStorageBackend::~OffsetAllocatorStorageBackend() {
+     try {
+         if (cfg_.persist_mode == OffsetPersistMode::kDisabled) return;
+@@ -5097,7 +5109,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+     };
+ 
+     // ---- Parallel writes (offset_parallel_write.h) ----
+-    const bool parallel_writes = !serial_offload_;
++    // SSDW2: lanes = kOffsetWriters (SERIAL_OFFLOAD off) or
++    // MOONCAKE_OFFLOAD_WRITERS (serial offloads); 1 lane = serial loop.
++    const size_t lanes = OffloadLanes();
++    const bool parallel_writes = lanes > 1;
+     struct PendingWrite {
+         std::string key;
+         const std::vector<Slice>* slices;
+@@ -5192,10 +5207,25 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+     };
+     auto flush_pending = [&]() {
+         if (pending.empty()) return;
+-        if (!writer_pool_) {
+-            writer_pool_ = std::make_unique<detail::OffsetWriterPool>(
+-                detail::kOffsetWriters - 1);
+-        }
++        if (!writer_pool_ || writer_pool_threads_ != lanes - 1) {
++            writer_pool_.reset();
++            writer_pool_ =
++                std::make_unique<detail::OffsetWriterPool>(lanes - 1);
++            writer_pool_threads_ = lanes - 1;
++            LOG(INFO) << "[SSDW2] offload writer pool engaged lanes=" << lanes
++                      << " group=" << detail::kOffsetWriteGroup;
++        }
++        lane_flushes_.fetch_add(1, std::memory_order_relaxed);
++        // A record is committed (and so reported to the master) only after
++        // RunAll returned, i.e. after its write completed; a failed write
++        // drops its allocation with `pending` and is never reported.
++        auto do_write = [this, &write_record](PendingWrite& pw) {
++            if (test_write_failure_predicate_ &&
++                test_write_failure_predicate_(pw.key)) {
++                return false;
++            }
++            return write_record(pw);
++        };
+         // Only records that own whole 4 KiB blocks go in parallel. A record
+         // that starts or ends mid-block is written read-modify-write and may
+         // share that block with a neighbor, so those are written one at a
+@@ -5206,14 +5236,13 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+         jobs.reserve(pending.size());
+         for (auto& pw : pending) {
+             if (pw.offset % kBlk == 0 && pw.record_size % kBlk == 0) {
+-                jobs.emplace_back(
+-                    [&pw, &write_record] { pw.ok = write_record(pw); });
++                jobs.emplace_back([&pw, &do_write] { pw.ok = do_write(pw); });
+             } else {
+                 partial.push_back(&pw);
+             }
+         }
+         writer_pool_->RunAll(jobs);
+-        for (auto* pw : partial) pw->ok = write_record(*pw);
++        for (auto* pw : partial) pw->ok = do_write(*pw);
+         // Commit in submission order (same order as the serial path).
+         for (auto& pw : pending) {
+             if (!pw.ok) continue;  // allocation released with `pending`
+@@ -5457,6 +5486,10 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
+             iovs.push_back({slice.ptr, slice.size});
+         }
+ 
++        if (test_write_failure_predicate_ &&
++            test_write_failure_predicate_(key)) {
++            continue;  // test hook: simulated failed write
++        }
+         auto write_result =
+             data_file->vector_write(iovs.data(), iovs.size(), offset);
+         if (!write_result) {

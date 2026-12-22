@@ -423,6 +423,7 @@ def _cross_field_rules(definitions: dict) -> None:
             "budget_per_gpu": 1,
             "max_lent_per_node": 0,
         },
+        "StoreHostDonorSsdTierConfig": {"node_capacity": 1, "dram_per_node": 1},
     }
     for model, fields in size_minima.items():
         for name, minimum in fields.items():

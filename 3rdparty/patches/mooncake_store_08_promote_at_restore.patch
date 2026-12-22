@@ -1,0 +1,275 @@
+diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
+index aa087e4c..f49bf581 100644
+--- a/mooncake-store/include/file_storage.h
++++ b/mooncake-store/include/file_storage.h
+@@ -1,6 +1,9 @@
+ #pragma once
+ 
++#include <condition_variable>
++#include <deque>
+ #include <functional>
++#include <mutex>
+ #include <optional>
+ #include <unordered_set>
+ #include "ssd_restore_cache.h"
+@@ -366,6 +369,42 @@ class FileStorage {
+     std::atomic<bool> promotion_running_{false};
+     std::thread promotion_thread_;
+ 
++    // [PAR] Promote at restore. ReleaseBuffer (the reader's transfer from
++    // this owner's staging is done) hands the just-served SSD pages to a
++    // small worker that copies them, from the staging bytes it already
++    // holds, into a DRAM replica on this client's own segment:
++    // RegisterPrefetchTask + PromotionAllocStart + PromotionWrite +
++    // NotifyPromotionSuccess. No second SSD read, no promotion mailbox, no
++    // offload-path work. Bounded: a full queue or an item older than
++    // par_max_age_ is dropped; a full staging drops the queue first.
++    // Off by default: MOONCAKE_PROMOTE_AT_RESTORE=1 turns it on.
++    struct ParItem {
++        std::shared_ptr<AllocatedBatch> batch;  // keeps the staging bytes
++        std::string storage_key;
++        void* ptr = nullptr;
++        size_t size = 0;
++        std::chrono::steady_clock::time_point t;
++    };
++    bool par_enabled_ = false;
++    size_t par_max_queue_ = 4096;
++    int par_threads_n_ = 2;
++    std::chrono::milliseconds par_max_age_{1000};
++    std::mutex par_mu_;
++    std::condition_variable par_cv_;
++    std::deque<ParItem> par_q_;
++    std::atomic<bool> par_running_{false};
++    std::vector<std::thread> par_threads_;
++    std::atomic<uint64_t> par_promoted_{0}, par_exists_{0}, par_not_ready_{0},
++        par_alloc_fail_{0}, par_fail_{0}, par_drop_age_{0}, par_drop_full_{0},
++        par_drop_pressure_{0}, par_drop_staging_{0};
++    std::atomic<int64_t> par_pressure_until_ns_{0};
++    std::atomic<int64_t> par_last_log_ns_{0};
++    void ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch);
++    void ParWorker();
++    bool ParPromoteOne(const ParItem& item);
++    size_t ParDropAll();
++    void ParMaybeLog(bool force);
++
+     /**
+      * @brief Partition drained-but-unbucketed offload tasks into NACKs vs
+      * carries (pure function; extracted for direct unit testing).
+diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
+index a3eb0448..6093bd50 100644
+--- a/mooncake-store/src/file_storage.cpp
++++ b/mooncake-store/src/file_storage.cpp
+@@ -172,6 +172,24 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+         const char* inline_env = std::getenv("MOONCAKE_PROMOTION_INLINE");
+         promotion_inline_ = !(inline_env && std::strcmp(inline_env, "0") == 0);
+     }
++    {
++        const char* e = std::getenv("MOONCAKE_PROMOTE_AT_RESTORE");
++        par_enabled_ = client_ != nullptr && e && std::strcmp(e, "1") == 0;
++        if (const char* q = std::getenv("MOONCAKE_PAR_MAX_QUEUE_PAGES")) {
++            par_max_queue_ = static_cast<size_t>(std::max(0L, std::atol(q)));
++        }
++        if (const char* a = std::getenv("MOONCAKE_PAR_MAX_AGE_MS")) {
++            par_max_age_ = std::chrono::milliseconds(std::max(1L, std::atol(a)));
++        }
++        if (const char* n = std::getenv("MOONCAKE_PAR_THREADS")) {
++            par_threads_n_ = std::max(1, std::atoi(n));
++        }
++        LOG(WARNING) << "[PAR] promote-at-restore "
++                     << (par_enabled_ ? "ON (MOONCAKE_PROMOTE_AT_RESTORE=1)" : "OFF")
++                     << " queue_pages=" << par_max_queue_
++                     << " max_age_ms=" << par_max_age_.count()
++                     << " threads=" << par_threads_n_;
++    }
+     if (promotion_local_only_) {
+         LOG(WARNING) << "[SsdRdma] promotions local-only (CPU memcpy into "
+                         "this client's DRAM segment; needs MC_STORE_MEMCPY=1)";
+@@ -228,6 +246,14 @@ FileStorage::~FileStorage() {
+     if (promotion_thread_.joinable()) {
+         promotion_thread_.join();
+     }
++    par_running_ = false;
++    par_cv_.notify_all();
++    for (auto& t : par_threads_) {
++        if (t.joinable()) t.join();
++    }
++    par_threads_.clear();
++    ParDropAll();
++    if (par_enabled_) ParMaybeLog(true);
+     if (restore_cache_) restore_cache_->Clear();
+     client_buffer_gc_running_ = false;
+     if (client_buffer_gc_thread_.joinable()) {
+@@ -402,6 +428,12 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
+         promotion_thread_ =
+             std::thread(&FileStorage::PromotionThreadFunc, this);
+     }
++    if (par_enabled_) {
++        par_running_.store(true);
++        for (int i = 0; i < par_threads_n_; ++i) {
++            par_threads_.emplace_back(&FileStorage::ParWorker, this);
++        }
++    }
+     client_buffer_gc_running_.store(true);
+     client_buffer_gc_thread_ =
+         std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+@@ -1372,6 +1404,62 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
+     return {};
+ }
+ 
++bool FileStorage::ParPromoteOne(const ParItem& item) {
++    auto [tenant, key] = TenantId::ParseScopedKey(item.storage_key);
++    const std::string tenant_id = tenant.value();
++    // Holder-driven task: no frequency / watermark gate, shares the master's
++    // promotion in-flight cap. A resident or in-flight copy is a normal skip.
++    auto reg = client_->RegisterPrefetchTask(key, tenant_id);
++    if (!reg) {
++        if (reg.error() == ErrorCode::PROMOTION_ALREADY_EXISTS) {
++            par_exists_.fetch_add(1, std::memory_order_relaxed);
++        } else if (reg.error() == ErrorCode::REPLICA_IS_NOT_READY ||
++                   reg.error() == ErrorCode::OBJECT_NOT_FOUND) {
++            par_not_ready_.fetch_add(1, std::memory_order_relaxed);
++        } else {
++            par_fail_.fetch_add(1, std::memory_order_relaxed);
++        }
++        return false;
++    }
++    std::vector<std::string> preferred;
++    if (!promotion_preferred_segment_.empty()) {
++        preferred.push_back(promotion_preferred_segment_);
++    }
++    auto alloc = client_->PromotionAllocStart(
++        key, tenant_id, static_cast<uint64_t>(item.size), preferred);
++    if (!alloc) {
++        par_alloc_fail_.fetch_add(1, std::memory_order_relaxed);
++        if (alloc.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
++            // DRAM full: stop admitting for 50 ms while eviction runs.
++            par_pressure_until_ns_.store(
++                (std::chrono::steady_clock::now() + std::chrono::milliseconds(50))
++                    .time_since_epoch().count(),
++                std::memory_order_relaxed);
++        }
++        (void)client_->NotifyPromotionFailure(key, tenant_id);
++        return false;
++    }
++    PromotionStateGuard guard(client_.get(), key, tenant_id);
++    if (!PromotionTargetAllowed(alloc.value().memory_descriptor)) {
++        par_fail_.fetch_add(1, std::memory_order_relaxed);
++        return false;  // guard notifies
++    }
++    std::vector<Slice> tx{Slice{item.ptr, item.size}};
++    if (client_->PromotionWrite(alloc.value().memory_descriptor, tx) !=
++        ErrorCode::OK) {
++        par_fail_.fetch_add(1, std::memory_order_relaxed);
++        return false;  // guard notifies
++    }
++    auto done = client_->NotifyPromotionSuccess(key, tenant_id);
++    if (!done) {
++        par_fail_.fetch_add(1, std::memory_order_relaxed);
++        return false;  // guard notifies
++    }
++    guard.Dismiss();
++    par_promoted_.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
+ tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
+     const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+     bool* dram_pressure, PrefetchKeyCallback on_key_done,
+@@ -1987,6 +2075,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
+             restore_cache_->Clear();
+             alloc_result = allocator.allocate(alloc_size);
+         }
++        if (!alloc_result && par_enabled_ &&
++            &allocator == client_buffer_allocator_.get() && ParDropAll() > 0) {
++            // [PAR] the same rule for promote-at-restore pages.
++            alloc_result = allocator.allocate(alloc_size);
++        }
+         if (!alloc_result) {
+             return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+         }
+@@ -2068,9 +2161,85 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
+             restore_cache_->Insert(storage_key, batch, slice.ptr, slice.size);
+         }
+     }
++    if (par_enabled_) {
++        ParEnqueue(batch);
++    }
+     return true;
+ }
+ 
++void FileStorage::ParEnqueue(const std::shared_ptr<AllocatedBatch>& batch) {
++    const auto now = std::chrono::steady_clock::now();
++    const int64_t now_ns = now.time_since_epoch().count();
++    {
++        std::lock_guard<std::mutex> lk(par_mu_);
++        for (const auto& [storage_key, slice] : batch->slices) {
++            if (now_ns < par_pressure_until_ns_.load(std::memory_order_relaxed)) {
++                par_drop_pressure_.fetch_add(1, std::memory_order_relaxed);
++                continue;
++            }
++            if (par_q_.size() >= par_max_queue_) {
++                par_drop_full_.fetch_add(1, std::memory_order_relaxed);
++                continue;
++            }
++            par_q_.push_back(ParItem{batch, storage_key, slice.ptr, slice.size, now});
++        }
++    }
++    par_cv_.notify_all();
++}
++
++size_t FileStorage::ParDropAll() {
++    std::deque<ParItem> dropped;
++    {
++        std::lock_guard<std::mutex> lk(par_mu_);
++        dropped.swap(par_q_);
++    }
++    par_drop_staging_.fetch_add(dropped.size(), std::memory_order_relaxed);
++    return dropped.size();  // batch refs released here, outside the lock
++}
++
++void FileStorage::ParWorker() {
++    while (true) {
++        ParItem item;
++        {
++            std::unique_lock<std::mutex> lk(par_mu_);
++            par_cv_.wait_for(lk, std::chrono::milliseconds(200), [this] {
++                return !par_running_.load() || !par_q_.empty();
++            });
++            if (!par_running_.load()) return;
++            if (par_q_.empty()) {
++                lk.unlock();
++                ParMaybeLog(false);
++                continue;
++            }
++            item = std::move(par_q_.front());
++            par_q_.pop_front();
++        }
++        if (std::chrono::steady_clock::now() - item.t > par_max_age_) {
++            par_drop_age_.fetch_add(1, std::memory_order_relaxed);
++        } else {
++            ParPromoteOne(item);
++        }
++        item.batch.reset();
++        ParMaybeLog(false);
++    }
++}
++
++void FileStorage::ParMaybeLog(bool force) {
++    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
++    int64_t last = par_last_log_ns_.load(std::memory_order_relaxed);
++    if (!force && now - last < 10'000'000'000LL) return;
++    if (!force && !par_last_log_ns_.compare_exchange_strong(last, now)) return;
++    LOG(WARNING) << "[PAR] promoted=" << par_promoted_.load()
++                 << " exists=" << par_exists_.load()
++                 << " not_ready=" << par_not_ready_.load()
++                 << " alloc_fail=" << par_alloc_fail_.load()
++                 << " fail=" << par_fail_.load()
++                 << " drop_age=" << par_drop_age_.load()
++                 << " drop_full=" << par_drop_full_.load()
++                 << " drop_pressure=" << par_drop_pressure_.load()
++                 << " drop_staging=" << par_drop_staging_.load();
++}
++
+ tl::expected<void, ErrorCode> FileStorage::ReRegisterOffloadedObjects() {
+     LOG(INFO) << "ReRegisterOffloadedObjects: starting ScanMeta to re-register "
+               << "offloaded objects with master";

@@ -2074,6 +2074,8 @@ def test_mooncake_chain_options_need_the_chain(
             assert validator.is_valid({"generation_servers": config}) == valid
 
 
+_DONOR_SSD_TIER = {"root": "/ssd", "node_capacity": "6400GiB", "dram_per_node": "896GiB"}
+
 _DONOR_LATE_AUTO = {
     "host_budget_per_gpu": "256GiB",
     "store_per_gpu": "192GiB",
@@ -2128,6 +2130,12 @@ _DONOR_LATE_AUTO = {
             {"late_size_per_node": "auto", "late_auto": _DONOR_LATE_AUTO, "late_measured": {}},
             False,
         ),
+        ({"startup_size_per_node": "64GiB", "ssd_tier": _DONOR_SSD_TIER}, True),
+        (
+            {"startup_size_per_node": "64GiB", "ssd_tier": {**_DONOR_SSD_TIER, "dram_per_node": 0}},
+            False,
+        ),
+        ({"startup_size_per_node": "64GiB", "ssd_tier": {"root": "/ssd"}}, False),
     ],
 )
 def test_store_host_donor_rules_match_runtime(

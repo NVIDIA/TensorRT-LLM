@@ -1,0 +1,308 @@
+diff --git a/mooncake-integration/store/store_py.cpp b/mooncake-integration/store/store_py.cpp
+index bfc4dbfa..78fc7531 100644
+--- a/mooncake-integration/store/store_py.cpp
++++ b/mooncake-integration/store/store_py.cpp
+@@ -2596,6 +2596,14 @@ PYBIND11_MODULE(_store, m) {
+                  return real_client ? real_client->get_offload_rpc_read_count()
+                                     : 0;
+              })
++        .def("get_owner_parallel_get_count",
++             [](MooncakeStorePyWrapper &self) -> int64_t {
++                 auto real_client =
++                     std::dynamic_pointer_cast<RealClient>(self.store_);
++                 return real_client
++                            ? real_client->get_owner_parallel_get_count()
++                            : 0;
++             })
+         .def(
+             "get_buffer",
+             [](MooncakeStorePyWrapper &self, const std::string &key) {
+diff --git a/mooncake-store/include/real_client.h b/mooncake-store/include/real_client.h
+index 71752f84..63792dd5 100644
+--- a/mooncake-store/include/real_client.h
++++ b/mooncake-store/include/real_client.h
+@@ -1003,6 +1003,11 @@ class RealClient : public PyClient {
+         return offload_rpc_read_count_.load(std::memory_order_relaxed);
+     }
+ 
++    // [StoreE8] Calls whose SSD owners were read in parallel.
++    int64_t get_owner_parallel_get_count() const {
++        return owner_parallel_get_count_.load(std::memory_order_relaxed);
++    }
++
+     /**
+      * @brief Mount a shared memory file region and return segment ids.
+      *        Protocols with a registration limit split larger regions into
+@@ -1300,6 +1305,7 @@ class RealClient : public PyClient {
+ 
+     // Counts every LOCAL_DISK read served via peer offload-RPC.
+     std::atomic<int64_t> offload_rpc_read_count_{0};
++    std::atomic<int64_t> owner_parallel_get_count_{0};
+ 
+     // Dummy Client manage related members
+     void dummy_client_monitor_func();
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index b1cf8ad6..10d4abaa 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -66,6 +66,9 @@
+ #ifdef USE_ASCEND_DIRECT
+ #include "transport/ascend_transport/ascend_direct_transport/context_manager.h"
+ #endif
++#include <cctype>
++#include <future>
++
+ #ifdef USE_CUDA
+ #include <cuda_runtime.h>
+ #endif
+@@ -89,6 +92,17 @@ namespace mooncake {
+ namespace {
+ constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
+ 
++// Default-ON feature flag: only "0", "false", "off" or "no" disable it. Read
++// per call so a process (or a test) can flip the kill switch at runtime.
++bool EnvFlagDefaultOn(const char *name) {
++    const char *v = std::getenv(name);
++    if (v == nullptr || *v == '\0') return true;
++    std::string s(v);
++    std::transform(s.begin(), s.end(), s.begin(),
++                   [](unsigned char c) { return std::tolower(c); });
++    return !(s == "0" || s == "false" || s == "off" || s == "no");
++}
++
+ size_t DivideRoundUp(size_t value, size_t divisor) {
+     return value / divisor + (value % divisor != 0);
+ }
+@@ -8537,6 +8551,123 @@ RealClient::batch_get_into_multi_buffers_internal(
+         return results;
+     }
+ 
++    // ---- LOCAL_DISK plan: group by owner endpoint ----
++    // LOCAL_DISK: pass user GPU buffers directly as scatter-gather slices.
++    // vLLM pre-registers all GPU KV-cache memory with TransferEngine via
++    // register_buffer(), so the offload RDMA can scatter the on-disk blob
++    // into non-contiguous per-layer GPU destinations natively — no temp
++    // CPU buffer or H2D copy needed.
++    std::unordered_map<std::string,
++                       std::unordered_map<std::string, std::vector<Slice>>>
++        offload_objects;
++    for (auto &[key, op] : valid_local_disk_ops) {
++        if (!op.is_local_disk) continue;
++        const auto &replica = op.replica;
++        if (!replica.is_local_disk_replica()) {
++            LOG(ERROR) << "No LOCAL_DISK replica found for key: " << key;
++            results[op.original_index] =
++                tl::make_unexpected(ErrorCode::INVALID_REPLICA);
++            continue;
++        }
++        std::vector<Slice> user_slices;
++        user_slices.reserve(op.buffers.size());
++        size_t slice_total = 0;
++        for (size_t j = 0; j < op.buffers.size(); ++j) {
++            user_slices.push_back(Slice{op.buffers[j], op.sizes[j]});
++            slice_total += op.sizes[j];
++        }
++        if (slice_total < op.total_size) {
++            LOG(ERROR) << "Slice size too small for key " << key
++                       << ": slices=" << slice_total
++                       << ", total=" << op.total_size;
++            results[op.original_index] =
++                tl::make_unexpected(ErrorCode::INVALID_PARAMS);
++            continue;
++        }
++        offload_objects[replica.get_local_disk_descriptor().transport_endpoint]
++            .emplace(key, std::move(user_slices));
++    }
++    // One owner's restore + pull + checksum. Writes only the results of its
++    // own keys, so owners can run concurrently.
++    auto read_offload_owner =
++        [&](const std::string &endpoint,
++            std::unordered_map<std::string, std::vector<Slice>> &objects) {
++            if (objects.empty()) return;
++            auto read_result =
++                batch_get_into_offload_object_internal(endpoint, objects);
++            // On success: results[original_index] was already pre-filled
++            // with total_size when valid_local_disk_ops was built; nothing
++            // to update. Only overwrite on failure.
++            if (!read_result) {
++                for (auto &[key, slices] : objects) {
++                    auto disk_it = valid_local_disk_ops.find(key);
++                    if (disk_it == valid_local_disk_ops.end()) continue;
++                    LOG(ERROR) << "SSD read failed for key '" << key
++                               << "': " << toString(read_result.error());
++                    results[disk_it->second.original_index] =
++                        tl::make_unexpected(read_result.error());
++                }
++                return;
++            }
++            for (auto &[key, slices] : objects) {
++                auto disk_it = valid_local_disk_ops.find(key);
++                if (disk_it == valid_local_disk_ops.end()) continue;
++                auto &op = disk_it->second;
++                auto checksum_result = client_->VerifyObjectChecksum(
++                    key, slices, op.total_size,
++                    op.query_result.object_checksum);
++                if (!checksum_result) {
++                    results[op.original_index] =
++                        tl::make_unexpected(checksum_result.error());
++                }
++            }
++        };
++    // [StoreE8] Walk this call's SSD owners in parallel (one thread per owner)
++    // and overlap them with the memory BatchGet below, instead of memory
++    // first and then one owner after another. Same keys, bytes, owners and
++    // destinations; only the order of the transfers changes.
++    // Kill switch: MOONCAKE_GET_PARALLEL_OWNERS=0 (serial walk as before).
++    std::vector<std::future<void>> owner_tasks;
++    const bool parallel_owners =
++        !offload_objects.empty() &&
++        (offload_objects.size() > 1 || !valid_operations.empty()) &&
++        EnvFlagDefaultOn("MOONCAKE_GET_PARALLEL_OWNERS");
++    if (parallel_owners) {
++        static std::once_flag e8_logged;
++        std::call_once(e8_logged, [] {
++            LOG(INFO) << "[StoreE8] per-owner parallel get engaged";
++        });
++        owner_parallel_get_count_.fetch_add(1, std::memory_order_relaxed);
++        int device = -1;
++#ifdef USE_CUDA
++        if (cudaGetDevice(&device) != cudaSuccess) {
++            device = -1;
++            (void)cudaGetLastError();
++        }
++#endif
++        owner_tasks.reserve(offload_objects.size());
++        for (auto &[endpoint, objects] : offload_objects) {
++            auto task = [&read_offload_owner, &endpoint = endpoint,
++                         &objects = objects, device]() {
++#ifdef USE_CUDA
++                // Keep the caller's device so copies use the same engine.
++                if (device >= 0) (void)cudaSetDevice(device);
++#else
++                (void)device;
++#endif
++                read_offload_owner(endpoint, objects);
++            };
++            try {
++                owner_tasks.push_back(
++                    std::async(std::launch::async, std::move(task)));
++            } catch (const std::system_error &e) {
++                LOG(WARNING) << "[StoreE8] thread start failed (" << e.what()
++                             << "); reading owner " << endpoint << " inline";
++                read_offload_owner(endpoint, objects);
++            }
++        }
++    }
++
+     // ---- Memory/NOF replica: existing BatchGet path ----
+     if (!valid_operations.empty()) {
+         std::vector<std::string> batch_keys;
+@@ -8589,76 +8720,12 @@ RealClient::batch_get_into_multi_buffers_internal(
+ 
+     // ---- LOCAL_DISK / file-backed replica read paths ----
+     if (!valid_local_disk_ops.empty()) {
+-        // LOCAL_DISK: pass user GPU buffers directly as scatter-gather slices.
+-        // vLLM pre-registers all GPU KV-cache memory with TransferEngine via
+-        // register_buffer(), so the offload RDMA can scatter the on-disk blob
+-        // into non-contiguous per-layer GPU destinations natively — no temp
+-        // CPU buffer or H2D copy needed.
+         {
+-            std::unordered_map<
+-                std::string,
+-                std::unordered_map<std::string, std::vector<Slice>>>
+-                offload_objects;
+-
+-            for (auto &[key, op] : valid_local_disk_ops) {
+-                if (!op.is_local_disk) continue;
+-                const auto &replica = op.replica;
+-                if (!replica.is_local_disk_replica()) {
+-                    LOG(ERROR)
+-                        << "No LOCAL_DISK replica found for key: " << key;
+-                    results[op.original_index] =
+-                        tl::make_unexpected(ErrorCode::INVALID_REPLICA);
+-                    continue;
+-                }
+-                std::vector<Slice> user_slices;
+-                user_slices.reserve(op.buffers.size());
+-                size_t slice_total = 0;
+-                for (size_t j = 0; j < op.buffers.size(); ++j) {
+-                    user_slices.push_back(Slice{op.buffers[j], op.sizes[j]});
+-                    slice_total += op.sizes[j];
+-                }
+-                if (slice_total < op.total_size) {
+-                    LOG(ERROR) << "Slice size too small for key " << key
+-                               << ": slices=" << slice_total
+-                               << ", total=" << op.total_size;
+-                    results[op.original_index] =
+-                        tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+-                    continue;
+-                }
+-                offload_objects[replica.get_local_disk_descriptor()
+-                                    .transport_endpoint]
+-                    .emplace(key, std::move(user_slices));
+-            }
+-
+-            for (auto &[endpoint, objects] : offload_objects) {
+-                if (objects.empty()) continue;
+-                auto read_result =
+-                    batch_get_into_offload_object_internal(endpoint, objects);
+-                // On success: results[original_index] was already pre-filled
+-                // with total_size when valid_local_disk_ops was built; nothing
+-                // to update. Only overwrite on failure.
+-                if (!read_result) {
+-                    for (auto &[key, slices] : objects) {
+-                        auto disk_it = valid_local_disk_ops.find(key);
+-                        if (disk_it == valid_local_disk_ops.end()) continue;
+-                        LOG(ERROR) << "SSD read failed for key '" << key
+-                                   << "': " << toString(read_result.error());
+-                        results[disk_it->second.original_index] =
+-                            tl::make_unexpected(read_result.error());
+-                    }
+-                    continue;
+-                }
+-                for (auto &[key, slices] : objects) {
+-                    auto disk_it = valid_local_disk_ops.find(key);
+-                    if (disk_it == valid_local_disk_ops.end()) continue;
+-                    auto &op = disk_it->second;
+-                    auto checksum_result = client_->VerifyObjectChecksum(
+-                        key, slices, op.total_size,
+-                        op.query_result.object_checksum);
+-                    if (!checksum_result) {
+-                        results[op.original_index] =
+-                            tl::make_unexpected(checksum_result.error());
+-                    }
++            if (parallel_owners) {
++                for (auto &task : owner_tasks) task.get();
++            } else {
++                for (auto &[endpoint, objects] : offload_objects) {
++                    read_offload_owner(endpoint, objects);
+                 }
+             }
+ 
+@@ -9035,7 +9102,25 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
+ 
+ std::map<std::string, std::vector<Replica::Descriptor>>
+ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
+-    auto query_results = client_->BatchQuery(keys);
++    // [StoreT] This is a metadata lookup (callers use it as a placement hint
++    // and re-resolve in the get). The lease-granting BatchQuery counts it as a
++    // real read at the master: one more get + cache hit per key and a
++    // promotion-on-hit candidate, so hint + get reach an admission threshold
++    // of 2 inside one load. The read-only admin query returns the same
++    // replica list with no lease, no promotion and no metrics. Off by
++    // default (it matters only with promotion-on-hit admission):
++    // MOONCAKE_REPLICA_DESC_READONLY=1 turns it on.
++    const char *read_only_env = std::getenv("MOONCAKE_REPLICA_DESC_READONLY");
++    const bool read_only =
++        read_only_env != nullptr && std::string(read_only_env) == "1";
++    static std::once_flag t_logged;
++    std::call_once(t_logged, [read_only] {
++        LOG(INFO) << "[StoreT] batch_get_replica_desc "
++                  << (read_only ? "read-only (no lease/promotion/metrics)"
++                                : "lease-granting");
++    });
++    auto query_results = read_only ? client_->BatchQueryReadOnly(keys)
++                                   : client_->BatchQuery(keys);
+     std::map<std::string, std::vector<Replica::Descriptor>> replica_map;
+     if (query_results.size() != keys.size()) {
+         LOG(ERROR) << "Batch query response size mismatch in "
