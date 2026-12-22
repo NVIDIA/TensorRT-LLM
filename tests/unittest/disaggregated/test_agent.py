@@ -518,7 +518,8 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             )
             self.assertNotIn("device_list", base_config.call_args.kwargs["backend_params"])
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 0)
-            self.assertEqual(warnings, [])
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("ucx_devices has no effect on the LIBFABRIC backend", warnings[0])
 
             transfer_mod._create_nixl_agent(
                 "efa_explicit", rank=0, world_size=1, progress_thread_delay_us=2000

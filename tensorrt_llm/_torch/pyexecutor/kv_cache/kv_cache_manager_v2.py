@@ -45,7 +45,9 @@ import numpy as np
 import torch
 from strenum import StrEnum
 
-from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import resolve_nixl_ucx_device_list
+from tensorrt_llm._torch.disaggregation.nixl.ucx_device_selection import (
+    resolve_nixl_ucx_device_list,
+)
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled

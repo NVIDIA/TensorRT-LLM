@@ -601,10 +601,10 @@ aside before a rank opens it.
 
 **Transport.** `transport: {kind: nixl}` (the default) moves pages with one-sided
 NIXL RDMA. Set `transport.ucx_devices` to a device string or a
-[per-GPU mapping](disagg-serving.md#select-ucx-devices-by-gpu) for the reader and donor.
+[per-GPU mapping](disagg-serving.md#select-ucx-devices-by-gpu) for the remote cache level and donor.
 
 **Migrating UCX templates.** Replace `{GPU}` and `{SIBLING_GPU}` strings with explicit device names.
-For example, on a four-GPU node where the rail numbers match the physical GPU indices,
+For example, on a four-GPU node where the rail numbers match the nvidia-smi indices,
 replace `"rdma_vf_rail{GPU}:1"` with this mapping under `kv_cache_config.remote_cache_config`.
 
 ```yaml
@@ -617,7 +617,7 @@ transport:
     "3": "rdma_vf_rail3:1"
 ```
 
-For the previous `"rdma_vf_rail{SIBLING_GPU}:1"` behavior, use rails 1, 0, 3, 2 for GPUs 0, 1, 2, 3 respectively.
+For the previous `"rdma_vf_rail{SIBLING_GPU}:1"` behavior, use rails 1, 0, 3, 2 for nvidia-smi indices 0, 1, 2, 3 respectively.
 Check the GPU and NIC numbering on each node before sharing a mapping across workers.
 
 `transport: {kind: fabric}` donates CUDA fabric memory, which claimants in the

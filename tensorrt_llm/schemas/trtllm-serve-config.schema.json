@@ -878,26 +878,30 @@
         "ucx_devices": {
           "anyOf": [
             {
-              "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
-              "type": "string"
-            },
-            {
-              "additionalProperties": {
-                "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
-                "type": "string"
-              },
-              "minProperties": 1,
-              "propertyNames": {
-                "pattern": "^(0|[1-9][0-9]*)$"
-              },
-              "type": "object"
+              "oneOf": [
+                {
+                  "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": {
+                    "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
+                    "type": "string"
+                  },
+                  "minProperties": 1,
+                  "propertyNames": {
+                    "pattern": "^(0|[1-9][0-9]*)$"
+                  },
+                  "type": "object"
+                }
+              ]
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Select devices for the Python transceiver's C++ NIXL UCX agent. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Use literal device names with optional port :1. None keeps the UCX defaults.",
+          "description": "Selects the UCX devices of the C++ NIXL agent of the Python transceiver. The value is a comma-separated list of UCX device names, each with optional port :1, for example 'mlx5_0:1,mlx5_1'. The value can also map the nvidia-smi index of each GPU to such a list. A set value overrides UCX_NET_DEVICES for these agents. None keeps the UCX environment of the process. Only the NIXL UCX backend uses this value.",
           "status": "prototype",
           "title": "Ucx Devices"
         }
@@ -7973,26 +7977,30 @@
         "ucx_devices": {
           "anyOf": [
             {
-              "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
-              "type": "string"
-            },
-            {
-              "additionalProperties": {
-                "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
-                "type": "string"
-              },
-              "minProperties": 1,
-              "propertyNames": {
-                "pattern": "^(0|[1-9][0-9]*)$"
-              },
-              "type": "object"
+              "oneOf": [
+                {
+                  "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": {
+                    "pattern": "^\\s*[^\\s,:{}]+(:1?)?\\s*(,\\s*[^\\s,:{}]+(:1?)?\\s*)*$",
+                    "type": "string"
+                  },
+                  "minProperties": 1,
+                  "propertyNames": {
+                    "pattern": "^(0|[1-9][0-9]*)$"
+                  },
+                  "type": "object"
+                }
+              ]
             },
             {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Select devices for the remote cache reader and donor. Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') or map each active GPU's local nvidia-smi index to a list. Use literal device names with optional port :1. None keeps the UCX defaults.",
+          "description": "Selects the UCX devices of the NIXL agents of the remote cache level and donor. The value is a comma-separated list of UCX device names, each with optional port :1, for example 'mlx5_0:1,mlx5_1'. The value can also map the nvidia-smi index of each GPU to such a list. A set value overrides UCX_NET_DEVICES for these agents. None keeps the UCX environment of the process. Only the NIXL UCX backend uses this value.",
           "status": "prototype",
           "title": "Ucx Devices"
         }

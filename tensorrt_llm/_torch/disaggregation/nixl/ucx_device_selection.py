@@ -19,15 +19,18 @@ import re
 from tensorrt_llm.llmapi.llm_args import UCX_DEVICES_PATTERN, UcxDevices
 
 
-def _nvml_gpu_index(cuda_ordinal: int) -> int:
-    """Match a CUDA ordinal to its nvidia-smi index even when CUDA enumerates GPUs differently."""
+def _nvidia_smi_index(cuda_ordinal: int) -> int:
+    """Find the nvidia-smi index of a CUDA device through its PCI bus ID."""
     import pynvml
-    from cuda.core import Device
+    import torch
 
-    bus_id = Device(cuda_ordinal).pci_bus_id
+    properties = torch.cuda.get_device_properties(cuda_ordinal)
+    pci_bus_id = (
+        f"{properties.pci_domain_id:x}:{properties.pci_bus_id:x}:{properties.pci_device_id:x}"
+    )
     pynvml.nvmlInit()
     try:
-        return pynvml.nvmlDeviceGetIndex(pynvml.nvmlDeviceGetHandleByPciBusId(bus_id))
+        return pynvml.nvmlDeviceGetIndex(pynvml.nvmlDeviceGetHandleByPciBusId(pci_bus_id))
     finally:
         pynvml.nvmlShutdown()
 
@@ -41,17 +44,20 @@ def resolve_nixl_ucx_device_list(
             import torch
 
             cuda_ordinal = torch.cuda.current_device()
-        gpu = _nvml_gpu_index(cuda_ordinal)
-        if gpu not in ucx_devices:
-            raise ValueError(f"ucx_devices has no entry for physical GPU {gpu}")
-        devices = ucx_devices[gpu]
+        gpu_index = _nvidia_smi_index(cuda_ordinal)
+        if gpu_index not in ucx_devices:
+            raise ValueError(
+                f"ucx_devices has no entry for nvidia-smi index {gpu_index} "
+                f"(CUDA device {cuda_ordinal})"
+            )
+        net_devices = ucx_devices[gpu_index]
     else:
-        devices = ucx_devices
+        net_devices = ucx_devices
 
     # Standalone donors can supply a device string without going through the LLM config.
-    if not re.fullmatch(UCX_DEVICES_PATTERN, devices):
+    if not re.fullmatch(UCX_DEVICES_PATTERN, net_devices):
         raise ValueError(
-            f"Invalid ucx_devices {devices!r}. Use literal device names with optional port :1."
+            f"Invalid ucx_devices {net_devices!r}. Use literal device names with optional port :1."
         )
     # NIXL splits on comma-space and appends port 1 to each device name.
-    return ", ".join(entry.partition(":")[0].strip() for entry in devices.split(","))
+    return ", ".join(entry.partition(":")[0].strip() for entry in net_devices.split(","))

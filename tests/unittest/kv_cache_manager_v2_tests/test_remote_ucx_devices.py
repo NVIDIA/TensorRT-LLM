@@ -23,34 +23,47 @@ from unittest import mock
 
 import pytest
 
-from tensorrt_llm._torch.disaggregation.nixl import ucx_devices
-from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import resolve_nixl_ucx_device_list
+from tensorrt_llm._torch.disaggregation.nixl import ucx_device_selection
+from tensorrt_llm._torch.disaggregation.nixl.ucx_device_selection import (
+    resolve_nixl_ucx_device_list,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import make_donor
 
 
 @pytest.mark.cpu_only
-def test_ucx_device_list_uses_physical_gpu():
+def test_ucx_device_list_follows_nvidia_smi_index_of_current_device():
     nvml = mock.Mock()
     nvml.nvmlDeviceGetIndex.return_value = 3
-    cuda_core = mock.Mock()
-    cuda_core.Device.return_value.pci_bus_id = "0000:41:00.0"
-    with mock.patch.dict(sys.modules, {"cuda.core": cuda_core, "pynvml": nvml}):
-        devices = {0: "mlx5_0", 3: "mlx5_7:1,mlx5_2"}
-        assert resolve_nixl_ucx_device_list(devices, cuda_ordinal=0) == "mlx5_7, mlx5_2"
-        cuda_core.Device.assert_called_once_with(0)
-        nvml.nvmlDeviceGetHandleByPciBusId.assert_called_once_with("0000:41:00.0")
-        with pytest.raises(ValueError, match="physical GPU 3"):
-            resolve_nixl_ucx_device_list({0: "mlx5_0"}, cuda_ordinal=0)
+    properties = types.SimpleNamespace(pci_domain_id=2, pci_bus_id=0x41, pci_device_id=3)
+    devices = {0: "mlx5_0", 3: "mlx5_7:1,mlx5_2"}
+    with (
+        mock.patch.dict(sys.modules, {"pynvml": nvml}),
+        mock.patch("torch.cuda.current_device", return_value=1),
+        mock.patch("torch.cuda.get_device_properties", return_value=properties) as get_properties,
+    ):
+        assert resolve_nixl_ucx_device_list(devices) == "mlx5_7, mlx5_2"
+        get_properties.assert_called_once_with(1)
+        nvml.nvmlDeviceGetHandleByPciBusId.assert_called_once_with("2:41:3")
+        with pytest.raises(ValueError, match="nvidia-smi index 3"):
+            resolve_nixl_ucx_device_list({0: "mlx5_0"})
+    assert nvml.nvmlShutdown.call_count == 2
+    with pytest.raises(ValueError, match="ucx_devices"):
+        resolve_nixl_ucx_device_list("rail{GPU}:1")
 
 
-@pytest.mark.cpu_only
-def test_ucx_device_list_rejects_invalid_strings():
-    for devices in ("mlx5_0:2", "mlx5_0:1,", ":1", "rail{GPU}:1", "rail{SIBLING_GPU}"):
-        with pytest.raises(ValueError, match="ucx_devices"):
-            resolve_nixl_ucx_device_list(devices)
+def _nvidia_smi_index_by_uuid(cuda_ordinal):
+    import pynvml
+    import torch
+
+    pynvml.nvmlInit()
+    try:
+        uuid = f"GPU-{torch.cuda.get_device_properties(cuda_ordinal).uuid}"
+        return pynvml.nvmlDeviceGetIndex(pynvml.nvmlDeviceGetHandleByUUID(uuid))
+    finally:
+        pynvml.nvmlShutdown()
 
 
-class TestNixlUcxBackendParams(unittest.TestCase):
+class TestNixlAgentDeviceList(unittest.TestCase):
     # Not cpu_only: the NIXL donor registers its memory with a CUDA context current.
     def test_the_donor_agent_gets_the_device_list(self):
         """The donor's NIXL agent is created with `device_list` in its backend parameters."""
@@ -87,16 +100,14 @@ class TestNixlUcxBackendParams(unittest.TestCase):
                 transport="nixl",
                 chunk_bytes=2 << 20,
                 device=0,
-                ucx_devices={3: "mlx5_0:1,mlx5_3:1"},
+                ucx_devices={_nvidia_smi_index_by_uuid(0): "mlx5_0:1,mlx5_3:1"},
             )
             with (
                 mock.patch.dict(sys.modules, {binding.__name__: binding}),
                 mock.patch("torch.cuda.current_device", return_value=1),
-                mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=3) as nvml,
             ):
                 donor.start()
                 donor.close()
-            nvml.assert_called_once_with(0)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(configs), 1)
@@ -119,15 +130,42 @@ class TestNixlUcxBackendParams(unittest.TestCase):
                 transport={"kind": "nixl", "ucx_devices": {2: "mlx5_0:1,mlx5_3:1"}},
             )
             with (
-                mock.patch("torch.cuda.current_device", return_value=0),
-                mock.patch.object(ucx_devices, "_nvml_gpu_index", return_value=2) as nvml,
+                mock.patch("torch.cuda.current_device", return_value=1),
+                mock.patch.object(
+                    ucx_device_selection, "_nvidia_smi_index", return_value=2
+                ) as nvidia_smi_index,
             ):
                 manager._add_remote_level(config, tiers)
-            nvml.assert_called_once_with(0)
+            nvidia_smi_index.assert_called_once_with(1)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(tiers), 1)
         self.assertEqual(tiers[0].transfer.backend_params, {"device_list": "mlx5_0, mlx5_3"})
+
+    @pytest.mark.cpu_only
+    def test_a_rank_without_a_remote_level_does_not_select_devices(self):
+        """A rank without a remote level does not look up its GPU for a remote cache reader."""
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+        from tensorrt_llm.llmapi.llm_args import RemoteCacheConfig
+
+        manager = object.__new__(KVCacheManagerV2)
+        manager.is_draft = False
+        manager.mapping = types.SimpleNamespace(rank=0)
+        manager._remote_donor = None
+        directory = tempfile.mkdtemp(prefix="kvcm2_ucx_devices_")
+        try:
+            tiers = []
+            config = RemoteCacheConfig(
+                directory=directory,
+                donor={"size": 1 << 30, "ranks": [1]},
+                transport={"kind": "nixl", "ucx_devices": {5: "mlx5_0"}},
+            )
+            with mock.patch.object(ucx_device_selection, "_nvidia_smi_index") as nvidia_smi_index:
+                manager._add_remote_level(config, tiers)
+            nvidia_smi_index.assert_not_called()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        self.assertEqual(tiers, [])
 
 
 if __name__ == "__main__":

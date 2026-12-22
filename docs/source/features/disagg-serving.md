@@ -230,13 +230,17 @@ The following `cache_transceiver_config` fields configure the C++ NIXL bindings 
 
 #### Select UCX devices by GPU
 
-Set `cache_transceiver_config.ucx_devices` for KV handoff with the Python transceiver and the C++ NIXL UCX agent.
-Set `kv_cache_config.remote_cache_config.transport.ucx_devices` independently for remote cache reads and writes.
-Omit either field to keep the UCX settings for that agent.
+Set `cache_transceiver_config.ucx_devices` to select the UCX devices for the KV cache transfers of the Python transceiver.
+Set `kv_cache_config.remote_cache_config.transport.ucx_devices` to select the UCX devices of the remote cache level and donor.
+The two fields are independent.
+If you omit a field, its agents keep the UCX environment of the process, for example `UCX_NET_DEVICES`.
+A set field overrides `UCX_NET_DEVICES` for its agents.
+Only the NIXL UCX backend uses the device names. On LIBFABRIC, the device names have no effect.
 
-Each field accepts a comma-separated device string or a mapping keyed by the local GPU indices shown by `nvidia-smi`.
-NIXL uses port 1. The mapping uses the GPU's PCI bus ID to look up its index through NVML.
-For example, if a worker's CUDA device 0 is physical GPU 3, it selects the entry for GPU 3 regardless of rank.
+Each field accepts one of two forms:
+
+- A comma-separated list of device names, for example `"mlx5_0:1,mlx5_1"`. A name can have the port `:1`. NIXL always uses port 1. All ranks use the same list.
+- A mapping from the nvidia-smi index of a GPU to such a list. Each rank finds the nvidia-smi index of its CUDA device through the PCI bus ID and NVML. For example, if CUDA device 0 of a worker has nvidia-smi index 3, the worker uses the entry `"3"`. The rank number has no effect.
 
 ```yaml
 cache_transceiver_config:
@@ -246,12 +250,14 @@ cache_transceiver_config:
     "3": "mlx5_7:1,mlx5_2:1"
 ```
 
-Include every GPU that uses the agent. A missing entry fails initialization.
-Workers can share this mapping across nodes with the same GPU and NIC layout.
+Write each nvidia-smi index as a quoted string. YAML can read an unquoted number with a leading zero as an octal number.
+The nvidia-smi index is the index in the container of the worker. A container that gets only some of the GPUs numbers them from 0.
+Include an entry for each GPU that runs a transceiver or a remote cache level. A missing entry stops the initialization of that rank.
+A remote cache donor with a missing entry does not start. It writes a failure marker in the rendezvous directory.
+Workers can share a mapping across nodes that have the same GPU and NIC layout.
 
-A fixed string such as `"mlx5_0:1,mlx5_1:1"` gives every rank the same device list.
-The mapping limits the devices available to each agent. It does not balance traffic between them.
-Compare throughput and tail latency with the UCX defaults for each workload, especially when GPUs share NICs.
+The mapping limits the devices that each agent can use. It does not balance traffic between them.
+Compare throughput and tail latency with and without the field for each workload, especially when GPUs share NICs.
 
 #### KV transfer lifecycle enforcement (PACT)
 

@@ -31,11 +31,12 @@ from typing import (TYPE_CHECKING, Annotated, Any, Callable, ClassVar, Dict,
 
 import torch
 import yaml
-from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict
+from pydantic import (AliasChoices, BaseModel, BeforeValidator, ConfigDict,
+                      Discriminator)
 from pydantic import Field as PydanticField
 from pydantic import (NonNegativeFloat, NonNegativeInt, PositiveInt,
                       PrivateAttr, SerializerFunctionWrapHandler, StrictInt,
-                      TypeAdapter, ValidationInfo, field_validator,
+                      Tag, TypeAdapter, ValidationInfo, field_validator,
                       model_serializer, model_validator)
 from strenum import StrEnum
 from transformers import PreTrainedTokenizerBase
@@ -7278,8 +7279,21 @@ REMOTE_CACHE_DONOR_RESERVE_BYTES = 24 << 30
 # NIXL uses port 1 for each device.
 _UCX_DEVICE_ENTRY = r"\s*[^\s,:{}]+(:1?)?\s*"
 UCX_DEVICES_PATTERN = rf"^{_UCX_DEVICE_ENTRY}(,{_UCX_DEVICE_ENTRY})*$"
-_UcxDeviceList = Annotated[str, PydanticField(pattern=UCX_DEVICES_PATTERN)]
 _GPU_INDEX_PATTERN = r"^(0|[1-9][0-9]*)$"
+
+
+def _reject_gpu_templates(value: object) -> object:
+    """Reject {GPU} and {SIBLING_GPU} with a message that tells how to replace them."""
+    if isinstance(value, str) and ("{" in value or "}" in value):
+        raise ValueError(
+            "ucx_devices does not expand {GPU} or {SIBLING_GPU}. "
+            "Map the nvidia-smi index of each GPU to literal device names.")
+    return value
+
+
+_UcxNetDevices = Annotated[str,
+                           PydanticField(pattern=UCX_DEVICES_PATTERN),
+                           BeforeValidator(_reject_gpu_templates)]
 
 
 def _normalize_gpu_keys(value: object) -> object:
@@ -7296,20 +7310,33 @@ def _normalize_gpu_keys(value: object) -> object:
     return devices
 
 
-_UcxDeviceMap = Annotated[
-    dict[_StrictNonNegativeInt, _UcxDeviceList],
+_UcxNetDevicesByGpu = Annotated[
+    dict[_StrictNonNegativeInt, _UcxNetDevices],
     PydanticField(
         min_length=1,
         json_schema_extra={"propertyNames": {
             "pattern": _GPU_INDEX_PATTERN
         }}),
     BeforeValidator(_normalize_gpu_keys)]
-UcxDevices: TypeAlias = _UcxDeviceList | _UcxDeviceMap
+
+
+def _ucx_devices_form(value: object) -> str:
+    return "devices_by_gpu" if isinstance(value, dict) else "devices"
+
+
+_TaggedUcxNetDevices = Annotated[_UcxNetDevices, Tag("devices")]
+_TaggedUcxNetDevicesByGpu = Annotated[_UcxNetDevicesByGpu,
+                                      Tag("devices_by_gpu")]
+UcxDevices: TypeAlias = Annotated[_TaggedUcxNetDevices
+                                  | _TaggedUcxNetDevicesByGpu,
+                                  Discriminator(_ucx_devices_form)]
 _UCX_DEVICES_DESCRIPTION = (
-    "Use a comma-separated list of UCX devices (for example 'mlx5_0:1,mlx5_1:1') "
-    "or map each active GPU's local nvidia-smi index to a list. "
-    "Use literal device names with optional port :1. "
-    "None keeps the UCX defaults.")
+    "The value is a comma-separated list of UCX device names, each with "
+    "optional port :1, for example 'mlx5_0:1,mlx5_1'. "
+    "The value can also map the nvidia-smi index of each GPU to such a list. "
+    "A set value overrides UCX_NET_DEVICES for these agents. "
+    "None keeps the UCX environment of the process. "
+    "Only the NIXL UCX backend uses this value.")
 
 
 class RemoteNixlTransportConfig(StrictBaseModel):
@@ -7324,8 +7351,8 @@ class RemoteNixlTransportConfig(StrictBaseModel):
     ucx_devices: Optional[UcxDevices] = Field(
         default=None,
         status="prototype",
-        description="Select devices for the remote cache reader and donor. " +
-        _UCX_DEVICES_DESCRIPTION)
+        description="Selects the UCX devices of the NIXL agents of the remote "
+        "cache level and donor. " + _UCX_DEVICES_DESCRIPTION)
 
     transfer_timeout_s: _RemoteTimeoutSeconds = Field(
         default=30.0,
@@ -8511,9 +8538,8 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     ucx_devices: Optional[UcxDevices] = Field(
         default=None,
         status="prototype",
-        description=
-        "Select devices for the Python transceiver's C++ NIXL UCX agent. " +
-        _UCX_DEVICES_DESCRIPTION)
+        description="Selects the UCX devices of the C++ NIXL agent of the "
+        "Python transceiver. " + _UCX_DEVICES_DESCRIPTION)
 
     nixl_num_workers: Optional[PositiveInt] = Field(
         default=None,

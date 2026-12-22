@@ -54,7 +54,9 @@ from collections.abc import Callable, Iterator
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Optional
 
-from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import resolve_nixl_ucx_device_list
+from tensorrt_llm._torch.disaggregation.nixl.ucx_device_selection import (
+    resolve_nixl_ucx_device_list,
+)
 from tensorrt_llm.llmapi.llm_args import (
     REMOTE_CACHE_CHUNK_BYTES,
     REMOTE_CACHE_DONOR_RESERVE_BYTES,
@@ -1126,7 +1128,7 @@ def start_donation(
     prefer_gpu_numa_node: bool = True,
 ) -> RemoteMemDonor:
     """Start donating ``remote_config.donor.size`` bytes of host memory near CUDA device `device`, in the background.
-    Every start error, UCX device token resolution included, surfaces as the donor's failure marker."""
+    Every start error, UCX device selection included, surfaces as the donor's failure marker."""
     donor = _donor_for(remote_config, device, prefer_gpu_numa_node=prefer_gpu_numa_node)
     directory = donor.directory
     donor.start_in_background()

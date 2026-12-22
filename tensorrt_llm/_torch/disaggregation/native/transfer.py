@@ -113,7 +113,9 @@ from tensorrt_llm._torch.disaggregation.native.perf_logger import PerfTimer, per
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
 from tensorrt_llm._torch.disaggregation.nixl.agent import NixlTransferAgent
-from tensorrt_llm._torch.disaggregation.nixl.ucx_devices import resolve_nixl_ucx_device_list
+from tensorrt_llm._torch.disaggregation.nixl.ucx_device_selection import (
+    resolve_nixl_ucx_device_list,
+)
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind
 from tensorrt_llm._torch.disaggregation.resource.utils import (
@@ -7083,8 +7085,14 @@ def _create_nixl_agent(
         # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
         resolved_num_workers = num_threads + num_workers
     kwargs = {}
-    if ucx_devices is not None and backend == "UCX" and normalize is not None:
-        kwargs["device_list"] = resolve_nixl_ucx_device_list(ucx_devices)
+    if ucx_devices is not None and normalize is not None:
+        if backend == "UCX":
+            kwargs["device_list"] = resolve_nixl_ucx_device_list(ucx_devices)
+        else:
+            logger.warning(
+                f"ucx_devices has no effect on the {backend} backend. "
+                "Only the NIXL UCX backend uses it."
+            )
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
     return NixlTransferAgent(
