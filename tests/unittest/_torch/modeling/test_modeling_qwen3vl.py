@@ -26,7 +26,7 @@ from PIL import Image
 from transformers import PretrainedConfig, PreTrainedTokenizerFast, Qwen2Tokenizer, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
-from utils.llm_data import llm_models_root
+from utils.llm_data import get_checkpoint, llm_models_root
 
 from tensorrt_llm import mpi_rank
 from tensorrt_llm._torch.model_config import (
@@ -1811,11 +1811,9 @@ def _install_qwen_media_tokenizer(
 def test_qwen2_media_prefix_cache_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     from transformers import AutoTokenizer
 
-    root = llm_models_root()
-    model = Path("multimodals/Qwen2-VL-7B-Instruct")
-    if root is None or not (root / model / "tokenizer.json").is_file():
-        pytest.skip("Qwen2-VL-7B-Instruct tokenizer is unavailable")
-    tokenizer = AutoTokenizer.from_pretrained(root / model, local_files_only=True)
+    path = get_checkpoint("Qwen3/Qwen3-VL-8B-Instruct")
+    # Exercise the left padding option that Qwen2-VL passes to the tokenizer.
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, padding_side="left")
     assert isinstance(tokenizer, PreTrainedTokenizerFast)
     assert tokenizer.init_kwargs["padding_side"] == "left"
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
