@@ -2948,6 +2948,40 @@ def test_KvCacheConfig_defer_generation_only_release():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("field,on", [
+    ("defer_context_only_release", True),
+    ("context_prefetch_blocks", 24000),
+])
+def test_KvCacheConfig_host_helper_fields_need_v2(field, on):
+    assert getattr(KvCacheConfig(), field) in (False, 0)
+    assert getattr(KvCacheConfig(**{field: on}), field) == on
+    with pytest.raises(ValidationError, match=f"{field} requires"):
+        KvCacheConfig(**{field: on, "use_kv_cache_manager_v2": False})
+
+
+@pytest.mark.cpu_only
+def test_KvCacheConfig_deferred_release_thread_needs_a_deferral():
+    assert KvCacheConfig().deferred_release_thread is False
+    for defer in ("defer_generation_only_release",
+                  "defer_context_only_release"):
+        assert KvCacheConfig(deferred_release_thread=True, **{
+            defer: True
+        }).deferred_release_thread
+    with pytest.raises(ValidationError, match="needs defer_generation_only"):
+        KvCacheConfig(deferred_release_thread=True)
+
+
+@pytest.mark.cpu_only
+def test_KvCacheConfig_context_prefetch_limits():
+    with pytest.raises(ValidationError, match="requires enable_block_reuse"):
+        KvCacheConfig(context_prefetch_blocks=8, enable_block_reuse=False)
+    KvCacheConfig(context_prefetch_blocks=0, enable_block_reuse=False)
+    KvCacheConfig(context_prefetch_blocks=(1 << 31) - 1)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(context_prefetch_blocks=1 << 31)
+
+
+@pytest.mark.cpu_only
 def test_KvCacheConfig_disagg_completion_reservation() -> None:
     assert KvCacheConfig().enable_disagg_completion_reservation is False
     field = KvCacheConfig.model_fields["enable_disagg_completion_reservation"]

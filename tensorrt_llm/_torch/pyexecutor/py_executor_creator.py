@@ -1877,28 +1877,34 @@ def _create_py_executor(
                     "decode-only worker, disable it.")
         skip_est = True
 
-    kv_cache_creator = KvCacheCreator(
-        model_engine=model_engine,
-        mapping=mapping,
-        net_max_seq_len=net_max_seq_len,
-        kv_connector_manager=kv_connector_manager,
-        max_num_tokens=max_num_tokens,
-        max_beam_width=max_beam_width,
-        tokens_per_block=tokens_per_block,
-        max_seq_len=max_seq_len,
-        max_batch_size=max_batch_size,
-        kv_cache_config=kv_cache_config,
-        llm_args=llm_args,
-        speculative_config=spec_config,
-        profiling_stage_data=profiling_stage_data,
-        sparse_attention_config=sparse_attention_config,
-        execution_stream=execution_stream,
-        draft_config=draft_config,
-        gen_preemption_headroom=getattr(model_engine, "gen_preemption_headroom",
-                                        0),
-        skip_est=skip_est,
-        is_disagg=is_disagg,
-    )
+    try:
+        kv_cache_creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=mapping,
+            net_max_seq_len=net_max_seq_len,
+            kv_connector_manager=kv_connector_manager,
+            max_num_tokens=max_num_tokens,
+            max_beam_width=max_beam_width,
+            tokens_per_block=tokens_per_block,
+            max_seq_len=max_seq_len,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            llm_args=llm_args,
+            speculative_config=spec_config,
+            profiling_stage_data=profiling_stage_data,
+            sparse_attention_config=sparse_attention_config,
+            execution_stream=execution_stream,
+            draft_config=draft_config,
+            gen_preemption_headroom=getattr(model_engine,
+                                            "gen_preemption_headroom", 0),
+            skip_est=skip_est,
+            is_disagg=is_disagg,
+        )
+    except (NotImplementedError, ValueError):
+        # Resolving the manager can reject V2-only fields after connector startup.
+        if kv_connector_manager is not None:
+            kv_connector_manager.shutdown()
+        raise
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
     if not skip_est:

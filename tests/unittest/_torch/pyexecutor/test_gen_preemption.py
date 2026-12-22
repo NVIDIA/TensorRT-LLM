@@ -556,6 +556,17 @@ def test_kv_block_keeps_draft_state_without_charging_a_policy_pause(preemption):
     assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
 
 
+def test_kv_block_recycled_id_does_not_inherit_a_policy_pause():
+    p = policy()
+    req = request(1)
+    p.observe([req], 100.0)
+    p._pause(req)
+    assert p.paused_ids == {1}
+    p.observe([request(1)], 101.0)
+    assert not p.paused_ids
+    assert p._reqs[1].pauses == 0
+
+
 def test_kv_block_drops_draft_protection_when_ownership_ends():
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput

@@ -18,6 +18,7 @@ from tensorrt_llm.logger import logger
 
 from ..llm_request import LlmRequest, LlmRequestState
 from .gen_admission_queue import STATS_LOG_PERIOD_S, GenAdmissionConfig, GenAdmissionWaitingQueue
+from .scheduler import request_lifetime
 
 
 def paused_cap(max_num_active_requests: int) -> int:
@@ -89,6 +90,7 @@ class _Req:  # per-request state; times are rank 0's clock
     resumed_at_iter: Optional[int] = None
     sacrificed: bool = False
     laxity_resume_t: Optional[float] = None
+    lifetime: object | None = None
 
 
 class GenPreemption:
@@ -214,8 +216,15 @@ class GenPreemption:
             rid = req.py_request_id
             seen.add(rid)
             r = self._reqs.get(rid)
+            lifetime = request_lifetime(req)
+            if r is not None and r.lifetime is not lifetime:
+                self._on_left(r, target_ready)
+                self._paused.pop(rid, None)
+                self._resumed_ids.discard(rid)
+                self._forced_resumed_ids.discard(rid)
+                r = None
             if r is None:
-                r = self._reqs[rid] = _Req(order=self._order, first_seen=now)
+                r = self._reqs[rid] = _Req(order=self._order, first_seen=now, lifetime=lifetime)
                 self._order += 1
             if r.first_seen is None:
                 r.first_seen = now

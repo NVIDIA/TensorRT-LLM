@@ -306,6 +306,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _ctx_decoder_held = False
     _gen_init_pause_after_release = False
     _gen_release_pending = False
+    _gen_init_paused = False
     _reclaimed_pages = False
     # scheduler_config.context_prefetch_hold / context_demote_no_walk (see __init__).
     _prefetch_hold = False
@@ -1004,6 +1005,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         if defer_remote_tail_context and remote_mode is not None:
             return False
         return exclusive_remote_mode is None or remote_mode == exclusive_remote_mode
+
+    @property
+    def tracks_generation_releases(self) -> bool:
+        return self._gen_init_pause_after_release
+
+    @property
+    def tracks_completed_prefills(self) -> bool:
+        return self._ctx_prompt_records is not None
+
+    @property
+    def caches_prefill_estimates(self) -> bool:
+        return self.tracks_completed_prefills or getattr(self, "_ctx_demote_probe", False)
 
     @property
     def gen_init_paused(self) -> bool:
