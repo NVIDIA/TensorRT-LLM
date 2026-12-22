@@ -384,6 +384,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             if layout is not None and 0 <= layer_idx < len(layout.compress_ratios)
             else None
         )
+        self._is_swa_layer = layer is not None and layer.mode == CSA2Mode.SWA
         self.gen_fmha_layer = (
             self.native_fp8
             and layer is not None
@@ -798,6 +799,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 scale,
                 positions,
                 cos_sin,
+                is_swa=self._is_swa_layer and state.metadata.csa2_full_swa_window,
             )
             if state.output_fp8 is not None:
                 state.output_fp8_written = True

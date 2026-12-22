@@ -188,7 +188,11 @@ denominator). On SM103 with a compiled `sm_103a` image, the context kernel
 reduces complete 64-score halves with `tcgen05.ld.red` and masks partial
 halves before reducing them.
 
-For SWA with E4M3 queries and block-128 FP8 output, the SM103 kernel assigns
+The backend sets `is_swa=True` for a single sliding-window request with
+at least 127 history rows. Generic index lists, multi-request tiles and
+growing prefixes keep the static schedule. This spreads partial windows
+across CTAs when many queries need a full reload. For SWA with
+E4M3 queries and block-128 FP8 output, the SM103 kernel assigns
 each CTA consecutive queries for tiles with at least 3072 tokens and 128 key
 columns. Each of two shared-memory windows advances by two rows if the
 retained indices match. A short row, a mismatch or a window reset triggers a

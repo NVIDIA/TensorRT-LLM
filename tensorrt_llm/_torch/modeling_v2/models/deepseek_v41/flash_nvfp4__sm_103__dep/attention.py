@@ -1562,7 +1562,18 @@ class _Attention(nn.Module):
         if ctx.mixed:
             return csa2_sparse_context(q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink)
         data, scale = csa2_sparse_context_o_a_input(
-            q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
+            q,
+            bank,
+            idx,
+            lens,
+            q_scale,
+            bmm1,
+            bmm2,
+            self.attn_sink,
+            pos,
+            rope_q,
+            self.gl,
+            is_swa=not self.ratio and plan.has_full_swa_window,
         )
         return csa2_o_projection_fp8_in(
             data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha

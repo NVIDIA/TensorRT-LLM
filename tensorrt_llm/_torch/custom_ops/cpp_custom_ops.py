@@ -493,7 +493,8 @@ def _register_fake():
           output: torch.Tensor,
           output_scale: Optional[torch.Tensor] = None,
           positions: Optional[torch.Tensor] = None,
-          rope_cos_sin: Optional[torch.Tensor] = None) -> None:
+          rope_cos_sin: Optional[torch.Tensor] = None,
+          is_swa: bool = False) -> None:
         # Writes ``output`` (and ``output_scale``) in place.
         return None
 

@@ -104,7 +104,8 @@ class Csa2SparseContextOAInput(OpWrapper):
     """`(data E4M3 [groups, n, 64 / groups * 512], scale fp32 [groups, 64 / groups * 4, pad4(n)])`: each query's 64
     heads attend to the bank rows `indices[t, :lens[t]]`, with the sink in the softmax denominator; the result is
     rotated back at `pos` (int32 `[n]`; `cos_sin` the engine's fp32 `[P, 64]` table, all cos then all sin) and
-    quantized per row and 128 channels, as the grouped block-128 O-A reads it.
+    quantized per row and 128 channels, as the grouped block-128 O-A reads it. `is_swa` only selects
+    the schedule and has no effect on the reference or index validation.
 
     `q` bf16 `[n, 64, 512]` (rotated) is quantized on load with `q_scale` (or E4M3 at unit scale with `q_scale`
     None); `bmm1` `[2]` is `q_dequant * kv_dequant * softmax_scale` and its log2(e) multiple, `bmm2` `[1]` the bank's
@@ -127,7 +128,19 @@ class Csa2SparseContextOAInput(OpWrapper):
     """
 
     def __call__(
-        self, q, bank, indices, lens, q_scale, bmm1, bmm2, sink, pos, cos_sin, groups: int
+        self,
+        q,
+        bank,
+        indices,
+        lens,
+        q_scale,
+        bmm1,
+        bmm2,
+        sink,
+        pos,
+        cos_sin,
+        groups: int,
+        is_swa: bool = False,
     ) -> tuple:
         n = q.shape[0]
         width = HEADS // groups * HEAD_DIM
@@ -136,12 +149,24 @@ class Csa2SparseContextOAInput(OpWrapper):
             groups, width // 128, (n + 3) // 4 * 4, dtype=torch.float32, device=q.device
         )
         torch.ops.trtllm.csa2_sparse_context(
-            bank, q, q_scale, indices, lens, bmm1, bmm2, sink, data, scale, pos, cos_sin
+            bank, q, q_scale, indices, lens, bmm1, bmm2, sink, data, scale, pos, cos_sin, is_swa
         )
         return data, scale
 
     def reference(
-        self, q, bank, indices, lens, q_scale, bmm1, bmm2, sink, pos, cos_sin, groups: int
+        self,
+        q,
+        bank,
+        indices,
+        lens,
+        q_scale,
+        bmm1,
+        bmm2,
+        sink,
+        pos,
+        cos_sin,
+        groups: int,
+        is_swa: bool = False,
     ) -> torch.Tensor:
         """fp32 `[n, 64 * 512]`: the attention rotated back (the scale-quantization is the test's band)."""
         att = _attend(q, bank, indices, lens, q_scale, bmm1, bmm2, sink)
@@ -149,7 +174,19 @@ class Csa2SparseContextOAInput(OpWrapper):
         return csa2_rope_tail.reference(att, table, pos, 64, True).reshape(att.shape[0], -1)
 
     def is_valid(
-        self, q, bank, indices, lens, q_scale, bmm1, bmm2, sink, pos, cos_sin, groups: int
+        self,
+        q,
+        bank,
+        indices,
+        lens,
+        q_scale,
+        bmm1,
+        bmm2,
+        sink,
+        pos,
+        cos_sin,
+        groups: int,
+        is_swa: bool = False,
     ) -> None:
         _valid_common(q, bank, indices, lens, q_scale, bmm1, bmm2, sink)
         assert HEADS % groups == 0 and pos.shape == (q.shape[0],) and pos.is_contiguous()

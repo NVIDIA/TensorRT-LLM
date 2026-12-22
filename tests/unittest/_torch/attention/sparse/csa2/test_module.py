@@ -4251,9 +4251,9 @@ def test_context_prefill_runs_fused_kernel(monkeypatch, fused_context_cache):
     op = torch.ops.trtllm.csa2_sparse_context
     calls = []
 
-    def record(*args):
+    def record(*args, **kwargs):
         calls.append(args[1].shape[0])
-        return op(*args)
+        return op(*args, **kwargs)
 
     monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
     fused = _prefill_attention(layers, manager, requests, hidden)
@@ -4435,6 +4435,48 @@ def _prefill(layers, manager, requests, hidden):
 def _prefill_outputs(layers, manager, requests, hidden):
     """One prefill forward through every layer on fresh metadata; returns each layer's output."""
     return _prefill(layers, manager, requests, hidden)[0]
+
+
+@skip_no_fused_context
+@pytest.mark.parametrize("fused_context_cache", [(2, (3200,), 4096)], indirect=True)
+@torch.inference_mode()
+def test_sm103_context_swa_dispatch(monkeypatch, fused_context_cache):
+    """Only the second prefill chunk has enough history to slide from its first query."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+
+    manager, requests = fused_context_cache
+    model, _ = _native_model(
+        layout=manager.layout,
+        attention_heads=64,
+        num_groups=8,
+        grouped_block=128,
+        kv_cache_dtype="fp8_ds_mla",
+        max_positions=4096,
+        hidden_size=256,
+    )
+    op = torch.ops.trtllm.csa2_sparse_context
+    hints = []
+
+    def record(*args, **kwargs):
+        hints.append(kwargs.get("is_swa", False))
+        return op(*args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
+    metadata = CSA2TrtllmMetadata(
+        max_num_requests=1, max_num_tokens=manager.max_num_tokens, kv_cache_manager=manager
+    )
+    for cached, count in ((0, 128), (128, 3072)):
+        metadata.request_ids = [requests[0].py_request_id]
+        metadata.num_contexts = 1
+        metadata.prompt_lens = [requests[0].prompt_len]
+        metadata.seq_lens = torch.tensor([count], dtype=torch.int32)
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[cached])
+        metadata.prepare()
+        metadata.reset_routing()
+        hidden = torch.randn(count, 256, device="cuda", dtype=torch.bfloat16)
+        assert torch.isfinite(model(hidden, metadata.csa2_positions, metadata)).all()
+    assert hints == [False, True]
 
 
 @skip_no_fused_context
@@ -4712,10 +4754,12 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     )
     op = torch.ops.trtllm.csa2_sparse_context
     calls = []
+    swa_hints = []
 
-    def record(*args):
+    def record(*args, **kwargs):
+        swa_hints.append(kwargs.get("is_swa", False))
         calls.append(args[1].shape[0])
-        return op(*args)
+        return op(*args, **kwargs)
 
     monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
     attended = []
@@ -4728,6 +4772,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     monkeypatch.setattr(prims_ts.CSA2PrimsTS, "_forward_packed", record_prims_ts)
     expected, native_metadata = _prefill(native, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(native)
+    assert not any(swa_hints)  # Multiple requests, each starting with an empty window.
     calls.clear()
     actual, prims_metadata = _prefill(layers, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(layers) and not attended
