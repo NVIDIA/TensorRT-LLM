@@ -721,11 +721,9 @@ def apply_model_defaults_to_llm_args(
         }
 
     base_state = llm_args.model_dump()
-    user_set_batch_sizes = (
-        getattr(llm_args.cuda_graph_config, "_user_set_batch_sizes", False)
-        if llm_args.cuda_graph_config is not None
-        else False
-    )
+    user_set_batch_sizes = (getattr(llm_args.cuda_graph_config,
+                                    "_user_set_batch_sizes", False) if
+                            llm_args.cuda_graph_config is not None else False)
     # A generated ladder is rebuilt only when the model defaults change what it
     # is generated from; a default ladder yields to a user's max_batch_size,
     # and a null default ladder is ignored so it does not mark batch_sizes set.
@@ -749,10 +747,9 @@ def apply_model_defaults_to_llm_args(
             }
         current_cg = base_state["cuda_graph_config"]
         applies_default_ladder = "batch_sizes" in default_cuda_graph
-        changes_input = any(
-            key in default_cuda_graph and key not in user_fields
-            and default_cuda_graph[key] != current_cg.get(key)
-            for key in ("max_batch_size", "enable_padding"))
+        changes_input = any(key in default_cuda_graph and key not in user_fields
+                            and default_cuda_graph[key] != current_cg.get(key)
+                            for key in ("max_batch_size", "enable_padding"))
         if applies_default_ladder or changes_input:
             current_cg.pop("batch_sizes", None)
             if applies_default_ladder:

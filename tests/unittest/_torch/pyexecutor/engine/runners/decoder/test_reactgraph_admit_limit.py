@@ -769,9 +769,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         )
         runner = _make_runner(cfg.cuda_graph_batch_sizes)
         with patch.object(admit_limit, "get_draft_kv_cache_manager", return_value=draft_kv):
-            kept = admit_limit.apply_admit_limit(
-                cfg, runner, _make_rm(target_kv), None, _mapping()
-            )
+            kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(target_kv), None, _mapping())
         self.assertEqual(kept, [1, 2])
         self.assertEqual(target_kv.active, [])
         self.assertEqual(draft_kv.active, [])
@@ -950,7 +948,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
             model="dummy-model",
             cuda_graph_config=DecodeCudaGraphConfig(
                 expected_isl=1024,
-            expected_osl=512,
+                expected_osl=512,
             ),
         )
         apply_model_defaults_to_llm_args(args, {"cuda_graph_config": {"max_batch_size": 512}})
