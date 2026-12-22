@@ -488,7 +488,7 @@ def _reference_kt_cache_ctx(
         (torch.bfloat16, torch.bfloat16, 128, 1),
         (torch.bfloat16, torch.bfloat16, 96, 3),
         (torch.float16, torch.bfloat16, 128, 4),
-        (torch.float16, torch.float8_e5m2, 96, 36),
+        (torch.float16, torch.float8_e5m2, 96, 34),
         (torch.float32, torch.bfloat16, 96, 37),
         (torch.float32, torch.float8_e5m2, 128, 39),
         (torch.bfloat16, torch.float8_e5m2, 128, 40),
