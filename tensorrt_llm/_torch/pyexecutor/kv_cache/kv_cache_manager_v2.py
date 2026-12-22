@@ -2946,8 +2946,6 @@ class KVCacheManagerV2(BaseResourceManager):
     # __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
     _deferred_closes: "deque[_KVCache] | tuple[()]" = ()
-    # Detached caches whose close raised. A retry must not release a recycled request ID again.
-    _failed_deferred_closes: list[_KVCache] | None = None
     # Which finished requests defer their close: generation-only (defer_generation_only_release)
     # and context-only (defer_context_only_release, a disaggregated context server).
     _defer_generation_close: bool = False
@@ -4578,6 +4576,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # page release) waits for flush_deferred_closes, oldest first.
         self._defer_close_enabled = False
         self._deferred_closes: deque[_KVCache] = deque()
+        # Both the worker and a rejected submitter can append. Retry only after joining.
+        self._failed_deferred_closes: deque[_KVCache] = deque()
         # Requests whose pages a connector is still reading from, so the
         # release half of `preempt_request` has to wait.
         self._pending_preemption: Dict[int, LlmRequest] = {}
@@ -13557,8 +13557,6 @@ class KVCacheManagerV2(BaseResourceManager):
         try:
             kv_cache.close()
         except Exception:  # noqa: BLE001 - preserve the handle and propagate the original error
-            if self._failed_deferred_closes is None:
-                self._failed_deferred_closes = []
             self._failed_deferred_closes.append(kv_cache)
             raise
 
@@ -13856,6 +13854,10 @@ class KVCacheManagerV2(BaseResourceManager):
             moved = not prefetch.cancelled and self.impl._prefetch_reuse_to_gpu(
                 scope, tokens, locality_domain_id
             )
+        except RemoteMemError as error:
+            # A failed remote tier retires. Demand lookup will re-match or recompute.
+            logger.warning(f"context prefetch of request {prefetch.request_id} failed: {error}")
+            moved = False
         except Exception:  # noqa: BLE001 - retain the charge until teardown and surface the error
             prefetch.failed = True
             raise
@@ -14408,8 +14410,9 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._sharing is not None:
             self._sharing._on_shutdown()
         first_error = None
-        failed, self._failed_deferred_closes = self._failed_deferred_closes, None
-        for cache in failed or ():
+        failed = getattr(self, "_failed_deferred_closes", ())
+        self._failed_deferred_closes = deque()
+        for cache in failed:
             try:
                 self._close_deferred(cache)
             except Exception as error:  # noqa: BLE001 - keep trying independent handles

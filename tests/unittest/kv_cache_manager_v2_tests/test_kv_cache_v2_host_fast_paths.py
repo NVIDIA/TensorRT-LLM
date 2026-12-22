@@ -1280,10 +1280,7 @@ def test_disagg_prealloc_reclaims_across_multi_receiver_lazy_floor_and_resume_th
         dead_cache.is_active = False
 
     dead_cache.close = _close_dead
-    mgr5.__dict__.update(
-        _deferred_closes=deque([(99, dead_cache)]),
-        impl=types.SimpleNamespace(clear_stats_excluded=lambda _rid: None),
-    )
+    mgr5._deferred_closes = deque([dead_cache])
     mgr5.kv_cache_map[1] = cache5(capacity=54 * tpb, history_length=54 * tpb)
     req_b5 = _make_req(2, prompt_len=60 * tpb, num_tokens=60 * tpb, max_new_tokens=300)
     assert mgr5.prepare_disagg_gen_init(req_b5)

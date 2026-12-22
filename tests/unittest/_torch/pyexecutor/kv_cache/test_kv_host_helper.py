@@ -25,6 +25,7 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.kv_cache import host_helper as host_helper_mod
 from tensorrt_llm._torch.pyexecutor.kv_cache.host_helper import PREFETCH, RELEASE, KvHostHelper
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 
 pytestmark = pytest.mark.cpu_only
 
@@ -245,6 +246,7 @@ def _manager(request_ids=(), is_draft=False, cls=KVCacheManagerV2):
     manager._early_freed_index_requests = set()
     manager._mixed_precision_low_prefix_len = {}
     manager._deferred_closes = deque()
+    manager._failed_deferred_closes = deque()
     manager._pending_preemption = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
@@ -402,7 +404,7 @@ def test_close_rejection_keeps_ownership_and_retries_only_failed_handles() -> No
         manager.free_resources(_finished(rid, generation_only=True))
     with pytest.raises(RuntimeError, match="close 7"):
         manager.stop_host_helper()
-    assert manager._failed_deferred_closes == [caches[7], caches[8]]
+    assert list(manager._failed_deferred_closes) == [caches[7], caches[8]]
     manager._shutdown_caches()
     for rid in (7, 8):
         assert caches[rid].close.call_count == 2
@@ -650,9 +652,13 @@ def test_creating_the_cache_cancels_a_queued_prefetch() -> None:
     manager.impl._prefetch_reuse_to_gpu.assert_not_called()
 
 
-def test_no_work_refunds_once_and_full_budget_does_not_build_keys() -> None:
+@pytest.mark.parametrize("remote_failure", [False, True])
+def test_no_work_refunds_once_and_full_budget_does_not_build_keys(remote_failure) -> None:
     manager, helper = _prefetch_manager(limit=4)
-    manager.impl._prefetch_reuse_to_gpu.return_value = False
+    if remote_failure:
+        manager.impl._prefetch_reuse_to_gpu.side_effect = RemoteMemError("retired")
+    else:
+        manager.impl._prefetch_reuse_to_gpu.return_value = False
     manager._context_reuse_tokens = Mock(wraps=manager._context_reuse_tokens)
     first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
     oversized = _context_request(7, num_tokens=32)
@@ -662,6 +668,7 @@ def test_no_work_refunds_once_and_full_budget_does_not_build_keys() -> None:
     assert manager._context_reuse_tokens.call_count == 1
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
+    helper.raise_pending_error()
     manager.impl.probe_reuse.assert_not_called()
     assert manager._prefetches[5].item is None
 
