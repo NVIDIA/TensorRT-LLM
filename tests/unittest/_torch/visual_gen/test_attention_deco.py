@@ -3038,7 +3038,7 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
         qk_smoothing=True,
         k_mean=km_c,
     )
-    v_in = (ops_c.basis[0][0, 0] @ hadamard(device).float().t()) / (128.0**0.5)
+    v_in = (ops_c.basis[0][0, 0].double() @ hadamard(device).double().t()) / (128.0**0.5)
     assert float(v_in[:, :64].pow(2).sum()) < 1e-4
     assert float(v_in[:, 64:].pow(2).sum()) > 31.9
 
@@ -3161,18 +3161,20 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
                 )
             )
         )
-        qf = q_ref[b_i, iq].float()
-        kf = k_rep[b_i, ik].float()
+        qf = q_ref[b_i, iq].double()
+        kf = k_rep[b_i, ik].double()
         mu, hi, lo = kf.mean(0), kf.amax(0), kf.amin(0)
         mid = 0.5 * (hi + lo)
-        m_exp = torch.where((mu * mid) > 0, mu.sign() * torch.minimum(mu.abs(), mid.abs()), 0.0)
+        m_exp = torch.where(
+            (mu * mid) > 0, mu.sign() * torch.minimum(mu.abs(), mid.abs()), torch.zeros_like(mu)
+        )
         kc = kf - m_exp[None]
         eps = 1e-6
         sq = (qf.abs() / (qf.abs().sqrt().mean(-1, keepdim=True).square() + eps)).amax(0)
         sk = (kc.abs() / (kc.abs().sqrt().mean(-1, keepdim=True).square() + eps)).amax(0)
         d_exp = ((sk + eps) / (sq + eps)).sqrt().clamp(1.0 / 32.0, 32.0).bfloat16()
         inv_exp = (1.0 / d_exp.float()).bfloat16()
-        c_exp = (m_exp * inv_act[b_i].float()) @ had.float()
+        c_exp = ((m_exp * inv_act[b_i]) @ had.double()).float()
         assert (
             int((d_act[b_i].bfloat16().view(torch.int16) - d_exp.view(torch.int16)).abs().max())
             <= 2
@@ -3181,4 +3183,4 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
             int((inv_act[b_i].bfloat16().view(torch.int16) - inv_exp.view(torch.int16)).abs().max())
             <= 2
         )
-        torch.testing.assert_close(c_act[b_i], c_exp, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(c_act[b_i], c_exp, rtol=2e-4, atol=2e-4)
