@@ -324,6 +324,34 @@ def test_attention_dp_runs_every_gathered_row_through_the_experts_once(
     assert torch.equal(shared, _rows(tokens, rank, _SHARED))
 
 
+def test_attention_dp_join_reads_the_completed_shared_rows(monkeypatch):
+    """A stream sees the producer's rows only after it waits for the producer."""
+    rank, tokens = 2, 9
+    _MoeStandIns(monkeypatch, rank)
+    core = _core(_DEP16, rank)
+    core.post_load_weights()
+    target = core._decode
+    x = _rows(tokens, rank)
+    ready = torch.zeros_like(x)
+    pending = torch.zeros_like(x)
+    shared = torch.zeros_like(x)
+    target._shared_stream = SimpleNamespace(wait_stream=lambda _: ready.copy_(x))
+    main = SimpleNamespace(wait_stream=lambda _: shared.copy_(pending))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: main)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+
+    def activate(_):
+        pending.copy_(_as(_SHARED, ready))
+        return shared
+
+    monkeypatch.setattr(modeling, "ergo_relu2", activate)
+    routed, result = target._moe_feed_forward(
+        target._layers[1], x, torch.zeros_like(x), target._next_norm[1], tokens, None, True
+    )
+    assert torch.equal(routed, _rows(tokens, rank, _ROUTED))
+    assert torch.equal(result, _rows(tokens, rank, _SHARED))
+
+
 # --- the drafter's config
 
 

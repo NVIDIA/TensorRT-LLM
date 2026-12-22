@@ -205,6 +205,9 @@ _CALL_CONSTANTS = dict(
 # is 1.4 times faster.
 _MOE_MAX_ROWS = 16384
 
+# Each paged DEP16 graph verifies up to twelve nine-row DSpark blocks per rank.
+_DEP16_VERIFY_ROWS = range(9, 12 * 9 + 1, 9)
+
 # A decode step is one row a request, or under speculative decoding the anchor and the draft
 # tokens of one request. The largest step each entry's kernel for such a step is certified
 # at is the entry's own constant: `SMALL_ROWS` of `ergo_mm`, `DOT_ROWS` of
@@ -1001,10 +1004,14 @@ class _Target:
         dtype = d.dtype
 
         pdl = self._enable_pdl
-        # A TP16 verification block can issue both experts from the same
-        # normalized input. The collective joins the shared stream only after
-        # the routed rows are produced. The next fork follows that join.
-        side = self._shared_stream if collective is not None and num_tokens == 9 else None
+        # Both branches read the normalized rows. Under attention DP the shared
+        # expert runs on local rows while the main stream gathers the routed rows.
+        side = self._shared_stream
+        if core.attention_dp:
+            if not captured or dp_sizes is not None or num_tokens not in _DEP16_VERIFY_ROWS:
+                side = None
+        elif collective is None or num_tokens != 9:
+            side = None
         if side is not None:
             side.wait_stream(torch.cuda.current_stream(x.device))
         with torch.cuda.stream(side) if side is not None else nullcontext():
@@ -1093,6 +1100,8 @@ class _Target:
             # reduce-scatter sums each contribution once and hands every rank its own rows.
             routed = parts[0] if len(parts) == 1 else torch.cat(parts, 0)
             routed = reducescatter(routed, dp_sizes, core.dp_group, core.dp_process_group)
+            if side is not None:
+                torch.cuda.current_stream(x.device).wait_stream(side)
         else:
             # Every rank holds every token, its own experts and its own units of the shared
             # expert: the sum over ranks completes each token's routes and the shared
@@ -1133,6 +1142,15 @@ class _StagedTarget(_Target):
     ) -> None:
         super().__init__(core, layers, tp_sum, decode=decode)
         self._pages = pages
+        device = core.w["final_norm"].device
+        if (
+            decode
+            and pages is not None
+            and core.attention_dp
+            and self._expert_ranks == 16
+            and device.type == "cuda"
+        ):
+            self._shared_stream = torch.cuda.Stream(device=device)
         self._replay = None if decode or core.attention_dp else PrefillAttentionReplay()
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
