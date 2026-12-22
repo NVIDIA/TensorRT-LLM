@@ -580,7 +580,6 @@ def _server_up_to_preprocess(monkeypatch):
     server = object.__new__(OpenAIServer)
     server.model = "test-model"
     server.enable_store = True
-    server._is_visual_gen = False
     server.use_harmony = False
     server.tokenizer = None
     server.model_config = None

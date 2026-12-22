@@ -956,7 +956,6 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
     server = object.__new__(OpenAIServer)
     server.model = "test-model"
     server.enable_store = False
-    server._is_visual_gen = False
     server.use_harmony = False
     server.tokenizer = None
     server.model_config = None
