@@ -2166,9 +2166,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # The pages were reserved in the parking iteration, possibly on the
             # KV cache manager's allocation stream, and a recycled page can
             # wait on a forward pass still in flight. That wait happens here,
-            # off the executor thread.
+            # off the executor thread: a background wait.
             with _timed_phase(phases, "fence"):
-                fence({request_id})
+                fence({request_id}, wait_kind="background")
             started_at = time.monotonic()
             with _timed_phase(phases, "resolve"):
                 keys, addresses, sizes, total_pages = self._resolve([transfers])

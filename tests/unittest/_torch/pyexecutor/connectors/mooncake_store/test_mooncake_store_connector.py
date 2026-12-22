@@ -1369,7 +1369,7 @@ def test_worker_zero_copy_load_refuses_to_run_unordered(store_config, fake_store
 
 
 class AllocationFence:
-    """Stands in for the KV cache manager's fence, noting each wait."""
+    """Stands in for the KV cache manager's fence, noting each wait and its kind."""
 
     def __init__(self, store, codec=None):
         self._store = store
@@ -1377,12 +1377,14 @@ class AllocationFence:
         self.reads_before_wait = []
         self.decodes_before_wait = []
         self.waited_for = []
+        self.wait_kinds = []
 
-    def __call__(self, request_ids):
+    def __call__(self, request_ids, *, wait_kind="result"):
         self.reads_before_wait.append(len(self._store.get_calls))
         if self._codec is not None:
             self.decodes_before_wait.append(len(self._codec.calls))
         self.waited_for.append(set(request_ids))
+        self.wait_kinds.append(wait_kind)
 
 
 def bind_one_load(worker, fake_store, block_hash):
@@ -1402,6 +1404,8 @@ def test_worker_zero_copy_load_waits_for_the_allocation_first(store_config, fake
     assert fence.reads_before_wait == [0]
     # Only the loading request's pages, so other requests' pending work is not waited for.
     assert fence.waited_for == [{7}]
+    # On the executor thread, the fence's default: a result wait.
+    assert fence.wait_kinds == ["result"]
     assert len(fake_store.get_calls) == 1
 
 
@@ -2892,9 +2896,11 @@ def test_worker_async_load_waits_on_the_fence_off_the_executor_thread(store_conf
         fake_store.batch_get_into_multi_buffers = recording_get
         released = threading.Event()
         fence_threads = []
+        fence_kinds = []
 
-        def blocking_fence(request_ids):
+        def blocking_fence(request_ids, *, wait_kind="result"):
             fence_threads.append(threading.current_thread().name)
+            fence_kinds.append(wait_kind)
             assert released.wait(5.0), "the test never released the fence"
             calls.append(("fence", set(request_ids)))
 
@@ -2913,6 +2919,8 @@ def test_worker_async_load_waits_on_the_fence_off_the_executor_thread(store_conf
         assert calls == [("fence", {12}), "get"]
         assert len(fence_threads) == 1
         assert fence_threads[0].startswith("mooncake-store-load-")
+        # Off the executor thread, a background wait.
+        assert fence_kinds == ["background"]
         assert worker.get_finished([], []) == ([], [12])
 
 
@@ -5073,6 +5081,8 @@ def test_codec_load_waits_for_the_allocation_then_alternates_halves(store_config
     assert fence.reads_before_wait == [1]
     assert fence.decodes_before_wait == [0]
     assert fence.waited_for == [{7}]
+    # On the executor thread, the fence's default: a result wait.
+    assert fence.wait_kinds == ["result"]
     assert [addresses for _, addresses, _ in fake_store.get_calls] == [
         [[arena]],
         [[arena + half]],

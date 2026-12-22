@@ -337,11 +337,16 @@ def test_the_sampler_event_blocks_under_auto(
     assert event.worker_futures is None
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "kind"),
+    [({}, "result"), ({"wait_kind": "background"}, "background")],
+    ids=["executor", "load_thread"],
+)
 def test_allocation_fence_fallback_waits_through_the_stream_helper(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, kwargs: dict, kind: str
 ) -> None:
     # A mapped request whose cache has no allocation event waits for the
-    # manager's stream, through the policy's stream wait.
+    # manager's stream, through the policy's stream wait, in the caller's kind.
     waits = []
     monkeypatch.setattr(
         kv_cache_manager_v2, "synchronize_stream", lambda stream, kind: waits.append((stream, kind))
@@ -350,9 +355,9 @@ def test_allocation_fence_fallback_waits_through_the_stream_helper(
         _fresh_page_fill=None, _allocation_ready={}, kv_cache_map={5: object()}, _stream=_stream(7)
     )
 
-    kv_cache_manager_v2.KVCacheManagerV2.wait_allocation_fences(manager, [5])
+    kv_cache_manager_v2.KVCacheManagerV2.wait_allocation_fences(manager, [5], **kwargs)
 
-    assert waits == [(manager._stream, "result")]
+    assert waits == [(manager._stream, kind)]
     manager._stream.synchronize.assert_not_called()
 
 
@@ -398,11 +403,23 @@ def test_a_sync_debug_run_sees_every_stream_wait(
         assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}]
 
 
-def test_allocation_ready_event_is_a_result_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("mode", "pinned", "num_events"),
+    [("auto", False, 1), ("auto", True, 2), ("0", True, 1)],
+    ids=["auto", "auto_pinned", "0_pinned"],
+)
+def test_allocation_ready_events_follow_the_waiting_thread(
+    monkeypatch: pytest.MonkeyPatch, mode: str, pinned: bool, num_events: int
+) -> None:
     """A context request whose cache was allocated on the side stream gets a ready event there,
-    and its load waits on it while the allocation stream may still wait on a forward in flight:
-    a result wait, as the fallback's stream wait is. Fail-before: a fence, which spun under
-    auto."""
+    and its loads wait on it while the allocation stream may still wait on a forward in flight. The
+    executor's own loads wait in a result wait, as the fallback's stream wait is; a connector's load
+    thread waits off the executor thread, in a background wait. An event keeps the flags it is
+    created with, so where a pinned executor thread's result waits spin, the background waits get
+    their own event, recorded at the same point, and sleep. Fail-before: one result event, which a
+    load thread spun on beside a pinned executor thread."""
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
+    host_completion.set_executor_thread_pinned(pinned)
     made = []
     monkeypatch.setattr(kv_cache_manager_v2, "host_completion_event", _event_factory(made))
     manager = SimpleNamespace(
@@ -417,11 +434,20 @@ def test_allocation_ready_event_is_a_result_wait(monkeypatch: pytest.MonkeyPatch
 
     kv_cache_manager_v2.KVCacheManagerV2._adopt_allocation_stream(manager, batch)
     kv_cache_manager_v2.KVCacheManagerV2.wait_allocation_fences(manager, [5])
+    kv_cache_manager_v2.KVCacheManagerV2.wait_allocation_fences(
+        manager, [5], wait_kind="background"
+    )
 
-    assert [(kind, flags) for kind, flags, _ in made] == [("result", {})]
-    ready = made[0][2]
-    assert manager._allocation_ready == {5: ready}
-    assert ready.mock_calls == [call.record(manager._allocation_stream), call.synchronize()]
+    kinds = ["result", "background"][:num_events]
+    assert [(kind, flags) for kind, flags, _ in made] == [(kind, {}) for kind in kinds]
+    result, background = made[0][2], made[-1][2]
+    assert manager._allocation_ready == {5: {"result": result, "background": background}}
+    recorded = call.record(manager._allocation_stream)
+    if num_events == 2:
+        assert result.mock_calls == [recorded, call.synchronize()]
+        assert background.mock_calls == [recorded, call.synchronize()]
+    else:
+        assert result.mock_calls == [recorded, call.synchronize(), call.synchronize()]
 
 
 def test_the_host_function_drain_waits_on_a_result_event(monkeypatch: pytest.MonkeyPatch) -> None:
