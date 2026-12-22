@@ -28,7 +28,7 @@ from ..cute_dsl_utils import (
     IS_CUTLASS_DSL_MXFP8_FUSED_FC12_RUBIN_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE, MXFP8_FUSED_FC12_BLACKWELL_SM_VERSIONS,
     MXFP8_FUSED_FC12_RESET_MAX_ELEMENTS, MXFP8_FUSED_FC12_RUBIN_SM_VERSIONS,
-    reserved_max_active_clusters, sm_reserve)
+    graph_safe_cute_tensor, reserved_max_active_clusters, sm_reserve)
 from ..locality_domain.autotune import tune_locality_domain_concurrent
 from ..locality_domain.runtime import LocalityDomainRuntime
 from ..locality_domain_utils import (get_current_locality_domain,
@@ -18318,46 +18318,27 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 m, n, k = a_tensor.shape[0], b_tensor.shape[0], a_tensor.shape[
                     1]
 
+                # TVM FFI cache hits pass raw addresses and bypass make_ptr.
+                a_addr = a_tensor.data_ptr()
+                b_addr = b_tensor.data_ptr()
+                if (a_addr | b_addr) % 16:
+                    raise ValueError("FP8 GEMM inputs must be 16-byte aligned")
+
                 c_tensor = torch.empty(*(m, n),
                                        dtype=self.output_dtype,
                                        device="cuda")
                 c_tmp = c_tensor.view((1, m, n))
                 c_tmp = c_tmp.permute(1, 2, 0)
 
-                if not self.use_tvm_ffi:
-                    a_ptr = make_ptr(
-                        cutlass.Float8E4M3FN,
-                        a_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    )
-                    b_ptr = make_ptr(
-                        cutlass.Float8E4M3FN,
-                        b_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    )
-                    c_cute_tensor = cute.runtime.from_dlpack(
-                        c_tmp).mark_layout_dynamic(leading_dim=1)
-                    a_scale_ptr = make_ptr(
-                        cutlass.Float32,
-                        a_scale_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                    )
-                    b_scale_ptr = make_ptr(
-                        cutlass.Float32,
-                        b_scale_tensor.data_ptr(),
-                        cute.AddressSpace.gmem,
-                    )
-                    # get stream
-                    stream = cuda.CUstream(
-                        torch.cuda.current_stream().cuda_stream)
-
-                # The same tactic can serve both complete and padded clusters.
-                full_clusters = (not use_tma_store
-                                 and self.kernel_class.has_full_clusters(
-                                     m, n, mma_tiler, cluster_shape_mn,
-                                     use_2cta_instrs))
+                # Direct tactics require whole N tiles. Aligned rows let CuTe
+                # use 256-bit stores while keeping the predicates for padded CTAs.
+                element_bytes = c_tensor.element_size()
+                store_alignment = element_bytes
+                if not use_tma_store:
+                    vector_bytes = 32
+                    row_bytes = n * element_bytes
+                    if (c_tensor.data_ptr() | row_bytes) % vector_bytes == 0:
+                        store_alignment = vector_bytes
 
                 cache_key = (
                     use_2cta_instrs,
@@ -18368,38 +18349,50 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     raster_along,
                     self.use_tvm_ffi,
                     self.output_dtype,
-                    full_clusters,
+                    store_alignment,
                 )
-                if cache_key not in self.__class__.kernel_cache:
+                cache = self.__class__.kernel_cache
+                cache_hit = cache_key in cache
+                if not self.use_tvm_ffi or not cache_hit:
+                    a_ptr = make_ptr(
+                        cutlass.Float8E4M3FN,
+                        a_addr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    b_ptr = make_ptr(
+                        cutlass.Float8E4M3FN,
+                        b_addr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    )
+                    c_cute_tensor = graph_safe_cute_tensor(
+                        c_tmp,
+                        assumed_align=store_alignment,
+                        dynamic_leading_dim=1)
+                    if store_alignment > element_bytes:
+                        c_cute_tensor.mark_compact_shape_dynamic(
+                            mode=1,
+                            stride_order=(2, 0, 1),
+                            divisibility=store_alignment // element_bytes)
+                    a_scale_ptr = make_ptr(
+                        cutlass.Float32,
+                        a_scale_tensor.data_ptr(),
+                        cute.AddressSpace.gmem,
+                    )
+                    b_scale_ptr = make_ptr(
+                        cutlass.Float32,
+                        b_scale_tensor.data_ptr(),
+                        cute.AddressSpace.gmem,
+                    )
                     if self.use_tvm_ffi:
-                        a_ptr = make_ptr(
-                            cutlass.Float8E4M3FN,
-                            a_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                            assumed_align=16,
-                        )
-                        b_ptr = make_ptr(
-                            cutlass.Float8E4M3FN,
-                            b_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                            assumed_align=16,
-                        )
-                        c_cute_tensor = cute.runtime.from_dlpack(
-                            c_tmp).mark_layout_dynamic(leading_dim=1)
-                        a_scale_ptr = make_ptr(
-                            cutlass.Float32,
-                            a_scale_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                        )
-                        b_scale_ptr = make_ptr(
-                            cutlass.Float32,
-                            b_scale_tensor.data_ptr(),
-                            cute.AddressSpace.gmem,
-                        )
-                        # make faked stream for TVM FFI
                         stream = cute.runtime.make_fake_stream(
                             use_tvm_ffi_env_stream=True)
+                    else:
+                        stream = cuda.CUstream(
+                            torch.cuda.current_stream().cuda_stream)
 
+                if not cache_hit:
                     gemm = self.__class__.kernel_class(
                         cutlass.Float32,  # acc_dtype
                         use_2cta_instrs,  # use_2cta_instrs
@@ -18409,7 +18402,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         use_tma_store,  # use_tma_store
                         1,  # swizzle_size
                         raster_along,  # raster_along
-                        assume_full_clusters=full_clusters,
                     )
                     # Compute max active clusters on current device
                     hardware_info = cutlass.utils.HardwareInfo()
@@ -18431,9 +18423,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         options="--opt-level 2 --enable-tvm-ffi"
                         if self.use_tvm_ffi else "--opt-level 2",
                     )
-                    self.__class__.kernel_cache[cache_key] = compiled_gemm
+                    cache[cache_key] = compiled_gemm
                 else:
-                    compiled_gemm = self.__class__.kernel_cache[cache_key]
+                    compiled_gemm = cache[cache_key]
 
                 # launch gemm kernel
                 if self.use_tvm_ffi:
@@ -18441,8 +18433,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         m,
                         n,
                         k,
-                        a_tensor.data_ptr(),
-                        b_tensor.data_ptr(),
+                        a_addr,
+                        b_addr,
                         a_scale_tensor.data_ptr(),
                         b_scale_tensor.data_ptr(),
                         c_tmp,

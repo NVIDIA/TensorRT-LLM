@@ -160,8 +160,6 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
         use_tma_store: bool,
         swizzle_size: int = 1,
         raster_along: Literal["m", "n"] = "m",
-        *,
-        assume_full_clusters: bool = False,
     ):
         """Initialize the Rubin persistent dense GEMM kernel.
 
@@ -169,9 +167,6 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
         :type mma_tiler: Tuple[int, int, int]
         :param mma_inst_shape: MMA instruction shape (M, N, K).
         :type mma_inst_shape: Tuple[int, int, int]
-
-        :param assume_full_clusters: Skip direct-store predicates when every scheduled CTA
-            fits within C for every launch of this compiled kernel.
 
         Other parameters are identical to the base class.
         """
@@ -184,8 +179,6 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
             swizzle_size,
             raster_along,
         )
-        # A swizzled schedule can pad the grid beyond the last complete cluster.
-        self.assume_full_clusters = assume_full_clusters and not use_tma_store and swizzle_size == 1
         self.arch = "sm_107"
         self.smem_capacity = utils.get_smem_capacity_in_bytes(self.arch)
         self.mma_tiler = mma_tiler
@@ -839,14 +832,12 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
                     b_scale=b_scale,
                 )
             else:
-                tCcC = None
-                if cutlass.const_expr(not self.assume_full_clusters):
-                    cC_mnl = cute.local_tile(
-                        cute.make_identity_tensor(mC_mnl.shape),
-                        cute.slice_(self.mma_tiler, (None, None, 0)),
-                        (None, None, None),
-                    )
-                    tCcC = thr_mma.partition_C(cC_mnl)
+                # A partial cluster can schedule CTAs beyond C even for CTA-aligned shapes.
+                cC_mnl = cute.local_tile(
+                    cute.make_identity_tensor(mC_mnl.shape),
+                    cute.slice_(self.mma_tiler, (None, None, 0)),
+                    (None, None, None),
+                )
                 gemm_sm100.epilogue(
                     self,
                     tidx,
@@ -858,7 +849,7 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
                     tile_sched,
                     epilogue_op,
                     tmem_dealloc_barrier,
-                    tCcC_base=tCcC,
+                    tCcC_base=thr_mma.partition_C(cC_mnl),
                     mC_mnl=mC_mnl,
                     a_scale=a_scale,
                     b_scale=b_scale,
@@ -925,21 +916,6 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
         # Call parent to check common constraints
         super().check_mma_tiler_and_cluster_shape()
 
-    @staticmethod
-    def has_full_clusters(
-        m: int,
-        n: int,
-        mma_tiler: Tuple[int, int, int],
-        cluster_shape_mn: Tuple[int, int],
-        use_2cta_instrs: bool,
-    ) -> bool:
-        """Check that every CTA in the last cluster owns a full output tile."""
-        # B-reuse can make the MMA tile taller than one instruction.
-        cta_m = mma_tiler[0] // (2 if use_2cta_instrs else 1)
-        return (
-            m % (cta_m * cluster_shape_mn[0]) == 0 and n % (mma_tiler[1] * cluster_shape_mn[1]) == 0
-        )
-
     def can_implement(
         self,
         mnkl: Tuple[int, int, int, int],
@@ -968,10 +944,6 @@ class SM107PersistentDenseGemmKernel(SM100PersistentDenseGemmKernel):
                 c_major,
             )
             self.check_epilog_store_option(m, n)
-            if self.assume_full_clusters and not self.has_full_clusters(
-                m, n, self.mma_tiler, self.cluster_shape_mn, self.use_2cta_instrs
-            ):
-                return False
         except testing.CantImplementError:
             return False
         return True

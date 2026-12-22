@@ -232,61 +232,86 @@ def test_rubin_fp8_direct_store_partial_cluster(m: int, n: int, cluster_n: int):
     get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
     reason="The test requires SM107 and SM107 CuTe DSL support.",
 )
-@pytest.mark.parametrize("two_cta,tile_m", [(False, 128), (True, 512)])
-def test_rubin_fp8_direct_store_cache(two_cta: bool, tile_m: int,
+@pytest.mark.parametrize("two_cta,use_tvm_ffi", [(False, False), (True, True)])
+def test_rubin_fp8_direct_store_cache(two_cta: bool, use_tvm_ffi: bool,
                                       monkeypatch: pytest.MonkeyPatch):
-    """Reuse each store specialization across shapes, including B-reuse tiles."""
+    """Full and padded clusters share a kernel for each output alignment."""
+    from types import SimpleNamespace
+
     import cutlass.cute as cute
     from cutlass.cute.typing import BFloat16, Float8E4M3FN
 
-    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import \
-        CuteDSLFp8RubinPerTensorGemmRunner
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as ops
 
-    kernels = []
-    launches = []
-    compile_kernel = cute.compile
-
-    def record_compile(wrapper, *args, **kwargs):
-        kernel = getattr(wrapper, "__self__", None)
-        if not isinstance(kernel,
-                          CuteDSLFp8RubinPerTensorGemmRunner.kernel_class):
-            return compile_kernel(wrapper, *args, **kwargs)
-        kernels.append(kernel)
-
-        def record_launch(*args, **kwargs):
-            launches.append(kernel.assume_full_clusters)
-
-        return record_launch
-
-    # Test dispatch without launching an unchecked store if the cache key regresses.
-    monkeypatch.setattr(cute, "compile", record_compile)
-    monkeypatch.setattr(CuteDSLFp8RubinPerTensorGemmRunner, "kernel_cache", {})
-    runner = CuteDSLFp8RubinPerTensorGemmRunner()
-    inst_m = 256 if two_cta else 128
+    runner_cls = ops.CuteDSLFp8RubinPerTensorGemmRunner
+    monkeypatch.setattr(runner_cls, "kernel_cache", {})
+    runner = runner_cls(use_tvm_ffi=use_tvm_ffi)
+    tile_m, inst_m, full_m = (512, 256, 512) if two_cta else (128, 128, 256)
     tactic = (two_cta, (tile_m, 128, 128), (inst_m, 128, 64), (2, 2), False,
               "m")
     k = 512
-    full_m = 512 if two_cta else 256
-    a = torch.empty((2 * full_m, k), device="cuda", dtype=torch.float8_e4m3fn)
-    b = torch.empty((256, k), device="cuda", dtype=torch.float8_e4m3fn)
+    rows = torch.arange(2 * full_m, device="cuda") % 7 - 3
+    cols = torch.arange(256, device="cuda") % 5 - 2
+    a = rows[:, None].expand(-1, k).to(torch.float8_e4m3fn).contiguous()
+    b = cols[:, None].expand(-1, k).to(torch.float8_e4m3fn).contiguous()
     scale = torch.ones(1, device="cuda", dtype=torch.float32)
-    cases = [(full_m, 256, True), (full_m // 2, 256, False),
-             (full_m, 128, False), (2 * full_m, 256, True)]
+
+    # Reserve the entire padded cluster. Redirect only the runner's output allocation.
+    storage = torch.empty(2 * full_m * 256 + 32,
+                          device="cuda",
+                          dtype=torch.bfloat16)
+    offset = 0
+
+    def allocate_output(m, n, **kwargs):
+        return storage[offset:offset + m * n].view(m, n)
+
+    monkeypatch.setattr(ops, "torch",
+                        SimpleNamespace(empty=allocate_output, cuda=torch.cuda))
+    compile_kernel = cute.compile
+    builds = []
+
+    def record_compile(wrapper, *args, **kwargs):
+        kernel = getattr(wrapper, "__self__", None)
+        if isinstance(kernel, runner.kernel_class):
+            builds.append(kernel)
+        return compile_kernel(wrapper, *args, **kwargs)
+
+    monkeypatch.setattr(cute, "compile", record_compile)
+
+    def check(m, n):
+        storage.fill_(-1)
+        out = runner.forward([a[:m], b[:n], scale, scale], tactic)
+        assert out.data_ptr() == storage[offset:].data_ptr()
+        expected = rows[:m, None] * cols[None, :n] * k
+        assert torch.equal(out, expected.to(out.dtype))
+        assert torch.all(storage[:offset] == -1)
+        assert torch.all(storage[offset + m * n:] == -1)
+
+    cases = [(full_m, 256), (full_m // 2, 256), (full_m, 128),
+             (2 * full_m, 256)]
     for order in (cases, cases[1:] + cases[:1]):
         runner.kernel_cache.clear()
-        kernels.clear()
-        launches.clear()
-        for m, n, _ in order:
-            runner.forward([a[:m], b[:n], scale, scale], tactic)
+        builds.clear()
+        for m, n in order:
+            check(m, n)
+        assert len(builds) == len(runner.kernel_cache) == 1
+        for m, n in cases:
+            assert builds[0].can_implement((m, n, k, 1), Float8E4M3FN,
+                                           Float8E4M3FN, BFloat16, "k", "k",
+                                           "n")
 
-        assert len(kernels) == 2
-        assert launches == [is_full for _, _, is_full in order]
-        for kernel in kernels:
-            for m, n, is_full in cases:
-                supported = kernel.can_implement((m, n, k, 1), Float8E4M3FN,
-                                                 Float8E4M3FN, BFloat16, "k",
-                                                 "k", "n")
-                assert supported == (is_full or not kernel.assume_full_clusters)
+    # An offset of one BF16 element invalidates the vector alignment guarantee.
+    offset = 1
+    check(full_m, 256)
+    offset = 0
+    check(full_m // 2, 256)
+    assert len(builds) == len(runner.kernel_cache) == 2
+
+    # The cached TVM FFI path also requires aligned input pointers.
+    if use_tvm_ffi:
+        bad_a = a.flatten()[1:1 + full_m * k].view(full_m, k)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            runner.forward([bad_a, b, scale, scale], tactic)
 
 
 @pytest.mark.skipif(
