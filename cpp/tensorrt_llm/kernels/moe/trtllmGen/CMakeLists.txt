@@ -25,7 +25,8 @@ set(ROUTING_CUSTOM_SRC_CU
 set(ROUTING_OTHER_SRC_CU
     ${CMAKE_CURRENT_SOURCE_DIR}/routing/RoutingDeepSeek.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/routing/RoutingFromTopKIds.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/routing/RoutingLlama4.cu)
+    ${CMAKE_CURRENT_SOURCE_DIR}/routing/RoutingLlama4.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/routing/RoutingMiniMax2SingleCta.cu)
 set(ROUTING_SRC_CU ${ROUTING_CUSTOM_SRC_CU} ${ROUTING_OTHER_SRC_CU})
 
 # Custom routing uses one translation unit per kernel family and disables NVCC's

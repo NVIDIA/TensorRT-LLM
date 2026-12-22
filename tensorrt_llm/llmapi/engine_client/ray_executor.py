@@ -43,7 +43,7 @@ from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.ray.gpu_worker import RayGPUWorker, RayWorkerWrapper
 from ...executor.request import GenerationRequest
 from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
-                               RequestError)
+                               RequestRejectedError)
 from ..utils import logger_debug
 from .executor import GenerationExecutor
 from .result import GenerationResult
@@ -162,14 +162,19 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             "RAY_NODE_IP_ADDRESS",
         }
 
-        runtime_env["env_vars"] = {
+        env_vars = {
             k: v
             for k, v in os.environ.items() if k not in _NODE_LOCAL_VARS
         }
-        runtime_env["env_vars"].update({
+        # Drop driver-managed local cache paths so each Ray worker claims its
+        # own local slot on its own node while preserving explicit overrides.
+        from tensorrt_llm._local_cache import strip_managed_env
+        strip_managed_env(env_vars)
+        env_vars.update({
             "TLLM_DISABLE_MPI": "1",
             "MASTER_ADDR": self.master_address,  # head-IP for NCCL/Gloo
         })
+        runtime_env["env_vars"] = env_vars
         if ray_worker_nsight_options:
             runtime_env["nsight"] = ray_worker_nsight_options
 
@@ -695,7 +700,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         which can be waited. Forwards the request to the workers through RPC.
         """
         if request.prompt_adapter_request is not None:
-            raise RequestError(
+            raise RequestRejectedError(
                 "Prompt adapters are not supported by the PyTorch executor.")
         if request.id is None:
             request.set_id(self._get_next_client_id())

@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from ...speculative.interface import SpecMetadata
     from ...speculative.spec_tree_manager import SpecTreeManager
     from .fmha.gqa_decode import GqaDecodeFmha, GqaDecodeSetup
-    from .fmha.interface import Fmha, FmhaPrewarmConfig
+    from .fmha.interface import Fmha
 
 from itertools import accumulate
 
@@ -51,6 +51,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from ...distributed import cp_allgather
 from ...kimi_k3_cache_policy import get_kimi_k3_fp8_kv_layer_ids, is_kimi_k3
 from ...locality_domain.runtime import LocalityDomainRuntime
+from ...memory_buffer_utils import Buffers
 from ...pyexecutor import device_copy, h2d_cache, step_inputs
 from ...pyexecutor.config_utils import is_mla
 from ...pyexecutor.device_copy import CopySite
@@ -565,15 +566,16 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         return self._helix_spec_tokens_valid
 
     @property
-    def uses_trtllm_gen_only_page_size(self) -> bool:
-        """Whether the KV page size is one only the trtllm-gen kernels outside the native op read."""
-        return self.tokens_per_block in getattr(
-            self.kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
-
-    @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
         """Attention-kernel workspace, switching to ``cuda_graph_workspace`` on CUDA-graph metadata (where ``workspace`` is ``None``)."""
         return self.cuda_graph_workspace if self.is_cuda_graph else self.workspace
+
+    @property
+    def spec_decoding_position_offsets_for_cpp(self) -> Optional[torch.Tensor]:
+        """``spec_decoding_position_offsets`` reshaped to the 2D layout C++ kernels expect."""
+        from .fmha.phased import get_spec_decoding_position_offsets
+
+        return get_spec_decoding_position_offsets(self)
 
     @property
     def max_context_length(self) -> int:
@@ -709,6 +711,24 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 "SM100-family GPUs. Set "
                 "kv_cache_config.enable_swa_scratch_reuse=False.")
 
+    def _allocate_kv_cache_block_offsets(
+            self, buffers: Optional[Buffers]) -> torch.Tensor:
+        """Allocate the default two-plane table for all local attention pools."""
+        manager = self.kv_cache_manager
+        assert manager is not None and self.max_num_sequences is not None
+        num_attention_op_pools = getattr(manager, "num_attention_op_pools",
+                                         manager.num_pools)
+        return self.get_empty(
+            buffers,
+            [
+                num_attention_op_pools, self.max_num_sequences, 2,
+                manager.max_blocks_per_seq
+            ],
+            cache_name="kv_cache_block_offsets",
+            dtype=torch.int32,
+            capture_graph=self.is_cuda_graph,
+        )
+
     def _post_init_with_buffers(self, buffers) -> None:
 
         # Set a default value, as max_num_sequences is not always set.
@@ -797,19 +817,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self._ensure_locality_domain_workspaces()
 
         if self.kv_cache_manager is not None:
-            num_attention_op_pools = getattr(self.kv_cache_manager,
-                                             "num_attention_op_pools",
-                                             self.kv_cache_manager.num_pools)
-            self.kv_cache_block_offsets = self.get_empty(
-                buffers,
-                [
-                    num_attention_op_pools, self.max_num_sequences, 2,
-                    self.kv_cache_manager.max_blocks_per_seq
-                ],
-                cache_name="kv_cache_block_offsets",
-                dtype=torch.int32,
-                capture_graph=capture_graph,
-            )
+            self.kv_cache_block_offsets = self._allocate_kv_cache_block_offsets(
+                buffers)
             self.host_kv_cache_block_offsets = self.kv_cache_manager.host_kv_cache_block_offsets
             self.block_ids_per_seq = None
             self.kv_block_ids_per_seq = None
@@ -1897,11 +1906,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             attn_row_start:attn_row_end] = kv_correction
         self.refresh_token_major_block_table()
 
-    def token_major_gen_view(self) -> Optional[TokenMajorGenView]:
+    def token_major_gen_view(self,
+                             token_sparse: bool = False
+                             ) -> Optional[TokenMajorGenView]:
         """The token-major generation presentation, or None.
 
-        None unless this step verifies a ragged batch.
+        None unless this step verifies a ragged batch (or DSA overrides it for
+        a token-sparse Helix generation call).
         """
+        del token_sparse
         num_rows = self._attn_num_rows
         if not self.is_ragged_verify or num_rows <= 0:
             return None
@@ -2704,9 +2717,12 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self._steady_block_table_keys = tuple(keys)
 
     def prepare_steady_decode_step(
-            self,
-            kv_lens: List[int],
-            prompt_lens: Optional[List[int]] = None) -> None:
+        self,
+        kv_lens: List[int],
+        prompt_lens: Optional[List[int]] = None,
+        *,
+        precomputed_block_table_keys: Tuple[object, object] = (None, None)
+    ) -> None:
         """prepare() of a generation-only step that runs the batch of the previous prepare() one step later.
 
         Requires supports_steady_decode_step, the same request types and beam width as that prepare() and, without
@@ -2715,6 +2731,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         the block offsets of a KV cache manager only when its batch_block_table_key changed. Speculative decoding
         copies the full table width (max_blocks None), as prepare() does. With ``prompt_lens``, other requests
         took the rows: prompt_lens_cuda[:num_seqs] already holds their prompt lengths too.
+        Supply the target and draft keys for this step in ``precomputed_block_table_keys``.
+        A None entry asks the corresponding manager to compute its key.
         """
         AttentionMetadata.prepare(self)
         self._invalidate_mla_scheduler_buffers()
@@ -2737,13 +2755,16 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             f"exceeds the KV cache manager's maximum supported length "
             f"({self.kv_cache_manager.max_seq_len}).")
         keys = []
-        for manager, block_offsets, last_key in zip(
-            (self.kv_cache_manager, self.draft_kv_cache_manager),
-            (self.kv_cache_block_offsets, self.draft_kv_cache_block_offsets),
-                self._steady_block_table_keys):
+        for idx, (manager, block_offsets, last_key) in enumerate(
+                zip((self.kv_cache_manager, self.draft_kv_cache_manager),
+                    (self.kv_cache_block_offsets,
+                     self.draft_kv_cache_block_offsets),
+                    self._steady_block_table_keys)):
             key = None
             if manager is not None:
-                key = manager.batch_block_table_key(self.request_ids)
+                key = precomputed_block_table_keys[idx]
+                if key is None:
+                    key = manager.batch_block_table_key(self.request_ids)
                 if key is None or key != last_key:
                     manager.copy_batch_block_offsets(block_offsets,
                                                      self.request_ids,
@@ -3891,12 +3912,19 @@ def _locality_domain_metadata(metadata, ld_slice, locality_domain_id):
             # max_total_draft_tokens + 1, into a buffer whose allocation width
             # may be larger; slice the compact view so later domains start at
             # the right row.
-            offsets = metadata.spec_decoding_position_offsets_cpp
-            if offsets is None or offsets.dim() != 2:
+            raw_offsets = metadata.spec_decoding_position_offsets
+            query_len = getattr(metadata, "spec_decoding_query_len", 0)
+            if (raw_offsets.dim() == 1
+                    and getattr(metadata, "is_spec_dec_dynamic_tree", False)
+                    and query_len > 0):
+                num_gens = metadata.num_generations
+                offsets = raw_offsets[:num_gens * query_len].view(
+                    num_gens, query_len)
+            else:
                 offsets = metadata.spec_decoding_position_offsets_for_cpp
-            offsets = offsets[gen_start:gen_end]
-            overrides["spec_decoding_position_offsets"] = offsets
-            overrides["spec_decoding_position_offsets_cpp"] = offsets
+            if offsets is not None:
+                overrides["spec_decoding_position_offsets"] = offsets[
+                    gen_start:gen_end]
         # prepareCustomMask writes the trtllm-gen tree mask from offset 0 on
         # every call, so concurrent domains cannot share one mask buffer.
         masks = metadata.locality_domain_spec_decoding_bl_tree_masks
@@ -4020,8 +4048,8 @@ def _prepare_locality_domain_mla_gen_state_from_full(
             'cu_q_seqlens': cu_q_seqlens_locality_domain,
             'cu_kv_seqlens': cu_kv_seqlens_locality_domain,
             'fmha_scheduler_counter': counter,
-            'mla_bmm1_scale': mla_bmm1_scale,
-            'mla_bmm2_scale': mla_bmm2_scale,
+            'bmm1_scale': mla_bmm1_scale,
+            'bmm2_scale': mla_bmm2_scale,
         }
 
 
@@ -4030,11 +4058,11 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
     Metadata = TrtllmAttentionMetadata
     # FMHA library classes this instance tries before the registry's libraries.
     prepended_fmha_lib_classes: tuple = ()
-    # Head dimension per K/V stage of FlashInferTrtllmGenFmha's FP8 paged causal context attention, run through
-    # trtllm::fmha_paged_context_fp8; 0 keeps FlashInfer's kernel.
+    # Head dimension per K/V stage of the trtllm-gen kernel for the layer's FP8 paged causal context
+    # attention with a BF16 output, taken when that kernel is precompiled; 0 keeps the kernel's own staging.
     context_fmha_head_dim_per_stage_kv: int = 0
-    # In a context-only step, FlashInferTrtllmGenFmha computes only each request's last output row (the others are
-    # zero); every row's K / V is still written.
+    # In a context-only step with paged context FMHA, attention computes only each request's last output row
+    # (the others are zero); every row's K / V is still written.
     context_last_rows_only: bool = False
 
     # Layer state the native attention op reads through FmhaParams.attn. The
@@ -4222,13 +4250,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         context MLA FMHA, which reads FP8 Q, K and V."""
         return (self.is_mla_enable and self.has_fp8_kv_cache
                 and _has_fp8_context_mla_fmha(get_sm_version()))
-
-    def prewarm_fmha(self, config: "FmhaPrewarmConfig",
-                     attempted: set[type["Fmha"]]) -> None:
-        """Prewarm the initialized manager's eligible libraries, once per library."""
-        manager = getattr(self, "_fmha_manager", None)
-        if manager is not None:
-            manager.prewarm(config, attempted)
 
     def _set_layer_quant_config(self,
                                 quant_config: Optional[QuantConfig]) -> None:
@@ -4878,8 +4899,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         # buffers (cumulative q/kv seqlens + the FMHA scheduler counter). When the
         # harness sets ``skip_mla_rope_generation`` it feeds a pre-RoPE'd fused_q,
         # so we skip only the RoPE and do the append + scheduler init here: the
-        # generation FMHA only reads the cache, and the fallback path needs the
-        # scheduler buffers (the flashinfer trtllm-gen decode kernel ignores them).
+        # generation FMHA only reads the cache, and the native generation path
+        # needs the scheduler buffers.
         if (self.is_mla_enable and forward_args.skip_mla_rope_generation
                 and not getattr(self, "use_fp8_ds_mla", False)
                 and forward_args.attention_input_type
@@ -5131,15 +5152,6 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                                 "SageAttention V smoothing needs the PrimTS FMHA library "
                                 "(TLLM_FMHA_LIBS=+prims_ts_block_sparse), which is not "
                                 "enabled or does not support this request.")
-                        if (metadata.num_contexts > 0
-                                and metadata.use_paged_context_fmha
-                                and metadata.uses_trtllm_gen_only_page_size):
-                            raise RuntimeError(
-                                "No TRT-LLM attention FMHA library serves paged prefill "
-                                f"with {metadata.tokens_per_block}-token KV pages. Enable "
-                                "flashinfer_trtllm_gen in TLLM_FMHA_LIBS, use a supported "
-                                "TRTLLM-Gen configuration or disable chunked prefill, KV "
-                                "reuse and speculative decoding.")
                         if (metadata.num_contexts > 0
                                 and metadata.use_paged_context_fmha
                                 and metadata.kv_cache_manager is not None and

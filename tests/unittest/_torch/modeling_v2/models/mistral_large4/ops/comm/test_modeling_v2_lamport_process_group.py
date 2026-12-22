@@ -14,9 +14,11 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.constants import default_pg_timeout
 
 __extra_import_path__ = ["~/tests/integration"]
 
+import tensorrt_llm._utils as utils
 from tensorrt_llm._torch.disaggregation.native import utils as native_utils
 from tensorrt_llm._torch.distributed import peer_buffers
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
@@ -38,44 +40,59 @@ def process_group(monkeypatch):
     return initialize
 
 
-def _mpi_comm(monkeypatch, rank, address=None):
+def _mpi_comm(monkeypatch, rank, address=None, size=8):
     comm = Mock()
-    comm.Get_size.return_value = 8
+    comm.Get_size.return_value = size
     comm.Get_rank.return_value = rank
     comm.bcast.side_effect = lambda value, root: value if rank == root else address
-    monkeypatch.setitem(
-        sys.modules, "mpi4py", SimpleNamespace(MPI=SimpleNamespace(COMM_WORLD=comm))
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    monkeypatch.setattr(utils, "ENABLE_MULTI_DEVICE", True)
+    monkeypatch.setattr(
+        utils,
+        "MPI",
+        SimpleNamespace(Is_initialized=lambda: True, Is_finalized=lambda: False),
     )
+    monkeypatch.setattr(utils, "mpi_comm", lambda: comm)
     return comm
 
 
-def test_mpi_root_broadcasts_routable_address_for_loopback_hostname(monkeypatch, process_group):
+@pytest.mark.parametrize("dns_addr", ["127.0.1.1", "172.17.0.2"])
+def test_mpi_root_broadcasts_routable_address_via_get_local_ip(
+    monkeypatch, process_group, dns_addr
+):
     comm = _mpi_comm(monkeypatch, rank=0)
     monkeypatch.setattr(socket, "gethostname", lambda: "rank-zero")
-    monkeypatch.setattr(socket, "gethostbyname", lambda name: "127.0.1.1")
-    listener = MagicMock()
-    listener.__enter__.return_value = listener
-    listener.getsockname.return_value = ("0.0.0.0", 23456)
+    monkeypatch.setattr(socket, "gethostbyname", lambda name: dns_addr)
     route = MagicMock()
     route.__enter__.return_value = route
     route.getsockname.return_value = ("10.20.30.40", 54321)
-    monkeypatch.setattr(
-        socket,
-        "socket",
-        lambda family=socket.AF_INET, kind=socket.SOCK_STREAM: (
-            route if kind == socket.SOCK_DGRAM else listener
-        ),
-    )
+
+    def _udp_socket(family=socket.AF_INET, kind=socket.SOCK_STREAM):
+        assert (family, kind) == (socket.AF_INET, socket.SOCK_DGRAM)
+        return route
+
+    monkeypatch.setattr(socket, "socket", _udp_socket)
+    fake_store = Mock(port=23456)
+    tcp_store = Mock(return_value=fake_store)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
 
     _lamport.ensure_process_group(rank=0, world=8)
 
-    listener.bind.assert_called_once_with(("", 0))
     route.connect.assert_called_once_with(("10.255.255.255", 1))
-    comm.bcast.assert_called_once_with(("10.20.30.40", 23456), root=0)
-    assert os.environ["MASTER_ADDR"] == "10.20.30.40"
-    assert os.environ["MASTER_PORT"] == "23456"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.20.30.40", 0, 8)
+    assert tcp_store.call_args.kwargs["is_master"] is True
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
+    assert tcp_store.call_args.kwargs["wait_for_workers"] is False
+    comm.bcast.assert_called_once_with(("10.20.30.40", 23456, False, None, None), root=0)
+    assert os.environ["MASTER_ADDR"] == ""
+    assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(
-        backend="nccl", rank=0, world_size=8, device_id=torch.device("cuda", 2)
+        backend="nccl",
+        rank=0,
+        world_size=8,
+        device_id=torch.device("cuda", 2),
+        store=fake_store,
     )
 
 
@@ -87,13 +104,15 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
         "WORLD_SIZE": "8",
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setitem(sys.modules, "mpi4py", None)
+    single_comm = _mpi_comm(monkeypatch, rank=0, size=1)
     discover = Mock(side_effect=AssertionError("Explicit rendezvous must not discover an address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
 
     _lamport.ensure_process_group(rank=3, world=8)
 
     discover.assert_not_called()
+    single_comm.Get_size.assert_called_once()
+    single_comm.bcast.assert_not_called()
     assert os.environ["MASTER_ADDR"] == "explicit-master.example"
     assert os.environ["MASTER_PORT"] == "34567"
     process_group.assert_called_once_with(
@@ -102,21 +121,32 @@ def test_explicit_rendezvous_environment_skips_discovery(monkeypatch, process_gr
 
 
 def test_mpi_nonroot_uses_broadcast_address(monkeypatch, process_group):
-    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456))
+    comm = _mpi_comm(monkeypatch, rank=5, address=("10.20.30.40", 23456, False, None, None))
     discover = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous address"))
     monkeypatch.setattr(native_utils, "get_local_ip", discover)
     open_socket = Mock(side_effect=AssertionError("Only rank zero chooses the rendezvous port"))
     monkeypatch.setattr(socket, "socket", open_socket)
+    fake_store = Mock()
+    tcp_store = Mock(return_value=fake_store)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
 
     _lamport.ensure_process_group(rank=5, world=8)
 
     discover.assert_not_called()
     open_socket.assert_not_called()
     comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "10.20.30.40"
-    assert os.environ["MASTER_PORT"] == "23456"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.20.30.40", 23456, 8)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == default_pg_timeout
+    assert os.environ["MASTER_ADDR"] == ""
+    assert os.environ["MASTER_PORT"] == ""
     process_group.assert_called_once_with(
-        backend="nccl", rank=5, world_size=8, device_id=torch.device("cuda", 2)
+        backend="nccl",
+        rank=5,
+        world_size=8,
+        device_id=torch.device("cuda", 2),
+        store=fake_store,
     )
 
 
@@ -146,6 +176,8 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     monkeypatch.setattr(_lamport, "ensure_process_group", lambda rank, world: None)
     monkeypatch.setattr(dist, "all_gather_object", gather_on_one_host)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    cap = [(10, 7)]
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: cap[0])
     monkeypatch.setattr(symm_mem, "empty", fake_empty)
     monkeypatch.setattr(symm_mem, "rendezvous", lambda tensor, group: _FakeHandle(tensor))
     monkeypatch.setattr(
@@ -155,12 +187,24 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         torch, "tensor", lambda data, dtype, device: torch.as_tensor(data, dtype=dtype)
     )
     monkeypatch.setattr(dist, "all_reduce", lambda tensor, op, group: None)
-    monkeypatch.setattr(_lamport._ar, "compile_pure_for_rank", lambda *a, **kw: "pure")
-    monkeypatch.setattr(_lamport._ar, "compile_fused_for_rank", lambda *a, **kw: "fused")
-    monkeypatch.setattr(_lamport._ar, "compile_fused_out_quant_for_rank", lambda *a, **kw: "quant")
-    monkeypatch.setattr(_lamport._ar, "compile_fused_twoshot_for_rank", lambda *a, **kw: "twoshot")
+    recorded: dict[str, dict] = {}
 
-    ws = _lamport.build_workspace(hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8)
+    def _rec(name: str):
+        def _fn(*_a, **kw):
+            key = f"{name}_add2" if kw.get("add_second_input") else name
+            recorded[key] = dict(kw)
+            return key
+
+        return _fn
+
+    monkeypatch.setattr(_lamport._ar, "compile_pure_for_rank", _rec("pure"))
+    monkeypatch.setattr(_lamport._ar, "compile_fused_for_rank", _rec("fused"))
+    monkeypatch.setattr(_lamport._ar, "compile_fused_out_quant_for_rank", _rec("quant"))
+    monkeypatch.setattr(_lamport._ar, "compile_fused_twoshot_for_rank", _rec("twoshot"))
+
+    ws = _lamport.build_workspace(
+        hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
+    )
     assert allocations == [
         ((3, 2, 8192), torch.int32),
         ((3, 8, 32768 * 8), torch.bfloat16),
@@ -168,6 +212,18 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert tuple(ws.flags.shape) == (3, 2, 8192)
     assert ws.flags.numel() * ws.flags.element_size() == 192 * 1024
     assert all(tuple(pf.shape) == (3, 2, 8192) for pf in ws.peer_flags)
+    for key in ("pure", "fused", "fused_add2", "quant", "twoshot"):
+        assert "parallel_poll_peers" not in recorded[key]
+
+    cap[0] = (10, 3)
+    recorded.clear()
+    _lamport.build_workspace(
+        hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
+    )
+    assert "parallel_poll_peers" not in recorded["pure"]
+    assert "parallel_poll_peers" not in recorded["twoshot"]
+    for key in ("fused", "fused_add2", "quant"):
+        assert recorded[key]["parallel_poll_peers"] is False
 
     allocations.clear()
     ws_odd = _lamport.build_workspace(hidden=8, eps=1e-5, max_rows=10, rank=0, world=4)
@@ -411,7 +467,11 @@ def test_probe_worker_placement_uses_installed_module_and_rank_ordinal(monkeypat
     unpickled = pickle.loads(payload)
     assert unpickled is probe
 
-    _mpi_comm(monkeypatch, rank=5)
+    world_comm = Mock()
+    world_comm.Get_rank.return_value = 5
+    monkeypatch.setitem(
+        sys.modules, "mpi4py", SimpleNamespace(MPI=SimpleNamespace(COMM_WORLD=world_comm))
+    )
     monkeypatch.setattr(socket, "gethostname", lambda: "hgx-b300-02")
     monkeypatch.setattr(peer_buffers.Path, "read_text", lambda path: "boot-id\n")
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)

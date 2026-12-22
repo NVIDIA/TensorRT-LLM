@@ -912,6 +912,7 @@ def _pro_build(spec, seed):
         tokens_per_block=PRO_TPB, compress_ratio=PRO_CR, num_heads_q=hq, num_heads_k=hk, head_dim=PRO_D,
         index_heads=PRO_IH, index_head_dim=PRO_ID, index_q_col=iq_col, rotary_dim=PRO_ROT, eps=1e-6,
         mrope_section1=11, mrope_section2=10, rows_per_request=per,
+        with_index=spec.get("with_index", True),
     )  # fmt: skip
 
 
@@ -959,8 +960,10 @@ def _pro_check(got, want) -> None:
         a, b = a.float().reshape(-1, a.shape[-1]), b.float().reshape(-1, b.shape[-1])
         assert_within_ulp(a.to(torch.bfloat16), b.to(torch.bfloat16), PRO_ELEMENT_ULP, PRO_RMS_ULP)
 
+    with_index = g.get("with_index", True)
     banded(g["out"][:, :width], w["out"][:, :width])
-    banded(g["index_q"], w["index_q"])
+    if with_index:
+        banded(g["index_q"], w["index_q"])
     slots = _pro_written_slots(g)
     k_got = g["out"][:, hq * PRO_D : width].reshape(-1, hk, PRO_D)
     for t, page, slot in slots:
@@ -970,14 +973,15 @@ def _pro_check(got, want) -> None:
         )
         g["k_cache"][page, :, slot] = w["k_cache"][page, :, slot]
     ends = [(t, page, slot) for t, page, slot in slots if (slot + 1) % PRO_CR == 0]
-    if ends:
+    if with_index and ends:
         a = torch.stack([g["index_cache"][page, slot, 0] for _, page, slot in ends])
         b = torch.stack([w["index_cache"][page, slot, 0] for _, page, slot in ends])
         banded(a, b)
         for _, page, slot in ends:
             g["index_cache"][page, slot, 0] = w["index_cache"][page, slot, 0]
     g["out"][:, :width] = w["out"][:, :width]
-    g["index_q"].copy_(w["index_q"])
+    if with_index:
+        g["index_q"].copy_(w["index_q"])
     assert got[1].keys() == want[1].keys()
     for key, copy in got[1].items():
         differ = (copy != want[1][key]).nonzero()
@@ -1145,6 +1149,8 @@ def _sgc_build(spec, seed):
     elif gate == "contiguous":
         # A gate gathered out of the projection row (a draft-extend step's continuing rows).
         args["output_gate"] = torch.randn(rows, hq * d, generator=st.gen, device=DEV).to(q.dtype)
+    if "max_rows" in spec:
+        args["max_rows"] = spec["max_rows"]
     return args
 
 
@@ -1160,7 +1166,12 @@ def _check_sparse_gqa_splitk(cell, monkeypatch) -> None:
     _assert_straddles(args)
     q, k = args["q"], args["k_cache"]
     rows = q.shape[0]
-    assert _sgc_op.serves(q, k, args["selected_tokens"]), "the target sends this call here"
+    reach = args.get("max_rows")
+    assert _sgc_op.serves(q, k, args["selected_tokens"], max_rows=reach), (
+        "the target sends this call here"
+    )
+    if reach is not None:
+        assert not _sgc_op.serves(q, k, args["selected_tokens"]), "the op's table leaves it out"
     if "splits" in spec:
         width = args["selected_tokens"].shape[1]
         elem = 1 if spec["kv"] == torch.float8_e4m3fn else 2
@@ -1217,7 +1228,9 @@ def _check_sparse_gqa_grouped(cell, monkeypatch) -> None:
     _assert_straddles(args)
     q, k = args["q"], args["k_cache"]
     rows = q.shape[0]
-    assert _sgg_op.serves(q, k, args["selected_tokens"], args["rows_per_request"])
+    # A cell below `MIN_GROUPS` groups is served for a caller that asks (`min_groups`).
+    floor = {"min_groups": spec["min_groups"]} if "min_groups" in spec else {}
+    assert _sgg_op.serves(q, k, args["selected_tokens"], args["rows_per_request"], **floor)
     out = _sgg_op(**args)
     assert out.shape == (rows, spec["q_heads"], spec["head_dim"])
     assert out.dtype == torch.bfloat16 and out.is_contiguous()
@@ -1282,9 +1295,14 @@ def _tkc_build(spec, seed):
 
 def _check_topk_expand_cluster(cell, monkeypatch) -> None:
     args = _tkc_build(cell.spec, seed=_seed(cell.why) % 2**31)
-    assert supports(args[0]), "a cell outside the target's routing to this entry"
+    # A cell past `MAX_ROWS` is served for a caller that asks (`max_rows`).
+    floor = {"max_rows": cell.spec["max_rows"]} if "max_rows" in cell.spec else {}
+    assert supports(args[0], **floor), "a cell outside the callers' routing to this entry"
     want_topk, want_sel = _tkc_op.reference(*args)
-    sel = _tkc_op(*args)
+    # Clusters of 2 also take the cell's placement (one CTA alone, the row map).
+    knobs = {k: cell.spec[k] for k in ("solo_blocks", "pairs") if k in cell.spec}
+    _tkc_op.is_valid(*args, **knobs)
+    sel = _tkc_op(*args, **knobs)
     assert sel.dtype == torch.int32 and sel.shape == want_sel.shape
     assert torch.equal(args[4], want_topk), "block list"
     assert torch.equal(sel, want_sel), "token selection"
@@ -1936,7 +1954,7 @@ CASES = [
     pytest.param(
         entry, cell, check,
         id=f"{type(entry).__name__}: {cell.why[:44]}",
-        marks=[pytest.mark.high_cuda_memory] if cell.spec.get("large") else [],
+        marks=[pytest.mark.high_cuda_memory, pytest.mark.post_merge] if cell.spec.get("large") else [],
     )
     for entry, cells, check in _ENTRIES
     for cell in cells
@@ -2092,3 +2110,84 @@ _FAMILY_CASES = [
 @pytest.mark.parametrize("check, case", _FAMILY_CASES)
 def test_kernels_without_cells_match_the_family(check, case, monkeypatch) -> None:
     check(case, monkeypatch)
+
+
+def test_stable_split_k_reads_past_an_empty_first_tile() -> None:
+    """A split whose first tile selects no valid token still attends its later tiles."""
+    # MV2-EXCEPTION(unit-test): regression test; a split that began on an empty tile dropped
+    # its later tokens in #23534
+    gen = torch.Generator(device=DEV).manual_seed(41)
+    rows, d = 300, 256
+    cache = torch.randn(2, 7, 2, 32, d, generator=gen, device=DEV).to(torch.float8_e4m3fn)
+    # 600 programs over an e4m3 pool split 448 columns into two splits of two 128-token tiles,
+    # and every other row leaves the second split's first tile empty.
+    selected = torch.randint(-1, 128, (rows, 448), generator=gen, device=DEV, dtype=torch.int32)
+    selected[::2, 256:384] = -1
+    args = dict(
+        q=torch.randn(rows, 24, d, generator=gen, device=DEV, dtype=torch.bfloat16),
+        k_cache=cache[0],
+        v_cache=cache[1],
+        block_table=torch.tensor([[5, 0, 3, 1], [2, 6, 4, 0]], dtype=torch.int32, device=DEV),
+        selected_tokens=selected,
+        request_indices=torch.arange(rows, dtype=torch.int32, device=DEV) % 2,
+        tokens_per_block=32,
+        softmax_scale=d**-0.5,
+    )
+    got = _stable.qsa_paged_sparse_gqa(**args)
+    assert torch.equal(_bits(got), _bits(_stable.qsa_paged_sparse_gqa.reference(**args)))
+
+
+def test_stable_causal_prefix_launch_refuses_an_output_gate() -> None:
+    """Past 512 programs query positions take the causal-prefix kernel, which reads no gate, so
+    the stable entry refuses one instead of returning ungated rows."""
+    rows, d = 300, 256
+    q = torch.randn(rows, 24, d, device=DEV, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 2, 32, d, device=DEV).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="causal-prefix launch cannot fuse an output gate"):
+        _stable.qsa_paged_sparse_gqa(
+            q=q,
+            k_cache=cache,
+            v_cache=cache,
+            block_table=torch.zeros(1, 2, dtype=torch.int32, device=DEV),
+            selected_tokens=torch.full((rows, 259), -1, dtype=torch.int32, device=DEV),
+            request_indices=torch.zeros(rows, dtype=torch.int32, device=DEV),
+            tokens_per_block=32,
+            softmax_scale=d**-0.5,
+            query_positions=torch.zeros(rows, dtype=torch.int32, device=DEV),
+            compress_ratio=4,
+            output_gate=torch.randn_like(q),
+        )
+
+
+def test_warm_compiles_what_ungated_calls_of_its_geometry_launch(monkeypatch) -> None:
+    """`warm` with an unwritten selection over a pool no call has used, as the draft step warms
+    the draft-extend step's geometry: ungated calls of that geometry afterwards, at a split plan
+    and at the balanced one, compile nothing and are within the band of the reference."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
+        qsa_sparse_gqa_grouped_cute__decode as _sgg_mod,
+    )
+
+    if not archs.fast_path("qsa_grouped_decode", torch.cuda.get_device_capability()):
+        pytest.skip("the request-grouped kernel launches on SM103 / SM107 only")
+    monkeypatch.setattr(_sgg_mod, "_COMPILED", {})
+    monkeypatch.setattr(_sgg_mod, "_PLANNED", set())
+    first = _sgg_mod._num_sms(0) + 8
+    spec = _sgg_mod._grouped(
+        dict(_sgg_mod._TEP2, slots=first), first, step=300, **_sgg_mod._TEP2_ROW
+    )
+    rpr, seed = spec["rows_per_request"], 6200
+    args = _sgc_build(spec, seed)
+    args["selected_tokens"].copy_(_sgg_selection(spec, seed + 5))
+    ungated = {k_: v for k_, v in args.items() if k_ != "output_gate"}
+    unwritten = torch.empty_like(ungated["selected_tokens"])
+    _sgg_op.warm(**dict(ungated, selected_tokens=unwritten), rows_per_request=rpr)
+    compiled = set(_sgg_mod._COMPILED)
+    assert compiled, "warm compiled nothing"
+    sliced = ("q", "selected_tokens", "request_indices")
+    for requests in (40, _sgg_mod.BALANCED_MIN_UNITS):
+        rows = requests * rpr
+        batch = {k_: (v[:rows] if k_ in sliced else v) for k_, v in ungated.items()}
+        out = _sgg_op(**batch, rows_per_request=rpr)
+        assert set(_sgg_mod._COMPILED) == compiled, f"{requests} requests compiled"
+        _gqa_compare(out, _sgg_op.reference(**batch, rows_per_request=rpr))

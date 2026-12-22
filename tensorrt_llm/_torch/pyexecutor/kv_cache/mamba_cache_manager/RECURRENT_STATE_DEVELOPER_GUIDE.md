@@ -46,17 +46,9 @@ it for these questions:
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
 | Legacy cache parameters (V1 managers, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
-| Whether the model is a recurrent architecture | `ModelConfig.declares_recurrent_state` and `declares_recurrent_state` (`models/modeling_utils.py`), called in `pyexecutor/_util.py`, `model_engine.py` and `py_executor_creator.py` |
-| Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which asks the model class (`resolve_recurrent_kv_cache_manager_cls`) |
+| Whether the model is a recurrent architecture | `ModelConfig.declares_recurrent_state` and `declares_recurrent_state` (`models/modeling_utils.py`), called in `pyexecutor/_util.py`, `model_loader.py`, `model_engine.py`, `py_executor_creator.py` and `tools/layer_wise_benchmarks/runner.py` |
+| Which V2 manager class holds the state | `get_kv_cache_manager_cls`, which calls `resolve_recurrent_kv_cache_manager_cls`. It checks `modeling_v2_target.get_recurrent_kv_cache_manager_cls` first, then the registered model class, or `@recurrent_kv_cache_managers` when no built-in class is registered |
 | How a recurrent manager is constructed | `_create_kv_cache_manager`; see "Construction" below |
-
-The predicate `is_hybrid_linear` (`pyexecutor/config_utils.py`) is still read in three places:
-
-- The entry of `get_kv_cache_manager_cls` and `_validate_and_adjust_mamba_snapshot_config` in
-  `pyexecutor/model_loader.py`. Either can be given the composite config of Nemotron-H multimodal,
-  Qwen3.5 VL or MiniCPM-V 4.6. The predicate does not recognise these configs while their wrappers
-  declare state, so reading the declaration there changes the answer for these models.
-- `tools/layer_wise_benchmarks`, which constructs its cache managers on its own.
 
 The per-family predicates remain elsewhere in shared code, for example where the arguments of a
 V1 hybrid manager are chosen ("Construction" below), and so do `isinstance` checks on the
@@ -192,7 +184,7 @@ What a reader does then:
 | Reader | Without a recurrent-state declaration |
 |---|---|
 | `extract_mamba_kv_cache_params` | Raises `ValueError` |
-| `get_kv_cache_manager_cls` | Raises `ValueError` for a config that `is_hybrid_linear` recognises |
+| `get_kv_cache_manager_cls` | Raises `ValueError` when only one of `get_recurrent_state_spec` and `get_recurrent_kv_cache_manager_cls` is declared; otherwise routes as a model without recurrent state |
 | `_create_kv_cache_manager` | Builds the manager class through the branches of a model without recurrent state |
 | The layer counts and the "is it a recurrent architecture" readers | Answer as for a model without recurrent state |
 
@@ -391,6 +383,41 @@ last pipeline rank whatever layers that rank holds. Its cache manager reads
 `mamba_metadata.state_indices` when committing the base state, and GLM5Next's kpool attention
 keeps its block tables on the metadata object.
 
+### Per-step uploads
+
+The V2 manager records request IDs, SSM slots and dummy flags in scheduled order.
+When they match the previous step, the manager reuses the slot upload. The forward
+tracks its own dummy mask because it can reorder requests or append CUDA graph
+padding. With three requests padded to four, a steady step keeps the four-row
+mask until the next forward needs different flags. Private replay slots have an
+independent key because their pages can move while the SSM slots stay fixed.
+
+A family can set `_skips_steady_state_index_upload = False` to run slot preparation
+on every step. When removing a request's mapping, call `_forget_state_index`
+even if the request might resume in the same slot. Moving a mapping outside
+`_setup_state_indices` must also invalidate `_steady_state_index_key`.
+
+The [copy plan](../../../../../docs/source/developer-guide/device-copy-plan.md)
+can merge a copy only while the decoder forward has an open pack for graph replay.
+Resource preparation and acceptance updates run outside that pack and issue their
+copies eagerly, even if a plan lists those sites.
+
+| Copy site | When it can merge | First possible reader |
+|---|---|---|
+| `RECURRENT_STATE_INDICES`, `RECURRENT_REGION_INDICES` | Eager during resource preparation | Context reset |
+| `RECURRENT_SLOT_IDS`, `RECURRENT_SLOT_SEEDS` | Eager during resource updates | Slot reset, relocation or seed assignment |
+| `KdaCopySite.DRAFT_ACCEPTANCE` | Eager during acceptance | Host-drafted replay bookkeeping |
+| `RECURRENT_DUMMY_MASK` | A forward that changes the scheduled mask | Mixer or acceptance in forward order |
+| `RECURRENT_METADATA_INDICES`, `RECURRENT_REPLAY_INDICES` | Forward metadata preparation | Decode alignment, slot pairing or replay work items |
+| `RECURRENT_HAS_INITIAL_STATES`, `GdnCopySite.INFORWARD_SPLIT`, `KdaCopySite.SCHEDULE`, `KdaCopySite.SNAPSHOT` | Prefill in a replayed forward with an open pack | Prefill kernels or snapshot writes |
+
+The engine, Kimi K3 VL and K3.1 share `KdaPrefillSchedule`. The K3.1 targets
+use aligned indices for their own verify kernels. K3 VL and Rubin K3.1 use the
+same snapshot plan builder, with K3 VL assigning its in-forward staging rows locally.
+
+Leave early reads on the eager path or ensure each merged write lands before its first reader.
+An unchanged upload can skip its barrier. Run with `TLLM_DEVICE_COPY_CHECK=1` to check the plan.
+
 ### Warmup and CUDA graphs
 
 Decoder warmup and the CUDA-graph runner read these declarations:
@@ -488,6 +515,51 @@ manager and call `update_mamba_states()` and the registered handlers themselves,
 `AUXILIARY_STATE` answer is not reached from them. A `modeling_v2` model whose kernels apply the
 acceptance themselves does not raise the event either.
 
+## Family cache–kernel variant contracts
+
+Each recurrent family defines a `VerifyMode` enum. Both the cache manager and its per-layer
+cache payload expose this mode. Family metadata and mixers dispatch directly on the selected
+storage variant without probing attributes or inferring behavior from optional tensors.
+
+| Family | Enum (defined / re-exported) | Manager & layer-cache property | Variants | Shared startup gate |
+|---|---|---|---|---|
+| Mamba2 | `Mamba2VerifyMode` (`modules/mamba/replay_metadata.py`, `modules/mamba/cache_manager.py`) | `mamba2_verify_mode` | `INTERMEDIATE`, `REPLAY` | `uses_mamba_ssm_stochastic_rounding(requested, ssm_cache_dtype)` |
+| GDN | `GDNVerifyMode` (`modules/fla/gdn_metadata.py`, `modules/fla/cache_manager.py`) | `gdn_verify_mode` | `INTERMEDIATE`, `CACHED_REPLAY`, `FLASHINFER_RING_REPLAY`, `MTP_REPLAY` | `gdn_mtp_replay_layer_unsupported_reason(layer)` |
+| KDA | `KDAVerifyMode` (`modules/kimi_kda/kimi_k3_mamba_metadata.py`, `modules/kimi_kda/cache_manager.py`) | `kda_verify_mode` | `INTERMEDIATE`, `FUSED_REPLAY`, `MTP_REPLAY`, `CHECKPOINT`, `REPLAY_2FP4` | `is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel)` |
+
+Rules:
+
+- **One concrete state class per GDN variant.** `GDNReplayState` is an abstract base;
+  `GDNCachedReplayState` (Triton double-buffered history and all-layer commit),
+  `GDNFlashInferRingReplayState` (32-row ring buffer and `cache_base`), and `GDNMtpReplayState`
+  each allocate and bind only their own variant's fields. `KDAReplayState` stays concrete because
+  KDA fused verify and its `modeling_v2` subclasses instantiate and type-check it directly.
+- **Shared family mixins.** `GDNReplayManagerMixin` (`modules/fla/cache_manager.py`) is mixed into
+  `Qwen35HybridCacheManager` and `Qwen4ExpHybridCacheManager` (also owning `all_layer_state_pools()`
+  with cache invalidation on bind restore and shutdown); `KDAReplayHost`
+  (`modules/kimi_kda/cache_manager.py`) is mixed into `KimiK3HybridCacheManager` and
+  `Glm5NextCacheManager`. All readers (V1/V2 mixers, metadata, and `modeling_v2` targets) dispatch
+  on `mamba2_verify_mode`, `gdn_verify_mode`, or `kda_verify_mode` directly; only the orthogonal
+  all-layer commit capability `use_gdn_cached_replay_all_layer_commit` remains a separate boolean.
+  Metadata adapters also tolerate an absent family mode when a foreign or test manager does not
+  expose one.
+- **Non-speculative views and readiness.** Without speculative decoding, each V2 family manager
+  returns a two-tensor `MambaLayerCache` view (`conv` and `temporal`) that exposes the family's
+  `INTERMEDIATE` mode. On the manager, `mamba2_verify_mode` and `gdn_verify_mode` return `None`
+  without speculative decoding, while `kda_verify_mode` returns `KDAVerifyMode.INTERMEDIATE`.
+  KDA 2FP4 is the exception. Its manager and layer views report `REPLAY_2FP4` for ordinary decode,
+  DSpark and context-only workers. Context-only workers have no replay history.
+  On the Helix16 checkpoint manager, `kda_verify_mode` reports `KDAVerifyMode.CHECKPOINT` once
+  checkpoint storage is selected, while a per-layer view reports `CHECKPOINT` only after its
+  checkpoint buffers are bound.
+- **V1 compatibility protocol.** V1 managers (`legacy.py`) implement `mamba2_verify_mode`,
+  `gdn_verify_mode`, `kda_verify_mode`, `all_layer_state_pools()`, `inforward_snapshot_plan`,
+  `replay_layer_group_id`, and `intermediate_state_indices`. `PythonMambaCacheManager.State` and
+  `SpeculativeState` implement the per-layer mode properties and `uniform_verify_steps`. Call
+  `uniform_verify_steps` only on a sliced per-layer view from `at_layer_idx()` with bound
+  verification buffers. Plain `State` views and unbound views raise `RuntimeError`, and whole-pool
+  `SpeculativeState` tensors keep the layer axis at dimension 0.
+
 ## Disaggregation
 
 V2 disaggregated transfer reads recurrent-state metadata through manager declarations and the
@@ -531,22 +603,20 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    backbone. Accept both the composite config and the text config used to build that model.
    Forward `requires_kv_cache_manager_v2` when the model overrides it. The loader reads it on
    the wrapper class.
-4. Add the family's predicate to `is_hybrid_linear` in `pyexecutor/config_utils.py`, which the
-   entry of `get_kv_cache_manager_cls` and the snapshot validation of the loader read. That entry
-   rejects a config the predicate recognises unless both its state and manager class are declared.
-5. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
+4. Return `True` from `requires_kv_cache_manager_v2` unless the V1 hybrid managers hold the
    family's state. They hold it only for a family with a branch in
    `legacy_recurrent_manager_arguments` (`mamba_cache_manager/legacy.py`); for any other family,
    a setting that leads to a V1 manager fails at construction. For a model that returns `True`,
-   `get_kv_cache_manager_cls` returns the family class after the V1 rejections and does not reach
-   the later checks of the shared V2 route: block reuse with pool rebalancing, and the QSA route.
-6. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
-7. When a verification forward writes state beside the base state that a rejection has to undo,
-
+   `get_kv_cache_manager_cls` rejects `use_kv_cache_manager_v2=False`, non-Python or non-NIXL
+   disaggregated transceivers, and `TRTLLM_USE_PY_MAMBA` or `TLLM_MAMBA_MANAGER_PREFERENCE`. It then
+   enforces `_validate_v2_mamba_block_reuse_without_rebalance` and returns the resolved V2 manager
+   class.
+5. Declare memory beyond the base state as regions (`../REGIONS_DEVELOPER_GUIDE.md`).
+6. When a verification forward writes state beside the base state that a rejection has to undo,
    hold what it staged on the family's manager and commit it in an override of
    `_commit_auxiliary_speculative_state()` (see Speculative acceptance for the workers that raise
    the phase).
-8. Add the family's configuration to `test_recurrent_state_spec.py`. The test compares the
+7. Add the family's configuration to `test_recurrent_state_spec.py`. The test compares the
    declaration with the buffers the manager allocates, and with the family's geometry function
    when the declaration is converted from one.
-9. `tools/layer_wise_benchmarks` supports a family only through a branch of its own.
+8. `tools/layer_wise_benchmarks` supports a family only through a branch of its own.
