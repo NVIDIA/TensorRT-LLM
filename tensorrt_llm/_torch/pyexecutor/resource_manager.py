@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
 
+    from ..kv_cache_compression.inputs import QueryWindows, QueryWindowSpec
+    from ..kv_cache_compression.query_sources import QueryPhase
     from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 BlocksPerWindow = Dict[int, Tuple[
@@ -3086,6 +3088,10 @@ class KVCacheCompressionManager(BaseResourceManager):
     """
 
     on_context_chunk_end: Optional[Callable[[List["LlmRequest"]], None]] = None
+    query_window_spec: Optional["QueryWindowSpec"] = None
+    query_windows: Optional["QueryWindows"] = None
+    should_capture: Optional[Callable[["LlmRequest", "QueryPhase", int],
+                                      bool]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
     #: Version of the page format this method's cold-page codec writes. A
@@ -3136,6 +3142,9 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     def unbind_kv_cache_managers(self) -> None:
         """Release this phase's pools without closing a caller-owned observer."""
+        if self.query_windows is not None:
+            self.query_windows.close()
+            self.query_windows = None
         self._pending_prefills = None
         if self._binding_state != "binding":
             self._set_history_ownership(False)
@@ -3293,9 +3302,14 @@ class KVCacheCompressionManager(BaseResourceManager):
         chunk -- the same ``is_first_context_chunk`` gate ``KVCacheManager``
         uses, so no manager-side dedup bookkeeping is needed.
         """
+        windows = self.query_windows
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
                 self.on_request_init(req)
+                if windows is not None and not req.is_dummy:
+                    windows.start_request(req)
+        if windows is not None:
+            windows.prepare_batch(scheduled_batch, self.should_capture)
         # A replay reuses the request and resets its release flag. Track only
         # batches with a final hook, without retaining their tensors.
         final = scheduled_batch.context_requests_last_chunk
@@ -3316,6 +3330,8 @@ class KVCacheCompressionManager(BaseResourceManager):
         kv_cache_dtype_byte_size: Optional[float] = None,
     ) -> None:
         """Deliver live final chunks, then run the generation hook once per step."""
+        if self.query_windows is not None:
+            self.query_windows.select_batch(scheduled_batch)
         pending = self._pending_prefills
         if pending and scheduled_batch.context_requests_last_chunk:
             batch_id = id(scheduled_batch)
@@ -3332,7 +3348,11 @@ class KVCacheCompressionManager(BaseResourceManager):
         """Fire :meth:`on_request_finish`."""
         if self._pending_prefills:
             self._pending_prefills.pop(request.py_request_id, None)
-        self.on_request_finish(request)
+        try:
+            self.on_request_finish(request)
+        finally:
+            if self.query_windows is not None:
+                self.query_windows.release(request)
 
 
 class ResourceManager:

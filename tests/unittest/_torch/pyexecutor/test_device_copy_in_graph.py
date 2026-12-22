@@ -525,6 +525,7 @@ def _replay_runner(
     runner._prologue_copiers = {key: captured}
     runner._step_input_prologue_keys = {}
     runner._pre_replay_hooks = []
+    runner._post_replay_hooks = []
     runner._hostfunc_graph_keys = set()
     runner.graphs = {key: graph}
     runner.graph_outputs = {key: out}

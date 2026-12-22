@@ -45,7 +45,9 @@ def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
     raise NotImplementedError("KV compression can release pages published to the KV connector")
 
 
-def bind_compression_manager(manager, mapping, target, draft) -> None:
+def bind_compression_manager(
+    manager, mapping, target, draft, *, model_engine=None, max_num_sequences=None, role=None
+) -> None:
     """Bind the registered instance. Publish history ownership after all ranks succeed."""
     if not isinstance(manager, KVCacheCompressionManager):
         manager.bind_kv_cache_managers(target, draft)
@@ -60,6 +62,12 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
                 manager.unbind_kv_cache_managers()
             manager._binding_state = "binding"
             manager.bind_kv_cache_managers(target, draft)
+            if manager.query_window_spec is not None:
+                from .inputs import QueryWindows
+
+                manager.query_windows = QueryWindows.bind(
+                    manager.query_window_spec, model_engine, capacity=max_num_sequences, role=role
+                )
             failed = False
         finally:
             if group is not None:

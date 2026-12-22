@@ -69,6 +69,7 @@ and speculative metadata that copy have no engine to ask, which is why the copie
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -80,7 +81,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
 
 CHECK_ENV = "TLLM_DEVICE_COPY_CHECK"
 #: Whether the copies' assertions are verified at runtime (``TLLM_DEVICE_COPY_CHECK=1``, or ``TLLM_DEBUG_MODE=1``), read
@@ -123,6 +124,8 @@ class CopySite(CopySiteEnum):
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    KVCC_QUERY = ("kvcc.query", Direction.D2D)
+    KVCC_QUERY_ROWS = ("kvcc.query_rows", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
@@ -993,6 +996,55 @@ def upload(
     dst = torch.empty_like(host, device=device)
     copy(site, dst, host)
     return dst
+
+
+def row_copier(
+    site: CopySiteEnum,
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    stream: torch.cuda.Stream,
+) -> Callable[[int, int, int], bool] | None:
+    """Validate a row layout once for all eager D2D transfers in this batch.
+
+    Copy matching rows or the leading columns of a pitched matrix.
+    The returned function accepts the source row, destination row and row count.
+    """
+    if src.device != dst.device or src.dtype != dst.dtype or src.ndim < 2:
+        return None
+    width = math.prod(dst.shape[1:])
+    if src.stride(0) < width or src.stride(-1) != 1:
+        return None
+    if src.ndim == 2 and src.shape[1] < width:
+        return None
+    if src.ndim > 2 and (src.shape[1:] != dst.shape[1:] or src.stride()[1:] != dst.stride()[1:]):
+        return None
+    if site.direction != Direction.D2D or not dst.is_cuda or dst.device != stream.device:
+        raise ValueError(f"Invalid device copy at {site.key}")
+    if not dst.is_contiguous():
+        raise ValueError(f"Noncontiguous destination at {site.key}")
+    if (copier := current()) is not None:
+        copier._land_staged()
+    width *= dst.element_size()
+    pitch = src.stride(0) * src.element_size()
+    direction = cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice
+    handle = stream.cuda_stream
+
+    def copy(src_start: int, dst_start: int, count: int) -> bool:
+        if src_start + count > len(src):
+            return False
+        if min(src_start, dst_start, count) < 0 or dst_start + count > len(dst):
+            raise ValueError(f"Invalid row range at {site.key}")
+        out = dst.data_ptr() + dst_start * width
+        start = src.data_ptr() + src_start * pitch
+        if pitch == width or count == 1:
+            CUASSERT(cudart.cudaMemcpyAsync(out, start, count * width, direction, handle))
+        else:
+            CUASSERT(
+                cudart.cudaMemcpy2DAsync(out, width, start, pitch, width, count, direction, handle)
+            )
+        return True
+
+    return copy
 
 
 def snapshot_host(src: torch.Tensor) -> torch.Tensor:

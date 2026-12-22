@@ -18,6 +18,7 @@ storage ABI, page-index lifetime, staging, and migration transaction, see the
 - [Architecture](#architecture)
 - [Configuration and construction](#configuration-and-construction)
 - [Iteration-driven methods](#iteration-driven-methods)
+- [Query windows](kv-cache-query-capture.md)
 - [Storage-bound methods](#storage-bound-methods)
 - [Ownership and failure boundaries](#ownership-and-failure-boundaries)
 - [Calibration and offline artifacts](#calibration-and-offline-artifacts)

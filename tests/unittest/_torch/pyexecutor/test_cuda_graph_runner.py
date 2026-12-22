@@ -1275,6 +1275,7 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
     runner._step_input_prologue_keys = {key: captured}
     runner._prologue_copiers = {}
     runner._pre_replay_hooks = []
+    runner._post_replay_hooks = []
     runner._hostfunc_graph_keys = set()
 
     def replay():
@@ -1285,6 +1286,11 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
     runner.graphs = {key: SimpleNamespace(replay=replay, reset=lambda: None)}
     runner.graph_outputs = {key: None}
     captured.on_graph_replay.side_effect = lambda: queued.append("release")
+    observer = Mock(side_effect=lambda *args: queued.append("observe"))
+    removed = Mock()
+    runner.register_post_replay_hook(removed)
+    runner.register_post_replay_hook(observer)
+    runner.unregister_post_replay_hook(removed)
     monkeypatch.setattr(
         cuda_graph_runner_module.step_inputs, "is_active", lambda pack: pack is active
     )
@@ -1296,7 +1302,12 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
             runner.replay(key, inputs)
     else:
         runner.replay(key, inputs)
-    assert queued == [same_pack, "replay", "release"]
+    assert queued == [same_pack, "replay", "release"] + ([] if replay_fails else ["observe"])
+    removed.assert_not_called()
+    if replay_fails:
+        observer.assert_not_called()
+    else:
+        observer.assert_called_once_with(key, 1, inputs, inputs)
     if same_pack:
         captured.quiesce_graph_window.assert_not_called()
     else:

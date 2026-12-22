@@ -437,6 +437,8 @@ class CUDAGraphRunner:
         # else refreshes it. Registered by the model.
         self._pre_replay_hooks: List[Callable[
             [KeyType, int, Dict[str, Any], Dict[str, Any]], None]] = []
+        self._post_replay_hooks: List[Callable[
+            [KeyType, int, Dict[str, Any], Dict[str, Any]], None]] = []
         self._pre_replay_position_ids: Optional[torch.Tensor] = None
         # What the MRoPE delta read-slot buffer is known to hold: (buffer address, the dummy seq
         # slot, leading rows). Only replay() writes the buffer; it skips refilling rows that
@@ -866,6 +868,22 @@ class CUDAGraphRunner:
         """Remove this observer without mutating an in-progress hook iteration."""
         self._pre_replay_hooks = [
             other for other in self._pre_replay_hooks if other != hook
+        ]
+
+    def register_post_replay_hook(
+        self, hook: Callable[[KeyType, int, Dict[str, Any], Dict[str, Any]],
+                             None]
+    ) -> None:
+        """Observe replay outputs before returning. Enqueue device work on the current stream."""
+        self._post_replay_hooks.append(hook)
+
+    def unregister_post_replay_hook(
+        self, hook: Callable[[KeyType, int, Dict[str, Any], Dict[str, Any]],
+                             None]
+    ) -> None:
+        """Remove this observer without changing an active hook iteration."""
+        self._post_replay_hooks = [
+            h for h in self._post_replay_hooks if h != hook
         ]
 
     @property
@@ -1781,6 +1799,8 @@ class CUDAGraphRunner:
             prologue_copier.on_graph_replay()
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
+        for hook in self._post_replay_hooks:
+            hook(key, seqlen, static_tensors, current_inputs)
         output_ref = self.graph_outputs[key]
 
         return output_ref
