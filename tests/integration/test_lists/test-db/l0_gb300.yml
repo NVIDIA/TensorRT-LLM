@@ -71,6 +71,7 @@ l0_gb300:
   - unittest/_torch/modules/test_mhc.py::test_single_pass_boundary_side_stream_sinkhorn_cuda_graph
   - unittest/_torch/modules/test_mhc.py::test_split_boundary_above_low_m_matches_fused[768]
   - unittest/_torch/modules/test_mhc.py::test_split_boundary_replicated_coefficients_one_launch
+  - unittest/_torch/modules/test_mhc.py::test_sm103_mhc_tf32_cuda_graph
   # MiniMax-M3 resident/offload parity and native cache lifecycle.
   - unittest/_torch/attention/sparse/msa/test_minimax_m3_offload.py
   # CSA2 kernel, indexer, chunked prefill and prefix-cache parity on Grace Blackwell.
