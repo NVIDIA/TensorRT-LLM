@@ -2107,12 +2107,7 @@ class OpenAIServer:
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
 
             try:
-                for token_ids in token_ids_list:
-                    self.encode_batcher.validate_input(token_ids)
-                outputs = await asyncio.gather(*[
-                    self.encode_batcher.submit(token_ids)
-                    for token_ids in token_ids_list
-                ])
+                outputs = await self.encode_batcher.submit_many(token_ids_list)
             except InputTooLongError as e:
                 return self.create_error_response(
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
