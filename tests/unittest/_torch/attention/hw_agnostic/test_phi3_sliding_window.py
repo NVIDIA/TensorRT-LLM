@@ -66,8 +66,18 @@ def test_phi3_sliding_window(window, overrides, expected):
     assert "attention_window_size" not in layer.mlp.call_args.kwargs
 
 
-@pytest.mark.parametrize("windows", [[1024], [2047, 1024]])
-def test_phi3_rejects_short_kv_cache_window(windows):
+@pytest.mark.parametrize(
+    "windows, max_seq_len, valid",
+    [
+        ([2046], 4096, False),
+        ([2047], 4096, True),
+        ([1024], 4096, False),
+        ([2047, 1024], 4096, False),
+        ([1024], 1024, True),
+        ([2047, 1024], 1024, True),
+    ],
+)
+def test_phi3_kv_cache_window(windows, max_seq_len, valid):
     config = SimpleNamespace(
         architectures=["Phi3ForCausalLM"],
         sliding_window=2047,
@@ -75,8 +85,8 @@ def test_phi3_rejects_short_kv_cache_window(windows):
         num_hidden_layers=2,
     )
     cache = SimpleNamespace(max_attention_window=windows)
-    with pytest.raises(ValueError, match="max_attention_window.*2047"):
-        _validate_phi3_cache_window(config, cache, 4096)
-
-    # A shorter runtime sequence limit bounds how much history decode can need.
-    _validate_phi3_cache_window(config, cache, 1024)
+    if valid:
+        _validate_phi3_cache_window(config, cache, max_seq_len)
+    else:
+        with pytest.raises(ValueError, match="max_attention_window.*2047"):
+            _validate_phi3_cache_window(config, cache, max_seq_len)
