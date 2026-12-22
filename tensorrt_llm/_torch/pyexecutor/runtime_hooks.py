@@ -558,6 +558,9 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_cache_gil_fast_path: probe_reuse / no-alloc resize run with
     # the GIL held when the manager lock is free; the manager's locking is engine-owned.
     kv_cache_gil_fast_path: bool = False
+    # The V2 manager owns the page tables and bounds copies by the live and previously active blocks.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - limit_per_layer_block_offsets
+    limit_per_layer_block_offsets: bool = field(default=False, kw_only=True)
     # Generation-only requests a disaggregated generation worker admits beyond max_batch_size so their KV lands while
     # the batch decodes (disagg_gen_prefetch.py; where it applies). Read by the engine before any pool is sized;
     # TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS overrides it.

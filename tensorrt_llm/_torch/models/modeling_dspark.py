@@ -5561,12 +5561,38 @@ class GQADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         non_causal = getattr(self.config, "sliding_window_non_causal", None)
         return non_causal is not None and not bool(non_causal)
 
+    def enable_ergo_draft_projections(self) -> bool:
+        """Select the input shard before the loader creates the Ergo drafter's FC layer."""
+        mapping = self.model_config.mapping
+        if (
+            mapping.tp_size != 16
+            or mapping.enable_attention_dp
+            or self.model_config.torch_dtype != torch.bfloat16
+            or self.dflash_attention_backend != "TRTLLM"
+            or self.block_size != 8
+            or self.config.model_type != "qwen3"
+            or self.config.hidden_size != 8192
+            or len(self.model.layers) != 5
+            or self.is_dflash2
+            or self.has_block_conv
+            or getattr(self, "fc", None) is not None
+        ):
+            return False
+        # Each rank projects its own input columns. The reduction also applies hidden_norm.
+        self._tp_split = True
+        self._ergo_projections = True
+        return True
+
     def load_weights(self, weights: Dict, weight_mapper=None, **kwargs):
         """Take the DSpark head weights, then hand the rest to DFlash."""
         weights, _ = self._take_dspark_head_weights(weights)
         # Checked before the load so a bad row fails early; placed after it, once ``fc`` (its device) exists.
         mask_row = self._trained_mask_row(weights)
         loaded = super().load_weights(weights, weight_mapper=weight_mapper, **kwargs)
+        if self._ergo_projections:
+            from ..speculative.ergo_draft_projections import bind_projections
+
+            self._ergo_ctx_kv_linear = bind_projections(self, enable_pdl=self._dflash_attn_pdl)
         if mask_row is not None:
             self.mask_token_embedding = mask_row.to(
                 device=self.fc.weight.device, dtype=self.model_config.torch_dtype

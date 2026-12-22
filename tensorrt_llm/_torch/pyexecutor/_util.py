@@ -3077,7 +3077,7 @@ class KvCacheCreator:
                 if plan is not None:
                     kv_cache_manager.bind_context_cache_plan(plan)
                 rollback.pop_all()
-        _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
+        _arm_kv_cache_fast_paths(kv_cache_manager, self._model_engine.model)
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
@@ -4349,8 +4349,8 @@ class KvCacheCreator:
             remote_donor=remote_donor,
             **self._draft_kv_opt_ins,
         )
-        _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
-                                    self._model_engine.model)
+        _arm_kv_cache_fast_paths(draft_kv_cache_manager,
+                                 self._model_engine.model)
         return draft_kv_cache_manager
 
     def _get_target_and_draft_cache_costs(
@@ -5517,13 +5517,15 @@ def _validate_recurrent_manager_cls(
         )
 
 
-def _arm_kv_cache_gil_fast_path(manager, model) -> None:
-    """Opt a KV cache manager V2 in to the GIL fast path when ``model``'s hooks ask for it
-    (RuntimeHooks.kv_cache_gil_fast_path); every other manager keeps releasing the GIL."""
+def _arm_kv_cache_fast_paths(manager, model) -> None:
+    """Apply model-specific V2 optimizations to both target and draft managers."""
     if not isinstance(manager, KVCacheManagerV2):
         return
-    if runtime_hooks_of(model).kv_cache_gil_fast_path:
+    hooks = runtime_hooks_of(model)
+    if hooks.kv_cache_gil_fast_path:
         manager.enable_gil_fast_path()
+    if hooks.limit_per_layer_block_offsets:
+        manager.limit_per_layer_block_offsets = True
 
 
 def _honours_guaranteed_no_evict(

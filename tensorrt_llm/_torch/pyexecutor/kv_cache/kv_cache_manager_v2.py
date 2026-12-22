@@ -3175,6 +3175,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # destination (see _block_offsets_unchanged). On the class so it exists without running __init__. Named apart
     # from the MiniMax-M3 MSA manager's own skip_unchanged_block_offsets, which this guard does not follow.
     skip_unchanged_draft_block_offsets: bool = False
+    # Only the last single-row destination can still have the known invalid suffix.
+    limit_per_layer_block_offsets: bool = False
+    _per_layer_extent: tuple[weakref.ReferenceType[torch.Tensor], int, int] | None = None
+    _captured_per_layer_copy: bool = False
     _block_offset_guard: Optional[dict] = None
     _block_offset_host: Optional[np.ndarray] = None
     # With skip_unchanged_draft_block_offsets, opt-in (RuntimeHooks.patch_unchanged_draft_block_offsets): a
@@ -5967,6 +5971,54 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._context_cache_policy is not None:
             self._context_cache_policy.stage_base_rows(request_ids, num_contexts, copy_idx)
 
+    def _copy_single_per_layer_row(
+        self,
+        dst_tensor: torch.Tensor,
+        request_ids: list[int],
+        copy_idx: torch.Tensor,
+        num_seqs: int,
+        max_blocks: int | None,
+    ) -> bool:
+        """Copy the live columns and clear the previous request's remaining columns.
+
+        The host row contains BAD_PAGE_INDEX after the allocated blocks, including
+        the speculative reservation. The native conversion preserves that value.
+        A full first write establishes the same suffix in the destination.
+        """
+        previous = self._per_layer_extent
+        self._per_layer_extent = None
+        if dst_tensor.is_cuda and torch.cuda.is_current_stream_capturing():
+            # A captured writer can run again without a call to this method.
+            self._captured_per_layer_copy = True
+        if (
+            self._captured_per_layer_copy
+            or max_blocks is not None
+            or num_seqs != 1
+            or len(request_ids) != 1
+            or self.max_beam_width != 1
+            or self.kv_cache_type == CacheTypeCpp.CROSS
+            or self._context_cache_policy is not None
+            or self.enable_swa_scratch_reuse
+            or self._page_table_materializer.uses_device_staging
+            or dst_tensor.shape[1:] != (1, 2, self.max_blocks_per_seq)
+            or not dst_tensor.is_contiguous()
+        ):
+            return False
+        cache = self.kv_cache_map.get(request_ids[0])
+        if cache is None or cache.batch_row is not None:
+            return False
+        allocated = int(cache.num_blocks)
+        width = self.max_blocks_per_seq
+        address = dst_tensor.data_ptr()
+        if previous is not None and previous[0]() is dst_tensor and previous[1] == address:
+            # Include the attention kernel's prefetch margin beyond the live range.
+            width = min(width, max(allocated, previous[2]) + 64)
+        self._copy_per_layer_block_offsets(
+            dst_tensor[self._page_table_rows], copy_idx, 1, width, self._stream
+        )
+        self._per_layer_extent = (weakref.ref(dst_tensor), address, allocated)
+        return True
+
     def _copy_batch_block_offsets_per_layer(
         self,
         dst_tensor: torch.Tensor,
@@ -5976,6 +6028,10 @@ class KVCacheManagerV2(BaseResourceManager):
         num_seqs: int,
         max_blocks: Optional[int],
     ) -> None:
+        if self.limit_per_layer_block_offsets and self._copy_single_per_layer_row(
+            dst_tensor, request_ids, copy_idx, num_seqs, max_blocks
+        ):
+            return
         dst_tensor = dst_tensor[self._page_table_rows]
         if self._context_cache_policy is not None and not self.enable_swa_scratch_reuse:
             # Recovery edits the attention input, not the host row used by transfer.
