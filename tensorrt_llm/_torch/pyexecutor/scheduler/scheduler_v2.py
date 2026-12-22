@@ -1666,6 +1666,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 else:
                     waits = bool(scheduled_ctx) and self._first_chunk_waits_for_budget(req, budget)
                 if waits:
+                    if starved_pass and self.whole_prompt_context:
+                        # A waiting starved prompt keeps its share, so no younger starved
+                        # request spends it.
+                        held += starved_shares[idx]
                     uncount(req)
                     continue
                 if req.py_request_id in preempted_ids:

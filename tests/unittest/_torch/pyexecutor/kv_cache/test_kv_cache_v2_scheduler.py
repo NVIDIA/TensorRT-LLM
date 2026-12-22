@@ -7434,14 +7434,16 @@ class TestWholePromptContext:
         assert aged.context_chunk_size == 6000
         assert fresh[1].context_chunk_size == 1000
 
-    def test_starved_prompt_holds_the_budget_until_decode_rows_shrink(self):
+    @pytest.mark.parametrize("fresh_starved", [False, True])
+    def test_starved_prompt_holds_the_budget_until_decode_rows_shrink(self, fresh_starved):
         """A starved 8100-token prompt that decode rows leave too little budget for holds the rest:
-        a younger prompt waits too, and the starved one runs whole once fewer decode rows remain."""
+        a younger prompt, starved or not, waits too, and the starved one runs whole once fewer
+        decode rows remain."""
         sched = _make_srpt_scheduler(
             max_batch_size=200, starvation_iterations=1, whole_prompt_context=True
         )
         (aged,) = _ctx_batch(0, [8100], seen_at=0)
-        (fresh,) = _ctx_batch(1, [500])
+        (fresh,) = _ctx_batch(1, [500], seen_at=1 if fresh_starved else None)
 
         def schedule(num_decode_rows):
             decode = [make_gen_request(100 + i) for i in range(num_decode_rows)]
