@@ -8,12 +8,15 @@ import json
 import math
 import os
 import struct
+import sys
 import time
 import uuid
+from base64 import b64decode, b64encode
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from enum import IntEnum
+from dataclasses import dataclass
+from enum import Enum, IntEnum
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread, current_thread
@@ -35,6 +38,7 @@ from ...contracts.engine.v1.bindings import (
 from ...logger import logger
 from ...version import __version__
 from ..utils import RequestError
+from ..worker_metrics import read_kv_capacity_proto, read_load_info_proto
 from .control_stats import iteration_stats_from_native, kv_event_from_native
 from .transport import (
     ChannelTag,
@@ -50,6 +54,112 @@ if TYPE_CHECKING:
     from ..base_worker import BaseWorker
 
 
+_METADATA_TYPE = "$trtllm_type"
+
+
+@dataclass(frozen=True)
+class RuntimeMetadataEnum:
+    """Retain an enum's identity and value if the frontend has no local definition."""
+
+    module: str
+    qualname: str
+    name: str | None
+    value: object
+
+
+def _encode_metadata_value(value: object) -> object:
+    if isinstance(value, Enum):
+        value = RuntimeMetadataEnum(
+            type(value).__module__, type(value).__qualname__, value.name, value.value
+        )
+    if isinstance(value, RuntimeMetadataEnum):
+        return {
+            _METADATA_TYPE: "enum",
+            "module": value.module,
+            "qualname": value.qualname,
+            "name": value.name,
+            "value": _encode_metadata_value(value.value),
+        }
+    if isinstance(value, bytes):
+        return {_METADATA_TYPE: "bytes", "value": b64encode(value).decode("ascii")}
+    if isinstance(value, Path):
+        return {_METADATA_TYPE: "path", "value": str(value)}
+    if isinstance(value, dict):
+        if _METADATA_TYPE in value or any(type(key) is not str for key in value):
+            return {
+                _METADATA_TYPE: "mapping",
+                "value": [
+                    [_encode_metadata_value(key), _encode_metadata_value(item)]
+                    for key, item in value.items()
+                ],
+            }
+        return {key: _encode_metadata_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return {_METADATA_TYPE: "tuple", "value": [_encode_metadata_value(i) for i in value]}
+    if isinstance(value, list):
+        return [_encode_metadata_value(item) for item in value]
+    return value
+
+
+def _decode_metadata_object(row: dict) -> object:
+    if _METADATA_TYPE not in row:
+        return row
+    kind = row[_METADATA_TYPE]
+    if kind == "bytes":
+        value = row.get("value")
+        if not isinstance(value, str):
+            raise ValueError("Tagged bytes metadata requires a string value")
+        return b64decode(value, validate=True)
+    if kind == "path":
+        value = row.get("value")
+        if not isinstance(value, str):
+            raise ValueError("Tagged path metadata requires a string value")
+        return Path(value)
+    if kind == "mapping":
+        value = row.get("value")
+        if not isinstance(value, list) or any(
+            not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in value
+        ):
+            raise ValueError("Tagged mapping metadata requires a list of [key, value] pairs")
+        try:
+            return dict(value)
+        except TypeError as exc:
+            raise ValueError("Tagged mapping metadata contains an unhashable key") from exc
+    if kind == "tuple":
+        value = row.get("value")
+        if not isinstance(value, list):
+            raise ValueError("Tagged tuple metadata requires a list value")
+        return tuple(value)
+    if kind == "enum":
+        module = row.get("module")
+        qualname = row.get("qualname")
+        name = row.get("name")
+        if (
+            not isinstance(module, str)
+            or not isinstance(qualname, str)
+            or (name is not None and not isinstance(name, str))
+            or "value" not in row
+        ):
+            raise ValueError("Tagged enum metadata is missing required fields")
+        ref = RuntimeMetadataEnum(module, qualname, name, row["value"])
+        # Resolve only definitions already loaded in the frontend. Wire data
+        # never imports a module or invokes an enum factory.
+        enum_type = sys.modules.get(ref.module)
+        for part in ref.qualname.split("."):
+            enum_type = vars(enum_type).get(part) if hasattr(enum_type, "__dict__") else None
+        if isinstance(enum_type, type) and issubclass(enum_type, Enum):
+            member = enum_type.__members__.get(ref.name) if ref.name is not None else None
+            if member is not None and member.value == ref.value:
+                return member
+        return ref
+    raise ValueError(f"Unknown tagged metadata type: {kind!r}")
+
+
+def decode_runtime_metadata(payload: bytes) -> dict | None:
+    row = json.loads(payload, object_hook=_decode_metadata_object)
+    return row if isinstance(row, dict) else None
+
+
 class ControlMethod(IntEnum):
     GET_INFO = 1
     HEALTH = 2
@@ -59,6 +169,7 @@ class ControlMethod(IntEnum):
     GET_KV_EVENTS = 6
     GET_TRANSCEIVER_STATE = 7
     ADMIN = 8
+    GET_RUNTIME_METADATA = 9
 
 
 _METHOD_TYPES = {
@@ -79,6 +190,10 @@ _METHOD_TYPES = {
         control_pb2.GetTransceiverStateResponse,
     ),
     ControlMethod.ADMIN: (control_pb2.AdminRequest, control_pb2.AdminResponse),
+    ControlMethod.GET_RUNTIME_METADATA: (
+        control_pb2.GetRuntimeMetadataRequest,
+        control_pb2.GetRuntimeMetadataResponse,
+    ),
 }
 _CALL_ID = struct.Struct("!Q")
 _OK = b"\x00"
@@ -885,20 +1000,34 @@ class ZmqControlServer:
             return control_pb2.GetTransceiverStateResponse(
                 state=self._worker.get_data_transceiver_state() or b""
             )
+        if method == ControlMethod.GET_RUNTIME_METADATA:
+            return self._get_runtime_metadata(request)
         return self._admin(request)
 
+    def _get_runtime_metadata(
+        self, request: control_pb2.GetRuntimeMetadataRequest
+    ) -> control_pb2.GetRuntimeMetadataResponse:
+        worker = self._worker
+        kind = request.kind
+        if kind == control_pb2.RUNTIME_METADATA_KIND_OPENENGINE_DISCOVERY:
+            row = worker.get_openengine_discovery()
+        elif kind == control_pb2.RUNTIME_METADATA_KIND_DISAGGREGATED_PARAMS:
+            row = worker.get_disaggregated_params()
+        elif kind == control_pb2.RUNTIME_METADATA_KIND_STARTUP_METRICS:
+            row = worker.get_startup_metrics()
+        elif kind == control_pb2.RUNTIME_METADATA_KIND_ENGINE_CONFIG:
+            row = worker.get_engine_config()
+        else:
+            raise ValueError(f"Unknown runtime metadata kind {kind}")
+        response = control_pb2.GetRuntimeMetadataResponse()
+        if isinstance(row, dict):
+            response.json = json.dumps(_encode_metadata_value(row), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        return response
+
     def _get_capacity(self) -> control_pb2.KvCapacityResponse:
-        row = self._worker.get_kv_cache_capacity()
-        blocks = _number(row, "maxNumBlocks", "max_num_blocks", "max_blocks")
-        tokens_per_block = _number(row, "tokensPerBlock", "tokens_per_block")
-        return control_pb2.KvCapacityResponse(
-            max_blocks=blocks,
-            tokens_per_block=tokens_per_block,
-            max_tokens=_number(row, "maxNumTokens", "max_num_tokens", "max_tokens")
-            or blocks * tokens_per_block,
-            host_blocks=_number(row, "hostBlocks", "host_blocks", "hostNumBlocks"),
-            kv_events_enabled=bool(row.get("kvEventsEnabled", row.get("kv_events_enabled", False))),
-        )
+        return read_kv_capacity_proto(self._worker)
 
     def prepare_metadata(self) -> None:
         """Prepare static supervised capabilities before the control thread accepts requests."""
@@ -1013,55 +1142,7 @@ class ZmqControlServer:
         return response
 
     def _get_load(self) -> control_pb2.LoadInfo:
-        worker = self._worker
-        row = worker.get_kv_cache_load()
-        if not row:
-            return control_pb2.LoadInfo()
-        ranks = row.get("ranks", row.get("per_dp_rank", ()))
-        engine = worker.engine
-        waiting = getattr(engine, "waiting_queue", None)
-        intake = getattr(engine, "executor_request_queue", None)
-        pending = (len(waiting) if waiting is not None else 0) + (
-            intake.get_request_queue_size() if intake is not None else 0
-        )
-        running = sum(_number(rank, "runningRequests", "running_requests") for rank in ranks)
-        if (
-            running == 0
-            and "running_requests" not in row
-            and not getattr(engine, "enable_attention_dp", False)
-        ):
-            active = getattr(engine, "active_requests", None)
-            if active is not None:
-                running = len(active)
-        used = _number(row, "usedKvBlocks", "kv_blocks_used")
-        total = _number(row, "totalKvBlocks", "kv_blocks_total")
-        response = control_pb2.LoadInfo(
-            kv_blocks_used=used,
-            kv_blocks_total=total,
-            kv_blocks_free=max(0, total - used),
-            inflight_handles=row.get("inflight_handles", len(worker._client_id_to_request_id)),
-            running_requests=row.get("running_requests", running),
-            queued_requests=row.get("queued_requests", row.get("waiting_requests", pending)),
-            running_tokens=_number(row, "runningTokens", "running_tokens"),
-            waiting_tokens=_number(row, "waitingTokens", "waiting_tokens"),
-        )
-        sampled = _number(row, "timestampUnixNanos", "sampled_at_unix_nanos")
-        if sampled:
-            response.sampled_at_unix_nanos = sampled
-        for rank in ranks:
-            dp = response.per_dp_rank.add(
-                dp_rank=_number(rank, "rank", "dp_rank"),
-                running_requests=_number(rank, "runningRequests", "running_requests"),
-                queued_requests=_number(rank, "queuedRequests", "queued_requests"),
-                kv_blocks_used=_number(rank, "usedKvBlocks", "kv_blocks_used"),
-                kv_blocks_total=_number(rank, "totalKvBlocks", "kv_blocks_total"),
-                running_tokens=_number(rank, "runningTokens", "running_tokens"),
-                waiting_tokens=_number(rank, "waitingTokens", "waiting_tokens"),
-            )
-            sampled = _number(rank, "timestampUnixNanos", "sampled_at_unix_nanos")
-            if sampled:
-                dp.sampled_at_unix_nanos = sampled
-        return response
+        return read_load_info_proto(self._worker, fallback_to_engine_counts=False)
 
     def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
         if not latest_batch or self._unread_stats_maxlen is None:
@@ -1266,10 +1347,6 @@ class ZmqControlServer:
 
 def _error(code: int, message: str, **fields: str) -> bytes:
     return _ERROR + common_pb2.ErrorInfo(code=code, message=message, **fields).SerializeToString()
-
-
-def _number(row: dict, *names: str) -> int:
-    return next((int(row[name]) for name in names if row.get(name) is not None), 0)
 
 
 def _as_dict(row: object, serializer: Callable[[object], str]) -> dict:

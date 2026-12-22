@@ -406,6 +406,10 @@ message StopParams {
   // Bad-word sequences (tokenized bad strings plus bad_token_ids). Capability:
   // Capabilities.stop.bad_sequences.
   repeated TokenSeq bad_sequences = 7;
+  // Tokens suppressed only for the first sampled token after the decoder prompt (v1.4).
+  repeated sfixed32 begin_suppress_token_ids = 8;
+  // Tokens suppressed before the sampler reads logits, including raw logprobs (v1.4).
+  repeated sfixed32 suppress_token_ids = 9;
 }
 
 // ============================================================================

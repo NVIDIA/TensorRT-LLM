@@ -15,10 +15,10 @@ from tensorrt_llm._torch.cute_dsl_utils import (
     fa4_import_with_2cta_off,
     load_flash_attn_cute_forward,
 )
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 from tensorrt_llm.logger import logger
 
-from ._key_padding import KeyPadding
+from ._key_padding import AttentionOpWrapper, KeyPadding
 
 _flash_attn_fwd_import_error = None
 try:
@@ -474,7 +474,7 @@ def _run_fa4_last_head_apart_calls(
     return last, tail
 
 
-class FlashAttention4(OpWrapper):
+class FlashAttention4(AttentionOpWrapper):
     """FA4 on NHD queries and KV with optional per-sample valid KV lengths.
 
     Returns NHD output in the query dtype and FP32 logsumexp in [B, Hq, Sq].
@@ -482,6 +482,7 @@ class FlashAttention4(OpWrapper):
     """
 
     ARCHS = frozenset({Arch.SM_100})
+    KEY_PADDING = KeyPadding.PREFIX
     CELLS = (
         Cell(
             "BF16 self-attention with padded keys",
@@ -507,9 +508,6 @@ class FlashAttention4(OpWrapper):
             ),
         ),
     )
-
-    def key_padding(self) -> KeyPadding:
-        return KeyPadding.PREFIX
 
     def __call__(
         self,

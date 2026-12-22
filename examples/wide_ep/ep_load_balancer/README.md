@@ -204,6 +204,8 @@ trtllm-bench --model ${MODEL_NAME} \
 
 > **Note:** Similar to offline EP Load Balancer, you can enable expert ID counting to verify the effectiveness of EPLB, but remember to disable it when running inference for benchmarking or production purposes.
 
+> **Host copy threads (`TLLM_LOAD_BALANCE_NUM_COPY_THREADS`):** Online EPLB sets host copy threads per GPU to `min(16, max(4, cpu_count_per_gpu / 2))` by default. Set `TLLM_LOAD_BALANCE_NUM_COPY_THREADS` to override this count. On a GB300 generation server running DeepSeek-R1 NVFP4 at `dep32` (9 slots per rank, `layer_updates_per_iter: 1`), `TLLM_LOAD_BALANCE_NUM_COPY_THREADS=8` reduces CPU contention. The safe count depends on expert bytes copied per iteration (`slots_per_rank × layer_updates_per_iter × bytes_per_expert`). Do not lower this cap for larger slot counts, `layer_updates_per_iter: 2`, or larger dtypes (FP8/BF16) without measuring copy stalls.
+
 > **Explanation on max_num_tokens of moe_config:** For Large Scale EP, there can be extreme conditions that all ranks send tokens to a single rank since they all want that expert.
 In that case, that rank will have too many tokens to compute. In order not to make the hot rank OOM, there is one strategy that chunk the tokens if there are too much.
 `max_num_tokens` of moe_config is the parameter that controls the max chunk size. However, this may have performance penalty if there is enough since batch size is smaller.

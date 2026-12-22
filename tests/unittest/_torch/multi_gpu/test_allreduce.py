@@ -1232,10 +1232,17 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             return mhc_post_collapse_norm(allreduce(x), res, post, comb, pre,
                                           weight, MHC_NORM_EPS)
 
-        def fused(x, res, post, comb, pre, weight):
-            return mhc_allreduce_post_collapse_norm(x, res, post, comb, pre,
-                                                    weight, MHC_NORM_EPS,
-                                                    lamport)
+        def fused(x, res, post, comb, pre, weight, *, store_residual=True):
+            return mhc_allreduce_post_collapse_norm(
+                x,
+                res,
+                post,
+                comb,
+                pre,
+                weight,
+                MHC_NORM_EPS,
+                lamport,
+                store_residual=store_residual)
 
         # Interleaved with library all-reduces of other sizes: both advance the same triple buffer.
         for m in (1, 24):
@@ -1243,6 +1250,10 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             want = reference(*args)
             for g, w in zip(fused(*args), want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
+            empty, norm_only = fused(*args, store_residual=False)
+            assert empty.shape == (0, *want[0].shape[1:])
+            assert torch.equal(norm_only.view(torch.int16),
+                               want[1].view(torch.int16))
 
         # CUDA graph replay, fused launches around a library all-reduce.
         args1, args2 = _mhc_inputs(6, 7, rank), _mhc_inputs(6, 8, rank)
@@ -1268,10 +1279,25 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
 
         # The MoE-finalize input, with a cluster of CTAs per token (6 rows) and one CTA per token.
         for m in (6, 24):
-            parts, *args = _mhc_moe_inputs(m, 300 + m, rank)
-            want = reference(parts.finalize(), *args)
-            for g, w in zip(fused(parts, *args), want):
+            parts, res, post, comb, pre, weight = _mhc_moe_inputs(
+                m, 300 + m, rank)
+            want = reference(parts.finalize(), res, post, comb, pre, weight)
+            for g, w in zip(fused(parts, res, post, comb, pre, weight), want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
+            empty, norm_only = mhc_allreduce_post_collapse_norm(
+                parts,
+                res,
+                post,
+                comb,
+                pre,
+                weight,
+                MHC_NORM_EPS,
+                lamport,
+                store_residual=False,
+            )
+            assert empty.shape == (0, *want[0].shape[1:])
+            assert torch.equal(norm_only.view(torch.int16),
+                               want[1].view(torch.int16))
 
         # Contiguous MoE views can have storage offsets that violate CuTe's alignment.
         def offset_copy(value):
@@ -1288,12 +1314,14 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
                 name: offset_copy(getattr(parts, name))
                 for name in ('shared', 'fc2', 'scales', 'perm')
             })
+        args = (res, post, comb, pre, weight)
         want = reference(parts.finalize(), *args)
         for g, w in zip(fused(parts, *args), want):
             torch.testing.assert_close(g, w, rtol=0, atol=0)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = fused(parts, *args)
+            _, captured_norm = fused(parts, *args, store_residual=False)
         parts.shared.mul_(.875)
         want = reference(parts.finalize(), *args)
         for _ in range(32):
@@ -1301,6 +1329,8 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
         torch.cuda.synchronize()
         for g, w in zip(captured, want):
             torch.testing.assert_close(g, w, rtol=0, atol=0)
+        assert torch.equal(captured_norm.view(torch.int16),
+                           want[1].view(torch.int16))
     except Exception:
         traceback.print_exc()
         raise
