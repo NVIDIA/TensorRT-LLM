@@ -40,6 +40,7 @@ same iteration's metadata, which they bind after the KV cache manager's
 allocation fence.
 """
 
+from collections import OrderedDict
 from typing import Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
@@ -55,6 +56,10 @@ from .validation import validate_attention_dp_config, validate_llm_args
 from .worker import MooncakeStoreConnectorWorker, resolve_local_worker
 
 __all__ = ["MooncakeStoreConnectorScheduler"]
+
+#: Hash chains `probe_num_matched_tokens` keeps for requests not looked up yet,
+#: oldest dropped first; a dropped chain is only rebuilt.
+PROBE_CHAIN_CACHE_SIZE = 512
 
 
 def _multimodal_item_digests(request: LlmRequest) -> Optional[Tuple[bytes, ...]]:
@@ -231,6 +236,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         )
         self._attention_dp = bool(getattr(llm_args, "enable_attention_dp", False))
         self._requests: Dict[int, _RequestState] = {}
+        # Chains built by `probe_num_matched_tokens` before the request's lookup.
+        self._probe_chains: "OrderedDict[int, BlockHashChain]" = OrderedDict()
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
         # Saves bound in the last metadata, by request: the block ordinal they
         # end at. A pass with no saves that still moves the mark or excludes a
@@ -254,6 +261,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             f"tokens_per_block={self._tokens_per_block}, "
             f"prompt_lookahead={self._prompt_lookahead}, async_load={self._async_load})"
         )
+
+    @property
+    def loads_async(self) -> bool:
+        """Whether hits load asynchronously: `async_load` is on and this role loads."""
+        return self._async_load
 
     def _warn_if_no_chunk_can_park(self, llm_args: TorchLlmArgs) -> None:
         """Warn that `max_uncharged_parks` does nothing while every offer is synchronous.
@@ -338,18 +350,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # so its newly computed pages can still be saved.
             return 0, False
 
-        # A partial local match means the boundary block is half computed on
-        # device. Overwriting it with a stored page would discard tokens the
-        # runtime already counted, so only whole-block offers are made.
-        if num_computed_tokens % self._tokens_per_block:
-            return 0, False
-
-        first_block = num_computed_tokens // self._tokens_per_block
-        # Stop one token short of the prompt: the runtime still has to run a
-        # forward pass for this request, and it cannot do that with nothing left
-        # to compute.
-        last_block = (len(tokens) - 1) // self._tokens_per_block
-        candidates = state.chain.hashes[first_block:last_block]
+        candidates = self._candidate_hashes(state.chain, len(tokens), num_computed_tokens)
         if not candidates:
             return 0, False
 
@@ -357,7 +358,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if hit_blocks == 0:
             return 0, False
 
-        state.load_first_block = first_block
+        state.load_first_block = num_computed_tokens // self._tokens_per_block
         state.load_blocks = hit_blocks
         state.load_async = self._async_load
         logger.debug(
@@ -535,6 +536,59 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 self._unconfirmed_unsafe[request_data.request_id] = tail
         return metadata
 
+    def probe_num_matched_tokens(self, request: LlmRequest, num_computed_tokens: int) -> int:
+        """The offer `get_num_new_matched_tokens` would make now, without recording it.
+
+        Starts no transfer and leaves the request's offer and the hole
+        statistics alone, so a scheduler can rank queued requests by what the
+        store holds. The hash chain is kept for the request's own lookup.
+        """
+        if (
+            self._config.capacity_only
+            or not self._config.role.loads
+            or getattr(request, "py_connector_load_failed", False) is True
+        ):
+            return 0
+        scope = _reuse_scope(request)
+        if scope is None:
+            return 0
+        tokens = request.get_tokens(0)
+        state = self._requests.get(request.request_id)
+        if state is not None:
+            chain = state.chain
+        else:
+            chain = self._probe_chains.pop(request.request_id, None)
+            if chain is None:
+                chain = BlockHashChain(
+                    self._tokens_per_block, scope=scope, prompt_lookahead=self._prompt_lookahead
+                )
+            self._probe_chains[request.request_id] = chain
+            if len(self._probe_chains) > PROBE_CHAIN_CACHE_SIZE:
+                self._probe_chains.popitem(last=False)
+        chain.extend(tokens)
+        candidates = self._candidate_hashes(chain, len(tokens), num_computed_tokens)
+        if not candidates:
+            return 0
+        hit_blocks = self._require_worker().count_prefix_hit(candidates, record_stats=False)
+        return hit_blocks * self._tokens_per_block
+
+    def _candidate_hashes(
+        self, chain: BlockHashChain, num_tokens: int, num_computed_tokens: int
+    ) -> List[bytes]:
+        """Hashes of the blocks a lookup may offer: whole blocks from the local
+        match up to the block holding the prompt's last token, which the runtime
+        must still compute.
+
+        A partial local match means the boundary block is half computed on
+        device, and a stored page would overwrite tokens the runtime already
+        counted, so nothing is offered then.
+        """
+        if num_computed_tokens % self._tokens_per_block:
+            return []
+        first_block = num_computed_tokens // self._tokens_per_block
+        last_block = (num_tokens - 1) // self._tokens_per_block
+        return chain.hashes[first_block:last_block]
+
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
         """Report whether pages must stay pinned for in-flight saves.
 
@@ -551,6 +605,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             thread, so freeing its pages now could let a later request
             overwrite bytes mid-transfer.
         """
+        self._probe_chains.pop(request.request_id, None)
         state = self._requests.pop(request.request_id, None)
         chain = self._worker._chain if self._worker is not None else None
         if chain is not None:
@@ -567,6 +622,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         asynchronous load not yet handed to the workers; the runtime refuses a
         reset while a load owns the allocation, so this is defensive.
         """
+        self._probe_chains.pop(request.request_id, None)
         self._requests.pop(request.request_id, None)
         chain = self._worker._chain if self._worker is not None else None
         if chain is not None:
@@ -649,10 +705,14 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     ) -> _RequestState:
         state = self._requests.get(request.request_id)
         if state is None:
-            state = _RequestState(
-                BlockHashChain(
+            # A chain a probe already built for this request is reused.
+            chain = self._probe_chains.pop(request.request_id, None)
+            if chain is None:
+                chain = BlockHashChain(
                     self._tokens_per_block, scope=scope, prompt_lookahead=self._prompt_lookahead
-                ),
+                )
+            state = _RequestState(
+                chain,
                 unmappable=bool(scope.multimodal_digests)
                 or getattr(request, "py_prompt_embeds", None) is not None,
                 prompt_tokens=len(tokens),
