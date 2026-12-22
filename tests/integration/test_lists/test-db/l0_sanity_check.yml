@@ -29,8 +29,8 @@ l0_sanity_check:
     - llmapi/test_llm_examples.py::test_llmapi_runtime
     - examples/test_llm_api_with_mpi.py::test_llm_api_single_gpu_with_mpirun ISOLATION
     # Only the cases that depend on the installed package (bundled UCX/NIXL libraries); the transceiver
-    # logic regressions run once per pipeline in l0_b200, and the stress case also in the aarch64 block
-    # below. The UCX transfer has its own pytest process so that UCX starts without the libraries NIXL
+    # logic regressions run once per pipeline in l0_b200, and the single-GPU aarch64 block below adds
+    # the stress case. The UCX transfer has its own pytest process so that UCX starts without the libraries NIXL
     # has already loaded.
     # Every list selects this file by -k: CBTS cannot match space-joined node IDs, and a node-ID entry
     # in one list would hide the -k entries of the other lists when a waive changes.
@@ -58,7 +58,7 @@ l0_sanity_check:
       linux_distribution_name: ubuntu*
       cpu: x86_64
   tests:
-    # Don't run long-running and medium-/large-size model sanity tests on GH200
+    # Skip long-running and medium-/large-size model sanity tests on single-GPU aarch64
     - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_mtp TIMEOUT (90)
     - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_eagle3
     - llmapi/test_llm_examples.py::test_llmapi_speculative_decoding_ngram
@@ -82,5 +82,18 @@ l0_sanity_check:
       linux_distribution_name: ubuntu*
       cpu: aarch64
   tests:
-    # C++ cache transceiver sender wake-up race, kept pre-merge on aarch64 (l0_b200 covers x86).
+    # C++ cache transceiver sender wake-up race, kept for single-GPU aarch64 sanity (l0_b200 covers x86).
     - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress"
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+        - '*gb200*'
+      linux_distribution_name: ubuntu*
+      cpu: aarch64
+  tests:
+    - unittest/_torch/moe/multi_gpu/test_moe_a2a_workspace.py TIMEOUT (10)
+    - unittest/_torch/modules/test_mhc.py
