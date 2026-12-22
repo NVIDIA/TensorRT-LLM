@@ -25,6 +25,9 @@ The stock kernel body has no override point for the prefetch and the tail, so th
 the start of the TMA-A warp's role, the tail (no drain barrier and reset; the epoch tail's cluster barrier and count)
 and its name. A change to the stock `_kernel` must be made to the copy too.
 
+The copy's symbol keeps CuTe DSL's default ``cutlass`` component (``DepBlackwellMegaMoeKernel_cutlass_<n>``); the naming
+options are part of `name()`, the compiled identity.
+
 `install_kernel_class` makes the MegaMoE op build this class on Blackwell for the process. This ModelCore installs it
 before its MoE layers create their weights, so every rank sizes the same symmetric workspace for it.
 """
@@ -100,6 +103,13 @@ from .topk_reduce import DepTopkReduce
 # (world size, max tokens per rank, local experts, hidden size, top-k) -> byte offset of the epoch arrival words in the
 # shared workspace of a kernel of that bucket (`epoch_arrival_offset`), recorded by every kernel this class builds.
 _EPOCH_ARRIVAL_OFFSETS: Dict[Tuple[int, int, int, int, int], int] = {}
+
+# `_kernel_dep`'s symbol: the class name, then CuTe DSL's "cutlass" component (module docstring), then the trace index.
+_NAME_OPTIONS = {"remove_cutlass_symbol": False, "keep_mangled_name": False}
+# The naming in `name()`, the compiled kernel's identity, so an object built under another symbol is not reused.
+_NAME_OPTIONS_KEY = "_name_" + "_".join(
+    f"{option}{int(value)}" for option, value in sorted(_NAME_OPTIONS.items())
+)
 
 
 def epoch_arrival_offset_of(
@@ -237,7 +247,7 @@ class DepBlackwellMegaMoeKernel(BlockScaledSwapAbMegaMoeKernel):
 
     def name(self) -> str:
         plan = getattr(self, "l2_prefetch", None)
-        return BlockScaledSwapAbMegaMoeKernel.name(self) + kernel_name_suffix(
+        suffix = kernel_name_suffix(
             exchange_v2=True,
             epoch_tail=True,
             fc2_kslice_count=self.fc2_kslices.count,
@@ -246,6 +256,7 @@ class DepBlackwellMegaMoeKernel(BlockScaledSwapAbMegaMoeKernel):
             l2_prefetch_chunk_=self.l2_prefetch_chunk,
             reserved_clusters_=self.reserved_cluster_count,
         )
+        return BlockScaledSwapAbMegaMoeKernel.name(self) + suffix + _NAME_OPTIONS_KEY
 
     def _kernel(self, *arguments):
         """The stock `__call__`'s kernel construction, with the fc1 base pointers `__call__` just handed the
@@ -818,7 +829,5 @@ def kernel_class_installed() -> bool:
 
 
 DepBlackwellMegaMoeKernel._kernel_dep.set_name_prefix(
-    DepBlackwellMegaMoeKernel.__name__,
-    remove_cutlass_symbol=True,
-    keep_mangled_name=False,
+    DepBlackwellMegaMoeKernel.__name__, **_NAME_OPTIONS
 )
