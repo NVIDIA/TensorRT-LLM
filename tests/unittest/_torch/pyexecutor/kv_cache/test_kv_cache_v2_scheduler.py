@@ -7542,6 +7542,18 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
+    @pytest.mark.parametrize("remaining", [256, 2048])
+    def test_cap_limits_new_long_prefills_until_holder_finishes(self, remaining):
+        cap = ContextChunkCapConfig(max_tokens_per_request=512, min_waiting_requests=2)
+        sched, _ = self._make(exact=False, context_demote_max_iters=1, context_chunk_cap=cap)
+        holder = self._req(0, remaining, 4096)
+        holder.context_current_position = 4096 - remaining
+        holder.is_first_context_chunk = False
+        waiting = self._req(1, 4096, 4096)
+        other = self._req(2, 4096, 4096)
+        out = sched.schedule_request([holder, waiting, other], set())
+        assert ids(out.context_requests) == ([0, 1] if remaining == 256 else [0])
+
     @pytest.mark.parametrize("mode", ["cached_probe", "no_walk", "mid_pass_evict", "stale_older"])
     def test_stale_short_estimate_preserves_demoted_prefill_order(self, mode):
         """A cold prefill found long at prepare must keep its arrival order among
@@ -7739,6 +7751,7 @@ class TestLongContextDemotion:
         assert ids(sched.schedule_request([waiting, holder], set()).context_requests) == [2]
         assert ids(sched.schedule_request([waiting, short], set()).context_requests) == [0]
         replacement = self._req(0, 4096, estimate=4096)
+        sched.schedule_request([replacement], {replacement.request_id})
         assert ids(sched.schedule_request([replacement, short], set()).context_requests) == [1]
 
     def test_aging_bound_lets_a_demoted_request_through_for_good(self):

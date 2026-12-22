@@ -271,7 +271,7 @@ class _ContextDemotionPass:
 
     def __init__(self) -> None:
         self.holders: dict[int, int | None] = {}
-        self.busy: set[int | None] = set()
+        self.busy: Counter[int | None] = Counter()
         self.starters: set[int] = set()
 
     @staticmethod
@@ -280,7 +280,16 @@ class _ContextDemotionPass:
         return domain if isinstance(domain, int) else None
 
     def waits(self, req: LlmRequest) -> bool:
-        return req.py_request_id in self.starters and self.domain(req) in self.busy
+        return req.py_request_id in self.starters and self.busy[self.domain(req)] > 0
+
+    def admitted(self, req: LlmRequest, chunked: bool) -> None:
+        # A final chunk already has its pages. Its unused budget can start
+        # another prefill, unless a different holder still needs to grow.
+        rid = req.py_request_id
+        if chunked and rid in self.starters:
+            self.busy[self.domain(req)] += 1
+        elif not chunked and rid in self.holders:
+            self.busy[self.holders[rid]] -= 1
 
 
 class KVCacheV2Scheduler(RequestScheduler):
@@ -1301,6 +1310,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Pages given back by deferred closes in this pass (carried across internal retries):
         # progress for the deadlock detector, as a preemption is.
         self._reclaimed_pages = False
+        if self._ctx_demote_uncached_tokens:
+            self._refresh_demotion_owners(active_requests)
         if self._ctx_srpt_max_wait_passes > 0:
             if self._adp_prefill_hold:
                 if (
@@ -1887,7 +1898,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted_ids: set[int] = set()
         demotion = None
         if self._ctx_demote_uncached_tokens and not self._adp_prefill_hold:
-            pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
+            pending_ctx, demoted_ids = self._defer_long_context(
+                pending_ctx, defer_remote_tail_context, exclusive_remote_mode
+            )
             demotion = self._ctx_demote_pass
 
         def preempt_for_pages(req: LlmRequest) -> bool:
@@ -2032,7 +2045,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._adp_cap_held_tokens = held_cap
         if demotion and demotion.holders:
             demotion.busy.update(
-                domain for rid, domain in demotion.holders.items() if rid not in prefix_waits
+                domain
+                for rid, domain in demotion.holders.items()
+                if prefix_waits.get(rid, rid) is not None
             )
         # Starved requests are scheduled after the others, but their first shares
         # and request slots are held back while the others fill the budget.
@@ -2211,10 +2226,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                                 break
                         ctx_requests.insert(insert_at, req)
                         continue
-                    if demotion and req.py_request_id in demotion.starters:
-                        if chunking_flag:
-                            demotion.busy.add(demotion.domain(req))
-                        if self._demote_expired(req.py_request_id):
+                    if demotion:
+                        demotion.admitted(req, chunking_flag)
+                        if req.py_request_id in demotion.starters and self._demote_expired(
+                            req.py_request_id
+                        ):
                             self._ctx_demote_released.add(req.py_request_id)
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
@@ -2302,15 +2318,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 self._ctx_demote_skips = {
                     rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
                 }
-            self._ctx_demote_owners = {
-                r.py_request_id: request_lifetime(r)
-                for r in active_requests
-                if r.state_value == self._context_init_state_value
-            }
-            live_ids = self._ctx_demote_owners.keys()
-            self._ctx_demote_released.intersection_update(live_ids)
-            if self._ctx_prompt_records is not None:
-                self._ctx_prompt_records.prune_proofs(live_ids)
 
         first_attempt = False
         if self._gen_handoff_seat:
@@ -2414,7 +2421,26 @@ class KVCacheV2Scheduler(RequestScheduler):
             and self._ctx_demote_skips.get(rid, 0) >= self._ctx_demote_max_iters
         )
 
-    def _defer_long_context(self, pending_ctx: RequestList) -> tuple[RequestList, set[int]]:
+    def _refresh_demotion_owners(self, active_requests: RequestList) -> None:
+        # A replacement can be in flight or phase-filtered for an entire pass.
+        # Check ownership before filtering, once across internal retries.
+        owners = {}
+        for req in active_requests:
+            if req.state_value != self._context_init_state_value:
+                continue
+            rid = req.py_request_id
+            owners[rid] = request_lifetime(req)
+            if self._ctx_demote_owners.get(rid) is not owners[rid]:
+                self._ctx_demote_skips.pop(rid, None)
+                self._ctx_demote_released.discard(rid)
+        self._ctx_demote_owners = owners
+        self._ctx_demote_released.intersection_update(owners)
+        if self._ctx_prompt_records is not None:
+            self._ctx_prompt_records.prune_proofs(owners.keys())
+
+    def _defer_long_context(
+        self, pending_ctx: RequestList, defer_remote_tail_context=False, exclusive_remote_mode=None
+    ) -> tuple[RequestList, set[int]]:
         """Move long requests to the tail of this iteration's context order,
         and hold requests without an estimate behind started demoted prefills.
 
@@ -2428,11 +2454,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         demotion = self._ctx_demote_pass = _ContextDemotionPass()
         for req in pending_ctx:
             rid = req.py_request_id
-            if rid in self._ctx_demote_owners and self._ctx_demote_owners[
-                rid
-            ] is not request_lifetime(req):
-                self._ctx_demote_skips.pop(rid, None)
-                self._ctx_demote_released.discard(rid)
             if (
                 req.py_uncached_prefill_from_probe
                 and getattr(req, "py_demote_epoch", self._demote_epoch) is not self._demote_epoch
@@ -2443,7 +2464,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             started = req.state_value == self._context_init_state_value and self._started_context(
                 req
             )
-            if started and self._ctx_demote_max_iters:
+            if (
+                started
+                and self._ctx_demote_max_iters
+                and self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
+            ):
                 demotion.holders[rid] = demotion.domain(req)
             if rid not in self._ctx_demote_released and self._is_long_context(req):
                 if not started and self._ctx_demote_max_iters:
