@@ -234,6 +234,9 @@ For a single-GPU FlashInfer token encoder without MLA, set
 packed requests in that order. Call `llm.encode(..., batch_indexed_model_output=False)`
 for per-token logits. With `enable_padding=True`, each request width rounds up to
 the next bucket. Batches without a matching ordered layout run eagerly.
+When linear layers compute a per-tensor activation scale across tokens, padding
+can change real-token logits. These models use exact-width graphs and run
+requests that need padding eagerly.
 
 Even layouts within the encoder's shape limits can exhaust GPU memory during
 capture and prevent the worker from starting. Restart with fewer or smaller
