@@ -998,7 +998,6 @@ class _Step3p7MediaTokenizer(MediaTokenizer):
         "<|im_start|>",
         "<|im_end|>",
         "<im_start>",
-        "<im_patch>",
         "<im_end>",
         "<patch_start>",
         "<patch_end>",

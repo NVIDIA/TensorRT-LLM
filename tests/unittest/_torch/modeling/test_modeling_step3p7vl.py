@@ -766,7 +766,10 @@ def test_step3p7_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> No
         assert isinstance(actual, BatchEncoding) and actual == tokenizer(prompt)
         assert actual["input_ids"][0][:2] == [0, 0]
     assert (cached._cache.requests, cached._cache.hits) == (2, 1)
-    assert set(markers) <= cached._cache._segments.keys()
+    keys = cached._cache._segments.keys()
+    assert "<im_patch>" not in keys
+    assert "<im_patch><im_end>" in keys
+    assert set(markers) - {"<im_patch>", "<im_end>"} <= keys
     with patch.object(cached, "_tokenizer") as original:
         assert cached(["short"]) is original.return_value
         assert cached(prompt, add_special_tokens=False) is original.return_value
@@ -798,7 +801,7 @@ def test_step3p7_media_tokenization_cache(monkeypatch: pytest.MonkeyPatch) -> No
     changed = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos)
     changed.backend_tokenizer.post_processor = processors.TemplateProcessing(single="$A $A")
     reject(changed)
-    for token in (AddedToken("<im_patch>", normalized=True), AddedToken("extra")):
+    for token in (AddedToken("<im_end>", normalized=True), AddedToken("extra")):
         changed = PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos)
         changed.add_tokens([token])
         reject(changed)
