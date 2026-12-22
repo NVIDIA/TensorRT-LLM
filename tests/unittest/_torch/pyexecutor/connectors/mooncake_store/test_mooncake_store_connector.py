@@ -4620,11 +4620,14 @@ def test_probe_leaves_an_offered_lookup_alone(store_config):
     scheduler = make_scheduler(store_config, hit_blocks=3)
     request = make_request(1, tokens)
     offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
+    assert offered == 3 * TOKENS_PER_BLOCK
     state = scheduler._requests[1]
     before = (state.load_first_block, state.load_blocks, state.load_async)
-    # A probe of a request that already has an offer reuses its chain and records nothing.
-    assert scheduler.probe_num_matched_tokens(request, 0) == offered
+    # The store now holds less; a probe reports that without replacing the offer.
+    scheduler._worker.hit_blocks = 2
+    assert scheduler.probe_num_matched_tokens(request, 0) == 2 * TOKENS_PER_BLOCK
     assert (state.load_first_block, state.load_blocks, state.load_async) == before
+    assert scheduler._worker.recorded == [True, False]
     assert scheduler._probe_chains == {}
 
 
