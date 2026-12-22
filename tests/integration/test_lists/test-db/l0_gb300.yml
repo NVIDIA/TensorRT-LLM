@@ -165,6 +165,8 @@ l0_gb300:
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world2-row-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_bounded_replay[world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_ep2_engram_p2p_and_adp_v256
+  # Check SM103 posted flags even when the container cannot export fabric handles.
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_engram_posted_flags[world2-ipc]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded-mxfp4]
   # SM103 mHC / quantizer multi-GPU CUDAGuard regression (device-1 tensors while device 0 is active).

@@ -14,7 +14,7 @@ import weakref
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import cloudpickle
 import pytest
@@ -31,6 +31,7 @@ import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout
 from tensorrt_llm._torch.distributed import AllReduceStrategy
+from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
 from tensorrt_llm._torch.models.modeling_deepseekv41 import (
     DeepseekV41Engram,
     _ExchangedEngramLookup,
@@ -1712,8 +1713,7 @@ def _supports_engram_fabric(device: int) -> bool:
 
     prop = TpMnnvlMemory.get_allocation_prop(device)
     if (
-        torch.cuda.get_device_capability(device) != (10, 3)
-        or prop.requestedHandleTypes != cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        prop.requestedHandleTypes != cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
         or not device_supports_fabric(device)
     ):
         return False
@@ -1734,18 +1734,38 @@ def _supports_engram_fabric(device: int) -> bool:
     return True
 
 
+def _track_engram_ops(stack: ExitStack) -> list[MagicMock]:
+    """Resolve the operator namespace in the MPI worker. Cloudpickle cannot serialize torch.ops."""
+    from torch import ops
+
+    return [
+        stack.enter_context(patch.object(ops.trtllm, name, wraps=getattr(ops.trtllm, name)))
+        for name in (
+            "engram_adp_hash_exchange",
+            "engram_adp_owner_push",
+            "engram_adp_receive_wait",
+        )
+    ]
+
+
 @torch.inference_mode()
-def _run_engram_posted_flags() -> None:
-    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+def _run_engram_posted_flags(transport: PeerTransport) -> None:
     from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
 
     rank = tensorrt_llm.mpi_rank()
     local_rank, local_size = _local_mpi_topology()
     torch.cuda.set_device(local_rank)
     with _check_engram_ranks():
-        supported = _supports_engram_fabric(local_rank)
-    if not all(MPI.COMM_WORLD.allgather(supported)):
-        pytest.skip("Requires SM103 and CUDA fabric handle access on both ranks")
+        sm103 = torch.cuda.get_device_capability(local_rank) == (10, 3)
+    if not all(MPI.COMM_WORLD.allgather(sm103)):
+        pytest.skip("Requires SM103 on both ranks")
+    if transport is PeerTransport.MNNVL:
+        with _check_engram_ranks():
+            supported = _supports_engram_fabric(local_rank)
+        if not all(MPI.COMM_WORLD.allgather(supported)):
+            pytest.skip("Requires CUDA fabric handle access on both ranks")
+    elif local_size != 2:
+        pytest.skip("CUDA IPC requires both ranks on the same node")
     main = torch.cuda.current_stream()
     push_stream = torch.cuda.Stream()
     mapping = Mapping(
@@ -1761,8 +1781,8 @@ def _run_engram_posted_flags() -> None:
     limit = adp_exchange._SM103_RLX_MAX_ROWS
     for capacity in (limit, limit + 1):
         size = adp_exchange.EngramAdpExchange.buffer_bytes(2, capacity, heads, _HEAD_DIM, 2)
-        buffers = PeerBuffers.create(mapping, size, transport=PeerTransport.MNNVL)
-        assert buffers is not None
+        buffers = PeerBuffers.create(mapping, size, transport=transport)
+        assert buffers is not None and buffers.transport is transport
         exchange = adp_exchange.EngramAdpExchange(
             rank, 2, buffers.peer_ptrs, capacity, heads, _HEAD_DIM, 2, keepalive=buffers
         )
@@ -1775,16 +1795,8 @@ def _run_engram_posted_flags() -> None:
             for step, counts in enumerate(patterns)
         ]
         observed = []
-        ops = torch.ops.trtllm
         with ExitStack() as stack:
-            calls = [
-                stack.enter_context(patch.object(ops, name, wraps=getattr(ops, name)))
-                for name in (
-                    "engram_adp_hash_exchange",
-                    "engram_adp_owner_push",
-                    "engram_adp_receive_wait",
-                )
-            ]
+            calls = _track_engram_ops(stack)
             for step, (counts, indices) in enumerate(zip(patterns, inputs, strict=True)):
                 # Queue rank 0 first at rollover. Agree on host errors before the delayed launch.
                 stagger = capacity == limit and step == 1
@@ -1826,14 +1838,23 @@ def _run_engram_posted_flags() -> None:
         MPI.COMM_WORLD.Barrier()
 
 
-@pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
+@pytest.mark.parametrize(
+    ("parallel_moe_executor", "transport"),
+    [
+        pytest.param(2, PeerTransport.IPC, id="world2-ipc"),
+        pytest.param(2, PeerTransport.MNNVL, id="world2-mnnvl"),
+    ],
+    indirect=["parallel_moe_executor"],
+)
 @pytest.mark.timeout(360, method="thread")
-def test_engram_posted_flags(parallel_moe_executor: tuple[MPIPoolExecutor, int] | None) -> None:
-    """Check SM103 MNNVL hash and BF16 payloads on both sides of the capacity limit."""
+def test_engram_posted_flags(
+    parallel_moe_executor: tuple[MPIPoolExecutor, int] | None, transport: PeerTransport
+) -> None:
+    """Check SM103 hash and BF16 payloads across rollover with each peer transport."""
     if parallel_moe_executor is None:
-        _run_engram_posted_flags()
+        _run_engram_posted_flags(transport)
         return
     executor, world_size = parallel_moe_executor
-    results = [executor.submit(_run_engram_posted_flags) for _ in range(world_size)]
+    results = [executor.submit(_run_engram_posted_flags, transport) for _ in range(world_size)]
     for result in results:
         result.result()
