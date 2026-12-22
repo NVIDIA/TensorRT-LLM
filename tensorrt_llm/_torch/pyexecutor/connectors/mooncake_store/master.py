@@ -486,6 +486,10 @@ def _client_config(
         "staging_buffer_bytes": parse_size(pool.staging_buffer_bytes, strict_units=True),
         "async_load": pool.async_load,
         "async_load_workers": pool.async_load_workers,
+        "egm_load_streams": pool.egm_load_streams,
+        **(
+            {"egm_direct_batch": pool.egm_direct_batch} if pool.egm_direct_batch is not None else {}
+        ),
         "group_blocks": pool.group_blocks,
         # Omitted when off, which is what a reader that does not know the key
         # assumes too.

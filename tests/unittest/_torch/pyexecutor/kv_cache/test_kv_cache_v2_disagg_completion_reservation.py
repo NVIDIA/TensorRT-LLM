@@ -1866,3 +1866,26 @@ def test_in_place_expansion_measures_the_final_pool() -> None:
     # a 4,100-token request needing 129 pages fits after expansion too.
     fresh = _estimation_manager([160])
     assert expanded.completion_capacity() == fresh.completion_capacity() == 160
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("can_evict", "is_draft", "released"),
+    [(False, False, True), (True, False, False), (False, True, False)],
+    ids=["gpu_last_level", "tier_below_gpu", "draft"],
+)
+def test_failed_generation_init_without_a_ledger_frees_pages_only_without_a_lower_tier(
+    can_evict: bool, is_draft: bool, released: bool
+) -> None:
+    """Without a tier below GPU a suspended cache cannot leave the GPU, so it is freed."""
+    manager = object.__new__(KVCacheManagerV2)
+    manager._reserves_completion = False
+    manager._reserves_disagg_completion = False
+    manager._can_evict = can_evict
+    manager._only_remote_below_gpu = False
+    manager.is_draft = is_draft
+    manager.kv_cache_map = {7: Mock()}
+    manager.drop_context_allocation = Mock()
+
+    assert manager._release_failed_disagg_init(_first_chunk()) is released
+    assert manager.drop_context_allocation.call_count == int(released)

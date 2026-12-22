@@ -1,0 +1,319 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for the measured late donation of the store host donor.
+
+The node is simulated with fake /proc/meminfo, cgroup v2 and driver files and
+a fake clock. The Mooncake client is a fake whose segments charge the fake
+cgroup, as pinned segments do.
+"""
+
+import dataclasses
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+pytestmark = pytest.mark.cpu_only
+
+GIB = 1 << 30
+#: Reference node: 1430 GiB, 4 GPUs, a job cgroup of 1278.8 GiB.
+MEMTOTAL = 1430 * GIB
+CGROUP = int(1278.8 * GIB)
+
+
+class FakeNode:
+    """One node: meminfo, job cgroup and GPU files under ``root``."""
+
+    def __init__(self, root, *, limit=CGROUP, usage=0, job="77"):
+        self.root, self.limit, self.usage, self.job = root, limit, usage, job
+        (root / "gpus").mkdir(parents=True)
+        for index in range(4):
+            (root / "gpus" / f"0000:0{index}:00.0").mkdir()
+        (root / "dev").mkdir()
+        (root / "proc_cgroup").write_text(f"0::/job_{job}/step_0\n")
+        self.cg = root / "cg" / f"job_{job}"
+        (self.cg / "step_0").mkdir(parents=True)
+        self.write()
+
+    def write(self):
+        free = MEMTOTAL - self.usage - 10 * GIB
+        (self.root / "meminfo").write_text(
+            f"MemTotal: {MEMTOTAL // 1024} kB\nMemFree: {free // 1024} kB\n"
+            f"Buffers: 0 kB\nCached: {10 * GIB // 1024} kB\nShmem: {GIB // 1024} kB\n"
+        )
+        if self.limit is not None:
+            (self.cg / "memory.max").write_text(f"{self.limit}\n")
+        # 10 GiB of page cache, 1 GiB of it shared memory: nonfile == usage.
+        (self.cg / "memory.current").write_text(f"{self.usage + 9 * GIB}\n")
+        (self.cg / "memory.stat").write_text(f"anon {self.usage}\nfile {10 * GIB}\nshmem {GIB}\n")
+
+    def grow(self, size):
+        self.usage += size
+        self.write()
+
+    def job_memory(self):
+        return shd.cgroup_memory(str(self.root / "proc_cgroup"), str(self.root / "cg"))
+
+    def numa(self, _node):
+        return {"MemFree": (MEMTOTAL - self.usage) // 2, "FilePages": 0, "SReclaimable": 0}
+
+
+class FakeClock:
+    def __init__(self, now=1_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class ChargingStore:
+    """A Mooncake client whose segments charge the node, like pinned memory."""
+
+    def __init__(self, node):
+        self.node = node
+
+    def setup(self, hostname, metadata, size, buffer, protocol, device, master):
+        self.node.grow(size + buffer)
+        return 0
+
+    def get_hostname(self):
+        return "10.0.0.2:12001"
+
+    def allocate_and_mount_segment(self, size, protocol, location):
+        self.node.grow(size)
+        return {"ret": 0, "allocated_size": size, "segment_ids": [f"s{self.node.usage}"]}
+
+    def unmount_and_free_segment(self, ids, grace):
+        return 0
+
+    def close(self):
+        return 0
+
+
+@pytest.fixture(autouse=True)
+def reset(monkeypatch):
+    monkeypatch.setattr(shd, "_ACTIVE", None)
+    yield
+    shd._ACTIVE = None
+
+
+@pytest.fixture
+def logs(monkeypatch):
+    lines = []
+    for level in ("info", "warning", "error"):
+        monkeypatch.setattr(shd.logger, level, lambda msg: lines.append(msg))
+    return lines
+
+
+def records(lines, tag):
+    prefix = f"{shd.LOG_TAG}_{tag} "
+    return [json.loads(msg[len(prefix) :]) for msg in lines if msg.startswith(prefix)]
+
+
+def donor_on(node, tmp_path, clock, *, rank=0, local_size=4, numa_nodes=(0, 1), **measured):
+    measured = shd.MeasuredAuto(**{"first_lend_needs_slope": False, **measured})
+    donor = shd.StoreHostDonor(
+        master="10.0.0.1:8700",
+        shares=shd.plan_shares(0, 0, list(numa_nodes), rank, local_size),
+        rank=rank,
+        local_rank=rank,
+        local_size=local_size,
+        device_name="mlx5_0",
+        local_hostname="10.0.0.2",
+        numa_nodes=list(numa_nodes),
+        measured=measured,
+        probes=shd.MeasuredProbes(
+            meminfo_path=str(node.root / "meminfo"),
+            gpu_proc_dir=str(node.root / "gpus"),
+            dev_dir=str(node.root / "dev"),
+            registry_path=str(tmp_path / "registry.json"),
+            environ={"SLURM_JOB_ID": node.job, "SLURM_JOB_END_TIME": str(int(clock() + 3600))},
+            clock=clock,
+            scontrol=lambda job: None,
+        ),
+        head_role=lambda master, hosts: (False, "test"),
+        job_memory=node.job_memory,
+        node_lock=str(tmp_path / "node.lock"),
+        store_factory=lambda: ChargingStore(node),
+        bind_thread=lambda numa: None,
+        meminfo=node.numa,
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    return donor
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, (100 * GIB, "room")),
+        ({"slope": None, "require_slope": True}, (0, "slope_unknown")),
+        ({"slope": GIB / 30}, (0, "growth_guard")),
+        ({"max_lent_per_node": 40 * GIB, "lent_unit": 20 * GIB}, (0, "max_lent")),
+        ({"usage": 899 * GIB}, (0, "no_room")),
+    ],
+)
+def test_measured_lend_rule(overrides, expected):
+    terms = dict(
+        node_budget=1000 * GIB,
+        node_buffer=100 * GIB,
+        usage=700 * GIB,
+        lent_node=0,
+        lent_unit=0,
+        weight=2,
+        active_gpus=4,
+        max_lent_per_node=None,
+        slope=0.0,
+        seconds_left=3600,
+        require_slope=False,
+        granularity=GIB,
+        min_segment=2 * GIB,
+    )
+    amount, reason, _ = shd.measured_lend(**{**terms, **overrides})
+    # The node has 200 GiB of room; this donor stands for half its GPUs.
+    assert (amount, reason) == expected
+
+
+def test_slope_job_end_and_node_probes(tmp_path):
+    samples = [(t, 100 * GIB + t * GIB // 60) for t in range(0, 601, 30)]
+    assert shd.growth_slope(samples, 600, 900, 240) == pytest.approx(GIB / 60, rel=1e-6)
+    assert shd.growth_slope(samples[:5], 120, 900, 240) is None
+    assert shd.job_end_epoch({"SLURM_JOB_END_TIME": "2000"}) == (2000.0, "SLURM_JOB_END_TIME")
+    assert shd.job_end_epoch({"SLURM_JOB_ID": "5"}, scontrol=lambda job: 3e3) == (3e3, "scontrol")
+    assert shd.job_end_epoch({"SLURM_JOB_ID": "5"}, scontrol=lambda job: None)[1] == "unknown"
+    node = FakeNode(tmp_path, usage=100 * GIB)
+    assert shd.node_gpu_count(str(tmp_path / "gpus"), str(tmp_path / "dev")) == 4
+    # Total - free - cache + shared memory == usage + 1 GiB of shared memory.
+    assert shd.node_used_nonfile(str(tmp_path / "meminfo")) == 101 * GIB
+    assert node.job_memory()["nonfile"] == 100 * GIB
+
+
+def test_lend_never_exceeds_budget_and_buffer(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=1077 * GIB)
+    # One 4-GPU worker; ranks 0 and 2 own a NUMA node each.
+    donors = [donor_on(node, tmp_path, clock, rank=r, min_segment=GIB) for r in (0, 2)]
+    budget, buffer = CGROUP, 4 * 36 * GIB  # min(4 x 1430/4, 1278.8): the cgroup binds
+    for _ in range(3):
+        for donor in donors:
+            donor._auto_pass()
+            assert node.usage <= budget - buffer
+        clock.now += 300
+    lends = records(logs, "AUTO_LEND")
+    assert lends and all(r["budget"] == budget and r["buffer"] == buffer for r in lends)
+    # 1278.8 - 144 - 1079 (usage and two 1 GiB transfer buffers) leaves 55.8 GiB.
+    assert sum(d._auto_lent for d in donors) == 54 * GIB
+    assert budget - buffer - node.usage < 2 * GIB
+
+
+def test_colocated_cgroups_count_the_whole_node(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    assert donor._auto_pass()["usage_source"] == "job_cgroup_nonfile"
+    # A donor of another job step's container registers on the same node: its
+    # memory is outside this cgroup, so the node's larger usage counts.
+    registry = shd.NodeRegistry(str(tmp_path / "registry.json"), node.job)
+    registry.put("other", {"weight": 2, "lent": 0, "cgroup": "other-cgroup"})
+    record = donor._auto_pass()
+    assert record["foreign_cgroup_donors"] == 1 and record["active_gpus"] == 4
+    assert record["usage_source"] == "node_meminfo_nonfile_colocated"
+    assert record["usage"] == shd.node_used_nonfile(str(node.root / "meminfo")) > node.usage
+
+
+def test_registry_drops_other_jobs_and_close_leaves_it(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    path = str(tmp_path / "registry.json")
+    shd.NodeRegistry(path, "other-job").put("stale", {"weight": 4, "lent": 100 * GIB})
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    record = donor._auto_pass()
+    assert record["donors_on_node"] == 1 and record["active_gpus"] == 2
+    assert record["reason"] == "room" and donor._auto_lent > 0
+    assert donor.close()
+    # The entry of an earlier job on the node is dropped at the first write.
+    assert shd.NodeRegistry(path, node.job).units() == {}
+    assert shd.NodeRegistry(path, "other-job").units() == {}
+
+
+def test_growth_guard_holds_then_resamples_before_the_first_lend(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", limit=1400 * GIB, usage=600 * GIB)
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,), min_segment=GIB)
+    # 2.2 GiB/min over the hour left uses up the 72 GiB buffer.
+    for _ in range(10):
+        clock.now += 30
+        node.grow(int(1.1 * GIB))
+        donor._auto_sample()
+    held = donor._auto_pass()
+    assert held["reason"] == "growth_guard" and held["amount"] == 0
+    assert held["end_source"] == "SLURM_JOB_END_TIME"
+    m = donor.measured
+    delays = [donor._auto_next_delay(False, held) for _ in range(m.guard_resamples + 1)]
+    # Quick passes up to the cap, then the normal cadence; the count starts again.
+    assert delays == [m.guard_resample_seconds] * m.guard_resamples + [m.topup_seconds]
+    assert donor._auto_next_delay(False, held) == m.guard_resample_seconds
+    # A lend that failed backs off, doubling, then falls back to the cadence.
+    failed = [donor._auto_next_delay(True) for _ in range(m.lend_retries + 1)]
+    assert failed == [30.0, 60.0, 120.0, m.topup_seconds]
+    donor._auto_lent = GIB  # after the first lend a hold waits for the cadence
+    assert donor._auto_next_delay(False, held) == m.topup_seconds
+
+
+def test_context_server_waits_for_its_first_request(tmp_path, logs, monkeypatch):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    monkeypatch.setattr(shd, "TRAFFIC_POLL_S", 0.0)
+    seen = iter([False, False, True])
+    donor.wait_traffic, donor.traffic_probe = True, lambda: next(seen)
+    assert donor._auto_wait_traffic() and next(seen, None) is None
+    # No request: it lends anyway once the wait times out.
+    probes = []
+
+    def idle():
+        probes.append(clock())
+        clock.now += 600
+        return False
+
+    donor.traffic_probe = idle
+    assert donor._auto_wait_traffic() and len(probes) == 3
+    # A closed donor stops waiting and does not lend.
+    donor.close()
+    assert not donor._auto_wait_traffic()
+
+
+def test_late_sizing_from_config():
+    measured = SimpleNamespace(
+        buffer_per_gpu="8GiB",
+        head_buffer_per_gpu="90GiB",
+        budget_per_gpu="339.2GiB",
+        max_lent_per_node=None,
+        head_hosts=["h0"],
+    )
+    config = SimpleNamespace(late_size_per_node="auto", late_auto=None, late_measured=measured)
+    auto, parsed, late = shd._late_sizing(config, {})
+    assert auto is None and late == 0
+    assert dataclasses.asdict(parsed) == {
+        **dataclasses.asdict(shd.MeasuredAuto()),
+        "buffer_per_gpu": 8 * GIB,
+        "head_buffer_per_gpu": 90 * GIB,
+        "budget_per_gpu": int(339.2 * GIB),
+        "head_hosts": ("h0",),
+    }
+    with pytest.raises(ValueError, match="exactly one"):
+        shd._late_sizing(SimpleNamespace(**{**config.__dict__, "late_auto": object()}), {})

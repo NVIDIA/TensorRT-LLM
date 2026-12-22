@@ -35,11 +35,14 @@ lookahead runs past the prompt is neither offered nor saved.
 
 With `async_load`, every hit is offered asynchronously: the runtime parks the
 request outside the batch, and the transfer is computed from the request's full
-page lists when its allocation is reported, then handed to the workers in the
-same iteration's metadata, which they bind after the KV cache manager's
-allocation fence.
+page lists when its allocation is reported, then handed to the workers once,
+either directly when the runtime parks requests at admission or in the same
+iteration's metadata. Workers bind it after the KV cache manager's allocation
+fence.
 """
 
+import time
+from collections import OrderedDict
 from typing import Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
@@ -47,7 +50,12 @@ from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
-from ..kv_cache_connector import KvCacheConnectorScheduler, RequestData, SchedulerOutput
+from ..kv_cache_connector import (
+    AllocationFence,
+    KvCacheConnectorScheduler,
+    RequestData,
+    SchedulerOutput,
+)
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
 from .metadata import MooncakeStoreMetadata, PageTransfer, RequestTransfers
@@ -55,6 +63,15 @@ from .validation import validate_attention_dp_config, validate_llm_args
 from .worker import MooncakeStoreConnectorWorker, resolve_local_worker
 
 __all__ = ["MooncakeStoreConnectorScheduler"]
+
+
+#: Hash chains `probe_num_matched_tokens` keeps for requests not looked up yet,
+#: oldest dropped first; a dropped chain is only rebuilt.
+PROBE_CHAIN_CACHE_SIZE = 512
+#: Oldest probe answer, in seconds, that a lookup reuses in place of its own
+#: store query (see `_reusable_probe`). It stays below the lease a deployment
+#: gives the probed keys, so they are still leased when the load starts.
+PROBE_REUSE_MAX_AGE_S = 15.0
 
 
 def _multimodal_item_digests(request: LlmRequest) -> Optional[Tuple[bytes, ...]]:
@@ -220,6 +237,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         )
         self._attention_dp = bool(getattr(llm_args, "enable_attention_dp", False))
         self._requests: Dict[int, _RequestState] = {}
+        self._probe_chains: "OrderedDict[int, BlockHashChain]" = OrderedDict()
+        # Request id -> (first block, candidate count, hit blocks, monotonic
+        # time) of its latest probe, which its next lookup may reuse.
+        self._probe_results: "OrderedDict[int, Tuple[int, int, int, float]]" = OrderedDict()
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
         # Saves bound in the last metadata, by request: the block ordinal they
         # end at. A pass with no saves that still moves the mark or excludes a
@@ -229,9 +250,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # Chunk-tail blocks those saves left out; see `_saves_for`. Committed
         # with them, so a pass that never ran excludes nothing.
         self._unconfirmed_unsafe: Dict[int, Set[int]] = {}
-        # Asynchronous offers park the request. Their transfers travel in the
-        # next metadata, which every worker binds after the KV cache manager has
-        # published the allocation fence for the batch. Under tensor parallelism
+        # Asynchronous offers park the request. Their transfers reach the
+        # workers once, through `dispatch_async_loads` at admission or in the
+        # next metadata, and every worker binds them after the KV cache manager
+        # has published the allocation fence for the batch. Under tensor parallelism
         # this adapter exists on rank 0 only and every rank loads its own shard;
         # under attention DP each owner loads its own pages.
         self._async_load = self._config.async_load and self._config.role.loads
@@ -242,6 +264,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             f"tokens_per_block={self._tokens_per_block}, "
             f"prompt_lookahead={self._prompt_lookahead}, async_load={self._async_load})"
         )
+
+    @property
+    def loads_async(self) -> bool:
+        """Whether hits load asynchronously: `async_load` is on and this role loads."""
+        return self._async_load
 
     def wait_for_initialization(self):
         """Bind to the process-local worker, which owns the store handle."""
@@ -299,22 +326,19 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # so its newly computed pages can still be saved.
             return 0, False
 
-        # A partial local match means the boundary block is half computed on
-        # device. Overwriting it with a stored page would discard tokens the
-        # runtime already counted, so only whole-block offers are made.
-        if num_computed_tokens % self._tokens_per_block:
-            return 0, False
-
+        candidates = self._candidate_hashes(state.chain, len(tokens), num_computed_tokens)
         first_block = num_computed_tokens // self._tokens_per_block
-        # Stop one token short of the prompt: the runtime still has to run a
-        # forward pass for this request, and it cannot do that with nothing left
-        # to compute.
-        last_block = (len(tokens) - 1) // self._tokens_per_block
-        candidates = state.chain.hashes[first_block:last_block]
+        reused = self._reusable_probe(request.request_id, first_block, len(candidates))
         if not candidates:
             return 0, False
 
-        hit_blocks = self._require_worker().count_prefix_hit(candidates)
+        if reused is None:
+            hit_blocks = self._require_worker().count_prefix_hit(candidates)
+        elif reused < len(candidates):
+            # Only the blocks past the probe's hit are asked again.
+            hit_blocks = reused + self._require_worker().count_prefix_hit(candidates[reused:])
+        else:
+            hit_blocks = reused
         if hit_blocks == 0:
             return 0, False
 
@@ -354,8 +378,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         iteration. An asynchronous offer parks the request, which
         `build_scheduler_output` then skips until its load lands, so its
         transfer is computed here from the lists, which hold every page of the
-        request by block ordinal. It is handed to the workers in the next
-        `build_connector_meta`, in the same iteration, and an offer honoured
+        request by block ordinal. Whichever runs first hands the queued transfer
+        to the workers, exactly once, and drains the queue. One is
+        `dispatch_async_loads`, which the runtime calls when it parks a request
+        at admission. The other is the next `build_connector_meta`. An
+        iteration that parks every request may build no metadata. An offer honoured
         with no tokens still queues an empty transfer, because the runtime
         parks the request regardless and only the worker releases it.
 
@@ -414,6 +441,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state.async_loaded_upto = load_end
         state.load_blocks = 0
         self._pending_async_loads.append(transfers)
+
+    def dispatch_async_loads(self, fence: AllocationFence) -> None:
+        """Queue the parked loads on this rank's worker, which owns their pages."""
+        if not self._pending_async_loads:
+            return
+        queued, self._pending_async_loads = self._pending_async_loads, []
+        self._require_worker().queue_async_loads(queued, fence)
 
     # ---- work lists ----
 
@@ -496,6 +530,93 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 self._unconfirmed_unsafe[request_data.request_id] = tail
         return metadata
 
+    def probe_num_matched_tokens(self, request: LlmRequest, num_computed_tokens: int) -> int:
+        """The offer `get_num_new_matched_tokens` would make now, without recording it.
+
+        Starts no transfer and leaves the request's offer and the hole
+        statistics alone, so a scheduler can rank queued requests by what the
+        store holds. The hash chain is kept for the request's own lookup.
+        """
+        if (
+            self._config.capacity_only
+            or not self._config.role.loads
+            or getattr(request, "py_connector_load_failed", False) is True
+        ):
+            return 0
+        scope = _reuse_scope(request)
+        if scope is None:
+            return 0
+        tokens = request.get_tokens(0)
+        state = self._requests.get(request.request_id)
+        if state is not None:
+            chain = state.chain
+        else:
+            chain = self._probe_chains.pop(request.request_id, None)
+            if chain is None:
+                chain = BlockHashChain(
+                    self._tokens_per_block, scope=scope, prompt_lookahead=self._prompt_lookahead
+                )
+            self._probe_chains[request.request_id] = chain
+            if len(self._probe_chains) > PROBE_CHAIN_CACHE_SIZE:
+                self._probe_chains.popitem(last=False)
+        chain.extend(tokens)
+        candidates = self._candidate_hashes(chain, len(tokens), num_computed_tokens)
+        if not candidates:
+            return 0
+        hit_blocks = self._require_worker().count_prefix_hit(candidates, record_stats=False)
+        self._probe_results.pop(request.request_id, None)
+        self._probe_results[request.request_id] = (
+            num_computed_tokens // self._tokens_per_block,
+            len(candidates),
+            hit_blocks,
+            time.monotonic(),
+        )
+        if len(self._probe_results) > PROBE_CHAIN_CACHE_SIZE:
+            self._probe_results.popitem(last=False)
+        return hit_blocks * self._tokens_per_block
+
+    def _reusable_probe(
+        self, request_id: int, first_block: int, num_candidates: int
+    ) -> Optional[int]:
+        """The leading blocks this request's latest probe found, when a lookup may reuse them.
+
+        The probe must be at most `PROBE_REUSE_MAX_AGE_S` old and must have
+        covered the same candidate window. A block evicted since then fails the
+        load as a clean miss, and the request recomputes. The answer is consumed
+        either way, so a later attempt probes again.
+
+        Returns:
+            The probe's hit blocks, or None when the lookup must query the store.
+        """
+        entry = self._probe_results.pop(request_id, None)
+        if entry is None:
+            return None
+        probe_first, probe_candidates, probe_hit, probed_at = entry
+        if (
+            probe_first != first_block
+            or probe_candidates != num_candidates
+            or time.monotonic() - probed_at > PROBE_REUSE_MAX_AGE_S
+        ):
+            return None
+        return probe_hit
+
+    def _candidate_hashes(
+        self, chain: BlockHashChain, num_tokens: int, num_computed_tokens: int
+    ) -> List[bytes]:
+        """Hashes of the blocks a lookup may offer: whole blocks from the local
+        match up to the block holding the prompt's last token, which the runtime
+        must still compute.
+
+        A partial local match means the boundary block is half computed on
+        device, and a stored page would overwrite tokens the runtime already
+        counted, so nothing is offered then.
+        """
+        if num_computed_tokens % self._tokens_per_block:
+            return []
+        first_block = num_computed_tokens // self._tokens_per_block
+        last_block = (num_tokens - 1) // self._tokens_per_block
+        return chain.hashes[first_block:last_block]
+
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
         """Report whether pages must stay pinned for in-flight saves.
 
@@ -512,6 +633,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             thread, so freeing its pages now could let a later request
             overwrite bytes mid-transfer.
         """
+        self._probe_chains.pop(request.request_id, None)
+        self._probe_results.pop(request.request_id, None)
         state = self._requests.pop(request.request_id, None)
         chain = self._worker._chain if self._worker is not None else None
         if chain is not None:
@@ -529,6 +652,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         reset while a load owns the allocation, so this is defensive.
         """
         self._requests.pop(request.request_id, None)
+        self._probe_chains.pop(request.request_id, None)
+        self._probe_results.pop(request.request_id, None)
         chain = self._worker._chain if self._worker is not None else None
         if chain is not None:
             # The next attempt re-maps from block 0 (idempotent pairs); drop this attempt's key iterator.
@@ -610,10 +735,14 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     ) -> _RequestState:
         state = self._requests.get(request.request_id)
         if state is None:
-            state = _RequestState(
-                BlockHashChain(
+            # A chain a probe already built for this request is reused.
+            chain = self._probe_chains.pop(request.request_id, None)
+            if chain is None:
+                chain = BlockHashChain(
                     self._tokens_per_block, scope=scope, prompt_lookahead=self._prompt_lookahead
-                ),
+                )
+            state = _RequestState(
+                chain,
                 unmappable=bool(scope.multimodal_digests)
                 or getattr(request, "py_prompt_embeds", None) is not None,
                 prompt_tokens=len(tokens),
