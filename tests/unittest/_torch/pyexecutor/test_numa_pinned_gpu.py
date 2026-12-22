@@ -5,9 +5,11 @@
 import ctypes
 import mmap
 import os
+import re
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
+import pynvml
 import pytest
 import torch
 from cuda.bindings import driver
@@ -21,10 +23,24 @@ from tensorrt_llm._torch.modules.engram._host_memory import (
 from tensorrt_llm._torch.pyexecutor import numa_pinned
 from tensorrt_llm._torch.pyexecutor.kv_cache import host_memory, remote_donor
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.profiler import pynvml_context
 
 _MPOL_F_ADDR = 2
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+
+def _kernel_driver_major() -> int | None:
+    # CUDA forward compatibility can expose a newer user-mode driver than the host kernel module.
+    try:
+        with pynvml_context():
+            version = pynvml.nvmlSystemGetDriverVersion()
+    except pynvml.NVMLError:
+        return None
+    if isinstance(version, bytes):
+        version = version.decode("ascii", errors="replace")
+    match = re.fullmatch(r"([1-9][0-9]*)(?:\.[0-9]+)*", version)
+    return int(match[1]) if match else None
 
 
 @pytest.fixture
@@ -67,13 +83,15 @@ def test_small_vmm_buffer_with_remote_cpu(
         arena = numa_pinned._ARENAS.get((device, node))
         assert arena is not None and len(arena.chunks) == 1
         chunk = arena.chunks[0]
+        assert chunk.numa_node == node
         assert slot.data_ptr() == chunk.address and slot.nbytes <= chunk.size
         slot.fill_(17)
         assert slot.is_pinned() and torch.equal(slot.to("cuda", non_blocking=True).cpu(), slot)
         first = slot.data_ptr() & -mmap.PAGESIZE
         pages = range(first, slot.data_ptr() + slot.nbytes, mmap.PAGESIZE)
         addresses = (ctypes.c_void_p * len(pages))(*pages)
-        status = (ctypes.c_int * len(pages))()
+        # An unwritten status must not look like a page on node 0.
+        status = (ctypes.c_int * len(pages))(*([-1] * len(pages)))
         libnuma = ctypes.CDLL("libnuma.so.1")
         libnuma.numa_move_pages.argtypes = [
             ctypes.c_int,
@@ -86,7 +104,19 @@ def test_small_vmm_buffer_with_remote_cpu(
         libnuma.numa_move_pages.restype = ctypes.c_int
         if libnuma.numa_move_pages(0, len(pages), addresses, None, status, 0) != 0:
             pytest.skip("physical page queries unavailable")
-        assert set(status) == {node}
+        observed = set(status)
+        if (
+            node == 1
+            and observed == {0}
+            and re.search(r"\bH100\b", torch.cuda.get_device_name(device))
+        ):
+            driver_major = _kernel_driver_major()
+            if driver_major is not None and driver_major < 545:
+                pytest.xfail(
+                    f"NVBug 7344452: H100 on R{driver_major} reports all HOST_NUMA pages "
+                    "on node 0 when targeting node 1"
+                )
+        assert observed == {node}
     finally:
         os.sched_setaffinity(0, original)
 
