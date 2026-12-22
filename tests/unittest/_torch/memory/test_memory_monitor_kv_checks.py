@@ -155,6 +155,7 @@ def test_host_backed_pools_are_not_counted_as_device_memory():
     assert host[0].counts_toward_total is False
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 def test_managers_without_storage_statistics():
     from tensorrt_llm._torch.memory.monitor.providers import default_providers
@@ -198,7 +199,8 @@ def test_managers_without_storage_statistics():
 
 
 @pytest.mark.cpu_only
-def test_main_draft_and_cross_pools_are_registered_once_each(monkeypatch):
+@pytest.mark.parametrize("legacy_cross", [False, pytest.param(True, marks=pytest.mark.post_merge)])
+def test_main_draft_and_cross_pools_are_registered_once_each(monkeypatch, legacy_cross):
     from tensorrt_llm._torch.memory.monitor import providers as reg
     from tensorrt_llm._torch.pyexecutor import _util
 
@@ -224,7 +226,7 @@ def test_main_draft_and_cross_pools_are_registered_once_each(monkeypatch):
     reg.clear_registered_providers()
     try:
         main, draft = (FakeKvManager(kv_stats(n, 0, 0)) for n in (100, 20))
-        cross = V1Manager()
+        cross = V1Manager() if legacy_cross else FakeKvManager(kv_stats(5, 0, 0))
         _util._register_kv_cache_monitor_providers(main, draft, cross)
         assert registered_capacities() == {
             "kv_cache.main": [100 * MB],

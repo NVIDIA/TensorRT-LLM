@@ -62,6 +62,7 @@ def _text_lora_model_config(model_config: ModelConfigCpp) -> LoraModelConfig:
     )
 
 
+@pytest.mark.post_merge
 def test_v1_kv_cache_event_hash_algo_warning_for_non_v1():
     with patch("tensorrt_llm._torch.pyexecutor.resource_manager.logger.warning"
                ) as warning:
@@ -72,6 +73,7 @@ def test_v1_kv_cache_event_hash_algo_warning_for_non_v1():
     assert KV_CACHE_HASH_ALGO_V2 in warning.call_args.args[0]
 
 
+@pytest.mark.post_merge
 def test_v1_kv_cache_event_hash_algo_no_warning_for_v1():
     with patch("tensorrt_llm._torch.pyexecutor.resource_manager.logger.warning"
                ) as warning:
@@ -80,6 +82,7 @@ def test_v1_kv_cache_event_hash_algo_no_warning_for_v1():
     warning.assert_not_called()
 
 
+@pytest.mark.post_merge
 def test_v1_kv_cache_event_hash_algo_no_warning_for_auto():
     with patch("tensorrt_llm._torch.pyexecutor.resource_manager.logger.warning"
                ) as warning:
@@ -89,6 +92,7 @@ def test_v1_kv_cache_event_hash_algo_no_warning_for_auto():
     warning.assert_not_called()
 
 
+@pytest.mark.post_merge
 def test_minimum_blocks_per_window_aligns_attention_pool_capacity() -> None:
     recurrent_window = LinearCacheType.RECURRENT_STATES.value
     local_blocks = {
@@ -120,6 +124,7 @@ def test_minimum_blocks_per_window_aligns_attention_pool_capacity() -> None:
     }
 
 
+@pytest.mark.post_merge
 def test_minimum_blocks_per_window_rejects_asymmetric_hosted_windows() -> None:
     recurrent_window = LinearCacheType.RECURRENT_STATES.value
     # Linear-attention sizing emits a positive placeholder key even when the
@@ -144,6 +149,7 @@ def test_minimum_blocks_per_window_rejects_asymmetric_hosted_windows() -> None:
         )
 
 
+@pytest.mark.post_merge
 def test_v1_window_resolution_and_grouping_use_local_layer_order() -> None:
     manager = object.__new__(KVCacheManager)
     manager.pp_layers = [3, 5]
@@ -163,6 +169,7 @@ def test_v1_window_resolution_and_grouping_use_local_layer_order() -> None:
     }
 
 
+@pytest.mark.post_merge
 class TestMergeKVCachePoolPointers(unittest.TestCase):
 
     def test_mixed_half_nvfp4_pools_align_scale_rows(self):
@@ -221,6 +228,7 @@ class TestMergeKVCachePoolPointers(unittest.TestCase):
         self.assertTrue(torch.equal(merged, expected))
 
 
+@pytest.mark.post_merge
 class TestKVCacheManagerPoolPointers(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -717,6 +725,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             faulthandler.cancel_dump_traceback_later()
 
+    @pytest.mark.post_merge
     def test_adjust_window_sizes_for_vswa(self):
         window_size_to_layers = {
             100: [0, 1, 2, 3],
@@ -887,6 +896,7 @@ class TestResourceManager(unittest.TestCase):
         """
         return KvCacheConfig(**params)
 
+    @pytest.mark.post_merge
     def test_calculate_max_num_blocks_for_vswa(self):
         # Construct a minimal mapping (single-rank, no TP/PP)
         mapping = Mapping(world_size=1, tp_size=1, pp_size=1)
@@ -1007,6 +1017,7 @@ class TestResourceManager(unittest.TestCase):
                          is_streaming=False)
         return req
 
+    @pytest.mark.post_merge
     def test_kv_cache_reset_reuse_state(self):
 
         global_kvcache_config = KvCacheConfig(free_gpu_memory_fraction=0.4,
@@ -1072,6 +1083,7 @@ class TestResourceManager(unittest.TestCase):
         simulate_prefill_completion_only_use_for_testing(req3)
         kv_cache_manager.free_resources(req3)
 
+    @pytest.mark.post_merge
     def test_free_resources_poisoned_request_skips_reuse_store(self):
         """A py_kv_reuse_poisoned release must not publish reuse blocks.
 
@@ -1131,6 +1143,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_batch_cache_indices_honor_requested_blocks_for_beam0(self):
         """V1 returns and truncates only beam 0's cache indices."""
         kv_cache_manager = KVCacheManager(
@@ -1166,6 +1179,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_add_dummy_requests_failure_frees_partial_allocation(self):
         """A partial add_dummy_requests failure must free every block it
         allocated (TRTLLM-14903): leaked blocks on the minimal pool built for
@@ -1207,6 +1221,7 @@ class TestResourceManager(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_kv_cache_manager_with_execution_stream(self):
         """
         Test that KVCacheManager uses the provided execution_stream.
@@ -1242,6 +1257,7 @@ class TestResourceManager(unittest.TestCase):
 
         kv_cache_manager.shutdown()
 
+    @pytest.mark.post_merge
     def test_kv_cache_manager_without_execution_stream(self):
         """Test that KVCacheManager creates its own stream when no execution_stream is provided.
 
@@ -1329,6 +1345,7 @@ class TestResourceManager(unittest.TestCase):
         self.assertEqual(self._reload_ckpt_source("hf", None), "hf")
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 class TestKVCacheManagerConnectorReporting(unittest.TestCase):
     """Which allocations the V1 manager reports to an attached connector."""
@@ -1382,6 +1399,7 @@ class TestKVCacheManagerConnectorReporting(unittest.TestCase):
         connector.update_state_after_alloc.assert_not_called()
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 class TestKVCacheManagerPrepreparedDummies(unittest.TestCase):
 
@@ -1452,6 +1470,7 @@ class TestKVCacheManagerPrepreparedDummies(unittest.TestCase):
         self.assertEqual(other_manager.impl.add_sequence_batch.call_count, 1)
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 def test_v1_deprecation_warning_is_emitted_once(
         monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1498,6 +1517,7 @@ def test_v1_deprecation_warning_is_emitted_once(
     assert constructor.call_count == 2
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 class TestKVCacheManagerConfigForwarding(unittest.TestCase):
 
@@ -1549,6 +1569,7 @@ class TestKVCacheManagerConfigForwarding(unittest.TestCase):
             kv_cache_manager.shutdown()
 
 
+@pytest.mark.post_merge
 class TestResolveWindowSize(unittest.TestCase):
 
     @staticmethod
@@ -1617,6 +1638,7 @@ class TestRequestBudget(unittest.TestCase):
             encoder_output_len=encoder_output_len,
         )
 
+    @pytest.mark.post_merge
     def test_num_blocks_beam_one_matches_needed_resource(self):
         """For beam_width=1 the beam-aware estimate must equal the historical
         beam-unaware get_needed_resource_to_completion value."""
@@ -1629,6 +1651,7 @@ class TestRequestBudget(unittest.TestCase):
                                               req.py_beam_width),
                 mgr.get_needed_resource_to_completion(req))
 
+    @pytest.mark.post_merge
     def test_num_blocks_shares_prompt_across_beams(self):
         """Only the partial-last-prompt block and generated tokens scale with
         beam width; full prompt blocks are shared."""
@@ -1649,6 +1672,7 @@ class TestRequestBudget(unittest.TestCase):
                                           req1.max_new_tokens,
                                           req1.py_beam_width), 4)
 
+    @pytest.mark.post_merge
     def test_num_blocks_block_aligned_prompt(self):
         """A block-aligned prompt contributes no per-beam partial block."""
         mgr = self._make_kv_cache_manager()
@@ -1661,6 +1685,7 @@ class TestRequestBudget(unittest.TestCase):
                                           req.max_new_tokens,
                                           req.py_beam_width), 5)
 
+    @pytest.mark.post_merge
     def test_container_returns_v1_primary_pool_budget(self):
         mgr = self._make_kv_cache_manager()
         resource_manager = ResourceManager(
@@ -1686,6 +1711,7 @@ class TestRequestBudget(unittest.TestCase):
 
         self.assertEqual(resource_manager.get_request_kv_block_budgets(req), [])
 
+    @pytest.mark.post_merge
     def test_subclass_manager_opts_out_by_default(self):
         """Sparse/compressed KV and mamba hybrid subclasses hold a different
         amount of KV per token, so they must not inherit the dense estimate."""
@@ -1700,6 +1726,7 @@ class TestRequestBudget(unittest.TestCase):
 
         self.assertEqual(resource_manager.get_request_kv_block_budgets(req), [])
 
+    @pytest.mark.post_merge
     def test_subclass_manager_can_opt_in(self):
         """A subclass whose cost model matches opts in by declaring the budget
         applies, which routes it through the dense estimate."""
@@ -1715,6 +1742,7 @@ class TestRequestBudget(unittest.TestCase):
               mgr.blocks_in_primary_pool)],
         )
 
+    @pytest.mark.post_merge
     def test_windowed_v1_manager_does_not_use_single_pool_budget(self):
         mgr = self._make_kv_cache_manager()
         mgr.max_attention_window_vec = [128]
@@ -1724,6 +1752,7 @@ class TestRequestBudget(unittest.TestCase):
 
         self.assertEqual(resource_manager.get_request_kv_block_budgets(req), [])
 
+    @pytest.mark.post_merge
     def test_validate_request_budget_rejects_oversized_request(self):
         """_validate_request_budget raises for a request that can never fit and
         passes for one that fits."""
@@ -1745,6 +1774,7 @@ class TestRequestBudget(unittest.TestCase):
         req = self._make_request(prompt_len=20, max_new_tokens=5, beam_width=2)
         executor._validate_request_budget(req)
 
+    @pytest.mark.post_merge
     def test_validate_request_budget_checks_draft_manager(self):
         mgr = self._make_kv_cache_manager()
         mgr.blocks_in_primary_pool = 8
@@ -1777,6 +1807,7 @@ class TestRequestBudget(unittest.TestCase):
             encoder_max_num_tokens=encoder_max_num_tokens)
         return executor
 
+    @pytest.mark.post_merge
     def test_validate_request_budget_checks_cross_manager(self):
         mgr = self._make_kv_cache_manager()
         mgr.kv_cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType.CROSS
@@ -1843,6 +1874,7 @@ class TestRequestBudget(unittest.TestCase):
                 r"encoder tokens \(17\) exceeds the limit value \(16\)"):
             executor._validate_request_budget(oversized)
 
+    @pytest.mark.post_merge
     def test_validate_request_budget_rejects_encoder_output_above_cross_seq_len(
             self):
         """The encoder output must fit one sequence of the cross KV cache."""
@@ -1871,6 +1903,7 @@ class TestRequestBudget(unittest.TestCase):
                                      encoder_output_len=16)
         executor._validate_request_budget(fitting)
 
+    @pytest.mark.post_merge
     def test_unchecked_pools_reported_exactly_when_budget_is_skipped(self):
         """get_unchecked_kv_block_budget_pools must agree with which managers
         actually produce a budget -- the startup warning names pools from it,
@@ -1889,11 +1922,14 @@ class TestRequestBudget(unittest.TestCase):
             ("subclass opting out",
              self._make_kv_cache_manager(_SubclassedKVCacheManager), False),
             ("sliding window", windowed, False),
-            ("V2 manager", KVCacheManagerV2.__new__(KVCacheManagerV2), False),
         ]
         for name, mgr, is_checked in cases:
             with self.subTest(manager=name):
                 self._assert_unchecked_matches_budget(mgr, is_checked)
+
+    def test_v2_pool_is_reported_as_unchecked(self):
+        self._assert_unchecked_matches_budget(
+            KVCacheManagerV2.__new__(KVCacheManagerV2), False)
 
     def _assert_unchecked_matches_budget(self, mgr, is_checked):
         resource_manager = ResourceManager(
@@ -1907,6 +1943,7 @@ class TestRequestBudget(unittest.TestCase):
             unchecked,
             [] if is_checked else [ResourceManagerType.KV_CACHE_MANAGER])
 
+    @pytest.mark.post_merge
     def test_startup_warns_when_beam_search_runs_unchecked(self):
         """Beam search against a pool that opts out of the budget check gets a
         warning naming it, since such a request stalls rather than failing."""
@@ -1937,6 +1974,7 @@ class TestRequestBudget(unittest.TestCase):
             executor._warn_if_kv_block_budget_unchecked()
         mock_logger.warning_once.assert_not_called()
 
+    @pytest.mark.post_merge
     def test_startup_silent_when_every_pool_is_checked(self):
         executor = PyExecutor.__new__(PyExecutor)
         executor.resource_manager = ResourceManager({

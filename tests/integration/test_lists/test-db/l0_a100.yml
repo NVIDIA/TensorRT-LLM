@@ -110,7 +110,6 @@ l0_a100:
     - unittest/_torch/speculative/test_greedy_argmax.py
     - unittest/_torch/speculative/test_rejection_buffers_guard.py
     - unittest/_torch/speculative/test_rng_upload_pack.py
-    - unittest/_torch/speculative/test_sa_hybrid_state_promotion.py
     - unittest/_torch/speculative/test_spec_sampler_step_fold.py
     - unittest/_torch/speculative/test_spec_sampling_param_cache.py
     - unittest/_torch/speculative/test_spec_slot_pool_sizing.py
@@ -159,7 +158,6 @@ l0_a100:
     - disaggregated/test_disaggregated.py::test_disaggregated_sa
     - disaggregated/test_workers.py::test_workers_qwen_1p1d
     - disaggregated/test_workers.py::test_workers_kv_cache_aware_router
-    - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
     - test_e2e.py::test_openai_chat_multimodal_example ISOLATION
     - test_e2e.py::test_openai_mmencoder_example
     - test_e2e.py::test_openai_perf_metrics
@@ -199,47 +197,11 @@ l0_a100:
     - unittest/llmapi/test_reranker.py
     # usage telemetry (all GPU classes use Qwen3-0.6B)
     - unittest/llmapi/test_llm_telemetry.py
-    # KV connector. The suite is parametrized over the KV cache manager and both
-    # halves are gated: the connector is supported on KVCacheManagerV2, so a V2
-    # regression has to be a merge-gate failure rather than something found later
-    # by hand. test_connector_runs_on_kv_cache_manager_v2 is what makes the V2
-    # entries meaningful -- the creator silently falls back to the V1 manager for
-    # combinations it cannot serve, so without it every V2 id below could pass
-    # while running V1. The two e2e cases below are the only multi-layer-group ones
-    # that move bytes -- the rest drive a MagicMock and assert routing.
-    # test_connector_vswa_e2e_gemma3 is the interleaved-attention run (Gemma-3
-    # asks for KVCacheManagerV2 itself, and its layer groups come out different
-    # sizes); test_connector_multi_pool_e2e_persistent_cache is the same data
-    # path on a uniform model with the windows imposed, which is faster and
-    # isolates the cache plumbing from the model. Those two keep the run inside
-    # the window on purpose; test_connector_vswa_out_of_window_blocks_reach_the_connector
-    # is the complement, with the window set below the prompt length so blocks
-    # genuinely go stale.
+    # Check the V2 connector contract and verify the manager selected at runtime.
+    # The Gemma3 and multi-pool tests transfer blocks across layer groups.
+    # Both keep the prompt inside the window. The out-of-window test checks stale blocks.
     - llmapi/test_llm_api_connector.py::test_v2_connector_contract_does_not_reuse_the_v1_methods
     - llmapi/test_llm_api_connector.py::test_connector_runs_on_kv_cache_manager_v2
-    - llmapi/test_llm_api_connector.py::test_connector_simple[kv_cache_manager_v1-True]
-    - llmapi/test_llm_api_connector.py::test_connector_simple[kv_cache_manager_v1-False]
-    - llmapi/test_llm_api_connector.py::test_connector_async_onboard[kv_cache_manager_v1-True]
-    - llmapi/test_llm_api_connector.py::test_connector_async_onboard[kv_cache_manager_v1-False]
-    - llmapi/test_llm_api_connector.py::test_connector_async_save[kv_cache_manager_v1-True]
-    - llmapi/test_llm_api_connector.py::test_connector_async_save[kv_cache_manager_v1-False]
-    - llmapi/test_llm_api_connector.py::test_connector_scheduler_output[kv_cache_manager_v1-True]
-    - llmapi/test_llm_api_connector.py::test_connector_scheduler_output[kv_cache_manager_v1-False]
-    - llmapi/test_llm_api_connector.py::test_connector_scheduler_output_chunked_context[kv_cache_manager_v1-True]
-    - llmapi/test_llm_api_connector.py::test_connector_scheduler_output_chunked_context[kv_cache_manager_v1-False]
-    - llmapi/test_llm_api_connector.py::test_connector_disagg_prefill[kv_cache_manager_v1-False]
-    - llmapi/test_llm_api_connector.py::test_connector_disagg_prefill[kv_cache_manager_v1-True]
-    - llmapi/test_llm_api_connector.py::test_connector_multi_request[kv_cache_manager_v1]
-    - llmapi/test_llm_api_connector.py::test_connector_priorities[kv_cache_manager_v1]
-    - llmapi/test_llm_api_connector.py::test_connector_priorities_default[kv_cache_manager_v1]
-    - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v1-host_offloading]
-    - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v1-beam_search]
-    - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v1-attention_dp]
-    - llmapi/test_llm_api_connector.py::test_connector_e2e_persistent_cache[kv_cache_manager_v1]
-    - llmapi/test_llm_api_connector.py::test_connector_prefix_is_asked_once_and_shrinks_the_forward_pass[kv_cache_manager_v1]
-    - llmapi/test_llm_api_connector.py::test_connector_prefix_under_chunked_prefill[kv_cache_manager_v1-offer_inside_chunk]
-    - llmapi/test_llm_api_connector.py::test_connector_prefix_under_chunked_prefill[kv_cache_manager_v1-offer_past_chunk]
-    - llmapi/test_llm_api_connector.py::test_connector_vswa_reports_page_indices_per_layer_group[kv_cache_manager_v1]
     - llmapi/test_llm_api_connector.py::test_connector_simple[kv_cache_manager_v2-True]
     - llmapi/test_llm_api_connector.py::test_connector_simple[kv_cache_manager_v2-False]
     - llmapi/test_llm_api_connector.py::test_connector_async_onboard[kv_cache_manager_v2-True]
@@ -258,11 +220,8 @@ l0_a100:
     - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v2-host_offloading]
     - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v2-beam_search]
     - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v2-attention_dp]
-    - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v1]
     - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v2]
-    - llmapi/test_llm_api_connector.py::test_connector_spec_dec_is_rejected_on_v2_only[kv_cache_manager_v1]
     - llmapi/test_llm_api_connector.py::test_connector_spec_dec_is_rejected_on_v2_only[kv_cache_manager_v2]
-    - llmapi/test_llm_api_connector.py::test_connector_max_utilization_is_rejected_on_v1_only[kv_cache_manager_v1]
     - llmapi/test_llm_api_connector.py::test_connector_max_utilization_is_rejected_on_v1_only[kv_cache_manager_v2]
     - llmapi/test_llm_api_connector.py::test_connector_e2e_persistent_cache[kv_cache_manager_v2]
     - llmapi/test_llm_api_connector.py::test_connector_reservations_hold_source_without_transmission
@@ -318,6 +277,39 @@ l0_a100:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/speculative/test_sa_hybrid_state_promotion.py
+  - unittest/_torch/modeling/test_modeling_mistral.py -m post_merge
+  - unittest/_torch/modeling/test_modeling_apertus.py -m post_merge
+  - unittest/_torch/modeling/test_modeling_qwen3vl.py -m post_merge
+  - unittest/disaggregated/test_mamba_transfer.py -m post_merge
+  - unittest/llmapi/test_llm_prompt_embeds.py::test_v1_reuse_scoped_to_embeddings
+  - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
+  - llmapi/test_llm_api_connector.py::test_connector_simple[kv_cache_manager_v1-True]
+  - llmapi/test_llm_api_connector.py::test_connector_simple[kv_cache_manager_v1-False]
+  - llmapi/test_llm_api_connector.py::test_connector_async_onboard[kv_cache_manager_v1-True]
+  - llmapi/test_llm_api_connector.py::test_connector_async_onboard[kv_cache_manager_v1-False]
+  - llmapi/test_llm_api_connector.py::test_connector_async_save[kv_cache_manager_v1-True]
+  - llmapi/test_llm_api_connector.py::test_connector_async_save[kv_cache_manager_v1-False]
+  - llmapi/test_llm_api_connector.py::test_connector_scheduler_output[kv_cache_manager_v1-True]
+  - llmapi/test_llm_api_connector.py::test_connector_scheduler_output[kv_cache_manager_v1-False]
+  - llmapi/test_llm_api_connector.py::test_connector_scheduler_output_chunked_context[kv_cache_manager_v1-True]
+  - llmapi/test_llm_api_connector.py::test_connector_scheduler_output_chunked_context[kv_cache_manager_v1-False]
+  - llmapi/test_llm_api_connector.py::test_connector_disagg_prefill[kv_cache_manager_v1-False]
+  - llmapi/test_llm_api_connector.py::test_connector_disagg_prefill[kv_cache_manager_v1-True]
+  - llmapi/test_llm_api_connector.py::test_connector_multi_request[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_priorities[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_priorities_default[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v1-host_offloading]
+  - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v1-beam_search]
+  - llmapi/test_llm_api_connector.py::test_connector_rejects_unsupported_config[kv_cache_manager_v1-attention_dp]
+  - llmapi/test_llm_api_connector.py::test_connector_e2e_persistent_cache[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_prefix_is_asked_once_and_shrinks_the_forward_pass[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_prefix_under_chunked_prefill[kv_cache_manager_v1-offer_inside_chunk]
+  - llmapi/test_llm_api_connector.py::test_connector_prefix_under_chunked_prefill[kv_cache_manager_v1-offer_past_chunk]
+  - llmapi/test_llm_api_connector.py::test_connector_vswa_reports_page_indices_per_layer_group[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_block_reuse_off_is_rejected_on_v2_only[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_spec_dec_is_rejected_on_v2_only[kv_cache_manager_v1]
+  - llmapi/test_llm_api_connector.py::test_connector_max_utilization_is_rejected_on_v1_only[kv_cache_manager_v1]
   - unittest/llmapi/test_llm.py
   - unittest/llmapi/test_llm_tokenizer.py
   - unittest/llmapi/test_llm_generation.py
@@ -366,6 +358,7 @@ l0_a100:
       backend: cpp
   tests:
   # ------------- CPP tests ---------------
+  - cpp/test_unit_tests.py::test_unit_tests[kvcm_v1-80]
   - cpp/test_unit_tests.py::test_unit_tests[common-80]
   - cpp/test_unit_tests.py::test_unit_tests[executor-80]
   - cpp/test_unit_tests.py::test_unit_tests[kernels-80]

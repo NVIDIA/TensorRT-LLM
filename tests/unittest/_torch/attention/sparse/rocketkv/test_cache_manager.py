@@ -11,6 +11,7 @@ import torch
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.mark.post_merge
 def test_kt_pool_uses_local_heads():
     """Match KT allocation and budget for distinct per-layer heads with TP=4."""
     from tensorrt_llm._torch.attention.backends.sparse.rocket import cache_manager as module
@@ -61,6 +62,7 @@ def test_kt_pool_uses_local_heads():
     assert manager.get_cache_bytes_per_token() == main_bytes_per_token + kt_bytes // 128
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("is_gen", [False, True])
 def test_dummy_requests_without_free_blocks(is_gen: bool) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.rocket import cache_manager as module
@@ -75,7 +77,9 @@ def test_dummy_requests_without_free_blocks(is_gen: bool) -> None:
     manager.kt_cache_manager.add_tokens.assert_not_called()
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [False, True])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True]
+)
 def test_registry_follows_kv_cache_manager_version(use_kv_cache_manager_v2: bool) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.registry import (
         get_sparse_attn_kv_cache_manager,

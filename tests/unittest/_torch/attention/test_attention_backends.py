@@ -425,11 +425,20 @@ def _build_flashinfer_modules(specs: list, budget: int) -> None:
 
 
 def _selects_model_sweep(session: pytest.Session) -> bool:
-    """Whether ``session`` runs every case of test_attention_backend."""
-    selected = sum(
-        getattr(item, "function", None) is test_attention_backend for item in session.items
+    """Check for a complete model sweep with either KV cache manager."""
+    selected = {
+        item.callspec.params["name"]
+        for item in session.items
+        if isinstance(item, pytest.Function) and item.function is test_attention_backend
+    }
+    return any(
+        all(
+            name in selected
+            for name, case in MODEL_CASES.items()
+            if case.use_kv_cache_manager_v2 == v2
+        )
+        for v2 in (False, True)
     )
-    return selected == len(MODEL_CASES)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -438,7 +447,7 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
 
     FlashInfer compiles a missing module when a test first loads it, one
     module at a time, and a cold module spends 20-50 s in nvcc. When the
-    session runs every test_attention_backend case, this fixture builds all
+    session runs a full sweep for one manager, this fixture builds all
     of the modules in _flashinfer_jit_specs concurrently instead, within the
     compile-job budget of _flashinfer_prewarm_job_budget. A narrower
     selection loads only some of them, so it compiles each on first use.
@@ -541,6 +550,13 @@ def _nvrtc_page_cases():
 
 NVRTC_PAGE_CASES = _nvrtc_page_cases()
 
+PRE_MERGE_CELLS = {
+    "test_attention_backend": lambda params: MODEL_CASES[params["name"]].use_kv_cache_manager_v2,
+    "test_trtllm_native_page_sizes_outside_cubin_table": lambda params: NVRTC_PAGE_CASES[
+        params["name"]
+    ].use_kv_cache_manager_v2,
+}
+
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not 100 <= getSMVersion() < 110,
@@ -562,6 +578,7 @@ def _mla_context_v_stride_case() -> BackendCase:
             case
             for name, case in MODEL_CASES.items()
             if name.startswith("hunyuan_mla_ctx-ctx-")
+            and not case.use_kv_cache_manager_v2
             and case.dtype == "bfloat16"
             and case.kv_dtype is None
         ),
@@ -576,6 +593,7 @@ def _mla_context_v_stride_case() -> BackendCase:
     return case
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     "kv_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8_compute"]
 )
@@ -604,6 +622,7 @@ def test_mla_context_v_token_stride_matches_both_input_layouts(kv_dtype: torch.d
     torch.testing.assert_close(outputs[0], outputs[1], atol=BF16_ATOL, rtol=BF16_RTOL)
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     ("layout", "error"),
     [

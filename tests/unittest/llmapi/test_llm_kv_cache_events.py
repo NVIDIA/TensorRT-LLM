@@ -98,6 +98,7 @@ def flush_events(kv_cache_manager):
     time.sleep(0.001)
 
 
+@pytest.mark.post_merge
 def test_kv_cache_event_data_serialization():
     kv_cache_manager = create_kv_cache_manager()
     flush_events(kv_cache_manager)

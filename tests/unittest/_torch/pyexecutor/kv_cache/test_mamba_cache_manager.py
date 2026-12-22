@@ -891,6 +891,7 @@ def test_kimi_explicit_v2_manager_uses_qkv_convolution_layout(
     assert "model_type" not in kwargs
 
 
+@pytest.mark.post_merge
 def test_kimi_v1_manager_receives_model_identity_for_replay_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -993,8 +994,8 @@ def test_gdn_mtp_replay_leaves_the_fused_fp8_verify_alone(fused_verify, fp8_out,
     [
         (True, False, Qwen35HybridCacheManager),
         (True, True, Qwen35HybridCacheManager),
-        (False, True, CppMambaHybridCacheManager),
-        ("auto", True, CppMambaHybridCacheManager),
+        pytest.param(False, True, CppMambaHybridCacheManager, marks=pytest.mark.post_merge),
+        pytest.param("auto", True, CppMambaHybridCacheManager, marks=pytest.mark.post_merge),
     ],
 )
 def test_hybrid_cache_manager_factory_honors_v2_setting(
@@ -1035,9 +1036,9 @@ def test_hybrid_cache_manager_factory_rejects_confidence_scheduling_on_v1(
     ("use_v2", "num_mamba_layers", "variable_geometry", "expected"),
     [
         (True, 1, False, Qwen35HybridCacheManager),
-        (False, 1, False, CppMambaHybridCacheManager),
+        pytest.param(False, 1, False, CppMambaHybridCacheManager, marks=pytest.mark.post_merge),
         (True, 0, False, KVCacheManagerV2),
-        (False, 0, False, KVCacheManager),
+        pytest.param(False, 0, False, KVCacheManager, marks=pytest.mark.post_merge),
         (False, 0, True, KVCacheManagerV2),
     ],
 )
@@ -1064,7 +1065,8 @@ def test_skip_softmax_hybrid_follows_the_dense_manager_routing(
     assert get_kv_cache_manager_cls(model_config, kv_cache_config) is expected
 
 
-def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
+@pytest.mark.parametrize("use_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
+def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch, use_v2: bool) -> None:
     """GDN replay uses C++ V1 directly and V2 through state descriptors."""
     captured_cpp = {}
     captured_mixed = {}
@@ -1157,36 +1159,56 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
         dtype=torch.bfloat16,
         is_draft=False,
     )
-    _create_kv_cache_manager(
-        kv_cache_manager_cls=RecordingCppManager,
-        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False),
-        **common_kwargs,
-    )
-    _create_kv_cache_manager(
-        kv_cache_manager_cls=RecordingMixedManager,
-        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False),
-        **common_kwargs,
-    )
+    if not use_v2:
+        _create_kv_cache_manager(
+            kv_cache_manager_cls=RecordingCppManager,
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False),
+            **common_kwargs,
+        )
+        _create_kv_cache_manager(
+            kv_cache_manager_cls=RecordingMixedManager,
+            kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=False),
+            **common_kwargs,
+        )
+        assert captured_cpp["use_replay_state_update"] is None
+        assert captured_cpp["gdn_fused_verify"] is True
+        assert "gdn_fused_verify" not in captured_mixed
+        assert "gdn_mtp_replay" not in captured_cpp
+        assert captured_cpp["model_type"] == "qwen3_next"
+        assert captured_cpp["max_num_tokens"] == 256
+        assert "vocab_size" not in captured_cpp
+        assert "vocab_size" not in captured_mixed
+        assert captured_mixed["use_replay_state_update"] is None
+        assert captured_mixed["model_type"] == "qwen3_next"
+        assert captured_mixed["max_num_tokens"] == 256
+        assert "pretrained_config" not in captured_cpp
+        assert "pretrained_config" not in captured_mixed
+        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
+            _resolve_legacy_replay_options,
+        )
+
+        for manager_cls, enabled in ((RecordingCppManager, True), (RecordingMixedManager, False)):
+            assert _resolve_legacy_replay_options(
+                manager_cls,
+                "qwen3_next",
+                common_kwargs["spec_config"],
+                torch.bfloat16,
+                False,
+                None,
+            ) == ("qwen3_next", enabled, None)
+        fallback_logs = [str(call.args[0]) for call in info_log.call_args_list]
+        assert any("RecordingMixedManager was selected" in log for log in fallback_logs)
+        return
+
     mgr_v2 = _create_kv_cache_manager(
         kv_cache_manager_cls=RecordingV2Manager,
         kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
         **common_kwargs,
     )
 
-    assert captured_cpp["use_replay_state_update"] is None
-    assert captured_cpp["gdn_fused_verify"] is True
-    assert "gdn_fused_verify" not in captured_mixed
     assert isinstance(mgr_v2, Qwen35HybridCacheManager)
     assert mgr_v2.gdn_fused_verify is True
     assert mgr_v2.gdn_mtp_replay is True
-    assert "gdn_mtp_replay" not in captured_cpp
-    assert captured_cpp["model_type"] == "qwen3_next"
-    assert captured_cpp["max_num_tokens"] == 256
-    assert "vocab_size" not in captured_cpp
-    assert "vocab_size" not in captured_mixed
-    assert captured_mixed["use_replay_state_update"] is None
-    assert captured_mixed["model_type"] == "qwen3_next"
-    assert captured_mixed["max_num_tokens"] == 256
     assert mgr_v2._requested_replay is None
     assert "speculative_state" not in captured_v2
     mgr_v2.spec_config = common_kwargs["spec_config"]
@@ -1203,25 +1225,9 @@ def test_qwen3_gdn_replay_supports_cpp_and_v2_managers(monkeypatch):
     assert captured_v2["max_num_tokens"] == 256
     assert captured_v2["vocab_size"] == pretrained_config.vocab_size
     assert captured_v2["pretrained_config"] is pretrained_config
-    assert "pretrained_config" not in captured_cpp
-    assert "pretrained_config" not in captured_mixed
     assert "model_type" not in captured_v2
     assert captured_v2["conv_state_layout"] == "q_k_v"
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
-        _resolve_legacy_replay_options,
-    )
-
-    for manager_cls, enabled in ((RecordingCppManager, True), (RecordingMixedManager, False)):
-        assert _resolve_legacy_replay_options(
-            manager_cls,
-            "qwen3_next",
-            common_kwargs["spec_config"],
-            torch.bfloat16,
-            False,
-            None,
-        ) == ("qwen3_next", enabled, None)
     fallback_logs = [str(call.args[0]) for call in info_log.call_args_list]
-    assert any("RecordingMixedManager was selected" in log for log in fallback_logs)
     assert not any("RecordingV2Manager was selected" in log for log in fallback_logs)
 
 
@@ -1308,8 +1314,8 @@ def _capture_nemotron_manager_kwargs(
 
 
 _NEMOTRON_MANAGER_CLASSES = [
-    CppMambaHybridCacheManager,
-    MixedMambaHybridCacheManager,
+    pytest.param(CppMambaHybridCacheManager, marks=pytest.mark.post_merge),
+    pytest.param(MixedMambaHybridCacheManager, marks=pytest.mark.post_merge),
     NemotronHybridCacheManager,
 ]
 
@@ -1370,6 +1376,7 @@ def test_hybrid_cache_manager_factory_rejects_cpp_preference_with_explicit_v2(
         )
 
 
+@pytest.mark.post_merge
 def test_hybrid_cache_manager_factory_v2_preference_does_not_select_v2(
     monkeypatch,
 ):
@@ -1509,6 +1516,7 @@ def test_hybrid_cache_manager_factory_rejects_unsupported_v2_disagg_route(
         )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     ("env_name", "env_value", "expected_error"),
     [
@@ -1542,6 +1550,7 @@ def test_hybrid_cache_manager_factory_rejects_mixed_override_with_reuse(
         )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("use_v2", [False, "auto"])
 def test_hybrid_cache_manager_factory_keeps_v1_disagg_route(monkeypatch, use_v2):
     monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
@@ -1614,7 +1623,7 @@ def test_hybrid_models_prefer_v2_and_python_transceiver(monkeypatch):
         ("1", "auto", True),
         ("0", "auto", True),
         (None, True, True),
-        (None, False, False),
+        pytest.param(None, False, False, marks=pytest.mark.post_merge),
     ],
 )
 def test_qwen3_gdn_replay_uses_v2_preference(
@@ -1653,6 +1662,7 @@ def test_qwen3_gdn_replay_uses_v2_preference(
     )
 
 
+@pytest.mark.post_merge
 def test_kimi_without_v2_preference_uses_mixed_manager(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1748,6 +1758,7 @@ def test_kimi_disagg_defaults_use_v2_manager(monkeypatch: pytest.MonkeyPatch) ->
     )
 
 
+@pytest.mark.post_merge
 def test_kimi_disagg_explicit_v1_python_nixl_routes_to_mixed_manager(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1838,11 +1849,11 @@ def test_v2_disagg_slice_reads_active_state_slot_without_refreshing_batch_mask()
     "manager_cls, expected",
     [
         (MambaHybridCacheManagerV2, True),
-        (MixedMambaHybridCacheManager, True),
-        (CppMambaHybridCacheManager, True),
-        (MambaCacheManager, True),
-        (PythonMambaCacheManager, True),
-        (KVCacheManager, False),
+        pytest.param(MixedMambaHybridCacheManager, True, marks=pytest.mark.post_merge),
+        pytest.param(CppMambaHybridCacheManager, True, marks=pytest.mark.post_merge),
+        pytest.param(MambaCacheManager, True, marks=pytest.mark.post_merge),
+        pytest.param(PythonMambaCacheManager, True, marks=pytest.mark.post_merge),
+        pytest.param(KVCacheManager, False, marks=pytest.mark.post_merge),
         (KVCacheManagerV2, False),
     ],
 )
@@ -1943,6 +1954,7 @@ def _make_mgr(
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 @pytest.mark.parametrize("enable_attention_dp", [False, True])
 def test_python_mamba_resource_count_excludes_reserved_dummy_slots(enable_attention_dp):
@@ -1957,6 +1969,7 @@ def test_python_mamba_resource_count_excludes_reserved_dummy_slots(enable_attent
     assert len(mgr.mamba_cache_free_blocks) == max_batch_size
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_replay_inactive_without_spec_config():
     mgr = _make_mgr(
@@ -1981,6 +1994,7 @@ def _no_host_sync():
         torch.cuda.set_sync_debug_mode(previous_mode)
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_python_mamba_slot_assignment_without_sync():
     """Requests and dummies joining the v1 manager reset their slots' replay state and
@@ -2024,6 +2038,7 @@ def test_python_mamba_slot_assignment_without_sync():
         assert int(seeds[slot]) != int(seeds_before[slot])
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_python_mamba_kda_replay_seed_without_sync():
     """The v1 manager's disagg replay seed stages its slots and seeds the replay caches
@@ -2070,6 +2085,7 @@ def test_python_mamba_kda_replay_seed_without_sync():
     assert (cache.kda_conv_q[:, 0] == 7.0).all()
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_padding_slot_not_held_by_parked_real():
     """Padding must not resolve to a slot owned by a parked real
@@ -2085,6 +2101,7 @@ def test_padding_slot_not_held_by_parked_real():
     assert indices[2] == mgr.mamba_cache_index[CUDA_GRAPH_DUMMY_REQUEST_ID]
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_padding_survives_overlap_scheduler_pressure():
     """Under the overlap scheduler, prior-iter completions linger in
@@ -2102,6 +2119,7 @@ def test_padding_survives_overlap_scheduler_pressure():
     assert indices[1:] == [dummy_slot] * 3
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_all_draft_len_sentinels_share_one_slot():
     """All per-draft-len sentinels must collapse to a single slot, so
@@ -2121,6 +2139,7 @@ def test_all_draft_len_sentinels_share_one_slot():
     assert mgr.mamba_cache_free_blocks == []
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_padding_slot_is_permanent():
     """free_resources drops a sentinel's index entry but the shared
@@ -2141,6 +2160,7 @@ def test_padding_slot_is_permanent():
     assert mgr._padding_slot == shared
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_replay_update_mamba_states_uses_history_window():
     """Replay path accumulates PNAT until layer kernels write a checkpoint."""
@@ -2185,6 +2205,7 @@ def test_replay_update_mamba_states_uses_history_window():
     assert torch.all(mgr.mamba_cache.conv[:, slot_checkpointed] == 13.0)
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_replay_update_mamba_states_skips_dummy_slots():
     mgr = _make_mgr(max_batch_size=2, max_draft_len=5, use_replay_state_update=True)
@@ -2332,6 +2353,7 @@ def test_promote_mamba_state_advances_replay_rows_at_replay_slots():
     assert torch.equal(meta.cpu(), expected_meta)
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("replay", [True, False], ids=["replay", "intermediate"])
 def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch, replay):
     """The replay path promotes the accepted conv states and advances its bookkeeping in one fused launch; the
@@ -2465,6 +2487,7 @@ def test_v2_hybrid_fused_replay_promotion_matches_unfused_path():
         mgr.shutdown()
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_attention_dp_dummy_has_reserved_slot_with_batch_size_one():
     mgr = _make_mgr(max_batch_size=1, max_draft_len=0, enable_attention_dp=True)
@@ -2480,6 +2503,7 @@ def test_attention_dp_dummy_has_reserved_slot_with_batch_size_one():
     assert mgr._attention_dp_dummy_slot not in mgr.mamba_cache_free_blocks
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_update_mamba_states_mtp_path():
     """MTP forward path: update_mamba_states must scatter using the
@@ -2519,6 +2543,7 @@ def test_update_mamba_states_mtp_path():
         assert torch.all(conv[:, slot] == 7.0)
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_update_mamba_states_with_explicit_state_indices():
     mgr = _make_mgr()
@@ -2557,6 +2582,7 @@ def test_update_mamba_states_with_explicit_state_indices():
         assert torch.all(conv[:, slot] == 3.0)
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_non_mtp_pytorch_prepare_and_get_state_indices_flow():
     mgr = _make_mgr(max_batch_size=4, max_draft_len=0)
@@ -2838,6 +2864,7 @@ def test_v2_hybrid_typical_state_count(
     assert mgr._num_ssm_states_per_typical_request(capacity, config) == expected_states
 
 
+@pytest.mark.post_merge
 def test_cpp_mamba_estimator_handles_disabled_snapshots_without_attention():
     manager = object.__new__(KVCacheManager)
     manager._primary_pool_memory_bytes = 4096
@@ -2866,7 +2893,14 @@ def test_cpp_mamba_estimator_handles_disabled_snapshots_without_attention():
     assert blocks[LinearCacheType.RECURRENT_STATES.value] == (5, 0)
 
 
-def test_hybrid_mtp_layout_honors_explicit_base_partition():
+@pytest.mark.parametrize(
+    "manager_cls",
+    [
+        MambaHybridCacheManagerV2,
+        pytest.param(CppMambaHybridCacheManager, marks=pytest.mark.post_merge),
+    ],
+)
+def test_hybrid_mtp_layout_honors_explicit_base_partition(manager_cls):
     model_config = _hybrid_cache_sizing_model_config(
         [
             "linear_attention",
@@ -2903,18 +2937,14 @@ def test_hybrid_mtp_layout_honors_explicit_base_partition():
         assert local_mamba_layers == 1
         assert local_attention_layers == rank + 1
 
-        for manager_cls in (
-            CppMambaHybridCacheManager,
-            MambaHybridCacheManagerV2,
-        ):
-            cache_cost = manager_cls.get_cache_size_per_token(
-                model_config,
-                mapping,
-                max_batch_size=1,
-                kv_cache_config=KvCacheConfig(enable_block_reuse=False),
-                spec_config=spec_config,
-            )
-            assert cache_cost == (64 * (rank + 1), 2400)
+        cache_cost = manager_cls.get_cache_size_per_token(
+            model_config,
+            mapping,
+            max_batch_size=1,
+            kv_cache_config=KvCacheConfig(enable_block_reuse=False),
+            spec_config=spec_config,
+        )
+        assert cache_cost == (64 * (rank + 1), 2400)
 
 
 def test_hybrid_separate_mtp_draft_estimator_has_no_mamba_state():
@@ -4045,6 +4075,7 @@ def test_v2_hybrid_pure_mamba_rank_does_not_reserve_attention_page():
     assert mgr._minimum_live_gpu_quota() == 3 * (64 + 32)
 
 
+@pytest.mark.post_merge
 def test_cpp_hybrid_prepare_expect_snapshot_points():
     mgr = object.__new__(CppMambaHybridCacheManager)
     mgr.enable_block_reuse = True
@@ -4099,6 +4130,7 @@ def test_context_only_capability_preserves_owner_flags(
         assert is_context_only_kv_cache(mgr) is any(flags[flag] for flag in owned_flags)
 
 
+@pytest.mark.post_merge
 @pytest.mark.cpu_only
 def test_mixed_hybrid_seeds_kda_replay_caches_after_state_transfer() -> None:
     """Neither the V1 KV base nor the resource-manager default shadows the recurrent step."""
@@ -4145,6 +4177,7 @@ def test_v2_hybrid_layout_has_state_layers(
         mgr.shutdown()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     ("allocated_offsets", "context_current_position", "expected_offset"),
     [
@@ -4255,7 +4288,7 @@ def test_v2_hybrid_add_dummy_requests_forwards_encoder_output_lens(mocker):
     "manager_cls,base_cls",
     [
         (MambaHybridCacheManagerV2, KVCacheManagerV2),
-        (CppMambaHybridCacheManager, KVCacheManager),
+        pytest.param(CppMambaHybridCacheManager, KVCacheManager, marks=pytest.mark.post_merge),
     ],
     ids=["v2", "cpp"],
 )
@@ -4280,8 +4313,8 @@ def test_add_dummy_requests_forwards_capture_sampling_params(mocker, manager_cls
     "manager_cls",
     [
         MambaHybridCacheManagerV2,
-        CppMambaHybridCacheManager,
-        MixedMambaHybridCacheManager,
+        pytest.param(CppMambaHybridCacheManager, marks=pytest.mark.post_merge),
+        pytest.param(MixedMambaHybridCacheManager, marks=pytest.mark.post_merge),
     ],
     ids=["v2", "cpp", "mixed"],
 )
@@ -4296,6 +4329,7 @@ def test_hybrid_prepare_expect_snapshot_points_clears_when_reuse_disabled(manage
     assert request.expect_snapshot_points == []
 
 
+@pytest.mark.post_merge
 def test_cpp_hybrid_prepare_expect_snapshot_points_clears_for_disabled_interval():
     mgr = object.__new__(CppMambaHybridCacheManager)
     mgr.enable_block_reuse = True
@@ -6957,6 +6991,7 @@ def test_v2_gdn_ring_replay_resets_context_slots():
         assert ring[:, :2].all()  # other slots untouched
 
 
+@pytest.mark.post_merge
 def test_mamba_cache_manager_delegates_kda_replay_capability() -> None:
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
@@ -6993,6 +7028,7 @@ def test_v2_kda_replay_policy_records_acceptance_and_skips_dummy_rows():
     assert policy.prev_num_accepted_tokens.tolist() == [7, 2, 9]
 
 
+@pytest.mark.post_merge
 def test_legacy_mamba_cache_manager_delegates_kda_replay_capability() -> None:
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
@@ -7000,6 +7036,12 @@ def test_legacy_mamba_cache_manager_delegates_kda_replay_capability() -> None:
     mgr._impl = SimpleNamespace(kda_verify_mode=KDAVerifyMode.FUSED_REPLAY)
 
     assert mgr.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+
+    t = torch.zeros(1)
+    assert (
+        PythonMambaCacheManager.State(conv=t, temporal=t).kda_verify_mode
+        is KDAVerifyMode.INTERMEDIATE
+    )
 
 
 def test_v2_kda_replay_policy_resets_context_slots():
@@ -8586,10 +8628,6 @@ def test_kda_replay_path_stays_on_with_the_drafts_records():
     assert with_caches.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
     assert with_records.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
     assert KDAReplayLayerCache(conv=t, temporal=t).kda_verify_mode is KDAVerifyMode.INTERMEDIATE
-    assert (
-        PythonMambaCacheManager.State(conv=t, temporal=t).kda_verify_mode
-        is KDAVerifyMode.INTERMEDIATE
-    )
 
 
 def test_v2_kda_replay_seeds_bf16_conv_state_from_disagg_transfer():
@@ -8700,7 +8738,10 @@ def test_v2_hybrid_static_dynamic_tree_capacity():
 @skip_no_cuda
 @pytest.mark.parametrize(
     "builder",
-    [_build_hybrid_with_mamba_layer, _build_v2_hybrid_with_mamba_layer],
+    [
+        pytest.param(_build_hybrid_with_mamba_layer, marks=pytest.mark.post_merge),
+        _build_v2_hybrid_with_mamba_layer,
+    ],
     ids=["cpp", "v2"],
 )
 def test_hybrid_replay_buffers_size_by_tokens_per_gen_step(builder):
@@ -8976,6 +9017,7 @@ def test_v2_hybrid_dynamic_tree_promotes_accepted_leaf_state(monkeypatch):
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 @pytest.mark.parametrize(
     "mamba_ssm_cache_dtype",
@@ -9012,6 +9054,7 @@ def test_cpp_hybrid_passes_per_window_pool_dtypes_for_nvfp4_kv_cache(
     assert torch.equal(mgr.kv_cache_pool_pointers[1, :, 1], compact_scale_pointers[0])
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_merges_compact_scale_rows_with_unmanaged_layers():
     mgr = _build_hybrid_with_mamba_layer(
@@ -9035,6 +9078,7 @@ def test_cpp_hybrid_merges_compact_scale_rows_with_unmanaged_layers():
     assert torch.equal(mgr.kv_cache_pool_pointers[1, :, 1], compact_scale_pointers[0])
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_recurrent_pool_reserves_cuda_graph_padding_slot():
     """Without spec decoding, the recurrent-state snapshot pool must
@@ -9051,6 +9095,7 @@ def test_cpp_hybrid_recurrent_pool_reserves_cuda_graph_padding_slot():
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_recurrent_pool_reserves_draft_len_sentinel_slots():
     """With spec decoding, CUDAGraphRunner._get_padded_batch issues a
@@ -9124,6 +9169,7 @@ _skip_under_ray = pytest.mark.skipif(
 )
 
 
+@pytest.mark.post_merge
 @_skip_under_ray
 @skip_no_cuda
 @pytest.mark.parametrize("pp_size", [2, 4])
@@ -9149,6 +9195,7 @@ def test_cpp_hybrid_recurrent_pool_scales_with_pp_size(pp_size):
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_recurrent_pool_floor_with_block_reuse():
     """With block reuse enabled, the block-reuse branch must not drop the
@@ -9173,6 +9220,7 @@ def test_cpp_hybrid_recurrent_pool_floor_with_block_reuse():
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_dry_run_recurrent_pool_additive_with_block_reuse():
     """Dry-run path (is_estimating_kv_cache=True) under block reuse must
@@ -9268,6 +9316,7 @@ def _build_zero_mamba_hybrid(
     return mgr
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_zero_local_mamba_layers():
     """End-to-end: real parent KVCacheManager + real early-exit. Verifies

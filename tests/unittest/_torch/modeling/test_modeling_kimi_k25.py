@@ -222,6 +222,7 @@ def _build_hf_config():
     return config
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_kimi_k25_forward_with_attached_embeddings():

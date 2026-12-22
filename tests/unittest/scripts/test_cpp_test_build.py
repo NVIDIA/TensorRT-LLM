@@ -17,6 +17,7 @@
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import types
@@ -51,10 +52,17 @@ def test_build_targets_match_collected_tests_for_one_architecture():
         _item("test_unit_tests", test_group="batch_manager"),
         _item("test_unit_tests", test_group="executor_bounce"),
         _item("test_unit_tests", "80", test_group="runtime"),
+        _item("test_unit_tests", "80", test_group="kvcm_v1"),
+        _item("test_kvcm_v1_fabric", "103"),
+        _item("test_cache_transceiver", "103", nprocs=8),
         _item("test_cache_transceiver", nprocs=2),
         _item("test_cache_transceiver", nprocs=8),
         _item("test_prefill_reducescatter", "103", case_name="DisabledByDefault"),
         SimpleNamespace(fixturenames=[]),
+    ]
+    assert _load("build_targets").selected_build_targets(items, "80") == [
+        "cpp-tests-batch_manager",
+        "cpp-tests-runtime",
     ]
     assert _load("build_targets").selected_build_targets(items, "90") == [
         "cacheTransceiverTest",
@@ -62,8 +70,31 @@ def test_build_targets_match_collected_tests_for_one_architecture():
         "cpp-tests-executor-bounce",
     ]
     assert _load("build_targets").selected_build_targets(items, "103") == [
+        "cacheTransceiverTest",
+        "kvCacheManagerFabricMemoryTest",
         "reduceScatterPrefillTest",
     ]
+
+
+def test_batch_manager_ctest_filters_partition_v1_and_fabric_cases() -> None:
+    targets = _load("build_targets")
+    pre = targets.ctest_filter("batch_manager")
+    post = targets.ctest_filter("kvcm_v1")
+    assert targets.ctest_filter("executor") == []
+    assert pre[:2] == ["-E", post[post.index("-R") + 1]]
+    v1 = pre[1]
+    fabric = post[post.index("-E") + 1]
+    assert re.search(v1, "KVCacheManagerTest.BlockManagerTest")
+    assert re.search(v1, "SideVariants/BufferIndexHolderLifecycleTest.DoubleReleaseIsSafe/send")
+    assert re.search(v1, "CapacitySchedulerTest.SimpleShouldFit")
+    assert not re.search(v1, "CapacitySchedulerTest.RequestsSortedByPriorities")
+    v2_case = "KvCacheManagerV2ConfigTest.ExistingBufferConfigurationDefaultsToDense"
+    assert not re.search(v1, v2_case)
+    fallback = "KVCacheManagerFabricMemoryTest.AllocatePoolsFallbackWhenFabricUnsupported"
+    assert re.search(v1, fallback) and not re.search(fabric, fallback)
+    assert len(targets.KVCM_V1_FABRIC_CASES) == 2
+    for name in targets.KVCM_V1_FABRIC_CASES:
+        assert re.search(v1, name) and re.search(fabric, name)
 
 
 @pytest.fixture

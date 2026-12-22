@@ -172,6 +172,7 @@ def _create_v1_manager(
     max_gpu_blocks = gpu_bytes // BYTES_PER_BLOCK
     return KVCacheManagerV1(
         KvCacheConfig(
+            use_kv_cache_manager_v2=False,
             enable_block_reuse=enable_block_reuse,
             enable_partial_reuse=True,
             max_tokens=max_gpu_blocks * TOKENS_PER_BLOCK,
@@ -669,51 +670,58 @@ def test_v2_propagates_partial_reuse_config(
     assert reuse_request.prepopulated_prompt == (expected_reused_tokens, TOKENS_PER_BLOCK)
 
 
-def test_v2_generation_alloc_updates_request_metrics_unlike_v1(resource_guard) -> None:
-    v1_request = _create_llm_request(101, list(range(8)))
-    v2_request = _create_llm_request(201, list(range(8)))
-    v1_manager = resource_guard(_create_v1_manager(gpu_bytes=8 << 20), v1_request)
-    v2_manager = resource_guard(_create_manager(gpu_bytes=8 << 20), v2_request)
+@pytest.mark.post_merge
+def test_v1_generation_alloc_leaves_request_metrics_unchanged(resource_guard) -> None:
+    request = _create_llm_request(101, list(range(8)))
+    manager = resource_guard(_create_v1_manager(gpu_bytes=8 << 20), request)
 
-    v1_context_stats = _run_v1_context(v1_manager, v1_request)
-    v2_context_stats = _run_v2_context(v2_manager, v2_request)
-    _assert_iteration_delta(v1_context_stats, alloc_total=2, alloc_new=2, missed=2)
-    _assert_iteration_delta(v2_context_stats, alloc_total=2, alloc_new=2, missed=2)
-    _assert_request_stats(v1_request, alloc_total=2, alloc_new=2, missed=2)
-    _assert_request_stats(v2_request, alloc_total=2, alloc_new=2, missed=2)
+    context_stats = _run_v1_context(manager, request)
+    _assert_iteration_delta(context_stats, alloc_total=2, alloc_new=2, missed=2)
+    _assert_request_stats(request, alloc_total=2, alloc_new=2, missed=2)
 
-    v1_generation_stats = _run_v1_generation(v1_manager, v1_request)
-    v2_generation_stats = _run_v2_generation(v2_manager, v2_request)
-    _assert_iteration_delta(v1_generation_stats, alloc_total=1, alloc_new=1, gen_alloc=1)
-    _assert_iteration_delta(v2_generation_stats, alloc_total=1, alloc_new=1, gen_alloc=1)
-    # V2 records generation allocation in request-level alloc_total/new.
-    # Legacy V1 only reports it through iteration/global generation counters.
-    _assert_request_stats(v2_request, alloc_total=3, alloc_new=3, missed=2)
-    _assert_request_stats(v1_request, alloc_total=2, alloc_new=2, missed=2)
+    generation_stats = _run_v1_generation(manager, request)
+    _assert_iteration_delta(generation_stats, alloc_total=1, alloc_new=1, gen_alloc=1)
+    _assert_request_stats(request, alloc_total=2, alloc_new=2, missed=2)
 
 
-def test_v2_partial_prompt_reuse_classification_matches_v1(resource_guard) -> None:
-    v1_warmup_request = _create_llm_request(101, list(range(12)))
-    v2_warmup_request = _create_llm_request(201, list(range(12)))
-    v1_reuse_request = _create_llm_request(102, list(range(10)))
-    v2_reuse_request = _create_llm_request(202, list(range(10)))
-    v1_manager = resource_guard(
-        _create_v1_manager(gpu_bytes=8 << 20), v1_warmup_request, v1_reuse_request
-    )
-    v2_manager = resource_guard(
-        _create_manager(gpu_bytes=8 << 20), v2_warmup_request, v2_reuse_request
-    )
+def test_v2_generation_alloc_updates_request_metrics(resource_guard) -> None:
+    request = _create_llm_request(201, list(range(8)))
+    manager = resource_guard(_create_manager(gpu_bytes=8 << 20), request)
 
-    _run_v1_context(v1_manager, v1_warmup_request)
-    _run_v2_context(v2_manager, v2_warmup_request)
-    v1_manager.free_resources(v1_warmup_request)
-    v2_manager.free_resources(v2_warmup_request)
+    context_stats = _run_v2_context(manager, request)
+    _assert_iteration_delta(context_stats, alloc_total=2, alloc_new=2, missed=2)
+    _assert_request_stats(request, alloc_total=2, alloc_new=2, missed=2)
 
-    v1_reuse_stats = _run_v1_context(v1_manager, v1_reuse_request)
-    v2_reuse_stats = _run_v2_context(v2_manager, v2_reuse_request)
-    _assert_iteration_delta(v1_reuse_stats, reused=3, full_reused=2, partial_reused=1)
+    generation_stats = _run_v2_generation(manager, request)
+    _assert_iteration_delta(generation_stats, alloc_total=1, alloc_new=1, gen_alloc=1)
+    _assert_request_stats(request, alloc_total=3, alloc_new=3, missed=2)
+
+
+@pytest.mark.post_merge
+def test_v1_partial_prompt_reuse_without_copy(resource_guard) -> None:
+    warmup_request = _create_llm_request(101, list(range(12)))
+    reuse_request = _create_llm_request(102, list(range(10)))
+    manager = resource_guard(_create_v1_manager(gpu_bytes=8 << 20), warmup_request, reuse_request)
+
+    _run_v1_context(manager, warmup_request)
+    manager.free_resources(warmup_request)
+
+    reuse_stats = _run_v1_context(manager, reuse_request)
+    _assert_iteration_delta(reuse_stats, reused=3, full_reused=2, partial_reused=1)
+    _assert_request_stats(reuse_request, reused=3)
+
+
+def test_v2_partial_prompt_reuse_classification(resource_guard) -> None:
+    warmup_request = _create_llm_request(201, list(range(12)))
+    reuse_request = _create_llm_request(202, list(range(10)))
+    manager = resource_guard(_create_manager(gpu_bytes=8 << 20), warmup_request, reuse_request)
+
+    _run_v2_context(manager, warmup_request)
+    manager.free_resources(warmup_request)
+
+    reuse_stats = _run_v2_context(manager, reuse_request)
     _assert_iteration_delta(
-        v2_reuse_stats,
+        reuse_stats,
         alloc_total=1,
         alloc_new=1,
         reused=3,
@@ -722,9 +730,8 @@ def test_v2_partial_prompt_reuse_classification_matches_v1(resource_guard) -> No
         intra_copy=1,
         intra_copy_bytes=BYTES_PER_BLOCK,
     )
-    _assert_request_stats(v1_reuse_request, reused=3)
     # V2 copies the partially reused block into a private slot before writing to it.
-    _assert_request_stats(v2_reuse_request, alloc_total=1, alloc_new=1, reused=3)
+    _assert_request_stats(reuse_request, alloc_total=1, alloc_new=1, reused=3)
 
 
 def test_block_reuse_disabled_records_generation_alloc(resource_guard) -> None:

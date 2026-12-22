@@ -213,7 +213,7 @@ def test_fused_gemm_allreduce(build_google_tests, nprocs, build_dir):
         run_gemm_allreduce_tests(build_dir, nprocs, timeout=300)
 
 
-@pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
+@pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90", "103"],
                          indirect=True)
 @pytest.mark.parametrize(
     "kvcache_type", [KVCacheType.NIXL, KVCacheType.UCX, KVCacheType.MOONCAKE],

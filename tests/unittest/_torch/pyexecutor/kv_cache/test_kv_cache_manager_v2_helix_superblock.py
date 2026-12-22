@@ -478,7 +478,7 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
     "cp_type, backend, use_v2, estimates, skip_est",
     [
         ("HELIX", "TRTLLM", True, False, True),
-        ("HELIX", "TRTLLM", False, False, False),
+        pytest.param("HELIX", "TRTLLM", False, False, False, marks=pytest.mark.post_merge),
         ("RING", "TRTLLM", True, False, False),
         ("ULYSSES", "TRTLLM", True, True, False),
         ("ULYSSES", "VANILLA", True, False, True),
