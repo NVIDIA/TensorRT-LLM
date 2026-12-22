@@ -221,7 +221,7 @@ class Region:
     fixed_slot_count: Optional[int] = None
 
     def __post_init__(self) -> None:
-        model_layers = [layer.model_layer for layer in self.layers]
+        model_layers = self.layer_ids
         if len(set(model_layers)) != len(model_layers):
             raise ValueError(f"Region {self.name!r} covers a model layer twice: {model_layers}")
         if self.fixed_slot_count is not None and self.fixed_slot_count <= 0:
@@ -234,6 +234,11 @@ class Region:
             and self.life_cycle.allocation == AllocationUnit.TOKEN_BLOCK
         ):
             raise ValueError(f"Token-block region {self.name!r} cannot have a fixed_slot_count")
+
+    @property
+    def layer_ids(self) -> tuple[int, ...]:
+        """Rank-local layers in the order the backend declared them."""
+        return tuple(layer.model_layer for layer in self.layers)
 
     def declare_regions(self) -> tuple[Region, ...]:
         """A resolved region can serve as its own provider."""
@@ -331,18 +336,23 @@ class RegionLayout:
         name = self.owners.get((int(layer_id), role))
         return None if name is None else self.region(name)
 
-    def layer_ids(self, region: str) -> Tuple[LayerId, ...]:
-        """Storage layer ids holding buffers of ``region``, in ascending order."""
-        layer_ids = {layer_id for (layer_id, _), name in self.owners.items() if name == region}
+    def layer_ids(self, region: str | None = None) -> Tuple[LayerId, ...]:
+        """Return the sorted local layer IDs that one or all regions declare, even before allocation."""
+        layer_ids = {
+            layer_id
+            for declaration in self.regions
+            if region is None or declaration.name == region
+            for layer_id in declaration.layer_ids
+        }
         return tuple(LayerId(layer_id) for layer_id in sorted(layer_ids))
 
     def roles(self, region: str, layer_id: int) -> Tuple[DataRole, ...]:
-        """Buffer roles ``region`` stores on ``layer_id``, in declaration order."""
-        return tuple(
-            role
-            for (owner_layer, role), name in self.owners.items()
-            if owner_layer == int(layer_id) and name == region
-        )
+        """Return the roles that the region declares on this local layer, in declaration order."""
+        if region in self:
+            for layer in self.region(region).layers:
+                if layer.model_layer == layer_id:
+                    return tuple(plane.role for plane in layer.planes)
+        return ()
 
     def group_ids(self, region: str, cache: "KVCacheManager") -> Tuple[int, ...]:
         """The V2 layer group of ``region`` in ``cache``; empty for an undeclared region."""
