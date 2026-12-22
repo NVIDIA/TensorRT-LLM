@@ -621,6 +621,7 @@ def test_generation_capture_agrees_on_sequence_family(
 def test_generation_capture_agrees_on_backend_readiness(
     monkeypatch: pytest.MonkeyPatch, ready: tuple[bool, bool], warmup_only: bool
 ) -> None:
+    monkeypatch.delenv("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", raising=False)
     captured_ranks = []
     outcomes = []
     submitted_votes = []
