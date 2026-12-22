@@ -3106,6 +3106,22 @@ class AttentionDpConfig(StrictBaseModel):
             "prompt minus the conversation's previous prompt (all of it for a "
             "first turn). Existing conversation->rank pins are unaffected. Only "
             "used when kv_cache_routing_conversation_affinity is True.")
+    kv_cache_routing_cached_token_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        status="prototype",
+        description="Fraction of each estimated cached prompt prefix to add "
+        "to pending prefill work for 'least_prefill' placement in the generic "
+        "conversation router. Zero disables weighting. Conversation pins and "
+        "the scheduler's uncached token estimates stay unchanged.")
+    kv_cache_routing_cached_token_threshold: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description="Apply kv_cache_routing_cached_token_weight only to "
+        "prompts whose total token count exceeds this threshold. Zero "
+        "includes all nonempty prompts.")
     kv_cache_routing_home_wait_rounds: Optional[PositiveInt] = Field(
         default=None,
         description=
@@ -6585,6 +6601,22 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "TTFT under load at the cost of fairness). Only the KV cache "
             "manager V2 scheduler supports 'shortest_uncached_first'."),
         status="prototype")
+
+    context_demote_uncached_tokens: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="With chunked V2 scheduling on an aggregated worker, "
+        "defer requests whose estimated uncached prefill exceeds this many "
+        "tokens. Requests without an estimate keep their priority. Zero "
+        "disables demotion. None uses TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS "
+        "(default 0).")
+
+    context_demote_max_iters: Optional[NonNegativeInt] = Field(
+        default=None,
+        status="prototype",
+        description="Maximum scheduling iterations to defer a long prefill "
+        "before restoring its arrival order. Zero allows unlimited deferral. "
+        "None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0).")
 
     context_starvation_iterations: Optional[PositiveInt] = Field(
         default=None,

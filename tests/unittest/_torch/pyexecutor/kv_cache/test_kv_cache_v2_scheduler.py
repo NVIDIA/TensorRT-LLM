@@ -54,6 +54,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextChunkingPolicy,
     ContextSchedulingPolicy,
     KvCacheConnectorAdmissionConfig,
+    SchedulerConfig,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 
@@ -547,7 +548,6 @@ def make_kv_cache_manager(
     mgr.kv_connector_manager = None
     mgr.dkv = None
     mgr.tokens_per_block = tokens_per_block
-    mgr.max_seq_len = 8192
     # A real policy, not an auto-created Mock attribute: the prefix-aware skip
     # is gated on ALL_REUSABLE (see _skip_pays_off_under_reuse_policy).
     mgr.block_reuse_policy = block_reuse_policy
@@ -671,7 +671,7 @@ def make_scheduler(
     cross_kv_cache_manager: Mock | None = None,
     enable_prefix_aware_scheduling: bool = True,
     enable_recompute_pause: bool = True,
-    context_scheduling_policy: ContextSchedulingPolicy | None = None,
+    context_scheduling_policy: ContextSchedulingPolicy = ContextSchedulingPolicy.FCFS,
     context_starvation_iterations: int | None = None,
     recover_lost_kv_per_rank: bool = True,
     scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
@@ -7209,24 +7209,35 @@ class TestLongContextDemotion:
         req.py_uncached_prefill_tokens = estimate
         return req
 
-    def test_sm103_default_demotes_above_threshold_for_at_most_24_passes(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        for name in self.OFF:
-            monkeypatch.delenv(name, raising=False)
-        mgr = make_kv_cache_manager()
-        mgr.max_seq_len = 32_768
-        with patch(
-            "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.get_sm_version", return_value=103
-        ):
-            scheduler = make_scheduler(mgr, ctx_chunk_config=(None, 64))
+    def test_configured_demotion_overrides_environment(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "1024")
+        monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "7")
+
+        def build(config):
+            return make_scheduler(
+                make_kv_cache_manager(),
+                ctx_chunk_config=(None, 64),
+                context_demote_uncached_tokens=config.context_demote_uncached_tokens,
+                context_demote_max_iters=config.context_demote_max_iters,
+            )
+
+        fallback = build(SchedulerConfig())
+        assert fallback.ctx_demote_uncached_tokens == 1024
+        assert fallback._ctx_demote_max_iters == 7
+        disabled = build(
+            SchedulerConfig(context_demote_uncached_tokens=0, context_demote_max_iters=0)
+        )
+        assert disabled.ctx_demote_uncached_tokens == disabled._ctx_demote_max_iters == 0
+        scheduler = build(
+            SchedulerConfig(context_demote_uncached_tokens=24_576, context_demote_max_iters=24)
+        )
         long = self._req(0, 24_577, estimate=24_577)
         boundary = self._req(1, 24_576, estimate=24_576)
         for _ in range(24):
             assert ids(scheduler.schedule_request([long, boundary], set()).context_requests) == [1]
         assert ids(scheduler.schedule_request([long, boundary], set()).context_requests) == [0]
 
-    def test_sm103_disaggregated_prefills_finish_with_limited_pages(
+    def test_disaggregated_prefills_finish_with_limited_pages_by_default(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         for name in self.OFF:
@@ -7242,16 +7253,13 @@ class TestLongContextDemotion:
             return True
 
         mgr.resize_context.side_effect = resize
-        with patch(
-            "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.get_sm_version", return_value=103
-        ):
-            scheduler = make_scheduler(
-                mgr,
-                max_num_tokens=512,
-                ctx_chunk_config=(None, 64),
-                enable_recompute_pause=False,
-                context_demotion_probe=True,
-            )
+        scheduler = make_scheduler(
+            mgr,
+            max_num_tokens=512,
+            ctx_chunk_config=(None, 64),
+            enable_recompute_pause=False,
+            context_demotion_probe=True,
+        )
         assert scheduler.ctx_demote_uncached_tokens == 0
         # Neither prefill can finish if the newer one overtakes the older one
         # until it ages out. Each alone fits in the pool.
@@ -7272,44 +7280,6 @@ class TestLongContextDemotion:
                 held.pop(req.py_request_id, None)
                 mgr.kv_cache_map.pop(req.py_request_id, None)
         assert not active
-
-    def test_sm103_default_respects_existing_policies(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        for name in self.OFF:
-            monkeypatch.delenv(name, raising=False)
-        mgr = make_kv_cache_manager()
-        chunk = (None, 64)
-        with patch(
-            "tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2.get_sm_version", return_value=103
-        ) as sm:
-            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
-            mgr.max_seq_len = 24_576
-            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
-            mgr.max_seq_len = 32_768
-            assert make_scheduler(mgr).ctx_demote_uncached_tokens == 0
-            fcfs = make_scheduler(
-                mgr, ctx_chunk_config=chunk, context_scheduling_policy=ContextSchedulingPolicy.FCFS
-            )
-            assert fcfs.ctx_demote_uncached_tokens == 0
-            explicit = make_scheduler(
-                mgr, ctx_chunk_config=chunk, context_demote_uncached_tokens=512
-            )
-            assert explicit.ctx_demote_uncached_tokens == 512
-            assert explicit._ctx_demote_max_iters == 0
-            srpt = make_scheduler(
-                mgr,
-                ctx_chunk_config=chunk,
-                context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
-            )
-            assert srpt.ctx_demote_uncached_tokens == 0
-            monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_MAX_ITERS", "7")
-            assert make_scheduler(mgr, ctx_chunk_config=chunk)._ctx_demote_max_iters == 7
-            monkeypatch.setenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS", "0")
-            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
-            monkeypatch.delenv("TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS")
-            sm.return_value = 100
-            assert make_scheduler(mgr, ctx_chunk_config=chunk).ctx_demote_uncached_tokens == 0
 
     def test_disabled_without_env(self):
         long_req, short = self._req(0, 10_000, estimate=10_000), self._req(1, 256, estimate=256)

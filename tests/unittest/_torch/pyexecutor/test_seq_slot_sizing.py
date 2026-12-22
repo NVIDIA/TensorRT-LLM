@@ -1257,6 +1257,8 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         capacity_scheduler_policy=util_module.CapacitySchedulerPolicy.MAX_UTILIZATION,
         waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
         context_chunk_cap=cap,
+        context_demote_uncached_tokens=24_576,
+        context_demote_max_iters=24,
     )
     mapping = Mapping(world_size=1, tp_size=1, pp_size=1, enable_attention_dp=enable_adp)
     llm_args = SimpleNamespace(
@@ -1278,6 +1280,8 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
         cache_transceiver_config=CacheTransceiverConfig(backend="NIXL") if is_disagg else None,
     )
     assert captured["context_chunk_cap"] == cap
+    assert captured["context_demote_uncached_tokens"] == (0 if is_disagg else 24_576)
+    assert captured["context_demote_max_iters"] == 24
     assert captured["context_demotion_probe"] is expected_probe
     assert captured["native_generation_admission"] is native_admission
 

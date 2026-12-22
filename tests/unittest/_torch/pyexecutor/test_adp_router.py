@@ -1978,12 +1978,26 @@ class TestConversationAwareADPRouter:
         class CustomRouter(ConversationAwareADPRouter):
             pass
 
-        with patch(
-            "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.get_sm_version", return_value=103
-        ):
-            router = CustomRouter(dist=_mock_dist(), new_conv_placement="least_prefill")
+        router = CustomRouter(dist=_mock_dist(), new_conv_placement="least_prefill")
         active = [Mock(is_context_init_state=False, prompt_len=32_768)]
         assert router.create_rank_state(active, []).num_active_tokens == 0
+
+    @pytest.mark.parametrize("placement", _CONV_PLACEMENTS)
+    def test_cached_weight_only_affects_opted_in_least_prefill(self, placement):
+        cfg = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_new_conv_placement=placement,
+        )
+        assert cfg.kv_cache_routing_cached_token_weight == 0
+        assert cfg.kv_cache_routing_cached_token_threshold == 0
+        active = [Mock(is_context_init_state=False, prompt_len=32_768, py_orig_prompt_len=32_768)]
+        for weight in (0.0, 0.01):
+            cfg.kv_cache_routing_cached_token_weight = weight
+            router = ADPRouter.create(
+                dist=_mock_dist(), has_seq_slot_headroom=True, attention_dp_config=cfg
+            )
+            expected = int(32_768 * weight) if placement == "least_prefill" else 32_768
+            assert router.create_rank_state(active, []).num_active_tokens == expected
 
     def test_first_turn_round_robin(self):
         """First request of each conversation spreads one-per-rank (RR)."""
@@ -2022,35 +2036,32 @@ class TestConversationAwareADPRouter:
 
     @pytest.mark.parametrize("stripped", [False, True])
     @pytest.mark.parametrize(
-        "sms, length, cached_load",
+        "weight, threshold, length, cached_load",
         [
-            ([103, 103], 32_768, 327),
-            ([100, 100], 32_768, 0),
-            ([103, 100], 32_768, 0),
-            ([103, 103], 24_576, 0),
-            ([103, 103], 24_577, 245),
+            (0.0, 0, 32_768, 0),
+            (0.01, 24_576, 32_768, 327),
+            (0.01, 24_576, 24_576, 0),
+            (0.01, 24_576, 24_577, 245),
+            (0.02, 4096, 8192, 163),
+            (0.02, 0, 8192, 163),
         ],
     )
     def test_least_prefill_counts_long_cached_prompts(
-        self, sms: list[int], length: int, cached_load: int, stripped: bool
+        self, weight: float, threshold: int, length: int, cached_load: int, stripped: bool
     ) -> None:
         dist = _mock_dist(tp_size=2)
-        dist.tp_allgather.return_value = sms
         cfg = AttentionDpConfig(
             kv_cache_routing_conversation_affinity=True,
             kv_cache_routing_new_conv_placement="least_prefill",
+            kv_cache_routing_cached_token_weight=weight,
+            kv_cache_routing_cached_token_threshold=threshold,
         )
-        with patch(
-            "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.get_sm_version",
-            return_value=sms[0],
-        ):
-            router = ADPRouter.create(
-                dist=dist,
-                has_seq_slot_headroom=True,
-                kv_cache_manager=None,
-                attention_dp_config=cfg,
-            )
-        dist.tp_allgather.assert_called_once_with(sms[0])
+        router = ADPRouter.create(
+            dist=dist,
+            has_seq_slot_headroom=True,
+            attention_dp_config=AttentionDpConfig.model_validate(cfg.model_dump()),
+        )
+        dist.tp_allgather.assert_not_called()
         active = [
             Mock(is_context_init_state=False, prompt_len=length),
             Mock(
