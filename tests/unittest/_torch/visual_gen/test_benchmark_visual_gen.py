@@ -1219,6 +1219,69 @@ def test_validate_video_artifact_accepts_valid_variants(
     )
 
 
+def test_validate_video_artifact_retries_per_stream_when_shared_window_misses_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mp4 = tmp_path / "low_fps_or_delayed_audio.mp4"
+    mp4.write_bytes(_VALID_X264_BYTES)
+
+    def _install_router(initial_payload: str, fallback_payloads: dict[str, str]) -> list[list[str]]:
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(cmd))
+            if "-select_streams" in cmd:
+                spec = cmd[cmd.index("-select_streams") + 1]
+                stdout = fallback_payloads[spec]
+            else:
+                stdout = initial_payload
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        monkeypatch.setattr(bvg.shutil, "which", lambda _name: "/usr/bin/ffprobe")
+        monkeypatch.setattr(bvg.subprocess, "run", fake_run)
+        return seen_cmds
+
+    audio_cmds = _install_router(
+        _fake_ffprobe_payload(nb_read_frames="17", include_audio=True, audio_frames=None),
+        {"a:0": json.dumps({"streams": [{"codec_type": "audio", "nb_read_frames": "46"}]})},
+    )
+    _validate_video_artifact(
+        mp4,
+        label="warmup_requests[0]",
+        output_format="mp4",
+        encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
+    )
+    assert len(audio_cmds) == 2
+    assert audio_cmds[1][audio_cmds[1].index("-select_streams") + 1] == "a:0"
+    assert audio_cmds[1][audio_cmds[1].index("-read_intervals") + 1] == "%+2"
+    assert "-count_frames" in audio_cmds[1]
+
+    _install_router(
+        _fake_ffprobe_payload(nb_read_frames="17", include_audio=True, audio_frames=None),
+        {"a:0": json.dumps({"streams": [{"codec_type": "audio", "nb_read_frames": "0"}]})},
+    )
+    with pytest.raises(ValueError, match=r"audio stream has no decodable frames.*aac"):
+        _validate_video_artifact(
+            mp4,
+            label="warmup_requests[0]",
+            output_format="mp4",
+            encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
+        )
+
+    video_cmds = _install_router(
+        _fake_ffprobe_payload(nb_read_frames=None, include_audio=True, audio_frames="48"),
+        {"v:0": json.dumps({"streams": [{"codec_type": "video", "nb_read_frames": "12"}]})},
+    )
+    _validate_video_artifact(
+        mp4,
+        label="warmup_requests[0]",
+        output_format="mp4",
+        encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
+    )
+    assert len(video_cmds) == 2
+    assert video_cmds[1][video_cmds[1].index("-select_streams") + 1] == "v:0"
+
+
 @pytest.mark.parametrize(
     "raw_bytes, probe_kwargs, returncode, match",
     [

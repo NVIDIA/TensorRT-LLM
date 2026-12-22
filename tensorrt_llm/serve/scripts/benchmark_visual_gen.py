@@ -1346,41 +1346,62 @@ def _validate_video_artifact(
     if resolved_ffprobe is None:
         raise ValueError(f"Video validation failed for {target}: ffprobe is not on PATH.{hint}")
 
-    try:
-        proc = subprocess.run(
+    def _run_ffprobe(extra_args: list[str]) -> dict[str, Any]:
+        try:
+            proc = subprocess.run(
+                [
+                    resolved_ffprobe,
+                    "-v",
+                    "error",
+                    *extra_args,
+                    "-of",
+                    "json",
+                    str(path.absolute()),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_WARMUP_FFPROBE_TIMEOUT_S,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(
+                f"Video validation failed for {target}: ffprobe timed out after "
+                f"{_WARMUP_FFPROBE_TIMEOUT_S}s.{hint}"
+            ) from exc
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit status {proc.returncode}"
+            raise ValueError(
+                f"Video validation failed for {target}: ffprobe failed ({detail}).{hint}"
+            )
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Video validation failed for {target}: invalid ffprobe JSON output.{hint}"
+            ) from exc
+
+    def _probe_stream_frames(stream_spec: str, codec_type: str) -> int:
+        stream_probe = _run_ffprobe(
             [
-                resolved_ffprobe,
-                "-v",
-                "error",
+                "-select_streams",
+                stream_spec,
                 "-read_intervals",
                 "%+2",
                 "-count_frames",
-                "-show_format",
-                "-show_streams",
-                "-of",
-                "json",
-                str(path.absolute()),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=_WARMUP_FFPROBE_TIMEOUT_S,
-            check=False,
+                "-show_entries",
+                "stream=codec_type,nb_read_frames",
+            ]
         )
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(
-            f"Video validation failed for {target}: ffprobe timed out after "
-            f"{_WARMUP_FFPROBE_TIMEOUT_S}s.{hint}"
-        ) from exc
+        entry = next(
+            (s for s in stream_probe.get("streams") or [] if s.get("codec_type") == codec_type),
+            {},
+        )
+        return _parse_positive_int(entry.get("nb_read_frames"))
 
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip() or f"exit status {proc.returncode}"
-        raise ValueError(f"Video validation failed for {target}: ffprobe failed ({detail}).{hint}")
-    try:
-        probe = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"Video validation failed for {target}: invalid ffprobe JSON output.{hint}"
-        ) from exc
+    probe = _run_ffprobe(
+        ["-read_intervals", "%+2", "-count_frames", "-show_format", "-show_streams"]
+    )
 
     fmt = probe.get("format") or {}
     streams = probe.get("streams") or []
@@ -1404,6 +1425,8 @@ def _validate_video_artifact(
         errors.append("no video stream")
     else:
         frames = _parse_positive_int(video.get("nb_read_frames"))
+        if frames <= 0 and len(streams) > 1:
+            frames = _probe_stream_frames("v:0", "video")
         if frames <= 0:
             errors.append(
                 f"video stream has no decodable frames (codec {video.get('codec_name')!r})"
@@ -1442,6 +1465,8 @@ def _validate_video_artifact(
         sample_rate = _parse_positive_int(audio.get("sample_rate"))
         channels = _parse_positive_int(audio.get("channels"))
         audio_frames = _parse_positive_int(audio.get("nb_read_frames"))
+        if audio_frames <= 0:
+            audio_frames = _probe_stream_frames("a:0", "audio")
         if sample_rate <= 0 or channels <= 0:
             errors.append(
                 f"invalid audio stream (sample_rate={audio.get('sample_rate')!r}, "
