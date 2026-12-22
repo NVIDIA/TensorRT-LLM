@@ -536,6 +536,20 @@ def test_thinking_budget_logits_processor_continues_end_sequence_on_stale_view()
     assert torch.equal(_run(processor, stale), torch.zeros(1, 1, 8))
 
 
+def test_llm_prepare_sampling_params_attaches_thinking_budget() -> None:
+    class Tokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return {"<think>": [1], "</think>": [2]}[text]
+
+    llm = _TestLLM(reasoning_parser="qwen3")
+    llm._tokenizer = Tokenizer()
+    llm._hf_model_config = None
+    llm._generation_config = None
+    llm._generation_config_explicit_values = {}
+    params = llm._prepare_sampling_params(SamplingParams(thinking_token_budget=4, end_id=2))
+    assert isinstance(params.logits_processor, ThinkingBudgetLogitsProcessor)
+
+
 def test_add_thinking_budget_logits_processor_uses_reasoning_parser_tokens():
     class FakeTokenizer:
         def encode(self, text, add_special_tokens=False):

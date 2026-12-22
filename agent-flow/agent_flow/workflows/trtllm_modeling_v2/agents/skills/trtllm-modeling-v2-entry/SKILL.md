@@ -11,7 +11,7 @@ description: Load before implementing, modifying or certifying a TensorRT-LLM Mo
 ## When to load
 
 Load before entry work, including **verification without code changes**. In a
-workflow, this means a `kernel` task (onboard, verify). A primer may preload it. Model
+workflow, this means a `kernel` task (onboard, verify). Model
 assembly, survey and serving-only work do not require it.
 
 Read `tensorrt_llm/_torch/modeling_v2/README.md`,
@@ -93,8 +93,7 @@ file is reported to the planner for ownership; it is not silently omitted.
   the `comm/` pattern: every rank asserts, a deadline, world size as an axis.
 - Assert CUDA availability (no skip), seed randomness, import the entry by
   its absolute path, and share no fixture with another entry's test.
-- A local entry's or variant's test counts toward its target's test budget
-  (10-15 modules, 20 at most). Import a helper the catalog's tests or the
+- Local tests can be grouped by domain. Import a helper the catalog's tests or the
   target's already have (`_validating.py`, `_cells.py`, a `_`-prefixed module
   beside the target's tests) instead of pasting another copy of it.
 - A normal cell fits **10 s / 40 GiB**. For a boundary cell deferred to

@@ -38,7 +38,8 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
-                                          InputProcessor, _mm_data_to_counts)
+                                          InputProcessor, _mm_data_to_counts,
+                                          enable_cache_split_encode)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -47,6 +48,7 @@ from .._errors import ConfigInputError
 from .._startup_errors import (classify_startup_error, log_startup_error,
                                mark_llm_initialized)
 from .._utils import nvtx_range_debug
+from .._whisper_logits import _WhisperSuppressTokensLogitsProcessor
 from ..bindings import steady_clock_now
 from ..conversation_params import ConversationParams
 from ..disaggregated_params import DisaggregatedParams
@@ -60,7 +62,7 @@ from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
 from ..executor.startup_checks import (check_architecture_registered,
                                        check_quantization_compute_capability,
                                        check_visible_gpus)
-from ..executor.utils import (RequestError, create_mpi_comm_session,
+from ..executor.utils import (RequestRejectedError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
                       create_input_processor, create_input_processor_with_hash,
@@ -70,8 +72,7 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     multimodal_run_spans, remap_prompt_embeds)
 from ..logger import logger
 from ..mapping import CpType
-from ..sampling_params import (GuidedDecodingParams, LogitsProcessor,
-                               SamplingParams)
+from ..sampling_params import GuidedDecodingParams, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
                                                load_post_processor_hook)
@@ -81,7 +82,8 @@ from .llm_args import (_RUNTIME_MEMORY_TYPES, ENCODER_RUNNER_MANAGED_INPUTS,
                        MoeConfig, RuntimeMemoryStatus, TorchLlmArgs,
                        validate_token_encoder_bucket_config)
 from .llm_utils import CachedModelLoader, KvCacheRetentionConfig, ModelLoader
-from .thinking_budget import add_thinking_budget_logits_processor
+from .thinking_budget import (add_thinking_budget_logits_processor,
+                              split_thinking_budget_processor)
 from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
 from .utils import (append_docstring, exception_handler, logger_debug,
@@ -219,154 +221,10 @@ def _has_active_guided_decoding(guided_decoding: GuidedDecodingParams) -> bool:
         ))
 
 
-class _WhisperSuppressTokensLogitsProcessor(LogitsProcessor):
-    """Apply Whisper suppress-token lists from the HF generation config.
-
-    ``suppress_token_ids`` are masked at every generation step;
-    ``begin_suppress_token_ids`` only when sampling the first token after the
-    decoder prompt. The prompt length is captured from the first callback
-    (which runs before the first sampled token, when ``token_ids`` holds
-    exactly the prompt) so variable-length decoder prompts need no plumbing.
-    """
-
-    # Cap on tracked request ids so a SamplingParams object reused across many
-    # generate() calls does not grow the map unboundedly. Far above any
-    # realistic number of in-flight requests, so pruning (oldest closed-window
-    # entries first) never touches an active sequence in practice.
-    _MAX_TRACKED_REQUESTS = 16384
-
-    def __init__(self, *, suppress_token_ids: List[int],
-                 begin_suppress_token_ids: List[int]) -> None:
-        # Read-only tuples: the device index caches below are keyed on device
-        # alone, which is only sound if the ids they were built from cannot
-        # change. Exposing them through properties with no setter makes both
-        # in-place mutation and rebinding fail loudly instead of silently
-        # leaving the caches masking a stale set of tokens.
-        self._suppress_token_ids = tuple(
-            int(t) for t in suppress_token_ids or [])
-        self._begin_suppress_token_ids = tuple(
-            int(t) for t in begin_suppress_token_ids or [])
-        # req_id -> prompt length while the begin-suppress window is open, then
-        # None once it closes. Don't delete the entry: a missing key would be
-        # re-captured at the current length, re-arming begin-suppression
-        # mid-sequence.
-        self._prompt_len_by_req: Dict[int, Optional[int]] = {}
-        self._reset_index_caches()
-
-    @property
-    def suppress_token_ids(self) -> Tuple[int, ...]:
-        """Tokens masked at every generation step."""
-        return self._suppress_token_ids
-
-    @property
-    def begin_suppress_token_ids(self) -> Tuple[int, ...]:
-        """Tokens masked only when sampling the first token after the prompt."""
-        return self._begin_suppress_token_ids
-
-    def _reset_index_caches(self) -> None:
-        # Indexing logits with a Python sequence rebuilds a CPU index tensor and
-        # blocking-copies it to the device on every call - once per request per
-        # decode step - which serializes the decode loop. Cache the index as a
-        # device tensor instead; one entry per device the processor is used on.
-        self._suppress_idx: Dict[torch.device, torch.Tensor] = {}
-        self._begin_suppress_idx: Dict[torch.device, torch.Tensor] = {}
-
-    def __getstate__(self) -> Dict[str, Any]:
-        # The index caches are derived device state, not configuration. This
-        # object is reachable from SamplingParams.logits_processor, which callers
-        # deep-copy per request (evaluate/interface.py), so carrying them along
-        # would give every copy its own device allocation and make a warmed
-        # processor expensive to copy and impossible to unpickle off-device.
-        state = self.__dict__.copy()
-        state.pop("_suppress_idx", None)
-        state.pop("_begin_suppress_idx", None)
-        return state
-
-    def __setstate__(self, state: Dict[str, Any]) -> None:
-        self.__dict__.update(state)
-        self._reset_index_caches()
-
-    @staticmethod
-    def _cached_index(cache: Dict[torch.device,
-                                  torch.Tensor], token_ids: Tuple[int, ...],
-                      device: torch.device) -> torch.Tensor:
-        index = cache.get(device)
-        if index is None:
-            # setdefault publishes atomically: tensor construction releases the
-            # GIL, so two threads can race here, and the loser must go on to use
-            # the same tensor the winner stored rather than its own copy.
-            index = cache.setdefault(
-                device, torch.tensor(token_ids, dtype=torch.long,
-                                     device=device))
-        return index
-
-    def __call__(
-        self,
-        req_id: int,
-        logits: torch.Tensor,
-        token_ids: List[List[int]],
-        stream_ptr: Optional[int],
-        client_id: Optional[int],
-    ) -> None:
-        del client_id
-        if stream_ptr is None:
-            self._apply(req_id, token_ids, logits)
-            return
-        with torch.cuda.stream(torch.cuda.ExternalStream(stream_ptr)):
-            self._apply(req_id, token_ids, logits)
-
-    def _apply(self, req_id: int, token_ids: List[List[int]],
-               logits: torch.Tensor) -> None:
-        if req_id not in self._prompt_len_by_req:
-            self._prune_closed_entries()
-            # First callback runs before the first sampled token, when the
-            # sequence holds exactly the decoder prompt.
-            self._prompt_len_by_req[req_id] = len(token_ids[0])
-        prompt_len = self._prompt_len_by_req[req_id]
-        for beam_idx, beam_token_ids in enumerate(token_ids):
-            target = logits
-            if logits.dim() > 1 and logits.shape[0] == len(token_ids):
-                target = logits[beam_idx]
-            if self.suppress_token_ids:
-                target.index_fill_(
-                    -1,
-                    self._cached_index(self._suppress_idx,
-                                       self.suppress_token_ids, target.device),
-                    float("-inf"))
-            if (prompt_len is not None and self.begin_suppress_token_ids
-                    and len(beam_token_ids) == prompt_len):
-                target.index_fill_(
-                    -1,
-                    self._cached_index(self._begin_suppress_idx,
-                                       self.begin_suppress_token_ids,
-                                       target.device), float("-inf"))
-        if prompt_len is not None and len(token_ids[0]) > prompt_len:
-            # Begin-suppress window closed; keep the entry as a tombstone.
-            self._prompt_len_by_req[req_id] = None
-
-    def _prune_closed_entries(self) -> None:
-        """Evict the oldest closed-window entries once the map is at capacity.
-
-        Only ``None`` tombstones are eligible: evicting an entry whose window
-        is still open (or a tombstone of a still-active request) would let the
-        next callback re-capture the prompt length mid-sequence and re-arm
-        begin-suppression at the wrong position.
-        """
-        if len(self._prompt_len_by_req) < self._MAX_TRACKED_REQUESTS:
-            return
-        excess = len(self._prompt_len_by_req) - self._MAX_TRACKED_REQUESTS + 1
-        stale = [
-            rid for rid, prompt_len in self._prompt_len_by_req.items()
-            if prompt_len is None
-        ]
-        for rid in stale[:excess]:
-            del self._prompt_len_by_req[rid]
-
-
 def _contains_whisper_suppress_tokens_logits_processor(processor: Any) -> bool:
     if isinstance(processor, _WhisperSuppressTokensLogitsProcessor):
         return True
-    if isinstance(processor, list):
+    if isinstance(processor, (list, tuple)):
         return any(
             _contains_whisper_suppress_tokens_logits_processor(item)
             for item in processor)
@@ -376,18 +234,6 @@ def _contains_whisper_suppress_tokens_logits_processor(processor: Any) -> bool:
             _contains_whisper_suppress_tokens_logits_processor(item)
             for item in processors)
     return False
-
-
-def _append_logits_processor(sampling_params: SamplingParams,
-                             processor: LogitsProcessor) -> None:
-    """Attach a logits processor without clobbering user-provided ones."""
-    existing = sampling_params.logits_processor
-    if existing is None:
-        sampling_params.logits_processor = processor
-    elif isinstance(existing, list):
-        existing.append(processor)
-    else:
-        sampling_params.logits_processor = [existing, processor]
 
 
 def _multimodal_params_have_encoder_features(
@@ -413,6 +259,10 @@ TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
         llm_id (str): The unique ID of the LLM instance.
         disaggregated_params (dict): The disaggregated parameters of the LLM instance.
         startup_metrics (dict): The startup metrics reported by worker rank 0.
+        fatal_error (BaseException, optional): The unrecoverable engine error the executor recorded, or None.
+        shutdown_started (bool): Whether shutdown of the generation executor has begun.
+        engine_dead (bool): Whether the engine is known dead (a worker died or a fatal error was recorded).
+        executor_available (bool): Whether a generation executor is currently attached to this LLM.
 """
 
 
@@ -489,15 +339,24 @@ def _read_config_eos_token_id(
 
 
 def _place_prompt_embeds(
-        prompt_embeds: PromptEmbeds, original_ids: List[int],
+        prompt_embeds: PromptEmbeds, original_ids: Sequence[int],
         expanded_ids: List[int],
         multimodal_params: Optional[MultimodalParams]) -> PromptEmbeds:
     """Move the positions from ``original_ids`` onto ``expanded_ids``.
 
-    ``expanded_ids`` follow multimodal placeholder expansion; positions on
-    multimodal rows are refused.
+    ``original_ids`` are a copy of the submitted ids, taken before input
+    processing, which may edit the list in place. ``expanded_ids`` follow
+    multimodal placeholder expansion; positions on multimodal rows are
+    refused, and without media the ids must be unchanged.
     """
     if multimodal_params is None:
+        if tuple(expanded_ids) != tuple(original_ids):
+            # Positions index the submitted ids; a processor that truncates
+            # them would shift every row.
+            raise ValueError(
+                "prompt_embeds positions index prompt_token_ids, which "
+                "input processing changed (for example with "
+                "truncate_prompt_tokens); pass the final ids instead.")
         return prompt_embeds
     multimodal_input = multimodal_params.multimodal_input
     spans = ((multimodal_item_spans(multimodal_input),
@@ -556,6 +415,7 @@ class BaseLLM:
     """The base class for all LLM classes.
     """
 
+    _supervised_attach_info: Optional[dict] = None
     _is_attached_frontend: bool = False
     _is_remote_engine_frontend: bool = False
     _tokenizer_dir: Optional[Path] = None
@@ -605,13 +465,17 @@ class BaseLLM:
             # via torch.cuda.device_count() on CPU-only remote frontends.
             attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
             endpoint_env = os.getenv("TLLM_ENGINE_ENDPOINT")
+            supervised = getattr(self, "_supervised_attach_info",
+                                 None) is not None
+            if supervised and (attach_env or endpoint_env is not None):
+                raise ValueError("Conflicting supervised attach settings")
             if attach_env and endpoint_env is not None:
                 raise ValueError(
                     "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot "
                     "be set at the same time.")
             self._is_remote_engine_frontend = endpoint_env is not None
-            self._is_attached_frontend = bool(
-                attach_env) or self._is_remote_engine_frontend
+            self._is_attached_frontend = (bool(attach_env) or supervised
+                                          or self._is_remote_engine_frontend)
             if self._is_remote_engine_frontend:
                 from .engine_client._endpoint_config import \
                     validate_engine_endpoint
@@ -625,8 +489,11 @@ class BaseLLM:
                 if kwargs.get("post_processor_hook"):
                     raise ValueError("post_processor_hook is not supported "
                                      "with TLLM_ENGINE_ENDPOINT.")
-            if self._is_remote_engine_frontend and kwargs.get(
-                    "gpus_per_node") is None:
+                if kwargs.get("gen_prompt_tail_tokens") is not None:
+                    raise ValueError("gen_prompt_tail_tokens is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
+            if (self._is_remote_engine_frontend
+                    or supervised) and kwargs.get("gpus_per_node") is None:
                 # Always set it to the whole parallel world so validation never probes
                 # GPUs; invalid sizes are still rejected by the args validators.
                 try:
@@ -889,6 +756,9 @@ class BaseLLM:
     @property
     @set_api_status("beta")
     def disaggregated_params(self) -> dict:
+        if self._is_remote_engine_frontend:
+            return self._executor.get_disaggregated_params(
+            ) if self._executor else {}
         if self._disaggregated_params is None:
             self._disaggregated_params = self._executor.get_disaggregated_params(
             ) if self._executor else {}
@@ -1278,12 +1148,17 @@ class BaseLLM:
             is_gen_only = disaggregated_params is not None and disaggregated_params.request_type == "generation_only"
 
             if is_ctx_only:
-                sampling_params.max_tokens = 1
+                if not (self._is_remote_engine_frontend or getattr(
+                        self._executor, "is_external_grpc_engine", False)):
+                    sampling_params.max_tokens = 1
                 self._configure_bart_decoder_prefix(sampling_params)
 
             prompt_embeds = None
+            submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
+                # Rows index these ids; a processor may edit the list in place.
+                submitted_ids = tuple(inputs["prompt_token_ids"])
 
             if isinstance(inputs, PreprocessedInputs):
                 prompt_token_ids = inputs.prompt_token_ids
@@ -1316,8 +1191,8 @@ class BaseLLM:
                  )
                 if prompt_embeds is not None:
                     prompt_embeds = _place_prompt_embeds(
-                        prompt_embeds, inputs["prompt_token_ids"],
-                        prompt_token_ids, multimodal_params)
+                        prompt_embeds, submitted_ids, prompt_token_ids,
+                        multimodal_params)
             if is_gen_only and disaggregated_params.prompt_embeds is not None:
                 # The context result carries the identity; resent rows must match
                 # it, and the worker gets only the identity.
@@ -1760,8 +1635,11 @@ class BaseLLM:
                 _allow_unenforced_guided_decoding,
             )
             prompt_embeds = None
+            submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
+                # Rows index these ids; a processor may edit the list in place.
+                submitted_ids = tuple(inputs["prompt_token_ids"])
             (prompt_token_ids, _prompt, multimodal_params,
              encoder_input_token_ids) = self._preprocess(
                  inputs,
@@ -1770,7 +1648,7 @@ class BaseLLM:
              )
             if prompt_embeds is not None:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,
-                                                     inputs["prompt_token_ids"],
+                                                     submitted_ids,
                                                      prompt_token_ids,
                                                      multimodal_params)
         except BaseException:
@@ -2134,7 +2012,7 @@ class BaseLLM:
                     )
                 sampling_params._setup_word_ids(self.tokenizer)
             self._configure_bart_decoder_prefix(sampling_params)
-            self._add_whisper_suppress_tokens_logits_processor(sampling_params)
+            self._apply_whisper_token_suppression(sampling_params)
             add_thinking_budget_logits_processor(
                 sampling_params,
                 reasoning_parser=self.args.reasoning_parser,
@@ -2185,7 +2063,7 @@ class BaseLLM:
 
         sampling_params._decoder_output_token_prefix = (forced_bos_token_id, )
 
-    def _add_whisper_suppress_tokens_logits_processor(
+    def _apply_whisper_token_suppression(
             self, sampling_params: SamplingParams) -> None:
         if self.args.backend != "pytorch":
             return
@@ -2207,9 +2085,13 @@ class BaseLLM:
 
         processor = _WhisperSuppressTokensLogitsProcessor(
             suppress_token_ids=suppress_token_ids,
-            begin_suppress_token_ids=begin_suppress_token_ids,
-        )
-        _append_logits_processor(sampling_params, processor)
+            begin_suppress_token_ids=begin_suppress_token_ids)
+        if existing is None:
+            sampling_params.logits_processor = processor
+        elif isinstance(existing, (list, tuple)):
+            sampling_params.logits_processor = [*existing, processor]
+        else:
+            sampling_params.logits_processor = [existing, processor]
 
     def _check_one_model_speculative_sampling(
             self, sampling_params: SamplingParams) -> None:
@@ -2235,6 +2117,25 @@ class BaseLLM:
         # is short enough that both leave it alone.
         from .._torch.speculative import spec_sampler_base
 
+        executor = getattr(self, "_executor", None)
+        wire_mode = getattr(executor, "_serve_engine_wire_mode", "off")
+        if wire_mode == "strict":
+            budget, callbacks = split_thinking_budget_processor(
+                sampling_params.logits_processor)
+            if budget is not None and not callbacks:
+                # The proxy enforces the budget on the generated tokens and
+                # requests simple generation logprobs when ranking best_of > n.
+                sampling_params = copy.copy(sampling_params)
+                sampling_params.logits_processor = None
+                candidates = sampling_params.best_of or 1
+                budget_limit = budget.thinking_token_budget
+                if (isinstance(budget_limit, int)
+                        and not isinstance(budget_limit, bool)
+                        and budget_limit >= 0 and candidates > sampling_params.n
+                        and sampling_params.logprobs is None):
+                    sampling_params.logprobs = 0
+                    sampling_params.logprobs_simple_format = True
+
         mode = getattr(self.args.speculative_config, "advanced_sampling_mode",
                        None)
         reason = spec_sampler_base.one_model_sampling_rejection_reason(
@@ -2244,8 +2145,10 @@ class BaseLLM:
             logit_edits_unsupported_reason(self.args.speculative_config),
             target_logprobs_unsupported=spec_sampler_base.
             target_logprobs_unsupported_reason(self.args.speculative_config))
+        if reason is None and sampling_params._begin_suppress_token_ids:
+            reason = spec_sampler_base.UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG
         if reason is not None:
-            raise RequestError(reason)
+            raise RequestRejectedError(reason)
 
     def _validate_guided_decoding_backend(
         self,
@@ -2298,7 +2201,7 @@ class BaseLLM:
                     and parallel.cp_config.cp_type == CpType.ULYSSES):
                 cp_size = 1
             if max_num_tokens and prompt_len > max_num_tokens * cp_size:
-                raise RequestError(
+                raise RequestRejectedError(
                     f"The prompt length ({prompt_len / cp_size}) should not exceed "
                     f"max_num_tokens ({max_num_tokens})")
         self._check_one_model_speculative_sampling(sampling_params)
@@ -2517,19 +2420,79 @@ class BaseLLM:
         except Exception as exc:
             logger.debug(f"Usage telemetry shutdown tracking failed: {exc}")
 
-    def _check_health(self) -> bool:
-        """Check if the LLM is healthy.
+    @set_api_status("prototype")
+    def check_health(self) -> bool:
+        """Check whether the LLM can serve requests.
+
+        For ``encode_only=True`` the LLM is healthy while its encoder executor
+        exists. Otherwise this delegates to the generation executor's
+        ``check_health()``, which drains queued background errors (a fatal one
+        is recorded, see ``fatal_error``, and starts executor shutdown) and,
+        for the multi-process proxy, polls worker liveness. Without a
+        generation executor (never built, or after ``shutdown()``) the LLM is
+        unhealthy.
 
         Returns:
-            bool: True if the executor is running and healthy, False otherwise.
+            bool: True if the LLM is healthy, False otherwise.
         """
         if self._encode_only:
-            return (hasattr(self, "_encoder_executor")
-                    and self._encoder_executor is not None)
-        if hasattr(self, "_executor") and self._executor is not None:
-            return self._executor.check_health()
+            return getattr(self, "_encoder_executor", None) is not None
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            return executor.check_health()
 
         return False
+
+    # Kept for one release for out-of-tree callers that look this name up
+    # (ai-dynamo components/src/dynamo/trtllm/engine.py); use check_health().
+    _check_health = check_health
+
+    @property
+    @set_api_status("prototype")
+    def fatal_error(self) -> Optional[BaseException]:
+        """The unrecoverable engine error the executor recorded, if any.
+
+        None when no fatal error was recorded or the LLM has no generation
+        executor (``encode_only=True``, or after ``shutdown()``).
+        """
+        executor = getattr(self, "_executor", None)
+        return None if executor is None else executor.fatal_error
+
+    @property
+    @set_api_status("prototype")
+    def shutdown_started(self) -> bool:
+        """Whether shutdown of the generation executor has begun.
+
+        True once ``shutdown()`` was called or the executor started shutting
+        down after a fatal error. False for ``encode_only=True``, which has no
+        generation executor.
+        """
+        executor = getattr(self, "_executor", None)
+        if executor is None:
+            return not getattr(self, "_encode_only", False)
+        return executor.doing_shutdown
+
+    @property
+    @set_api_status("prototype")
+    def engine_dead(self) -> bool:
+        """Whether the engine is known dead (a worker died or a fatal error was recorded).
+
+        False when the LLM has no generation executor (``encode_only=True``,
+        or after ``shutdown()``).
+        """
+        executor = getattr(self, "_executor", None)
+        return False if executor is None else executor.engine_dead
+
+    @property
+    @set_api_status("prototype")
+    def executor_available(self) -> bool:
+        """Whether a generation executor is currently attached to this LLM.
+
+        False for ``encode_only=True``, before executor creation, or after
+        ``shutdown()`` has released the executor. Remains True while the
+        executor is still attached during graceful shutdown.
+        """
+        return getattr(self, "_executor", None) is not None
 
     @staticmethod
     def _shutdown_wrapper(self_ref):
@@ -2577,6 +2540,8 @@ class _TorchLLM(BaseLLM):
                  **kwargs: Any) -> None:
 
         self._usage_lifecycle_active = False
+        self._supervised_attach_info = kwargs.pop("_supervised_attach_info",
+                                                  None)
         self._usage_lifecycle_lock = threading.Lock()
         telemetry_config = kwargs.get("telemetry_config")
         self._usage_attempt_tracked = False
@@ -2871,6 +2836,10 @@ class _TorchLLM(BaseLLM):
         raise ValueError(bucket_config_error)
 
     def _build_model(self):
+        if (self._supervised_attach_info is not None
+                and getattr(self.args, "encode_only", False) is True):
+            raise ValueError("encode_only=True is not supported with "
+                             "supervised attach info.")
         super()._build_model()
         # Tokenizer and config loading should be after calling model_loader(), since model_loader() may download the model from HF hub.
         # It should also be before bindings ExecutorConfig, which may depend on tokenizer info.
@@ -2910,6 +2879,8 @@ class _TorchLLM(BaseLLM):
             prompt_token_cache_config=self.args.prompt_token_cache_config,
             **input_processor_kwargs)
         self._tokenizer = self.input_processor.tokenizer
+        if self.args.enable_tokenization_cache_split_encode:
+            enable_cache_split_encode(self.input_processor)
 
         # Resolve encode_only mode (opt-in only)
         self._encode_only = (self.args.encode_only is True)
@@ -2947,7 +2918,10 @@ class _TorchLLM(BaseLLM):
         # Create the standard executor for generate()/generate_async()
         # TODO: revisit gather_context_logits
         return_logits = self.args.gather_generation_logits
-        remote_kwargs: dict[str, tuple[int, ...] | str] = {}
+        remote_kwargs: dict[str, Any] = {}
+        if self._supervised_attach_info is not None:
+            remote_kwargs[
+                "_supervised_attach_info"] = self._supervised_attach_info
         if self._unresolved_tokenizer is not None:
             remote_kwargs["unresolved_tokenizer"] = self._unresolved_tokenizer
         if self._is_remote_engine_frontend and self._generation_config is not None:
@@ -2958,8 +2932,9 @@ class _TorchLLM(BaseLLM):
         self._executor = self._executor_cls.create(
             model_world_size=self.args.parallel_config.world_size,
             mpi_session=self.mpi_session,
-            reuse_mpi_comm=external_mpi_comm_available(
-                self.args.parallel_config.world_size),
+            reuse_mpi_comm=(self._supervised_attach_info is None
+                            and external_mpi_comm_available(
+                                self.args.parallel_config.world_size)),
             return_logits=return_logits,
             postproc_worker_config=PostprocWorkerConfig(
                 num_postprocess_workers=self.args.num_postprocess_workers,

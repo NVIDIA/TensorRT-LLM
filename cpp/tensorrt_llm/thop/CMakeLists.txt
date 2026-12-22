@@ -174,6 +174,7 @@ add_th_common_family(
   weightOnlyQuantOp.cpp
   finegrained_mixed_dtype_gemm_thop.cpp
   lmHeadArgmaxOp.cpp
+  bf16LmHeadArgmaxOp.cpp
   tinygemm2.cpp
   LINK_LIBRARIES
   tllm::torch_tensor_allocators
@@ -198,6 +199,7 @@ add_th_common_family(
   ws_layernorm_src
   fusedGatedRMSNormQuant_src
   OBJECT_LIBRARIES
+  bf16_lm_head_sm103_src
   trtllm_gen_gemm
   trtllm_gen_gemm_gated_act
   trtllm_gen_batched_gemm

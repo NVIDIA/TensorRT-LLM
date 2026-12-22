@@ -24,8 +24,10 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, Seque
 if TYPE_CHECKING:
     import torch
 
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    from .resource_manager import KVCacheCompressionManager
     from .step_inputs import StepInputPack
 
 
@@ -199,6 +201,25 @@ class SparseAttentionClasses:
 
 
 @dataclass(frozen=True)
+class QsaRuntimePolicy:
+    """QSA sparse-attention metadata preparation a model may opt into.
+
+    Every option changes how a decode step's page and row tables reach the device, not their values.
+    """
+
+    # A steady one-model MTP decode step (steady_spec_prepare.py) advances the QSA metadata with
+    # QSAAttentionMetadata.prepare_steady_decode_step instead of its full prepare(): the KV lengths from the
+    # staging kernel, and the block offsets copied and unscaled only for a KV cache manager whose
+    # batch_block_table_key changed.
+    steady_decode: bool = False
+    # With steady_decode, on a CUDA-graph decode step under the overlap scheduler: the step does not launch
+    # the QSA row mapping, which the forward rewrites before any reader (the KV-length correction's
+    # on_update_kv_lens, or a decode prologue that writes the mapping), and a changed block table is copied
+    # and unscaled in one launch (triton_qsa_copy_block_offsets) where the manager's copy is the plain one.
+    steady_replay_gap: bool = False
+
+
+@dataclass(frozen=True)
 class DFlashRuntimePolicy:
     """DFlash capabilities that the target declares.
 
@@ -309,6 +330,16 @@ class RuntimeHooks:
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
     )
+    # Off by default. When enabled, pinned host buffers prefer the GPU's NUMA node.
+    # This covers stock copy packs, steady MTP staging and standard V2 KV block tables
+    # for the target and separate draft. Custom packs and cross-attention tables keep
+    # their own allocators. DeepSeek V4, CSA2 and the FP4 MLA layout allocate their
+    # own block tables.
+    # Placement requires managed worker affinity and a compatible launcher memory policy.
+    # Small buffers share up to 32 MiB of retained VMM mappings per device and NUMA node.
+    # Larger buffers and VMM misses use registered host pages. If placement fails,
+    # the executor falls back to the usual PyTorch allocator.
+    numa_local_pinned_buffers: bool = field(default=False, kw_only=True)
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
     # Skip host-to-device metadata copies whose values the destination already holds.
@@ -339,7 +370,7 @@ class RuntimeHooks:
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
-    # Opt into one-model MTP staging with graph padding and admissions.
+    # Stage one-model MTP batches with padding, admissions and same-bucket request changes.
     steady_decode_prepare: bool = False
     # Streaming: also emit a response on decoding iterations 2..N, so the first
     # counted text reaches the client one step after the first token instead of
@@ -410,6 +441,8 @@ class RuntimeHooks:
     dspark_ancestral_override: bool = False
     # MiniMax-M3 MSA metadata preparation.
     msa: MsaRuntimePolicy = MsaRuntimePolicy()
+    # QSA sparse-attention metadata preparation.
+    qsa: QsaRuntimePolicy = QsaRuntimePolicy()
     # Device memory, in bytes, the executor leaves outside the PyTorch cap for driver allocations made after
     # setup (streams, events, copy launches of the KV cache manager and transfer agents, CUDA IPC mappings of
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
@@ -432,6 +465,11 @@ class RuntimeHooks:
     # built by the attention-only or MLA branch of `_create_kv_cache_manager`; the recurrent-state
     # developer guide says what it then handles itself. None keeps the resolved class.
     kv_cache_manager_cls: Optional[type] = None
+    # The model's own cold-page codec for its KV cache when no kv_cache_compression_config is set:
+    # called once, with the KV cache config, before the KV cache manager is built; returns a
+    # KVCacheCompressionManager that provides a cold-page codec (`provides_cold_page_codec`), or
+    # None. None keeps the default (no codec: pages leave the GPU as they are).
+    cold_page_codec: Optional[Callable[[KvCacheConfig], Optional[KVCacheCompressionManager]]] = None
     # The model's own sparse attention warmup steps (None: the engine's).
     # MV2-EXCEPTION(modelcore): engine executor warmup - sparse_attention (warmup_scope, indexer_prewarm): the model's
     # MSA indexer prewarm and phase scope run inside DecoderRunner.warmup, which the engine owns; the backend / KV-
@@ -506,6 +544,10 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_oop_retry_gate: replays a failed first chunk's outcome while pool
     # page counts are unchanged; admission retries are the scheduler's.
     ctx_oop_retry_gate: bool = False
+    # TLLM_V2_GEN_HOST_CPP overrides the model default at scheduler construction.
+    # MV2-EXCEPTION(modelcore): engine scheduler - native_generation_admission: the V2 scheduler
+    # admits a prefix of single-beam generation requests within its token and request budgets.
+    native_generation_admission: bool = field(default=False, kw_only=True)
     # The KV cache manager V2 runs probe_reuse and resizes that need no new block with the GIL held when its API lock
     # is free, instead of releasing the GIL (set on this model's managers at construction); kill switch
     # TRTLLM_KVCM2_DISABLE_GIL_FASTPATH=1.
@@ -588,6 +630,7 @@ class RuntimeHooks:
         return (
             self.skip_unchanged_h2d
             or self.msa.skip_unchanged_block_offsets
+            or self.qsa.steady_decode
             or self.skip_unchanged_draft_block_offsets
         )
 

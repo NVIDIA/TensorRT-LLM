@@ -394,7 +394,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
     Steps:
 
-    1. Fill ``all_rank_num_tokens`` with local token count when missing.
+    1. Require complete DP token counts for cross-rank communication; otherwise
+       fill missing counts with the local token count.
     2. Apply DP padding metadata when requested.
     3. Compute ``num_chunks`` via ``moe.calculate_num_chunks``.
     4. Validate / fallback comm strategy via
@@ -451,6 +452,13 @@ class ExternalCommMoEScheduler(MoEScheduler):
         moe = self.moe
 
         # ========== Step 1: Handle padding ==========
+        if moe.use_dp and moe.comm is not None and moe.mapping.dp_size > 1:
+            count = 0 if all_rank_num_tokens is None else len(all_rank_num_tokens)
+            if count != moe.mapping.dp_size:
+                raise ValueError(
+                    "all_rank_num_tokens must contain one count per DP rank for MoE communication; "
+                    f"expected {moe.mapping.dp_size}, got {count}"
+                )
         if all_rank_num_tokens is None:
             all_rank_num_tokens = [x.shape[0]]
 
@@ -646,9 +654,9 @@ class ExternalCommMoEScheduler(MoEScheduler):
         # Mirror ``_prepare_workspace_deepgemm``: DeepEPLowLatency dispatches
         # expert-major outputs sized ``num_slots * max_tokens_per_rank`` per
         # rank (one shard per slot), while other comms produce
-        # ``num_dp_ranks * max_tokens_per_rank``. Using the wrong formula
-        # under-allocates the workspace for DeepEPLowLatency multi-chunk
-        # runs and is caught by ``DeepGemmFusedMoE.run_moe``.
+        # ``num_dp_ranks * max_tokens_per_rank``. The workspace must cover
+        # every valid row for each local expert; the FP8 block-scale core
+        # bounds its views by the workspace size.
         if moe.use_dp and all_rank_num_tokens_list[0] is not None:
             max_tokens = max(all_rank_num_tokens_list[0])
             if isinstance(moe.comm, DeepEPLowLatency):
@@ -966,8 +974,6 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
         # ========== Step 4: Communication prepare phase (NVLINK two-sided only) ==========
         local_statistic_tensor_for_dispatch = None
-        eplb_dispatch_kwargs = {}
-        should_update_eplb_after_dispatch = False
         if self._is_using_nvlink_two_sided():
             local_statistic_tensor = None
             if is_last_call:
@@ -987,9 +993,6 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 local_statistic_tensor_for_dispatch = (
                     moe._load_balancer_get_local_statistic_tensor()
                 )
-            if local_statistic_tensor_for_dispatch is not None:
-                eplb_dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
-                should_update_eplb_after_dispatch = True
 
         # ========== Step 5: Quantization + dispatch (pre/post-quant adaptive ordering) ==========
         input_ready_event = _wait_input_ready(input_ready_event)
@@ -1001,7 +1004,9 @@ class ExternalCommMoEScheduler(MoEScheduler):
             if moe.enable_dummy_allreduce:
                 moe.dummy_allreduce()
 
-            dispatch_kwargs = dict(eplb_dispatch_kwargs)
+            dispatch_kwargs = {}
+            if local_statistic_tensor_for_dispatch is not None:
+                dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
             # Only DeepEP.dispatch reads this; every other strategy absorbs it
             # through **kwargs, so the request does not need a comm-side test.
             if moe.backend.input_requirement.requires_sanitized_expert_ids:
@@ -1035,7 +1040,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
                     use_dp_padding=use_dp_padding,
                     **dispatch_kwargs,
                 )
-                if should_update_eplb_after_dispatch:
+                if local_statistic_tensor_for_dispatch is not None:
                     gathered_stats = moe.comm.get_eplb_gathered_statistics()
                     moe._load_balancer_update_statistic_with_gathered_statistic(gathered_stats)
             else:
