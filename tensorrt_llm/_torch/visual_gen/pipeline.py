@@ -2518,10 +2518,9 @@ class BasePipeline(nn.Module):
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
         self._clear_attention_metadata_caches()
-        # Token-sharded TP: release the group's copy-engine gather state (after the graphs
-        # that captured its buffers) through the model's sharder.
-        for name in self.transformer_components:
-            sharder = getattr(getattr(self, name, None), "sharder", None)
+        # Release copy-engine state for each quant variant after clearing its graphs.
+        for _, model in self.transformer_quant_models():
+            sharder = getattr(model, "sharder", None)
             close = getattr(sharder, "close", None)
             if close is not None:
                 close()
