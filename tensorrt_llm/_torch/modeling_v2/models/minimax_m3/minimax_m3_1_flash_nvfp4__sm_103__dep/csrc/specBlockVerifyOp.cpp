@@ -16,7 +16,8 @@
  */
 
 // minimax_m31_dep_block_residual / _emit / _assemble: block verification in three launches plus the stock residual
-// sums and the stock emitted-token sampler (specBlockVerify.cu).
+// sums and the stock emitted-token sampler (specBlockVerify.cu). With prob_lens, positions at or past a row's length
+// are fixed proposals, read as the one-hot of the drafted token.
 
 #include "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/csrc/specBlockVerify.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
@@ -39,7 +40,8 @@ namespace
 namespace k = TRTLLM_MV2_NS::kernels::minimaxM31Sm103Dep;
 
 k::BlockVerifyRows blockRows(torch::Tensor const& target, torch::Tensor const& draft,
-    std::optional<torch::Tensor> const& slotIds, torch::Tensor const& tokens)
+    std::optional<torch::Tensor> const& slotIds, torch::Tensor const& tokens,
+    std::optional<torch::Tensor> const& probLens)
 {
     TORCH_CHECK(target.is_cuda() && target.scalar_type() == at::kFloat && target.dim() == 3 && target.is_contiguous()
             && target.size(2) % 4 == 0 && reinterpret_cast<uintptr_t>(target.data_ptr()) % 16 == 0,
@@ -69,14 +71,23 @@ k::BlockVerifyRows blockRows(torch::Tensor const& target, torch::Tensor const& d
         TORCH_CHECK(draft.size(0) == batch && draft.size(2) == vocab,
             "minimax_m31_dep_block_*: without slot_ids, draft must be [B, K, V]");
     }
+    int32_t const* lens = nullptr;
+    if (probLens.has_value())
+    {
+        TORCH_CHECK(probLens->is_cuda() && probLens->device() == target.device() && probLens->scalar_type() == at::kInt
+                && probLens->dim() == 1 && probLens->size(0) == batch && probLens->is_contiguous(),
+            "minimax_m31_dep_block_*: prob_lens must be contiguous int32 [B]");
+        lens = probLens->data_ptr<int32_t>();
+    }
     return k::BlockVerifyRows{target.data_ptr<float>(), draft.data_ptr<float>(), slots, draft.stride(0),
-        draft.stride(1), tokens.data_ptr<int32_t>(), static_cast<int>(batch), static_cast<int>(numDrafts), vocab};
+        draft.stride(1), tokens.data_ptr<int32_t>(), lens, static_cast<int>(batch), static_cast<int>(numDrafts), vocab};
 }
 
 void blockResidual(torch::Tensor const& target, torch::Tensor const& draft, std::optional<torch::Tensor> const& slotIds,
-    torch::Tensor const& tokens, torch::Tensor& residual, torch::Tensor& flags)
+    torch::Tensor const& tokens, std::optional<torch::Tensor> const& probLens, torch::Tensor& residual,
+    torch::Tensor& flags)
 {
-    k::BlockVerifyRows const rows = blockRows(target, draft, slotIds, tokens);
+    k::BlockVerifyRows const rows = blockRows(target, draft, slotIds, tokens, probLens);
     int64_t const chunks = (rows.vocab + k::kBlockVerifyChunk - 1) / k::kBlockVerifyChunk;
     TORCH_CHECK(residual.is_cuda() && residual.device() == target.device() && residual.scalar_type() == at::kFloat
             && residual.is_contiguous() && residual.dim() == 3 && residual.size(0) == rows.numDrafts - 1
@@ -91,10 +102,11 @@ void blockResidual(torch::Tensor const& target, torch::Tensor const& draft, std:
 }
 
 void blockEmit(torch::Tensor const& target, torch::Tensor const& draft, std::optional<torch::Tensor> const& slotIds,
-    torch::Tensor const& tokens, torch::Tensor const& mass, torch::Tensor const& flags, torch::Tensor const& seed,
-    torch::Tensor const& offset, torch::Tensor& weights, torch::Tensor& acceptedLen)
+    torch::Tensor const& tokens, std::optional<torch::Tensor> const& probLens, torch::Tensor const& mass,
+    torch::Tensor const& flags, torch::Tensor const& seed, torch::Tensor const& offset, torch::Tensor& weights,
+    torch::Tensor& acceptedLen)
 {
-    k::BlockVerifyRows const rows = blockRows(target, draft, slotIds, tokens);
+    k::BlockVerifyRows const rows = blockRows(target, draft, slotIds, tokens, probLens);
     int64_t const chunks = (rows.vocab + k::kBlockVerifyChunk - 1) / k::kBlockVerifyChunk;
     TORCH_CHECK(mass.is_cuda() && mass.device() == target.device() && mass.scalar_type() == at::kFloat
             && mass.is_contiguous() && mass.numel() == static_cast<int64_t>(rows.numDrafts - 1) * rows.batch,
@@ -159,10 +171,10 @@ TRTLLM_MV2_LIBRARY_FRAGMENT(m)
 {
     m.def(
         "minimax_m31_dep_block_residual(Tensor target, Tensor draft, Tensor? slot_ids, Tensor tokens, "
-        "Tensor(a!) residual, Tensor(b!) flags) -> ()");
+        "Tensor? prob_lens, Tensor(a!) residual, Tensor(b!) flags) -> ()");
     m.def(
-        "minimax_m31_dep_block_emit(Tensor target, Tensor draft, Tensor? slot_ids, Tensor tokens, Tensor mass, "
-        "Tensor flags, Tensor seed, Tensor offset, Tensor(a!) weights, Tensor(b!) accepted_len) -> ()");
+        "minimax_m31_dep_block_emit(Tensor target, Tensor draft, Tensor? slot_ids, Tensor tokens, Tensor? prob_lens, "
+        "Tensor mass, Tensor flags, Tensor seed, Tensor offset, Tensor(a!) weights, Tensor(b!) accepted_len) -> ()");
     m.def(
         "minimax_m31_dep_block_assemble(Tensor tokens, Tensor accepted_len, Tensor emitted, int vocab, "
         "Tensor(a!) out_tokens, Tensor(b!) out_counts) -> ()");

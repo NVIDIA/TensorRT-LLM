@@ -10,6 +10,9 @@ look-ahead residuals, distribution checks, emitted row and output assembly). Her
 1. `minimax_m31_dep_block_residual` (grid: vocab chunks x K x B): each CTA recomputes its row's capped ratios from
    the drafted tokens' probs (one warp, the stock float operations in the stock order) and writes the residual
    `max(p_j w_{j-1} - q_j, 0)` of positions j = 1..K-1 into [K - 1, B, V], reading the draft rows in place by slot.
+   With `prob_lens` (the sampler's `draft_prob_lens`), positions j >= prob_lens[r] are fixed proposals: their row is
+   the one-hot of the drafted token, read as such in the kernel (the stored row there is never read), which is what
+   the stock path writes into its gathered copy (`interface._fixed_proposals`).
    Per (row, position, chunk) it also records whether the residual of candidate emitted row j has an entry above 0 or
    a NaN, and whether draft row j fails the distribution check (an entry outside [0, 1] or NaN).
 2. `torch.sum(-1)` of each [B, V] position slice: the stock reduction on a tensor of the stock shape and layout, so
@@ -23,7 +26,8 @@ look-ahead residuals, distribution checks, emitted row and output assembly). Her
 Contract (shapes, dtypes and layouts only, so a CUDA-graph capture and its replays decide alike): contiguous 16-byte
 aligned FP32 target probs [B, K + 1, V] with V % 4 == 0 and 1 <= K <= 16, FP32 draft rows with a unit last stride
 (the per-slot store [slots, >= K, >= V] with int64 slot ids, or [B, K, V]), contiguous int32 drafted tokens [B, K],
-contiguous int64 seeds and offsets [B]. Anything else declines and the stock verification runs.
+contiguous int64 seeds and offsets [B], and no `prob_lens` or a contiguous int32 [B] one. Anything else declines and
+the stock verification runs.
 """
 
 from __future__ import annotations
@@ -32,9 +36,13 @@ from typing import Callable, Optional, Tuple
 
 import torch
 
+from tensorrt_llm.logger import logger
+
 #: The largest draft length and the vocabulary entries per CTA of the kernels (csrc/specBlockVerify.h).
 MAX_DRAFTS = 16
 CHUNK = 8192
+_TAG = "[M3.1 sm103 DEP]"
+_LOGGED = set()
 
 
 class _Ops:
@@ -59,6 +67,7 @@ def _takes(
     target_probs: torch.Tensor,
     seed: torch.Tensor,
     offset: torch.Tensor,
+    prob_lens: Optional[torch.Tensor],
 ) -> bool:
     if (
         not isinstance(target_probs, torch.Tensor)
@@ -91,6 +100,14 @@ def _takes(
             or t.device != device
         ):
             return False
+    if prob_lens is not None and (
+        not isinstance(prob_lens, torch.Tensor)
+        or prob_lens.dtype != torch.int32
+        or tuple(prob_lens.shape) != (batch,)
+        or not prob_lens.is_contiguous()
+        or prob_lens.device != device
+    ):
+        return False
     if (
         not isinstance(draft, torch.Tensor)
         or draft.device != device
@@ -124,18 +141,27 @@ def verify(
     seed: torch.Tensor,
     offset: torch.Tensor,
     sample_emitted: Callable[[torch.Tensor], torch.Tensor],
+    prob_lens: Optional[torch.Tensor] = None,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """The block verify override: `block_verify`'s (accepted tokens int32 [B, K + 1], counts int32 [B]) for the
-    step, or None (nothing written) outside the contract."""
-    if not _takes(draft, slot_ids, draft_tokens, target_probs, seed, offset):
+    step, with positions j >= prob_lens[r] fixed proposals when `prob_lens` is given, or None (nothing written)
+    outside the contract."""
+    if not _takes(draft, slot_ids, draft_tokens, target_probs, seed, offset, prob_lens):
         return None
+    key = (slot_ids is not None, prob_lens is not None)
+    if key not in _LOGGED:
+        _LOGGED.add(key)
+        logger.info(
+            f"{_TAG} block verification: draft rows {'read by slot' if key[0] else 'as given'}, "
+            f"fixed proposals {'in place' if key[1] else 'none'}"
+        )
     batch, rows, vocab = (int(s) for s in target_probs.shape)
     num_drafts = rows - 1
     device = target_probs.device
     chunks = (vocab + CHUNK - 1) // CHUNK
     residual = torch.empty((num_drafts - 1, batch, vocab), dtype=torch.float32, device=device)
     flags = torch.empty((batch, num_drafts, chunks), dtype=torch.uint8, device=device)
-    _Ops.residual(target_probs, draft, slot_ids, draft_tokens, residual, flags)
+    _Ops.residual(target_probs, draft, slot_ids, draft_tokens, prob_lens, residual, flags)
     # The stock look-ahead sums: one reduction of a contiguous [B, V] tensor per position.
     mass = torch.empty((num_drafts - 1, batch), dtype=torch.float32, device=device)
     for j in range(num_drafts - 1):
@@ -147,6 +173,7 @@ def verify(
         draft,
         slot_ids,
         draft_tokens,
+        prob_lens,
         mass,
         flags,
         seed,
@@ -162,7 +189,7 @@ def verify(
 
 
 def install(worker) -> bool:
-    """Bind this ModelCore's ops and install `verify` on `worker`; once, at load."""
+    """Bind this ModelCore's ops and install `verify` on `worker`, reading fixed proposals in place; once, at load."""
     from .. import native_ops
 
     bind(native_ops)

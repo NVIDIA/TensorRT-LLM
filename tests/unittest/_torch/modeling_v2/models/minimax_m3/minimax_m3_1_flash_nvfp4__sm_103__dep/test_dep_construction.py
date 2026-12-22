@@ -5,6 +5,7 @@ refusal or in a later area's `install`) gives every process-wide value its areas
 raises the original error; one that succeeds keeps them. The attention, layers and spec areas run for real on stub
 ops and a stub model; the MegaMoE area, whose kernel imports need a GPU build, is a stand-in. CPU only."""
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -224,7 +225,10 @@ def construct(monkeypatch):
             self.model = SimpleNamespace(layers=[layer])
             self.spec_worker = SimpleNamespace(
                 max_draft_len=_DRAFT_LEN,
-                enable_block_verify_override=lambda verify: True,
+                # Installed only if it takes the fixed-proposal lengths (the count the construction records).
+                enable_block_verify_override=lambda verify: (
+                    "prob_lens" in inspect.signature(verify).parameters
+                ),
                 enable_batch_slot_writes=lambda enabled: True,
             )
             self.draft_model = SimpleNamespace()
@@ -312,6 +316,7 @@ def test_successful_construction_keeps_its_process_wide_values(construct, previo
     assert lmhead_tp._WIDE == [lmhead_tp.WIDE_GROUP[_WORLD_SIZE]]
     assert markov_vp._NUM_POS == [_DRAFT_LEN]
     assert block_verify._Ops.residual.sentinel == "bound residual"
+    assert model._dep_installed["spec"]["block verification"] == 1
     assert model.draft_model.draft_kv_dtype is torch.float8_e4m3fn
     assert model._dep_installed["spec"]["FP8 draft KV pool"] == 1
     assert op.BlackwellInferenceMegaMoE is _DepKernel

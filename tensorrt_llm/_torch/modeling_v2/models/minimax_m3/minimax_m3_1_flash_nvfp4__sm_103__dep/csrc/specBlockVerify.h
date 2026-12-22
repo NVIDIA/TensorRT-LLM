@@ -36,6 +36,8 @@ constexpr int kBlockVerifyChunk = 8192;
 
 //! Draft rows of request r are `draft + srow * draftRowStride + j * draftPosStride` (srow = slotIds[r], or r when
 //! slotIds is null). `target` is FP32 [batch, numDrafts + 1, vocab] contiguous, `tokens` int32 [batch, numDrafts].
+//! With `probLens` (int32 [batch], or null), draft positions j >= probLens[r] are fixed proposals: their row is read as
+//! the one-hot of the drafted token, never from `draft`.
 struct BlockVerifyRows
 {
     float const* target;
@@ -44,6 +46,7 @@ struct BlockVerifyRows
     int64_t draftRowStride;
     int64_t draftPosStride;
     int32_t const* tokens;
+    int32_t const* probLens;
     int batch;
     int numDrafts;
     int64_t vocab;

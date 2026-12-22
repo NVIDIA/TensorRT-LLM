@@ -5,7 +5,10 @@
 * Block verification (`spec.block_verify`) gives `block_verification.block_verify`'s accepted tokens and counts, and
   hands the emitted-token sampler the same weights, bit for bit: per-slot draft store read in place and gathered rows,
   vocabularies of one chunk and across a chunk boundary, drafts that are not distributions or give their token no mass,
-  and a draft that equals the target.
+  and a draft that equals the target. With fixed proposals (`prob_lens`), read in place, it gives what the stock path
+  gives on the gathered rows with those positions one-hot (`interface._fixed_proposals`), without reading the stored
+  rows there: no, some and every position fixed, a padding row (length 0), a drafted token outside the vocabulary,
+  and in a CUDA graph replayed with other lengths; operands outside the contract decline.
 * The step tail's verify launch gives the strict acceptance (natural, fixed and fractional forced acceptance with the
   same counter bump) and the KV-length increment and rewind amount, and its post launch the next input tokens and the
   rewind, as the stock lines do.
@@ -156,6 +159,149 @@ def test_block_verify_matches_stock(vocab, num_drafts, edge, in_place):
         assert got is not None
         assert torch.equal(got[0], expected[0]) and torch.equal(got[1], expected[1])
         assert torch.equal(seen[0].view(torch.int32), seen_stock[0].view(torch.int32))
+
+
+def _fixed_proposal_case(g, num_drafts, vocab, lens):
+    """Operands with fixed proposals from `lens` on; the store holds NaN there, which a read would carry out."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep import (  # noqa: E501
+        native_ops,
+    )
+
+    block_verify.bind(native_ops)
+    batch = len(lens)
+    logits = torch.randn(batch, num_drafts + 1, vocab, device="cuda", generator=g) * 3
+    target = torch.softmax(logits, -1).contiguous()
+    draft = torch.softmax(
+        logits[:, :num_drafts]
+        + torch.randn(batch, num_drafts, vocab, device="cuda", generator=g) * 0.5,
+        -1,
+    )
+    tokens = torch.multinomial(draft.reshape(-1, vocab), 1, generator=g).reshape(batch, num_drafts)
+    tokens = tokens.to(torch.int32)
+    seed = torch.randint(0, 2**62, (batch,), device="cuda", generator=g)
+    offset = torch.randint(0, 2**40, (batch,), device="cuda", generator=g)
+    slots = batch + 3
+    store = torch.rand(slots, num_drafts + 2, vocab + 64, device="cuda", generator=g)
+    slot_ids = torch.randperm(slots, device="cuda", generator=g)[:batch].contiguous()
+    store[slot_ids, :num_drafts, :vocab] = draft
+    for r, n in enumerate(lens):
+        store[slot_ids[r], n:num_drafts] = float("nan")
+    prob_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
+    return target, tokens, seed, offset, store, slot_ids, prob_lens
+
+
+@needs_sm103
+@pytest.mark.parametrize(
+    "vocab, lens",
+    [
+        (8196, [7, 7, 7]),
+        (8196, [0, 3, 7]),
+        (8196, [1, 6, 2]),
+        (8196, [0, 0, 0]),
+        (200064, [7, 4]),
+        (200064, [0, 7, 2, 5]),
+    ],
+)
+def test_block_verify_reads_fixed_proposals_in_place(vocab, lens):
+    from tensorrt_llm._torch.speculative.interface import _fixed_proposals
+
+    g = torch.Generator(device="cuda")
+    g.manual_seed(vocab + 17 * sum(lens) + len(lens))
+    num_drafts = 7
+    target, tokens, seed, offset, store, slot_ids, prob_lens = _fixed_proposal_case(
+        g, num_drafts, vocab, lens
+    )
+    if lens[0] < num_drafts:
+        # A drafted token outside the vocabulary at a fixed position: an all-zero proposal row.
+        tokens[0, num_drafts - 1] = vocab + 5
+    rows = _fixed_proposals(store[slot_ids, :num_drafts, :vocab], tokens, prob_lens)
+    seen_stock, seen = [], []
+    expected = stock_bv.block_verify(
+        tokens,
+        rows,
+        target,
+        stock_bv.counter_uniforms(seed, offset, num_drafts),
+        sample_emitted=_recording_sampler(seed, offset, seen_stock),
+    )
+    got = block_verify.verify(
+        store,
+        slot_ids,
+        tokens,
+        target,
+        seed,
+        offset,
+        _recording_sampler(seed, offset, seen),
+        prob_lens=prob_lens,
+    )
+    assert got is not None
+    assert torch.equal(got[0], expected[0]) and torch.equal(got[1], expected[1])
+    assert torch.equal(seen[0].view(torch.int32), seen_stock[0].view(torch.int32))
+
+
+@needs_sm103
+def test_block_verify_fixed_proposals_replay_in_a_cuda_graph():
+    """Captured with fixed proposals, the graph's replays follow the lengths written into its input (and never read
+    the stored rows of the positions they fix)."""
+    from tensorrt_llm._torch.speculative.interface import _fixed_proposals
+
+    g = torch.Generator(device="cuda")
+    g.manual_seed(5)
+    num_drafts, vocab = 7, 200064
+    target, tokens, seed, offset, store, slot_ids, prob_lens = _fixed_proposal_case(
+        g, num_drafts, vocab, [num_drafts, num_drafts, num_drafts]
+    )
+    clean = store.clone()
+
+    def sample(weights):
+        return weights.argmax(-1)
+
+    block_verify.verify(store, slot_ids, tokens, target, seed, offset, sample, prob_lens=prob_lens)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = block_verify.verify(
+            store, slot_ids, tokens, target, seed, offset, sample, prob_lens=prob_lens
+        )
+    assert out is not None
+    for lens in ([num_drafts] * 3, [0, 3, 7], [5, 0, 1]):
+        prob_lens.copy_(torch.tensor(lens, dtype=torch.int32))
+        store.copy_(clean)
+        for r, n in enumerate(lens):
+            store[slot_ids[r], n:num_drafts] = float("nan")
+        seed.add_(1)
+        graph.replay()
+        torch.cuda.synchronize()
+        rows = _fixed_proposals(store[slot_ids, :num_drafts, :vocab], tokens, prob_lens)
+        want = stock_bv.block_verify(
+            tokens,
+            rows,
+            target,
+            stock_bv.counter_uniforms(seed, offset, num_drafts),
+            sample_emitted=sample,
+        )
+        assert torch.equal(out[0], want[0]) and torch.equal(out[1], want[1]), lens
+
+
+@needs_sm103
+def test_block_verify_declines_fixed_proposals_outside_the_contract():
+    target = torch.full((2, 8, 4096), 1 / 4096, device="cuda")
+    draft = torch.full((2, 7, 4096), 1 / 4096, device="cuda")
+    tokens = torch.zeros(2, 7, dtype=torch.int32, device="cuda")
+    seed = torch.zeros(2, dtype=torch.int64, device="cuda")
+
+    def never(weights):
+        raise AssertionError("a declined call draws nothing")
+
+    for prob_lens in (
+        torch.zeros(2, dtype=torch.int64, device="cuda"),
+        torch.zeros(3, dtype=torch.int32, device="cuda"),
+        torch.zeros(4, dtype=torch.int32, device="cuda")[::2],
+        torch.zeros(2, dtype=torch.int32),
+    ):
+        assert (
+            block_verify.verify(draft, None, tokens, target, seed, seed, never, prob_lens=prob_lens)
+            is None
+        )
 
 
 @needs_sm103
