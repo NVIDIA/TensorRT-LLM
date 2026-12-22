@@ -1304,11 +1304,16 @@ def test_selection_forward_key_names_one_forward(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.parametrize("swa_only", [False, True])
 @pytest.mark.parametrize("attention_dp", [False, True])
 @pytest.mark.parametrize("enable_cuda_graph", [False, True])
+@pytest.mark.parametrize("batch,draft_width,tokens,expected", [(2, 1, 8, 2), (8, 6, 32, 32)])
 def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     monkeypatch: pytest.MonkeyPatch,
     swa_only: bool,
     attention_dp: bool,
     enable_cuda_graph: bool,
+    batch: int,
+    draft_width: int,
+    tokens: int,
+    expected: int,
 ) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend, prims_ts
     from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_bank import (
@@ -1316,7 +1321,9 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
         main_record_owners_reserved_rows,
         main_records_rows_limit,
     )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import decode_capacity
 
+    assert decode_capacity(batch, draft_width, tokens) == expected
     monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "auto")
     monkeypatch.setattr(backend, "is_sm_100f", lambda: True)
     monkeypatch.setattr(backend, "get_sm_version", lambda: 100)
@@ -1372,13 +1379,16 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     config = SimpleNamespace(
         pretrained_config=SimpleNamespace(**config_layout, num_attention_heads=128),
         sparse_attention_config=SimpleNamespace(use_fp8_staging=None),
-        spec_config=None,
+        spec_config=SimpleNamespace(tokens_per_gen_step=draft_width) if draft_width > 1 else None,
         # PrimTS is the default only on the fp8 KV cache, which the model loader records here.
         extra_attrs={"kv_cache_dtype": "fp8"},
     )
     mapping = SimpleNamespace(enable_attention_dp=attention_dp, tp_size=2)
     kwargs = dict(
-        max_batch_size=2, max_num_tokens=8, max_seq_len=512, enable_cuda_graph=enable_cuda_graph
+        max_batch_size=batch,
+        max_num_tokens=tokens,
+        max_seq_len=512,
+        enable_cuda_graph=enable_cuda_graph,
     )
     automatic = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
     widths = {128} if swa_only else {128, 640}
@@ -1387,11 +1397,10 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     for device, heads, _, queries, generation_queries, main_pool_rows in calls:
         assert device == torch.device("cuda", 0)
         assert heads == (128 if attention_dp else 64)
-        assert queries == 8
-        # One generation step of max_batch_size requests, one token each without drafts.
-        assert generation_queries == 2
+        assert queries == tokens
+        assert generation_queries == expected
         # max_batch_size requests of max_seq_len rows at the KV source's ratio of 1.
-        assert main_pool_rows == (0 if swa_only else 2 * 512)
+        assert main_pool_rows == (0 if swa_only else batch * 512)
     config.sparse_attention_config.use_fp8_staging = True
     native = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
     assert automatic == native + 101 * len(widths)

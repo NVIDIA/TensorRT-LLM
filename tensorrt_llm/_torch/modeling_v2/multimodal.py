@@ -36,6 +36,9 @@ _LANGUAGE_MODEL_CLASS_ATTRIBUTES = {
     "moe_impls_honored": frozenset(),
     "draft_moe_impls_honored": frozenset(),
     "supports_nvfp4_kv_cache": False,
+    "resets_recurrent_state_in_context": False,
+    "inforward_snapshot_min_main": 0,
+    "inforward_snapshot_max_tail": 0,
 }
 
 
@@ -262,6 +265,14 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
     @property
     def spec_worker(self) -> SpecWorkerBase | None:
         return self.llm.spec_worker
+
+    @property
+    def samples_from_vocab_shards(self) -> bool:
+        return bool(getattr(self.llm, "samples_from_vocab_shards", False))
+
+    @property
+    def runtime_hooks(self) -> Any:
+        return getattr(self.llm, "runtime_hooks", None)
 
     def apply_llm_torch_compile(self, *, backend, fullgraph: bool) -> None:
         """Compile only the language model's core; the tower stays eager."""

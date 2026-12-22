@@ -399,9 +399,18 @@ class _Pack:
         check: bool,
         parallel_scatter: bool = False,
         in_graph: Optional[InGraph] = None,
+        *,
+        numa_local_pinned_buffers: bool = False,
     ) -> None:
+        if numa_local_pinned_buffers:
+            from tensorrt_llm._torch.pyexecutor.numa_pinned import pinned_buffer_factories
+
+            host_empty, host_zeros = pinned_buffer_factories(device)
+        else:
+            host_empty, host_zeros = torch.empty, torch.zeros
+
         self.host = [
-            torch.empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
+            host_empty(self.CAPACITY, dtype=torch.uint8, pin_memory=prefer_pinned())
             for _ in range(self.RING)
         ]
         self.events: list[Optional[torch.cuda.Event]] = [None] * self.RING
@@ -454,7 +463,7 @@ class _Pack:
             self.staged_ready.record(self.copy_stream)
             self.prologue_done.record(self.copy_stream)
         if in_graph is not None:
-            self.ghost = torch.zeros(
+            self.ghost = host_zeros(
                 self.GRAPH_WINDOW, dtype=torch.uint8, pin_memory=prefer_pinned()
             )
             # Recorded by every replayed prologue right after it copied the window (an event node).
@@ -774,11 +783,27 @@ class DeviceCopier:
     ``expect_landed``; any other early reader reads the poison.
     """
 
-    def __init__(self, plan: CopyPlan, device: torch.device) -> None:
+    def __init__(
+        self, plan: CopyPlan, device: torch.device, *, numa_local_pinned_buffers: bool = False
+    ) -> None:
+        """Create the copier for one engine.
+
+        Args:
+            plan: Copy sites and flush rules for the engine.
+            device: CUDA device that receives the copies.
+            numa_local_pinned_buffers: Prefer the GPU's NUMA node for the merge pack's
+                pinned host buffers. Defaults to False.
+        """
         self.plan = plan
         self.check = CHECK_MODE
         self._pack = (
-            _Pack(device, self.check, plan.parallel_scatter, plan.final_flush)
+            _Pack(
+                device,
+                self.check,
+                plan.parallel_scatter,
+                plan.final_flush,
+                numa_local_pinned_buffers=numa_local_pinned_buffers,
+            )
             if plan.merge
             else None
         )

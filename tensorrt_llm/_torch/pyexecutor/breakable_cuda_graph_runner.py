@@ -15,7 +15,7 @@ from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
 from ..attention.metadata.core import TrtllmCoreMetadata
-from ..memory_buffer_utils import clear_memory_buffers_for_pool, retire_memory_buffers_for_pool
+from ..memory_buffer_utils import retire_memory_buffers_for_pool
 from ..models.modeling_utils import timing_metric
 from ..nccl_window_graph import (
     abandon_nccl_window_graph_owner,
@@ -485,6 +485,7 @@ class BreakableCUDAGraphRunner:
         eager_on_graph). Other replays only replay break graphs."""
         if self._state != BreakableCUDAGraphRunnerState.IDLE:
             raise RuntimeError(f"Cannot capture break graphs while runner is {self._state.value}")
+        promote_synchronized_nccl_window_releases()
         created_break_pool = self._break_graph_pool is None
         if created_break_pool:
             self._break_graph_pool = torch.cuda.graph_pool_handle()
@@ -517,7 +518,8 @@ class BreakableCUDAGraphRunner:
                     if key not in prior_keys:
                         fn.graphs.pop(key).reset()
             if created_break_pool and self._break_graph_pool is not None:
-                clear_memory_buffers_for_pool(self._break_graph_pool)
+                # Capture failure can be rank-local; do not return this pool to reuse.
+                abandon_nccl_window_graph_owner(self._break_graph_pool)
                 self._break_graph_pool = None
             raise
         finally:
@@ -594,7 +596,7 @@ class BreakableCUDAGraphRunner:
             if self._memory_pool is not None:
                 release_nccl_window_graph_owner(self._memory_pool)
             if self._break_graph_pool is not None:
-                clear_memory_buffers_for_pool(self._break_graph_pool)
+                release_nccl_window_graph_owner(self._break_graph_pool)
         else:
             if self._memory_pool is not None:
                 retire_memory_buffers_for_pool(self._memory_pool)
@@ -610,3 +612,4 @@ class BreakableCUDAGraphRunner:
         self._break_graph_pool = None
         if self._capture_on_current_stream:
             self._capture_stream = None
+        torch.cuda.empty_cache()
