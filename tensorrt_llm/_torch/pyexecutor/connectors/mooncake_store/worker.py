@@ -864,6 +864,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """In chain mode a writing role keeps the host tier and puts what it drops to the pool."""
         return self._host_tier_chain and self._config.role.saves
 
+    @property
+    def shares_prefixes_across_ranks(self) -> bool:
+        """Whether this server's own prompts reach the pool and load back on any rank.
+
+        Only role `both` without `host_tier_chain` qualifies. A `consumer`
+        never saves the prompts this server computes, and a `producer` never
+        loads. Under the chain, a page reaches the pool only when the host tier
+        drops it, and an exclusive pool removes the copy a rank loads.
+        `validate_attention_dp_config` rejects role `both` on aggregated
+        attention DP, so under attention DP only a disaggregated server
+        reports True.
+        """
+        role = self._config.role
+        return role.saves and role.loads and not self._host_tier_chain
+
     def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
         self._kv_cache_manager = kv_cache_manager
 

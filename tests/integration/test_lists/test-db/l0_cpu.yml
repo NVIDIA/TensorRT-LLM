@@ -127,11 +127,11 @@ l0_cpu:
   # Kimi K3 kernels: source parity with V1 / the reference.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_situ/test_k3r_situ.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_rms_norm_gated/test_k3r_rms_norm_gated.py
-  # mistral_large4 targets' cpu_only tests (weight manifests, engine configs, tiny-config
-  # slicing and loading). Run with -m cpu_only, this entry collects only the marked files; the
-  # rest of unittest/_torch/modeling_v2 needs a GPU. Cases that read the checkpoint skip when it
-  # is not under LLM_MODELS_ROOT.
-  - unittest/_torch/modeling_v2/models/mistral_large4
+  # mistral_large4 targets' cpu_only tests (weight manifests, deployment checks, and host
+  # planning regressions). Run with -m cpu_only, this entry collects only the marked files;
+  # multi-rank sm_107 collective suites are ignored because they are registered in
+  # _NO_CI_STAGE pending multi-GPU GR100 stages.
+  - unittest/_torch/modeling_v2/models/mistral_large4 --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py
   - unittest/_torch/models/test_minimax_m3.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: its device-free (cpu_only) tests; the stage's -m cpu_only collects
   # only them. The comm tests run 2 to 8 ranks.
@@ -191,8 +191,9 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_native_cmake.py
   - unittest/_torch/visual_gen/test_visual_gen_args.py
   - unittest/_torch/visual_gen/test_wan_timestep_routing.py
-  - unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
+  - unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
   - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_explicit_head_plan_subgroup_rejected
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_fullgraph_plan_validation
@@ -374,6 +375,8 @@ l0_cpu:
   # The qwen4_exp default target's cpu_only tests (its routing among them); this stage runs
   # -m cpu_only, so the directory's GPU tests are left to l0_b300's modeling_v2 entry.
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default
+  # The qwen4_exp shared ops cpu_only tests (operand checks, codecs, launch-plan sweeps).
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops
   # Qwen4-35B-A3B routing, weight manifests and the shared vision rotary embedding.
   - unittest/_torch/modeling_v2/models/qwen4_exp/common
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default
@@ -394,6 +397,12 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_state_pool.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_cache_manager.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_validate_request.py
+  # Qwen3.6-27B FP8 SM120 TP4: the family-level routing and runtime-option tests, and the
+  # device-free (cpu_only) tests of the ModelCore. With -m cpu_only, this stage collects only the
+  # files that carry the marker.
+  - unittest/_torch/modeling_v2/models/qwen3_5/test_routing_fp8_sm120_tp4.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/test_runtime_options_fp8_sm120_tp4.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_routing.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_input.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_remote_tail.py
@@ -428,6 +437,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/test_modeling_v2_ci_selection.py
   - unittest/_torch/modeling_v2/test_modeling_v2_e2e_runner.py
   - unittest/_torch/modeling_v2/test_modeling_v2_contracts.py
+  - unittest/_torch/modeling_v2/test_modeling_v2_sass_pdl.py
   - unittest/_torch/modeling_v2/test_modeling_v2_multimodal.py
   - unittest/_torch/modeling_v2/test_modeling_v2_rank_agreement.py
   - unittest/_torch/modeling_v2/test_modeling_v2_env_scope.py
