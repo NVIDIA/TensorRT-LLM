@@ -759,6 +759,7 @@ def test_cancelled_overlap_request_retires_at_the_existing_post_sampler_boundary
     executor.perf_manager = Mock()
     executor.iter_counter = 0
     executor.stream_interval = 1
+    executor.gen_first_emit_at_stream_interval = False
     events = []
     executor.kv_cache_manager.update_resources.side_effect = lambda *args: events.append("update")
     executor.resource_manager.free_resources.side_effect = lambda req: events.append("free")
@@ -838,6 +839,7 @@ def _prepare_generation_harvest(executor: PyExecutor, requests: list[LlmRequest]
     executor.perf_manager = Mock()
     executor.iter_counter = 0
     executor.stream_interval = 1
+    executor.gen_first_emit_at_stream_interval = False
     executor.max_draft_len = 0
 
 
@@ -1477,6 +1479,7 @@ def test_receive_outcome_does_not_depend_on_cancellation_cleanup_order(
     executor.perf_manager = Mock()
     executor.iter_counter = 0
     executor.stream_interval = 1
+    executor.gen_first_emit_at_stream_interval = False
     executor.force_terminate_ctx_for_partial_reuse = False
     watchdog = RetirementWatchdog(Mock(), clock=lambda: 0.0)
     session, aux = _published_receive(executor, request, watchdog=watchdog)

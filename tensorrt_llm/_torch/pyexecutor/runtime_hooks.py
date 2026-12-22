@@ -386,6 +386,13 @@ class RuntimeHooks:
     # tag back, so the iteration-1 chunk can carry no content). Emission only;
     # tokens are unchanged. 1 keeps the stock schedule.
     first_content_emit_iters: int = 1
+    # Streaming on a disaggregated generation worker: a generation-only request's first response waits for decoding
+    # iteration stream_interval (or its finish) like every later one, instead of going out on its first generation
+    # step. The context worker produced the first token, so the client's first streamed text then carries the
+    # tokens of the whole interval. Emission only; tokens are unchanged. Off keeps the stock schedule.
+    # MV2-EXCEPTION(modelcore): engine executor loop - gen_first_emit_at_stream_interval: when a generation-only
+    # request's first response is emitted; response emission is the executor's.
+    gen_first_emit_at_stream_interval: bool = False
     # On SM107, run FlashInfer's CuTe DSL MXFP8 GEMM above 32 rows at the pinned tuned tactics of
     # custom_ops/mxfp8_cute_pinned_tactics (bitwise the default tactic's output, faster). The GEMM runner does not
     # know the model, so the executor arms the table process-wide when the model opts in.
@@ -558,6 +565,12 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_max_wait_passes: the aging threshold of shortest-uncached-
     # first ordering; context ordering is the scheduler's.
     ctx_srpt_max_wait_passes: Optional[int] = None
+    # With ctx_srpt_aging: a waiting context request's wait restarts whenever its prefill advances, and every aged
+    # request goes ahead of the shortest-first order, longest wait first (in place of aging from arrival with one aged
+    # slot ahead). Aging then only lifts a request the shortest-first order has stopped serving.
+    # MV2-EXCEPTION(modelcore): engine scheduler - ctx_srpt_aging_from_progress: when shortest-uncached-first aging
+    # restarts and how aged requests are ordered; context ordering is the scheduler's.
+    ctx_srpt_aging_from_progress: bool = False
     # Replay a failed first context chunk's outcome (SKIP or preemption) while the pool's page counts are unchanged,
     # instead of a real attempt every pass (chunked prefill only). Passed to the KV cache manager V2 scheduler;
     # TRTLLM_CTX_OOP_RETRY_GATE=1 / 0 turns it on / off either way.

@@ -6511,6 +6511,7 @@ def create_py_executor_resources(
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
             srpt_max_wait_passes=model_hooks.ctx_srpt_max_wait_passes,
+            srpt_aging_from_progress=model_hooks.ctx_srpt_aging_from_progress,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
             native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
