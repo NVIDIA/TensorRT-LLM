@@ -8,13 +8,24 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 
-def placement_refusal(config: ModelConfig, layout: tuple[int, int, bool, int, int]) -> str | None:
+def placement_refusal(
+    config: ModelConfig, args: TorchLlmArgs, layout: tuple[int, int, bool, int, int]
+) -> str | None:
     """Return the unmet placement requirement, or None when the placement is executable."""
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+
+    # The initial preference lookup has the serving arguments but the loader
+    # only attaches the resolved placement to ModelConfig for the second pass.
     lb = config.moe_load_balancer
     if lb is None:
+        lb = args.moe_config.load_balancer
+    if lb is None:
         return None
+    if not isinstance(lb, MoeLoadBalancerConfig):
+        return "moe_config.load_balancer (unset or a fixed static expert placement)"
     if lb.mode != "standard" or lb.layer_updates_per_iter or lb.warmup_placement is not None:
         return "Ergo supports only fixed static expert slots, without placement updates or warmup swaps"
     if layout not in ((8, 2, False, 1, 8), (16, 4, False, 1, 16)):
