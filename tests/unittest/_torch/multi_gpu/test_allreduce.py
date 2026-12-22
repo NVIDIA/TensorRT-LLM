@@ -111,7 +111,7 @@ def test_twoshot_fallback_warning_once():
                 pynvml.NVML_P2P_CAPS_INDEX_NVLINK)
             if status != pynvml.NVML_P2P_STATUS_OK:
                 pytest.skip("Requires NVLink between CUDA devices 0 and 1")
-    except pynvml.NVMLError_NotSupported:
+    except pynvml.nvmlExceptionClass(pynvml.NVML_ERROR_NOT_SUPPORTED):
         pytest.skip("Requires NVLink topology query support")
     finally:
         pynvml.nvmlShutdown()
