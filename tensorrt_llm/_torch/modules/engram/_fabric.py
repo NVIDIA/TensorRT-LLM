@@ -165,20 +165,24 @@ class FabricShard:
     def candidates(
         self, nbytes: int, replicas: int, timeout_s: float
     ) -> Iterator[tuple[bytes, int, int]]:
-        """Try all publishers of a replica before dropping it from the polling set."""
+        """Try each published record once, including replacements up to the deadline."""
         reader = socket.gethostname().encode()
-        pending = {self._key(i).hex(): i for i in range(replicas)}
+        keys = {self._key(i).hex(): i for i in range(replicas)}
+        tried: set[str] = set()
         deadline = time.monotonic() + timeout_s
-        with _open_directory(self.directory) as fd:
-            while pending:
-                # A new directory listing also avoids cached negative lookups on NFS.
+        while True:
+            # Take a final snapshot even if a previous import used the remaining time.
+            last_poll = time.monotonic() >= deadline
+            # Reopen for NFS close-to-open revalidation. A held descriptor can give a stale listing.
+            with _open_directory(self.directory) as fd:
                 names = [
                     name
                     for name in os.listdir(fd)
-                    if name.endswith(".fabric") and name.partition(".")[0] in pending
+                    if name.endswith(".fabric")
+                    and name not in tried
+                    and name.partition(".")[0] in keys
                 ]
                 names.sort(key=lambda name: hashlib.sha256(reader + os.fsencode(name)).digest())
-                seen = set()
                 for name in names:
                     key = name.partition(".")[0]
                     try:
@@ -188,18 +192,20 @@ class FabricShard:
                     except (OSError, ValueError) as error:
                         logger.warning(
                             f"Engram layer {self.layer} shard {self.rank}: invalid replica "
-                            f"{pending[key]} in {self.directory} ({error})"
+                            f"{keys[key]} in {self.directory} ({error})"
                         )
                     else:
                         yield descriptor
-                    seen.add(key)
-                for key in seen:
-                    del pending[key]
-                if pending:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(
-                            f"Missing Engram replicas {sorted(pending.values())} in "
-                            f"{self.directory} after {timeout_s}s"
-                        )
-                    time.sleep(min(0.25, remaining))
+                    # A restarted owner can publish a new name for the same replica.
+                    tried.add(name)
+            if last_poll:
+                found = {name.partition(".")[0] for name in tried}
+                missing = sorted(i for key, i in keys.items() if key not in found)
+                if missing:
+                    raise TimeoutError(
+                        f"Missing Engram replicas {missing} in {self.directory} after {timeout_s}s"
+                    )
+                return
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(0.25, remaining))

@@ -23,7 +23,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -116,7 +116,7 @@ def test_refuse_unsafe_handles(tmp_path: Path) -> None:
     unsafe = _fabric.FabricShard(str(link / "private"), "checkpoint", 0, 0, 100, 1)
     with pytest.raises(OSError):
         unsafe.publish(host, 0)
-    with pytest.raises(OSError):
+    with pytest.raises(NotADirectoryError):
         next(unsafe.candidates(1, 1, 0))
     assert path.is_symlink()
     path.unlink()
@@ -243,8 +243,32 @@ def test_replica_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
     clock.sleep.side_effect = advance
     monkeypatch.setattr(_fabric, "time", clock)
-    with pytest.raises(TimeoutError):
-        next(shard.candidates(4096, 2, 0.1))
+    with patch.object(_fabric, "_open_directory", wraps=_fabric._open_directory) as opener:
+        with pytest.raises(TimeoutError):
+            next(shard.candidates(4096, 2, 0.1))
+        assert opener.call_args_list.count(call(str(tmp_path))) == 2
+    clock.sleep.assert_called_once_with(0.1)
+
+
+@pytest.mark.cpu_only
+def test_restarted_publisher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
+    host = Mock(size=4096, granularity=4096)
+    host.export_fabric.side_effect = [bytes(64), bytes(range(64))]
+    shard.publish(host, 0)
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+
+    def restart(seconds: float) -> None:
+        clock.monotonic.return_value += seconds
+        shard.publish(host, 0)
+
+    clock.sleep.side_effect = restart
+    monkeypatch.setattr(_fabric, "time", clock)
+    records = shard.candidates(4096, 1, 0.1)
+    # Resume after rejecting a stale handle. The original file still exists.
+    assert next(records)[0] == bytes(64)
+    assert list(records) == [(bytes(range(64)), 4096, 4096)]
     clock.sleep.assert_called_once_with(0.1)
 
 
@@ -374,8 +398,10 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 if thread.name == "engram-node-share":
                     thread.join(timeout=5)
 
-        def table(role: str | None, rank: int = 0) -> module.ShardedFp8MultiHeadEmbedding:
-            result = _table(tmp_path, role, rank)
+        def table(
+            role: str | None, rank: int = 0, directory: Path = tmp_path
+        ) -> module.ShardedFp8MultiHeadEmbedding:
+            result = _table(directory, role, rank)
             cleanup.callback(result._release_shared)
             return result
 
@@ -515,3 +541,32 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             ctx.post_load_weights()
             assert ctx._share is None and ctx._fabric_views is None
             assert torch.equal(ctx.weight, weights["weight"][:268])
+
+        # A failed publication must leave the generation group's POSIX mapping usable.
+        unpublished = tmp_path / "unpublished"
+        unpublished.mkdir(mode=0o700)
+        with torch.cuda.device(0):
+            ids_gen = ids.to("cuda:0")
+            failed_owner = table("gen_export", directory=unpublished)
+            with monkeypatch.context() as patch:
+                publish = Mock(side_effect=OSError("cannot publish"))
+                patch.setattr(_fabric.FabricShard, "publish", publish)
+                failed_owner.load_weights([weights])
+                failed_owner.post_load_weights()
+                publish.assert_called_once()
+            joined = table("gen_export", 1, unpublished)
+            joined.load_weights([weights])
+            assert joined._share_source is not None
+            joined.post_load_weights()
+            assert failed_owner._share is not None and joined._share is not None
+            assert not list(unpublished.iterdir())
+            for actual, expected in ((failed_owner, owner), (joined, peer)):
+                assert torch.equal(
+                    actual(ids_gen).view(torch.uint8), expected(ids_gen).view(torch.uint8)
+                )
+        with torch.cuda.device(1):
+            recovered = table("ctx_import", directory=unpublished)
+            recovered.load_weights([weights])
+            recovered.post_load_weights()
+            assert recovered._fabric_views is None and recovered.weight.is_pinned()
+            assert torch.equal(recovered(ids).view(torch.uint8), ctx(ids).view(torch.uint8))

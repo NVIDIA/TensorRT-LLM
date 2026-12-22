@@ -518,10 +518,15 @@ engram_config:
   The two Flash tables can therefore wait up to 120 seconds with the default.
   Zero checks once. This limit applies to polling. Filesystem calls, CUDA calls,
   verification and local loading can take additional time.
+  On NFS, prefer the default close-to-open consistency. With `nocto`, allow extra time
+  for directory caching in `timeout_s`. Check the mount's `acdirmax` value (default 60 seconds).
+  Use a mount with close-to-open consistency if the total exceeds 3600 seconds.
 - The context worker orders available records by its hostname and the record name.
   If only one publisher is ready, all readers can select it. The worker compares every weight
   and scale byte with its checkpoint in bounded chunks. It tries other available records
-  after an invalid handle, a failed import or a mismatch.
+  after an invalid handle, a failed import or a mismatch. It tries each record once
+  and continues polling for new records until it verifies a table or reaches the deadline.
+  This includes replacement records from a restarted generation worker.
 - A grouped allocation can fail before the generation worker publishes a handle.
   The worker then tries per-rank loading. Only the local allocation can trigger
   the existing page-cache eviction policy. Set `TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0`
