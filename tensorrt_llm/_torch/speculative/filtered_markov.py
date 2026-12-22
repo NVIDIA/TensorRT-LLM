@@ -1,0 +1,270 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Prepare a slot-indexed ancestral sampler once per DSpark worker."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+import torch
+import triton
+import triton.language as tl
+
+from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm.logger import logger
+
+from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
+from .interface import _RNG_SLOT_SPAN
+from .linear_block_verify import draft_rng_offsets, zero_padding_rows_inplace
+
+if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
+
+    from ..distributed.ll_exchange import _PeerBuffers
+    from .interface import SpecMetadata
+
+_VOCAB = 262144
+_DIM = 256
+_STEPS = 8
+_TP = 16
+
+
+@triton.jit
+def _gather_anchor(token, weight, out, vocab: tl.constexpr, width: tl.constexpr):
+    index = tl.load(token).to(tl.int64)
+    valid = (index >= 0) & (index < vocab)
+    columns = tl.arange(0, width)
+    row = tl.where(valid, index, 0)
+    values = tl.load(weight + row * width + columns)
+    tl.store(out + columns, tl.where(valid, values, tl.zeros_like(values)))
+
+
+def _supported_weights(w1: torch.Tensor, w2: torch.Tensor) -> bool:
+    return w1.device == w2.device and all(
+        t.is_cuda
+        and t.dtype == torch.bfloat16
+        and t.shape == (_VOCAB, _DIM)
+        and t.is_contiguous()
+        and t.data_ptr() % 16 == 0
+        for t in (w1, w2)
+    )
+
+
+class FilteredMarkovSampler:
+    """Sample one eight-token draft block with shared BF16 Markov tables.
+
+    A worker owns this plan and orders its calls on the decode stream. The distributed
+    launch projects a vocabulary shard on each rank. Without peer buffers each rank
+    computes the full projection with cuBLAS and runs one cluster per position.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        pdl: bool,
+        buffers: _PeerBuffers | None = None,
+        rank: int = 0,
+    ) -> None:
+        import cuda.bindings.driver as cuda
+        import cutlass
+        import cutlass.cute as cute
+
+        from .filtered_markov_kernel import FilteredMarkovKernel
+
+        self.device = device
+        self.pdl = pdl
+        self.distributed = buffers is not None
+        self.buffers = buffers
+        self.start = rank * (_VOCAB // _TP)
+        self.control = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
+        self.flag = torch.zeros(1, dtype=torch.int64, device=device)
+        self.peers = torch.tensor(
+            buffers.peer_ptrs if buffers is not None else [], dtype=torch.int64, device=device
+        )
+        kernel = FilteredMarkovKernel(self.distributed, pdl, GREEDY_TEMPERATURE_THRESHOLD)
+        self._launch: Callable = cute.compile(
+            kernel,
+            *([cutlass.Int64(0)] * 17),
+            *([cutlass.Int32(0)] * 3),
+            cuda.CUstream(torch.cuda.current_stream(device).cuda_stream),
+        )
+
+    @classmethod
+    def prepare(
+        cls, mapping: Mapping, w1: torch.Tensor, w2: torch.Tensor
+    ) -> FilteredMarkovSampler | None:
+        """Agree on the layout, transport and compiled launch across the TP group at load."""
+        from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+        from ..distributed.ll_exchange import _PeerBuffers
+        from ..distributed.mnnvl_memory import MnnvlMemory, TpMnnvlMemory
+        from ..flashinfer_utils import get_env_enable_pdl
+
+        if mapping.tp_size != _TP or mapping.enable_attention_dp or mapping.world_size != _TP:
+            return None
+        comm = TpMnnvlMemory.get_comm(mapping)
+        usable = (
+            IS_CUTLASS_DSL_AVAILABLE
+            and _supported_weights(w1, w2)
+            and torch.cuda.get_device_capability(w1.device) == (10, 3)
+        )
+        capable = (
+            usable
+            and not mpi_disabled()
+            and mapping.is_multi_node()
+            and MnnvlMemory.supports_mnnvl()
+            and torch.cuda.get_device_properties(w1.device).multi_processor_count >= 64
+        )
+        ranks = comm.allgather((mapping.tp_rank, usable, capable, get_env_enable_pdl()))
+        if [r[0] for r in ranks] != list(range(_TP)) or not all(r[1] for r in ranks):
+            return None
+        pdl = all(r[3] for r in ranks)
+        with torch.cuda.device(w1.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Prepare the ancestral sampler before CUDA graph capture")
+            if all(r[2] for r in ranks):
+                # Two epochs of eight BF16 projection rows. Every peer word starts empty.
+                buffers = _PeerBuffers.create_mnnvl(mapping, 2 * _STEPS * _VOCAB * 2, 0xFF, comm)
+                valid = (
+                    buffers is not None
+                    and len(set(buffers.peer_ptrs)) == _TP
+                    and buffers.peer_ptrs[mapping.tp_rank] == buffers.local_ptr
+                )
+                if all(comm.allgather(valid)):
+                    plan = None
+                    try:
+                        plan = cls(w1.device, pdl, buffers, mapping.tp_rank)
+                    except RuntimeError as exc:
+                        logger.warning(f"Cannot prepare the distributed Markov projection: {exc}")
+                    if all(comm.allgather(plan is not None)):
+                        return plan
+            logger.info("Using the replicated Markov projection for ancestral sampling")
+            return cls(w1.device, pdl)
+
+    def _decline_layout(self, operand: str) -> None:
+        # A local fallback would leave the other ranks waiting for this rank's bias shard.
+        if self.distributed:
+            raise RuntimeError(f"Incompatible TP16 Markov sampler {operand} layout")
+
+    def sample(
+        self,
+        logits: torch.Tensor,
+        previous: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        metadata: SpecMetadata,
+        params: tuple[torch.Tensor | None, ...],
+    ) -> torch.Tensor | None:
+        """Read one request's filters and store each conditional proposal in its live slot.
+
+        The caller owns the private FP32 draft logits after vocabulary gather. Only padding
+        can be overwritten. All rank-local addresses are read again for each graph capture.
+        """
+        # The decode window is common to all ranks. Local addresses and strides are not.
+        if logits.shape != (1, _STEPS, _VOCAB):
+            return None
+        slots, out = metadata.batch_slot_ids, metadata.draft_probs
+        if (
+            slots is None
+            or out is None
+            or out.ndim != 3
+            or metadata.dummy_slot_row <= 0
+            or out.shape[0] <= metadata.dummy_slot_row
+            or out.shape[1:] != (_STEPS, _VOCAB)
+            or not _supported_weights(w1, w2)
+            or previous.numel() != 1
+            or previous.dtype not in (torch.int32, torch.int64)
+            or metadata.request_seeds is None
+            or metadata.request_offsets is None
+        ):
+            return self._decline_layout("proposal or weight")
+        slots = slots[:1]
+        seeds = metadata.request_seeds[:1]
+        if (
+            not all(
+                p is not None and p.device == self.device and p.dtype == dtype and p.numel() == 1
+                for p, dtype in zip(
+                    params, (torch.float32, torch.int32, torch.float32, torch.float32), strict=True
+                )
+            )
+            or not all(
+                x.device == self.device and x.is_contiguous()
+                for x in (logits, previous, w1, w2, out, slots, seeds, metadata.request_offsets)
+            )
+            or seeds.shape != (1,)
+            or seeds.dtype != torch.int64
+            or out.dtype != torch.float32
+            or out.data_ptr() % 16
+            or logits.data_ptr() % 16
+        ):
+            return self._decline_layout("input or output")
+        offsets = draft_rng_offsets(
+            metadata.request_offsets, 0, 1, _STEPS, metadata.rng_draft_slot(0), _RNG_SLOT_SPAN
+        )
+        if (
+            offsets is None
+            or zero_padding_rows_inplace(
+                logits.view(_STEPS, _VOCAB), slots, metadata.dummy_slot_row, _STEPS
+            )
+            is None
+        ):
+            return self._decline_layout("offset or padding")
+        import cuda.bindings.driver as cuda
+        import cutlass
+
+        anchor = w1.new_empty((1, _DIM))
+        _gather_anchor[(1,)](previous, w1, anchor, _VOCAB, _DIM, num_warps=1)
+        tokens = logits.new_empty((1, _STEPS), dtype=torch.int32)
+        i64, i32 = cutlass.Int64, cutlass.Int32
+        stream = cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
+        args = (
+            i64(w1.data_ptr()),
+            i64(self.peers.data_ptr()),
+            i64(self.buffers.local_ptr if self.buffers is not None else 0),
+            i64(self.control.data_ptr()),
+            i64(self.flag.data_ptr()),
+            *(i64(t.data_ptr()) for t in params),
+            i64(seeds.data_ptr()),
+            i64(offsets.data_ptr()),
+            i64(slots.data_ptr()),
+            i64(out.data_ptr()),
+            i64(tokens.data_ptr()),
+            i32(self.start),
+        )
+        if self.distributed:
+            self._launch(
+                i64(logits.data_ptr()),
+                i64(w2[self.start :].data_ptr()),
+                i64(anchor.data_ptr()),
+                *args,
+                i32(0),
+                i32(out.size(0)),
+                stream,
+            )
+        else:
+            embeddings = w1.new_empty((2, 1, _DIM))
+            for step in range(_STEPS):
+                bias = torch.nn.functional.linear(anchor, w2)
+                anchor = embeddings[step % 2]
+                self._launch(
+                    i64(logits.data_ptr()),
+                    i64(bias.data_ptr()),
+                    i64(anchor.data_ptr()),
+                    *args,
+                    i32(step),
+                    i32(out.size(0)),
+                    stream,
+                )
+        return tokens

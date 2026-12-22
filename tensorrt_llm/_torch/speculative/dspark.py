@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     from ...llmapi.llm_args import DSparkDecodingConfig
     from ..pyexecutor.llm_request import LlmRequest
     from ..pyexecutor.sampler.penalties import PenaltyState
+    from .filtered_markov import FilteredMarkovSampler
     from .group_sharded_sampling import GroupShardedVerify
     from .logit_edits import LogitEditState
     from .sharded_sampling import VocabShardedSampler
@@ -2450,6 +2451,26 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     """
 
     _tp_sample_mapping: Mapping | None = None
+    _ancestral_sampler: "FilteredMarkovSampler | None" = None
+
+    def enable_fused_ancestral_sampling(self, draft_model: nn.Module) -> bool:
+        """Prepare a filtered Markov sampler after loading the draft head on all TP ranks."""
+        if (
+            self.mapping is None
+            or self.mapping.tp_size != 16
+            or self.mapping.enable_attention_dp
+            or self._tp_sample_mapping is not None
+            or not self.spec_config.use_ancestral_draft_sampling
+            or self.spec_config.max_draft_len != 8
+            or not draft_model.has_markov_head
+        ):
+            return False
+        from .filtered_markov import FilteredMarkovSampler
+
+        self._ancestral_sampler = FilteredMarkovSampler.prepare(
+            self.mapping, draft_model.markov_w1, draft_model.markov_w2
+        )
+        return self._ancestral_sampler is not None
 
     def enable_tp_sample_sync(self) -> None:
         """Share sampled blocks only across ranks serving the same requests."""
@@ -2825,6 +2846,29 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         # full-vocab proposals.
         gen_logits = self.maybe_gather_sharded_draft_logits(gen_logits, spec_metadata)
         vocab = gen_logits.shape[-1]
+        sampler = self._ancestral_sampler
+        if (
+            sampler is not None
+            and not overrides_on
+            and self._tp_sample_mapping is None
+            and num_contexts == 0
+            and batch_size == 1
+            and spec_metadata.advanced_sampling_mode.is_fused
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+        ):
+            tokens = sampler.sample(
+                gen_logits,
+                inputs["first_prev_tokens"],
+                draft_model.markov_w1,
+                draft_model.markov_w2,
+                spec_metadata,
+                self._draft_sampling_params(spec_metadata, 0, 1),
+            )
+            if tokens is not None:
+                spec_metadata.draft_probs_last_dim = vocab
+                return tokens, vocab
         # CUDA-graph padding requests decode from uninitialized state; zero their
         # rows, as advanced_sample_draft_block does, so every draw is legal.
         gen_logits = self._zero_padding_rows(

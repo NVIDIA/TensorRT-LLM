@@ -32,7 +32,7 @@ def _mix_u32(x):
 
 
 @triton.jit
-def _prefix_draws(log_ratios, seed_ptr, offset_ptr, log_weights, uniforms):
+def _accept_uniforms(seed_ptr, offset_ptr):
     j = tl.arange(0, 8)
     seed = tl.load(seed_ptr)
     offset = tl.load(offset_ptr)
@@ -41,7 +41,12 @@ def _prefix_draws(log_ratios, seed_ptr, offset_ptr, log_weights, uniforms):
     key = _mix_u32(key ^ offset.to(tl.uint32))
     key = _mix_u32(key ^ (offset >> 32).to(tl.uint32))
     bits = _mix_u32(_mix_u32(key ^ j.to(tl.uint32)))
-    tl.store(uniforms + j, (bits.to(tl.float64) + 0.5) * 2.3283064365386963e-10)
+    return (bits.to(tl.float64) + 0.5) * 2.3283064365386963e-10
+
+
+@triton.jit
+def _prefix_draws(log_ratios, seed_ptr, offset_ptr, log_weights, uniforms):
+    tl.store(uniforms + tl.arange(0, 8), _accept_uniforms(seed_ptr, offset_ptr))
 
     running = tl.full((), 0.0, tl.float32)
     for pos in tl.static_range(8):
@@ -177,3 +182,80 @@ def verify_single_block(
     accepted = tokens.new_empty((1, 9))
     _place[(1,)](tokens, emitted, count, accepted, target.shape[-1], num_warps=1)
     return accepted, count
+
+
+@triton.jit
+def _zero_padding(
+    logits, slots, dummy, rows: tl.constexpr, vocab: tl.constexpr, tile: tl.constexpr
+):
+    row = tl.program_id(0)
+    if tl.load(slots + row // rows) == dummy:
+        cols = tl.program_id(1) * tile + tl.arange(0, tile)
+        tl.store(logits + row * vocab + cols, 0.0, mask=cols < vocab)
+
+
+def zero_padding_rows_inplace(
+    logits: torch.Tensor, slots: torch.Tensor, dummy_slot_row: int, rows_per_request: int
+) -> torch.Tensor | None:
+    """Zero only dummy rows of private FP32 logits, or decline the layout without writing.
+
+    Each int64 slot selects one group of consecutive rows in the two-dimensional logits.
+    """
+    if (
+        not logits.is_cuda
+        or logits.ndim != 2
+        or logits.dtype != torch.float32
+        or logits.requires_grad
+        or not logits.is_contiguous()
+        or logits.numel() >= 2**31
+        or logits.numel() == 0
+        or rows_per_request <= 0
+        or dummy_slot_row <= 0
+        or slots.ndim != 1
+        or slots.device != logits.device
+        or slots.dtype != torch.int64
+        or not slots.is_contiguous()
+        or slots.numel() * rows_per_request != logits.shape[0]
+    ):
+        return None
+    rows, vocab = logits.shape
+    tile = 8192
+    _zero_padding[(rows, triton.cdiv(vocab, tile))](
+        logits, slots, dummy_slot_row, rows_per_request, vocab, tile, num_warps=4
+    )
+    return logits
+
+
+@triton.jit
+def _draft_offsets(src, dst, first, span: tl.constexpr, steps: tl.constexpr):
+    k = tl.arange(0, steps)
+    base = tl.load(src) + first
+    tl.store(dst + k, base + k.to(tl.int64) * span)
+
+
+def draft_rng_offsets(
+    request_offsets: torch.Tensor,
+    start: int,
+    end: int,
+    repeat: int,
+    slot: int,
+    span: int,
+) -> torch.Tensor | None:
+    """Expand one request's int64 RNG offset to eight consecutive draft slots, shape [8, 1]."""
+    if (
+        request_offsets is None
+        or not request_offsets.is_cuda
+        or request_offsets.ndim != 1
+        or request_offsets.dtype != torch.int64
+        or not request_offsets.is_contiguous()
+        or not 0 <= start < end <= request_offsets.numel()
+        or end != start + 1
+        or repeat != 8
+        or span <= 0
+    ):
+        return None
+    offsets = request_offsets.new_empty((repeat, 1))
+    _draft_offsets[(1,)](
+        request_offsets[start:end], offsets, slot * span, span, repeat, num_warps=1
+    )
+    return offsets

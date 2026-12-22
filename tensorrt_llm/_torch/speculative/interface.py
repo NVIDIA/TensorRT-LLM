@@ -2543,6 +2543,11 @@ class SpecWorkerBase(nn.Module, ABC):
     # four-draws Gumbel noise bumps the seed, samples and accepts in one launch
     # (fused_accept.sample_and_strict_accept; same outputs).
     fused_sample_accept: bool = False
+    _linear_rejection_enabled: bool = False
+
+    def enable_linear_rejection_sampling(self) -> None:
+        """Enable slot-based verification for one linear request at model load."""
+        self._linear_rejection_enabled = True
 
     #: Whether the target logits may stay in the LM head's dtype (no fp32
     #: copy). The acceptance helpers compute in fp32 either way; a worker opts
@@ -3647,6 +3652,7 @@ class SpecWorkerBase(nn.Module, ABC):
         than correctness. A draft token the edits ban has target probability zero
         and is never accepted.
         """
+        raw_logits = logits
         logits = self._edit_target_logits(logits, draft_tokens, num_contexts,
                                           batch_size, spec_metadata)
         num_gens = batch_size - num_contexts
@@ -3661,6 +3667,42 @@ class SpecWorkerBase(nn.Module, ABC):
             if self._rejection_buffers_valid(draft_tokens, draft_len,
                                              stored_vocab, num_contexts,
                                              batch_size, logits, spec_metadata):
+                # Padding can write in place only on the private edited copy.
+                if (self._linear_rejection_enabled and num_contexts == 0
+                        and batch_size == 1 and draft_len == 8
+                        and logits is not raw_logits and logits.is_cuda
+                        and logits.ndim == 2 and stored_vocab == logits.shape[1]
+                        and self._d2t is None
+                        and spec_metadata.advanced_sampling_mode.is_fused
+                        and spec_metadata.rejection_sample_method == "block"
+                        and not spec_metadata.is_ragged_verify
+                        and not spec_metadata.is_spec_dec_tree
+                        and not spec_metadata.is_spec_dec_dynamic_tree
+                        and not _watermark_active(spec_metadata)
+                        and _PADDING_FILL_OVERRIDE is None
+                        and not _CHEAP_PADDING_ROWS):
+                    from .linear_slot_verify import verify_linear_rejection
+                    seed, offset = self._rng_state_per_request(
+                        spec_metadata,
+                        slot=spec_metadata.rng_accept_slot,
+                        end=batch_size)
+                    result = verify_linear_rejection(logits, draft_tokens,
+                                                     spec_metadata, seed,
+                                                     offset)
+                    if result is not None:
+                        # The verifier owns both outputs. No context rows
+                        # require separate result buffers.
+                        tokens, counts = result
+                        self._fill_forced_drafts(tokens, draft_tokens,
+                                                 spec_metadata)
+                        counts = self._apply_force_accepted_tokens(
+                            counts,
+                            num_contexts,
+                            draft_len,
+                            spec_metadata=spec_metadata)
+                        return self._commit_accepted_tokens(
+                            (tokens, counts), batch_size, spec_metadata)
+
                 # Gather the gen subset's slot rows, filled at the previous draft
                 # step indexed by py_seq_slot.
                 gen_slot_ids = spec_metadata.batch_slot_ids[
@@ -3706,6 +3748,15 @@ class SpecWorkerBase(nn.Module, ABC):
         slot_ids = spec_metadata.batch_slot_ids
         if slot_ids is None:
             return accepted
+        if (self._linear_rejection_enabled and batch_size == 1
+                and not spec_metadata.is_ragged_verify
+                and not spec_metadata.is_spec_dec_tree
+                and not spec_metadata.is_spec_dec_dynamic_tree):
+            from .fused_logit_edits import commit_single_request
+            if commit_single_request(accepted_tokens, num_accepted_tokens,
+                                     slot_ids, spec_metadata.penalty_state,
+                                     spec_metadata.logit_edit_state):
+                return accepted
         slot_rows = slot_ids[:batch_size].to(torch.int64)
         penalty_ops.update_penalty_counts(spec_metadata, slot_rows,
                                           accepted_tokens, num_accepted_tokens)
@@ -4471,18 +4522,8 @@ class SpecWorkerBase(nn.Module, ABC):
                                               generation_plan.seeds_secondary,
                                               generation_plan.active)
 
-            if getattr(self, "force_num_accepted_tokens", None):
-                # Fill gen_accepted positions 1..runtime_draft_len with all draft tokens
-                # so that when _apply_force_accepted_tokens inflates num_accepted_tokens
-                # the decoder reads valid draft tokens instead of zeros.
-                # Slice bounds are Python ints (static at CUDA-graph capture time).
-                # Rows it does not force keep the kernel's tokens.
-                fill = full_draft_tokens
-                real_rows = _real_draft_rows(spec_metadata, num_gens)
-                if real_rows is not None:
-                    fill = torch.where(real_rows.unsqueeze(1), fill,
-                                       gen_accepted[:, 1:runtime_draft_len + 1])
-                gen_accepted[:, 1:runtime_draft_len + 1].copy_(fill)
+            self._fill_forced_drafts(gen_accepted, full_draft_tokens,
+                                     spec_metadata)
 
             if defer_outputs and self._tail_bookkeep_takes_outputs(
                     gen_accepted, gen_num_accepted, batch_size,
@@ -4529,6 +4570,17 @@ class SpecWorkerBase(nn.Module, ABC):
                                    batch_size,
                                    has_drafts=True)
         return accepted_tokens, num_accepted_tokens
+
+    def _fill_forced_drafts(self, accepted: torch.Tensor, drafts: torch.Tensor,
+                            spec_metadata: SpecMetadata) -> None:
+        """Fill the draft suffix only on rows eligible for forced acceptance."""
+        if not getattr(self, "force_num_accepted_tokens", None):
+            return
+        suffix = accepted[:, 1:drafts.shape[1] + 1]
+        real_rows = _real_draft_rows(spec_metadata, drafts.shape[0])
+        if real_rows is not None:
+            drafts = torch.where(real_rows.unsqueeze(1), drafts, suffix)
+        suffix.copy_(drafts)
 
     @staticmethod
     def _tail_bookkeep_takes_outputs(gen_accepted, gen_num_accepted,
