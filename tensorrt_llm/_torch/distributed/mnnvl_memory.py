@@ -628,16 +628,21 @@ class MnnvlMemory:
             except Exception as error:
                 local_error = f"{type(error).__name__}: {error}"
 
-            exported_by_rank = _checkpoint_allgather(
-                comm,
-                {
-                    "error": local_error,
-                    "handle": local_handle_data,
-                    "is_fabric": is_fabric,
-                    "pid": local_pid,
-                },
-                operation="handle export",
-            )
+            try:
+                exported_by_rank = _checkpoint_allgather(
+                    comm,
+                    {
+                        "error": local_error,
+                        "handle": local_handle_data,
+                        "is_fabric": is_fabric,
+                        "pid": local_pid,
+                    },
+                    operation="handle export",
+                )
+            except Exception as error:
+                raise MnnvlCollectiveError(
+                    f"MNNVL handle export collective failed: {error}"
+                ) from error
             export_errors = [
                 f"rank {rank}: {payload['error']}"
                 for rank, payload in enumerate(exported_by_rank)
@@ -689,11 +694,16 @@ class MnnvlMemory:
                 except Exception as error:
                     fd_import_error = f"{type(error).__name__}: {error}"
 
-                fd_import_errors = _checkpoint_allgather(
-                    comm,
-                    fd_import_error,
-                    operation="POSIX file descriptor import readiness",
-                )
+                try:
+                    fd_import_errors = _checkpoint_allgather(
+                        comm,
+                        fd_import_error,
+                        operation="POSIX file descriptor import readiness",
+                    )
+                except Exception as error:
+                    raise MnnvlCollectiveError(
+                        f"MNNVL POSIX file descriptor import readiness collective failed: {error}"
+                    ) from error
                 failed_ranks = [
                     f"rank {rank}: {error}"
                     for rank, error in enumerate(fd_import_errors)

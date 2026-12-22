@@ -1954,6 +1954,8 @@ class CSA2Indexer(Indexer):
         graph_mode = metadata.is_cuda_graph or torch.cuda.is_current_stream_capturing()
         committed_plan = self._peer_offload(metadata, layer, None, graph_mode)
         committed_done = False
+        groups = ()
+        radix = None
         try:
             logical = torch.empty((count, self.index_topk), dtype=torch.int32, device=device)
             metadata.csa2_indices[self.layer_idx] = logical

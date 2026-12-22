@@ -179,8 +179,15 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     next_engine: list[object] = []
     fake_loader_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.model_loader")
     fake_loader_mod.construct_checkpoint_loader = lambda *_a, **_kw: object()
+
+    def _fake_create_py_executor(**_kw):
+        item = next_engine.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
     fake_creator_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.py_executor_creator")
-    fake_creator_mod.create_py_executor = lambda **_kw: next_engine.pop(0)
+    fake_creator_mod.create_py_executor = _fake_create_py_executor
     fake_rm_mod = types.ModuleType("tensorrt_llm._torch.pyexecutor.resource_manager")
     fake_rm_mod.ResourceManagerType = SimpleNamespace(PEFT_CACHE_MANAGER="peft")
     prev_mods = {
@@ -274,42 +281,28 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
         rpc_wf.shutdown()
         assert rpc_wf.shutdown_event.is_set()
 
-        # 1d) Post-engine follower failure (e.g. LoRA init) is positively detected over the
-        #     isolated duplicated setup_comm BEFORE rank 0 advertises readiness, and setup_comm is
-        #     freed immediately without touching mpi_comm().allgather().
-        setup_comm_events: list[str] = []
-
-        class _FakeSetupComm:
-            def __init__(self, statuses):
-                self._statuses = statuses
-
-            def allgather(self, val):
-                setup_comm_events.append("allgather")
-                return self._statuses(val)
-
-            def Free(self):
-                setup_comm_events.append("free")
-
-        fake_comm.Dup = lambda: _FakeSetupComm(
-            lambda val: [val, (False, "rank 1: RuntimeError: follower lora boom")]
-        )
-        quarantined_m7: list[bool] = []
-        rpc_m7 = _make_rpc_worker(args_no_sparse)
+        # 1d) Asymmetric failure inside create_py_executor() (one rank constructs self.engine
+        #     while a peer raises inside create_py_executor() leaving self.engine=None) must NOT
+        #     invoke any post-engine Dup() or allgather() collective in RpcWorker.setup_engine().
+        dup_or_ag_calls: list[str] = []
+        fake_comm.Dup = lambda: dup_or_ag_calls.append("dup")
+        rpc_ok_rank = _make_rpc_worker(args_no_sparse)
         next_engine.append(
             SimpleNamespace(
                 uses_collective_shutdown=True,
-                _peer_offload_session=SimpleNamespace(
-                    quarantine=lambda: quarantined_m7.append(True)
-                ),
+                _peer_offload_session=SimpleNamespace(quarantine=lambda: None),
                 max_seq_len=256,
             )
         )
-        with pytest.raises(RuntimeError, match="follower lora boom"):
-            rpc_m7.setup_engine()
-        assert setup_comm_events == ["allgather", "free"]
-        assert quarantined_m7 == [True]
-        assert rpc_m7._setup_failed is True
-        assert rpc_m7._rpc_collective_shutdown is False
+        assert rpc_ok_rank.setup_engine() is True
+        rpc_fail_rank = _make_rpc_worker(args_no_sparse)
+        next_engine.append(RuntimeError("rank-local create_py_executor failure"))
+        with pytest.raises(RuntimeError, match="rank-local create_py_executor failure"):
+            rpc_fail_rank.setup_engine()
+        assert rpc_fail_rank._setup_failed is True
+        assert rpc_fail_rank._rpc_collective_shutdown is False
+        assert getattr(rpc_fail_rank, "engine", None) is None
+        assert dup_or_ag_calls == []
         del fake_comm.Dup
     finally:
         for mod_name, prev in prev_mods.items():
@@ -329,6 +322,7 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
             "_uses_collective_shutdown",
             "shutdown_remote",
             "shutdown",
+            "_abort_or_abandon_resources",
             "_shutdown_failed_setup",
         },
         {
@@ -513,6 +507,7 @@ def test_failed_setup_after_peer_offload_aborts_cleanly_across_rpc_and_ray():
             "_uses_collective_shutdown",
             "shutdown_remote",
             "shutdown",
+            "_abort_or_abandon_resources",
             "_shutdown_failed_setup",
         },
         {
@@ -672,9 +667,14 @@ def test_py_executor_uses_collective_shutdown_and_retained_quarantine_retry():
     fake_dist_mod.Distributed = SimpleNamespace(
         get=lambda _m: SimpleNamespace(tp_allgather=lambda ok: [ok, ok])
     )
+    fake_dist_mod.MPIDist = type("MPIDist", (), {})
     fake_dist_mod.TorchDist = type("TorchDist", (), {})
+    fake_pb_mod = types.ModuleType("tensorrt_llm._torch.distributed.peer_buffers")
+    fake_pb_mod.tp_allgather_host = lambda d, obj: list(d.tp_allgather(obj))
     prev_dist = sys.modules.get("tensorrt_llm._torch.distributed.communicator")
+    prev_pb = sys.modules.get("tensorrt_llm._torch.distributed.peer_buffers")
     sys.modules["tensorrt_llm._torch.distributed.communicator"] = fake_dist_mod
+    sys.modules["tensorrt_llm._torch.distributed.peer_buffers"] = fake_pb_mod
     try:
         with pytest.raises(RuntimeError, match="drain boom"):
             ex_q.terminal_cleanup(local_safe=True)
@@ -697,6 +697,10 @@ def test_py_executor_uses_collective_shutdown_and_retained_quarantine_retry():
             sys.modules.pop("tensorrt_llm._torch.distributed.communicator", None)
         else:
             sys.modules["tensorrt_llm._torch.distributed.communicator"] = prev_dist
+        if prev_pb is None:
+            sys.modules.pop("tensorrt_llm._torch.distributed.peer_buffers", None)
+        else:
+            sys.modules["tensorrt_llm._torch.distributed.peer_buffers"] = prev_pb
 
 
 def test_engine_runner_lifecycle_runs_terminal_and_local_cleanup():
@@ -949,10 +953,14 @@ def test_rpc_server_notifies_worker_after_failed_setup_engine_response():
 
 
 def test_rpc_proxy_setup_does_not_busy_loop_on_exited_worker_without_response(monkeypatch):
-    # If a worker future completes cleanly (e.g. rank 0 exited after a lost setup_engine error
-    # response) while setup_future never resolves, setup_engine_remote must prune the done future
-    # (no busy loop) and fail with a bounded RuntimeError instead of hanging forever.
+    # 1) Non-collective follower completing cleanly > 2s before rank 0's reply arrives must be
+    #    pruned from the wait set (no busy loop) and must NOT falsely abort healthy startup.
+    # 2) Rank 0 failing after a lost setup_engine response completes its worker future with an
+    #    exception and is surfaced immediately even while a follower stays blocked.
+    # 3) If ALL workers exit cleanly without a reply, setup_engine_remote prunes done futures
+    #    and fails after the 2s grace window instead of hanging forever.
     import concurrent.futures
+    import time
 
     proxy_cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
@@ -960,37 +968,89 @@ def test_rpc_proxy_setup_does_not_busy_loop_on_exited_worker_without_response(mo
         {"_check_setup_worker_error", "setup_engine_remote"},
         {"Optional": Optional, "logger": SimpleNamespace(warning=lambda *_a, **_kw: None)},
     )
-    proxy = proxy_cls()
-    proxy._setup_failed = False
-    proxy._collective_shutdown = False
-    done_worker: concurrent.futures.Future[object] = concurrent.futures.Future()
-    done_worker.set_result(None)
-    stuck_worker: concurrent.futures.Future[object] = concurrent.futures.Future()
-    setup_future: concurrent.futures.Future[object] = concurrent.futures.Future()
-    proxy.worker_futures = [done_worker, stuck_worker]
-    proxy.mpi_session = None
-    proxy.rpc_client = SimpleNamespace(
+
+    # Case 1: Healthy non-collective startup where follower returns > 5s before rank 0 replies.
+    proxy_healthy = proxy_cls()
+    proxy_healthy._setup_failed = False
+    proxy_healthy._collective_shutdown = False
+    done_follower: concurrent.futures.Future[object] = concurrent.futures.Future()
+    done_follower.set_result(None)
+    live_rank0: concurrent.futures.Future[object] = concurrent.futures.Future()
+    setup_future_ok: concurrent.futures.Future[object] = concurrent.futures.Future()
+    proxy_healthy.worker_futures = [done_follower, live_rank0]
+    proxy_healthy.mpi_session = None
+    proxy_healthy.rpc_client = SimpleNamespace(
         setup_engine=lambda: SimpleNamespace(
-            remote_future=lambda *, need_response=True: setup_future
+            remote_future=lambda *, need_response=True: setup_future_ok
         )
     )
-    wait_watch_lengths: list[int] = []
+    watch_lens_ok: list[int] = []
     fake_now = [0.0]
 
-    def _fake_wait(fs, timeout=None, return_when=None):
-        wait_watch_lengths.append(len(fs))
-        assert done_worker not in fs, "completed worker future must be pruned from watch list"
+    def _fake_wait_ok(fs, timeout=None, return_when=None):
+        watch_lens_ok.append(len(fs))
+        assert done_follower not in fs, "completed follower future must be pruned from watch list"
+        fake_now[0] += 1.5
+        if fake_now[0] >= 6.0:
+            setup_future_ok.set_result(False)
+            return {setup_future_ok}, set(fs) - {setup_future_ok}
+        return set(), set(fs)
+
+    monkeypatch.setattr(concurrent.futures, "wait", _fake_wait_ok)
+    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
+    assert proxy_healthy.setup_engine_remote() is False
+    assert proxy_healthy._setup_failed is False
+    assert len(watch_lens_ok) >= 4 and all(n == 2 for n in watch_lens_ok)
+
+    # Case 2: Rank 0 exits exceptionally after failed response delivery while follower stays stuck.
+    proxy_delivery_err = proxy_cls()
+    proxy_delivery_err._setup_failed = False
+    proxy_delivery_err._collective_shutdown = False
+    failed_rank0: concurrent.futures.Future[object] = concurrent.futures.Future()
+    failed_rank0.set_exception(RuntimeError("Failed to deliver setup_engine RPC response"))
+    stuck_follower: concurrent.futures.Future[object] = concurrent.futures.Future()
+    pending_setup: concurrent.futures.Future[object] = concurrent.futures.Future()
+    proxy_delivery_err.worker_futures = [failed_rank0, stuck_follower]
+    proxy_delivery_err.mpi_session = None
+    proxy_delivery_err.rpc_client = SimpleNamespace(
+        setup_engine=lambda: SimpleNamespace(
+            remote_future=lambda *, need_response=True: pending_setup
+        )
+    )
+    with pytest.raises(RuntimeError, match="Failed to deliver setup_engine RPC response"):
+        proxy_delivery_err.setup_engine_remote()
+    assert proxy_delivery_err._setup_failed is True
+
+    # Case 3: All worker futures exit cleanly without any reply -> bounded failure, no busy loop.
+    proxy_all_done = proxy_cls()
+    proxy_all_done._setup_failed = False
+    proxy_all_done._collective_shutdown = False
+    done_w0: concurrent.futures.Future[object] = concurrent.futures.Future()
+    done_w1: concurrent.futures.Future[object] = concurrent.futures.Future()
+    done_w0.set_result(None)
+    done_w1.set_result(None)
+    never_setup: concurrent.futures.Future[object] = concurrent.futures.Future()
+    proxy_all_done.worker_futures = [done_w0, done_w1]
+    proxy_all_done.mpi_session = None
+    proxy_all_done.rpc_client = SimpleNamespace(
+        setup_engine=lambda: SimpleNamespace(
+            remote_future=lambda *, need_response=True: never_setup
+        )
+    )
+    watch_lens_done: list[int] = []
+    fake_now[0] = 0.0
+
+    def _fake_wait_done(fs, timeout=None, return_when=None):
+        watch_lens_done.append(len(fs))
+        assert fs == [never_setup], "all completed worker futures must be pruned"
         fake_now[0] += 1.0
         return set(), set(fs)
 
-    monkeypatch.setattr(concurrent.futures, "wait", _fake_wait)
-    import time
-
-    monkeypatch.setattr(time, "monotonic", lambda: fake_now[0])
-    with pytest.raises(RuntimeError, match="exited prematurely before setup_engine completed"):
-        proxy.setup_engine_remote()
-    assert proxy._setup_failed is True
-    assert wait_watch_lengths and all(n == 2 for n in wait_watch_lengths)
+    monkeypatch.setattr(concurrent.futures, "wait", _fake_wait_done)
+    with pytest.raises(RuntimeError, match="All RPC worker tasks exited before setup_engine"):
+        proxy_all_done.setup_engine_remote()
+    assert proxy_all_done._setup_failed is True
+    assert watch_lens_done and all(n == 1 for n in watch_lens_done)
 
 
 def test_py_executor_abandoned_shutdown_quarantines_peer_offload_without_collectives():
@@ -1341,25 +1401,58 @@ def test_rpc_shutdown_rejects_overlapping_in_flight_retry():
 
 def test_rpc_proxy_timeout_keeps_shutdown_gate_closed():
     # An RPCTimeout / TimeoutError during collective shutdown leaves worker state unknown:
-    # the proxy must NOT reopen _shutdown_event to an overlapping retry.
+    # the proxy must NOT reopen _shutdown_event to an overlapping retry, and must immediately
+    # transition to terminal abort (owned session) or abandon (external session) + close
+    # rpc_client so resources are never stranded on subsequent idempotent shutdown() calls.
     class RPCTimeout(TimeoutError):
         pass
 
-    calls = []
-    proxy = _rpc_proxy()
-    proxy._shutdown_event = threading.Event()
-    proxy.rpc_client = _RpcClient(calls, RPCTimeout("timed out waiting for shutdown"))
-    proxy.main_loop = None
-    proxy.main_loop_task_obj = None
-    proxy.main_loop_thread = None
-    proxy.mpi_session = object()
+    # 1) Owned MPI session: bounded shutdown_abort() + rpc_client.close(), no retry on repeat call.
+    calls_owned = []
+    aborted: list[str] = []
+    proxy_owned = _rpc_proxy()
+    proxy_owned._shutdown_event = threading.Event()
+    proxy_owned._owns_mpi_session = True
+    proxy_owned.rpc_client = _RpcClient(calls_owned, RPCTimeout("timed out waiting for shutdown"))
+    proxy_owned.main_loop = None
+    proxy_owned.main_loop_task_obj = None
+    proxy_owned.main_loop_thread = None
+    proxy_owned.mpi_session = SimpleNamespace(
+        shutdown_abort=lambda *, reason=None: aborted.append(str(reason))
+    )
 
     with pytest.raises(RPCTimeout):
-        proxy.shutdown()
+        proxy_owned.shutdown()
 
-    assert proxy._shutdown_event.is_set()
-    assert proxy._shutdown_timed_out is True
-    assert calls == [("cleanup", True, 300.0)]
+    assert proxy_owned._shutdown_event.is_set()
+    assert aborted == ["Collective RPC shutdown timed out"]
+    assert proxy_owned.mpi_session is None
+    assert calls_owned == [("cleanup", True, 300.0), ("close", True, None)]
+    # Repeat shutdown() is an idempotent no-op and never broadcasts an overlapping retry.
+    proxy_owned.shutdown()
+    assert calls_owned == [("cleanup", True, 300.0), ("close", True, None)]
+
+    # 2) Externally owned MPI session: release_exit_joins() + rpc_client.close(), no retry.
+    calls_ext = []
+    released: list[bool] = []
+    proxy_ext = _rpc_proxy()
+    proxy_ext._shutdown_event = threading.Event()
+    proxy_ext._owns_mpi_session = False
+    proxy_ext.rpc_client = _RpcClient(calls_ext, RPCTimeout("timed out waiting for shutdown"))
+    proxy_ext.main_loop = None
+    proxy_ext.main_loop_task_obj = None
+    proxy_ext.main_loop_thread = None
+    proxy_ext.mpi_session = SimpleNamespace(release_exit_joins=lambda: released.append(True))
+
+    with pytest.raises(RPCTimeout):
+        proxy_ext.shutdown()
+
+    assert proxy_ext._shutdown_event.is_set()
+    assert released == [True]
+    assert proxy_ext.mpi_session is None
+    assert calls_ext == [("cleanup", True, 300.0), ("close", True, None)]
+    proxy_ext.shutdown()
+    assert calls_ext == [("cleanup", True, 300.0), ("close", True, None)]
 
 
 def test_rpc_cleanup_retry_and_commit_are_rank_aligned_and_idempotent():
@@ -1426,7 +1519,13 @@ def _rpc_proxy(per_layer_dynamic=True):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
-        {"_uses_collective_shutdown", "shutdown_remote", "shutdown", "_shutdown_rank_local"},
+        {
+            "_uses_collective_shutdown",
+            "shutdown_remote",
+            "shutdown",
+            "_shutdown_rank_local",
+            "_abort_or_abandon_resources",
+        },
         {
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *args, **kwargs: None,
