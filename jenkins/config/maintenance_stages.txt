@@ -28,9 +28,19 @@
 # H100_PCIe-*
 # DGX_H100-*
 
-Reason: Limited GH200 capacity requires temporarily pausing the Python 3.12 and 3.14 package sanity checks. AWS-PDX is unavailable for B300 tests during emergency maintenance. H100_PCIe-PyTorch-Perf-1 was retired from main.
+Reason: Limited GH200 capacity requires temporarily pausing the Python 3.12 and 3.14 package sanity checks. AWS-PDX is unavailable for B300 tests during emergency maintenance. H100_PCIe-PyTorch-Perf-1 was retired from main. Artifact downloads time out on NSC-SVG during single-GPU DGX B200 test setup.
 H100_PCIe-PyTorch-Perf-1
 DGX_B300-*
 GH200-PackageSanityCheck-PY312-UB2404
 GH200-PackageSanityCheck-PY312-DLFW
 GH200-PackageSanityCheck-PY314-UB2604
+DGX_B200-CPP-1
+DGX_B200-PyTorch-1
+DGX_B200-PyTorch-2
+DGX_B200-PyTorch-3
+DGX_B200-PyTorch-4
+DGX_B200-PyTorch-5
+DGX_B200-PyTorch-6
+DGX_B200-PyTorch-7
+DGX_B200-PyTorch-8
+DGX_B200-PyTorch-9
