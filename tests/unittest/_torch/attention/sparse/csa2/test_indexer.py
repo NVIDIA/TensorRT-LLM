@@ -599,6 +599,22 @@ class _StridedOwner:
         return (self.tokens_per_block // self.layout.compress_ratios[layer]) // 64
 
 
+@pytest.mark.cpu_only
+def test_full_prefill_prewarm_skips_swa_only_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
+
+    manager = object.__new__(CSA2CacheManager)
+    manager.layout = CSA2Layout((0,), (), ())
+    manager.max_num_tokens = 4096
+    monkeypatch.setattr(indexer, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(manager, "get_max_resource_count", lambda: 1 << 30)
+
+    assert manager.get_cache_bytes_per_token() == 0
+    assert prewarm_full_prefill_topk(manager) is None
+
+
 class _FullPrefillOwner(_StridedOwner):
     def __init__(self, rows: int, width: int) -> None:
         keys = pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")

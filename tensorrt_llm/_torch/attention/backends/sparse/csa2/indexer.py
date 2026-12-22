@@ -159,6 +159,8 @@ def prewarm_full_prefill_topk(
 ) -> ThrowawayPrefillTopK | None:
     """Build one MXFP4 workspace after KV allocation, before collective-bearing forwards."""
     layout = manager.layout
+    if not layout.kv_source_layer_ids:
+        return None
     max_rows = manager.max_num_tokens or manager.max_seq_len
     if not IS_CUTLASS_DSL_AVAILABLE or torch.cuda.is_current_stream_capturing():
         return None
