@@ -13,6 +13,7 @@ to PyExecutor, including:
 """
 
 import gc
+import math
 import threading
 import time
 import types
@@ -1101,12 +1102,34 @@ def test_sparse_offload_admission_fails_only_prefill_request(
     assert executor._handle_errors.call_count == int(offload)
 
 
-@pytest.mark.parametrize("bad_id", [-1, 10])
-def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
+# Every submission route narrows a bias to float32: from this magnitude it rounds to inf, and
+# just below it to float32 max.
+_FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
+_LARGEST_FINITE_BIAS = math.nextafter(_FLOAT32_OVERFLOW, 0.0)
+
+
+@pytest.mark.parametrize(
+    "bad_entry, message",
+    [
+        ((-1, 1.0), "Embedding bias index must be in [0, 9]"),
+        ((10, 1.0), "Embedding bias index must be in [0, 9]"),
+        ((5, float("inf")), "Embedding bias values must be finite in float32"),
+        ((5, -1e39), "Embedding bias values must be finite in float32"),
+        ((5, _FLOAT32_OVERFLOW), "Embedding bias values must be finite in float32"),
+        ((5, -_FLOAT32_OVERFLOW), "Embedding bias values must be finite in float32"),
+        ((5, 1e39), "Embedding bias values must be finite in float32"),
+        ((5, float("nan")), "Embedding bias values must be finite in float32"),
+    ],
+)
+def test_embedding_bias_rejection_is_per_request(
+    bad_entry: tuple[int, float], message: str
+) -> None:
     model = types.SimpleNamespace(embedding_bias_vocab_size=10)
     requests = [_make_admission_request(i) for i in range(3)]
-    for request, token_id in zip(requests, (0, bad_id, 9)):
-        request.py_embedding_bias = ((token_id, 1.0),)
+    for request, entry in zip(
+        requests, ((0, -_LARGEST_FINITE_BIAS), bad_entry, (9, _LARGEST_FINITE_BIAS))
+    ):
+        request.py_embedding_bias = (entry,)
     executor = _make_admission_executor(model, requests)
     executor._num_embeddings = None
     executor._validate_embedding_bias = types.MethodType(
@@ -1116,7 +1139,27 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
     assert executor.active_requests == [requests[0], requests[2]]
     executor._handle_errors.assert_called_once_with(
-        "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
+        message, requests=[requests[1]], charge_budget=False
+    )
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), 1e39, _FLOAT32_OVERFLOW, -_FLOAT32_OVERFLOW])
+def test_embedding_bias_values_are_checked_without_a_vocabulary_size(bad_value: float) -> None:
+    requests = [_make_admission_request(i) for i in range(2)]
+    # Without a vocabulary size an index is not checked.
+    requests[0].py_embedding_bias = ((10**6, _LARGEST_FINITE_BIAS), (7, -_LARGEST_FINITE_BIAS))
+    requests[1].py_embedding_bias = ((5, bad_value),)
+    executor = _make_admission_executor(types.SimpleNamespace(), requests)
+    executor._num_embeddings = None
+    executor._validate_embedding_bias = types.MethodType(
+        PyExecutor._validate_embedding_bias, executor
+    )
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0]]
+    executor._handle_errors.assert_called_once_with(
+        "Embedding bias values must be finite in float32",
+        requests=[requests[1]],
+        charge_budget=False,
     )
 
 
@@ -3209,6 +3252,7 @@ def test_idle_entry_refreshes_load_before_waiting():
 def test_capacity_and_load_use_the_same_pool_group_units():
     class Manager:
         tokens_per_block = 32
+        capacity_tokens_per_block = 128
         blocks_in_primary_pool = 100
 
         def get_primary_block_counts(self):
@@ -3218,7 +3262,11 @@ def test_capacity_and_load_use_the_same_pool_group_units():
     executor._kv_load_tracker.record_local(
         executor._kv_load_tracker.sample(executor._kv_cache_capacity)
     )
-    assert executor.get_kv_cache_capacity()["maxNumBlocks"] == 200
+    assert executor.get_kv_cache_capacity() == {
+        "maxNumBlocks": 200,
+        "tokensPerBlock": 128,
+        "maxNumTokens": 25600,
+    }
     assert executor.get_kv_cache_load()["totalKvBlocks"] == 200
     assert executor.get_kv_cache_load()["usedKvBlocks"] == 150
 
@@ -3226,6 +3274,7 @@ def test_capacity_and_load_use_the_same_pool_group_units():
 def test_kv_pool_rebalance_refreshes_capacity_without_mixing_discovery_metadata():
     class Manager:
         tokens_per_block = 32
+        capacity_tokens_per_block = tokens_per_block
 
         def __init__(self):
             self.total_blocks = 100
@@ -4388,6 +4437,7 @@ def _make_batch_wait_executor(
     executor.inflight_req_ids = set()
     executor.scheduler = Mock(spec=["schedule_request", "take_lost_kv_requests"])
     executor.scheduler.take_lost_kv_requests.return_value = []
+    executor.scheduler.uncharged_park_ids = frozenset()
     executor.global_rank = 0
     return executor
 
@@ -4730,6 +4780,60 @@ class TestScheduleBatchWaiting:
             _schedule_batch_wait(executor, [ctx], [gen])
             executor._maybe_log_batch_wait_stats(force=True)
         mock_logger.info.assert_not_called()
+
+
+class TestScheduleUnchargedParks:
+    """`_schedule` with uncharged parks, which leave the batch before the forward pass.
+
+    Batch waiting and the context-MLA KV-length cap count only the charged
+    chunks. The parks stay in the batch, in order, for `prepare_resources`.
+    """
+
+    def test_a_park_does_not_end_a_hold_on_tokens(self):
+        executor = _make_batch_wait_executor(timeout_iters=3, ratio=0.5, max_num_tokens=8128)
+        park = _make_batch_wait_ctx(1, chunk=8000, remaining=8000)
+        charged = _make_batch_wait_ctx(2, chunk=100, remaining=100)
+        gen = _make_batch_wait_gen(100)
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        # Counted, the park's 8000 tokens would pass the 4064-token threshold.
+        assert _schedule_batch_wait(executor, [park, charged], [gen]) == [park]
+        assert charged.py_batch_wait_iters == 1
+        assert executor.batch_wait_iter_log == "batch_wait_hold = 1, "
+        # The executor releases the park without a counter, so no hold waits for it later.
+        assert park.py_batch_wait_iters == executor.batch_wait_timeout_iters + 1
+        assert executor._batch_wait_stats["release_tokens"] == 0
+
+        # Its load landed: the request comes back charged, and batch waiting does not hold it.
+        executor.scheduler.uncharged_park_ids = frozenset()
+        park.is_first_context_chunk = False
+        park.context_chunk_size = park.context_remaining_length = 100
+        assert _schedule_batch_wait(executor, [park, charged], [gen]) == [park, charged]
+
+    def test_parks_beside_generation_hold_nothing(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        park = _make_batch_wait_ctx(1)
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        assert _schedule_batch_wait(executor, [park], [_make_batch_wait_gen(100)]) == [park]
+        assert park.py_batch_wait_iters == executor.batch_wait_timeout_iters + 1
+        assert executor.batch_wait_iter_log == ""
+        assert executor._batch_wait_stats["held_iters"] == 0
+
+    def test_the_kv_length_cap_counts_only_charged_chunks(self):
+        """A park's attended KV does not push a charged chunk out; the cap still trims the rest."""
+        executor = _make_batch_wait_executor(timeout_iters=0, ratio=0)
+        # The real cap, not the stub's identity.
+        del executor._cap_context_by_total_kv_len
+        executor._get_ctx_mla_kv_len_cap = lambda: 1000
+        park = _make_batch_wait_ctx(1, chunk=900, remaining=900)
+        first = _make_batch_wait_ctx(2, chunk=600, remaining=600)
+        second = _make_batch_wait_ctx(3, chunk=600, remaining=600)
+        for req in (park, first, second):
+            req.orig_prompt_len = req.context_remaining_length
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        assert _schedule_batch_wait(executor, [park, first, second], []) == [park, first]
 
 
 # ---------------------------------------------------------------------------
@@ -6354,6 +6458,114 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
 
     manager.impl.clear_reusable_blocks.assert_called_once()
     assert bool(route_capture._shared) == (failure_stage == "native_clear")
+
+
+def test_recompute_active_requests_preserves_routes_and_keeps_open_requests_stale():
+    from tensorrt_llm._torch.route_capture import RouteCapture
+
+    manager = make_host_cache_manager()
+    manager.impl = Mock()
+    manager.event_manager = None
+    manager.conversation_manager = Mock()
+    manager._sharing = None
+    manager.kv_cache_map = {1: Mock(), 2: Mock()}
+
+    route_capture = RouteCapture(rank=0)
+    route_capture._set_shared_cap(64)
+    prompt = [10, 11, 12, 13]
+    for rid, val in ((1, 1), (2, 2)):
+        route_capture._store[rid] = {
+            p: torch.full((2, 2), val * 10 + p, dtype=torch.int16) for p in range(4)
+        }
+        route_capture._req_toks[rid] = list(prompt)
+        route_capture._req_plen[rid] = 4
+    route_capture._incremental_populate()
+    assert len(route_capture._shared) == 4
+
+    recomputed = make_llm_request_stub(request_id=1)
+    recomputed.py_request_id = 1
+    recomputed.py_request_resources_released = False
+    recomputed.is_context_only_request = False
+    recomputed.reset_for_recompute = Mock()
+
+    transfer_bound = make_llm_request_stub(request_id=2)
+    transfer_bound.py_request_id = 2
+    transfer_bound.py_request_resources_released = False
+    transfer_bound.is_context_only_request = False
+
+    def _free_resources(req):
+        manager.kv_cache_map.pop(req.py_request_id, None)
+
+    stub = object.__new__(PyExecutor)
+    stub.dist = types.SimpleNamespace(pp_size=1)
+    stub.is_encoder_decoder = False
+    stub.previous_batch = None
+    stub.kv_connector_manager = None
+    stub.dense_dwdp_manager = None
+    stub.enable_attention_dp = False
+    stub.enable_joint_kv_cache_reuse = False
+    stub.kv_cache_manager = manager
+    stub.sampler = Mock()
+    stub.resource_manager = types.SimpleNamespace(free_resources=_free_resources)
+    stub._prefetched_request_ids = set()
+    stub._disagg_coordinator = Mock()
+    stub.model_engine = types.SimpleNamespace(route_capture=route_capture, model=None)
+    stub.draft_model_engine = None
+    stub.active_requests = [recomputed, transfer_bound]
+    stub._is_disagg_transfer_bound = lambda req: req is transfer_bound
+
+    PyExecutor.recompute_active_requests(stub)
+
+    recomputed.reset_for_recompute.assert_called_once()
+    assert not route_capture._shared
+    # Recomputed request (1) preserves its captured history for routed_experts
+    # and is NOT marked stale; untouched open request (2) remains stale.
+    assert set(route_capture._store[1]) == {0, 1, 2, 3}
+    assert 1 in route_capture._recompute_shared
+    assert 1 not in route_capture._stale_rids
+    assert route_capture._stale_rids == {2}
+
+    # Neither stale request (2) nor recomputed request (1) re-publishes
+    # pre-reset routes before replay.
+    route_capture._incremental_populate()
+    assert not route_capture._shared
+
+    # On replay, request (1) publishes fresh post-reset routes to _shared while
+    # keeping its original pre-reset routes in _store for already-routed tokens.
+    replay_prompt = prompt + [14]
+    replay_req = types.SimpleNamespace(
+        py_request_id=1,
+        is_dummy=False,
+        py_prompt_len=len(replay_prompt),
+        prepopulated_prompt_len=0,
+        context_current_position=0,
+        context_chunk_size=len(replay_prompt),
+        get_tokens=lambda beam: list(replay_prompt),
+    )
+    route_capture.prepare(
+        types.SimpleNamespace(context_requests=[replay_req], generation_requests=[]),
+        32,
+    )
+    route_capture.commit(
+        torch.stack([torch.full((2, 2), 90 + p, dtype=torch.int32) for p in range(5)]),
+        route_capture._layout,
+    )
+    route_capture._incremental_populate()
+    hashes = route_capture._hashes_for(1, replay_prompt, 5)
+    assert len(route_capture._shared) == 5
+    for p, h in enumerate(hashes):
+        assert torch.equal(route_capture._shared[h], torch.full((2, 2), 90 + p, dtype=torch.int16))
+    assembled = route_capture.assemble(1)
+    assert assembled is not None and assembled.shape == (5, 2, 2)
+    for p in range(4):
+        assert torch.equal(assembled[p], torch.full((2, 2), 10 + p, dtype=torch.int16))
+    assert torch.equal(assembled[4], torch.full((2, 2), 94, dtype=torch.int16))
+
+    # A subsequent terminal teardown frees the preserved route history even if
+    # execution resources were already released during recompute.
+    PyExecutor._free_request_resources(stub, recomputed)
+    assert 1 not in route_capture._store
+    assert 1 not in route_capture._recompute_shared
 
 
 @pytest.mark.parametrize("estimating", [False, True])

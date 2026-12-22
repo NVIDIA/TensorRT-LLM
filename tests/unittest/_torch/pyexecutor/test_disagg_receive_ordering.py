@@ -55,7 +55,7 @@ def _coordinator(manager: Mock, receive: Mock) -> DisaggTransferCoordinator:
 
 def _manager() -> Mock:
     """Run the real admission and resource hooks with mocked cache allocation."""
-    manager = Mock(spec=KVCacheManagerV2)
+    manager = Mock(spec=KVCacheManagerV2, dkv=None)
     # A spec'd mock answers class attributes with truthy mocks; this manager keeps no ledger.
     manager._reserves_completion = False
     manager._sharing = None  # no lender: free_resources closes and removes the cache itself
@@ -78,6 +78,9 @@ def _manager() -> Mock:
     manager.kv_connector_manager = None
     manager.enable_block_reuse = False
     manager._has_cp_helix = False
+    manager._sparse_kv_offload = None
+    manager.kv_compression_manages_history = False
+    manager._get_disagg_prealloc_tokens.return_value = 0
     manager.num_locality_domains = 1
     manager._keep_growth_block = False
     manager.num_extra_kv_tokens = 0

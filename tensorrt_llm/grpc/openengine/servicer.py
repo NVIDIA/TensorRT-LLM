@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 import grpc
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
+from tensorrt_llm.executor.utils import is_request_rejection
 from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.llmapi.llm import LLM
 from tensorrt_llm.logger import logger
@@ -750,6 +751,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         # cannot enumerate here; any such failure must become a clean INTERNAL
         # status for the client rather than an unhandled servicer crash.
         except Exception as error:
+            if is_request_rejection(error):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+                return
             if request_metrics is not None:
                 request_metrics.engine_failed()
             logger.error(f"Failed to submit OpenEngine request {request_id}: {error}")

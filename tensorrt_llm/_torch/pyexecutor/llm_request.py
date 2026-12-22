@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
+    from .kv_cache.kv_cache_manager_v2 import ConnectorAdmissionOffer
 
 
 @dataclass(slots=True)
@@ -882,6 +883,9 @@ def release_undelivered_response(response: Any) -> None:
 
     Handles both native responses and responses decoded from the ZMQ wire.
     """
+    has_error = getattr(response, "has_error", None)
+    if callable(has_error) and has_error():
+        return
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)
@@ -1083,10 +1087,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
         self.py_logits_post_processors = kwargs.pop("py_logits_post_processors",
                                                     None)
-        # Owned entirely on the Python side: the TorchSampler is the only
-        # consumer, so the C++ request no longer carries a copy.
+        # Owned entirely on the Python side: the TorchSampler and the one-model
+        # speculative logit edits consume it, so the C++ request carries no copy.
         self.py_embedding_bias = embedding_bias
-        self.py_position_ids: list[int] | None = kwargs.pop(
+        self.py_position_ids: list[int] | np.ndarray | None = kwargs.pop(
             "position_ids", None)
         self.py_guided_decoding_params = kwargs.pop("guided_decoding_params",
                                                     None)
@@ -1290,6 +1294,13 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Survives allocation resets so a failed external read cannot keep
         # restarting the request while the store still advertises its keys.
         self.py_connector_load_failed: bool = False
+
+        # The connector's answer for this allocation when the scheduler asked
+        # at admission (kv_connector_config.admission_query), so
+        # prepare_resources uses it instead of asking again. Cleared when read
+        # and when the allocation is released.
+        self.py_connector_admission_offer: Optional[
+            "ConnectorAdmissionOffer"] = None
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained
@@ -2099,8 +2110,8 @@ def executor_request_to_llm_request(
     executor_request: ExecutorRequest | tllm_executor.Request,
     child_req_ids: List[int],
     exclude_last_generation_logits: bool,
-    input_token_ids: Optional[List] = None,
-    position_ids: Optional[List] = None,
+    input_token_ids: list[int] | np.ndarray | None = None,
+    position_ids: list[int] | np.ndarray | None = None,
     track_unique_tokens: bool = True,
     locality_domain_id: Optional[int] = None,
     *,

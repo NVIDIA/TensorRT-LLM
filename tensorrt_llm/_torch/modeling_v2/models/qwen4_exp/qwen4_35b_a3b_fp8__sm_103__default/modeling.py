@@ -113,11 +113,7 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._router_index import (
-    NoTarget,
-    disable_v2_by_default,
-    step_contract_enabled,
-)
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     QM_FP8_KV_CACHE,
@@ -270,10 +266,13 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from .. import ple_host_table as _ple_host
 from ..common import deployment as _deployment
+from ..common import pool as _pool
+from ..common import vision as _vision
 from ..common import weight_table as _weight_table
 from ..ops.attention.draft_continue_rows__decode import draft_continue_select, draft_rows_gather
 from ..ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
@@ -354,8 +353,6 @@ from ..ops.ssm.gdn_cached_replay_cute__verify import GEOMETRIES as _GDN_REPLAY_C
 from ..ops.ssm.gdn_cached_replay_cute__verify import gdn_cached_replay_cute
 from ..ops.ssm.gdn_cached_replay_cute__verify import precompile as gdn_replay_precompile
 from ..ops.ssm.gdn_inforward_tail import gdn_inforward_conv_swap, gdn_inforward_tail
-from . import pool as _pool
-from . import vision as _vision
 from . import weights as _weights
 
 # The engine's resolved quantization of the one checkpoint this ModelCore loads.
@@ -3853,7 +3850,7 @@ class PrefillTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._step: _PrefillStep | None = None
-        # `_attn_dispatch` by (rows, score-table width).
+        # `_attn_dispatch` by (rows, score-table width, KV dtype).
         self._attn_dispatch_memo: dict = {}
         self._coords_buf: torch.Tensor | None = None
         # Keyed CUDA graphs on short buckets; a key without a graph runs the eager core.
@@ -4074,12 +4071,12 @@ class PrefillTarget:
             return self._reduce_overlapped(attn_out, L.o, sp)
         return self._block_sum(sp)(cublas_mm(attn_out, L.o))
 
-    def _attn_dispatch(self, rows: int, width: int) -> tuple:
+    def _attn_dispatch(self, rows: int, width: int, kv_dtype: torch.dtype) -> tuple:
         """The sparse context path's launch choices that depend on its row count.
 
         A `T`-row graph is bitwise the eager break only where these match the `n` rows'."""
         memo = self._attn_dispatch_memo
-        hit = memo.get((rows, width))
+        hit = memo.get((rows, width, kv_dtype))
         if hit is not None:
             return hit
         core = self.core
@@ -4087,7 +4084,7 @@ class PrefillTarget:
         q = torch.empty((rows, core.index_heads, core.index_head_dim), device="meta")
         scores = torch.empty((rows, width), device="meta")
         heads_kv = core.heads_kv
-        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel)
+        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel, kv_dtype)
         topk = torch.empty((rows, core.block_topk), dtype=torch.int32, device="meta")
         hit = (
             _scores_take_visible_split(q, True, False),
@@ -4096,7 +4093,7 @@ class PrefillTarget:
             _topk_expand_supports(scores),
             gqa,
         )
-        memo[(rows, width)] = hit
+        memo[(rows, width, kv_dtype)] = hit
         return hit
 
     def _attn_graph_key(self, proj, proj_qkv, index_scratch, attn_out, i):
@@ -4117,8 +4114,8 @@ class PrefillTarget:
             return None
         block_table = step.qsa[6]
         width = block_table.shape[1] * step.qsa[7] // core.compress_ratio
-        dispatch = self._attn_dispatch(n, width)
-        if dispatch != self._attn_dispatch(rows, width):
+        dispatch = self._attn_dispatch(n, width, kv.k.dtype)
+        if dispatch != self._attn_dispatch(rows, width, kv.k.dtype):
             return None
         pools = core._bound.pools
         return (
@@ -6462,14 +6459,10 @@ class _WideningLogitsProcessor(LogitsProcessor):
         )
 
 
-@disable_v2_by_default
 class ModelingV2Qwen435bA3bFp8Sm103Default(
     DecoderModelForCausalLM[Qwen435bA3bFp8Core, PretrainedConfig]
 ):
-    """Qwen4-35B-A3B FP8 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4.
-
-    Built only when ``modeling_v2`` is set explicitly (``@disable_v2_by_default``).
-    """
+    """Qwen4-35B-A3B FP8 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4."""
 
     step_targets = (PrefillTarget, DecodeTarget)
 
@@ -6625,6 +6618,11 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
             max_positions=getattr(model, "max_positions", None),
             disable_mm_encoder=bool(getattr(model, "disable_mm_encoder", False)),
         )
+
+    def set_guided_decoder(self, guided_decoder: "CapturableGuidedDecoder") -> bool:
+        if self.spec_worker is not None:
+            return self.spec_worker.set_guided_decoder(guided_decoder)
+        return False
 
     def forward(
         self,

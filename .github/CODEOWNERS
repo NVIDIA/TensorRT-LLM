@@ -40,11 +40,14 @@
 /tensorrt_llm/commands/eval.py @NVIDIA/trt-llm-devs
 /tensorrt_llm/evaluate @NVIDIA/trt-llm-devs
 /tensorrt_llm/tools @NVIDIA/trt-llm-devs
-/tests/integration/test_lists/test-db @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-infra-devs
 # Waiver updates follow the repository's normal review requirements.
 /tests/integration/test_lists/waives.txt
 /tests/test_common @NVIDIA/trt-llm-devs
 /tests/unittest @NVIDIA/trt-llm-devs
+
+# Default VisualGen paths to the component team. Test lists and specialized rules below take precedence.
+**/*visual_gen* @NVIDIA/trt-llm-visualgen-devs
+/tests/integration/test_lists/test-db @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-infra-devs
 
 # ===== TensorRT backend (will be deprecated soon) — also on the trt-llm-devs fallback =====
 /tensorrt_llm/builder.py @NVIDIA/trt-llm-devs
@@ -128,6 +131,7 @@
 /cpp/tensorrt_llm/runtime @NVIDIA/trt-llm-runtime-devs
 /cpp/tensorrt_llm/testing @NVIDIA/trt-llm-runtime-devs
 /cpp/tests @NVIDIA/trt-llm-runtime-devs
+/scripts/generate_contract_protos.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_tensorrt_engine @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch/kda_prefill_schedule.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-models-devs @xguannv @jasxu-nvidia
@@ -155,8 +159,11 @@
 # Matches nothing today -- PR #17968 moved these tests out -- but kept so a recreated custom_ops/ lands here instead of on the global fallback.
 /tests/unittest/_torch/custom_ops @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/distributed @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/executor/test_workflow_profiler.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/memory @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/peft @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/misc/test_autotuner.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/misc/test_host_staging.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/modules @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/multi_gpu @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/pyexecutor @NVIDIA/trt-llm-runtime-devs
@@ -164,12 +171,15 @@
 /tests/unittest/_torch/sampler @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/speculative @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/speculative_hw_agnostic @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/test_nccl_window_graph.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/bindings/test_executor_bindings.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/contracts @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/executor @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/grpc/openengine @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-dynamo-devs
 /tests/unittest/inputs @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/llmapi @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/llmapi/apps/*multimodal* @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-models-devs
+/tests/unittest/metrics/test_collector.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/pyexecutor @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/serve @NVIDIA/trt-llm-runtime-devs
 
@@ -192,6 +202,7 @@
 /scripts/generate_config_database_tests.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-doc-owners
 /scripts/generate_config_table.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-doc-owners
 /tensorrt_llm/_torch/models @NVIDIA/trt-llm-models-devs
+/tensorrt_llm/_torch/models/checkpoints/model_streamer/ @NVIDIA/trt-llm-models-devs @yijingl-nvidia
 /tensorrt_llm/_torch/modules @NVIDIA/trt-llm-models-devs
 /tensorrt_llm/_torch/modules/dwdp @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch/modules/linear.py @NVIDIA/trt-llm-runtime-devs
@@ -235,6 +246,8 @@
 /tests/scripts/iteration_log_parser.py @NVIDIA/trt-llm-perf-devs
 /tests/scripts/perf @NVIDIA/trt-llm-perf-devs
 /tests/scripts/perf-sanity @NVIDIA/trt-llm-perf-devs
+/tests/unittest/others/test_bench.py @NVIDIA/trt-llm-perf-devs
+/tests/unittest/tools/test_layer_wise_benchmarks_*.py @NVIDIA/trt-llm-perf-devs @dc3671
 
 # ===== KV CACHE MANAGER =====
 /cpp/include/tensorrt_llm/batch_manager/blockKey* @NVIDIA/trt-llm-kv-cache-manager-devs
@@ -361,6 +374,8 @@
 /tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
+# The KDA 2FP4 kernels, beside the KDA kernels in attention/kernels/blackwell/kimi_k3_kda.
+/tensorrt_llm/_torch/custom_ops/cute_dsl_kda_2fp4_* @NVIDIA/trt-llm-torch-attention-devs
 /tests/microbenchmarks/cute_dsl_kernels/paged_mqa_logits @NVIDIA/trt-llm-torch-attention-devs
 /scripts/trtllm_gen_fmha_stage_kv @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/attention @NVIDIA/trt-llm-torch-attention-devs
@@ -415,8 +430,6 @@
 /tests/unittest/_torch/modules/test_top_k.py @NVIDIA/trt-llm-topk-devs
 
 # ===== VisualGen / AIGV =====
-/tests/unittest/scripts/*visual_gen*.py @NVIDIA/trt-llm-visualgen-devs
-/cpp/tensorrt_llm/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
 /cpp/tensorrt_llm/thop/fusedDiT* @NVIDIA/trt-llm-visualgen-devs
 /examples/visual_gen @NVIDIA/trt-llm-visualgen-devs
 /scripts/visualgen_eval @NVIDIA/trt-llm-visualgen-devs
@@ -425,12 +438,11 @@
 /cpp/tensorrt_llm/thop/*lysses* @NVIDIA/trt-llm-visualgen-devs
 /cpp/tensorrt_llm/kernels/ulysses* @NVIDIA/trt-llm-visualgen-devs
 /tensorrt_llm/media @NVIDIA/trt-llm-visualgen-devs
+/tensorrt_llm/serve/api/visual_gen @NVIDIA/trt-llm-visualgen-devs
 /tensorrt_llm/visual_gen @NVIDIA/trt-llm-visualgen-api-devs
 /tests/integration/defs/**/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
 /tests/scripts/perf-sanity/visual_gen @NVIDIA/trt-llm-visualgen-devs
-/tests/unittest/_torch/visual_gen @NVIDIA/trt-llm-visualgen-devs
 /tests/unittest/serve/api/visual_gen @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-visualgen-devs
-/tests/*/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
 /jenkins/scripts/cbts/cbts/rules/visual_gen.py @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-visualgen-devs
 
 # ===== SCAFFOLDING =====
@@ -569,11 +581,9 @@
 /tests/integration/defs/accuracy/modeling_v2/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
 
 # MiniMax M3
-/tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tests/unittest/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tests/integration/defs/accuracy/modeling_v2/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tests/unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @brb-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/minimax_m3 @peihu-nv @brb-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/minimax_m3 @peihu-nv @brb-nv @NVIDIA/trt-llm-modeling-fallback
 
 # Nemotron shortcut
 /tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut @BoyueZ
@@ -609,6 +619,11 @@
 /tensorrt_llm/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
+
+# Ergo: routing, targets, ops, and tests
+/tensorrt_llm/_torch/modeling_v2/models/ergo @erictsai-nv
+/tests/unittest/_torch/modeling_v2/models/ergo @erictsai-nv
+/tests/integration/defs/accuracy/modeling_v2/ergo @erictsai-nv
 
 # Uncomment only on release branches (e.g. release/0.19):
 # * @NVIDIA/trt-llm-release-branch-approval

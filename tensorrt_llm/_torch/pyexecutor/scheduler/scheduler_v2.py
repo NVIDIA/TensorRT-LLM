@@ -25,6 +25,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextChunkCapConfig,
     ContextChunkingPolicy,
     ContextSchedulingPolicy,
+    KvCacheConnectorAdmissionConfig,
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
@@ -103,6 +104,9 @@ class BudgetTracker:
         self.max_num_requests = max_num_requests
         self.num_tokens = 0
         self.num_requests = 0
+        # Requests admitted with a 0-token charge because the KV connector will
+        # park them for an asynchronous load; they still count in num_requests.
+        self.num_uncharged_parks = 0
 
         # PEFT accounting
         self._peft_cache_manager = peft_cache_manager
@@ -137,6 +141,11 @@ class BudgetTracker:
         self.num_requests += 1
         if peft_pages > 0:
             self.commit_peft(req, peft_pages)
+
+    def commit_generation_prefix(self, num_tokens: int, num_requests: int) -> None:
+        """Charge a batch of single-beam generation requests without PEFT."""
+        self.num_tokens += num_tokens
+        self.num_requests += num_requests
 
     def hold(self, num_tokens: int, num_requests: int) -> None:
         """Set tokens and request slots aside for requests scheduled later in the iteration."""
@@ -267,6 +276,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _guarantees_completion: bool = False
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
+    _schedule_generation_prefix: Callable | None = None
 
     _ctx_decoder_held = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
@@ -279,6 +289,12 @@ class KVCacheV2Scheduler(RequestScheduler):
     _oop_gate_track = False
     _oop_gate_enabled = False
     _oop_gate_iter = 0
+    # Admission-time connector queries are off unless __init__ turns them on;
+    # declared on the class so an instance built without __init__ schedules without
+    # admission queries and reports no uncharged request.
+    _connector_admission_query: bool = False
+    _admission_pass_active: bool = False
+    _uncharged_park_ids: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -309,10 +325,84 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx_oop_retry_gate: Optional[bool] = None,
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
+        native_generation_admission: bool = False,
+        connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
     ) -> None:
-        """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
-        PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
-        recomputing or failing the affected requests on this rank alone, which would desynchronize the group."""
+        """Build the scheduler.
+
+        Args:
+            max_batch_size: Maximum number of requests per batch.
+            max_num_tokens: Token budget per iteration, or None for unlimited.
+            kv_cache_manager: The KVCacheManagerV2 that allocates inline.
+            scheduler_policy: MAX_UTILIZATION, or GUARANTEED_NO_EVICT when the
+                manager reserves completion capacity; MAX_UTILIZATION runs
+                otherwise. Other policies fall back to MAX_UTILIZATION with a
+                warning.
+            ctx_chunk_config: `(policy, chunk_unit_size)` to chunk context
+                requests, or None.
+            peft_cache_manager: PEFT cache manager, if any.
+            scheduler_capacity: Request capacity; defaults to max_batch_size.
+            no_schedule_until_state: First schedulable request state.
+            no_schedule_after_state: First request state past the schedulable range.
+            draft_kv_cache_manager: KVCacheManagerV2 for the draft layers, if any.
+            cross_kv_cache_manager: KVCacheManagerV2 for cross attention, if any.
+            enable_prefix_aware_scheduling: Defer requests behind a contributor
+                of the same uncached block.
+            enable_recompute_pause: Allow preempting a started request to free pages.
+            context_scheduling_policy: Order of context requests: FCFS, or the
+                fewest uncached prompt tokens first.
+            context_starvation_iterations: With shortest-uncached-first, chunked
+                context and a max_num_tokens budget, a context request pending
+                for more than this many iterations takes up to a quarter of the
+                budget ahead of that order, oldest first. None disables it.
+            recover_lost_kv_per_rank: False is for ranks that schedule in lock step (TP without attention DP, CP,
+                PP): a failed remote cache level then raises RemoteMemError out of `schedule_request` instead of
+                re-matching, recomputing or failing the affected requests on this rank alone, which would
+                desynchronize the group.
+            max_gen_init_admissions_per_pass: Cap on disagg generation-init admissions per pass, or None.
+            context_demote_uncached_tokens: With context chunking, schedule a
+                request whose estimate exceeds this many uncached tokens after
+                the other context requests. None reads
+                TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS; 0 turns it off.
+            context_demote_max_iters: Iterations the scheduler can demote one
+                request before it keeps its arrival order. None reads
+                TLLM_V2_CTX_DEMOTE_MAX_ITERS; 0 sets no limit.
+            exact_context_demotion: Check a demotion estimate once against the
+                prefix cache. Acts only when context_demote_uncached_tokens > 0.
+            enable_context_only_preemption: With recompute pause off and no
+                pipeline parallelism, let a context-only request be a
+                preemption victim. TLLM_V2_CTX_ONLY_PREEMPTION overrides it.
+            preempt_least_prefill_progress: Preempt the request with the least
+                prefill progress, not the newest.
+                TLLM_V2_CTX_PREEMPT_LEAST_PROGRESS overrides it.
+            store_lease_touch: Renew the store leases of waiting first chunks.
+                TLLM_STORE_LEASE_TOUCH overrides it.
+            srpt_aging: With shortest-uncached-first, age a context request
+                after it waits 600 passes, or 120 s where each rank schedules
+                its own requests. TLLM_CTX_SRPT_MAX_WAIT_PASSES overrides the
+                pass bound, and 0 turns aging off.
+            ctx_oop_retry_gate: Replay an out-of-pages context failure without
+                the prepare and resize work until a page count rises.
+                TRTLLM_CTX_OOP_RETRY_GATE overrides it.
+            context_chunk_cap: `scheduler_config.context_chunk_cap`, or None.
+                With context chunking, it caps each context request's chunk
+                while enough context requests wait.
+            context_demotion_probe: Probe the prefix cache for a request
+                without a router estimate. Acts only when
+                context_demote_uncached_tokens > 0.
+            native_generation_admission: Admit a prefix of single-beam
+                generation requests within the token and request budgets in
+                native code. Requires the `gen_host` binding, single-beam
+                requests and no PEFT; otherwise the scheduler uses Python.
+                TLLM_V2_GEN_HOST_CPP overrides it.
+            connector_admission: `kv_connector_config.admission_query`, or None
+                to turn admission-time connector queries off. With it, the
+                scheduler asks an admission-capable KV connector for a first
+                chunk's prefix during admission and books the pages a shifting
+                offer needs. Its `max_uncharged_parks` sets how many parking
+                first chunks per pass the scheduler admits with a 0-token
+                charge. Needs context chunking.
+        """
         self.remote_tail_phase: RemoteTailPhase | None = None
         self._remote_tail_context_ids: frozenset[int] = frozenset()
         self._remote_tail_generation_ids: frozenset[int] = frozenset()
@@ -327,6 +417,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"KVCacheV2Scheduler requires KVCacheManagerV2, got {type(kv_cache_manager).__name__}"
         )
         self.kv_cache_manager = kv_cache_manager
+        if kv_cache_manager.dkv is not None:
+            if (
+                draft_kv_cache_manager is not None
+                and draft_kv_cache_manager is not kv_cache_manager
+            ):
+                raise ValueError("DKV does not support a separate draft manager")
+            # Losing one shard invalidates the logical block for every rank.
+            recover_lost_kv_per_rank = False
         self.draft_kv_cache_manager = draft_kv_cache_manager
         self.enable_joint_kv_cache_reuse = kv_cache_manager.enable_joint_kv_cache_reuse
         # The draft pool to keep in lockstep with the target, or None when
@@ -444,6 +542,38 @@ class KVCacheV2Scheduler(RequestScheduler):
         self.has_cp_helix = kv_cache_manager._has_cp_helix
         # Every request runs at exactly max_beam_width (checked on admission).
         self._single_beam = kv_cache_manager.max_beam_width == 1
+        self._generation_in_progress_state_value = LlmRequestState.GENERATION_IN_PROGRESS.value
+        self._schedule_generation_prefix = None
+        if _env_switch("TLLM_V2_GEN_HOST_CPP", native_generation_admission):
+            if type(self) is not KVCacheV2Scheduler:
+                reason = "custom scheduler"
+            elif not self._single_beam:
+                reason = "beam search"
+            elif self.peft_cache_manager is not None:
+                reason = "PEFT"
+            elif (
+                not no_schedule_until_state.value
+                <= self._generation_in_progress_state_value
+                < no_schedule_after_state.value
+            ):
+                reason = "generation outside the scheduled state range"
+            else:
+                try:
+                    from tensorrt_llm.bindings.internal import gen_host
+                except ImportError:
+                    reason = "missing gen_host binding"
+                else:
+                    self._schedule_generation_prefix = gen_host.schedule_generation_prefix
+                    reason = None
+            if reason is not None:
+                logger.warning_once(
+                    f"Native generation admission unavailable ({reason}). Using Python.",
+                    key=f"native_generation_prefix_{reason}",
+                )
+            else:
+                logger.info(
+                    "KVCacheV2Scheduler enabled native generation admission for eligible batches."
+                )
         draft_mgr_name = (
             type(draft_kv_cache_manager).__name__ if draft_kv_cache_manager is not None else "None"
         )
@@ -662,6 +792,41 @@ class KVCacheV2Scheduler(RequestScheduler):
         # per batch, and those left in the batch being scheduled.
         self._inforward_snapshot_rows = kv_cache_manager.inforward_snapshot_rows
         self._inforward_snapshot_rows_left = 0
+
+        # Admission-time connector queries (kv_connector_config.admission_query).
+        # `_query_connector_and_waive_charge` asks a connector that declares
+        # `supports_admission_query` for a first chunk's prefix once the
+        # scheduler sizes and allocates the chunk. It books the pages a shifting
+        # offer needs right away, except under SWA scratch reuse or with a
+        # sliding-window layer group. The executor parks a first chunk that the
+        # connector loads asynchronously before the forward pass. Up to
+        # `max_uncharged_parks` such chunks per pass take no token charge, but
+        # each still takes a request slot. Chunks under two blocks keep the
+        # charge: they free little budget.
+        self._connector_admission_query = connector_admission is not None and self.chunking_enabled
+        self._max_uncharged_parks = (
+            connector_admission.max_uncharged_parks if connector_admission is not None else 0
+        )
+        self._uncharged_park_min_tokens = 2 * self.tokens_per_block
+        self._admission_pass_active = False
+        self._uncharged_park_ids_pass: set[int] = set()
+        self._uncharged_parks_logged = 0
+        # Published by `uncharged_park_ids` once a pass ends.
+        self._uncharged_park_ids = frozenset()
+        if connector_admission is not None:
+            if ctx_chunk_config is None:
+                logger.warning(
+                    "KVCacheV2Scheduler: kv_connector_config.admission_query has no "
+                    "effect without context chunking"
+                )
+            else:
+                # PyExecutor decides whether the connector can be asked and logs
+                # the outcome; see `_check_admission_query_config`.
+                logger.debug(
+                    "KVCacheV2Scheduler: admission-time connector queries configured, up to "
+                    f"{self._max_uncharged_parks} uncharged parks per pass (chunks >= "
+                    f"{self._uncharged_park_min_tokens} tokens)"
+                )
 
         # Registered by PyExecutor; see set_async_transfer_manager.
         self._async_transfer_manager = None
@@ -916,6 +1081,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self._ctx_demote_uncached_tokens
 
     @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        """Request ids that the last pass admitted with a 0-token charge.
+
+        The executor keeps them out of batch waiting and checks that each one
+        parked.
+        """
+        return self._uncharged_park_ids
+
+    @property
     def scheduling_state_range(
         self,
     ) -> tuple[LlmRequestState, LlmRequestState]:
@@ -940,6 +1114,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._advance_ctx_srpt_clock(active_requests)
         if self._ctx_only_preempt:
             self._track_launched_context(active_requests)
+        # Checked per pass: the manager answers False under attention DP, for a
+        # capacity-only role, with prefix reservations, or without an
+        # admission-capable connector.
+        self._admission_pass_active = (
+            self._connector_admission_query
+            and self.kv_cache_manager.connector_admission_query_enabled()
+        )
+        self._uncharged_park_ids_pass = set()
+        if self._admission_pass_active:
+            self.kv_cache_manager.begin_connector_admission_pass()
         # Main scheduling loop
         (
             scheduled_encoder,
@@ -963,9 +1147,30 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._lease_touch is not None:
             self._lease_touch_pass(active_requests, scheduled_ctx)
 
+        self._uncharged_park_ids = frozenset(self._uncharged_park_ids_pass)
+
         # Sort by LoRA task ID
         scheduled_encoder.sort(key=_get_lora_task_id)
         self._sort_requests(scheduled_ctx, scheduled_gen, has_chunking)
+
+        # A rank can skip a request before it reaches a cache claim.
+        # Compare complete schedules once, including empty batches.
+        dkv = self.kv_cache_manager.dkv
+        if dkv is not None:
+            decision = (
+                [r.py_request_id for r in scheduled_encoder],
+                [
+                    (r.py_request_id, r.context_current_position, r.context_chunk_size)
+                    for r in scheduled_ctx
+                ],
+                [r.py_request_id for r in scheduled_gen],
+                [r.py_request_id for r in evicted],
+                [r.py_request_id for r in recompute_paused],
+                [r.py_request_id for r in self._failed_requests],
+            )
+            decisions = dkv.all_gather(decision)
+            if any(other != decision for other in decisions):
+                raise RuntimeError(f"DKV ranks disagree on the schedule: {decisions}")
 
         return SchedulerOutput(
             encoder_requests=scheduled_encoder,
@@ -1188,6 +1393,71 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 1: generation / disagg only ---
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
+        if (
+            req_it_end > 2
+            and self._schedule_generation_prefix is not None
+            and not has_inflight
+            and exclusive_remote_mode is None
+            and budget.max_num_requests - budget.num_requests > 2
+            and requests_list[0].state_value == self._generation_in_progress_state_value
+        ):
+            req = requests_list[0]
+            head_tokens = 1 + get_draft_token_length(req)
+            max_tokens = budget.remaining_tokens
+            if max_tokens is not None and head_tokens > max_tokens:
+                req_it = req_it_end
+            else:
+                # Handle head refusals without a binding call. Keep the single-beam
+                # charge in sync with _try_schedule_generation and scheduleGenerationPrefix.
+                self._lost_kv_error = None
+                failed_allocation_tokens = None
+                if self._try_allocate_generation(req):
+                    req_it = 1
+                    tokens = 0
+                    remaining_tokens = None if max_tokens is None else max_tokens - head_tokens
+                    remaining_requests = budget.max_num_requests - budget.num_requests - 1
+                    if remaining_tokens != 0:
+                        admitted, tokens, failed_allocation_tokens = (
+                            self._schedule_generation_prefix(
+                                requests_list,
+                                remaining_requests,
+                                remaining_tokens,
+                                self._try_allocate_generation,
+                                req_it,
+                            )
+                        )
+                        req_it += admitted
+                    scheduled_gen = requests_list[:req_it]
+                    scheduled_beam_width = 1
+                    budget.commit_generation_prefix(head_tokens + tokens, req_it)
+                else:
+                    failed_allocation_tokens = head_tokens
+
+                if failed_allocation_tokens is not None:
+                    req = requests_list[req_it]
+                    action, tokens, scheduled_beam_width, req_it_end = (
+                        self._try_schedule_generation(
+                            req,
+                            budget,
+                            requests_list,
+                            req_it,
+                            req_it_end,
+                            recompute_pause_state,
+                            evicted,
+                            recompute_paused,
+                            inflight_request_ids,
+                            1,
+                            failed_allocation_tokens,
+                        )
+                    )
+                    if action is ScheduleAction.STOP:
+                        req_it = req_it_end
+                    else:
+                        if action is ScheduleAction.SCHEDULED:
+                            scheduled_gen.append(req)
+                            budget.commit(req, tokens, 0)
+                        req_it += 1
+
         while req_it < req_it_end:
             req = requests_list[req_it]
 
@@ -2828,10 +3098,18 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         chunking_flag = req.context_chunk_size < req.context_remaining_length
 
+        # After the pre-grown clamp, MM alignment, allocation and cross context,
+        # so a pre-grown replay is asked with its exact chunk. The query comes
+        # before the in-forward snapshot point: an uncharged chunk parks and
+        # skips this forward, so it must not use a staging row.
+        if self._admission_pass_active and self._query_connector_and_waive_charge(
+            req, budget, chunk_tokens
+        ):
+            return ScheduleAction.SCHEDULED, 0, chunking_flag
+
         if inforward_point is not None and req.context_chunk_size == context_remaining:
             req.py_mamba_inforward_snapshot_point = inforward_point
             self._inforward_snapshot_rows_left -= 1
-
         return ScheduleAction.SCHEDULED, chunk_tokens, chunking_flag
 
     def _inforward_snapshot_point(
@@ -2865,6 +3143,59 @@ class KVCacheV2Scheduler(RequestScheduler):
         if isinstance(mm_data, dict) and mm_data.get("mm_bidirectional_blocks", False):
             return None
         return point
+
+    def _query_connector_and_waive_charge(
+        self, req: LlmRequest, budget: BudgetTracker, chunk_tokens: int
+    ) -> bool:
+        """Ask the connector at admission, book the offer's pages and decide the chunk's charge.
+
+        The scheduler asks every scheduled first chunk here, once it has sized
+        the chunk and allocated its pages. It asks a request dropped before
+        `prepare_resources` again on its next pass, as `supports_admission_query`
+        allows. `KVCacheManagerV2.cover_admission_offer` books the pages for an
+        offer that moves the chunk past its sized end. It does not book them
+        under SWA scratch reuse or with a sliding-window layer group, where
+        `prepare_resources` grows them. When the KV cache cannot cover them, the
+        scheduler still admits the chunk in this pass. `prepare_resources` then
+        tries the grow again and otherwise takes only the whole blocks that the
+        chunk's pages hold.
+
+        The executor removes a parked request from the batch before the forward
+        pass, so the scheduler waives only its token charge. It admits at most
+        `max_uncharged_parks` requests per pass uncharged, and only chunks of at
+        least two blocks. A synchronous or miss answer does not count. Past the
+        cap, a request that parks keeps the normal charge.
+
+        Args:
+            req: The context request just allocated.
+            budget: This pass's budget tracker.
+            chunk_tokens: The tokens the chunk would be charged.
+
+        Returns:
+            True to admit `req` with a 0-token charge. False to charge
+            `chunk_tokens`.
+        """
+        parks = self.kv_cache_manager.query_connector_at_admission(req)
+        if not self.kv_cache_manager.cover_admission_offer(req):
+            logger.debug(
+                f"[ctx-park] request {req.py_request_id}: no pages for its connector "
+                "offer's window; prepare_resources falls back to the capped prefix"
+            )
+        if not (
+            parks
+            and budget.num_uncharged_parks < self._max_uncharged_parks
+            and chunk_tokens >= self._uncharged_park_min_tokens
+        ):
+            return False
+        budget.num_uncharged_parks += 1
+        self._uncharged_park_ids_pass.add(req.py_request_id)
+        if self._uncharged_parks_logged < 3:
+            self._uncharged_parks_logged += 1
+            logger.info(
+                f"[ctx-park] request {req.py_request_id} admitted uncharged: its "
+                f"{chunk_tokens}-token chunk waits for an asynchronous load"
+            )
+        return True
 
     def _reuse_claim_limit(self, req: LlmRequest) -> int | None:
         """Pair the two pools on one depth before either claims.
@@ -3293,32 +3624,41 @@ class KVCacheV2Scheduler(RequestScheduler):
         recompute_paused: RequestList,
         inflight_request_ids: set[int],
         scheduled_beam_width: int,
+        failed_allocation_tokens: int | None = None,
     ) -> tuple[ScheduleAction, int, int, int]:
         """Try to schedule a generation request.
 
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
-        beam_width = (
-            1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
-        )
-        req_tokens = beam_width + get_draft_token_length(req)
+        if failed_allocation_tokens is not None:
+            # Prefix admission already checked the budget and attempted allocation.
+            # Preserve the manager and any lost-KV error for the recovery steps below.
+            req_tokens = failed_allocation_tokens
+        else:
+            beam_width = (
+                1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
+            )
+            req_tokens = beam_width + get_draft_token_length(req)
 
-        if not budget.can_fit_tokens(req_tokens):
-            return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+            if not budget.can_fit_tokens(req_tokens):
+                return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
 
-        if scheduled_beam_width == 0:
-            scheduled_beam_width = beam_width
-        elif scheduled_beam_width != beam_width:
-            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+            if scheduled_beam_width == 0:
+                scheduled_beam_width = beam_width
+            elif scheduled_beam_width != beam_width:
+                return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
-        self._lost_kv_error = None
-        success = self._try_allocate_generation(req)
+            self._lost_kv_error = None
+            if self._try_allocate_generation(req):
+                return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
             return lost, 0, scheduled_beam_width, req_it_end
 
-        if not success and self.kv_cache_manager.flush_deferred_closes():
+        success = False
+        if self.kv_cache_manager.flush_deferred_closes():
             # Finished requests whose close is deferred
             # (kv_cache_config.defer_generation_only_release) still hold pages.
             # Closing them now is never earlier than the immediate close they

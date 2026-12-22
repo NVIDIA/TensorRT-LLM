@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -700,6 +701,7 @@ def test_multi_item_startup_skips_incompatible_layout(
     key = MultiItemEncoderKey((5,))
     assert set(runner.graphs) == set(runner.graph_metadata) == set(runner.graph_outputs) == {key}
     assert graph.call_count == (2 if case == "capture_aux" else 1)
+    assert graph.return_value.reset.call_count == (1 if case == "capture_aux" else 0)
     assert runner.replay(key, {})["logits"].shape == (5, 2)
     runner.graphs[key].replay.assert_called_once()
 
@@ -1029,6 +1031,62 @@ def test_private_metadata_buffers_give_each_runner_its_own_pool() -> None:
     assert first.cuda_graph_meta_buffers is not second.cuda_graph_meta_buffers
 
 
+def _patch_topk_single_pass_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    runner_cls: type,
+    runner_bufs: Buffers,
+) -> list[torch.Tensor]:
+    """Patch a CuTe-DSL top-k single-pass runner for CPU-only row_states zeroing tests."""
+
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
+
+    seen_states: list[torch.Tensor] = []
+
+    def _fake_kernel(
+        _input_values,
+        row_states,
+        _seq_lens,
+        _output_indices,
+        _output_values,
+        *,
+        _seen: list[torch.Tensor] = seen_states,
+    ) -> None:
+        _seen.append(row_states.clone())
+        # Simulate an uninitialized / dirty storage state only cleared by zero_().
+        row_states.fill_(0)
+
+    def _dirty_empty(
+        shape: tuple[int, ...],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.uint8,
+    ) -> torch.Tensor:
+        return torch.full(shape, 0xFF, dtype=dtype)
+
+    monkeypatch.setattr(runner_cls, "buffers", runner_bufs)
+    monkeypatch.setattr(runner_cls, "_initialized_row_states_storages", weakref.WeakSet())
+    monkeypatch.setattr(cute_dsl_custom_ops, "_get_num_sms", lambda: 2)
+    monkeypatch.setattr(cute_dsl_custom_ops, "_query_max_cluster_size", lambda: 8)
+    monkeypatch.setattr(
+        runner_cls, "_get_chunk_config", classmethod(lambda cls, *a, **k: (16, 1, 1))
+    )
+    monkeypatch.setattr(runner_cls, "_compute_max_chunk", classmethod(lambda cls, *a, **k: (16, 1)))
+    monkeypatch.setattr(runner_cls, "_compile", classmethod(lambda cls, *a, **k: None))
+    key = (
+        cute_dsl_custom_ops._TORCH_TO_CUTLASS_DTYPE[torch.float32],
+        16,
+        4,
+        1,
+        256,
+        1,
+        2,
+        False,
+    )
+    monkeypatch.setitem(runner_cls.kernel_cache, key, _fake_kernel)
+    monkeypatch.setattr(torch, "empty", _dirty_empty)
+    return seen_states
+
+
 def test_buffers_hardening_shared_pool_device_and_oom_eviction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1220,53 +1278,8 @@ def test_buffers_hardening_shared_pool_device_and_oom_eviction(
             cute_dsl_custom_ops.CuteDSLTopKDecodeSinglePassMultiCTAClusterRunner,
         ):
             runner_bufs = Buffers()
-            seen_states: list[torch.Tensor] = []
-
-            def _fake_kernel(
-                _input_values,
-                row_states,
-                _seq_lens,
-                _output_indices,
-                _output_values,
-                *,
-                _seen: list[torch.Tensor] = seen_states,
-            ) -> None:
-                _seen.append(row_states.clone())
-                # Simulate an uninitialized / dirty storage state only cleared by zero_().
-                row_states.fill_(0)
-
-            def _dirty_empty(
-                shape: tuple[int, ...],
-                *,
-                device: torch.device | str | None = None,
-                dtype: torch.dtype = torch.uint8,
-            ) -> torch.Tensor:
-                return torch.full(shape, 0xFF, dtype=dtype)
-
-            monkeypatch.setattr(runner_cls, "buffers", runner_bufs)
-            monkeypatch.setattr(runner_cls, "_initialized_row_states_storages", weakref.WeakSet())
-            monkeypatch.setattr(cute_dsl_custom_ops, "_get_num_sms", lambda: 2)
-            monkeypatch.setattr(cute_dsl_custom_ops, "_query_max_cluster_size", lambda: 8)
-            monkeypatch.setattr(
-                runner_cls, "_get_chunk_config", classmethod(lambda cls, *a, **k: (16, 1, 1))
-            )
-            monkeypatch.setattr(
-                runner_cls, "_compute_max_chunk", classmethod(lambda cls, *a, **k: (16, 1))
-            )
-            monkeypatch.setattr(runner_cls, "_compile", classmethod(lambda cls, *a, **k: None))
-            key = (
-                cute_dsl_custom_ops._TORCH_TO_CUTLASS_DTYPE[torch.float32],
-                16,
-                4,
-                1,
-                256,
-                1,
-                2,
-                False,
-            )
-            monkeypatch.setitem(runner_cls.kernel_cache, key, _fake_kernel)
+            seen_states = _patch_topk_single_pass_runner(monkeypatch, runner_cls, runner_bufs)
             monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-            monkeypatch.setattr(torch, "empty", _dirty_empty)
 
             inp = torch.zeros((2, 16), dtype=torch.float32)
             seq_lens = torch.tensor([16, 16], dtype=torch.int32)
@@ -1447,7 +1460,253 @@ def test_replay_defers_copies_only_to_its_captured_pack(monkeypatch, same_pack, 
 
 @pytest.mark.cpu_only
 def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch) -> None:
-    import weakref
+    from tensorrt_llm._torch import nccl_window_graph
+
+    runner = _empty_runner()
+    runner.memory_pool = (77, 1)
+    runner.graphs = {}
+    runner.graph_outputs = {}
+    runner._step_input_prologue_keys = {}
+    runner._prologue_copiers = {}
+    runner._hostfunc_graph_keys = set()
+    runner.forward_scratch_buffers = Buffers()
+    runner.cuda_graph_meta_buffers = Buffers()
+    scratch = torch.empty(16)
+    private_meta = torch.empty(16)
+    pool_owned = torch.empty(16)
+    other_pool_owned = torch.empty(16)
+    untagged = torch.empty(16)
+    scratch_ref = weakref.ref(scratch)
+    private_meta_ref = weakref.ref(private_meta)
+    pool_owned_ref = weakref.ref(pool_owned)
+    other_pool_ref = weakref.ref(other_pool_owned)
+    untagged_ref = weakref.ref(untagged)
+
+    runner.forward_scratch_buffers.buffers["scratch"] = [
+        BufferBlock(buffer=scratch, is_reserved=True)
+    ]
+    runner.cuda_graph_meta_buffers.buffers["meta"] = [
+        BufferBlock(buffer=private_meta, is_reserved=True)
+    ]
+    global_buffers = get_memory_buffers()
+    global_buffers.buffers["__test_graph_pool_lifecycle__"] = [
+        BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(77, 1)),
+        BufferBlock(buffer=other_pool_owned, is_reserved=True, pool_id=(77, 2)),
+        BufferBlock(buffer=untagged, is_reserved=True, pool_id=None),
+    ]
+    runner.graph_metadata = {
+        0: {"attn_metadata": SimpleNamespace(forward_scratch={"scratch": scratch})}
+    }
+    runner.reset_padding_dummies = lambda: None
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    del scratch, private_meta, pool_owned, other_pool_owned, untagged
+
+    try:
+        # 1. Finalizer path (release_nccl_window_owners=False) clears only private Buffers
+        #    and queues the dead pool via lock-free retire_pool() without mutating global
+        #    Buffers in place; the next outermost Buffers operation flushes it.
+        runner.clear(release_nccl_window_owners=False)
+        assert scratch_ref() is None
+        assert private_meta_ref() is None
+        assert pool_owned_ref() is not None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
+        assert not runner.forward_scratch_buffers.buffers
+        assert not runner.cuda_graph_meta_buffers.buffers
+        global_buffers.clear_for_pool((77, 99))
+        assert pool_owned_ref() is None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
+
+        # 2. Coordinated clear() with shared cuda_graph_meta_buffers releases only blocks
+        #    owned by runner.memory_pool and keeps untagged and other-pool blocks intact.
+        pool_owned_coord = torch.empty(16)
+        pool_owned_coord_ref = weakref.ref(pool_owned_coord)
+        global_buffers.buffers["__test_graph_pool_lifecycle__"].append(
+            BufferBlock(buffer=pool_owned_coord, is_reserved=True, pool_id=(77, 1))
+        )
+        del pool_owned_coord
+        runner.memory_pool = (77, 1)
+        runner.cuda_graph_meta_buffers = global_buffers
+        runner.clear()
+        assert pool_owned_coord_ref() is None
+        assert other_pool_ref() is not None
+        assert untagged_ref() is not None
+        assert len(global_buffers.buffers["__test_graph_pool_lifecycle__"]) == 2
+    finally:
+        global_buffers.buffers.pop("__test_graph_pool_lifecycle__", None)
+
+
+@pytest.mark.cpu_only
+def test_buffers_capture_pool_isolation_and_reentrant_clears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capture-pool tagging, retired-pool deferral, re-entrant clears, and finalization safety."""
+
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    orig_empty = torch.empty
+    monkeypatch.setattr(mbu, "_current_cuda_device_index", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, *, device=None, dtype=torch.uint8: orig_empty(shape, dtype=dtype),
+    )
+    local_bufs = Buffers()
+    pool_a_unreserved = orig_empty((8,), dtype=torch.uint8)
+    local_bufs.buffers["iso"] = [
+        BufferBlock(buffer=pool_a_unreserved, is_reserved=False, pool_id=(1, 1)),
+        BufferBlock(buffer=orig_empty((64,), dtype=torch.uint8), is_reserved=True, pool_id=(1, 2)),
+    ]
+    with mbu.with_capture_pool((1, 2)):
+        reused = local_bufs.get_buffer([4], torch.uint8, "iso", True)
+        assert reused.untyped_storage().data_ptr() == (
+            local_bufs.buffers["iso"][1].buffer.untyped_storage().data_ptr()
+        )
+        fresh = local_bufs.get_buffer([128], torch.uint8, "iso", True)
+        assert fresh.numel() == 128
+        assert local_bufs.buffers["iso"][-1].pool_id == (1, 2)
+    # Plain torch.cuda.graph capture (is_capturing=True, capture_pool=None) must
+    # skip tagged blocks in both lookup and eviction.
+    with mbu.with_capture_pool(None):
+        plain_capture = local_bufs.get_buffer([4], torch.uint8, "iso", True)
+        assert plain_capture.untyped_storage().data_ptr() not in {
+            b.buffer.untyped_storage().data_ptr()
+            for b in local_bufs.buffers["iso"]
+            if b.pool_id is not None
+        }
+        assert local_bufs.buffers["iso"][-1].pool_id is None
+    # Pool (1, 2)'s and plain capture's misses must not evict pool (1, 1)'s unreserved block.
+    assert any(b.buffer is pool_a_unreserved for b in local_bufs.buffers["iso"])
+    with mbu.with_capture_pool((1, 1)):
+        reused_a = local_bufs.get_buffer([8], torch.uint8, "iso", False)
+        assert reused_a.untyped_storage().data_ptr() == (
+            pool_a_unreserved.untyped_storage().data_ptr()
+        )
+
+    # Retired pool blocks must be flushed before the first lookup after a finalizer.
+    retired_block = orig_empty((16,), dtype=torch.uint8)
+    retired_ref = weakref.ref(retired_block)
+    local_bufs.buffers["retired_first_lookup"] = [
+        BufferBlock(buffer=retired_block, is_reserved=True, pool_id=(9, 1))
+    ]
+    del retired_block
+    local_bufs.retire_pool((9, 1))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    fresh_after_retire = local_bufs.get_buffer([8], torch.uint8, "retired_first_lookup", False)
+    assert fresh_after_retire.shape == (8,)
+    assert retired_ref() is None
+    assert all(b.pool_id != (9, 1) for b in local_bufs.buffers["retired_first_lookup"])
+
+    # Re-entrant clear_for_pool (e.g. from a GC finalizer during get_buffer)
+    # defers release until get_buffer exits instead of mutating live blocks.
+    reentrant_backing = orig_empty((16,), dtype=torch.uint8)
+    reentrant_triggered = {"done": False}
+
+    class _TriggerBuf:
+        def numel(self) -> int:
+            if not reentrant_triggered["done"]:
+                reentrant_triggered["done"] = True
+                local_bufs.clear_for_pool((2, 1))
+            return reentrant_backing.numel()
+
+        def __getitem__(self, item: slice) -> torch.Tensor:
+            return reentrant_backing[item]
+
+    local_bufs.buffers["reentrant"] = [
+        BufferBlock(buffer=_TriggerBuf(), is_reserved=True, pool_id=(2, 1))
+    ]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    reentrant_view = local_bufs.get_buffer([4], torch.uint8, "reentrant", False)
+    assert reentrant_view.shape == (4,)
+    assert "reentrant" not in local_bufs.buffers
+
+    # Re-entrant clear_for_pool triggered during another clear (via __del__ on a
+    # released buffer) must defer and flush cleanly without restoring buffer=None blocks.
+    class _ClearOnDel:
+        def numel(self) -> int:
+            return 8
+
+        def __del__(self) -> None:
+            local_bufs.clear_for_pool((3, 2))
+
+    local_bufs.buffers["clear_outer"] = [
+        BufferBlock(buffer=_ClearOnDel(), is_reserved=True, pool_id=(3, 1))
+    ]
+    local_bufs.buffers["clear_inner"] = [
+        BufferBlock(buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(3, 2))
+    ]
+    local_bufs.clear_for_pool((3, 1))
+    assert "clear_outer" not in local_bufs.buffers
+    assert "clear_inner" not in local_bufs.buffers
+
+    # Pending retired pools are NOT flushed (no CUDA tensor drop) during stream capture,
+    # retired blocks are skipped on capture lookup, and flush happens on the next eager call.
+    local_bufs.buffers["retired_during_capture"] = [
+        BufferBlock(buffer=orig_empty((16,), dtype=torch.uint8), is_reserved=True, pool_id=(4, 1))
+    ]
+    local_bufs.retire_pool((4, 1))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with mbu.with_capture_pool((4, 2)):
+        cap_view = local_bufs.get_buffer([8], torch.uint8, "retired_during_capture", True)
+    assert cap_view.shape == (8,)
+    assert (4, 1) in local_bufs._pending_clear_pools
+    assert any(blk.pool_id == (4, 1) for blk in local_bufs.buffers["retired_during_capture"])
+    assert any(blk.pool_id == (4, 2) for blk in local_bufs.buffers["retired_during_capture"])
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    local_bufs.get_buffer([4], torch.uint8, "retired_during_capture", False)
+    assert (4, 1) not in local_bufs._pending_clear_pools
+    assert all(blk.pool_id != (4, 1) for blk in local_bufs.buffers["retired_during_capture"])
+
+    # Buffers._allocate_raw tags shared_pool allocations with shared_pool's id,
+    # even when an ambient capture pool is bound.
+    class _SharedMemPool:
+        id = (55, 7)
+
+    monkeypatch.setattr(torch.cuda, "MemPool", _SharedMemPool)
+    monkeypatch.setattr(mbu, "_shared_pool", _SharedMemPool())
+    monkeypatch.setattr(
+        torch.cuda.memory,
+        "use_mem_pool",
+        lambda _pool: contextlib.nullcontext(),
+    )
+    _, shared_tag = Buffers._allocate_raw(16, active_capture_pool=(99, 1))
+    assert shared_tag == (55, 7)
+    monkeypatch.setattr(mbu, "_shared_pool", None)
+
+    # defer_cyclic_gc() and Buffers.clear_all() bypass locks while finalizing.
+    assert isinstance(mbu.defer_cyclic_gc(_is_finalizing=lambda: True), contextlib.nullcontext)
+    fin_bufs = Buffers()
+    fin_bufs.buffers["fin"] = [
+        BufferBlock(buffer=orig_empty((8,), dtype=torch.uint8), is_reserved=True, pool_id=(6, 1))
+    ]
+    fin_bufs.retire_pool((6, 1))
+
+    class _NeverLock:
+        def __enter__(self) -> None:
+            raise AssertionError("_lock acquired while finalizing")
+
+        def __exit__(self, *args: object) -> None:
+            raise AssertionError("_lock released while finalizing")
+
+    fin_bufs._lock = _NeverLock()
+    fin_bufs.clear_all(_is_finalizing=lambda: True)
+    assert not fin_bufs.buffers
+    assert not fin_bufs._pending_clear_pools
+
+
+@pytest.mark.cpu_only
+def test_runner_clear_forgets_minimax_m3_block_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """clear() asks target and draft managers to drop unchanged-copy entries for retired offsets."""
+    from tensorrt_llm._torch import nccl_window_graph
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
+        MiniMaxM3DraftKVCacheView,
+        MiniMaxM3KVCacheManagerV2,
+    )
 
     runner = _empty_runner()
     runner.memory_pool = None
@@ -1457,21 +1716,622 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     runner._prologue_copiers = {}
     runner._hostfunc_graph_keys = set()
     runner.forward_scratch_buffers = Buffers()
-    scratch = torch.empty(16)
-    reference = weakref.ref(scratch)
-    runner.forward_scratch_buffers.buffers["scratch"] = [
-        BufferBlock(buffer=scratch, is_reserved=True)
-    ]
-    runner.graph_metadata = {
-        0: {"attn_metadata": SimpleNamespace(forward_scratch={"scratch": scratch})}
-    }
+    runner.cuda_graph_meta_buffers = Buffers()
     runner.reset_padding_dummies = lambda: None
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    del scratch
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+
+    target_offsets = torch.empty((8,), dtype=torch.int32)
+    draft_offsets = torch.empty((8,), dtype=torch.int32)
+    target_ptr = target_offsets.untyped_storage().data_ptr()
+    draft_ptr = draft_offsets.untyped_storage().data_ptr()
+    target_mgr = object.__new__(MiniMaxM3KVCacheManagerV2)
+    target_mgr._unchanged_copies = {target_ptr: object(), 999: object()}
+    draft_mgr = object.__new__(MiniMaxM3DraftKVCacheView)
+    draft_mgr._unchanged_copies = {draft_ptr: object(), 888: object()}
+    runner.graph_metadata = {
+        0: {
+            "attn_metadata": SimpleNamespace(
+                kv_cache_manager=target_mgr,
+                kv_cache_block_offsets=target_offsets,
+                draft_kv_cache_manager=draft_mgr,
+                draft_kv_cache_block_offsets=draft_offsets,
+            )
+        }
+    }
+    runner.clear()
+    assert target_ptr not in target_mgr._unchanged_copies
+    assert 999 in target_mgr._unchanged_copies
+    assert draft_ptr not in draft_mgr._unchanged_copies
+    assert 888 in draft_mgr._unchanged_copies
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("initial_gc_enabled", [True, False])
+def test_defer_cyclic_gc_epoch_and_interrupt_recovery(
+    monkeypatch: pytest.MonkeyPatch, initial_gc_enabled: bool
+) -> None:
+    """_DeferCyclicGC preserves GC enabled state across overlapping epochs and interrupts."""
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    original_gc_enabled = gc.isenabled()
+    monkeypatch.setattr(mbu, "_gc_defer_depth", 0)
+    monkeypatch.setattr(mbu, "_gc_deferred_enable", False)
+    monkeypatch.setattr(mbu, "_gc_defer_was_enabled", False)
+    monkeypatch.setattr(mbu, "_gc_waiters", set())
+
+    class _InterruptingWaiters(set):
+        def __init__(self) -> None:
+            super().__init__()
+            self.raise_on_add = False
+            self.raise_on_discard = False
+
+        def add(self, value: object) -> None:
+            super().add(value)
+            if self.raise_on_add:
+                self.raise_on_add = False
+                raise RuntimeError("interrupt after add")
+
+        def discard(self, value: object) -> None:
+            super().discard(value)
+            if self.raise_on_discard:
+                self.raise_on_discard = False
+                raise RuntimeError("interrupt after discard")
+
+    try:
+        # 1. Overlapping epoch change keeps GC enabled when an earlier scope enabled it.
+        if initial_gc_enabled:
+            after_isenabled: list[object] = []
+            after_disable: list[object] = []
+
+            class _EpochGcProxy:
+                def isenabled(self) -> bool:
+                    res = gc.isenabled()
+                    if after_isenabled:
+                        step = after_isenabled.pop(0)
+                        assert callable(step)
+                        step()
+                    return res
+
+                def disable(self) -> None:
+                    gc.disable()
+                    if after_disable:
+                        step = after_disable.pop(0)
+                        assert callable(step)
+                        step()
+
+                def enable(self) -> None:
+                    gc.enable()
+
+            gc.enable()
+            monkeypatch.setattr(mbu, "gc", _EpochGcProxy())
+            scope_a, scope_b, scope_c = (
+                mbu.defer_cyclic_gc(),
+                mbu.defer_cyclic_gc(),
+                mbu.defer_cyclic_gc(),
+            )
+            scope_a.__enter__()
+            after_isenabled.append(lambda: scope_a.__exit__(None, None, None))
+            after_disable.append(lambda: scope_c.__enter__())
+            scope_b.__enter__()
+            scope_c.__exit__(None, None, None)
+            scope_b.__exit__(None, None, None)
+            assert gc.isenabled()
+            assert mbu._gc_defer_depth == 0
+            assert not mbu._gc_waiters
+            monkeypatch.setattr(mbu, "gc", gc)
+
+        if initial_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+        # 2. Interrupt after _gc_waiters.add / _gc_waiters.discard restores state.
+        waiters = _InterruptingWaiters()
+        monkeypatch.setattr(mbu, "_gc_waiters", waiters)
+        waiters.raise_on_add = True
+        with pytest.raises(RuntimeError, match="interrupt after add"):
+            with mbu.defer_cyclic_gc():
+                pytest.fail("body must not run")
+        assert gc.isenabled() == initial_gc_enabled
+        assert mbu._gc_defer_depth == 0
+        assert not waiters
+
+        waiters.raise_on_discard = True
+        with pytest.raises(RuntimeError, match="interrupt after discard"):
+            with mbu.defer_cyclic_gc():
+                pytest.fail("body must not run")
+        assert gc.isenabled() == initial_gc_enabled
+        assert mbu._gc_defer_depth == 0
+        assert not waiters
+
+        # 3. Pre-lock disable() interrupted while another scope registers concurrently,
+        #    and last-exit re-disable interrupted for a racing waiter.
+        monkeypatch.setattr(mbu, "_gc_waiters", set())
+        disable_hooks: list[object] = []
+        enable_hooks: list[object] = []
+
+        class _HookGcProxy:
+            def isenabled(self) -> bool:
+                return gc.isenabled()
+
+            def disable(self) -> None:
+                gc.disable()
+                if disable_hooks:
+                    fn = disable_hooks.pop(0)
+                    assert callable(fn)
+                    fn()
+
+            def enable(self) -> None:
+                gc.enable()
+                if enable_hooks:
+                    fn = enable_hooks.pop(0)
+                    assert callable(fn)
+                    fn()
+
+        monkeypatch.setattr(mbu, "gc", _HookGcProxy())
+        scope_other = mbu.defer_cyclic_gc()
+
+        def _enter_other_then_raise() -> None:
+            scope_other.__enter__()
+            raise RuntimeError("interrupt after pre-lock disable")
+
+        disable_hooks.append(_enter_other_then_raise)
+        with pytest.raises(RuntimeError, match="interrupt after pre-lock disable"):
+            with mbu.defer_cyclic_gc():
+                pytest.fail("body must not run")
+        scope_other.__exit__(None, None, None)
+        assert gc.isenabled() == initial_gc_enabled
+        assert mbu._gc_defer_depth == 0
+        assert not mbu._gc_waiters
+
+        if initial_gc_enabled:
+            stand_in = object()
+
+            def _add_stand_in() -> None:
+                mbu._gc_waiters.add(stand_in)
+                disable_hooks.append(
+                    lambda: (_ for _ in ()).throw(RuntimeError("interrupt after re-disable"))
+                )
+
+            enable_hooks.append(_add_stand_in)
+            with pytest.raises(RuntimeError, match="interrupt after re-disable"):
+                with mbu.defer_cyclic_gc():
+                    pass
+            mbu._gc_waiters.discard(stand_in)
+            with mbu.defer_cyclic_gc():
+                pass
+            assert gc.isenabled() is True
+            assert mbu._gc_defer_depth == 0
+            assert not mbu._gc_waiters
+
+        # 4. Persistent disable failure terminates promptly instead of retrying forever.
+        class _AlwaysFailDisable:
+            def isenabled(self) -> bool:
+                return gc.isenabled()
+
+            def disable(self) -> None:
+                gc.disable()
+                raise RuntimeError("persistent disable failure")
+
+            def enable(self) -> None:
+                gc.enable()
+
+        monkeypatch.setattr(mbu, "gc", _AlwaysFailDisable())
+        with pytest.raises(RuntimeError, match="persistent disable failure"):
+            with mbu.defer_cyclic_gc():
+                pytest.fail("body must not run")
+        assert gc.isenabled() == initial_gc_enabled
+        assert mbu._gc_defer_depth == 0
+        assert not mbu._gc_waiters
+    finally:
+        if original_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+@pytest.mark.cpu_only
+def test_nccl_window_graph_and_breakable_capture_pool_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """nccl_window_graph_capture and BreakableCUDAGraphCapture bind and release pool-tagged Buffers."""
+    from tensorrt_llm._torch import nccl_window_graph
+    from tensorrt_llm._torch.memory_buffer_utils import get_capture_pool
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+    )
+
+    with nccl_window_graph._pool_owners_lock:
+        saved_owners = dict(nccl_window_graph._pool_owners)
+        nccl_window_graph._pool_owners.clear()
+
+    @contextlib.contextmanager
+    def _fake_graph(_graph: object, *, pool: tuple[int, int], **_kwargs: object) -> Iterator[None]:
+        yield
+
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "set_nccl_window_graph_owner", lambda _: None
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "get_nccl_window_buffer_release_epoch", lambda: 0
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm,
+        "promote_nccl_window_buffer_releases",
+        lambda _dev, _ep: None,
+    )
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    monkeypatch.setattr(nccl_window_graph.torch.cuda, "graph", _fake_graph)
+    monkeypatch.setattr(nccl_window_graph.torch.cuda, "current_device", lambda: 0)
+
+    bufs = get_memory_buffers()
+    try:
+        pool = (54321, 9876)
+        other_pool = (54321, 9877)
+        seen_pools: list[tuple[int, int] | None] = []
+        assert get_capture_pool() is None
+        with nccl_window_graph.nccl_window_graph_capture(object(), pool):
+            seen_pools.append(get_capture_pool())
+        assert seen_pools == [pool]
+        assert get_capture_pool() is None
+
+        bufs.buffers["__test_nccl_graph_pool__"] = [
+            BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=pool),
+            BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=other_pool),
+        ]
+        nccl_window_graph.release_nccl_window_graph_owner(pool)
+        assert [b.pool_id for b in bufs.buffers["__test_nccl_graph_pool__"]] == [other_pool]
+        nccl_window_graph.abandon_nccl_window_graph_owner(other_pool)
+        assert "__test_nccl_graph_pool__" not in bufs.buffers
+
+        # BreakableCUDAGraphCapture allocates distinct default pools and releases standalone
+        # local pools on reset while leaving caller-supplied pools intact.
+        handles = iter([(101, 1), (101, 2), (101, 3), (101, 4)])
+        monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: next(handles))
+        assert BreakableCUDAGraphCapture(BreakableCUDAGraph())._pool == (101, 1)
+        assert BreakableCUDAGraphCapture(BreakableCUDAGraph())._pool == (101, 2)
+
+        class _FakeSegment:
+            def capture_begin(self, *, pool: object, capture_error_mode: str = "global") -> None:
+                pass
+
+            def capture_end(self) -> None:
+                pass
+
+            def reset(self) -> None:
+                pass
+
+        monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeSegment)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+        for _ in range(2):
+            g = BreakableCUDAGraph()
+            with BreakableCUDAGraphCapture(g) as cap:
+                bufs.buffers["__test_standalone_bcg__"] = [
+                    BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=cap._pool)
+                ]
+            assert cap._pool in nccl_window_graph._pool_owners
+            g.reset()
+            assert cap._pool not in nccl_window_graph._pool_owners
+            assert "__test_standalone_bcg__" not in bufs.buffers
+
+        caller_pool = (101, 99)
+        g_caller = BreakableCUDAGraph()
+        with BreakableCUDAGraphCapture(g_caller, pool=caller_pool):
+            bufs.buffers["__test_standalone_bcg__"] = [
+                BufferBlock(buffer=torch.empty(8), is_reserved=True, pool_id=caller_pool)
+            ]
+        g_caller.reset()
+        assert caller_pool in nccl_window_graph._pool_owners
+        assert "__test_standalone_bcg__" in bufs.buffers
+    finally:
+        bufs.buffers.pop("__test_nccl_graph_pool__", None)
+        bufs.buffers.pop("__test_standalone_bcg__", None)
+        with nccl_window_graph._pool_owners_lock:
+            nccl_window_graph._pool_owners.clear()
+            nccl_window_graph._pool_owners.update(saved_owners)
+
+
+@pytest.mark.cpu_only
+def test_capture_failure_rollback_in_encoder_and_breakable_runners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed initial captures reset partial graphs and abandon/clear newly created pools."""
+    from tensorrt_llm._torch.models import multimodal_encoder_graph as mm_graph_mod
+    from tensorrt_llm._torch.pyexecutor import breakable_cuda_graph_runner as bcg_runner_mod
+
+    abandoned: list[object] = []
+    reset_graphs: list[object] = []
+
+    class _FakeGraph:
+        def __init__(self, pool_val: tuple[int, int]) -> None:
+            self._pool_val = pool_val
+
+        def pool(self) -> tuple[int, int]:
+            return self._pool_val
+
+        def reset(self) -> None:
+            reset_graphs.append(self)
+
+    # 1. EncoderCUDAGraphRunner post-capture failure abandons pool only on first capture.
+    monkeypatch.setattr(
+        cuda_graph_runner_module, "abandon_nccl_window_graph_owner", abandoned.append
+    )
+    monkeypatch.setattr(
+        cuda_graph_runner_module,
+        "nccl_window_graph_capture",
+        lambda *_a, **_k: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        cuda_graph_runner_module,
+        "discard_nccl_window_tensor_outputs",
+        lambda *_a, **_k: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        cuda_graph_runner_module, "with_multi_stream", lambda *_a: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        cuda_graph_runner_module, "piecewise_cuda_graph", lambda *_a: contextlib.nullcontext()
+    )
+    enc = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    enc.feature_mode = False
+    enc.is_warmup_only = False
+    enc.WARMUP_STEPS = 0
+    enc.memory_pool = None
+    enc.graphs = {}
+    enc.graph_outputs = {}
+    enc.graph_metadata = {}
+    enc._prepare_token_capture = lambda key, inp: (inp, None)
+    enc._get_capture_stream = lambda: None
+    enc._contains_nested_tensor = lambda _out: True
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (31, 1))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: _FakeGraph((31, 1)))
+    with pytest.raises(TypeError, match="nested tensor"):
+        enc.capture((1, 1, 1), lambda _inp: object(), {"attn_metadata": object()})
+    assert len(reset_graphs) == 1
+    assert abandoned == [(31, 1)]
+    assert enc.memory_pool is None
+
+    # Existing pool with prior graphs is preserved when a later capture fails post-capture.
+    enc.memory_pool = (31, 2)
+    enc.graphs[(1, 2, 1)] = _FakeGraph((31, 2))
+    with pytest.raises(TypeError, match="nested tensor"):
+        enc.capture((1, 3, 1), lambda _inp: object(), {"attn_metadata": object()})
+    assert len(reset_graphs) == 2
+    assert abandoned == [(31, 1)]
+    assert enc.memory_pool == (31, 2)
+
+    # 2. MultimodalEncoderGraphRunner.capture_all() failure on the second bucket resets
+    #    the first bucket's graph and abandons the newly created pool.
+    mm_abandoned: list[object] = []
+    mm_resets: list[object] = []
+    monkeypatch.setattr(mm_graph_mod, "abandon_nccl_window_graph_owner", mm_abandoned.append)
+    mm_runner = mm_graph_mod.MultimodalEncoderGraphRunner.__new__(
+        mm_graph_mod.MultimodalEncoderGraphRunner
+    )
+    bucket_1 = mm_graph_mod.EncoderGraphKey(total_tokens=16, num_contexts=1)
+    bucket_2 = mm_graph_mod.EncoderGraphKey(total_tokens=32, num_contexts=1)
+    mm_runner._buckets = [bucket_1, bucket_2]
+    mm_runner._captured = {}
+    mm_runner._memory_pool = None
+    mm_runner._padded_key_for_bucket = lambda b: b
+    mm_runner._dummy_padded_seq_lengths = lambda b, k: [b.total_tokens]
+    mm_attempts = {"n": 0}
+
+    def _fake_mm_capture_key(key, _seq_lens, _dev) -> None:
+        mm_attempts["n"] += 1
+        if mm_attempts["n"] == 1:
+            g = SimpleNamespace(reset=lambda: mm_resets.append(key))
+            mm_runner._captured[key] = SimpleNamespace(graph=g)
+            mm_runner._memory_pool = (41, 1)
+            return
+        raise RuntimeError("second bucket failed")
+
+    mm_runner._capture_key = _fake_mm_capture_key
+    with pytest.raises(RuntimeError, match="second bucket failed"):
+        mm_runner.capture_all(torch.device("cpu"))
+    assert mm_resets == [bucket_2]
+    assert mm_runner._captured == {}
+    assert mm_abandoned == [(41, 1)]
+    assert mm_runner._memory_pool is None
+
+    # 3. BreakableCUDAGraphRunner.capture_break_graphs() rolls back partial break graphs
+    #    captured during a failing attempt before abandoning the newly created break pool.
+    bcg_abandoned: list[object] = []
+    bcg_resets: list[str] = []
+    bcg_promoted: list[str] = []
+    monkeypatch.setattr(bcg_runner_mod, "abandon_nccl_window_graph_owner", bcg_abandoned.append)
+    monkeypatch.setattr(
+        bcg_runner_mod,
+        "promote_synchronized_nccl_window_releases",
+        lambda: bcg_promoted.append("promote"),
+    )
+    monkeypatch.setattr(
+        bcg_runner_mod,
+        "discard_nccl_window_tensor_outputs",
+        lambda *_a, **_k: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (51, 1))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+
+    break_fn = SimpleNamespace(
+        graphs={"existing": SimpleNamespace(reset=lambda: bcg_resets.append("existing"))}
+    )
+    bcg_runner = bcg_runner_mod.BreakableCUDAGraphRunner.__new__(
+        bcg_runner_mod.BreakableCUDAGraphRunner
+    )
+    bcg_runner._state = bcg_runner_mod.BreakableCUDAGraphRunnerState.IDLE
+    bcg_runner._break_graph_pool = None
+    bcg_runner._capture_stream = None
+    bcg_runner._capturing_break_graphs = False
+    bcg_runner._graphs = {1: SimpleNamespace(_break_functions=[break_fn])}
+
+    def _failing_engine_forward() -> None:
+        bcg_promoted.append("forward")
+        break_fn.graphs["new_break"] = SimpleNamespace(reset=lambda: bcg_resets.append("new_break"))
+        raise RuntimeError("second break failed")
+
+    with pytest.raises(RuntimeError, match="second break failed"):
+        bcg_runner.capture_break_graphs(_failing_engine_forward)
+    assert bcg_promoted == ["promote", "forward"]
+    assert bcg_resets == ["new_break"]
+    assert list(break_fn.graphs.keys()) == ["existing"]
+    assert bcg_abandoned == [(51, 1)]
+    assert bcg_runner._break_graph_pool is None
+
+
+@pytest.mark.cpu_only
+def test_breakable_runner_clear_releases_both_pools_after_graph_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import breakable_cuda_graph_runner as bcg_runner_mod
+
+    runner = bcg_runner_mod.BreakableCUDAGraphRunner(
+        torch.nn.Identity(), capture_on_current_stream=True
+    )
+    pool = (12345, 67890)
+    break_pool = (54321, 98765)
+    events: list[object] = []
+    runner._graphs[4] = SimpleNamespace(reset=lambda: events.append("reset"))
+    runner._memory_pool = pool
+    runner._break_graph_pool = break_pool
+    monkeypatch.setattr(
+        bcg_runner_mod,
+        "release_nccl_window_graph_owner",
+        lambda released_pool: events.append(("release", released_pool)),
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
 
     runner.clear()
-    assert reference() is None
-    assert not runner.forward_scratch_buffers.buffers
+
+    assert events == ["reset", ("release", pool), ("release", break_pool), "empty_cache"]
+    assert runner._memory_pool is None
+    assert runner._break_graph_pool is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail_at", [None, "capture_begin", "body", "capture_end"])
+def test_graphed_break_capture_binds_and_unwinds_nccl_window_graph_owner(
+    monkeypatch: pytest.MonkeyPatch, fail_at: str | None
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import breakable_cuda_graph as bcg
+
+    events: list[object] = []
+    pool = (777, 1)
+
+    @contextlib.contextmanager
+    def _record_owner(bound_pool: object):
+        events.append(("owner_enter", bound_pool))
+        try:
+            yield
+        finally:
+            events.append(("owner_exit", bound_pool))
+
+    class _FakeGraph:
+        def capture_begin(self, *, pool: object) -> None:
+            events.append(("capture_begin", pool))
+            if fail_at == "capture_begin":
+                raise RuntimeError("capture_begin boom")
+
+        def capture_end(self) -> None:
+            events.append("capture_end")
+            if fail_at == "capture_end":
+                raise RuntimeError("capture_end boom")
+
+        def reset(self) -> None:
+            events.append("reset")
+
+    monkeypatch.setattr(bcg, "nccl_window_graph_owner", _record_owner)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+
+    calls = {"n": 0}
+
+    def _body() -> None:
+        calls["n"] += 1
+        events.append(("body", calls["n"]))
+        if fail_at == "body" and calls["n"] == 2:
+            raise RuntimeError("body boom")
+
+    graphed_break = bcg._GraphedBreak(_body, _body, lambda: "key")
+    if fail_at is None:
+        graphed_break(capture_pool=pool)
+        assert events == [
+            ("body", 1),
+            ("owner_enter", pool),
+            ("capture_begin", pool),
+            ("body", 2),
+            "capture_end",
+            ("owner_exit", pool),
+        ]
+        assert "key" in graphed_break.graphs
+    else:
+        with pytest.raises(RuntimeError, match=f"{fail_at} boom"):
+            graphed_break(capture_pool=pool)
+        assert ("owner_exit", pool) in events
+        assert "reset" in events
+        assert events.index(("owner_exit", pool)) < events.index("reset")
+        assert "key" not in graphed_break.graphs
+
+
+@pytest.mark.cpu_only
+def test_encoder_runner_clear_releases_private_and_pool_owned_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch import nccl_window_graph
+
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.memory_pool = (88, 1)
+    runner.graphs = {}
+    runner.graph_outputs = {}
+    runner.graph_metadata = {}
+    runner.cuda_graph_meta_buffers = Buffers()
+    private_meta = torch.empty(16)
+    pool_owned = torch.empty(16)
+    private_meta_ref = weakref.ref(private_meta)
+    pool_owned_ref = weakref.ref(pool_owned)
+
+    runner.cuda_graph_meta_buffers.buffers["meta"] = [
+        BufferBlock(buffer=private_meta, is_reserved=True)
+    ]
+    global_buffers = get_memory_buffers()
+    global_buffers.buffers["__test_encoder_graph_pool_lifecycle__"] = [
+        BufferBlock(buffer=pool_owned, is_reserved=True, pool_id=(88, 1))
+    ]
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        nccl_window_graph.torch.ops.trtllm, "release_nccl_window_graph_owner", lambda _: None
+    )
+    del private_meta, pool_owned
+
+    try:
+        # Finalizer path retires the pool without mutating global Buffers in place.
+        runner.clear(release_nccl_window_owners=False)
+        assert private_meta_ref() is None
+        assert pool_owned_ref() is not None
+        assert not runner.cuda_graph_meta_buffers.buffers
+        global_buffers.clear_for_pool((88, 99))
+        assert pool_owned_ref() is None
+        assert "__test_encoder_graph_pool_lifecycle__" not in global_buffers.buffers
+
+        # Coordinated clear() frees pool-owned blocks immediately.
+        pool_owned_coord = torch.empty(16)
+        pool_owned_coord_ref = weakref.ref(pool_owned_coord)
+        global_buffers.buffers["__test_encoder_graph_pool_lifecycle__"] = [
+            BufferBlock(buffer=pool_owned_coord, is_reserved=True, pool_id=(88, 1))
+        ]
+        del pool_owned_coord
+        runner.memory_pool = (88, 1)
+        runner.clear()
+        assert pool_owned_coord_ref() is None
+        assert "__test_encoder_graph_pool_lifecycle__" not in global_buffers.buffers
+    finally:
+        global_buffers.buffers.pop("__test_encoder_graph_pool_lifecycle__", None)
 
 
 @pytest.mark.cpu_only
