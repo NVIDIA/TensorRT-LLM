@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Replace the example endpoints with the addresses of the separately launched workers.
+hostname: localhost
+port: 8000
+server_keep_alive_timeout: 900
+context_servers:
+  num_instances: 3
+  urls:
+    - prefill-0:6100
+    - prefill-1:6100
+    - prefill-2:6100
+  router:
+    type: conversation
+generation_servers:
+  num_instances: 2
+  urls:
+    - decode-0:6100
+    - decode-1:6100
+  router:
+    type: load_balancing
