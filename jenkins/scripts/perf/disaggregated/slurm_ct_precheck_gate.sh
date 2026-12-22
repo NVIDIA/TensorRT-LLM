@@ -10,6 +10,7 @@
 # Expects the launch-script globals: srunArgs, numGenServers, numCtxServers,
 # nodesPerGenServer/nodesPerCtxServer, gpusPerNodePerGenServer/
 # gpusPerNodePerCtxServer, genNodeLists/ctxNodeLists, testOutputDir,
+# optionally genGpuLists/ctxGpuLists (the GPUs of servers that can share a node),
 # jobWorkspace, pytestCommandCTXPrecheck/pytestCommandGENPrecheck,
 # precheckRunScript, ctPrecheckEnabled, ctPrecheckTimeout, stageName,
 # and the cleanup_on_failure function.
@@ -155,16 +156,23 @@ run_cache_transceiver_precheck() {
     rm -rf "$precheckDir"/csv 2>/dev/null || true
     precheckPids=()
     precheckNames=()
-    # ct_launch_step <role> <idx> <nodes> <gpusPerNode> <nodeList> <pytestCmd>
+    # ct_launch_step <role> <idx> <nodes> <gpusPerNode> <nodeList> <pytestCmd> [<gpus>]
+    # A step with a GPU list other than "all" can share its node with other
+    # steps, so it overlaps them and its tasks see only the GPUs in the list.
     ct_launch_step() {
-        local role=$1 i=$2 nodes=$3 gpusPerNode=$4 nodeList=$5 pytestCmd=$6
+        local role=$1 i=$2 nodes=$3 gpusPerNode=$4 nodeList=$5 pytestCmd=$6 gpus=${7:-all}
+        local stepArgs=()
+        if [ "$gpus" != "all" ]; then
+            stepArgs=(--overlap)
+            pytestCmd="export CUDA_VISIBLE_DEVICES=$gpus && $pytestCmd"
+        fi
         # Scope the launch identity and command to this precheck process. The
         # parent shell subsequently launches the real perf workers, so these
         # must not replace its DISAGG_SERVING_TYPE/pytestCommand values.
         DISAGG_SERVING_TYPE="${role^^}_PRECHECK_$i" \
             pytestCommand="$pytestCmd --server-idx $i" \
             timeout -k 60 "${ctPrecheckTimeout:-900}" \
-            srun "${srunArgs[@]}" --mpi=pmix --kill-on-bad-exit=1 \
+            srun "${srunArgs[@]}" ${stepArgs[@]+"${stepArgs[@]}"} --mpi=pmix --kill-on-bad-exit=1 \
             -N "$nodes" \
             -w "$nodeList" \
             --ntasks=$((nodes * gpusPerNode)) \
@@ -177,11 +185,11 @@ run_cache_transceiver_precheck() {
     local i
     for i in $(seq 0 $((numGenServers - 1))); do
         ct_launch_step gen "$i" "$nodesPerGenServer" "$gpusPerNodePerGenServer" \
-            "${genNodeLists[$i]}" "$pytestCommandGENPrecheck"
+            "${genNodeLists[$i]}" "$pytestCommandGENPrecheck" "${genGpuLists[$i]:-all}"
     done
     for i in $(seq 0 $((numCtxServers - 1))); do
         ct_launch_step ctx "$i" "$nodesPerCtxServer" "$gpusPerNodePerCtxServer" \
-            "${ctxNodeLists[$i]}" "$pytestCommandCTXPrecheck"
+            "${ctxNodeLists[$i]}" "$pytestCommandCTXPrecheck" "${ctxGpuLists[$i]:-all}"
     done
 
     local precheckFailed=0 k rc

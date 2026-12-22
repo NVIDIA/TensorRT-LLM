@@ -2831,6 +2831,12 @@
   "accuracy/modeling_v2/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep/test_accuracy.py::TestModelingV2KimiK31ProMxfp4Sm103Dep::test_gsm8k_dflash2[dep16]": 224.774,
   "accuracy/modeling_v2/kimi_k31/kimi_k31_pro_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2KimiK31ProNvfp4Sm10xDefault::test_gsm8k[dep16]": 257.665
  },
+ "GB300-20_GPUs-5_Nodes-PyTorch-Disagg-PerfSanity-CTX5-NODE1-GPU2-GEN1-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge": {
+  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7000_ctx5_dep2_gen1_dep8_eplb384_dspark3_ccb-NIXL]": 6726.361
+ },
+ "GB300-20_GPUs-5_Nodes-PyTorch-Disagg-PerfSanity-CTX5-NODE1-GPU2-GEN1-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge-4_of_4-oci-jhb": {
+  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7000_ctx5_dep2_gen1_dep8_eplb384_dspark3_ccb-NIXL]": 6678.557
+ },
  "GB300-24_GPUs-6_Nodes-PyTorch-Disagg-PerfSanity-CTX16-NODE4-GPU16-GEN1-NODE2-GPU8-Post-Merge": {
   "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k3-fp4-dspark_160k1k_con16_ctx16_dwdp16_gen1_helix8_bs16_dspark5_ccb-NIXL]": 903.529
  },
@@ -2842,12 +2848,6 @@
  },
  "GB300-24_GPUs-6_Nodes-PyTorch-Disagg-PerfSanity-CTX16-NODE4-GPU16-GEN1-NODE2-GPU8-Post-Merge-2_of_4-oci-jhb": {
   "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k3-fp4-dspark_160k1k_con16_ctx16_dwdp16_gen1_helix8_bs16_dspark5_ccb-NIXL]": 858.4
- },
- "GB300-28_GPUs-7_Nodes-PyTorch-Disagg-PerfSanity-CTX5-NODE1-GPU2-GEN1-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge": {
-  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7000_ctx5_dep2_gen1_dep8_eplb384_dspark3_ccb-NIXL]": 6726.361
- },
- "GB300-28_GPUs-7_Nodes-PyTorch-Disagg-PerfSanity-CTX5-NODE1-GPU2-GEN1-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge-4_of_4-oci-jhb": {
-  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7000_ctx5_dep2_gen1_dep8_eplb384_dspark3_ccb-NIXL]": 6678.557
  },
  "GB300-32_GPUs-8_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE2-GPU8-GEN3-NODE2-GPU8-Post-Merge": {
   "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con56_ctx1_tep8_gen3_tep8_eplb0_dflash2w5_ccb-NIXL]": 5636.668
@@ -2947,6 +2947,15 @@
  },
  "GB300-48_GPUs-12_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE4-GPU16-GEN1-NODE4-GPU16-Post-Merge-4_of_4-oci-jhb": {
   "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k31-pro-mxfp4_agentx_con540_ctx2_dep16_gen1_dep16_eplb896_dflash2w5_ccb-NIXL]": 6076.738
+ },
+ "GB300-48_GPUs-12_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge": {
+  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7600_ctx7_dep2_gen1_dep32_eplb416_dspark5_ccb-NIXL]": 5934.699
+ },
+ "GB300-48_GPUs-12_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge-2_of_4-oci-aga": {
+  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7600_ctx7_dep2_gen1_dep32_eplb416_dspark5_ccb-NIXL]": 5749.876
+ },
+ "GB300-48_GPUs-12_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge-2_of_4-oci-jhb": {
+  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7600_ctx7_dep2_gen1_dep32_eplb416_dspark5_ccb-NIXL]": 6008.148
  },
  "GB300-4_GPUs-PyTorch": {
   "accuracy/modeling_v2/deepseek_v41/flash_nvfp4__sm_103__dep2/test_accuracy.py::TestModelingV2DeepseekV41FlashNvfp4Sm103Dep2::test_gsm8k": 811.975,
@@ -4760,15 +4769,6 @@
  },
  "GB300-56_GPUs-14_Nodes-PyTorch-Disagg-PerfSanity-CTX12-NODE1-GPU4-GEN1-NODE2-GPU8-Post-Merge-1_of_4-oci-jhb": {
   "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v4-pro-fp4_8k1k_con4301_ctx12_dep4_gen1_dep8_eplb384_mtp1_ccb-NIXL]": 1535.861
- },
- "GB300-60_GPUs-15_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge": {
-  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7600_ctx7_dep2_gen1_dep32_eplb416_dspark5_ccb-NIXL]": 5934.699
- },
- "GB300-60_GPUs-15_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge-2_of_4-oci-aga": {
-  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7600_ctx7_dep2_gen1_dep32_eplb416_dspark5_ccb-NIXL]": 5749.876
- },
- "GB300-60_GPUs-15_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge-2_of_4-oci-jhb": {
-  "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7600_ctx7_dep2_gen1_dep32_eplb416_dspark5_ccb-NIXL]": 6008.148
  },
  "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN1-NODE1-GPU4-KeyModels-Post-Merge": {
   "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_minimax-m3-fp4_150k1k_con1_ctx1_tp2_gen1_tp4_eplb0_eagle3_ccb-NIXL]": 1340.156

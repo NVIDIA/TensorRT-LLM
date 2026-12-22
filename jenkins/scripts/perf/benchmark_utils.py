@@ -174,6 +174,86 @@ def gen_only_no_context_server_counts():
     return 0, 1
 
 
+def compact_packing_layout(
+    gpus_per_node, num_gen_servers, gpus_per_gen_server, num_ctx_servers, gpus_per_ctx_server
+):
+    """Node layout of a disaggregated case that sets ``hardware.compact_packing``.
+
+    Without compact packing, each server gets whole nodes, so a 2-GPU server on
+    a 4-GPU node leaves 2 GPUs idle for the full job. With it, the servers get
+    GPUs in launch order (gen servers, then ctx servers) from one cursor that
+    goes across the nodes of the job. A server that is smaller than a node
+    shares that node with the servers after it. A larger server gets whole
+    nodes.
+
+    Args:
+        gpus_per_node: GPUs on each node.
+        num_gen_servers: Number of generation servers.
+        gpus_per_gen_server: GPUs of one generation server.
+        num_ctx_servers: Number of context servers.
+        gpus_per_ctx_server: GPUs of one context server.
+
+    Returns:
+        dict: ``"gen"`` and ``"ctx"`` each map to one ``(first_node, gpus)``
+        tuple for each server of that role. ``first_node`` is the index of the
+        first node of the server in the job. ``gpus`` is the comma-separated
+        GPU indices of a server that does not get whole nodes, or None.
+        ``"total_nodes"`` is the number of nodes of the job.
+
+    Raises:
+        ValueError: If a server would cross a node boundary without whole nodes.
+    """
+    cursor = 0
+    layout = {}
+    for role, num_servers, gpus_per_server in (
+        ("gen", num_gen_servers, gpus_per_gen_server),
+        ("ctx", num_ctx_servers, gpus_per_ctx_server),
+    ):
+        placements = []
+        for server in range(num_servers):
+            first_node, first_gpu = divmod(cursor, gpus_per_node)
+            if first_gpu == 0 and gpus_per_server % gpus_per_node == 0:
+                placements.append((first_node, None))
+            elif first_gpu + gpus_per_server <= gpus_per_node:
+                gpus = ",".join(str(gpu) for gpu in range(first_gpu, first_gpu + gpus_per_server))
+                placements.append((first_node, gpus))
+            else:
+                raise ValueError(
+                    f"hardware.compact_packing would put {role} server {server} "
+                    f"({gpus_per_server} GPUs) across a node boundary at GPU {first_gpu} of "
+                    f"node {first_node}; each server must fit in one node or get whole nodes"
+                )
+            cursor += gpus_per_server
+        layout[role] = placements
+    layout["total_nodes"] = -(-cursor // gpus_per_node)
+    return layout
+
+
+def compact_packing_exports(layout):
+    """Launch-script exports that give the draft script a compact packing layout.
+
+    ``slurm_launch_draft.sh`` starts each server on the nodes from
+    ``{gen,ctx}ServerFirstNodes``. A server whose entry in
+    ``{gen,ctx}ServerGpus`` is not ``all`` can share its node with other
+    servers, so it runs as an overlapping step with only those GPUs visible.
+
+    Args:
+        layout: The ``compact_packing_layout`` result, or None.
+
+    Returns:
+        list: The export lines, or an empty list when ``layout`` is None.
+    """
+    if layout is None:
+        return []
+    lines = []
+    for role in ("gen", "ctx"):
+        first_nodes = " ".join(str(first_node) for first_node, _ in layout[role])
+        gpus = " ".join(gpu_list or "all" for _, gpu_list in layout[role])
+        lines.append(f'export {role}ServerFirstNodes="{first_nodes}"')
+        lines.append(f'export {role}ServerGpus="{gpus}"')
+    return lines
+
+
 def parse_positive_concurrency(value: object) -> int:
     """Parse a positive benchmark concurrency from YAML configuration.
 

@@ -27,10 +27,19 @@ echo "Installation completed on all nodes"
 # transceiver precheck and the real server steps pin to these slices with
 # `srun -w`, so the precheck exercises exactly the node pairs / NICs the
 # real disaggregated test will use.
+# By default, each server gets the next whole nodes. With
+# hardware.compact_packing, submit.py exports the first node of each server
+# ({gen,ctx}ServerFirstNodes) and the GPUs of each server ({gen,ctx}ServerGpus).
+# A server with a GPU list instead of "all" can share its node with other servers.
 mapfile -t allNodes < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
+read -r -a genFirstNodes <<< "${genServerFirstNodes:-}"
+read -r -a ctxFirstNodes <<< "${ctxServerFirstNodes:-}"
+read -r -a genGpuLists <<< "${genServerGpus:-}"
+read -r -a ctxGpuLists <<< "${ctxServerGpus:-}"
 nodeCursor=0
 genNodeLists=()
 for i in $(seq 0 $((numGenServers - 1))); do
+    nodeCursor=${genFirstNodes[$i]:-$nodeCursor}
     slice=("${allNodes[@]:$nodeCursor:$nodesPerGenServer}")
     genNodeLists+=("$(IFS=,; echo "${slice[*]}")")
     nodeCursor=$((nodeCursor + nodesPerGenServer))
@@ -46,6 +55,7 @@ if [ "${TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:-0}" != "1" ]; then
         nodeCursor=$((nodeCursor + dwdpCtxNodes))
     else
         for i in $(seq 0 $((numCtxServers - 1))); do
+            nodeCursor=${ctxFirstNodes[$i]:-$nodeCursor}
             slice=("${allNodes[@]:$nodeCursor:$nodesPerCtxServer}")
             ctxNodeLists+=("$(IFS=,; echo "${slice[*]}")")
             nodeCursor=$((nodeCursor + nodesPerCtxServer))
@@ -55,6 +65,18 @@ fi
 if [ "$nodeCursor" -gt "${#allNodes[@]}" ]; then
     cleanup_on_failure "Node slicing needs $nodeCursor nodes but the job only has ${#allNodes[@]} ($SLURM_JOB_NODELIST)"
 fi
+
+# Set serverStepArgs and serverCommand for a server step: <GPU list> <command>.
+# A server with a GPU list can share its node, so its step overlaps the other
+# steps there and its tasks see only the GPUs in the list.
+server_step() {
+    serverStepArgs=()
+    serverCommand=$2
+    if [ -n "$1" ] && [ "$1" != "all" ]; then
+        serverStepArgs=(--overlap)
+        serverCommand="export CUDA_VISIBLE_DEVICES=$1 && $2"
+    fi
+}
 
 # Cache transceiver network precheck: same instance count / node slices /
 # MPI topology / UCX env as the real ctx+gen server steps. On failure the
@@ -68,7 +90,8 @@ echo "Starting gen servers..."
 for i in $(seq 0 $((numGenServers - 1))); do
     gen_world_size=$((nodesPerGenServer * gpusPerNodePerGenServer))
     export DISAGG_SERVING_TYPE="GEN_$i"
-    export pytestCommand="$pytestCommandGENWorker"
+    server_step "${genGpuLists[$i]:-all}" "$pytestCommandGENWorker"
+    export pytestCommand="$serverCommand"
     # End-of-write sentinel: gen_server_$i.log is the srun's &> aggregate of
     # every gen-worker rank (the per-iter prev_device_step_time lines the
     # benchmark parses live only here, not in trtllm-serve.GEN_*.log). The
@@ -83,7 +106,7 @@ for i in $(seq 0 $((numGenServers - 1))); do
     # late-zombie race that could either skip or prematurely fire the signal.
     rm -f "$testOutputDir/gen_server_$i.done"
     (
-        srun "${srunArgs[@]}" --mpi=pmix --kill-on-bad-exit=1 \
+        srun "${srunArgs[@]}" ${serverStepArgs[@]+"${serverStepArgs[@]}"} --mpi=pmix --kill-on-bad-exit=1 \
             -N $nodesPerGenServer \
             -w "${genNodeLists[$i]}" \
             --ntasks=$gen_world_size \
@@ -116,14 +139,15 @@ elif [ "${TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:-0}" != "1" ]; then
     for i in $(seq 0 $((numCtxServers - 1))); do
         ctx_world_size=$((nodesPerCtxServer * gpusPerNodePerCtxServer))
         export DISAGG_SERVING_TYPE="CTX_$i"
-        export pytestCommand="$pytestCommandCTXWorker"
-        srun "${srunArgs[@]}" --mpi=pmix --kill-on-bad-exit=1 \
+        server_step "${ctxGpuLists[$i]:-all}" "$pytestCommandCTXWorker"
+        export pytestCommand="$serverCommand"
+        srun "${srunArgs[@]}" ${serverStepArgs[@]+"${serverStepArgs[@]}"} --mpi=pmix --kill-on-bad-exit=1 \
             -N $nodesPerCtxServer \
             -w "${ctxNodeLists[$i]}" \
         --ntasks=$ctx_world_size \
         --ntasks-per-node=$gpusPerNodePerCtxServer \
             $runScript &> $testOutputDir/ctx_server_$i.log &
-        echo "Started ctx server $i on ${ctxNodeLists[$i]}"
+        echo "Started ctx server $i on ${ctxNodeLists[$i]} (GPUs: ${ctxGpuLists[$i]:-all})"
         sleep 5  # Wait for pyxis container namespace initialization to avoid race condition
     done
 else

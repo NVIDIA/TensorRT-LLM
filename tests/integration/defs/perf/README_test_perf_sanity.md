@@ -601,6 +601,17 @@ All four srun steps share the same `srunArgs` array, but `--mpi=pmix` is added *
 
 A disagg config with `hardware.single_node: true` runs all of its workers on one node. `jenkins/scripts/perf/local/submit.py` then requests one node and one pytest task without `DISAGG_SERVING_TYPE`, and the test starts every role itself: each ctx and gen worker runs on its own slice of the visible GPUs (`CUDA_VISIBLE_DEVICES`), the disagg server runs alongside them, and the benchmark runs in the pytest process. A plain `pytest` run on one node takes the same path. The test is skipped when the node has fewer GPUs than the workers need. Only e2e without DWDP is supported. Configs without the flag keep the per-role SLURM launch, even when their workers would fit on one node.
 
+### Compact packing
+
+By default, each ctx and gen server gets whole nodes. A disagg config with `hardware.compact_packing: true` lets servers share a node:
+
+- The servers get GPUs in launch order: gen servers first, then ctx servers.
+- A server with fewer GPUs than a node shares its node with the next servers. A larger server gets whole nodes.
+- The job takes `ceil(total worker GPUs / gpus_per_node)` nodes.
+- Each server is still one SLURM step. A server with fewer GPUs than a node runs as an `--overlap` step, and `CUDA_VISIBLE_DEVICES` shows it only its GPUs.
+
+Both `submit.py` scripts reject a layout in which a server crosses a node boundary but does not get whole nodes. They also reject DWDP ctx servers. `local/submit.py` also rejects `hardware.single_node`. Servers on one node share its host memory, so make sure that their host-memory use (for example, KV cache host tiers) fits on the node.
+
 ## Quick Reference for AI Agents
 
 When working with perf sanity tests, use these paths:
@@ -658,6 +669,8 @@ Calculate:
 | Nodes per gen worker | `ceil(gen_tp / gpus_per_node)` | `ceil(8/4) = 2` |
 | Total nodes | `(nodes_per_ctx * num_ctx) + (nodes_per_gen * num_gen)` | `1*1 + 2*1 = 3` |
 | Total GPUs | `total_nodes * gpus_per_node` | `3 * 4 = 12` |
+
+With `hardware.compact_packing: true` (see [Compact packing](#compact-packing)), total nodes is `ceil((ctx_tp * num_ctx + gen_tp * num_gen) / gpus_per_node)` instead.
 
 ### Step 3: Find the Test-db YAML File
 

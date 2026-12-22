@@ -54,6 +54,8 @@ from benchmark_utils import (
     DISAGG_BENCHMARK_MODES,
     GEN_ONLY_NO_CONTEXT_MODE,
     add_eplb_shm_mount,
+    compact_packing_exports,
+    compact_packing_layout,
     ctx_only_world_size,
     dwdp_ctx_layout,
     dwdp_ctx_size,
@@ -469,9 +471,11 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, server_name):
         gpus_per_ctx_server, gpus_per_gen_server,
         nodes_per_ctx_server, nodes_per_gen_server,
         gpus_per_node_per_ctx_server, gpus_per_node_per_gen_server,
-        dwdp_size, ctx_nodes, total_nodes, total_gpus
+        dwdp_size, ctx_nodes, total_nodes, total_gpus, compact_layout
     where dwdp_size is 0 unless the ctx side is a DWDP group, in which case
     every ctx server is one rank of a single MPI step spanning ctx_nodes.
+    compact_layout is the compact_packing_layout result when
+    hardware.compact_packing is set, else None.
     """
     hardware = config.get("hardware", {}) or {}
     gpus_per_node = hardware.get("gpus_per_node")
@@ -534,6 +538,18 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, server_name):
             # One MPI step hosts every single-GPU ctx server, packed per node.
             _, ctx_nodes, _ = dwdp_ctx_layout(config)
         total_nodes = ctx_nodes + num_gen_servers * nodes_per_gen_server
+        compact_layout = None
+        if hardware.get("compact_packing", False):
+            if dwdp_size:
+                raise ValueError("hardware.compact_packing does not support a DWDP ctx group")
+            compact_layout = compact_packing_layout(
+                gpus_per_node,
+                num_gen_servers,
+                gpus_per_gen_server,
+                num_ctx_servers,
+                gpus_per_ctx_server,
+            )
+            total_nodes = compact_layout["total_nodes"]
         total_gpus = total_nodes * gpus_per_node
 
         return {
@@ -550,6 +566,7 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, server_name):
             "ctx_nodes": ctx_nodes,
             "total_nodes": total_nodes,
             "total_gpus": total_gpus,
+            "compact_layout": compact_layout,
         }
 
     # Aggregated (regular or ctx_only) shared layout.
@@ -1089,6 +1106,7 @@ def main():
                 f"export dwdpCtxNodes={hardware_config['ctx_nodes']}",
                 f"export totalNodes={hardware_config['total_nodes']}",
                 f"export totalGpus={hardware_config['total_gpus']}",
+                *compact_packing_exports(hardware_config["compact_layout"]),
                 f"export testOutputDir={test_output_dir}",
             ]
         )

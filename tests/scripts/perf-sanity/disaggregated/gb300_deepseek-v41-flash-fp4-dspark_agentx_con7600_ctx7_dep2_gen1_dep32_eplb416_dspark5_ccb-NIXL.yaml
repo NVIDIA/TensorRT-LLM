@@ -4,7 +4,7 @@
 # DeepSeek-V4.1-Flash NVFP4, AgentX agentic trace replay, disaggregated (GB300).
 # The middle point of the AgentX Pareto:
 #   7 x DEP2 ctx + 1 x DEP32 gen (batch 25, DSpark k=5, MegaMoE CuTe DSL with
-#   416 static EPLB slots placed during warmup), 46 GPUs on 15 nodes,
+#   416 static EPLB slots placed during warmup), 46 GPUs on 12 nodes,
 #   concurrency 7,600.
 # The generation server requires the Modeling V2 target. The context servers
 # run the built-in model with the same DSpark configuration, which the
@@ -45,6 +45,9 @@ hardware:
   gpus_per_node: 4
   num_ctx_servers: 7
   num_gen_servers: 1
+  # Two ctx servers share each ctx node, and the last ctx node has one. The job uses 12 nodes and
+  # keeps 2 of its 48 GPUs idle.
+  compact_packing: true
 environment:
   container_mount: <container_mount>
   container_image: <container_image>
@@ -160,7 +163,8 @@ worker_config:
       block_reuse_config:
         policy: per_conversation
         max_num_turns: 5
-      # Both ranks bind their tiers to NUMA node 0, which has about 220 GiB free once they load.
+      # Each server binds the tiers of its two ranks to the NUMA node of its GPUs: node 0 for GPUs 0 and 1,
+      # node 1 for GPUs 2 and 3.
       host_cache_size: 103079215104
       host_cache_bind_to_gpu_numa_node: true
       fp8_context_mla_kv_len_cap: 8000000

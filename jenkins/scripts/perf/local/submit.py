@@ -33,6 +33,8 @@ from benchmark_utils import (  # noqa: E402
     DISAGG_CONFIG_MODES,
     GEN_ONLY_NO_CONTEXT_MODE,
     add_eplb_shm_mount,
+    compact_packing_exports,
+    compact_packing_layout,
     ctx_only_world_size,
     dwdp_ctx_layout,
     dwdp_ctx_size,
@@ -340,6 +342,22 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, test_name=None):
             # One MPI step hosts every single-GPU ctx server, packed per node.
             _, ctx_nodes, _ = dwdp_ctx_layout(config)
         total_nodes = ctx_nodes + num_gen_servers * nodes_per_gen_server
+        compact_layout = None
+        if hardware.get("compact_packing", False):
+            if dwdp_size:
+                raise ValueError("hardware.compact_packing does not support a DWDP ctx group")
+            if hardware.get("single_node", False):
+                raise ValueError(
+                    "hardware.compact_packing and hardware.single_node exclude each other"
+                )
+            compact_layout = compact_packing_layout(
+                gpus_per_node,
+                num_gen_servers,
+                gpus_per_gen_server,
+                num_ctx_servers,
+                gpus_per_ctx_server,
+            )
+            total_nodes = compact_layout["total_nodes"]
         total_gpus = total_nodes * gpus_per_node
 
         return {
@@ -356,6 +374,7 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, test_name=None):
             "ctx_nodes": ctx_nodes,
             "total_nodes": total_nodes,
             "total_gpus": total_gpus,
+            "compact_layout": compact_layout,
         }
 
 
@@ -1249,6 +1268,7 @@ def main():
                 f"export dwdpCtxNodes={hardware_config.get('ctx_nodes', '')}",
                 f"export totalNodes={hardware_config.get('total_nodes', '')}",
                 f"export totalGpus={hardware_config.get('total_gpus', '')}",
+                *compact_packing_exports(hardware_config.get("compact_layout")),
                 f"export testOutputDir={test_output_dir}",
             ]
         )
