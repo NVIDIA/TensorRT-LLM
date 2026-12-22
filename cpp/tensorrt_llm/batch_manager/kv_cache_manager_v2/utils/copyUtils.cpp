@@ -208,7 +208,12 @@ CompletionFlags* completionFlags() noexcept
             cuMemFreeHost(host);
             return nullptr;
         }
-        auto* flags = new CompletionFlags;
+        auto* flags = new (std::nothrow) CompletionFlags;
+        if (flags == nullptr)
+        {
+            cuMemFreeHost(host);
+            return nullptr;
+        }
         flags->host = static_cast<uint64_t*>(host);
         flags->device = devicePtr;
         return flags;
@@ -294,6 +299,12 @@ CUresult launchDiskTransfer(std::shared_ptr<DiskIoTransfer> transfer, CUstream s
             }
             return result;
         }
+        // Complete all potentially throwing setup (callback assignment and both host-callback
+        // payloads) before claiming a ring ticket so a bad_alloc never leaks a ticket or leaves
+        // an already-submitted transfer without a stream wait fallback.
+        transfer->onComplete = signalCompletionFlag;
+        auto submitLaunch = std::make_unique<DiskLaunch>(DiskLaunch{transfer});
+        auto waitLaunch = std::make_unique<DiskLaunch>(DiskLaunch{std::move(transfer)});
         uint64_t const ticket = flags->nextTicket.fetch_add(1);
         if (ticket > kNumCompletionFlags)
         {
@@ -304,11 +315,8 @@ CUresult launchDiskTransfer(std::shared_ptr<DiskIoTransfer> transfer, CUstream s
                 word.wait(seen, std::memory_order_acquire);
             }
         }
-        transfer->ticket = ticket;
-        transfer->onComplete = signalCompletionFlag;
-        auto const submitted = transfer;
-        auto launch = std::make_unique<DiskLaunch>(DiskLaunch{std::move(transfer)});
-        if (CUresult const result = cuLaunchHostFunc(stream, hostFnSubmitDiskTransfer, launch.get());
+        submitLaunch->transfer->ticket = ticket;
+        if (CUresult const result = cuLaunchHostFunc(stream, hostFnSubmitDiskTransfer, submitLaunch.get());
             result != CUDA_SUCCESS)
         {
             auto word = flagWord(*flags, ticket);
@@ -316,14 +324,13 @@ CUresult launchDiskTransfer(std::shared_ptr<DiskIoTransfer> transfer, CUstream s
             word.notify_all();
             return result;
         }
-        static_cast<void>(launch.release());
+        static_cast<void>(submitLaunch.release());
         CUresult const waitResult = cuStreamWaitValue64(stream,
             flags->device + (ticket % kNumCompletionFlags) * sizeof(uint64_t), ticket, CU_STREAM_WAIT_VALUE_GEQ);
         if (waitResult == CUDA_SUCCESS)
         {
             return CUDA_SUCCESS;
         }
-        auto waitLaunch = std::make_unique<DiskLaunch>(DiskLaunch{submitted});
         if (cuLaunchHostFunc(stream, hostFnWaitDiskTransfer, waitLaunch.get()) != CUDA_SUCCESS)
         {
             return waitResult;
@@ -563,13 +570,23 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
             auto transfer = std::make_shared<DiskIoTransfer>();
             transfer->isRead = false;
             transfer->onWriteFailed = recordFailedDiskWrite;
+            transfer->writes.reserve(tasks.size());
+            for (auto const& task : tasks)
+            {
+                transfer->writes.push_back(
+                    DiskIoWriteTask{task.dst.fd, task.dst.pos, reinterpret_cast<void const*>(task.src)});
+            }
+            transfer->numBytes = numBytes;
             if (tBackgroundDiskWrites != nullptr)
             {
                 transfer->isBackground = true;
-                transfer->backgroundBytes = static_cast<size_t>(numBytes) * tasks.size();
-                gBackgroundDiskWriteBytes.fetch_add(transfer->backgroundBytes, std::memory_order_relaxed);
+                // Install onDestroy before incrementing gBackgroundDiskWriteBytes so any
+                // allocation failure cannot leak the accounting counter.
                 transfer->onDestroy = [](DiskIoTransfer& t)
                 { gBackgroundDiskWriteBytes.fetch_sub(t.backgroundBytes, std::memory_order_relaxed); };
+                size_t const bytes = static_cast<size_t>(numBytes) * tasks.size();
+                transfer->backgroundBytes = bytes;
+                gBackgroundDiskWriteBytes.fetch_add(bytes, std::memory_order_relaxed);
                 try
                 {
                     tBackgroundDiskWrites->transfers.push_back(transfer);
@@ -578,13 +595,6 @@ CUresult copyHostToDisk(std::vector<Task<DiskAddress, MemAddress>> tasks, ssize_
                 {
                 }
             }
-            transfer->writes.reserve(tasks.size());
-            for (auto const& task : tasks)
-            {
-                transfer->writes.push_back(
-                    DiskIoWriteTask{task.dst.fd, task.dst.pos, reinterpret_cast<void const*>(task.src)});
-            }
-            transfer->numBytes = numBytes;
             return launchDiskTransfer(std::move(transfer), stream);
         }
         using Data = UserData<DiskAddress, MemAddress>;
