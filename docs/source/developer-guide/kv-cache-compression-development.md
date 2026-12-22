@@ -159,13 +159,15 @@ without local logits. Warmup, dummy rows and cancelled forwards do not produce o
 
 Use this hook only to read inputs. Handle missing observations in the method.
 Track coverage by request and position if the algorithm requires a complete prompt.
-A replay can repeat a position. Clear request state on release. Unexpected hook
+A replay can repeat a position. Release cancels the pending final-prefill callback
+for that execution, even if the same request has already restarted. Unexpected hook
 exceptions propagate to the execution loop like other resource callback failures.
 
 Register the same manager on every participating rank. All ranks confirm binding once per
 resource setup, even if only some stages exchange data during inference. Profiling borrows
 an injected manager. Release its temporary cache views in `unbind_kv_cache_managers()`
-and call the base implementation. Reserve `shutdown()` for final cleanup.
+and call the base implementation. Unbinding must also release private buffers after a
+partial bind. Reserve `shutdown()` for final cleanup, including a failed startup.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the

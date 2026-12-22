@@ -1919,6 +1919,12 @@ def _create_py_executor(
     model_engine.set_warmup_purpose(
         "memory_profiling" if estimating_kv_cache else "final_executor")
 
+    observer = getattr(llm_args, "extra_resource_managers",
+                       {}).get(ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+    if observer is not None:
+        from ..kv_cache_compression.runtime import compression_startup
+        startup_cleanup.enter_context(compression_startup(observer))
+
     try:
         with allocation_scope(
                 ExecutorMemoryType.INIT_EXTRA_RESOURCES

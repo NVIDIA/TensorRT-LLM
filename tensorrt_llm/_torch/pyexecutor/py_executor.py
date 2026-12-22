@@ -4112,13 +4112,14 @@ class PyExecutor:
         if self.kv_cache_transceiver is not None:
             self.kv_cache_transceiver.prepare_shutdown()
         if self.resource_manager is not None:
-            if not release_model_owned_graphs:
-                compression = self.resource_manager.resource_managers.pop(
-                    ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
-                if compression is not None:
-                    from ..kv_cache_compression.runtime import \
-                        release_profile_binding
-                    release_profile_binding(compression, self.llm_args)
+            key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+            compression = self.resource_manager.resource_managers.get(key)
+            if compression is not None:
+                from ..kv_cache_compression.runtime import \
+                    release_compression_manager
+                profile = None if release_model_owned_graphs else self.llm_args
+                release_compression_manager(compression, profiling_args=profile)
+                del self.resource_manager.resource_managers[key]
             if preserve_kv_cache_managers:
                 preserved_types = (
                     ResourceManagerType.KV_CACHE_MANAGER,

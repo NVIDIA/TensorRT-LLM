@@ -224,7 +224,6 @@ class TestBaseABC:
 
 # ---------------------------------------------------------------------- #
 # 2. Resource-manager API -> lifecycle-hook translation                   #
-#    (gated on PyExecutor signals, no manager-side bookkeeping)            #
 # ---------------------------------------------------------------------- #
 
 
@@ -289,7 +288,9 @@ class TestResourceManagerAPI:
         req = _req(1)
         # Final prefill chunks this iteration -> one batched context_step_end.
         req2 = _req(2)
-        m.update_resources(_batch(generation=[req], last_chunk=[req, req2]))
+        batch = _batch(context=[req, req2], last_chunk=[req, req2])
+        m.prepare_resources(batch)
+        m.update_resources(batch)
         assert "s:on_context_step_end[2]" in rec
         assert rec[-1] == "s:on_generation_step_end"
         # Subsequent decode iteration (not in last_chunk) -> no context_step_end.
@@ -320,17 +321,37 @@ class TestResourceManagerAPI:
 
         manager = _MockCompressionManager(fake_kv_cache_manager, [])
         manager.on_context_step_end = MagicMock()
-        done, replay, live = _req(1), _req(2), _req(3)
-        batch = _batch(last_chunk=[done, replay, live])
+        rows = [_req(i) for i in range(5)]
+        done, replay, encoder, restarted, live = rows
+        batch = _batch(context=rows, last_chunk=rows)
+        manager.prepare_resources(batch)
         if observes_chunks:
             manager.on_context_chunk_end = MagicMock()
-            manager.on_context_chunk_end(batch.context_requests_last_chunk)
-        manager.free_resources(done)
+            manager.on_context_chunk_end(rows)
+        for req in (done, replay, encoder, restarted):
+            manager.free_resources(req)
         done.py_request_resources_released = True
-        manager.free_resources(replay)
         replay.state = LlmRequestState.CONTEXT_INIT
+        encoder.state = LlmRequestState.ENCODER_INIT
+        # Replay can also advance before the previous batch's late update.
+        retry = _batch(context=[restarted], last_chunk=[restarted])
+        manager.prepare_resources(retry)
+        restarted.state = LlmRequestState.GENERATION_IN_PROGRESS
         manager.update_resources(batch)
         manager.on_context_step_end.assert_called_once_with([live])
+        manager.update_resources(retry)
+        manager.on_context_step_end.assert_called_with([restarted])
+
+    def test_no_final_hook_skips_completed_rows(self):
+        manager = KVCacheCompressionManager(_compression_config())
+        manager.on_generation_step_end = MagicMock()
+        batch = _batch()
+        completed = MagicMock()
+        completed.__iter__.side_effect = AssertionError("unexpected final prefill scan")
+        batch.context_requests_last_chunk = completed
+        manager.prepare_resources(batch)
+        manager.update_resources(batch)
+        manager.on_generation_step_end.assert_called_once_with(batch)
 
     def test_step_end_fires_once_per_iteration(self, fake_kv_cache_manager):
         rec = []
@@ -509,6 +530,56 @@ def test_profile_teardown_preserves_injected_observer(fake_kv_cache_manager):
     observer.shutdown.assert_called_once()
 
 
+@pytest.mark.parametrize("failure", ["detach", "between_phases", "serving_bind", "warmup"])
+def test_observer_cleanup_on_startup_failure(failure):
+    from tensorrt_llm._torch.kv_cache_compression import runtime
+
+    class Observer(KVCacheCompressionManager):
+        # This observer owns only its scratch, never the target cache.
+        scratch = None
+
+        def bind_kv_cache_managers(self, target, draft=None):
+            assert self.scratch is None
+            self.scratch = bytearray(16)
+            if target is serving and failure == "serving_bind":
+                raise RuntimeError(failure)
+
+        def unbind_kv_cache_managers(self):
+            if failure == "detach":
+                raise RuntimeError(failure)
+            self.scratch = None
+
+        def shutdown(self):
+            events.append("shutdown")
+            self.scratch = None
+
+    observer = Observer(_compression_config())
+    serving, mapping = object(), SimpleNamespace(world_size=1)
+    args = SimpleNamespace(
+        extra_resource_managers={ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: observer}
+    )
+    events = []
+    with (
+        patch.object(runtime.torch.cuda, "is_available", return_value=True),
+        patch.object(runtime.torch.cuda, "synchronize", side_effect=lambda: events.append("drain")),
+        pytest.raises(RuntimeError, match=failure),
+        runtime.compression_startup(observer),
+    ):
+        runtime.bind_compression_manager(observer, mapping, object(), None)
+        runtime.release_compression_manager(observer, profiling_args=args)
+        assert observer.scratch is None
+        if failure == "between_phases":
+            raise RuntimeError(failure)
+        runtime.bind_compression_manager(observer, mapping, serving, None)
+        assert failure == "warmup"
+        raise RuntimeError(failure)
+
+    runtime.release_compression_manager(observer)
+    assert observer.scratch is None
+    assert events[-2:] == ["drain", "shutdown"]
+    assert events.count("shutdown") == 1
+
+
 def test_kvcc_connector_admission():
     from tensorrt_llm._torch.kv_cache_compression.runtime import validate_connector
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
@@ -621,7 +692,7 @@ def test_binding_vote_precedes_history_ownership(fake_kv_cache_manager, failure)
         dist.return_value.allreduce.assert_called_once()
         assert fake_kv_cache_manager.kv_compression_manages_history == (failure is None)
         assert manager.kv_cache_manager is (fake_kv_cache_manager if failure is None else None)
-        assert not manager._defer_history
+        assert manager._binding_state == ("detached" if failure else "bound")
 
 
 def test_executor_binds_iteration_manager_after_extra_resource_registration() -> None:

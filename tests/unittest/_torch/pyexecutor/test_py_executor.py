@@ -187,10 +187,13 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.kv_connector_manager = None
     executor.model_engine = engine
     executor.draft_model_engine = None
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
 
     observer = KVCacheCompressionManager(types.SimpleNamespace(changes_physical_kv_length=False))
-    observer.kv_cache_manager = Mock()
+    bind_compression_manager(
+        observer, types.SimpleNamespace(world_size=1), Mock(spec=KVCacheManagerV2), None
+    )
     observer.unbind_kv_cache_managers = Mock(wraps=observer.unbind_kv_cache_managers)
     observer.shutdown = Mock(wraps=observer.shutdown)
     key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER

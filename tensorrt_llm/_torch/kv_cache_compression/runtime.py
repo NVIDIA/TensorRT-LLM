@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import torch
 
 from ..distributed.communicator import Distributed, ReduceOp, TorchDist
@@ -56,13 +58,12 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
     failed = True
     try:
         try:
-            if manager.kv_cache_manager is not None:
+            if manager._binding_state == "bound":
                 manager.unbind_kv_cache_managers()
-            manager._defer_history = True
+            manager._binding_state = "binding"
             manager.bind_kv_cache_managers(target, draft)
             failed = False
         finally:
-            manager._defer_history = False
             if group is not None:
                 # A CUDA allocation failure must still reach the host vote.
                 flag = int(failed)
@@ -70,21 +71,44 @@ def bind_compression_manager(manager, mapping, target, draft) -> None:
                     flag = torch.tensor(flag, device="cpu")
                 if group.allreduce(flag, op=ReduceOp.MAX) and not failed:
                     raise RuntimeError("KV compression binding failed on another rank")
+        manager._binding_state = "bound"
         manager._set_history_ownership(manager.config.changes_physical_kv_length)
     except BaseException:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         manager.unbind_kv_cache_managers()
+        manager._binding_state = "detached"
         raise
 
 
-def release_profile_binding(manager, llm_args) -> None:
-    """The executor and the cache creator hold the same instance in separate registries."""
-    if isinstance(manager, KVCacheCompressionManager) and manager.kv_cache_manager is None:
+def release_compression_manager(manager, *, profiling_args=None) -> None:
+    """Detach a borrowed observer once per profile. Close owned managers before the pools."""
+    registered = isinstance(manager, KVCacheCompressionManager)
+    if registered and manager._binding_state == "closed":
         return
+    extra = getattr(profiling_args, "extra_resource_managers", {})
+    borrowed = registered and manager is extra.get(ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+    if borrowed and manager._binding_state != "bound":
+        return
+
     monitor_providers.unregister_providers_of(manager)
-    extra = getattr(llm_args, "extra_resource_managers", {})
-    if isinstance(manager, KVCacheCompressionManager) and manager is extra.get(
-        ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
-    ):
+    if borrowed:
         manager.unbind_kv_cache_managers()
+        manager._binding_state = "detached"
     else:
         manager.shutdown()
+        if registered:
+            manager._binding_state = "closed"
+
+
+@contextmanager
+def compression_startup(manager):
+    """Keep the injected observer alive across sizing and close it if startup fails."""
+    try:
+        yield
+    except BaseException:
+        if isinstance(manager, KVCacheCompressionManager) and manager._binding_state != "closed":
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            release_compression_manager(manager)
+        raise
