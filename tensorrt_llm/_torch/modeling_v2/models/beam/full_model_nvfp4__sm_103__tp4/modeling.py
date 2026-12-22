@@ -49,6 +49,7 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -251,6 +252,11 @@ class VerifyTarget(_Target):
             extra_kv_tokens=extra_kv_tokens,
             block_output=spec_metadata.maybe_capture_hidden_states,
             gather_ids=spec_metadata.gather_ids,
+            skip_verify_row_gather=(
+                spec_metadata.skip_verify_row_gather
+                and attn_metadata.num_contexts == 0
+                and spec_metadata.num_generations * rows_per_generation == input_ids.numel()
+            ),
             return_hidden=True,
         )
 
@@ -275,6 +281,8 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
 
     # A non-speculative prefill requesting context logits projects every packed token.
     returns_full_context_logits = True
+    # The decoder writes consecutive gather indices for generation-only DFlash steps.
+    runtime_hooks = RuntimeHooks(skip_verify_row_gather=True)
 
     @staticmethod
     def requires_kv_cache_manager_v2(pretrained_config: PretrainedConfig | None = None) -> bool:

@@ -28,6 +28,10 @@ from tensorrt_llm._torch.modeling_v2.models.beam._tp4.component_bf16 import _che
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.model import (  # noqa: E501
     BeamFullModelNvfp4Sm103Tp4,
 )
+from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (  # noqa: E501
+    ModelingV2BeamFullModelNvfp4Sm103Tp4,
+    VerifyTarget,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -392,19 +396,26 @@ def test_rejected_cache_manager_is_checked_again():
 
 
 @pytest.mark.parametrize(
-    "contexts, spans, order, dtype",
+    "contexts, spans, order, dtype, use_hook, reuse",
     [
-        (1, [(0, 3), (7, 1), (8, 1)], [2, 4, 3], torch.int32),
-        (0, [(3, 1), (7, 1), (8, 1)], [2, 0, 1], torch.int64),
+        (1, [(0, 3), (7, 1), (8, 1)], [2, 4, 3], torch.int32, True, False),
+        (0, [(3, 1), (7, 1), (8, 1)], [2, 0, 1], torch.int64, False, False),
+        (0, [(3, 2), (7, 2)], [0, 1, 2, 3], torch.int32, True, True),
     ],
 )
 def test_verification_logits_follow_engine_order_without_reordering_hidden(
-    contexts, spans, order, dtype
+    contexts, spans, order, dtype, use_hook, reuse
 ):
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
     ids = torch.arange(sum(n for _, n in spans), device="cuda")
     model = BeamFullModelNvfp4Sm103Tp4
+    norm_inputs = []
+
+    def norm(x):
+        norm_inputs.append(x)
+        return x
+
     state = SimpleNamespace(
         device=ids.device,
         diagnostics=False,
@@ -412,22 +423,28 @@ def test_verification_logits_follow_engine_order_without_reordering_hidden(
         check_call=lambda *a, **kw: (ids, None, spans),
         embed=lambda tokens, **kw: tokens[:, None].float(),
         block=lambda layer, x, *a, **kw: x,
-        final_norm=lambda x: x,
+        final_norm=norm,
         head=lambda x: x + 10,
     )
     state._select_rows = types.MethodType(model._select_rows, state)
     state._check_gather_ids = types.MethodType(model._check_gather_ids, state)
-    logits, hidden = model.forward(
-        state,
-        ids,
-        ids,
-        SimpleNamespace(num_contexts=contexts),
-        logit_rows="verification",
+    verify = VerifyTarget(types.MethodType(model.forward, state))
+    verify.traced.add("batched")
+    width = spans[-1][1]
+    spec = SimpleNamespace(
+        runtime_draft_len=width - 1,
+        runtime_tokens_per_gen_step=width,
+        num_generations=len(spans) - contexts,
+        maybe_capture_hidden_states=lambda *args: None,
         gather_ids=torch.tensor(order, dtype=dtype, device=ids.device),
-        return_hidden=True,
+        skip_verify_row_gather=use_hook
+        and ModelingV2BeamFullModelNvfp4Sm103Tp4.runtime_hooks.skip_verify_row_gather,
     )
+    attention = SimpleNamespace(num_contexts=contexts, num_seqs=len(spans))
+    logits, hidden = verify.forward(attention, ids, ids, spec, extra_kv_tokens=0)
     assert torch.equal(logits[:, 0], ids[order].float() + 10)
     assert torch.equal(hidden[:, 0], ids.float())
+    assert (norm_inputs[0] is hidden) == reuse
 
 
 @pytest.mark.parametrize("diagnostics", [False, True], ids=["off", "on"])

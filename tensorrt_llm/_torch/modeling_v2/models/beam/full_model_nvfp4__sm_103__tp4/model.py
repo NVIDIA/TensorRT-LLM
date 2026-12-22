@@ -282,6 +282,7 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
         extra_kv_tokens: int = 0,
         block_output: Optional[Callable[[int, torch.Tensor], None]] = None,
         gather_ids: Optional[torch.Tensor] = None,
+        skip_verify_row_gather: bool = False,
         return_hidden: bool = False,
         ids_admitted: bool = False,
     ) -> Union[torch.Tensor, tuple]:
@@ -293,7 +294,8 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
         ``extra_kv_tokens`` state the step's speculative shape (``check_call``);
         ``block_output`` is called with each layer's completed block output. ``gather_ids``,
         when supplied, determines the logits order. Diagnostics also compare it with the
-        expected ``logit_rows``. With ``return_hidden`` the result is ``(logits, x)``, ``x``
+        expected ``logit_rows``. Only the decoder can guarantee an identity gather for
+        ``skip_verify_row_gather``. With ``return_hidden`` the result is ``(logits, x)``, ``x``
         the last block's output ``[T, hidden]`` before the final norm.
         """
         self._check_usable()
@@ -336,8 +338,11 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
                     }
                 )
         if gather_ids is not None:
-            # Even a full-length gather can reorder rows, including during graph replay.
-            selected = torch.index_select(x, 0, gather_ids)
+            # Full length alone cannot guarantee the engine's row order.
+            if skip_verify_row_gather and gather_ids.numel() == num_tokens:
+                selected = x
+            else:
+                selected = torch.index_select(x, 0, gather_ids)
         else:
             selected = x if len(rows) == num_tokens and rows == list(range(num_tokens)) else x[rows]
         normed = self.final_norm(selected.contiguous())
