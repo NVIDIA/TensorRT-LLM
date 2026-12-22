@@ -948,6 +948,10 @@ class _Mxfp8DraftHead:
         torch.cuda.synchronize(x.device)
 
 
+#: Rows up to which the exact fused BF16 draft head (`BF16DraftHead`) serves greedy drafts.
+_FUSED_DRAFT_HEAD_MAX_ROWS = 8
+
+
 def _draft_mxfp8_head(core, lm_head, worker, model_config):
     """Build `_Mxfp8DraftHead` at one rank on SM 100 / SM 103 when
     `spec_config.draft_lm_head_dtype == "mxfp8"`, and compile its kernels; else None."""
@@ -963,7 +967,12 @@ def _draft_mxfp8_head(core, lm_head, worker, model_config):
     min_rows = fused.max_rows if fused is not None else 0
     max_rows = min(core.max_num_tokens, model_config.max_batch_size or core.max_num_tokens)
     if max_rows <= min_rows:
-        return None
+        raise ValueError(
+            "speculative_config.draft_lm_head_dtype='mxfp8' has no reachable rows on this "
+            f"ModelCore when max_rows={max_rows} <= {min_rows} (passes up to {min_rows} rows "
+            "use the exact fused BF16 draft head; set speculative_config.draft_lm_head_dtype="
+            "'auto' or increase max_batch_size)"
+        )
     head = mxfp8_draft_head.build_mxfp8_draft_head(
         lm_head, core.mapping, getattr(worker, "key_exchange", None)
     )
@@ -4380,12 +4389,11 @@ def _rowtile_min_rows(kv, core=None, *, grouped: bool = False) -> int:
 
 def _nvfp4_rowtile_scratch_cap(device: torch.device | None) -> int:
     """Cap the NVFP4 widened-KV scratch at `_NVFP4_ROWTILE_MAX_SCRATCH`, bounded by half of free
-    CUDA memory (including free cached allocator blocks) after the KV pool is bound."""
+    CUDA memory (`mem_get_info`, excluding private CUDA-graph pools) after the KV pool is bound."""
     if device is None or device.type != "cuda":
         return _NVFP4_ROWTILE_MAX_SCRATCH
     free_bytes, _ = torch.cuda.mem_get_info(device)
-    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-    return min(_NVFP4_ROWTILE_MAX_SCRATCH, (free_bytes + cached_free) // 2)
+    return min(_NVFP4_ROWTILE_MAX_SCRATCH, free_bytes // 2)
 
 
 def _rowtile_max_scratch(kv, core=None) -> int:
@@ -4471,11 +4479,16 @@ def _sparse_gqa_rowtile(
         last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
         counts = torch.div(last + tpb, tpb, rounding_mode="floor")
         heads, page_tokens = kv.k.shape[1], kv.k.shape[2]
-        k_cache = torch.empty(
-            [fp8_pages, heads, page_tokens, core.head_dim], dtype=q.dtype, device=q.device
-        )
-        v_cache = torch.empty_like(k_cache)
-        table = torch.full_like(block_table, -1)
+        k_cache = v_cache = table = None
+        try:
+            k_cache = torch.empty(
+                [fp8_pages, heads, page_tokens, core.head_dim], dtype=q.dtype, device=q.device
+            )
+            v_cache = torch.empty_like(k_cache)
+            table = torch.full_like(block_table, -1)
+        except torch.OutOfMemoryError:
+            del k_cache, v_cache, table
+            return None
         if kv.k_scale is None:
             qsa_fp8_pages_to_bf16(
                 kv.k,
@@ -7820,6 +7833,26 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
                     raise NoTarget(
                         "speculative_config.draft_lm_head_dtype='mxfp8' requires SM 100 / SM 103 "
                         f"(got SM {compute_capability[0]}{compute_capability[1]})"
+                    )
+                max_batch = (
+                    llm_args.max_batch_size
+                    if llm_args.max_batch_size is not None
+                    else getattr(model_config, "max_batch_size", None)
+                )
+                max_tokens = (
+                    llm_args.max_num_tokens
+                    if llm_args.max_num_tokens is not None
+                    else getattr(model_config, "max_num_tokens", None)
+                )
+                caps = [v for v in (max_batch, max_tokens) if v is not None]
+                max_rows = min(caps) if caps else None
+                if max_rows is not None and max_rows <= _FUSED_DRAFT_HEAD_MAX_ROWS:
+                    raise NoTarget(
+                        "speculative_config.draft_lm_head_dtype='mxfp8' requires "
+                        f"max_batch_size and max_num_tokens > {_FUSED_DRAFT_HEAD_MAX_ROWS} on "
+                        f"this ModelCore (got max_rows={max_rows}; passes up to "
+                        f"{_FUSED_DRAFT_HEAD_MAX_ROWS} rows use the exact fused BF16 draft head; "
+                        "set speculative_config.draft_lm_head_dtype='auto' to use it)"
                     )
             elif draft_lm_head_dtype != "auto":
                 raise NoTarget(

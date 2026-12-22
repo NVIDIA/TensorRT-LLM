@@ -81,7 +81,7 @@ def slot_and_tag(counter: int) -> tuple[int, int]:
     return counter % SLOTS, counter % TAG_PERIOD + 1
 
 
-_MAX_POLL_ITERS = 1 << 24
+_MAX_POLL_ITERS = 1 << 28
 
 
 @triton.jit
@@ -289,9 +289,12 @@ def build(mapping, shard_cols: int, max_rows: int) -> LogitsGather:
     return LogitsGather(rank, world, int(shard_cols), int(max_rows), ipc, state, args, programs)
 
 
-def _launch(local: torch.Tensor, lg: LogitsGather) -> torch.Tensor:
+def _launch(local: torch.Tensor, lg: LogitsGather, out: torch.Tensor | None = None) -> torch.Tensor:
     rows = int(local.shape[0])
-    out = torch.empty((rows, lg.world * lg.shard_cols), dtype=torch.float32, device=local.device)
+    if out is None:
+        out = torch.empty(
+            (rows, lg.world * lg.shard_cols), dtype=torch.float32, device=local.device
+        )
     pdl = _PDL
     _logits_allgather_kernel[(lg.programs,)](
         local.view(torch.int16),
@@ -340,22 +343,64 @@ def self_check(lg: LogitsGather, stock, mapping, seed: int = 9157) -> dict:
     serves, twice each (both slots), and with `reference` over the gathered shards at a few; a TP
     collective. Returns this rank's differing words per row count."""
     from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm.logger import logger
 
     dist = Distributed.get(mapping)
     dev = torch.device("cuda", torch.cuda.current_device())
-    vs_stock, vs_reference = [], []
     gathered_rows = sorted({1, min(4, lg.max_rows), lg.max_rows})
+    # Pre-allocate buffers and pre-compile/load the Triton kernel on every rank before the
+    # collective vote so cold-start compilation skew or allocation failure cannot leave peers
+    # spinning in the IPC poll.
+    prep_failed, x_buf, out_buf = 0, None, None
+    try:
+        x_buf = torch.empty((lg.max_rows, lg.shard_cols), dtype=torch.bfloat16, device=dev)
+        out_buf = torch.empty(
+            (lg.max_rows, lg.world * lg.shard_cols), dtype=torch.float32, device=dev
+        )
+        pdl = _PDL
+        with torch.cuda.device(dev):
+            compiled = _logits_allgather_kernel.warmup(
+                x_buf.view(torch.int16),
+                out_buf.view(torch.int32),
+                lg.args,
+                lg.state,
+                lg.max_rows * lg.shard_cols,
+                lg.rank,
+                lg.slot_packets,
+                lg.shard_cols,
+                WORLD=lg.world,
+                BLOCK=_BLOCK,
+                USE_PDL=pdl,
+                num_warps=4,
+                launch_pdl=pdl,
+                grid=(lg.programs,),
+            )
+            if compiled is not None and getattr(compiled, "module", None) is None:
+                init_handles = getattr(compiled, "_init_handles", None)
+                if callable(init_handles):
+                    init_handles()
+        torch.cuda.synchronize(dev)
+    except Exception as exc:  # noqa: BLE001 - coordinate warmup/allocation failure across ranks
+        logger.warning(f"logits_allgather self-check prep failed on rank {lg.rank}: {exc}")
+        prep_failed = 1
+    if any(dist.tp_allgather(prep_failed)):
+        del x_buf, out_buf
+        return {"stock": [-1], "reference": [], "reference_rows": gathered_rows}
+
+    vs_stock, vs_reference = [], []
     # Second sweep reversed so every row count exercises both rotating IPC slots.
     sweep = list(range(1, lg.max_rows + 1)) + list(range(lg.max_rows, 0, -1))
     for call_idx, rows in enumerate(sweep):
-        x = check_shard(rows, lg.shard_cols, lg.rank, seed + call_idx, dev)
-        got = _launch(x, lg)
+        x_cpu = check_shard(rows, lg.shard_cols, lg.rank, seed + call_idx, torch.device("cpu"))
+        x = x_buf[:rows]
+        x.copy_(x_cpu)
+        got = _launch(x, lg, out=out_buf[:rows])
         want = stock(x)
         same = got.shape == want.shape and want.dtype == torch.float32
         diff = int((got.view(torch.int32) != want.view(torch.int32)).sum()) if same else -1
         vs_stock.append(diff)
         if rows in gathered_rows and len(vs_stock) <= lg.max_rows:
-            shards = [s.to(dev) for s in dist.tp_allgather(x.cpu())]
+            shards = [s.to(dev) for s in dist.tp_allgather(x_cpu)]
             ref = reference(shards)
             vs_reference.append(int((got.view(torch.int32) != ref.view(torch.int32)).sum()))
     torch.cuda.synchronize(dev)

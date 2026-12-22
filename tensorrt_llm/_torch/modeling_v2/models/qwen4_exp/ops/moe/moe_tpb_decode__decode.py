@@ -302,12 +302,13 @@ def self_check(
     TP collective.
     """
     from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm.logger import logger
 
     if geometry is None:
         geometry = next(g for g in GEOMETRIES.values() if g.hidden == lam.hidden)
     dist = Distributed.get(mapping)
     dev = torch.device("cuda", torch.cuda.current_device())
-    prep_err, blocks, sh_gu, sh_gl, sh_dn, steps = None, None, None, None, None, None
+    prep_failed, blocks, sh_gu, sh_gl, sh_dn, steps = 0, None, None, None, None, None
     try:
         blocks, sh_gu, sh_gl, sh_dn = check_lamport_blocks(geometry, lam.rank, seed, dev)
         steps = [
@@ -321,12 +322,11 @@ def self_check(
         ]
         torch.cuda.synchronize(dev)
     except Exception as exc:  # noqa: BLE001 - coordinate allocation failure before collective launch
-        prep_err = f"{type(exc).__name__}: {exc}"
-    prep_errs = dist.tp_allgather(prep_err)
-    bad_prep = [(r, e) for r, e in enumerate(prep_errs) if e is not None]
-    if bad_prep:
+        logger.warning(f"moe_tpb_decode lamport self-check prep failed on rank {lam.rank}: {exc}")
+        prep_failed = 1
+    if any(dist.tp_allgather(prep_failed)):
         del blocks, sh_gu, sh_gl, sh_dn, steps
-        raise RuntimeError(f"moe_tpb_decode lamport self-check prep failed: {bad_prep}")
+        return {"stock": [-1], "reference": [], "reference_rows": []}
     vs_stock, vs_reference, ref_points = [], [], []
     probe = {(False, 1), (False, 4), (False, MAX_ROWS), (True, 4), (True, MAX_ROWS)}
     for cycle, rows, (logits, xq, xsf, sh_x) in steps:

@@ -4335,12 +4335,11 @@ def _rowtile_min_rows(kv, core=None, *, grouped: bool = False) -> int:
 
 def _nvfp4_rowtile_scratch_cap(device: torch.device | None) -> int:
     """Cap the NVFP4 widened-KV scratch at `_NVFP4_ROWTILE_MAX_SCRATCH`, bounded by half of free
-    CUDA memory (including free cached allocator blocks) after the KV pool is bound."""
+    CUDA memory (`mem_get_info`, excluding private CUDA-graph pools) after the KV pool is bound."""
     if device is None or device.type != "cuda":
         return _NVFP4_ROWTILE_MAX_SCRATCH
     free_bytes, _ = torch.cuda.mem_get_info(device)
-    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-    return min(_NVFP4_ROWTILE_MAX_SCRATCH, (free_bytes + cached_free) // 2)
+    return min(_NVFP4_ROWTILE_MAX_SCRATCH, free_bytes // 2)
 
 
 def _rowtile_max_scratch(kv, core=None) -> int:
@@ -4426,11 +4425,16 @@ def _sparse_gqa_rowtile(
         last = torch.where(held, query_positions[None, :].long(), -1).amax(1)
         counts = torch.div(last + tpb, tpb, rounding_mode="floor")
         heads, page_tokens = kv.k.shape[1], kv.k.shape[2]
-        k_cache = torch.empty(
-            [fp8_pages, heads, page_tokens, core.head_dim], dtype=q.dtype, device=q.device
-        )
-        v_cache = torch.empty_like(k_cache)
-        table = torch.full_like(block_table, -1)
+        k_cache = v_cache = table = None
+        try:
+            k_cache = torch.empty(
+                [fp8_pages, heads, page_tokens, core.head_dim], dtype=q.dtype, device=q.device
+            )
+            v_cache = torch.empty_like(k_cache)
+            table = torch.full_like(block_table, -1)
+        except torch.OutOfMemoryError:
+            del k_cache, v_cache, table
+            return None
         if kv.k_scale is None:
             qsa_fp8_pages_to_bf16(
                 kv.k,

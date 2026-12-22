@@ -245,13 +245,9 @@ def test_nvfp4_rowtile_scratch_cap_and_balanced_groups(monkeypatch):
     fixed = M._NVFP4_ROWTILE_MAX_SCRATCH
     mem = {}
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (mem["free"], 0))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: mem["reserved"])
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: mem["allocated"])
     assert M._nvfp4_rowtile_scratch_cap(None) == fixed
     assert M._nvfp4_rowtile_scratch_cap(torch.device("cpu")) == fixed
-    mem.update(free=100 * gib, reserved=0, allocated=0)
+    mem["free"] = 100 * gib
     assert M._nvfp4_rowtile_scratch_cap(cuda) == fixed
-    mem.update(free=2 * gib, reserved=0, allocated=0)
+    mem["free"] = 2 * gib
     assert M._nvfp4_rowtile_scratch_cap(cuda) == gib
-    mem.update(free=2 * gib, reserved=2 * gib, allocated=1 * gib)
-    assert M._nvfp4_rowtile_scratch_cap(cuda) == (3 * gib) // 2
