@@ -256,6 +256,7 @@ def test_create_torch_sampler_args_sets_has_speculative_draft_tokens(spec_config
         enable_async_worker=False,
         enable_speculative_beam_history_d2h=False,
         max_num_sequences=8,
+        share_beam_search_state=False,
     )
     assert args.has_speculative_draft_tokens is expected
 

@@ -43,7 +43,6 @@ from torch.cuda import device_count
 
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
-from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._torch.mmap_utils import \
     RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
@@ -81,12 +80,12 @@ from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
-from tensorrt_llm.llmapi.reasoning_parser import (
-    DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
-    ReasoningParserFactory, detect_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning import (ReasoningParserFactory,
+                                           detect_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning.registry import REASONING_PARSERS
+from tensorrt_llm.llmapi.reasoning.resolvers import DEEPSEEK_R1_ONLY_MODEL_TYPES
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
-from tensorrt_llm.media.encoding import _x264_preset
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
@@ -97,10 +96,8 @@ from tensorrt_llm.serve.middleware.user_middleware import \
 from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
                                                LAUNCHER_UDS_NAME,
                                                MultiFrontendServing)
-from tensorrt_llm.serve.tool_parser import ToolParserFactory
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
-    MODEL_TYPE_TO_TOOL_PARSER, resolve_auto_tool_parser)
-from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
+from tensorrt_llm.serve.parsers.tool.registry import (TOOL_PARSERS,
+                                                      resolve_auto_tool_parser)
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
 from tensorrt_llm.usage import config as _telemetry_config
@@ -605,6 +602,37 @@ _DENSE_DWDP_FOR_CONTEXT_ONLY = (
     "dwdp_config.enable_dense is for context servers only: dense DWDP gathers "
     "the dense weights of every covered layer in every forward, decode steps "
     "included.")
+
+
+def _effective_remote_disagg_env(
+        server_role: str | None,
+        llm_args: dict[str, object]) -> tuple[str | None, str | None, bool]:
+    """Return ``(role, role_source, benchmark_gen_only)`` for a remote frontend.
+
+    Matches the precedence of ``--server_role``, YAML ``env_overrides``, and
+    ``envs`` before ``LLM.__init__`` applies ``env_overrides``.
+    """
+    env_overrides = llm_args.get("env_overrides")
+    overrides = env_overrides if isinstance(env_overrides, dict) else {}
+    if server_role is not None:
+        role = _serving_role(server_role.strip())
+        role_source: str | None = "--server_role"
+    elif ("TRTLLM_DISAGG_ROLE" in overrides
+          and overrides["TRTLLM_DISAGG_ROLE"] is not None):
+        role = _serving_role(str(overrides["TRTLLM_DISAGG_ROLE"]).strip())
+        role_source = "env_overrides.TRTLLM_DISAGG_ROLE"
+    else:
+        raw_env = envs.TRTLLM_DISAGG_ROLE
+        role = _serving_role(None if raw_env is None else raw_env.strip())
+        role_source = "TRTLLM_DISAGG_ROLE"
+
+    if ("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY" in overrides
+            and overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"] is not None):
+        benchmark_gen_only = (str(
+            overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"]) == "1")
+    else:
+        benchmark_gen_only = bool(envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY)
+    return role, role_source, benchmark_gen_only
 
 
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
@@ -1282,6 +1310,11 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
+    from tensorrt_llm import _visual_gen_work_log as work_log
+    from tensorrt_llm.media.encoding import _x264_preset
+    from tensorrt_llm.serve.api.visual_gen.utils import \
+        check_path_response_policy
+
     # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
     _x264_preset()
@@ -1343,6 +1376,30 @@ def launch_visual_gen_server(
                 signal.SIG_DFL if previous_sigterm_handler is None else
                 previous_sigterm_handler,
             )
+
+
+class _DeferredParserChoice(click.Choice):
+    """Choice type whose validation runs after ``--custom_module_dirs`` loads plugins."""
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return None
+        return str(value)
+
+
+def _validate_parser_choice(value: str, choices: list[str],
+                            param_name: str) -> str:
+    ctx = click.get_current_context(silent=True)
+    param = (next((p for p in ctx.command.params
+                   if p.name == param_name), None) if ctx is not None else None)
+    try:
+        return click.Choice(choices).convert(value, param, ctx)
+    except click.BadParameter as exc:
+        if exc.param is None and exc.param_hint is None:
+            raise click.BadParameter(exc.message,
+                                     ctx=ctx,
+                                     param_hint=f"'--{param_name}'") from exc
+        raise
 
 
 @click.command("serve")
@@ -1554,16 +1611,15 @@ def launch_visual_gen_server(
     "applied after --config and dedicated CLI flags. Not supported for "
     "startup, telemetry, environment, server-only, or VisualGen settings.",
     status="prototype")
-@stability_option("--reasoning_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ReasoningParserFactory.keys())),
-                  default=None,
-                  help="Specify the parser for reasoning models. "
-                  "Use 'auto' to automatically select based on the model.",
-                  status="prototype")
+@stability_option(
+    "--reasoning_parser",
+    type=_DeferredParserChoice(["auto"] + list(ReasoningParserFactory.keys())),
+    default=None,
+    help="Specify the parser for reasoning models. "
+    "Use 'auto' to automatically select based on the model.",
+    status="prototype")
 @stability_option("--tool_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ToolParserFactory.parsers.keys())),
+                  type=_DeferredParserChoice(["auto"] + TOOL_PARSERS.names()),
                   default=None,
                   help="Specify the parser for tool models. "
                   "Use 'auto' to automatically select based on the model.",
@@ -1846,9 +1902,6 @@ def serve(
             "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
-            "--metadata_server_config_file": metadata_server_config_file,
-            "--disagg_cluster_uri": disagg_cluster_uri,
-            "--server_role": server_role,
             "--visual_gen_args": visual_gen_args,
             "--enable_visual_gen": enable_visual_gen,
             "--media_io_kwargs": media_io_kwargs is not None,
@@ -1861,6 +1914,11 @@ def serve(
             raise click.UsageError(
                 f"TLLM_ENGINE_ENDPOINT cannot be combined with {', '.join(used)}"
             )
+        if server_role is not None and server_role.strip().upper() not in (
+                "CONTEXT", "GENERATION"):
+            raise click.UsageError(
+                "TLLM_ENGINE_ENDPOINT only supports --server_role CONTEXT or "
+                f"GENERATION, got {server_role!r}")
 
         if gpus_per_node is None:
             # No executor runs here, so the node needs no GPU.
@@ -1918,16 +1976,32 @@ def serve(
             "no longer supported. This option will be removed in a future release."
         )
 
+    for custom_module_dir in custom_module_dirs:
+        try:
+            import_custom_module_from_dir(custom_module_dir)
+        except Exception as e:
+            logger.error(
+                f"Failed to import custom module from {custom_module_dir}: {e}")
+            raise e
+
+    if tool_parser is not None:
+        tool_parser = _validate_parser_choice(tool_parser,
+                                              ["auto"] + TOOL_PARSERS.names(),
+                                              "tool_parser")
+    if reasoning_parser is not None:
+        reasoning_parser = _validate_parser_choice(
+            reasoning_parser, ["auto"] + list(ReasoningParserFactory.keys()),
+            "reasoning_parser")
+
     if tool_parser == "auto":
         resolved = resolve_auto_tool_parser(model)
         if resolved is None:
-            supported_model_types = ", ".join(
-                sorted(MODEL_TYPE_TO_TOOL_PARSER.keys()))
+            supported_model_types = ", ".join(TOOL_PARSERS.model_types())
             raise click.BadParameter(
                 f"Cannot auto-detect tool parser for model '{model}'. "
                 f"Supported model types for auto-detection: {supported_model_types}. "
                 f"Please specify a parser explicitly: "
-                f"{list(ToolParserFactory.parsers.keys())}",
+                f"{TOOL_PARSERS.names()}",
                 param_hint="--tool_parser")
         logger.info(f"Auto-detected tool parser: {resolved}")
         tool_parser = resolved
@@ -1943,7 +2017,7 @@ def serve(
             supported_model_types = ", ".join(
                 f"{model_type} (R1 only)" if model_type in
                 DEEPSEEK_R1_ONLY_MODEL_TYPES else model_type
-                for model_type in sorted(MODEL_TYPE_TO_REASONING_PARSER))
+                for model_type in REASONING_PARSERS.model_types())
             raise click.BadParameter(
                 f"Cannot auto-detect reasoning parser for model '{model}'. "
                 f"Supported model types for auto-detection: "
@@ -1954,14 +2028,6 @@ def serve(
         reasoning_parser = detected.parser
     if "--revision" in sys.argv:
         logger.warning("--revision is deprecated, use --hf_revision instead.")
-
-    for custom_module_dir in custom_module_dirs:
-        try:
-            import_custom_module_from_dir(custom_module_dir)
-        except Exception as e:
-            logger.error(
-                f"Failed to import custom module from {custom_module_dir}: {e}")
-            raise e
 
     explicit_cli_keys = collect_explicit_cli_keys(
         exclude=("extra_llm_api_options", "config", "config_overrides"))
@@ -2087,6 +2153,12 @@ def serve(
         # Reapply to the effective mapping so --set remains the final source
         # even when an explicit convenience flag targets the same nested field.
         llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
+        if "internal_request_auth_key" in llm_args:
+            try:
+                internal_disagg_auth_key = validate_internal_request_auth_key(
+                    llm_args.pop("internal_request_auth_key"))
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
             llm_args = {**llm_args, "sleep_config": SleepConfig()}
         if enable_checkpoint_mode:
@@ -2167,11 +2239,21 @@ def serve(
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support "
                     "kv_cache_config.kv_events_config.enable_kv_cache_events")
-            if (internal_disagg_auth_key is not None
-                    or llm_args.get("internal_request_auth_key") is not None):
+            effective_role, role_source, benchmark_gen_only = (
+                _effective_remote_disagg_env(server_role, llm_args))
+            if (not grpc and effective_role == "generation"
+                    and internal_disagg_auth_key is None
+                    and not benchmark_gen_only):
                 raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT does not support internal_request_auth_key"
-                )
+                    f"TLLM_ENGINE_ENDPOINT with {role_source} GENERATION "
+                    "requires internal_request_auth_key")
+            if ((metadata_server_config_file is not None or disagg_cluster_uri
+                 is not None or llm_args.get("disagg_cluster") is not None)
+                    and server_role is None):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires --server_role (CONTEXT or "
+                    "GENERATION) when disagg_cluster or "
+                    "metadata_server_config_file is provided")
             if llm_args.get("sleep_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support sleep_config")
@@ -2221,10 +2303,6 @@ def serve(
             if "max_beam_width" in updated_llm_args:
                 updated_llm_args["max_beam_width"] = beam_width
             llm_args = updated_llm_args
-            if llm_args.get("disagg_cluster") is not None:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                    "do not set disagg_cluster or --server_role")
         else:
             llm_args = _resolve_default_num_serve_frontends(
                 llm_args,

@@ -10,6 +10,7 @@ import ipaddress
 import math
 import os
 import socket
+import sys
 import tempfile
 import threading
 from abc import ABC, abstractmethod
@@ -45,9 +46,14 @@ import numpy as np
 import requests
 import soundfile
 import torch
+import urllib3
+import urllib3.connection
+import urllib3.exceptions
+import urllib3.util.connection
 from blake3 import blake3
 from packaging.version import Version
 from PIL import Image
+from requests.adapters import HTTPAdapter
 
 from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
 from tensorrt_llm.inputs.video import (
@@ -274,6 +280,110 @@ class _ValidatingResolver(aiohttp.abc.AbstractResolver):
         await self._resolver.close()
 
 
+def _open_validated_connection(conn: urllib3.connection.HTTPConnection) -> socket.socket:
+    """Resolve target addresses, validate every IP, and connect directly."""
+    host = getattr(conn, "_dns_host", conn.host)
+    if host.startswith("["):
+        host = host.strip("[]")
+
+    try:
+        host.encode("idna")
+    except UnicodeError:
+        raise urllib3.exceptions.LocationParseError(f"'{host}', label empty or too long") from None
+
+    family = urllib3.util.connection.allowed_gai_family()
+    try:
+        infos = socket.getaddrinfo(host, conn.port, family, socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise _dns_resolution_error(host, exc) from exc
+
+    if not infos:
+        raise urllib3.exceptions.NewConnectionError(
+            conn, "Failed to establish a new connection: getaddrinfo returns an empty list"
+        )
+
+    for _af, _socktype, _proto, _canonname, sockaddr in infos:
+        _validate_resolved_address(str(sockaddr[0]))
+
+    err: Optional[OSError] = None
+    connected_sock: Optional[socket.socket] = None
+    try:
+        for af, socktype, proto, _canonname, sockaddr in infos:
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if conn.socket_options is not None:
+                    for opt in conn.socket_options:
+                        sock.setsockopt(*opt)
+                if conn.timeout is None or isinstance(conn.timeout, (int, float)):
+                    sock.settimeout(conn.timeout)
+                if conn.source_address:
+                    sock.bind(conn.source_address)
+                sock.connect(sockaddr)
+                connected_sock = sock
+                break
+            except OSError as exc:
+                err = exc
+                if sock is not None:
+                    sock.close()
+
+        if connected_sock is not None:
+            err = None
+            sys.audit("http.client.connect", conn, conn.host, conn.port)
+            return connected_sock
+
+        if isinstance(err, TimeoutError):
+            raise urllib3.exceptions.ConnectTimeoutError(
+                conn,
+                f"Connection to {conn.host} timed out. (connect timeout={conn.timeout})",
+            ) from err
+        raise urllib3.exceptions.NewConnectionError(
+            conn,
+            f"Failed to establish a new connection: {err}",
+        ) from err
+    finally:
+        err = None
+
+
+class _ValidatingHTTPConnection(urllib3.connection.HTTPConnection):
+    """HTTP connection that validates resolved IP addresses before connect."""
+
+    def _new_conn(self) -> socket.socket:
+        return _open_validated_connection(self)
+
+
+class _ValidatingHTTPSConnection(urllib3.connection.HTTPSConnection):
+    """HTTPS connection that validates resolved IP addresses before connect."""
+
+    def _new_conn(self) -> socket.socket:
+        return _open_validated_connection(self)
+
+
+class _ValidatingHTTPConnectionPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = _ValidatingHTTPConnection
+
+
+class _ValidatingHTTPSConnectionPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = _ValidatingHTTPSConnection
+
+
+class _ValidatingConnectionAdapter(HTTPAdapter):
+    """HTTPAdapter whose direct pools validate resolved IP addresses before connect."""
+
+    def init_poolmanager(
+        self,
+        connections: int,
+        maxsize: int,
+        block: bool = False,
+        **pool_kwargs: Any,
+    ) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _ValidatingHTTPConnectionPool,
+            "https": _ValidatingHTTPSConnectionPool,
+        }
+
+
 def _validate_url(url: str) -> None:
     """Validate that *url* points to a public, non-internal HTTP(S) resource.
 
@@ -286,9 +396,9 @@ def _validate_url(url: str) -> None:
     Backslashes are always rejected because the validator and HTTP client can
     interpret the URL authority differently.
 
-    Async fetches repeat the address check in the resolver used by their TCP
-    connector, so the address admitted here cannot be replaced with an unsafe
-    one before connection.
+    Direct synchronous fetches and async fetches repeat the address check
+    before opening their TCP connection, so the connected address always
+    passes validation.
     """
     if "\\" in url:
         raise RuntimeError("Backslashes are not allowed in media URLs")
@@ -340,27 +450,31 @@ def _safe_request_get(url: str, *, stream: bool = False, timeout: int = 30) -> "
     _validate_url(current_url)
 
     for redirect_count in range(_MAX_REDIRECTS + 1):
-        resp = requests.get(
-            current_url,
-            stream=True,
-            timeout=timeout,
-            allow_redirects=False,
-        )
-        if resp.status_code not in _REDIRECT_STATUSES:
-            try:
-                resp.raise_for_status()
-            except Exception:
+        with requests.Session() as session:
+            session.mount("https://", _ValidatingConnectionAdapter())
+            session.mount("http://", _ValidatingConnectionAdapter())
+            resp = session.get(
+                current_url,
+                stream=True,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            if resp.status_code not in _REDIRECT_STATUSES:
+                try:
+                    resp.raise_for_status()
+                except Exception:
+                    resp.close()
+                    raise
+                return _buffer_requests_response(resp)
+
+            if redirect_count == _MAX_REDIRECTS:
                 resp.close()
-                raise
-            return _buffer_requests_response(resp)
+                raise RuntimeError("Too many redirects")
 
-        if redirect_count == _MAX_REDIRECTS:
+            redirect_url = resp.headers.get("Location", "")
+            next_url = urljoin(current_url, redirect_url)
             resp.close()
-            raise RuntimeError("Too many redirects")
 
-        redirect_url = resp.headers.get("Location", "")
-        next_url = urljoin(current_url, redirect_url)
-        resp.close()
         _validate_url(next_url)
         current_url = next_url
 

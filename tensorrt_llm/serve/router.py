@@ -209,6 +209,9 @@ class KvCacheAwareServerState(ServerState):
                 self.add_blocks(block_hashes, hash_algo=hash_algo)
             elif event["type"] == "removed":
                 self.remove_blocks(event["block_hashes"], hash_algo=hash_algo)
+            elif event["type"] == "all_cleared":
+                for block_table in self._kv_cache_block_tables.values():
+                    block_table.clear()
 
     async def poll_events(self, session: aiohttp.ClientSession):
         async with session.post(

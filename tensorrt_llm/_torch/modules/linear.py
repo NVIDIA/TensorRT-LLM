@@ -25,9 +25,9 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP, IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
     BufferKind, FlashInferMXFP8GemmRunner, Fp4GemmAllreduceRunner,
     Fp8BlockScaleGemmAllreduceRunner, FP8BlockScaleGemmRunner,
-    GemmAllreduceRunner, MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
-    fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
-    small_m_applies_on_tuning_group)
+    Fp8RowwiseGemmAllreduceRunner, GemmAllreduceRunner, MXFP8QuantizeRunner,
+    fp8_block_scale_gemm_autotuned, fp8_block_scale_swiglu_prefers_bf16,
+    mxfp8_quantize_gemm_autotuned, small_m_applies_on_tuning_group)
 from tensorrt_llm._torch.modules.low_m_gemm import LOWM_FP8_MMA_MAX_M
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
@@ -1536,22 +1536,7 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
                 "Fp8PerTokenQuantizedTensor must be [num_tokens, hidden]")
             input = input.reshape(-1, input.shape[-1])
 
-        if isinstance(input, Fp8PerTokenQuantizedTensor):
-            qinput, cur_input_scale = input.fp8_tensor, input.per_token_scale
-        # FP8 tensor inputs are from attention. Directly use ones as scale.
-        elif input.dtype == torch.float8_e4m3fn:
-            qinput = input
-            cur_input_scale = torch.ones(input.shape[0],
-                                         device=input.device,
-                                         dtype=torch.float32)
-        else:
-            # Use dynamic per-token quantization for activation
-            if FP8RowwiseLinearMethod.use_tunable_quantize:
-                qinput, cur_input_scale = torch.ops.trtllm.tunable_fp8_per_token_quant(
-                    input)
-            else:
-                qinput, cur_input_scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(
-                    input)
+        qinput, cur_input_scale = self._quantize_input(input)
 
         # This op does not support bias now.
         output_buffer_kind = (
@@ -1578,6 +1563,45 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
         if len(orig_shape) > 2:
             output = output.reshape(*orig_shape[:-1], output.shape[-1])
         return output
+
+    def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
+                               bias: Optional[torch.Tensor], tp_rank: int,
+                               tp_group: List[int], *args,
+                               **kwargs) -> torch.Tensor:
+        orig_shape = input.shape
+        if len(orig_shape) > 2:
+            assert not isinstance(input, Fp8PerTokenQuantizedTensor), (
+                "Fp8PerTokenQuantizedTensor must be [num_tokens, hidden]")
+            input = input.reshape(-1, input.shape[-1])
+        qinput, cur_input_scale = self._quantize_input(input)
+        # Read only the token bound at setup: a compiled forward then traces
+        # the op alone and never calls the torchbind runner.
+        runner = getattr(module,
+                         '_torch_dist_fp8_rowwise_gemm_allreduce_runner', None)
+        prepared_token = (runner._prepared_token if runner is not None
+                          and runner._prepared_token is not None else -1)
+        # The kernel adds the bias once, to rank 0's partial sum.
+        output = torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
+            qinput, module.weight, cur_input_scale.float(), module.weight_scale,
+            module.dtype, module._gemm_allreduce_group_name, bias, -1,
+            prepared_token)
+        if len(orig_shape) > 2:
+            output = output.reshape(*orig_shape[:-1], output.shape[-1])
+        return output
+
+    def _quantize_input(
+            self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(input, Fp8PerTokenQuantizedTensor):
+            return input.fp8_tensor, input.per_token_scale
+        # FP8 tensor inputs are from attention. Directly use ones as scale.
+        if input.dtype == torch.float8_e4m3fn:
+            return input, torch.ones(input.shape[0],
+                                     device=input.device,
+                                     dtype=torch.float32)
+        # Use dynamic per-token quantization for activation
+        if FP8RowwiseLinearMethod.use_tunable_quantize:
+            return torch.ops.trtllm.tunable_fp8_per_token_quant(input)
+        return torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(input)
 
     def _get_scale_name(self, weights: List[Dict]):
         # `weight_scale_inv` for DS recipe and `weight_scale` for ModelOpt recipe.
@@ -2082,6 +2106,7 @@ class NVFP4LinearMethod(LinearMethodBase):
 
     supports_nccl_symmetric_memory_window_output: ClassVar[bool] = True
     quantizes_nvfp4_activations: ClassVar[bool] = True
+    supports_dynamic_activation_quantization: ClassVar[bool] = True
     # Scale block widths this method can consume: the W4A4 GEMMs are
     # hardware-bound to 16; the weight-only subclass widens this.
     supported_scaling_vector_sizes: ClassVar[tuple[int, ...]] = (
@@ -2154,6 +2179,9 @@ class NVFP4LinearMethod(LinearMethodBase):
         # NOTE: Not in all linear we have this tensor - pre_quant_scale is computed as an average and merged with the
         # LayerNorm for QKV and Gate/Up projection layers when possible. we can see the tensor only for o_proj and down_proj
         module.pre_quant_scale = None
+        module._nvfp4_weight_scale_calibrated = False
+        module._nvfp4_weight_scale_2_calibrated = False
+        module._nvfp4_input_scale_calibrated = False
 
         if bias:
             module.bias = Parameter(torch.empty((out_features), dtype=dtype),
@@ -2313,29 +2341,131 @@ class NVFP4LinearMethod(LinearMethodBase):
                 v_scale.append(w["v_scale"][...].reshape([]))
         return k_scale, v_scale
 
-    def load_weight_scales(self,
-                           module: Linear,
-                           weights: List[Dict],
-                           shard_keys: Optional[List[str]] = None):
-        """Load NVFP4 scales from weights into module tmp attributes.
+    def _requires_static_input_scale(self, module: Linear) -> bool:
+        """Return whether this layer requires a static calibrated input_scale."""
+        if getattr(module, "input_scale", None) is None:
+            return False
+        return not (self.supports_dynamic_activation_quantization
+                    and getattr(module, "force_dynamic_quantization", False))
 
-        Supports partial loading: scales are accumulated across multiple calls
-        and finalized in _finalize_nvfp4_scales (called by process_weights_after_loading_*).
+    def _missing_input_scale_error(self) -> ValueError:
+        if self.supports_dynamic_activation_quantization:
+            return ValueError(
+                "Missing NVFP4 'input_scale' for static activation "
+                "quantization. Provide 'input_scale' in the checkpoint or "
+                "set force_dynamic_quantization=True. If "
+                "force_dynamic_quantization=True is already set, this "
+                "layer's constructor does not pass it to Linear.")
+        return ValueError(
+            f"Missing NVFP4 'input_scale' for {type(self).__name__}, which "
+            "requires static activation quantization and does not support "
+            "force_dynamic_quantization=True.")
 
-        Args:
-            module: Target Linear module
-            weights: List of weight dicts (one per shard for fused, one for vanilla)
-            shard_keys: Shard keys for fused weights (e.g., ['q','k','v'] or ['gate','up']).
-                       None for vanilla (single weight).
-        """
+    @staticmethod
+    def _check_scale_consistency(scales: list[torch.Tensor],
+                                 name: str) -> torch.Tensor:
+        if len(scales) == 1:
+            return scales[0]
+        ref = scales[0].float()
+        for scale in scales[1:]:
+            if not torch.allclose(
+                    ref, scale.to(device=ref.device, dtype=torch.float32)):
+                raise ValueError(f"{name} mismatch across shards: {scales}")
+        return scales[0]
+
+    @staticmethod
+    def _read_scalar_scales(
+            weights: list[dict]
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        input_scales = [
+            w["input_scale"][...].reshape([]) for w in weights
+            if "input_scale" in w
+        ]
+        weight_scale_2s = [
+            w["weight_scale_2"][...].reshape([]) for w in weights
+            if "weight_scale_2" in w
+        ]
+        return input_scales, weight_scale_2s
+
+    def _validate_full_load_weights(
+        self,
+        module: Linear,
+        weights: list[dict],
+        shard_keys: list[str] | None = None,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Validate a full load and keep one shared scalar per scale."""
+        if shard_keys is not None:
+            if len(weights) < len(shard_keys):
+                raise ValueError(
+                    f"Expected at least {len(shard_keys)} weight dicts for "
+                    f"shards {list(shard_keys)}, got {len(weights)}.")
+            shard_weights = weights[:len(shard_keys)]
+            missing_ws = [
+                key for key, w in zip(shard_keys, shard_weights)
+                if "weight_scale" not in w
+            ]
+            if missing_ws:
+                raise ValueError(
+                    f"Missing NVFP4 'weight_scale' for shards {missing_ws}.")
+        else:
+            if not weights or "weight_scale" not in weights[0]:
+                raise ValueError("Missing NVFP4 'weight_scale'.")
+            shard_weights = weights[:1]
+
+        input_scales, weight_scale_2s = self._read_scalar_scales(shard_weights)
+        if not weight_scale_2s:
+            raise ValueError("Missing NVFP4 'weight_scale_2'.")
+        if not input_scales and self._requires_static_input_scale(module):
+            raise self._missing_input_scale_error()
+        if input_scales:
+            self._check_scale_consistency(input_scales, "input_scale")
+        self._check_scale_consistency(weight_scale_2s, "weight_scale_2")
+        return input_scales[:1], weight_scale_2s[:1]
+
+    def _validate_fused_weight_scales(
+            self, module: Linear) -> list[torch.Tensor] | None:
+        weight_mode = module.weights_loading_config.weight_mode
+        staged = getattr(module, "tmp_nvfp4_weight_scales", {})
+        block_calibrated = getattr(
+            module,
+            "_nvfp4_weight_scale_calibrated",
+            not hasattr(module, "weight_scale"),
+        )
+        if not staged:
+            if not block_calibrated:
+                raise ValueError(f"Missing NVFP4 'weight_scale' for shards "
+                                 f"{list(weight_mode.shard_keys)}.")
+            return None
+        missing = [key for key in weight_mode.shard_keys if key not in staged]
+        if missing:
+            raise ValueError(
+                f"Incomplete NVFP4 'weight_scale' shards; missing {missing}.")
+        return [staged[key] for key in weight_mode.shard_keys]
+
+    def load_weight_scales(
+        self,
+        module: Linear,
+        weights: list[dict],
+        shard_keys: list[str] | None = None,
+        validated_scales: tuple[list[torch.Tensor], list[torch.Tensor]]
+        | None = None,
+        allow_partial_loading: bool = False,
+    ) -> None:
+        """Load vanilla block scales live or stage fused block scales, and accumulate scalar scales."""
+        if validated_scales is None:
+            new_input_scales, new_weight_scale_2s = self._read_scalar_scales(
+                weights)
+        else:
+            self._cleanup_nvfp4_tmp_attrs(module)
+            new_input_scales, new_weight_scale_2s = validated_scales
+
         device = torch.device("cuda")
 
         scale_span = (module.scaling_vector_size
                       if module.tp_mode == TensorParallelMode.ROW else 1)
+        loaded_scales: dict[str, torch.Tensor] = {}
         # Per-shard weight_scale: load, TP-shard, store in tmp dict keyed by shard
         if shard_keys is not None:
-            if not hasattr(module, "tmp_nvfp4_weight_scales"):
-                module.tmp_nvfp4_weight_scales = {}
             for shard_key, w in zip(shard_keys, weights):
                 if "weight_scale" in w:
                     ws = module.load_shard(w["weight_scale"],
@@ -2343,7 +2473,9 @@ class NVFP4LinearMethod(LinearMethodBase):
                                            scale_span=scale_span,
                                            name=shard_key).contiguous()
                     assert ws.dtype == torch.float8_e4m3fn
-                    module.tmp_nvfp4_weight_scales[shard_key] = ws.view(
+                    if allow_partial_loading:
+                        ws = ws.clone()
+                    loaded_scales[shard_key] = ws.view(
                         fp4_utils.float4_sf_dtype)
         else:
             # Vanilla: single weight_scale, load + interleave directly
@@ -2355,49 +2487,69 @@ class NVFP4LinearMethod(LinearMethodBase):
                 ws = ws.view(fp4_utils.float4_sf_dtype)
                 ws = torch.ops.trtllm.block_scale_interleave(ws)
                 copy_weight(module.weight_scale, ws)
+                module._nvfp4_weight_scale_calibrated = True
 
-        # Accumulate input_scale and weight_scale_2 across partial loads
-        if not hasattr(module, "tmp_nvfp4_input_scales_list"):
-            module.tmp_nvfp4_input_scales_list = []
-        if not hasattr(module, "tmp_nvfp4_weight_scale_2_list"):
-            module.tmp_nvfp4_weight_scale_2_list = []
-        for w in weights:
-            if "input_scale" in w:
-                module.tmp_nvfp4_input_scales_list.append(
-                    w["input_scale"][...].reshape([]))
-            if "weight_scale_2" in w:
-                module.tmp_nvfp4_weight_scale_2_list.append(
-                    w["weight_scale_2"][...].reshape([]))
+        if loaded_scales:
+            if not hasattr(module, "tmp_nvfp4_weight_scales"):
+                module.tmp_nvfp4_weight_scales = {}
+            module.tmp_nvfp4_weight_scales.update(loaded_scales)
+        if new_input_scales:
+            if not hasattr(module, "tmp_nvfp4_input_scales_list"):
+                module.tmp_nvfp4_input_scales_list = []
+            module.tmp_nvfp4_input_scales_list.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in new_input_scales)
+        if new_weight_scale_2s:
+            if not hasattr(module, "tmp_nvfp4_weight_scale_2_list"):
+                module.tmp_nvfp4_weight_scale_2_list = []
+            module.tmp_nvfp4_weight_scale_2_list.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in new_weight_scale_2s)
 
-    def _finalize_nvfp4_scales(self, module: Linear):
-        """Finalize accumulated NVFP4 scales after all partial loads.
+    def _finalize_nvfp4_scales(
+        self, module: Linear
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Finalize accumulated NVFP4 scalar scales after all partial loads.
 
-        Verifies consistency of input_scale/weight_scale_2 across shards,
-        computes input_scale, weight_scale_2, and alpha.
+        Verifies required scales are present and consistent across shards, then
+        computes ``(input_scale, weight_scale_2, alpha)``.
 
         Returns:
-            Tuple of (input_scale, weight_scale_2, alpha) matching origin/main's
-            load_weight_scales return convention. Callers (process_weights_after_loading_*)
-            apply these to the module, since vanilla/fused_qkv/fused_gateup may
-            handle them differently.
+            ``(input_scale, weight_scale_2, alpha)`` to apply via
+            ``_apply_nvfp4_scales``, or ``(None, None, None)`` for a calibrated
+            no-op finalize when no new scalar scales were loaded.
+
+        Raises:
+            ValueError: If required scales are missing, unpaired, or mismatched
+                across shards.
         """
         input_scale_list = getattr(module, "tmp_nvfp4_input_scales_list", [])
         weight_scale_2_list = getattr(module, "tmp_nvfp4_weight_scale_2_list",
                                       [])
+        requires_static = self._requires_static_input_scale(module)
+        has_ws2 = getattr(module, "_nvfp4_weight_scale_2_calibrated", False)
+        has_static = getattr(module, "_nvfp4_input_scale_calibrated", False)
 
-        input_scale = None
-        if input_scale_list:
-            for s in input_scale_list[1:]:
-                assert torch.allclose(input_scale_list[0], s), \
-                    f"input_scale mismatch across shards: {input_scale_list}"
-            input_scale = input_scale_list[0]
+        if not input_scale_list and not weight_scale_2_list:
+            if not has_ws2:
+                raise ValueError(
+                    "Missing NVFP4 'weight_scale_2' before finalizing layer.")
+            if requires_static and not has_static:
+                raise self._missing_input_scale_error()
+            return None, None, None
 
-        weight_scale_2 = None
-        if weight_scale_2_list:
-            for s in weight_scale_2_list[1:]:
-                assert torch.allclose(weight_scale_2_list[0], s), \
-                    f"weight_scale_2 mismatch across shards: {weight_scale_2_list}"
-            weight_scale_2 = weight_scale_2_list[0]
+        if input_scale_list and not weight_scale_2_list:
+            raise ValueError(
+                "Received NVFP4 'input_scale' without 'weight_scale_2'; "
+                "provide both scales together.")
+
+        if weight_scale_2_list and not input_scale_list and requires_static:
+            raise self._missing_input_scale_error()
+
+        input_scale = (self._check_scale_consistency(
+            input_scale_list, "input_scale") if input_scale_list else None)
+        weight_scale_2 = self._check_scale_consistency(weight_scale_2_list,
+                                                       "weight_scale_2")
 
         # Compute scaling factor and alpha required by GEMM kernels
         # For dynamic activation quantization, input_scale may be None (computed at runtime)
@@ -2409,27 +2561,15 @@ class NVFP4LinearMethod(LinearMethodBase):
             # Dynamic mode: input_scale and alpha computed at runtime
             alpha = None
 
-        return input_scale, weight_scale_2.float(
-        ) if weight_scale_2 is not None else None, alpha
+        return input_scale, weight_scale_2.float(), alpha
 
-    def _cleanup_nvfp4_tmp_attrs(self,
-                                 module: Linear,
-                                 extra_attrs: Optional[List[str]] = None):
-        """Clean up temporary attributes after process_weights_after_loading."""
-        attrs = [
-            "tmp_nvfp4_weight_scales",
-            "tmp_nvfp4_input_scales_list",
-            "tmp_nvfp4_weight_scale_2_list",
-        ]
-        if extra_attrs:
-            attrs.extend(extra_attrs)
-        for attr in attrs:
-            if hasattr(module, attr):
-                delattr(module, attr)
-
-    def process_weights_after_loading_vanilla(self, module: Linear):
-        input_scale, weight_scale_2, alpha = self._finalize_nvfp4_scales(module)
-
+    def _apply_nvfp4_scales(
+        self,
+        module: Linear,
+        input_scale: torch.Tensor | None,
+        weight_scale_2: torch.Tensor | None,
+        alpha: torch.Tensor | None,
+    ) -> None:
         # For dynamic activation quantization, input_scale and alpha are computed at runtime.
         # The destination checks cover weight-only subclasses (W4A16 / Marlin), which leave
         # input_scale / inv_input_scale / alpha as None in create_weights: a checkpoint may
@@ -2437,20 +2577,63 @@ class NVFP4LinearMethod(LinearMethodBase):
         # activation path, so drop them instead of copying into a missing Parameter.
         if input_scale is not None and module.input_scale is not None:
             copy_weight(module.input_scale, input_scale)
-            E2M1_MAX = 6.0
-            module.inv_input_scale.data = module.input_scale / E2M1_MAX
+            if getattr(module, "inv_input_scale", None) is not None:
+                E2M1_MAX = 6.0
+                copy_weight(module.inv_input_scale,
+                            module.input_scale / E2M1_MAX)
         if alpha is not None and module.alpha is not None:
             copy_weight(module.alpha, alpha)
             module.scalar_alpha = alpha.item()
+        if (input_scale is not None and alpha is not None
+                and module.input_scale is not None
+                and module.alpha is not None):
+            module._nvfp4_input_scale_calibrated = True
         if weight_scale_2 is not None:
             copy_weight(module.weight_scale_2, weight_scale_2)
+            module._nvfp4_weight_scale_2_calibrated = True
 
+    @staticmethod
+    def _cleanup_nvfp4_tmp_attrs(module: Linear) -> None:
+        """Discard staged tensors after finalization or before a new load."""
+        attrs = (
+            "tmp_nvfp4_weight_scales",
+            "tmp_nvfp4_input_scales_list",
+            "tmp_nvfp4_weight_scale_2_list",
+            "tmp_k_scales",
+            "tmp_v_scales",
+            "_nvfp4_pending_weight_shards",
+        )
+        for attr in attrs:
+            if hasattr(module, attr):
+                delattr(module, attr)
+
+    def pre_reload_weights(self, module: Linear) -> None:
+        rebuilt = set(module.rebuild_tensor_metadata.keys())
+        super().pre_reload_weights(module)
+        self._cleanup_nvfp4_tmp_attrs(module)
+        if "weight_scale" in rebuilt:
+            module._nvfp4_weight_scale_calibrated = False
+        if "weight_scale_2" in rebuilt:
+            module._nvfp4_weight_scale_2_calibrated = False
+        if rebuilt & {"input_scale", "inv_input_scale", "alpha"}:
+            module._nvfp4_input_scale_calibrated = False
+
+    def process_weights_after_loading_vanilla(self, module: Linear) -> None:
+        if not getattr(module, "_nvfp4_weight_scale_calibrated",
+                       not hasattr(module, "weight_scale")):
+            raise ValueError(
+                "Missing NVFP4 'weight_scale' before finalizing layer.")
+        input_scale, weight_scale_2, alpha = self._finalize_nvfp4_scales(module)
+        self._apply_nvfp4_scales(module, input_scale, weight_scale_2, alpha)
         self._cleanup_nvfp4_tmp_attrs(module)
 
     def load_weights_vanilla(self,
                              module: Linear,
                              weights: List[Dict],
                              allow_partial_loading: bool = False) -> None:
+        validated_scales = None
+        if not allow_partial_loading:
+            validated_scales = self._validate_full_load_weights(module, weights)
 
         elm_packing = 2 if module.tp_mode == TensorParallelMode.ROW else 1
         load_weights_vanilla_helper(module,
@@ -2458,8 +2641,10 @@ class NVFP4LinearMethod(LinearMethodBase):
                                     allow_partial_loading=allow_partial_loading,
                                     elm_packing=elm_packing)
 
-        # Load scales (vanilla = no shard_keys)
-        self.load_weight_scales(module, weights, shard_keys=None)
+        self.load_weight_scales(module,
+                                weights,
+                                validated_scales=validated_scales,
+                                allow_partial_loading=allow_partial_loading)
 
         # Load pre_quant_scale if it exists (for NVFP4_AWQ)
         if "pre_quant_scale" in weights[0]:
@@ -2485,14 +2670,23 @@ class NVFP4LinearMethod(LinearMethodBase):
             module: Linear,
             weights: List[Dict],
             allow_partial_loading: bool = False) -> None:
+        weight_mode = module.weights_loading_config.weight_mode
+        k_scale, v_scale = self.load_kv_scales(weights)
+        validated_scales = None
+        if not allow_partial_loading:
+            validated_scales = self._validate_full_load_weights(
+                module, weights, shard_keys=weight_mode.shard_keys)
+            if (hasattr(module, "kv_scales")
+                    and os.environ.get("TRTLLM_LOAD_KV_SCALES", "1") == "1"
+                    and bool(k_scale) != bool(v_scale)):
+                raise ValueError("k_scale and v_scale must be loaded together.")
+
         elm_packing = 2 if module.tp_mode == TensorParallelMode.ROW else 1
         q_weight, k_weight, v_weight = load_weights_fused_qkv_helper(
             module,
             weights,
             allow_partial_loading=allow_partial_loading,
             elm_packing=elm_packing)
-
-        weight_mode = module.weights_loading_config.weight_mode
 
         for shard_key, weight in zip(('q', 'k', 'v'),
                                      (q_weight, k_weight, v_weight)):
@@ -2504,55 +2698,55 @@ class NVFP4LinearMethod(LinearMethodBase):
 
         self.load_weight_scales(module,
                                 weights[:3],
-                                shard_keys=weight_mode.shard_keys)
+                                shard_keys=weight_mode.shard_keys,
+                                validated_scales=validated_scales,
+                                allow_partial_loading=allow_partial_loading)
 
-        k_scale, v_scale = self.load_kv_scales(weights)
         if k_scale:
             if not hasattr(module, "tmp_k_scales"):
                 module.tmp_k_scales = []
-            module.tmp_k_scales.extend(k_scale)
+            module.tmp_k_scales.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in k_scale)
         if v_scale:
             if not hasattr(module, "tmp_v_scales"):
                 module.tmp_v_scales = []
-            module.tmp_v_scales.extend(v_scale)
+            module.tmp_v_scales.extend(
+                scale.clone() if allow_partial_loading else scale
+                for scale in v_scale)
 
     def process_weights_after_loading_fused_qkv_linear(self, module: Linear):
-        if not hasattr(module, "tmp_nvfp4_weight_scales"):
-            return
-
-        # Cat + interleave per-shard weight_scales
-        weight_mode = module.weights_loading_config.weight_mode
-        ordered_scales = [
-            module.tmp_nvfp4_weight_scales[key]
-            for key in weight_mode.shard_keys
-        ]
-        weight_scale = torch.cat(ordered_scales, 0)
-        weight_scale = torch.ops.trtllm.block_scale_interleave(weight_scale)
-        copy_weight(module.weight_scale, weight_scale)
-
-        # Finalize input_scale, weight_scale_2, alpha. The destination checks skip
-        # scales this linear method never allocated (see the weight-only note in
-        # process_weights_after_loading_vanilla).
+        ordered_scales = self._validate_fused_weight_scales(module)
         input_scale, weight_scale_2, alpha = self._finalize_nvfp4_scales(module)
-        if input_scale is not None and module.input_scale is not None:
-            copy_weight(module.input_scale, input_scale)
-        if alpha is not None and module.alpha is not None:
-            copy_weight(module.alpha, alpha)
-            module.scalar_alpha = alpha.item()
-        if weight_scale_2 is not None:
-            copy_weight(module.weight_scale_2, weight_scale_2)
+        k_scales = getattr(module, "tmp_k_scales", [])
+        v_scales = getattr(module, "tmp_v_scales", [])
+        if (hasattr(module, "kv_scales")
+                and os.environ.get("TRTLLM_LOAD_KV_SCALES", "1") == "1"
+                and bool(k_scales) != bool(v_scales)):
+            raise ValueError("k_scale and v_scale must be loaded together.")
 
-        _load_kv_cache_scales(module, getattr(module, "tmp_k_scales", []),
-                              getattr(module, "tmp_v_scales", []))
+        if ordered_scales is not None:
+            weight_scale = torch.cat(ordered_scales, 0)
+            weight_scale = torch.ops.trtllm.block_scale_interleave(weight_scale)
+            copy_weight(module.weight_scale, weight_scale)
+            module._nvfp4_weight_scale_calibrated = True
 
-        self._cleanup_nvfp4_tmp_attrs(
-            module, extra_attrs=["tmp_k_scales", "tmp_v_scales"])
+        self._apply_nvfp4_scales(module, input_scale, weight_scale_2, alpha)
+        _load_kv_cache_scales(module, k_scales, v_scales)
+
+        self._cleanup_nvfp4_tmp_attrs(module)
 
     def load_weights_fused_gate_up_linear(
             self,
             module: Linear,
             weights: List[Dict],
             allow_partial_loading: bool = False) -> None:
+        weight_mode = module.weights_loading_config.weight_mode
+        validated_scales = None
+        if not allow_partial_loading:
+            validated_scales = self._validate_full_load_weights(
+                module, weights, shard_keys=weight_mode.shard_keys)
+
         elm_packing = 2 if module.tp_mode == TensorParallelMode.ROW else 1
         gate_weight, up_weight = load_weights_fused_gate_up_helper(
             module,
@@ -2560,23 +2754,31 @@ class NVFP4LinearMethod(LinearMethodBase):
             allow_partial_loading=allow_partial_loading,
             elm_packing=elm_packing)
 
-        weight_mode = module.weights_loading_config.weight_mode
-        device = torch.device("cuda")
-
-        for shard_key, weight in zip(('gate', 'up'), (gate_weight, up_weight)):
-            if weight is not None:
-                shard_offset, shard_size = module.fused_weight_shard_indices_mapping[
-                    shard_key]
-                copy_weight_shard(module.weight, weight, shard_offset,
-                                  shard_size)
-
         self.load_weight_scales(module,
                                 weights[:2],
-                                shard_keys=weight_mode.shard_keys)
+                                shard_keys=weight_mode.shard_keys,
+                                validated_scales=validated_scales,
+                                allow_partial_loading=allow_partial_loading)
+
+        interleave = self._uses_swiglu_layout(module)
+        for key, weight in zip(("gate", "up"), (gate_weight, up_weight)):
+            if weight is None:
+                continue
+            if interleave:
+                # The live tensor contains alternating up and gate blocks.
+                # Own partial shards because the sender can reuse the IPC buffer.
+                if not hasattr(module, "_nvfp4_pending_weight_shards"):
+                    module._nvfp4_pending_weight_shards = {}
+                module._nvfp4_pending_weight_shards[key] = (
+                    weight.clone() if allow_partial_loading else weight)
+            else:
+                offset, size = module.fused_weight_shard_indices_mapping[key]
+                copy_weight_shard(module.weight, weight, offset, size)
 
         # Load pre_quant_scale if it exists (for NVFP4_AWQ)
         # NOTE: pre_quant_scale is the same for gate and up since modelopt checks which layer shared the same input
         if "pre_quant_scale" in weights[0]:
+            device = torch.device("cuda")
             act_scale_span = 1 if module.tp_mode == TensorParallelMode.ROW else 16
             pre_quant_scale = module.load_shard(
                 weights[0]["pre_quant_scale"],
@@ -2592,97 +2794,50 @@ class NVFP4LinearMethod(LinearMethodBase):
 
             copy_weight(module.pre_quant_scale, pre_quant_scale)
 
+    # The CuteDSL SwiGLU kernel expects weights arranged as interleaved
+    # (up, gate) blocks of 64 rows: [up_0 | gate_0 | up_1 | gate_1 | ...].
+    _SWIGLU_GROUP_SIZE = 64
+
+    @classmethod
+    def _uses_swiglu_layout(cls, module: Linear) -> bool:
+        return (module.can_use_cute_dsl_nvfp4_swiglu_blackwell()
+                and module.out_features % (2 * cls._SWIGLU_GROUP_SIZE) == 0)
+
+    @classmethod
+    def _interleave_swiglu(cls, gate: torch.Tensor,
+                           up: torch.Tensor) -> torch.Tensor:
+        """Alternate groups of 64 rows in the order up, gate."""
+        shape = (-1, cls._SWIGLU_GROUP_SIZE, gate.shape[1])
+        return torch.stack((up.reshape(shape), gate.reshape(shape)),
+                           dim=1).flatten(0, 2)
+
     def process_weights_after_loading_fused_gate_up_linear(
-            self, module: Linear):
-        if not hasattr(module, "tmp_nvfp4_weight_scales"):
-            return
-
-        # Cat + interleave per-shard weight_scales
-        weight_mode = module.weights_loading_config.weight_mode
-        ordered_scales = [
-            module.tmp_nvfp4_weight_scales[key]
-            for key in weight_mode.shard_keys
-        ]
-        weight_scale = torch.cat(ordered_scales, 0)
-        weight_scale = torch.ops.trtllm.block_scale_interleave(weight_scale)
-        copy_weight(module.weight_scale, weight_scale)
-
-        # Finalize input_scale, weight_scale_2, alpha. The destination checks skip
-        # scales this linear method never allocated (see the weight-only note in
-        # process_weights_after_loading_vanilla).
+            self, module: Linear) -> None:
+        ordered_scales = self._validate_fused_weight_scales(module)
         input_scale, weight_scale_2, alpha = self._finalize_nvfp4_scales(module)
-        if input_scale is not None and module.input_scale is not None:
-            copy_weight(module.input_scale, input_scale)
-        if alpha is not None and module.alpha is not None:
-            copy_weight(module.alpha, alpha)
-            module.scalar_alpha = alpha.item()
-        if weight_scale_2 is not None:
-            copy_weight(module.weight_scale_2, weight_scale_2)
+        pending = getattr(module, "_nvfp4_pending_weight_shards", {})
+        if pending:
+            missing = [key for key in ("gate", "up") if key not in pending]
+            if missing:
+                raise ValueError(
+                    "Incomplete gate/up weights for Blackwell NVFP4 SwiGLU "
+                    f"interleaving; missing {missing}.")
 
-        self._cleanup_nvfp4_tmp_attrs(module,
-                                      extra_attrs=["tmp_nvfp4_pre_quant_scale"])
+        if ordered_scales is not None:
+            # Reorder the logical rows before the kernel pads and swizzles them.
+            if self._uses_swiglu_layout(module):
+                weight_scale = self._interleave_swiglu(*ordered_scales)
+            else:
+                weight_scale = torch.cat(ordered_scales, 0)
+            weight_scale = torch.ops.trtllm.block_scale_interleave(weight_scale)
+            copy_weight(module.weight_scale, weight_scale)
+            module._nvfp4_weight_scale_calibrated = True
 
-        # Interleave gate/up weights for CuteDSL SwiGLU fusion.
-        #
-        # The CuteDSL SwiGLU kernel expects weights arranged as interleaved
-        # (up, gate) blocks of 64 rows: [up_0 | gate_0 | up_1 | gate_1 | ...].
-        #
-        # GatedMLP stores gate_up weights as [gate | up] (first half = gate,
-        # second half = up). This method swaps the halves to [up | gate] then
-        # interleaves in 64-row groups to match the kernel layout.
-        #
-        # Weight scales are similarly unswizzled, interleaved, and re-swizzled.
-        if not module.can_use_cute_dsl_nvfp4_swiglu_blackwell():
-            return
-
-        group_size = 64
-        n = module.out_features  # 2 * intermediate_size
-        if n % (group_size * 2) != 0:
-            return
-
-        # --- Interleave FP4 weight tensor ---
-        # weight shape: [n, k_packed] where n = 2 * intermediate_size
-        weight = module.weight.data
-        half_n = n // 2
-        # Swap gate/up halves: [gate | up] → [up | gate]
-        weight_swapped = torch.cat([weight[half_n:], weight[:half_n]], dim=0)
-        # Interleave in 64-row groups: [up | gate] → [up_0 | gate_0 | up_1 | gate_1 | ...]
-        k_dim = weight_swapped.shape[1]
-        weight_interleaved = weight_swapped.view(
-            2, n // (group_size * 2), group_size,
-            k_dim).transpose(0, 1).contiguous().view(n, k_dim)
-        module.weight = Parameter(weight_interleaved, requires_grad=False)
-
-        # --- Interleave weight scale factors ---
-        # weight_scale is a 1D swizzled tensor
-        scale_rows = fp4_utils.pad_up(n, 128)
-        k = module.in_features
-        scale_cols_real = k  # real K dimension (before FP4 packing)
-        sf_vec_size = module.scaling_vector_size
-
-        # Unswizzle to 2D [padded_n, padded_k_sf]
-        ws_unswizzled = unswizzle_sf(module.weight_scale.data, scale_rows,
-                                     scale_cols_real, sf_vec_size)
-        # ws_unswizzled shape: [pad_up(n, 128), pad_up(k // sf_vec_size, 4)]
-        sf_k = ws_unswizzled.shape[1]
-
-        # Swap gate/up halves of the first n rows (padded rows stay zero)
-        ws_swapped = ws_unswizzled.clone()
-        ws_swapped[:half_n] = ws_unswizzled[half_n:n]
-        ws_swapped[half_n:n] = ws_unswizzled[:half_n]
-
-        # Interleave in 64-row groups (only the first n rows)
-        ws_top = ws_swapped[:n]  # [n, sf_k]
-        ws_top_interleaved = ws_top.view(2, n // (group_size * 2), group_size,
-                                         sf_k).transpose(0,
-                                                         1).contiguous().view(
-                                                             n, sf_k)
-        ws_swapped[:n] = ws_top_interleaved
-
-        # Re-swizzle to 1D
-        module.weight_scale = Parameter(
-            torch.ops.trtllm.block_scale_interleave(ws_swapped),
-            requires_grad=False)
+        if pending:
+            weight = self._interleave_swiglu(pending["gate"], pending["up"])
+            copy_weight(module.weight, weight)
+        self._apply_nvfp4_scales(module, input_scale, weight_scale_2, alpha)
+        self._cleanup_nvfp4_tmp_attrs(module)
 
     def transform_weights(self, module: Linear) -> None:
         """Pad weight and weight_scale tensors to meet torch trtllm NVFP4 GEMM alignment requirements."""
@@ -3932,15 +4087,6 @@ def flashinfer_mxfp8_decode_graph_capture_active() -> bool:
     return _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
 
 
-FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS = frozenset({"trtllm_batch_decode_mla"})
-"""FlashInfer ops ``flashinfer_mxfp8_autotune`` keeps out of profiling.
-
-``trtllm_batch_decode_mla``: FlashInfer profiles MLA decode with page tables of random
-pages below ``kv_cache.shape[0]``, the attention extent, which with KV pool rebalancing
-is a bound the pool may grow into, not the mapped pool. The trtllm-gen backend TRT-LLM
-calls it with has one tactic, so skipping it loses no tuning."""
-
-
 @contextmanager
 def flashinfer_mxfp8_autotune() -> Iterator[None]:
     """Tune FlashInfer MXFP8 tactics while enabling auto-dispatched calls."""
@@ -3948,8 +4094,7 @@ def flashinfer_mxfp8_autotune() -> Iterator[None]:
 
     token = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.set(True)
     try:
-        with autotune(skip_ops=set(
-                FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS)), no_eager_forks():
+        with autotune(), no_eager_forks():
             yield
     finally:
         _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.reset(token)
@@ -4667,6 +4812,12 @@ def get_quant_method(quant_config: Optional[QuantConfig] = None):
     raise ValueError(f'unsupported quant mode: {quant_config.quant_mode}')
 
 
+# The token extent of the default tile, which every fused FP8 rowwise
+# GEMM+allreduce call uses. Calls with fewer rows run the unfused path. The
+# value follows the tile; it is not tuned.
+_FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS = 128
+
+
 class Linear(nn.Module):
 
     # Rows from which an E4M3 input runs the resident-weight FP8 GEMM (0: never); the model sets it on projections
@@ -5060,21 +5211,6 @@ class Linear(nn.Module):
         if self._weights_created:
             return
 
-        # Mixed-precision loading may replace quant_config after __init__.
-        # Keep fusion for either the existing activation-quantized MPI path or
-        # the unquantized TorchDist path. Weight-only methods support neither.
-        has_nvfp4_activation_quantization = quant_config_has_nvfp4_activation_quantization(
-            self.quant_config)
-        is_unquantized = self.quant_config is None or self.quant_config.quant_algo is None
-        is_fp8_block_scaled = (self.quant_config is not None
-                               and self.quant_config.quant_algo
-                               == QuantAlgo.FP8_BLOCK_SCALES)
-        has_torch_dist_rendezvous = self._gemm_allreduce_process_group is not None
-        if not has_nvfp4_activation_quantization and not (
-            (is_unquantized or is_fp8_block_scaled)
-                and has_torch_dist_rendezvous):
-            self.use_fused_gemm_allreduce = False
-
         self.rebuild_tensor_metadata = {}
 
         self.quant_method = self.get_quant_method(self.quant_config)
@@ -5232,6 +5368,23 @@ class Linear(nn.Module):
             self, input, bias, self.tp_rank, self.mapping.tp_group)
         return output
 
+    def _fused_gemm_allreduce_applies(self, rows: int) -> bool:
+        """Whether an eligible call with ``rows`` rows runs the fused path.
+
+        Every rank must take the same path, so the rule may read only values
+        that all ranks share, such as the rows, the output width and the TP
+        size, and never the local input width, which can differ across ranks.
+        A call that falls back runs the unfused path and keeps the prepared
+        binding.
+        """
+        # Ranks agree on the workspace size during setup.
+        workspace_size = self._fused_gemm_allreduce_workspace_size
+        if workspace_size > 0 and (rows * self.weight.shape[0] *
+                                   self.dtype.itemsize > workspace_size):
+            return False
+        return not (isinstance(self.quant_method, FP8RowwiseLinearMethod)
+                    and rows < _FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS)
+
     def _maybe_fuse_bias_into_allreduce(
         self,
         bias: Optional[torch.Tensor],
@@ -5300,20 +5453,15 @@ class Linear(nn.Module):
                                         and lora_params is None)
             if use_fused_gemm_allreduce and all_reduce_params is not None:
                 use_fused_gemm_allreduce = all_reduce_params.enable_allreduce and all_reduce_params.fusion_op == AllReduceFusionOp.NONE
-            if (use_fused_gemm_allreduce
-                    and self._fused_gemm_allreduce_workspace_size > 0):
+            if use_fused_gemm_allreduce:
                 if isinstance(input, Fp4QuantizedTensor):
                     input_tensor = input.fp4_tensor
                 elif isinstance(input, tuple):
                     input_tensor = input[0]
                 else:
                     input_tensor = input
-                output_bytes = (math.prod(input_tensor.shape[:-1]) *
-                                self.weight.shape[0] * self.dtype.itemsize)
-                # Capacity is agreed during setup. An oversized input falls
-                # back for this call without discarding the prepared binding.
-                use_fused_gemm_allreduce = (
-                    output_bytes <= self._fused_gemm_allreduce_workspace_size)
+                use_fused_gemm_allreduce = self._fused_gemm_allreduce_applies(
+                    math.prod(input_tensor.shape[:-1]))
 
             bias = None if (self.tp_rank > 0) else self.bias
             fused_norm = None
@@ -5464,13 +5612,21 @@ class Linear(nn.Module):
             fp8_block_scaled = (self.quant_config is not None
                                 and self.quant_config.quant_algo
                                 == QuantAlgo.FP8_BLOCK_SCALES)
-            runner_attribute = (
-                '_torch_dist_fp8_blockscale_gemm_allreduce_runner'
-                if fp8_block_scaled else '_torch_dist_gemm_allreduce_runner')
+            fp8_rowwise = (self.quant_config is not None and
+                           self.quant_config.layer_quant_mode.has_fp8_rowwise())
+            if fp8_block_scaled:
+                runner_attribute = (
+                    '_torch_dist_fp8_blockscale_gemm_allreduce_runner')
+                runner_type = Fp8BlockScaleGemmAllreduceRunner
+            elif fp8_rowwise:
+                runner_attribute = (
+                    '_torch_dist_fp8_rowwise_gemm_allreduce_runner')
+                runner_type = Fp8RowwiseGemmAllreduceRunner
+            else:
+                runner_attribute = '_torch_dist_gemm_allreduce_runner'
+                runner_type = GemmAllreduceRunner
             runner = getattr(self, runner_attribute, None)
             if runner is None:
-                runner_type = (Fp8BlockScaleGemmAllreduceRunner
-                               if fp8_block_scaled else GemmAllreduceRunner)
                 runner = runner_type(self.dtype,
                                      self._gemm_allreduce_process_group, device)
                 setattr(self, runner_attribute, runner)
@@ -5504,6 +5660,7 @@ class Linear(nn.Module):
     def _refresh_fused_gemm_allreduce(self) -> None:
         """Recompute the fused GEMM/all-reduce gate from final quantization."""
         self._gemm_allreduce_process_group = None
+        self._gemm_allreduce_group_name = None
         self._fused_gemm_allreduce_workspace_size = 0
         self.use_fused_gemm_allreduce = False
         if not all([
@@ -5530,13 +5687,15 @@ class Linear(nn.Module):
                            False):
                 return
             unquantized = self.quant_config is None or self.quant_config.quant_algo is None
-            if unquantized and self.tp_size > 8:
+            fp8_rowwise = (self.quant_config is not None and
+                           self.quant_config.layer_quant_mode.has_fp8_rowwise())
+            if (unquantized or fp8_rowwise) and self.tp_size > 8:
                 return
             fp8_block_scaled = (self.quant_config is not None
                                 and self.quant_config.quant_algo
                                 == QuantAlgo.FP8_BLOCK_SCALES)
             if get_sm_version() != 90 or not (
-                    unquantized or
+                    unquantized or fp8_rowwise or
                 (fp8_block_scaled and self.dtype == torch.bfloat16)):
                 return
             # Every rank must select the same collective. Custom shard layouts
@@ -5555,10 +5714,16 @@ class Linear(nn.Module):
                 widths = [
                     self._gemm_allreduce_global_in_features // self.tp_size
                 ]
-            if any(width == 0 or width % 128 for width in widths):
+            # The rowwise kernel needs only 16-byte aligned FP8 rows.
+            width_alignment = 16 if fp8_rowwise else 128
+            if any(width == 0 or width % width_alignment for width in widths):
                 return
-            runner_name = ('Fp8BlockScaleGemmAllreduceRunner'
-                           if fp8_block_scaled else 'GemmAllreduceRunner')
+            if fp8_block_scaled:
+                runner_name = 'Fp8BlockScaleGemmAllreduceRunner'
+            elif fp8_rowwise:
+                runner_name = 'Fp8RowwiseGemmAllreduceRunner'
+            else:
+                runner_name = 'GemmAllreduceRunner'
             try:
                 getattr(torch.classes.trtllm, runner_name)
             except RuntimeError:
@@ -5569,6 +5734,11 @@ class Linear(nn.Module):
             except (AttributeError, NotImplementedError):
                 return
             eligible = self._gemm_allreduce_process_group is not None
+            if eligible and fp8_rowwise:
+                # The rowwise op names its group, so a compiled forward reads
+                # only this string.
+                self._gemm_allreduce_group_name = (
+                    self._gemm_allreduce_process_group.group_name)
             # TorchDist agrees on NVLS support during collective preparation.
         self.use_fused_gemm_allreduce = eligible
 
@@ -5909,6 +6079,7 @@ class NVFP4ARCLinearMethod(NVFP4LinearMethod):
 
     supports_nccl_symmetric_memory_window_output: ClassVar[bool] = True
     requires_unquantized_activation: ClassVar[bool] = True
+    supports_dynamic_activation_quantization: ClassVar[bool] = False
 
     def create_weights(self, module: Linear, in_features: int,
                        out_features: int, bias: bool, dtype: torch.dtype):

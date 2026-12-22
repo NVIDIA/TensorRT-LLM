@@ -3634,6 +3634,7 @@ class TestTopPDecay:
             enable_async_worker=False,
             enable_speculative_beam_history_d2h=False,
             max_num_sequences=8,
+            share_beam_search_state=False,
         )
         sampler = TorchSampler(args)
         with pytest.raises(ValueError, match="speculative"):
@@ -3688,6 +3689,7 @@ class TestTopPDecay:
             enable_async_worker=False,
             enable_speculative_beam_history_d2h=False,
             max_num_sequences=8,
+            share_beam_search_state=False,
         )
         non_drafter = TorchSampler(args)
         non_drafter.validate_request(
