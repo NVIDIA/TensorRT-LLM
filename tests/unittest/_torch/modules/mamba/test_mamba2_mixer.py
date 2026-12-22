@@ -286,6 +286,8 @@ def test_mamba2_decode_copies_misaligned_views(
 @torch.inference_mode()
 def test_mamba2_variable_width_forward_core(verify_width: int, monkeypatch: pytest.MonkeyPatch):
     """Commit two verified inputs and resume single-token decode with spec metadata present."""
+    from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2VerifyMode
+
     monkeypatch.setenv("TRTLLM_MAMBA2_MTP_USE_CUSTOM_OP", "1")
     mixer = _make_decode_mixer(exact_dynamics=True)
     batch, steps = 2, 4
@@ -295,6 +297,7 @@ def test_mamba2_variable_width_forward_core(verify_width: int, monkeypatch: pyte
     cache = SimpleNamespace(
         conv=torch.zeros(6, _CONV_DIM, _D_CONV - 1, **options),
         temporal=torch.zeros(6, _HEADS, _HEAD_DIM, _D_STATE, **options),
+        mamba2_verify_mode=Mamba2VerifyMode.INTERMEDIATE,
         intermediate_conv_window=torch.zeros(3, steps, _CONV_DIM, _D_CONV - 1, **options),
         intermediate_ssm=torch.zeros(3, steps, _HEADS, _HEAD_DIM, _D_STATE, **options),
     )

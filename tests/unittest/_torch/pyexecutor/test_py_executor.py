@@ -662,11 +662,12 @@ def test_context_worker_rejects_requests_that_would_decode(
 ) -> None:
     executor = types.SimpleNamespace(
         model_engine=types.SimpleNamespace(_dspark_context_worker=dspark_context),
-        kv_cache_manager=types.SimpleNamespace(is_context_only_cache=not dspark_context),
+        kv_cache_manager=types.SimpleNamespace(
+            is_context_only_cache=not dspark_context, validate_completion_capacity=Mock()
+        ),
         disable_overlap_scheduler=not overlap,
         _configure_csa2_remote_tail=Mock(),
         _is_kv_manager_v2=True,
-        kv_cache_manager=types.SimpleNamespace(validate_completion_capacity=Mock()),
         kv_cache_transceiver=None,
         max_beam_width=1,
         _validate_token_id_range=Mock(),
@@ -701,7 +702,9 @@ def test_arrival_leaves_guaranteed_no_evict_to_the_budget_check(reserves_complet
         _configure_csa2_remote_tail=Mock(),
         _is_kv_manager_v2=True,
         kv_cache_manager=types.SimpleNamespace(
-            reserves_completion=reserves_completion, validate_completion_capacity=Mock()
+            is_context_only_cache=False,
+            reserves_completion=reserves_completion,
+            validate_completion_capacity=Mock(),
         ),
         kv_cache_transceiver=None,
         max_beam_width=1,
