@@ -217,7 +217,7 @@ l0_gr100:
   # CuTe DSL GEMM/BMM kernels and their nvMatmulHeuristics-guided tactics.
   - unittest/_torch/kernels/parallel/test_cute_dsl_bf16_dense.py
   - unittest/_torch/kernels/parallel/test_fp4_linear.py::test_nvfp4_gemm_cutedsl
-  - unittest/_torch/kernels/parallel/test_fp8_linear.py::test_rubin_fp8_direct_store_partial_cluster
+  - unittest/_torch/kernels/parallel/test_fp8_linear.py -k test_rubin_fp8_direct_store
   - unittest/_torch/kernels/parallel/test_fp8_block_scale_gemm.py::test_cute_dsl_fp8_block_scale_gemm_rubin
   - unittest/_torch/kernels/parallel/test_fp8_block_scale_gemm.py::test_cute_dsl_fp8_block_scale_bmm_rubin
   - unittest/_torch/kernels/parallel/test_fp8_block_scale_gemm.py::test_cute_dsl_fp8_block_scale_bmm_rubin_tile_shapes

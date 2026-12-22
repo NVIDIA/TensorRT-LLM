@@ -18353,6 +18353,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     stream = cuda.CUstream(
                         torch.cuda.current_stream().cuda_stream)
 
+                # The same tactic can serve both complete and padded clusters.
+                full_clusters = (not use_tma_store
+                                 and self.kernel_class.has_full_clusters(
+                                     m, n, mma_tiler, cluster_shape_mn,
+                                     use_2cta_instrs))
+
                 cache_key = (
                     use_2cta_instrs,
                     mma_tiler,
@@ -18362,6 +18368,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     raster_along,
                     self.use_tvm_ffi,
                     self.output_dtype,
+                    full_clusters,
                 )
                 if cache_key not in self.__class__.kernel_cache:
                     if self.use_tvm_ffi:
@@ -18402,6 +18409,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         use_tma_store,  # use_tma_store
                         1,  # swizzle_size
                         raster_along,  # raster_along
+                        assume_full_clusters=full_clusters,
                     )
                     # Compute max active clusters on current device
                     hardware_info = cutlass.utils.HardwareInfo()

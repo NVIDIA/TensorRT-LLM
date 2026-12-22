@@ -232,6 +232,67 @@ def test_rubin_fp8_direct_store_partial_cluster(m: int, n: int, cluster_n: int):
     get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
     reason="The test requires SM107 and SM107 CuTe DSL support.",
 )
+@pytest.mark.parametrize("two_cta,tile_m", [(False, 128), (True, 512)])
+def test_rubin_fp8_direct_store_cache(two_cta: bool, tile_m: int,
+                                      monkeypatch: pytest.MonkeyPatch):
+    """Reuse each store specialization across shapes, including B-reuse tiles."""
+    import cutlass.cute as cute
+    from cutlass.cute.typing import BFloat16, Float8E4M3FN
+
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import \
+        CuteDSLFp8RubinPerTensorGemmRunner
+
+    kernels = []
+    launches = []
+    compile_kernel = cute.compile
+
+    def record_compile(wrapper, *args, **kwargs):
+        kernel = getattr(wrapper, "__self__", None)
+        if not isinstance(kernel,
+                          CuteDSLFp8RubinPerTensorGemmRunner.kernel_class):
+            return compile_kernel(wrapper, *args, **kwargs)
+        kernels.append(kernel)
+
+        def record_launch(*args, **kwargs):
+            launches.append(kernel.assume_full_clusters)
+
+        return record_launch
+
+    # Test dispatch without launching an unchecked store if the cache key regresses.
+    monkeypatch.setattr(cute, "compile", record_compile)
+    monkeypatch.setattr(CuteDSLFp8RubinPerTensorGemmRunner, "kernel_cache", {})
+    runner = CuteDSLFp8RubinPerTensorGemmRunner()
+    inst_m = 256 if two_cta else 128
+    tactic = (two_cta, (tile_m, 128, 128), (inst_m, 128, 64), (2, 2), False,
+              "m")
+    k = 512
+    full_m = 512 if two_cta else 256
+    a = torch.empty((2 * full_m, k), device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.empty((256, k), device="cuda", dtype=torch.float8_e4m3fn)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    cases = [(full_m, 256, True), (full_m // 2, 256, False),
+             (full_m, 128, False), (2 * full_m, 256, True)]
+    for order in (cases, cases[1:] + cases[:1]):
+        runner.kernel_cache.clear()
+        kernels.clear()
+        launches.clear()
+        for m, n, _ in order:
+            runner.forward([a[:m], b[:n], scale, scale], tactic)
+
+        assert len(kernels) == 2
+        assert launches == [is_full for _, _, is_full in order]
+        for kernel in kernels:
+            for m, n, is_full in cases:
+                supported = kernel.can_implement((m, n, k, 1), Float8E4M3FN,
+                                                 Float8E4M3FN, BFloat16, "k",
+                                                 "k", "n")
+                assert supported == (is_full or not kernel.assume_full_clusters)
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="The test requires SM107 and SM107 CuTe DSL support.",
+)
 @pytest.mark.parametrize(
     "m,dtype,use_tvm_ffi",
     [
