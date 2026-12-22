@@ -4651,7 +4651,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             m: int,
             n: int,
             k: int,
-            l: int,
+            num_groups: int,
             cluster_shape_mn: tuple[int, int],
         ) -> tuple[int, int]:
             """Return the untuned default MMA (M, N) tile shape."""
@@ -4668,7 +4668,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                               m=m,
                               n=n,
                               k=k,
-                              l=l,
+                              l=num_groups,
                               a_major="k",
                               b_major="k",
                               c_major="n",
