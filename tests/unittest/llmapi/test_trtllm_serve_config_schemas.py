@@ -2708,8 +2708,66 @@ def test_input_schemas_come_from_runtime_validators(schemas: dict[str, dict]) ->
         "OTHER": "True",
     }
     assert isinstance(TorchLlmArgs.init_multimodal_config(None), MultimodalConfig)
-    assert TorchLlmArgs.infer_cuda_graph_config_mode({}) == {"mode": "decode"}
-    assert TorchLlmArgs.infer_cuda_graph_config_mode({"num_tokens": [8]})["mode"] == "encode"
+
+
+@pytest.mark.parametrize(
+    ("graph", "mode"),
+    [
+        ({}, "decode"),
+        ({"num_tokens": [8]}, "encode"),
+        ({"batch_sizes": [1, 2]}, "decode"),
+        ({"batch_sizes": [1, 2], "multi_item_seq_lens": None}, "decode"),
+        ({"sampling_variants": ["greedy"], "multi_item_seq_lens": None}, "decode"),
+        ({"mode": "encode", "multi_item_seq_lens": None}, "encode"),
+        (
+            {
+                "extra_model_inputs": [
+                    {"name": "bias", "shape": ["batch_size"], "dtype": "float32"}
+                ],
+                "multi_item_seq_lens": None,
+            },
+            "encode",
+        ),
+    ],
+)
+def test_inferred_cuda_graph_mode(
+    schemas: dict[str, dict], tmp_path: Path, graph: dict, mode: str
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    values = {"cuda_graph_config": copy.deepcopy(graph)}
+    if "sampling_variants" in graph:
+        values["speculative_config"] = {"decoding_type": "AUTO", "max_draft_len": 3}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        Draft202012Validator(schemas[filename]).validate(values)
+    config = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values).cuda_graph_config
+    assert config.mode == mode
+    assert values["cuda_graph_config"] == graph
+    if "batch_sizes" in graph:
+        assert config.batch_sizes == graph["batch_sizes"]
+    if "sampling_variants" in graph:
+        assert config.sampling_variants == graph["sampling_variants"]
+
+
+@pytest.mark.parametrize(
+    ("encode_only", "graph"),
+    [
+        (False, {"mode": "decode", "multi_item_seq_lens": None}),
+        (True, {"sampling_variants": None, "multi_item_seq_lens": None}),
+    ],
+)
+def test_null_layouts_preserve_strict_graph_modes(
+    schemas: dict[str, dict], tmp_path: Path, encode_only: bool, graph: dict
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    values = {"encode_only": encode_only, "cuda_graph_config": graph}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        assert not Draft202012Validator(schemas[filename]).is_valid(values), filename
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        TorchLlmArgs(model=tmp_path, gpus_per_node=1, **values)
 
 
 @pytest.mark.parametrize(

@@ -9505,6 +9505,18 @@ class TorchLlmArgs(BaseLlmArgs):
         "Lower values trigger more frequent garbage collection.",
         status="beta")
 
+    # Graph mode inference needs the validated encode_only value.
+    encode_only: bool = Field(
+        default=False,
+        description=
+        "Set to True to use the batch-forward encode() path, which runs a "
+        "single forward pass and returns the model output directly, bypassing "
+        "the scheduler and autoregressive loop. Works for encoder-only "
+        "models (BERT, RoBERTa, reward models) and decoder models used in "
+        "single-prefill mode (e.g., extracting embeddings). When False "
+        "(default), uses the standard generate() path.",
+        status="prototype")
+
     cuda_graph_config: Optional[CudaGraphConfigType] = Field(
         default_factory=CudaGraphConfig,
         description="CUDA graph config. If true, use CUDA graphs for decoding. \
@@ -9538,13 +9550,23 @@ class TorchLlmArgs(BaseLlmArgs):
                      mode='before',
                      json_schema_input_type=Optional[CudaGraphConfigInput])
     @classmethod
-    def infer_cuda_graph_config_mode(cls, v):
+    def infer_cuda_graph_config_mode(cls, v, info: ValidationInfo):
         if isinstance(v, dict) and "mode" not in v:
             encoder_keys = {
-                "num_tokens", "max_num_token", "seq_lens", "max_seq_len"
+                "num_tokens", "max_num_token", "seq_lens", "max_seq_len",
+                "extra_model_inputs"
             }
-            is_encoder = "multi_item_seq_lens" in v or any(
-                v.get(key) not in (None, 0) for key in encoder_keys)
+            if "multi_item_seq_lens" in v:
+                # A null layout alone must not switch a decoder to encoder graphs.
+                is_encoder = (v["multi_item_seq_lens"] is not None
+                              or info.data.get("encode_only")
+                              or not encoder_keys.isdisjoint(v))
+                if not is_encoder:
+                    v = v.copy()
+                    del v["multi_item_seq_lens"]
+            else:
+                is_encoder = any(
+                    v.get(key) not in (None, 0) for key in encoder_keys)
             v = dict(v, mode="encode" if is_encoder else "decode")
         return v
 
@@ -10089,17 +10111,6 @@ class TorchLlmArgs(BaseLlmArgs):
         "which saves its GPU memory for the KV cache pool. "
         "TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except "
         "the encoder worker (mm_encoder_only). Defaults to False.",
-        status="prototype")
-
-    encode_only: bool = Field(
-        default=False,
-        description=
-        "Set to True to use the batch-forward encode() path, which runs a "
-        "single forward pass and returns the model output directly, bypassing "
-        "the scheduler and autoregressive loop. Works for encoder-only "
-        "models (BERT, RoBERTa, reward models) and decoder models used in "
-        "single-prefill mode (e.g., extracting embeddings). When False "
-        "(default), uses the standard generate() path.",
         status="prototype")
 
     ray_worker_extension_cls: Optional[str] = Field(

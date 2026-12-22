@@ -240,7 +240,7 @@ def _encoder_parallel_launch_rules() -> list[dict]:
 
 
 def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+    """Top-level rules for DWDP, encoder parallelism, graph mode and deferred release.
 
     ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
     ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
@@ -250,6 +250,17 @@ def _launch_rules() -> list[dict]:
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
+        {
+            "if": _is_set_to("encode_only", {"const": True}),
+            "then": {
+                "properties": {
+                    "cuda_graph_config": {
+                        "if": {"type": "object", "required": ["multi_item_seq_lens"]},
+                        "then": {"$ref": "#/$defs/EncodeCudaGraphConfig"},
+                    }
+                }
+            },
+        },
         {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
@@ -274,6 +285,11 @@ def _cross_field_rules(definitions: dict) -> None:
 
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
+
+    # An inferred decoder ignores null layouts. Explicit decode mode stays strict.
+    decoder = definitions["DecodeCudaGraphConfig"]
+    decoder["properties"]["multi_item_seq_lens"] = {"type": "null"}
+    decoder["not"] = {"required": ["mode", "multi_item_seq_lens"]}
 
     # RemoteCacheConfig.validate_remote_cache().
     definitions["RemoteCacheConfig"]["anyOf"] = [
