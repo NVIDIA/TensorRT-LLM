@@ -6991,9 +6991,10 @@ class TestSkipSoftmaxAttentionConfig:
         return copy.deepcopy(cls.CHECKPOINT_CONFIG)
 
     @staticmethod
-    def _kernel_params(config: SkipSoftmaxAttentionConfig, **kwargs):
+    def _thresholds(config: SkipSoftmaxAttentionConfig,
+                    **kwargs) -> tuple[float, float]:
         sparse_params = config.to_sparse_params(**kwargs)
-        return sparse_params.scheduler.get_runtime_params()
+        return sparse_params.scheduler.resolve_thresholds()
 
     def test_python_api_parses_skip_softmax_config(self):
         args = TorchLlmArgs(
@@ -7071,10 +7072,10 @@ sparse_attention_config:
             self):
         config = SkipSoftmaxAttentionConfig(threshold_scale_factor=1000.0)
 
-        params = self._kernel_params(config)
+        prefill, decode = self._thresholds(config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(1000.0)
+        assert prefill == pytest.approx(1000.0)
+        assert decode == pytest.approx(1000.0)
 
     def test_direct_threshold_scale_factor_can_be_configured_per_phase(self):
         config = SkipSoftmaxAttentionConfig(threshold_scale_factor={
@@ -7082,24 +7083,22 @@ sparse_attention_config:
             "decode": 500.0,
         })
 
-        params = self._kernel_params(config)
+        prefill, decode = self._thresholds(config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(500.0)
+        assert prefill == pytest.approx(1000.0)
+        assert decode == pytest.approx(500.0)
 
     def test_target_sparsity_scalar_uses_checkpoint_formula_for_each_phase(
             self):
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.3)
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.3))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.3))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.3))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.3))
 
     def test_target_sparsity_can_be_configured_per_phase(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity={
@@ -7107,29 +7106,25 @@ sparse_attention_config:
             "decode": 0.3,
         })
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.3))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.3))
 
     def test_checkpoint_target_sparsity_default_is_used_when_user_omits_it(
             self):
         config = SkipSoftmaxAttentionConfig()
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.3))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.3))
 
     def test_checkpoint_formula_can_be_shared_by_prefill_and_decode(self):
         checkpoint_config = {
@@ -7148,11 +7143,11 @@ sparse_attention_config:
         }
         config = SkipSoftmaxAttentionConfig()
 
-        params = self._kernel_params(config,
-                                     checkpoint_config=checkpoint_config)
+        prefill, decode = self._thresholds(config,
+                                           checkpoint_config=checkpoint_config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(1.0)
+        assert prefill == pytest.approx(1.0)
+        assert decode == pytest.approx(1.0)
 
     def test_user_target_sparsity_overrides_checkpoint_default(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity={
@@ -7160,15 +7155,13 @@ sparse_attention_config:
             "decode": 0.4,
         })
 
-        params = self._kernel_params(
+        prefill, decode = self._thresholds(
             config,
             checkpoint_config=self._checkpoint_config(),
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.2))
-        assert params.threshold_scale_factor_decode == pytest.approx(
-            0.05 * math.exp(10.0 * 0.4))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.2))
+        assert decode == pytest.approx(0.05 * math.exp(10.0 * 0.4))
 
     def test_threshold_scale_factor_wins_over_target_sparsity_without_checkpoint(
             self):
@@ -7180,10 +7173,10 @@ sparse_attention_config:
             target_sparsity=0.9,
         )
 
-        params = self._kernel_params(config)
+        prefill, decode = self._thresholds(config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
-        assert params.threshold_scale_factor_decode == pytest.approx(500.0)
+        assert prefill == pytest.approx(1000.0)
+        assert decode == pytest.approx(500.0)
 
     def test_target_sparsity_requires_checkpoint_formula(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.5)
@@ -7211,11 +7204,10 @@ sparse_attention_config:
             }
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.5)
 
-        params = self._kernel_params(config,
-                                     checkpoint_config=checkpoint_config)
+        prefill, _ = self._thresholds(config,
+                                      checkpoint_config=checkpoint_config)
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
 
     def test_checkpoint_ignore_patterns_disable_matching_module_name(self):
         checkpoint_config = self._checkpoint_config()
@@ -7235,12 +7227,12 @@ sparse_attention_config:
             module_name="model.layers.1.self_attn",
             checkpoint_config=checkpoint_config,
         ) is None)
-        params = self._kernel_params(
+        prefill, _ = self._thresholds(
             config,
             module_name="model.layers.2.self_attn",
             checkpoint_config=checkpoint_config,
         )
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
+        assert prefill == pytest.approx(1000.0)
 
     def test_checkpoint_ignore_patterns_match_layer_idx_aliases(self):
         checkpoint_config = self._checkpoint_config()
@@ -7253,12 +7245,12 @@ sparse_attention_config:
             layer_idx=0,
             checkpoint_config=checkpoint_config,
         ) is None)
-        params = self._kernel_params(
+        prefill, _ = self._thresholds(
             config,
             layer_idx=1,
             checkpoint_config=checkpoint_config,
         )
-        assert params.threshold_scale_factor_prefill == pytest.approx(1000.0)
+        assert prefill == pytest.approx(1000.0)
 
     def test_multiple_skip_softmax_checkpoint_groups_are_invalid(self):
         checkpoint_config = self._checkpoint_config()
@@ -7276,14 +7268,13 @@ sparse_attention_config:
     def test_ckpt_sparse_attention_config_can_be_passed_directly(self):
         config = SkipSoftmaxAttentionConfig(target_sparsity=0.5)
 
-        params = self._kernel_params(
+        prefill, _ = self._thresholds(
             config,
             ckpt_sparse_attention_config=self.
             CHECKPOINT_SPARSE_ATTENTION_CONFIG,
         )
 
-        assert params.threshold_scale_factor_prefill == pytest.approx(
-            100.0 * math.exp(5.0 * 0.5))
+        assert prefill == pytest.approx(100.0 * math.exp(5.0 * 0.5))
 
 
 @pytest.mark.cpu_only
