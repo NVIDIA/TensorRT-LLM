@@ -533,7 +533,7 @@ def test_prefetch_plan_respects_fp4_mla_whole_block_reuse_limit() -> None:
     assert manager.offer_context_prefetch([req]) == 1
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
-    (_, tokens, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
+    (_, tokens, _, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
     assert len(tokens) == 64
 
 
@@ -561,7 +561,7 @@ def test_prefetch_plan_respects_csa2_decoder_replay_reuse_limit() -> None:
     assert manager.offer_context_prefetch([req]) == 1
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
-    (_, tokens, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
+    (_, tokens, _, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
     assert len(tokens) == 128
 
     full_decoder_req = SimpleNamespace(
@@ -590,7 +590,7 @@ def test_a_prefetch_brings_the_prefix_to_the_gpu_tier_in_a_forward() -> None:
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
 
-    (scope, tokens, domain), _ = manager.impl._prefetch_reuse_to_gpu.call_args
+    (scope, tokens, domain, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
     assert tokens == list(range(16)) and domain is None
     assert manager._prefetch_blocks == 4
 
@@ -715,9 +715,11 @@ def test_late_refund_cannot_cancel_a_new_reservation_with_the_same_id() -> None:
     manager, helper = _prefetch_manager(limit=4)
     req = _context_request(5, num_tokens=16)
 
-    def reissue_before_refund(*_args, **_kwargs):
+    def reissue_before_refund(_scope, _tokens, _domain, is_cancelled):
         # The first transfer is still in flight when its ID is recycled.
+        assert not is_cancelled()
         manager._end_prefetch(5)
+        assert is_cancelled()
         assert manager.context_prefetch_block_room() == 0
         assert manager.offer_context_prefetch([_context_request(5, num_tokens=16)]) == 0
         return False
@@ -883,7 +885,7 @@ def test_drain_host_helper_work_waits_for_running_prefetch_without_release_threa
     release = threading.Event()
     finished = threading.Event()
 
-    def slow_prefetch(_scope, _tokens, _domain):
+    def slow_prefetch(_scope, _tokens, _domain, _is_cancelled):
         started.set()
         assert release.wait(timeout=5.0)
         finished.set()
@@ -942,7 +944,7 @@ def test_prefetch_snapshots_borrowed_token_array_and_passes_locality_domain() ->
     source[:] = 999
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
-    (scope, seen_tokens, domain_id), _ = manager.impl._prefetch_reuse_to_gpu.call_args
+    (scope, seen_tokens, domain_id, _), _ = manager.impl._prefetch_reuse_to_gpu.call_args
     assert isinstance(seen_tokens, np.ndarray)
     assert not np.shares_memory(seen_tokens, source)
     assert seen_tokens.tolist() == list(range(16))

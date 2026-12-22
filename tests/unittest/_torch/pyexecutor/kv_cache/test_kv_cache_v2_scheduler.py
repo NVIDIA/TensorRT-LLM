@@ -80,6 +80,7 @@ def _manager_for_release(request_id: int, is_draft: bool = False):
     manager.conversation_manager = None
     manager._early_freed_index_requests = set()
     manager._deferred_closes = deque()
+    manager._failed_deferred_closes = deque()
     manager._pending_preemption = {}
     manager._allocated_draft_lens = {}
     manager._retained_generation_allocations = {}

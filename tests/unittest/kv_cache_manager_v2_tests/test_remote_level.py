@@ -454,6 +454,25 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         after = self._residency(prompt)
         self.assertGreater(after[0], 0, after)
 
+    def test_nixl_prefetch_revalidates_before_publishing(self) -> None:
+        if self.transport != "nixl":
+            self.skipTest("Mapped transfers need no host wait")
+        self.cfg = self._config(with_host=False)
+        self.manager = KVCacheManager(self.cfg)
+        self.engine = FakeEngine(self.cfg)
+        stream_holder = base.CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        prompt = self._prompt(4 * self.tokens_per_block)
+        self._prefill(prompt, stream)
+        cold = self._push_to_last_level(prompt, stream)
+        self.assertTrue(self.manager.resize(cast(CacheLevel, CacheLevel(0)), 64 << 20))
+        scope = base.ReuseScope()
+        prefetch = self.manager._prefetch_reuse_to_gpu
+        self.assertEqual(prefetch(scope, prompt, is_cancelled=lambda: True), 0)
+        self.assertEqual(self._residency(prompt), cold)
+        self.assertGreater(prefetch(scope, prompt), 0)
+        self._reuse_and_check(prompt, stream)
+
     def test_round_trip_through_host_and_remote(self) -> None:
         """GPU -> host -> remote on eviction (codec encode, host-to-remote WRITE), remote -> GPU on reuse."""
         self._round_trip(with_host=True)

@@ -51,12 +51,16 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+struct RemotePrefetchRead;
+
 // A background prefetch uses free slots only. Each submitted migration
 // adds its existing ready event to this stream before the API lock drops.
 struct BackgroundPrefetch
 {
     std::optional<CachedCudaStream> completion;
     size_t submittedPages = 0;
+    std::shared_ptr<RemotePrefetchRead> read;
+    std::function<bool()> cancelled;
 };
 
 // Forward declarations.
@@ -705,7 +709,8 @@ private:
 
     std::optional<std::vector<Slot>> _batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
         std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder = {},
-        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
+        bool defrag = false, std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt,
+        StagingBuffer* prefetched = nullptr);
 
     // The domain whose allocator serves `level`: 0 unless the level is a localized GPU tier, which
     // then requires an explicit domain. Also the eviction filter for that level, if any.
@@ -735,8 +740,16 @@ private:
     //! Run one remote transfer of a migration batch and act on its outcome: stream-ordered, the enqueue's; on the
     //! host, waited for up to the transfer timeout, and a transfer not quiesced by then keeps `staging` out of use.
     //! A fault or timeout fails the client (RemoteMemError).
-    void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
-        CUstream stream, std::unique_ptr<StagingBuffer>& staging);
+    static void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
+        CUstream stream, std::unique_ptr<StagingBuffer>& staging, std::list<UnquiescedRemoteTransfer>& quarantine);
+
+    // Only the read runs without the API lock. The staging allocator, page
+    // references and any slots displaced by demand restores stay serialized.
+    void stageRemotePrefetch(BackgroundPrefetch& progress, CacheLevel level, std::vector<SharedPtr<Page>> const& pages,
+        std::optional<LocalityDomainId> domain);
+    static void readRemotePrefetch(BackgroundPrefetch& progress);
+    void finishRemotePrefetch(BackgroundPrefetch& progress, bool publish);
+    std::shared_ptr<RemotePrefetchRead> mRemotePrefetch;
     //! Reaps completed async remote staging leases and transfers timed-out unquiesced entries to
     //! mUnquiescedRemoteTransfers. Must be called on the serialized StorageManager thread.
     void reapCompletedAsyncRemoteStaging() noexcept;

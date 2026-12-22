@@ -13852,7 +13852,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """Run one lookup. The executor thread settles unused reservations."""
         try:
             moved = not prefetch.cancelled and self.impl._prefetch_reuse_to_gpu(
-                scope, tokens, locality_domain_id
+                scope, tokens, locality_domain_id, lambda: prefetch.cancelled
             )
         except RemoteMemError as error:
             # A failed remote tier retires. Demand lookup will re-match or recompute.

@@ -1016,20 +1016,48 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
     std::optional<LocalityDomainId> localityDomainId, BackgroundPrefetch* background)
 {
     KVCM2_API_GUARD();
-    auto const apiLock = lockExclusive();
-    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for prefetch");
-    if (target < kHotLevel || target >= mStorage->numCacheLevels())
-        throw std::out_of_range("Prefetch target is outside the configured cache tiers");
-    _unlinkPagesOfFailedRemoteLevels();
-    auto reuseMatch = matchReuse(reuseScope, inputTokens, knownNoDigest);
-    if (background && reuseMatch.numTokens == 0)
+    std::shared_ptr<KvCache> cache;
+    auto close = FuncGuard(
+        [&]()
+        {
+            if (background && background->read)
+            {
+                auto const apiLock = lockExclusive();
+                mStorage->finishRemotePrefetch(*background, false);
+            }
+            if (cache)
+                cache->close();
+        });
+    bool success;
     {
-        return true;
+        auto const apiLock = lockExclusive();
+        TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for prefetch");
+        if (target < kHotLevel || target >= mStorage->numCacheLevels())
+            throw std::out_of_range("Prefetch target is outside the configured cache tiers");
+        _unlinkPagesOfFailedRemoteLevels();
+        auto reuseMatch = matchReuse(reuseScope, inputTokens, knownNoDigest);
+        if (background && reuseMatch.numTokens == 0)
+        {
+            return true;
+        }
+        cache = std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
+            std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
+        success = cache->prefetch(target, background);
+        if (!background || !background->read)
+        {
+            close.run();
+            return success;
+        }
     }
-    auto cache = std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
-        std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
-    auto close = FuncGuard([&cache]() { cache->close(); });
-    return cache->prefetch(target, background);
+
+    // Keep the transient cache open across the read. Its holds keep the
+    // pages alive, and the manager cannot tear down their storage.
+    StorageManager::readRemotePrefetch(*background);
+    bool const publish = !background->cancelled || !background->cancelled();
+    auto const apiLock = lockExclusive();
+    mStorage->finishRemotePrefetch(*background, publish && !cache->mReuseStateInvalidated);
+    close.run();
+    return success;
 }
 
 BlockRadixTree::ReuseMatch KvCacheManager::matchReuse(

@@ -3818,7 +3818,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "_prefetch_reuse_to_gpu",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
-                std::optional<int> localityDomainId)
+                std::optional<int> localityDomainId, nb::object isCancelled)
             {
                 auto reuseScope = castReuseScope(std::move(reuseScopeObj));
                 std::optional<kv::LocalityDomainId> domainId;
@@ -3831,6 +3831,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     {
                         nb::gil_scoped_release release;
                         kv::BackgroundPrefetch progress;
+                        progress.cancelled = [&isCancelled]()
+                        {
+                            nb::gil_scoped_acquire acquire;
+                            return !isCancelled.is_none() && nb::cast<bool>(isCancelled());
+                        };
                         self->prefetchReuse(
                             std::move(reuseScope), view, kv::kHotLevel, knownNoDigest, domainId, &progress);
                         // Only this helper waits. No GIL or manager lock is held here.
@@ -3841,7 +3846,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                         return progress.submittedPages;
                     });
             },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("locality_domain_id").none() = std::nullopt)
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("locality_domain_id").none() = std::nullopt,
+            nb::arg("is_cancelled").none() = nb::none())
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,

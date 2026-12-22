@@ -2077,6 +2077,7 @@ class KVCacheManager:
         reuse_scope: ReuseScope,
         input_tokens: Sequence[TokenIdExt],
         locality_domain_id: int | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> int:
         """Return the number of pages restored into free slots after migration completes."""
     def probe_reuse(
