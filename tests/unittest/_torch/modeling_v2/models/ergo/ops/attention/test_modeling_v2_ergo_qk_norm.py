@@ -7,6 +7,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_qk_norm import (
     ergo_qk_norm as op,
 )
@@ -60,15 +61,20 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     spec = cell.spec
     qkv, qk_weight = _inputs(spec, _seed(cell.why))
     args = (qk_weight, EPS, spec["heads_q"], spec["heads_k"], spec["head_dim"])
-    ref = op.reference(qkv, *args)
+    positions = (
+        torch.arange(len(qkv), device=qkv.device, dtype=torch.int32) if spec.get("rotate") else None
+    )
+    ref = op.reference(qkv, *args, position_ids=positions)
     before = qkv.clone()
-    out = op(qkv, *args)
+    out = op(qkv, *args, position_ids=positions)
     assert out is qkv, "the entry works in place and returns its argument"
     k_end = (spec["heads_q"] + spec["heads_k"]) * spec["head_dim"]
     assert torch.equal(out[:, k_end:], before[:, k_end:]), "the v heads are not written"
     assert_within_ulp(
         _heads(out, spec), _heads(ref, spec), element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP
     )
+    if positions is not None:
+        return  # RoPE mixes pairs with different channel weights after normalization.
     # Dividing a normalized head by its weight leaves `head / sqrt(mean_square + eps)`, whose
     # mean square is `mean_square / (mean_square + eps)`: 1 for all but the smallest heads.
     hq, hd = spec["heads_q"], spec["head_dim"]
@@ -108,3 +114,38 @@ def test_guard(case) -> None:
         args[5], match = 48, "power of two"
     with pytest.raises(AssertionError, match=match):
         op.is_valid(*args)
+
+
+def test_local_rope_matches_native_at_long_positions_on_graph_replay():
+    spec = dict(tokens=36, heads_q=8, heads_k=1, heads_v=1, head_dim=128)
+    x, weight = _inputs(spec, 825)
+    work = x.clone()
+    storage = torch.zeros(2 * len(x), device=x.device, dtype=torch.int32)
+    pos = storage[::2]
+    eps = 1e-12
+    args = (weight, eps, 8, 1, 128)
+    op(work, *args, position_ids=pos)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op(work, *args, position_ids=pos)
+    work.copy_(x)
+    pos.copy_(torch.tensor([0, 511, 8191, 65535, 1048574, 1048575], device=x.device).repeat(6))
+    graph.replay()
+    ref = op(x.clone(), *args)
+    unused = torch.zeros(128, device=x.device, dtype=BF16)
+    fused_qk_norm_rope(
+        ref,
+        num_heads_q=8,
+        num_heads_k=1,
+        num_heads_v=1,
+        head_dim=128,
+        rotary_dim=128,
+        eps=eps,
+        q_weight=unused,
+        k_weight=unused,
+        base=1_000_000.0,
+        is_neox=False,
+        position_ids=pos.contiguous(),
+        is_qk_norm=False,
+    )
+    assert torch.equal(work.view(torch.uint8), ref.view(torch.uint8))

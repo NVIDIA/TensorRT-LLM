@@ -30,6 +30,9 @@ def _qk_norm_kernel(
     weight_ptr,  # [2, HEAD_DIM] fp32: the q weight, then the k weight
     eps,
     row_stride,
+    pos_ptr,
+    pos_stride,
+    base,
     HEADS_Q: tl.constexpr,
     HEADS: tl.constexpr,  # q heads + k heads
     HEAD_DIM: tl.constexpr,
@@ -46,17 +49,52 @@ def _qk_norm_kernel(
     mean_square = tl.sum(x * x, axis=0) / HEAD_DIM
     which = tl.where(head < HEADS_Q, 0, HEAD_DIM)
     weight = tl.load(weight_ptr + which + offs)
-    tl.store(ptr, x * tl.rsqrt(mean_square + eps) * weight)
+    normed = x * tl.rsqrt(mean_square + eps) * weight
+    if pos_ptr is not None:
+        # Rotate the rounded head, as when the norm writes BF16 before RoPE reads it.
+        value = normed.to(tl.bfloat16).to(tl.float32)
+        partner = tl.gather(value, offs ^ 1, 0)
+        pair = (offs // 2).to(tl.float32)
+        pos = tl.load(pos_ptr + row * pos_stride).to(tl.float32)
+        log_base = tl.inline_asm_elementwise(
+            "lg2.approx.f32 $0, $1;", "=f,f", [base], dtype=tl.float32, is_pure=True, pack=1
+        )
+        exponent = pair * (log_base * (-2.0 / HEAD_DIM))
+        freq = tl.inline_asm_elementwise(
+            "ex2.approx.f32 $0, $1;", "=f,f", [exponent], dtype=tl.float32, is_pure=True, pack=1
+        )
+        theta = pos * freq
+        cos = tl.inline_asm_elementwise(
+            "cos.approx.f32 $0, $1;", "=f,f", [theta], dtype=tl.float32, is_pure=True, pack=1
+        )
+        sin = tl.inline_asm_elementwise(
+            "sin.approx.f32 $0, $1;", "=f,f", [theta], dtype=tl.float32, is_pure=True, pack=1
+        )
+        # Round the partner product separately; contract only the cosine product and sum.
+        ps = tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            [partner, sin],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        normed = tl.fma(value, cos, tl.where((offs & 1) == 1, ps, -ps))
+    tl.store(ptr, normed)
 
 
 class ErgoQkNorm(OpWrapper):
     """`qkv` `[T, (heads_q + heads_k + heads_v) * head_dim]` in the activation dtype,
     `qk_weight` `[2, head_dim]` fp32 (the q weight, then the k weight) -> `qkv`, its q and k
-    heads normalized in place."""
+    heads normalized in place and, if positions are supplied, rotated in adjacent pairs after BF16 rounding."""
 
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="a local attention layer on a TP8 rank: normalize and rotate the verify rows",
+            spec=dict(tokens=27, heads_q=8, heads_k=1, heads_v=1, head_dim=128, rotate=True),
+        ),
         Cell(
             why="a prefill step on a TP4 rank: 16 q heads and 2 KV heads of 128",
             spec=dict(tokens=257, heads_q=16, heads_k=2, heads_v=2, head_dim=128),
@@ -84,6 +122,9 @@ class ErgoQkNorm(OpWrapper):
         heads_q: int,
         heads_k: int,
         head_dim: int,
+        *,
+        position_ids: torch.Tensor | None = None,
+        base: float = 1_000_000.0,
     ) -> torch.Tensor:
         heads = heads_q + heads_k
         _qk_norm_kernel[(qkv.shape[0] * heads,)](
@@ -91,6 +132,9 @@ class ErgoQkNorm(OpWrapper):
             qk_weight,
             eps,
             qkv.stride(0),
+            position_ids,
+            position_ids.stride(0) if position_ids is not None else 0,
+            base,
             HEADS_Q=heads_q,
             HEADS=heads,
             HEAD_DIM=head_dim,
@@ -106,6 +150,9 @@ class ErgoQkNorm(OpWrapper):
         heads_q: int,
         heads_k: int,
         head_dim: int,
+        *,
+        position_ids: torch.Tensor | None = None,
+        base: float = 1_000_000.0,
     ) -> torch.Tensor:
         """fp64 per head, rounded once to `qkv`'s dtype; a new tensor, `qkv` is not written."""
         tokens = qkv.shape[0]
@@ -114,7 +161,14 @@ class ErgoQkNorm(OpWrapper):
         def norm(block: torch.Tensor, heads: int, weight: torch.Tensor) -> torch.Tensor:
             x = block.reshape(tokens, heads, head_dim).double()
             x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight.double()
-            return x.to(qkv.dtype).reshape(tokens, heads * head_dim)
+            x = x.to(qkv.dtype)
+            if position_ids is not None:
+                pairs = torch.arange(0, head_dim, 2, device=qkv.device, dtype=torch.float64)
+                theta = position_ids.double()[:, None, None] * base ** (-pairs / head_dim)
+                even, odd = x.double()[..., 0::2], x.double()[..., 1::2]
+                cs, sn = theta.cos(), theta.sin()
+                x = torch.stack((even * cs - odd * sn, odd * cs + even * sn), -1).to(qkv.dtype)
+            return x.reshape(tokens, heads * head_dim)
 
         return torch.cat(
             [
@@ -133,6 +187,9 @@ class ErgoQkNorm(OpWrapper):
         heads_q: int,
         heads_k: int,
         head_dim: int,
+        *,
+        position_ids: torch.Tensor | None = None,
+        base: float = 1_000_000.0,
     ) -> None:
         assert qkv.dim() == 2 and qkv.stride(1) == 1, "qkv is [T, row] with dense rows"
         assert qkv.shape[0] <= 1 or qkv.stride(0) >= qkv.shape[1], (
@@ -148,6 +205,10 @@ class ErgoQkNorm(OpWrapper):
             "the kernel reads the k weight head_dim after the q weight"
         )
         assert head_dim & (head_dim - 1) == 0, "head_dim is a power of two"
+        if position_ids is not None:
+            assert position_ids.shape == (qkv.shape[0],) and position_ids.device == qkv.device
+            assert position_ids.dtype in (torch.int32, torch.int64)
+            assert qkv.dtype == torch.bfloat16 and head_dim == 128 and base > 0
 
 
 ergo_qk_norm = ErgoQkNorm()
