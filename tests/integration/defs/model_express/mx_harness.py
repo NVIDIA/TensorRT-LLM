@@ -714,7 +714,8 @@ def wait_for_donor(
 
     `started_at` is the `time.monotonic()` value at the donor's start, so that
     the time limit also counts the time before this call. Without it, the time
-    limit starts now.
+    limit starts now. The limit guards against a donor that never publishes, so
+    a donor that published before this call passes, also after its time limit.
     """
     deadline = (time.monotonic() if started_at is None else started_at) + timeout_s
     log_offset = 0

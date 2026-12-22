@@ -19,8 +19,9 @@ node. These tests run a real agent process on this node with a stub worker
 and check the spool protocol from the harness side: a worker's exit status
 and log, a stop request, the requests that the agent rejects, the end of the
 agent, a lost heartbeat, and the remote donor's ready/stop sequence. They also
-check that the agent runs one worker at a time, and that a donor gets its stop
-and kill requests even when its agent stops reporting.
+check that the agent runs one worker at a time and meanwhile cancels a queued
+request, and that a donor gets its stop and kill requests even when its agent
+stops reporting.
 """
 
 from __future__ import annotations
@@ -250,31 +251,39 @@ def _wait_for(path: Path, timeout_s: float = 60) -> None:
         time.sleep(0.1)
 
 
-def test_agent_starts_a_request_only_after_the_running_worker_ends(agent: PeerAgentInfo) -> None:
+def _order_requests(agent: PeerAgentInfo, *workers: RemoteWorker) -> None:
+    """Give the requests increasing modification times, the order in which the agent visits them."""
+    oldest = time.time() - len(workers)
+    for offset, worker in enumerate(workers):
+        request = agent.spool / "requests" / f"{worker.request_id}.json"
+        os.utime(request, (oldest + offset, oldest + offset))
+
+
+def test_agent_keeps_requests_queued_behind_the_running_worker_and_cancels_later_ones(
+    agent: PeerAgentInfo,
+) -> None:
+    """A request waits for the running worker, and the agent meanwhile cancels a later request.
+
+    The agent cancels a request in the pass that also visits the earlier queued
+    request. The cancellation therefore shows that the agent kept that request
+    waiting, without a fixed sleep.
+    """
     first = RemoteWorker(agent, "first", ["sleep"], {}, agent.new_run_dir("first") / "w.log")
     _wait_for(_status(agent, first, "started"))
-    second = RemoteWorker(agent, "second", ["exit", "0"], {}, agent.new_run_dir("second") / "w.log")
+    queued = RemoteWorker(agent, "queued", ["exit", "0"], {}, agent.new_run_dir("queued") / "w.log")
+    cancelled = RemoteWorker(
+        agent, "cancelled", ["exit", "0"], {}, agent.new_run_dir("cancelled") / "w.log"
+    )
+    _order_requests(agent, queued, cancelled)
 
-    # The agent polls every half second, so three seconds give it several chances to start it.
-    time.sleep(3)
-    assert not _status(agent, second, "started").exists()
-    first.kill()
+    cancelled.kill()
 
-    assert second.wait(timeout=60) == 0
-
-
-def test_kill_request_cancels_a_request_before_its_start(agent: PeerAgentInfo) -> None:
-    first = RemoteWorker(agent, "first", ["sleep"], {}, agent.new_run_dir("first") / "w.log")
-    _wait_for(_status(agent, first, "started"))
-    pending = RemoteWorker(agent, "pending", ["exit", "0"], {}, agent.new_run_dir("pend") / "w.log")
-
-    pending.kill()
-
-    # The agent cancels the request while the first worker still runs.
-    assert pending.returncode == mx_peer_agent.CANCELLED_EXIT_CODE
-    assert not _status(agent, pending, "started").exists()
+    assert cancelled.returncode == mx_peer_agent.CANCELLED_EXIT_CODE
+    assert not _status(agent, cancelled, "started").exists()
+    assert not _status(agent, queued, "started").exists()
     assert first.poll() is None
     first.kill()
+    assert queued.wait(timeout=60) == 0
 
 
 def test_stop_donor_requests_the_stop_and_the_kill_of_a_donor_whose_agent_is_lost(
@@ -300,7 +309,11 @@ def test_stop_donor_requests_the_stop_and_the_kill_of_a_donor_whose_agent_is_los
 
 
 def test_donor_time_limit_counts_from_the_donor_start(tmp_path: Path) -> None:
-    """A donor that started before the wait has only the rest of its time limit."""
+    """A donor that started before the wait has only the rest of its time limit.
+
+    The limit bounds only the wait for a donor that has not published. A donor
+    that published before the wait passes, also after its time limit.
+    """
 
     class _RunningDonor:
         def poll(self) -> None:
@@ -316,3 +329,9 @@ def test_donor_time_limit_counts_from_the_donor_start(tmp_path: Path) -> None:
             started_at=started - 10,
         )
     assert time.monotonic() - started < 3
+
+    ready_file = tmp_path / "donor.ready"
+    ready_file.write_text("ready\n", encoding="utf-8")
+    wait_for_donor(
+        _RunningDonor(), ready_file, tmp_path / "donor.log", timeout_s=5, started_at=started - 10
+    )

@@ -225,8 +225,9 @@ class PeerAgent:
                 print(f"mx_peer_agent: cancelled {request_id} before its start", flush=True)
                 continue
             if self.running:
-                # One worker at a time: the next request waits for the running worker's end.
-                return
+                # One worker at a time: the request waits for the running worker's end. The
+                # loop goes on, so that the cancellation of a later request does not wait too.
+                continue
             self.seen.add(request_id)
             try:
                 args, environment, log_path = self.parse_request(request_path)
