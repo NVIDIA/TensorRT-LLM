@@ -98,6 +98,7 @@ l0_a100:
     - unittest/_torch/sampler/test_logits_logprobs.py
     - unittest/_torch/sampler/test_nonfinite_logits.py
     - unittest/_torch/speculative/test_dspark_recompute_tail_claim.py
+    - unittest/_torch/speculative/test_block_verification_fused.py
     - unittest/_torch/speculative/test_capture_buffer_cuda.py
     - unittest/_torch/speculative/test_capture_sampling_params.py
     - unittest/_torch/speculative/test_chain_speculative_sampling_op.py
