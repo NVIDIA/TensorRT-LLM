@@ -4450,6 +4450,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 relu2_clamp: Optional positive normal float32 soft-cap for
                     ``ActivationType.Relu2`` whose reciprocal is also normal.
                     It cannot combine with ``swiglu_limit_scalar``.
+                    The epilogue uses approximate FP32 tanh, verified bit-exact
+                    across all BF16 inputs on SM103 for clamps 7.0 and 16.0.
                 has_row_scales: Whether ``forward`` receives contiguous
                     float32 ``[orig_m, top_k]`` per-route scales. Sorted
                     ``Relu2`` inputs only.
@@ -4501,21 +4503,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 raise ValueError(
                     f"{self.__class__.kernel_class.__name__} supports tile_size (MMA tile M dimension) 128 and 256 only, but got {self.tile_size}"
                 )
-
-            self._can_default_wide_n = (
-                not self.use_expert_counts
-                and self.activation_type == ActivationType.Relu2
-                and self.__class__.kernel_class.
-                is_valid_dtypes_and_scale_factor_vec_size(
-                    cutlass.Float4E2M1FN,
-                    cutlass.Float8E4M3FN,
-                    self.scaling_vector_size,
-                    cutlass.Float4E2M1FN,
-                ) and self.__class__.kernel_class.
-                is_valid_mma_tiler_and_cluster_shape(
-                    (self.tile_size, 256),
-                    (self.tile_size // 128, 1),
-                ))
 
         def unique_id(self):
             """Identity of the compiled kernel, for the autotuner's cache.
@@ -4667,7 +4654,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             k: int,
         ) -> tuple[int, int]:
             """Return the untuned default MMA (M, N) tile shape."""
-            use_wide_n = (self._can_default_wide_n
+            use_wide_n = (not self.use_expert_counts
+                          and self.activation_type == ActivationType.Relu2
+                          and self.scaling_vector_size == 16
                           and orig_m * self.num_local_experts
                           >= 1024 * self.num_experts and n % 256 == 0
                           and k % 32 == 0)
@@ -4988,7 +4977,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         ``relu2_clamp``: optional positive normal float32 soft-cap for
         ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
-        combine with ``swiglu_limit_scalar``.
+        combine with ``swiglu_limit_scalar``. The epilogue uses approximate
+        FP32 tanh, verified bit-exact across all BF16 inputs on SM103 for
+        clamps 7.0 and 16.0.
         ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
         per-route scales applied before requantization; sorted ``Relu2``
         only.
@@ -5073,7 +5064,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
         ``relu2_clamp``: optional positive normal float32 soft-cap for
         ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
-        combine with ``swiglu_limit_scalar``.
+        combine with ``swiglu_limit_scalar``. The epilogue uses approximate
+        FP32 tanh, verified bit-exact across all BF16 inputs on SM103 for
+        clamps 7.0 and 16.0.
         ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
         per-route scales applied before requantization; sorted ``Relu2``
         only.
