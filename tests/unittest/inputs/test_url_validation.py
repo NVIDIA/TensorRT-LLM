@@ -103,6 +103,7 @@ def _generate_self_signed_cert(tmp_path, hostname: str):
         ],
         check=True,
         capture_output=True,
+        timeout=30,
     )
     return cert_path, key_path
 
