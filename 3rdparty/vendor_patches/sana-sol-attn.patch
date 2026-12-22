@@ -428,7 +428,7 @@ index 43e9267b931c4f87620739182e596f1fe63b2475..2da4ea383947f5cd25bea439d7748d8a
      return _sol_attn_cute(
          q,
 diff --git a/sol_attn/sm100/mainloop.py b/sol_attn/sm100/mainloop.py
-index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..c40f1899daf27ef51dba423f57d169c8e6f59adf 100644
+index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..11db402bce34971195d7d4fe50141fc1facf022a 100644
 --- a/sol_attn/sm100/mainloop.py
 +++ b/sol_attn/sm100/mainloop.py
 @@ -12,13 +12,15 @@ import cutlass.cute as cute
@@ -486,6 +486,18 @@ index 36b3ad9d1450c836f7acdc80bbed1382eac4d3a9..c40f1899daf27ef51dba423f57d169c8
          barrier_id=6, num_threads=5 * 32
      )
      tmem = utils.TmemAllocator(
+@@ -1447,6 +1449,11 @@ def _sol_attn_sm100_bf16_kernel(
+     if warp_idx == Int32(0):
+         q_pipe.consumer_release(q_consumer)
+         q_consumer.advance()
++    if warp_idx == Int32(5):
++        # Wait for the last asynchronous MMA releases before the CTA exits.
++        q_pipe.sync_object_empty.wait(q_producer.index, q_producer.phase)
++        pack_k_pipe.producer_tail(pack_k_producer)
++        pack_v_pipe.producer_tail(pack_v_producer)
+ 
+     if is_owner:
+         lane = owner_tidx % Int32(32)
 diff --git a/sol_attn/sm100/softmax.py b/sol_attn/sm100/softmax.py
 index 876ef8007e12eb855cdaee1f1ee40c18775ae143..71b11f0e6ece8cabd7d6182bd1759e091c7c57db 100644
 --- a/sol_attn/sm100/softmax.py

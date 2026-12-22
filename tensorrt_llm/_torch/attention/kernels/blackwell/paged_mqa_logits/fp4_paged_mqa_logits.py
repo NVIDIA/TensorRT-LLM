@@ -63,6 +63,7 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
@@ -2836,10 +2837,8 @@ class FP4MQALogitsKernel:
                         )
                         tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                         cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make SFB TMEM write visible to umma_warp_1 before its
-                        # MMA reads the same SFB region. fence orders the async
-                        # s2t; barrier crosses the warp boundary.
-                        cute.arch.fence_view_async_tmem_store()
+                        # Order the scale copy before the partner warp reads its TMEM columns.
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         sfb_sync_barrier.arrive_and_wait()
 
                     # Process KV block for group 0 (kv_idx + 0)
@@ -3010,6 +3009,7 @@ class FP4MQALogitsKernel:
                         # with warp 0 so its SFB write is visible before our
                         # MMA reads it.
                         sfb_sync_barrier.arrive_and_wait()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA

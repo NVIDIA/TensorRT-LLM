@@ -42,7 +42,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
 from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -2610,7 +2610,7 @@ class DSparkAttentionKernel:
         load_qkv_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, len([self.mma_warp_id])
         )
-        return pipeline.PipelineTmaUmma.create(
+        pipe = pipeline.PipelineTmaUmma.create(
             barrier_storage=load_qkv_mbar_ptr,
             num_stages=load_stages,
             producer_group=load_qkv_producer_group,
@@ -2619,6 +2619,7 @@ class DSparkAttentionKernel:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_mma_s_pipeline(
         self, mma_s_mbar_ptr, cta_layout_vmnk
@@ -2635,7 +2636,7 @@ class DSparkAttentionKernel:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        return pipeline.PipelineUmmaAsync.create(
+        pipe = pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_s_mbar_ptr,
             num_stages=self.mma_s_stage,
             producer_group=mma_s_producer_group,
@@ -2643,6 +2644,7 @@ class DSparkAttentionKernel:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_p_mma_pipeline(
         self, p_mma_mbar_ptr, cta_layout_vmnk
@@ -2659,7 +2661,7 @@ class DSparkAttentionKernel:
         p_mma_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, len([self.mma_warp_id])
         )
-        return pipeline.PipelineAsyncUmma.create(
+        pipe = pipeline.PipelineAsyncUmma.create(
             barrier_storage=p_mma_mbar_ptr,
             num_stages=self.p_mma_stage,
             producer_group=p_mma_producer_group,
@@ -2667,6 +2669,7 @@ class DSparkAttentionKernel:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_p_cor_pipeline(self, p_cor_mbar_ptr) -> pipeline.PipelineAsyncUmma:
         """Create the online-softmax correction metadata pipeline."""
@@ -2703,7 +2706,7 @@ class DSparkAttentionKernel:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        return pipeline.PipelineUmmaAsync.create(
+        pipe = pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_o_mbar_ptr,
             num_stages=self.mma_o_stage,
             producer_group=mma_o_producer_group,
@@ -2711,6 +2714,7 @@ class DSparkAttentionKernel:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     @staticmethod
     def _create_tile_scheduler(tile_sched_params, blk_coord: cute.Coord, grid_shape: cute.Shape):

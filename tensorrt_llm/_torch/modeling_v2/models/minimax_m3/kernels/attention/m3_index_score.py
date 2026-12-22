@@ -530,7 +530,7 @@ class IndexDecodeScoreKernel:
                     head_id = lane_id // MAX_DQL
                     q_local_pos = lane_id - head_id * MAX_DQL
                     valid_q = head_id < NUM_HEADS and q_local_pos < decode_query_len
-                    if lane_id < BLOCK_Q and valid_q:
+                    if warp_id == 0 and lane_id < BLOCK_Q and valid_q:
                         final_score = epi_buffer[lane_id, 0]
                         for i in cutlass.range_constexpr(1, 4):
                             final_score = cute.arch.fmax(final_score, epi_buffer[lane_id, i])

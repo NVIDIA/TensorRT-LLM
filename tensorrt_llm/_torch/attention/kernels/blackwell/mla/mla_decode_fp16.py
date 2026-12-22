@@ -48,7 +48,8 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+from tensorrt_llm._torch.cute_dsl_barrier import (SubsetNamedBarrier,
+                                                  cluster_pipeline)
 
 from .mla_helpers import (LOG2_E, MAX_SPLITS, MLAStaticTileScheduler,
                           MLAStaticTileSchedulerParams, ceil_div,
@@ -3920,7 +3921,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             pipeline.Agent.Thread, len([self.load_tma_warp_id]))
         load_qkv_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, len([self.mma_warp_id]))
-        return pipeline.PipelineTmaUmma.create(
+        pipe = pipeline.PipelineTmaUmma.create(
             barrier_storage=load_qkv_mbar_ptr,
             num_stages=load_stages,
             producer_group=load_qkv_producer_group,
@@ -3929,6 +3930,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_mma_s_pipeline(
             self, mma_s_mbar_ptr,
@@ -3953,7 +3955,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        return pipeline.PipelineUmmaAsync.create(
+        pipe = pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_s_mbar_ptr,
             num_stages=self.mma_s_stage,
             producer_group=mma_s_producer_group,
@@ -3961,6 +3963,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_p_mma_pipeline(
             self, p_mma_mbar_ptr,
@@ -3985,7 +3988,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
         )
         p_mma_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, len([self.mma_warp_id]))
-        return pipeline.PipelineAsyncUmma.create(
+        pipe = pipeline.PipelineAsyncUmma.create(
             barrier_storage=p_mma_mbar_ptr,
             num_stages=self.p_mma_stage,
             producer_group=p_mma_producer_group,
@@ -3993,6 +3996,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     def make_and_init_p_cor_pipeline(
             self, p_cor_mbar_ptr) -> pipeline.PipelineAsyncUmma:
@@ -4046,7 +4050,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        return pipeline.PipelineUmmaAsync.create(
+        pipe = pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_o_mbar_ptr,
             num_stages=self.mma_o_stage,
             producer_group=mma_o_producer_group,
@@ -4054,6 +4058,7 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
+        return cluster_pipeline(pipe)
 
     @staticmethod
     def _compute_grid(

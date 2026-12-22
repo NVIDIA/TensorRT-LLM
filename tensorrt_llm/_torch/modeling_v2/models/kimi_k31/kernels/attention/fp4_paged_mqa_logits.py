@@ -56,6 +56,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
     from cutlass.cutlass_dsl import BaseDSL, T, const_expr, dsl_user_op
+    from cutlass.experimental import primitives as prims
     from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
     from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
@@ -1307,7 +1308,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                                 tCtSFB1_s2t = thr_copy_s2t_sfb1.partition_D(tCtSFB1_compact)
                                 cute.copy(tiled_copy_s2t_sfb1, tCsSFB1_s2t, tCtSFB1_s2t)
 
-                            cute.arch.fence_view_async_tmem_store()
+                            # Order the scale copy before the partner warp reads its TMEM columns.
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             sfb_sync_barrier.arrive_and_wait()
 
                         kv_pipeline_0.consumer_wait(kv_cons_state_umma_0)
@@ -1450,6 +1452,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             q_pipeline.consumer_wait(q_cons_state_umma_1)
                             q_stage_1 = q_cons_state_umma_1.index
                             sfb_sync_barrier.arrive_and_wait()
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         kv_pipeline_1.consumer_wait(kv_cons_state_umma_1)
                         kv_stage_1 = kv_cons_state_umma_1.index

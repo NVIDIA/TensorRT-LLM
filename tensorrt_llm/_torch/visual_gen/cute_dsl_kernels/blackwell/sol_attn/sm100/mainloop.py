@@ -1449,6 +1449,11 @@ def _sol_attn_sm100_bf16_kernel(
     if warp_idx == Int32(0):
         q_pipe.consumer_release(q_consumer)
         q_consumer.advance()
+    if warp_idx == Int32(5):
+        # Wait for the last asynchronous MMA releases before the CTA exits.
+        q_pipe.sync_object_empty.wait(q_producer.index, q_producer.phase)
+        pack_k_pipe.producer_tail(pack_k_producer)
+        pack_v_pipe.producer_tail(pack_v_producer)
 
     if is_owner:
         lane = owner_tidx % Int32(32)
