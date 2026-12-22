@@ -584,6 +584,44 @@ def test_encoder_capture_discards_warmup_and_capture_outputs(
     assert discarded == [capture_inputs] * (runner.WARMUP_STEPS + 1)
 
 
+@pytest.mark.parametrize(
+    ("token_buckets", "supports_token_graphs", "expected"),
+    [([], True, (2, 39)), ([256], False, (2, 39)), ([256], True, (128, 256))],
+)
+def test_multi_item_extra_input_capacities(
+    token_buckets: list[int], supports_token_graphs: bool, expected: tuple[int, int]
+) -> None:
+    config = EncoderCUDAGraphRunnerConfig(
+        use_cuda_graph=True,
+        cuda_graph_padding_enabled=True,
+        cuda_graph_batch_sizes=[128],
+        cuda_graph_num_tokens=token_buckets,
+        cuda_graph_seq_lens=[2] if token_buckets else [],
+        max_cuda_graph_batch_size=128,
+        max_cuda_graph_num_tokens=max(token_buckets, default=0),
+        max_num_tokens=256,
+        max_seq_len=20,
+        supports_token_graphs=supports_token_graphs,
+        multi_item_seq_lens=((19, 20), (4,)),
+        cuda_graph_extra_inputs=[
+            EncodeExtraInputSpec(name="bias", shape=("batch_size",), dtype="float32"),
+            EncodeExtraInputSpec(name="features", shape=("num_tokens",), dtype="float32"),
+        ],
+    )
+
+    def allocate(shape: tuple[int, ...], *, dtype: torch.dtype, **kwargs: object) -> torch.Tensor:
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    with patch("torch.ones", allocate), patch("torch.zeros", allocate):
+        runner = EncoderCUDAGraphRunner(config)
+
+    for buffers in (runner.shared_static_tensors, runner.shared_static_tensors_cpu):
+        assert (buffers["bias"].size(0), buffers["features"].size(0)) == expected
+    views = runner._extra_input_views(MultiItemEncoderKey((4,)).bucket_shape)
+    assert views["bias"].shape == (1,)
+    assert views["features"].shape == (4,)
+
+
 def _multi_item_runner() -> EncoderCUDAGraphRunner:
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
     runner.enabled = True

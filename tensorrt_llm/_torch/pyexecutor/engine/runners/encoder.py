@@ -324,6 +324,12 @@ class EncoderMixin:
                 fixed_seq_len=config.fixed_seq_len,
                 cuda_graph_extra_inputs=config.extra_model_inputs,
                 multi_item_seq_lens=config.multi_item_seq_lens,
+                supports_token_graphs=(
+                    not config.multi_item_seq_lens
+                    or EncoderCUDAGraphRunner.supports_metadata_type(
+                        config.attention_backend.Metadata
+                    )
+                ),
             )
         )
         if config.feature_shape is not None:

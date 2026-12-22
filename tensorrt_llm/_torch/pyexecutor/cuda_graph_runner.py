@@ -2892,6 +2892,7 @@ class EncoderCUDAGraphRunnerConfig:
     cuda_graph_extra_inputs: List[EncodeExtraInputSpec] = field(
         default_factory=list)
     multi_item_seq_lens: Tuple[Tuple[int, ...], ...] = ()
+    supports_token_graphs: bool = True
 
 
 class EncoderCUDAGraphRunner:
@@ -3112,9 +3113,17 @@ class EncoderCUDAGraphRunner:
 
         if self.extra_input_specs:
             layouts = self.config.multi_item_seq_lens
+            # Default batch buckets can exist even when only fixed layouts
+            # can replay, e.g. FlashInfer or an empty token bucket list.
+            extra_tokens, extra_batch = max_total_tokens, max_batch_size
+            if layouts and not (self.config.supports_token_graphs
+                                and self.supported_batch_sizes
+                                and self.supported_num_tokens
+                                and self.supported_seq_lens):
+                extra_tokens = extra_batch = 0
             self._create_extra_input_buffers(
-                max(max_total_tokens, max(map(sum, layouts), default=0)),
-                max(max_batch_size, max(map(len, layouts), default=0)))
+                max(extra_tokens, max(map(sum, layouts), default=0)),
+                max(extra_batch, max(map(len, layouts), default=0)))
 
         # Cached arange used by replay() to build packed position_ids in-place via slice copies.
         self._arange_max = torch.arange(max_total_tokens, dtype=torch.int32)
