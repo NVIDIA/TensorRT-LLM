@@ -26,7 +26,7 @@ import time
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
@@ -137,48 +137,6 @@ LlmRequestType = tensorrt_llm.bindings.internal.batch_manager.LlmRequestType
 # Number of worker threads for KV transfer queues (default: 1)
 KV_TRANSFER_NUM_THREADS = int(os.environ.get("TRTLLM_KV_TRANSFER_NUM_THREADS", "1"))
 
-# Per-slice wait deadline of KV and AUX writes without physical ownership (RuntimeHooks.kv_send_slice_deadline_s);
-# None waits for every write. A (request, peer) stream is pinned to one sender worker, so a stalled write holds every
-# item queued behind it. A write in flight past the deadline is parked: its task stays TRANSFERRING, its in-flight
-# reservation and peer lease stay held, and the worker serves the other items. The parked write settles through the
-# normal delivery once the agent reports a terminal state; items of its stream wait behind it, so result order is
-# kept. Only a single unowned write through the agent's fallback path, whose status reports in_progress, can be
-# parked. An unparkable write (direct, owned, fabric or grouped) or a backpressured result socket can still delay
-# the items held behind a parked write on its worker, including a request's own AUX write. A parked write's own
-# result can wait up to one deadline for each write its worker starts, or until an owned or fabric write on that
-# worker ends, and a worker with _SEND_PARK_MAX parked writes waits for each new write as without a deadline.
-
-_model_send_slice_deadline_s: Optional[float] = None
-# Writes a worker parks at most; past that it waits as without a deadline.
-_SEND_PARK_MAX = 8
-# Poll period of a worker that holds parked writes.
-_SEND_PARK_POLL_S = 0.002
-
-
-def _parked_kind(rec: "_ParkedKvSend | _ParkedAuxSend") -> str:
-    return "AUX write" if isinstance(rec, _ParkedAuxSend) else "KV send slice"
-
-
-def _send_deadline_unparkable_reason(sender: "Sender", agent: object) -> Optional[str]:
-    """Why `sender`, with a send deadline, can park none of its writes through `agent`; None when it has
-    no deadline or some writes can be parked (eligibility is still decided per write at submission)."""
-    if sender._slice_deadline_ms is None:
-        return None
-    if getattr(sender, "_recover_agent", None) is not None:
-        return "agent recovery is on, so writes without physical ownership take the direct path"
-    if not hasattr(agent, "bounce_enabled"):
-        # The pure-Python NIXL agent: its transfer status does not report in_progress.
-        return "the transfer agent's status does not report in_progress"
-    return None
-
-
-def set_model_send_slice_deadline(seconds: Optional[float]) -> None:
-    """Use `seconds` (a model's RuntimeHooks.kv_send_slice_deadline_s; None or <= 0: no deadline) for the
-    Senders created after this call."""
-    global _model_send_slice_deadline_s
-    _model_send_slice_deadline_s = seconds if seconds is not None and seconds > 0 else None
-
-
 # Keep standalone TxSession waits responsive to cancellation even when callers
 # do not configure a sender-future wait slice.
 _FALLBACK_TX_WAIT_SLICE_S = 1.0
@@ -245,54 +203,6 @@ class _DestinationDrainUnproven(RuntimeError):
     def __init__(self, detail: Optional[str], status: TransferStatus) -> None:
         super().__init__(detail)
         self.status = status
-
-
-class _TransferDeadlineExpired(Exception):
-    """A submitted KV slice or AUX write is still in flight past the per-slice deadline; the worker parks it.
-
-    It holds the write's transfer status, its sender in-flight reservation (released when the write settles) and
-    the contexts the submission entered (`cleanup`, closed when the write settles).
-    """
-
-    def __init__(self, status: "TransferStatus", op: object, submitted_at: float) -> None:
-        super().__init__("transfer still in flight past its deadline")
-        self.status = status
-        self.op = op
-        self.submitted_at = submitted_at
-        self.cleanup: Optional[ExitStack] = None
-
-
-def _transfer_finished(transfer_result) -> bool:
-    """Whether a `_submit_transfer` outcome is a finished write."""
-    return isinstance(transfer_result, tuple) and transfer_result[0] is True
-
-
-@dataclass
-class _ParkedKvSend:
-    """A KV slice parked past the send deadline and what its delivery needs to finish."""
-
-    write_meta: "WriteMeta"
-    session: "TxSession"
-    task: "SendTaskBase"
-    timer: object
-    request: object
-    owned: bool
-    requires_drain: bool
-    settles_unsubmitted: bool
-    submitted: list
-    expired: _TransferDeadlineExpired
-
-
-@dataclass
-class _ParkedAuxSend:
-    """An AUX write parked past the send deadline and what its delivery needs to finish."""
-
-    write_meta: "WriteMeta"
-    session: "TxSession"
-    task: "SendTaskBase"
-    timer: object
-    request: object
-    expired: _TransferDeadlineExpired
 
 
 class _RequestNotSent(RuntimeError):
@@ -1039,8 +949,6 @@ _SENDER_FABRIC_WORKER_DRAIN_S = 60.0
 
 
 class Sender(SenderBase):
-    # Per-slice send deadline in ms (see set_model_send_slice_deadline); None: no deadline.
-    _slice_deadline_ms: Optional[int] = None
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
     # RecvReqInfo that never gets consumed.  Entries older than this
@@ -1149,19 +1057,6 @@ class Sender(SenderBase):
         # Each dictionary belongs to its worker, preserving that peer stream's
         # result ordering and ZMQ socket affinity even after the first failure.
         self._pending_settlements: list[dict[tuple[SendTaskBase, int], _PendingSettlement]] = [
-            {} for _ in range(self._num_threads)
-        ]
-        self._slice_deadline_ms = (
-            None
-            if _model_send_slice_deadline_s is None
-            else max(1, int(_model_send_slice_deadline_s * 1000))
-        )
-        # Per worker: the slices parked past the deadline, and the slices, rejections and SESSION_QUIESCED markers
-        # of their (request, peer) streams queued behind them, in order.
-        self._parked_sends: list[list[_ParkedKvSend | _ParkedAuxSend]] = [
-            [] for _ in range(self._num_threads)
-        ]
-        self._parked_blocked: list[dict[tuple[int, int], list]] = [
             {} for _ in range(self._num_threads)
         ]
         self._worker_threads: List[threading.Thread] = [
@@ -2068,10 +1963,7 @@ class Sender(SenderBase):
         *,
         agent_generation: Optional[int] = None,
         session: Optional["TxSession"] = None,
-        may_park: bool = False,
     ) -> tuple[bool, Optional[str]]:
-        """Submit `request` and wait for it. With `may_park` (KV slices and AUX writes; the caller parks the
-        write), a single fallback request still in flight past the send deadline raises `_TransferDeadlineExpired`."""
         if isinstance(request, fabric_writer.FabricJob):
             # A failed fabric write re-enters this path with its transfer-agent request, so the
             # retry takes the same admission, agent generation check, recovery fencing and bounce
@@ -2095,24 +1987,6 @@ class Sender(SenderBase):
             if not owned and getattr(self, "_peer_refresh_enabled", False)
             else nullcontext()
         )
-        if may_park and self._can_park() and not owned and len(requests) == 1:
-            with ExitStack() as stack:
-                stack.enter_context(peer_lease)
-                try:
-                    return self._submit_fallback_transfer(
-                        task,
-                        peer_rank,
-                        request,
-                        requests,
-                        on_submitted,
-                        session,
-                        owned,
-                        may_park=True,
-                    )
-                except _TransferDeadlineExpired as expired:
-                    # The peer lease stays held until the parked write settles.
-                    expired.cleanup = stack.pop_all()
-                    raise
         with peer_lease:
             return self._submit_fallback_transfer(
                 task, peer_rank, request, requests, on_submitted, session, owned
@@ -2127,7 +2001,6 @@ class Sender(SenderBase):
         on_submitted: Optional[Callable[[], None]],
         session: Optional["TxSession"],
         owned: bool,
-        may_park: bool = False,
     ) -> tuple[bool, Optional[str]]:
         try:
             # This query cannot submit a transfer. Reject before acquiring backend ownership.
@@ -2153,10 +2026,8 @@ class Sender(SenderBase):
                 # Reserve every group member until the worker can no longer write.
                 with task.lock:
                     task._native_inflight += 1
-            parked = False
             try:
                 for index, member in enumerate(requests):
-                    submitted_at = time.monotonic()
                     try:
                         status = self._agent.submit_transfer_requests(member)
                     except RuntimeError as error:
@@ -2172,15 +2043,7 @@ class Sender(SenderBase):
                     if index == 0 and on_submitted is not None:
                         with disagg_diagnostics.suppress_diagnostic_errors():
                             on_submitted()
-                    if may_park and hasattr(status, "in_progress"):
-                        completed = status.wait(self._slice_deadline_ms)
-                        if not completed and status.in_progress is True:
-                            # Still running: the worker parks it, keeping this in-flight reservation.
-                            parked = True
-                            raise _TransferDeadlineExpired(status, member.op, submitted_at)
-                    else:
-                        completed = self._wait_unparked_write(status)
-                    if not completed:
+                    if not status.wait():
                         detail = getattr(status, "last_status_str", lambda: None)()
                         # The drain ACK may take a transfer timeout; the caller retains
                         # the status for _poll_in_doubt_transfers instead of blocking here.
@@ -2193,9 +2056,8 @@ class Sender(SenderBase):
                         return False, detail
                 return True, None
             finally:
-                if not parked:
-                    with task.lock:
-                        task._native_inflight -= 1
+                with task.lock:
+                    task._native_inflight -= 1
 
         group_status = (
             _TransferGroupStatus() if isinstance(request, _TransferRequestGroup) else None
@@ -2336,77 +2198,42 @@ class Sender(SenderBase):
         CUASSERT(cudart.cudaSetDevice(device_id))
 
         task_queue = self._send_task_queues[thread_idx]
-        parking = self._slice_deadline_ms is not None
-        parked = self._parked_sends[thread_idx] if parking else []
-        held = self._parked_blocked[thread_idx] if parking else {}
-        if parking:
-            self._thread_local.worker_idx = thread_idx
-        # Set by the stop sentinel while writes are parked: the worker settles them and delivers the items held
-        # behind them before it exits.
-        stopping = False
         try:
             while True:
-                if parked or held:
-                    # Held items may wait only for an IN_DOUBT report after the last parked write settled.
-                    self._poll_parked_sends(thread_idx)
                 if self._pending_settlements[thread_idx]:
                     self._poll_in_doubt_transfers(thread_idx)
-                    if self._has_unsent_initial_report(thread_idx):
+                    if any(
+                        pending.initial_report is not None
+                        for pending in self._pending_settlements[thread_idx].values()
+                    ):
                         # A later queued FAILED may describe only an unsubmitted
                         # chunk. It must never overtake the earlier IN_DOUBT.
                         time.sleep(0.01)
                         continue
-                if stopping:
-                    if not parked and not held:
-                        break
-                    time.sleep(_SEND_PARK_POLL_S)
-                    continue
-                if len(parked) >= _SEND_PARK_MAX:
-                    # No room to park another write: settle parked ones before taking more work.
-                    time.sleep(_SEND_PARK_POLL_S)
-                    continue
-                if self._pending_settlements[thread_idx]:
-                    timeout = 0.01
-                elif parked or held:
-                    timeout = _SEND_PARK_POLL_S
-                else:
-                    timeout = None
-                try:
-                    write_meta = task_queue.get(timeout=timeout)
-                except queue.Empty:
-                    continue
-                if write_meta is None:
-                    if parked or held:
-                        stopping = True
+                    try:
+                        write_meta = task_queue.get(timeout=0.01)
+                    except queue.Empty:
                         continue
+                else:
+                    write_meta = task_queue.get()
+                if write_meta is None:
                     break
                 if isinstance(write_meta, _SessionQuiescence):
-                    key = (write_meta.unique_rid, write_meta.peer_rank)
-                    if key in held:
-                        # Its stream has a parked write: acknowledge after that write's result.
-                        held[key].append(write_meta)
-                        continue
                     if not self._send_session_quiesced(write_meta):
                         task_queue.put(write_meta)
                         time.sleep(0.01)
                     continue
                 if isinstance(write_meta, tuple):
-                    if held and len(write_meta) == 3 and write_meta[2] in held:
-                        # Its stream has a parked write: the rejection must not overtake that write's report.
-                        held[write_meta[2]].append(write_meta)
-                        continue
-                    self._send_rejection(write_meta)
+                    endpoint, message = write_meta
+                    try:
+                        self._get_or_connect_thread_dealer(endpoint).send(message)
+                    except Exception as e:
+                        logger.warning(f"failed to send transfer rejection: {e}")
                     continue
                 if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                     self._emit_kv_transfer_event(
                         "ctx_worker_dequeued", write_meta, worker_queue_index=thread_idx
                     )
-                if held:
-                    key = (write_meta.unique_rid, write_meta.peer_rank)
-                    if key in held:
-                        # Its stream has a parked write: keep the order.
-                        held[key].append(write_meta)
-                        continue
                 try:
                     if write_meta.meta_type == WriteMetaType.AUX:
                         logger.debug(
@@ -2438,200 +2265,6 @@ class Sender(SenderBase):
                             f"for endpoint {endpoint}: {e}"
                         )
                 dealers.clear()
-
-    def _can_park(self) -> bool:
-        """Whether this send worker may park a write past the deadline (see _SEND_PARK_MAX)."""
-        if self._slice_deadline_ms is None:
-            return False
-        idx = getattr(self._thread_local, "worker_idx", None)
-        return idx is not None and len(self._parked_sends[idx]) < _SEND_PARK_MAX
-
-    def _stream_has_parked_send(self, thread_idx: int, key: tuple[int, int]) -> bool:
-        """Whether worker `thread_idx` holds a parked write of the (request, peer) stream `key`."""
-        return any(
-            (rec.write_meta.unique_rid, rec.write_meta.peer_rank) == key
-            for rec in self._parked_sends[thread_idx]
-        )
-
-    def _park_send(self, rec: _ParkedKvSend | _ParkedAuxSend) -> None:
-        idx = self._thread_local.worker_idx
-        self._parked_sends[idx].append(rec)
-        self._parked_blocked[idx].setdefault(
-            (rec.write_meta.unique_rid, rec.write_meta.peer_rank), []
-        )
-        logger.warning(
-            f"{_parked_kind(rec)} still in flight after {self._slice_deadline_ms} ms, parked: "
-            f"unique_rid={rec.write_meta.unique_rid} slice={rec.write_meta.slice_id} "
-            f"peer_rank={rec.write_meta.peer_rank} worker={idx} "
-            f"parked_on_worker={len(self._parked_sends[idx])}"
-        )
-
-    def _has_unsent_initial_report(self, thread_idx: int) -> bool:
-        """Whether an in-doubt settlement of this worker still has its first report to send."""
-        return any(
-            pending.initial_report is not None
-            for pending in self._pending_settlements[thread_idx].values()
-        )
-
-    def _wait_unparked_write(self, status) -> bool:
-        """Wait for a write that does not park, as `status.wait()` does.
-
-        While this send worker holds parked writes, the write is waited for in `_SEND_PARK_POLL_S` steps and the
-        parked writes that finished are settled between the steps, so their results do not wait for this write.
-        Items held behind them stay held until the worker's loop releases them.
-        """
-        idx = (
-            getattr(self._thread_local, "worker_idx", None)
-            if self._slice_deadline_ms is not None
-            else None
-        )
-        if idx is None or not hasattr(status, "in_progress"):
-            return status.wait()
-        step_ms = max(1, int(_SEND_PARK_POLL_S * 1000))
-        while self._parked_sends[idx]:
-            completed = status.wait(step_ms)
-            if completed or status.in_progress is not True:
-                return completed
-            self._settle_finished_parked_sends(idx)
-        return status.wait()
-
-    def _settle_finished_parked_sends(self, thread_idx: int) -> None:
-        """Settle the parked writes of worker `thread_idx` whose transfer reached a terminal state. A status that
-        raises fails only its own write."""
-        parked = self._parked_sends[thread_idx]
-        for rec in list(parked):
-            status = rec.expired.status
-            error = None
-            try:
-                completed = status.wait(0)
-                if not completed and getattr(status, "in_progress", False) is True:
-                    continue
-            except Exception as e:
-                completed, error = False, e
-            parked.remove(rec)
-            self._settle_parked_send(rec, completed, error)
-
-    def _poll_parked_sends(self, thread_idx: int) -> None:
-        """Settle parked writes whose transfer reached a terminal state, then deliver, in order, the items held
-        behind streams that no longer have a parked write, while the worker has room to park."""
-        parked = self._parked_sends[thread_idx]
-        held = self._parked_blocked[thread_idx]
-        self._settle_finished_parked_sends(thread_idx)
-
-        def stream_parked(key: tuple[int, int]) -> bool:
-            return any((r.write_meta.unique_rid, r.write_meta.peer_rank) == key for r in parked)
-
-        for key in list(held):
-            if stream_parked(key):
-                continue
-            queued = held[key]
-            # An earlier slice's unsent IN_DOUBT report goes first (see _process_task_queue).
-            while (
-                queued
-                and len(parked) < _SEND_PARK_MAX
-                and not self._has_unsent_initial_report(thread_idx)
-            ):
-                self._dispatch_write_meta(queued.pop(0))
-                if stream_parked(key):
-                    # One of them parked again: the rest stay behind it, in order.
-                    break
-            if not queued and not stream_parked(key):
-                del held[key]
-
-    def _settle_parked_send(
-        self,
-        rec: _ParkedKvSend | _ParkedAuxSend,
-        completed: bool,
-        error: Optional[Exception] = None,
-    ) -> None:
-        """Finish a parked write as `_submit_fallback_transfer` and its delivery would have: release its in-flight
-        reservation and peer lease, then report its result. `error`, raised by its status, fails its task as an
-        exception from the wait would. Nothing raised here reaches another write."""
-        expired, task = rec.expired, rec.task
-        status = expired.status
-        try:
-            try:
-                if error is not None:
-                    raise error
-                if completed:
-                    transfer_result = (True, None)
-                else:
-                    detail = getattr(status, "last_status_str", lambda: None)()
-                    if (
-                        expired.op == TransferOp.WRITE
-                        and getattr(self._agent, "bounce_enabled", False) is True
-                        and not status.wait_for_bounce_scatter_drain(0)
-                    ):
-                        transfer_result = _DestinationDrainUnproven(detail, status)
-                    else:
-                        transfer_result = (False, detail)
-            finally:
-                with task.lock:
-                    task._native_inflight -= 1
-                if expired.cleanup is not None:
-                    expired.cleanup.close()
-            logger.warning(
-                f"{_parked_kind(rec)} parked past the deadline {'completed' if completed else 'failed'}: "
-                f"unique_rid={rec.write_meta.unique_rid} slice={rec.write_meta.slice_id} "
-                f"peer_rank={rec.write_meta.peer_rank} after {time.monotonic() - expired.submitted_at:.1f}s"
-            )
-            if isinstance(rec, _ParkedAuxSend):
-                self._settle_aux_submission(
-                    rec.write_meta, rec.session, task, rec.timer, False, transfer_result
-                )
-            else:
-                # Release the transfer descriptors of a finished write before the result report.
-                request, rec.request = rec.request, None
-                if _transfer_finished(transfer_result):
-                    request = None
-                self._settle_kv_submission(
-                    rec.write_meta,
-                    rec.session,
-                    task,
-                    rec.timer,
-                    request,
-                    rec.owned,
-                    rec.requires_drain,
-                    rec.settles_unsubmitted,
-                    rec.submitted,
-                    transfer_result,
-                )
-        except Exception as e:
-            logger.error(
-                f"_settle_parked_send: unhandled exception for "
-                f"unique_rid={rec.write_meta.unique_rid}: {e}"
-            )
-            rec.write_meta.task.fail(e)
-
-    def _send_rejection(self, record: tuple) -> None:
-        """Send a queued transfer rejection, `(endpoint, message)` or `(endpoint, message, stream key)`."""
-        endpoint, message = record[0], record[1]
-        try:
-            self._get_or_connect_thread_dealer(endpoint).send(message)
-        except Exception as e:
-            logger.warning(f"failed to send transfer rejection: {e}")
-
-    def _dispatch_write_meta(self, write_meta: WriteMeta | tuple | _SessionQuiescence) -> None:
-        """Deliver a write meta, a queued transfer rejection or a SESSION_QUIESCED marker, released from behind a
-        parked write of its stream."""
-        if isinstance(write_meta, tuple):
-            self._send_rejection(write_meta)
-            return
-        if isinstance(write_meta, _SessionQuiescence):
-            if not self._send_session_quiesced(write_meta):
-                self._enqueue_session_quiescence(write_meta)
-            return
-        try:
-            if write_meta.meta_type == WriteMetaType.AUX:
-                self._deliver_aux_to_agent(write_meta)
-            else:
-                self._deliver_kv_to_agent(write_meta)
-        except Exception as e:
-            logger.error(
-                f"_dispatch_write_meta: unhandled exception for "
-                f"unique_rid={write_meta.unique_rid}: {e}"
-            )
-            write_meta.task.fail(e)
 
     def _retain_in_doubt_transfer(
         self,
@@ -2861,13 +2494,17 @@ class Sender(SenderBase):
             )
             return
 
-        # Whether the backend took the write; a list so a parked slice's settlement reads what its callback set.
-        submitted = [False]
+        agent_result = AgentResult.SUCCESS
+        drained_failure = AgentResult.FAILED_QUIESCED if requires_drain else AgentResult.FAILED
+        submitted_and_completed = False
+        backend_submitted = False
+        pending_bounce_status = None
         submission_callback: Optional[Callable[[], None]] = None
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
 
             def emit_submitted() -> None:
-                submitted[0] = True
+                nonlocal backend_submitted
+                backend_submitted = True
                 self._emit_kv_transfer_event("ctx_backend_submitted", write_meta)
 
             submission_callback = emit_submitted
@@ -2908,170 +2545,69 @@ class Sender(SenderBase):
                         "ctx_backend_submit_start", write_meta, include_transfer_entries=True
                     )
 
-                transfer_result = self._submit_transfer(
+                transfer_finished, last_status = self._submit_transfer(
                     task,
                     write_meta.peer_rank,
                     request,
                     on_submitted=submission_callback,
                     agent_generation=write_meta.agent_generation,
                     session=session,
-                    may_park=True,
                 )
-            except (_DestinationDrainUnproven, _TransferNotSubmittedError) as error:
-                transfer_result = error
-            except _TransferDeadlineExpired as expired:
-                # The record outlives this frame: drop the traceback, which would keep the frame and its statuses
-                # alive until the slice settles.
-                expired.with_traceback(None)
-                self._park_send(
-                    _ParkedKvSend(
-                        write_meta=write_meta,
-                        session=session,
-                        task=task,
-                        timer=timer,
-                        request=request,
-                        owned=owned,
-                        requires_drain=requires_drain,
-                        settles_unsubmitted=settles_unsubmitted,
-                        submitted=submitted,
-                        expired=expired,
+                if transfer_finished:
+                    submitted_and_completed = True
+                    del request
+                else:
+                    agent_result = AgentResult.IN_DOUBT if owned else drained_failure
+                    agent_name = getattr(self._agent, "name", "<?>")
+                    detail = (
+                        f"KV transfer agent failed: "
+                        f"unique_rid={write_meta.unique_rid} "
+                        f"slice={write_meta.slice_id} "
+                        f"peer_rank={write_meta.peer_rank} "
+                        f"peer_endpoint={write_meta.peer_endpoint} "
+                        f"op={getattr(request, 'op', '?')} "
+                        f"remote={getattr(request, 'remote_name', '?')} "
+                        f"src_size={int(write_meta.src_ptrs.size)} "
+                        f"dst_size={int(write_meta.dst_ptrs.size)} "
+                        f"nixl_status={last_status} agent={agent_name}"
                     )
+                    logger.error(detail)
+                    error = RuntimeError(detail)
+                    task.fail(error)
+                    if self._fabric is not None:
+                        # The peer may be gone: stop pinning its KV pool now rather than once idle.
+                        self._fabric.unmap_peer(write_meta.peer_name, "had a write fail")
+            except _DestinationDrainUnproven as error:
+                logger.error(
+                    f"KV write for {write_meta.unique_rid} still lacks bounce drain evidence: {error}"
                 )
-                return
-            if _transfer_finished(transfer_result):
-                # Release the transfer descriptors before the result report.
-                request = None
-            self._settle_kv_submission(
-                write_meta,
-                session,
-                task,
-                timer,
-                request,
-                owned,
-                requires_drain,
-                settles_unsubmitted,
-                submitted,
-                transfer_result,
-            )
-            return
+                agent_result = AgentResult.FAILED
+                if requires_drain:
+                    pending_bounce_status = error.status
+                task.fail(RuntimeError(str(error)))
+            except _TransferNotSubmittedError as error:
+                routed_cancelled = getattr(session, "_routed_cancelled", False) is True
+                if not routed_cancelled and not (settles_unsubmitted and session.has_failed()):
+                    logger.error(
+                        "KV transfer rejected before backend submission: "
+                        f"unique_rid={write_meta.unique_rid} slice={write_meta.slice_id} "
+                        f"peer_rank={write_meta.peer_rank}: {error}; cause={error.__cause__}"
+                    )
+                if settles_unsubmitted:
+                    task.fail(error)
+                    self._report_unsubmitted_kv(session, write_meta)
+                    return
+                if routed_cancelled:
+                    return
+                # Backend admission failed, so local resources are safe to retire.
+                agent_result = drained_failure
+                task.fail(error)
         elif owned:
             task.retire_unsubmitted_physical_operation(write_meta.peer_rank)
-        self._finish_kv_delivery(
-            write_meta,
-            session,
-            task,
-            timer,
-            owned,
-            requires_drain,
-            AgentResult.SUCCESS,
-            submitted_and_completed=False,
-            submitted=submitted,
-            pending_bounce_status=None,
-        )
-
-    def _settle_kv_submission(
-        self,
-        write_meta: WriteMeta,
-        session: "TxSession",
-        task: "SendTaskBase",
-        timer,
-        request,
-        owned: bool,
-        requires_drain: bool,
-        settles_unsubmitted: bool,
-        submitted: list,
-        transfer_result,
-    ) -> None:
-        """Handle one KV slice's submission outcome (`(finished, last_status)` from `_submit_transfer`, or the
-        `_DestinationDrainUnproven` / `_TransferNotSubmittedError` it raised) and finish its delivery."""
-        agent_result = AgentResult.SUCCESS
-        drained_failure = AgentResult.FAILED_QUIESCED if requires_drain else AgentResult.FAILED
-        submitted_and_completed = False
-        pending_bounce_status = None
-        if isinstance(transfer_result, _DestinationDrainUnproven):
-            error = transfer_result
-            logger.error(
-                f"KV write for {write_meta.unique_rid} still lacks bounce drain evidence: {error}"
-            )
-            agent_result = AgentResult.FAILED
-            if requires_drain:
-                pending_bounce_status = error.status
-            task.fail(RuntimeError(str(error)))
-        elif isinstance(transfer_result, _TransferNotSubmittedError):
-            error = transfer_result
-            routed_cancelled = getattr(session, "_routed_cancelled", False) is True
-            if not routed_cancelled and not (settles_unsubmitted and session.has_failed()):
-                logger.error(
-                    "KV transfer rejected before backend submission: "
-                    f"unique_rid={write_meta.unique_rid} slice={write_meta.slice_id} "
-                    f"peer_rank={write_meta.peer_rank}: {error}; cause={error.__cause__}"
-                )
-            if settles_unsubmitted:
-                task.fail(error)
-                self._report_unsubmitted_kv(session, write_meta)
-                return
-            if routed_cancelled:
-                return
-            # Backend admission failed, so local resources are safe to retire.
-            agent_result = drained_failure
-            task.fail(error)
-        else:
-            transfer_finished, last_status = transfer_result
-            if transfer_finished:
-                submitted_and_completed = True
-            else:
-                agent_result = AgentResult.IN_DOUBT if owned else drained_failure
-                agent_name = getattr(self._agent, "name", "<?>")
-                detail = (
-                    f"KV transfer agent failed: "
-                    f"unique_rid={write_meta.unique_rid} "
-                    f"slice={write_meta.slice_id} "
-                    f"peer_rank={write_meta.peer_rank} "
-                    f"peer_endpoint={write_meta.peer_endpoint} "
-                    f"op={getattr(request, 'op', '?')} "
-                    f"remote={getattr(request, 'remote_name', '?')} "
-                    f"src_size={int(write_meta.src_ptrs.size)} "
-                    f"dst_size={int(write_meta.dst_ptrs.size)} "
-                    f"nixl_status={last_status} agent={agent_name}"
-                )
-                logger.error(detail)
-                error = RuntimeError(detail)
-                task.fail(error)
-                if self._fabric is not None:
-                    # The peer may be gone: stop pinning its KV pool now rather than once idle.
-                    self._fabric.unmap_peer(write_meta.peer_name, "had a write fail")
-        self._finish_kv_delivery(
-            write_meta,
-            session,
-            task,
-            timer,
-            owned,
-            requires_drain,
-            agent_result,
-            submitted_and_completed=submitted_and_completed,
-            submitted=submitted,
-            pending_bounce_status=pending_bounce_status,
-        )
-
-    def _finish_kv_delivery(
-        self,
-        write_meta: WriteMeta,
-        session: "TxSession",
-        task: "SendTaskBase",
-        timer,
-        owned: bool,
-        requires_drain: bool,
-        agent_result,
-        *,
-        submitted_and_completed: bool,
-        submitted: list,
-        pending_bounce_status,
-    ) -> None:
-        """Report one KV slice's result to its receiver and settle its task."""
         if timer:
             timer.record_transfer_end(write_meta.peer_rank)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            if submitted[0] and agent_result != AgentResult.IN_DOUBT:
+            if backend_submitted and agent_result != AgentResult.IN_DOUBT:
                 self._emit_kv_transfer_event(
                     "ctx_backend_complete",
                     write_meta,
@@ -3192,6 +2728,8 @@ class Sender(SenderBase):
         if timer:
             timer.record_push_end(write_meta.peer_rank)
 
+        agent_result = AgentResult.SUCCESS
+        pending_bounce_status = None
         if write_meta.src_ptrs.size > 0:
             try:
                 request = Sender._make_agent_request(write_meta, device_id=self._device_id)
@@ -3219,104 +2757,48 @@ class Sender(SenderBase):
             if timer:
                 timer.record_transfer_start(write_meta.peer_rank)
             try:
-                transfer_result = self._submit_transfer(
+                transfer_finished, last_status = self._submit_transfer(
                     aux_task,
                     write_meta.peer_rank,
                     request,
                     agent_generation=write_meta.agent_generation,
                     session=session,
-                    may_park=True,
                 )
-            except (_DestinationDrainUnproven, _TransferNotSubmittedError) as error:
-                transfer_result = error
-            except _TransferDeadlineExpired as expired:
-                # The record outlives this frame: drop the traceback (see _deliver_kv_to_agent).
-                expired.with_traceback(None)
-                self._park_send(
-                    _ParkedAuxSend(
-                        write_meta=write_meta,
-                        session=session,
-                        task=aux_task,
-                        timer=timer,
-                        request=request,
-                        expired=expired,
-                    )
+                if transfer_finished:
+                    del request
+                if not transfer_finished:
+                    agent_result = AgentResult.IN_DOUBT if owned else AgentResult.FAILED
+                    session.set_exception(f"aux transfer agent request failed: {last_status}")
+            except _DestinationDrainUnproven as error:
+                logger.error(
+                    f"Aux write for {write_meta.unique_rid} still lacks bounce drain evidence: {error}"
                 )
-                return
-            if isinstance(transfer_result, tuple) and transfer_result[0]:
-                del request
-            self._settle_aux_submission(
-                write_meta, session, aux_task, timer, owned, transfer_result
-            )
-            return
+                agent_result = AgentResult.FAILED
+                pending_bounce_status = error.status
+                with session.lock:
+                    # The scatter may still write the slot; keep its peer in flight.
+                    session._aux_held_peer_ranks.add(write_meta.peer_rank)
+                session.set_exception(f"aux transfer agent request failed: {error}")
+            except _TransferNotSubmittedError as error:
+                if getattr(session, "_routed_cancelled", False) is True:
+                    # Cancellation skipped this started peer's claim; only this
+                    # worker can tell the receiver that its slot was never written.
+                    if session._claim_aux_terminal_result(write_meta.peer_rank):
+                        self._send_aux_failed(write_meta)
+                    self._settle_peer_after_aux(session, write_meta.peer_rank)
+                    return
+                logger.error(
+                    "Aux transfer rejected before backend submission: "
+                    f"unique_rid={write_meta.unique_rid} peer_rank={write_meta.peer_rank}: "
+                    f"{error}; cause={error.__cause__}"
+                )
+                agent_result = AgentResult.FAILED
+                aux_task.fail(error)
+            if timer:
+                timer.record_transfer_end(write_meta.peer_rank)
         elif owned:
             aux_task.retire_unsubmitted_physical_operation(write_meta.peer_rank)
-        self._finish_aux_delivery(
-            write_meta, session, aux_task, timer, owned, AgentResult.SUCCESS, None
-        )
 
-    def _settle_aux_submission(
-        self,
-        write_meta: WriteMeta,
-        session: "TxSession",
-        aux_task: "SendTaskBase",
-        timer,
-        owned: bool,
-        transfer_result,
-    ) -> None:
-        """Handle one AUX write's submission outcome (`(finished, last_status)` from `_submit_transfer`, or the
-        `_DestinationDrainUnproven` / `_TransferNotSubmittedError` it raised) and finish its delivery."""
-        agent_result = AgentResult.SUCCESS
-        pending_bounce_status = None
-        if isinstance(transfer_result, _DestinationDrainUnproven):
-            error = transfer_result
-            logger.error(
-                f"Aux write for {write_meta.unique_rid} still lacks bounce drain evidence: {error}"
-            )
-            agent_result = AgentResult.FAILED
-            pending_bounce_status = error.status
-            with session.lock:
-                # The scatter may still write the slot; keep its peer in flight.
-                session._aux_held_peer_ranks.add(write_meta.peer_rank)
-            session.set_exception(f"aux transfer agent request failed: {error}")
-        elif isinstance(transfer_result, _TransferNotSubmittedError):
-            error = transfer_result
-            if getattr(session, "_routed_cancelled", False) is True:
-                # Cancellation skipped this started peer's claim; only this
-                # worker can tell the receiver that its slot was never written.
-                if session._claim_aux_terminal_result(write_meta.peer_rank):
-                    self._send_aux_failed(write_meta)
-                self._settle_peer_after_aux(session, write_meta.peer_rank)
-                return
-            logger.error(
-                "Aux transfer rejected before backend submission: "
-                f"unique_rid={write_meta.unique_rid} peer_rank={write_meta.peer_rank}: "
-                f"{error}; cause={error.__cause__}"
-            )
-            agent_result = AgentResult.FAILED
-            aux_task.fail(error)
-        else:
-            transfer_finished, last_status = transfer_result
-            if not transfer_finished:
-                agent_result = AgentResult.IN_DOUBT if owned else AgentResult.FAILED
-                session.set_exception(f"aux transfer agent request failed: {last_status}")
-        if timer:
-            timer.record_transfer_end(write_meta.peer_rank)
-        self._finish_aux_delivery(
-            write_meta, session, aux_task, timer, owned, agent_result, pending_bounce_status
-        )
-
-    def _finish_aux_delivery(
-        self,
-        write_meta: WriteMeta,
-        session: "TxSession",
-        aux_task: "SendTaskBase",
-        timer,
-        owned: bool,
-        agent_result,
-        pending_bounce_status,
-    ) -> None:
-        """Report one AUX write's result to its receiver and settle its task."""
         # An admitted operation normally makes this worker the only eligible
         # claimant. Keep the claim at the send boundary so future cleanup-path
         # changes cannot publish contradictory evidence.
@@ -4009,10 +3491,6 @@ class Sender(SenderBase):
             for pending in self._pending_settlements[thread_idx].values()
         ):
             return False
-        if self._slice_deadline_ms is not None and self._stream_has_parked_send(thread_idx, key):
-            # A parked write of this stream may still access the destination. The worker holds the marker behind
-            # that write, so its own path does not reach this.
-            return False
         try:
             self._get_or_connect_thread_dealer(marker.endpoint).send(
                 [
@@ -4305,16 +3783,9 @@ class Sender(SenderBase):
         if defer_to_worker or self.ownership_enabled(info.context_first):
             # Listener-side rejection must share the worker's ordered stream;
             # it cannot overtake an ambiguous write's pending IN_DOUBT report.
-            key = (info.unique_rid, info.instance_rank)
-            thread_idx = hash(key) % self._num_threads
+            thread_idx = hash((info.unique_rid, info.instance_rank)) % self._num_threads
             for message in messages:
-                # With a send deadline the record also names its stream, so the worker holds it behind a parked
-                # write of that stream (_process_task_queue).
-                self._send_task_queues[thread_idx].put(
-                    (endpoint, message)
-                    if self._slice_deadline_ms is None
-                    else (endpoint, message, key)
-                )
+                self._send_task_queues[thread_idx].put((endpoint, message))
             return
         dealer = self._get_or_connect_dealer(endpoint)
         for message in messages:
@@ -7978,13 +7449,6 @@ class TransferWorker:
                         if not getattr(self._agent, "supports_handle_retirement", False)
                         else "NIXL agent recovery unavailable without an executor fatal handler"
                     )
-            unparkable = _send_deadline_unparkable_reason(self._sender, self._agent)
-            if unparkable is not None:
-                logger.warning(
-                    "TransferWorker: a KV send slice deadline is set "
-                    f"({self._sender._slice_deadline_ms} ms), but no KV write of this worker can be "
-                    f"parked: {unparkable}. Every slice is waited for."
-                )
         except Exception:
             # shutdown()'s getattr guards handle whichever attrs got set before the failure.
             try:

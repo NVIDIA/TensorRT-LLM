@@ -611,13 +611,6 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_fetch_after_launch: the fetch moves after the launch; the
     # loop is the executor's.
     adp_fetch_after_launch: bool = False
-    # Per-slice wait deadline, in seconds, of the native KV sender's unowned KV and AUX writes; a write in flight past
-    # it is parked so the worker serves the items queued behind it (see native/transfer.py for which writes can be
-    # parked). None waits for every write. Applied before the KV cache transceiver is created
-    # (transfer.set_model_send_slice_deadline).
-    # MV2-EXCEPTION(modelcore): engine KV transfer - kv_send_slice_deadline_s: the sender's per-slice wait; applied
-    # before the transceiver is created.
-    kv_send_slice_deadline_s: Optional[float] = None
     # Fit a KV cache manager V2 generation update whose history does not fit its cache, instead of raising (see
     # KVCacheManagerV2._guard_generation_resize); deferred decode resizing stays off. Set on this model's target and
     # draft managers by the KV cache creator.
