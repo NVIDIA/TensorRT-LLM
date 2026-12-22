@@ -1226,8 +1226,16 @@ def test_tp8_matches_glm53(monkeypatch):
     _stub_target(monkeypatch, _TP8_TARGET)
     config = _glm53_tp8_config()
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TP8_TARGET
-    config.moe_disable_finalize_fusion = True
+
+
+def test_tp8_declines_deterministic_glm52(monkeypatch):
+    _stub_target(monkeypatch, _TP8_TARGET)
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    config = _glm53_tp8_config()
+    config.pretrained_config.quantization_config.update(quant_algo="NVFP4", quantized_layers=None)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(ValueError, match="requires the fused MoE finalize"):
+        modeling_v2_resolve(config, _llm_args("require"))
 
 
 @pytest.mark.parametrize(
