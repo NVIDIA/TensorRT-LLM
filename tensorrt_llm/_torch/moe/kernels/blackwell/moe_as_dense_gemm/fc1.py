@@ -25,6 +25,11 @@ from cutlass._mlir.dialects import math
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from tensorrt_llm._torch.kernels.blackwell.utils import fmin, silu_f32
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_operand_pipeline,
+    release_accumulator_warp,
+)
 
 """
 This example provides an experimental implementation of the SM100 batched dense blockscaled
@@ -763,7 +768,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        ab_pipeline = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = make_operand_pipeline(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=ab_pipeline_producer_group,
@@ -778,7 +783,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1529,9 +1534,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     if cutlass.const_expr(self.overlapping_accum):
                         if subtile_idx // 2 == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
-                            cute.arch.fence_view_async_tmem_load()
-                            with cute.arch.elect_one():
-                                acc_pipeline.consumer_release(acc_consumer_state)
+                            release_accumulator_warp(acc_pipeline, acc_consumer_state)
                             acc_consumer_state.advance()
 
                     acc_vec_up = tTR_rAcc_up.load()
@@ -1793,8 +1796,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                 #
@@ -2622,6 +2624,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             max_active_clusters=max_active_clusters,
             stream=stream,
         )
+
+
+Sm100BlockScaledPersistentDenseGemmKernel.kernel.set_name_prefix(
+    Sm100BlockScaledPersistentDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit
