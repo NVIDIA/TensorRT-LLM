@@ -158,7 +158,9 @@ class _SocketPairRouter:
     def __init__(self, handlers: dict[tuple[object, ...], object]) -> None:
         self._handlers = handlers
         self.attempted: list[tuple[object, ...]] = []
+        self.opened_sockets: list[socket.socket] = []
         self._threads: list[threading.Thread] = []
+        self._errors: list[BaseException] = []
         self._real_socket = socket.socket
 
     def __enter__(self):
@@ -171,6 +173,8 @@ class _SocketPairRouter:
         for thread in self._threads:
             thread.join(timeout=5)
             assert not thread.is_alive()
+        if exc_type is None:
+            assert not self._errors, self._errors
 
     def _create_socket(self, af=socket.AF_INET, sock_type=socket.SOCK_STREAM, proto=0, fileno=None):
         if fileno is not None:
@@ -181,6 +185,7 @@ class _SocketPairRouter:
             if af != socket.AF_INET6:
                 raise
             real = self._real_socket(socket.AF_INET, sock_type, proto)
+        self.opened_sockets.append(real)
         router = self
 
         class _RoutedSocket:
@@ -202,6 +207,8 @@ class _SocketPairRouter:
                     try:
                         peer_sock.settimeout(5)
                         handler(peer_sock)
+                    except Exception as exc:
+                        router._errors.append(exc)
                     finally:
                         peer_sock.close()
 
@@ -221,8 +228,13 @@ def _http_peer(responses: bytes | list[bytes], recorded_requests: list[bytes]):
     queue = [responses] if isinstance(responses, bytes) else list(responses)
 
     def _serve(peer_sock: socket.socket) -> None:
-        data = peer_sock.recv(8192)
-        recorded_requests.append(data)
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = peer_sock.recv(8192)
+            if not chunk:
+                raise AssertionError("Peer closed before sending complete HTTP headers")
+            buf.extend(chunk)
+        recorded_requests.append(bytes(buf))
         raw = queue.pop(0)
         if raw:
             peer_sock.sendall(raw)
@@ -817,7 +829,55 @@ class TestSafeRequestGet:
 
         assert router.attempted == [("93.184.216.34", 80)]
         assert len(recorded) == 1
+        assert recorded[0].startswith(b"GET /item.bin HTTP/1.1\r\n")
         assert second_recorded == []
+
+    @pytest.mark.parametrize(
+        ("second_error", "expected_request_exc", "expected_urllib3_exc"),
+        [
+            (
+                ConnectionRefusedError("second address refused"),
+                "ConnectionError",
+                "NewConnectionError",
+            ),
+            (
+                TimeoutError("second address timed out"),
+                "ConnectTimeout",
+                "ConnectTimeoutError",
+            ),
+        ],
+    )
+    def test_connect_failure_error_classification_and_socket_cleanup(
+        self, monkeypatch, second_error, expected_request_exc, expected_urllib3_exc
+    ):
+        import requests
+        import urllib3.exceptions
+
+        monkeypatch.delenv("TRTLLM_MEDIA_ALLOW_PRIVATE_URLS", raising=False)
+        _clear_proxy_env(monkeypatch)
+        resolver = _make_dns_resolver({"media.example": [["93.184.216.34", "93.184.216.35"]]})
+        handlers = {
+            ("93.184.216.34", 80): ConnectionRefusedError("first address refused"),
+            ("93.184.216.35", 80): second_error,
+        }
+        expected_req_cls = getattr(requests.exceptions, expected_request_exc)
+        expected_u3_cls = getattr(urllib3.exceptions, expected_urllib3_exc)
+
+        with (
+            patch("socket.getaddrinfo", side_effect=resolver),
+            _SocketPairRouter(handlers) as router,
+        ):
+            with pytest.raises(expected_req_cls) as raised:
+                _safe_request_get("http://media.example/item.bin", timeout=5)
+
+        if expected_request_exc == "ConnectionError":
+            assert not isinstance(raised.value, requests.exceptions.ConnectTimeout)
+        max_retry = raised.value.args[0]
+        assert isinstance(max_retry, urllib3.exceptions.MaxRetryError)
+        assert isinstance(max_retry.reason, expected_u3_cls)
+        assert router.attempted == [("93.184.216.34", 80), ("93.184.216.35", 80)]
+        assert len(router.opened_sockets) == 2
+        assert all(sock.fileno() == -1 for sock in router.opened_sockets)
 
     def test_preserves_idna2008_hostname_and_netrc_lookup(self, monkeypatch):
         monkeypatch.delenv("TRTLLM_MEDIA_ALLOW_PRIVATE_URLS", raising=False)
