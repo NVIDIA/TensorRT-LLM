@@ -23,9 +23,19 @@ Name files and symbols here, never line numbers.
 - Model-specific behavior: a hook on `ServingExtension` (`serve/serving_extensions.py`,
   `serve/extensions/`). Do not branch on a model name in a handler.
 - Prompt rendering: `serve/render/` only. Handlers do not call `apply_chat_template`.
-- Request and response models: a new field needs a row in
+- Request and response models: `serve/openai_protocol/<api>.py`. Import the submodule, not the
+  package; the package's name table is frozen. A new field needs a row in
   `tests/unittest/api_stability/references/trtllm_serve_api.yaml`.
-  Check: `tests/unittest/api_stability/test_serve_api.py`.
+  Check: `tests/unittest/api_stability/test_serve_api.py` and
+  `tests/unittest/serve/openai_protocol/test_openai_protocol_facade.py`.
+- Register tool parsers under `serve/parsers/tool/` using
+  `@register_tool_parser("<name>", model_types=(...))`. Add the module to
+  `_BUILTIN_MODULES` in CLI order. The registry supplies choices and auto detection.
+  See `tests/unittest/serve/parsers/tool/test_tool_parser_registry.py`.
+- Register reasoning parsers under `tensorrt_llm/llmapi/reasoning/` using
+  `@register_reasoning_parser("<name>", model_types=(...), resolver=...)`.
+  Implement structured_output_format on the parser. Harmony uses the serving extension.
+  See `tests/unittest/llmapi/reasoning/test_reasoning_parser_registry.py`.
 - Routes: every server configuration's routes (path, method, route class, and the order of
   routes that can match the same request) are pinned in
   `tests/unittest/api_stability/references/trtllm_serve_routes.yaml`. A route change
@@ -36,8 +46,22 @@ Name files and symbols here, never line numbers.
   outermost); do not reorder. Check: `tests/unittest/serve/test_middleware_order.py`.
 - Import directions between layers are tests; a PR that creates a package adds its contract.
   Check: `tests/unittest/serve/test_layering.py`.
+- VisualGen serving: `serve/api/visual_gen/` (`ImageServing` and `VideoServing` on
+  `VisualGenBaseServing`; routes in `api_router.py`, one `RouterSpec`). The composition root
+  loads the package for the VISUAL_GEN role. The VisualGen launcher checks the media path
+  policy before loading the generator. The routing table, the lazy re-export in
+  `tensorrt_llm.serve.openai_protocol`, and the VisualGen benchmark client also reference the
+  package. CI runs only VisualGen tests for changes under the package.
+  Check: `tests/unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py` (import
+  isolation and test location).
 - VisualGen serve tests live under a path that contains `visual_gen/`
   (`tests/unittest/serve/api/visual_gen/`), or CI selection misses them.
+- Environment variables: read them only through `serve/envs.py`, where each one is declared
+  once (name, kind, default, description, secret). The published `serve/scripts/` client
+  package and `serve/render/trtllm-render` bootstrap are exceptions: the bootstrap reads
+  `CUDA_HOME` before it can import `tensorrt_llm`. Tests use `monkeypatch.setenv` or
+  `monkeypatch.delenv`, not `setattr` on the module: a module attribute shadows its dynamic
+  environment reader. Check: `tests/unittest/serve/test_envs.py`.
 
 ## Moving code
 
@@ -84,6 +108,7 @@ Name files and symbols here, never line numbers.
 
 ## Checklists
 
+- Test parser streaming across chunk boundaries, multiple calls and truncated streams.
 - Endpoint: package under `serve/api/`; `RouterSpec` in `ROUTERS`; regenerate the route
   snapshot (API review); multi-GPU list entry if it runs on the disaggregated path; CPU test
   registered in `tests/integration/test_lists/test-db/l0_cpu.yml`.

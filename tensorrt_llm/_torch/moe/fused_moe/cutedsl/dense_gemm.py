@@ -1,29 +1,34 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import inspect
-import os
-
 import torch
 
 from tensorrt_llm.models.modeling_utils import QuantAlgo
-from tensorrt_llm.quantization.utils import fp4_utils
 
 from ....memory_buffer_utils import get_memory_buffers
 from ....model_config import ModelConfig
-from ....utils import ActivationType, AuxStreamType, EventType, swizzle_sf, unswizzle_sf
+from ....utils import ActivationType, AuxStreamType, EventType
+from ...core.cutedsl.experts.dense_gemm.nvfp4 import (
+    dense_gemm_nvfp4_experts,
+    pack_dense_gemm_fc2_scales,
+    pack_dense_gemm_fc2_weight,
+)
 from ..activation import DEFAULT_MOE_ACTIVATION, MoEActivation, MoEActivationSupport
 from ..impl_base import MoEImplBase, apply_moe_impl_construction_state
 from ..impl_contract import (
     MoEDeployment,
     MoEEligibility,
+    MoEEnvironment,
     MoEInputRequirement,
     MoEProblem,
     MoERejectReason,
     MoERunContext,
     MoEStaticCapability,
+    check_intermediate_shard_alignment,
+    nvfp4_fc1_row_alignment_rejection,
     require_comm_plan,
 )
+from ..impl_environment import MoEEnvFlag, collect_moe_environment
 from ..impl_identity import MoEImplDescriptor, MoEImplId, register_moe_impl
 from ..interface import MoESchedulerKind, MoEWeightLoadingMode, _reject
 from ..quantization import NVFP4CuteDslFusedMoEMethod
@@ -31,71 +36,13 @@ from ..routing import BaseMoeRoutingMethod
 from .identity import KERNEL_DENSE_GEMM, PROVIDER_TRTLLM, TECHNIQUE_CUTEDSL
 from .kernel_inputs import quantize_input_nvfp4
 
-
-@torch.compile(options={"max-autotune": True})
-def gen_fc2_alpha_fused(
-    token_selected_experts: torch.Tensor,
-    token_final_scales: torch.Tensor,
-    alpha: torch.Tensor | None,
-    alpha_max: torch.Tensor | None = None,
-    output: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Generate fc2 alpha values, optionally normalized for FC1 alpha_post fusion.
-
-    Instead of:
-        1. zeros() -> scatter_() -> multiply with alpha (operates on large [N, E] tensor)
-
-    We do:
-        1. Gather alpha values for selected experts (small [N, top_k] tensor)
-        2. Multiply scales with gathered alpha (small tensor operation)
-        3. Optionally normalize by alpha_max for FC1 alpha_post fusion
-        4. Scatter to output (single write to large tensor)
-
-    This reduces memory bandwidth by avoiding read-modify-write on the large tensor.
-
-    Args:
-        token_selected_experts: Expert indices for each token [num_tokens, top_k]
-        token_final_scales: Final scaling factors [num_tokens, top_k]
-        alpha: Per-expert alpha values [expert_size]
-        alpha_max: Max alpha value for normalization (optional)
-        output: Pre-allocated output buffer [num_tokens, expert_size] (optional).
-                If None, a new tensor will be allocated (not compatible with CUDA graph).
-    """
-    # Pre-compute scaled values on small tensor [num_tokens, top_k]
-    if alpha is not None:
-        # Gather alpha for selected experts: alpha[expert_idx] for each selection
-        gathered_alpha = alpha[token_selected_experts.long()]  # [num_tokens, top_k]
-        scaled_values = token_final_scales * gathered_alpha
-    else:
-        scaled_values = token_final_scales
-
-    # Normalize by alpha_max for FC1 alpha_post fusion
-    if alpha_max is not None:
-        scaled_values = scaled_values / alpha_max
-
-    # Use pre-allocated output or create new tensor
-    if output is not None:
-        output.zero_()
-        fc2_alpha = output
-    else:
-        assert alpha is not None, (
-            "alpha must be provided when output buffer is not pre-allocated, "
-            "since expert_size cannot be inferred from token_final_scales alone"
-        )
-        num_tokens = token_selected_experts.shape[0]
-        expert_size = alpha.shape[0]
-        fc2_alpha = torch.zeros(
-            [num_tokens, expert_size],
-            dtype=torch.float32,
-            device=token_selected_experts.device,
-        )
-
-    return fc2_alpha.scatter_(1, token_selected_experts.long(), scaled_values)
-
-
 # MMA tile size the FC2 DenseGEMM kernel tiles the K dimension with. Module
 # level so that the selection gate and its rejection message read one number.
 _FC2_MMA_TILE_K = 256
+
+
+def _use_fused_fc2_alpha(env: MoEEnvironment) -> bool:
+    return env.env_flag(MoEEnvFlag.FUSED_FC2_ALPHA) == "1"
 
 
 @register_moe_impl
@@ -189,17 +136,22 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
                 f"ep_size={d.ep_size})",
             )
 
-        # The FC2 kernel tiles K by an MMA tile of 256 and splits alpha_scale
-        # at expert boundaries, so a weight_per_expert that is not tile-aligned
-        # silently applies the wrong scale rather than failing.
-        if p.intermediate_size is not None and p.intermediate_size % _FC2_MMA_TILE_K != 0:
-            return _reject(
-                MoERejectReason.SHAPE_UNALIGNED,
-                f"DenseGEMMFusedMoE requires intermediate_size divisible by "
-                f"{_FC2_MMA_TILE_K} (FC2 MMA tile-K); got {p.intermediate_size}",
+        if _use_fused_fc2_alpha(d.env):
+            # Scalar-alpha FC2 spans all experts. Keep its full-width restriction,
+            # but only the gated FC1 layout constrains each rank's expert width.
+            if p.intermediate_size is not None and p.intermediate_size % _FC2_MMA_TILE_K:
+                return _reject(
+                    MoERejectReason.SHAPE_UNALIGNED,
+                    f"DenseGEMMFusedMoE requires intermediate_size divisible by "
+                    f"{_FC2_MMA_TILE_K}; got {p.intermediate_size}",
+                )
+            rejection = nvfp4_fc1_row_alignment_rejection(p, d)
+        else:
+            # FC2 changes alpha at each expert boundary in the local K dimension.
+            rejection = check_intermediate_shard_alignment(
+                cls, p, d, weight_alignment=_FC2_MMA_TILE_K
             )
-
-        return MoEEligibility.ok()
+        return rejection if rejection is not None else MoEEligibility.ok()
 
     def __init__(
         self,
@@ -250,12 +202,8 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
             init_load_balancer=init_load_balancer,
         )
 
-        # Environment variable to control fc2_alpha fusion into FC1's alpha_post.
-        # Default: disabled (0). Set to "1" to enable fusion (known accuracy issue under TP).
-        self.use_fused_fc2_alpha = os.environ.get("TRTLLM_MOE_FUSED_FC2_ALPHA", "0") == "1"
+        self.use_fused_fc2_alpha = _use_fused_fc2_alpha(collect_moe_environment())
 
-        # Pre-register fc2_alpha_max buffer for fused fc2_alpha optimization.
-        # Populated in load_weights() with max(fc2_alpha).
         self.register_buffer("fc2_alpha_max", torch.zeros(1, dtype=torch.float32))
 
         # Initialize auxiliary stream and events for gen_fc2_alpha_fused overlap with fc1
@@ -292,70 +240,18 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
         )
 
     def load_weights(self, weights: list[dict], allow_partial_loading: bool = False) -> None:
-        assert self._weights_created
-        assert len(weights) == 1
-        weights = weights[0]
-
-        kargs = {}
-        if "allow_partial_loading" in inspect.getfullargspec(self.quant_method.load_weights).args:
-            kargs["allow_partial_loading"] = allow_partial_loading
-        self.quant_method.load_weights(self, weights, self.weight_loading_mode, **kargs)
-
-        # Transpose w2_weight layout: (E, H, ...) -> (H, E, ...) for dense GEMM.
-        # NOTE: .contiguous() on the transposed view allocates a full-size temporary,
-        # temporarily doubling peak memory.  An in-place multi-dim transpose is not
-        # feasible without complex cycle-following, and this runs only once during
-        # weight loading, so the trade-off is acceptable.
-        w2_transposed = self.w2_weight.transpose(0, 1).contiguous()
-        self.w2_weight.reshape([-1]).copy_(w2_transposed.reshape([-1]), non_blocking=True)
-        del w2_transposed
-        if self.has_any_quant:
-            if self.has_nvfp4:
-                self._transform_w2_weight_scale_for_min_latency()
-                # Compute fc2_alpha_max for fused fc2_alpha optimization
-                self.fc2_alpha_max.copy_(torch.max(self.fc2_alpha).reshape(1), non_blocking=True)
-            else:
-                raise ValueError(
-                    f"{self.__class__.__name__} only supports nvfp4 quantization, "
-                    f"got {self.quant_config.quant_mode}."
-                )
-
-    def _transform_w2_weight_scale_for_min_latency(self) -> None:
-        """Transform w2_weight_scale for minimum latency path optimization."""
-        # Calculate padded dimensions
-        nrows = fp4_utils.pad_up(self.hidden_size, 128)
-        ncols = fp4_utils.pad_up(
-            self.intermediate_size_per_partition // self.scaling_vector_size, 4
-        )
-
-        # Clone and convert weight scale to uint8
-        w2_weight_scale = self.w2_weight_scale.clone().view(torch.uint8)
-
-        # Unswizzle the scale factor
-        w2_weight_scale = unswizzle_sf(
-            w2_weight_scale,
-            self.hidden_size * self.expert_size_per_partition,
-            self.intermediate_size_per_partition,
-        )
-
-        # Reshape and transpose for min latency layout
-        w2_weight_scale = w2_weight_scale.reshape([self.expert_size_per_partition, nrows, ncols])
-        w2_weight_scale = w2_weight_scale.transpose(0, 1).reshape(
-            nrows, self.expert_size_per_partition * ncols
-        )
-
-        # Swizzle back with new layout
-        w2_weight_scale = swizzle_sf(
-            w2_weight_scale,
+        """Load expert weights and pack FC2 in the order the dense GEMM reads."""
+        super().load_weights(weights, allow_partial_loading=allow_partial_loading)
+        self.w2_weight.copy_(pack_dense_gemm_fc2_weight(self.w2_weight), non_blocking=True)
+        packed = pack_dense_gemm_fc2_scales(
+            self.w2_weight_scale,
+            self.expert_size_per_partition,
             self.hidden_size,
-            self.expert_size_per_partition * self.intermediate_size_per_partition,
+            self.intermediate_size_per_partition,
+            self.scaling_vector_size,
         )
-
-        # Copy back to original tensor
-        self.w2_weight_scale.copy_(
-            w2_weight_scale.view(self.w2_weight_scale.dtype).view(self.w2_weight_scale.shape),
-            non_blocking=True,
-        )
+        self.w2_weight_scale.copy_(packed, non_blocking=True)
+        self.fc2_alpha_max.copy_(self.fc2_alpha.max().reshape(1), non_blocking=True)
 
     quantize_input = quantize_input_nvfp4
 
@@ -397,94 +293,28 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
             reserve_buffer=capture_graph,
         )
 
-        if self.use_fused_fc2_alpha:
-            # New implementation: fuse fc2_alpha into FC1's alpha_post
-            x_sf = swizzle_sf(x_sf, num_tokens, self.hidden_size)
-
-            # Generate normalized fc2_alpha for FC1 alpha_post fusion
-            fc2_alpha_normalized = gen_fc2_alpha_fused(
-                token_selected_experts,
-                token_final_scales,
-                self.fc2_alpha,
-                self.fc2_alpha_max,  # Normalize by max for FC1 alpha_post
-                fc2_alpha_buffer,  # Pre-allocated buffer
-            )
-
-            # FC1: GEMM + SwiGLU with post-SwiGLU alpha scaling (fused fc2_alpha)
-            fc1_output, fc1_output_sf = (
-                torch.ops.trtllm.cute_dsl_nvfp4_dense_gemm_swiglu_moe_blackwell(
-                    x,
-                    self.w3_w1_weight.view(torch.uint8),
-                    x_sf,
-                    self.w3_w1_weight_scale,
-                    self.fc31_alpha,
-                    fc2_alpha_normalized,  # Pass normalized fc2_alpha as alpha_post
-                    self.fc2_input_scale,
-                    expert_count=self.expert_size_per_partition,
-                    weight_per_expert=2 * self.intermediate_size_per_partition,
-                    output_dtype=torch.float4_e2m1fn_x2,
-                    scaling_vector_size=self.scaling_vector_size,
-                )
-            )
-
-            # FC2: Standard nvfp4_gemm with scalar alpha = fc2_alpha_max
-            final_hidden_states = torch.ops.trtllm.nvfp4_gemm(
-                fc1_output.view(torch.uint8),
-                self.w2_weight.view(torch.uint8).reshape(self.hidden_size, -1),
-                fc1_output_sf.view(torch.uint8).reshape(-1),
-                self.w2_weight_scale.view(torch.uint8),
-                self.fc2_alpha_max,
-                torch.bfloat16,
-                allowed_backends="cutlass,cublaslt,cutedsl,cuda_core",
-            )
-        else:
-            # Original implementation: per-token per-expert fc2_alpha in FC2
-            self.event_dict[EventType.Main].record()
-            x_sf = swizzle_sf(x_sf, num_tokens, self.hidden_size)
-
-            # FC1: GEMM + SwiGLU, output is fp4 quantized
-            fc1_output, fc1_output_sf = (
-                torch.ops.trtllm.cute_dsl_nvfp4_dense_gemm_swiglu_moe_blackwell(
-                    x,
-                    self.w3_w1_weight.view(torch.uint8),
-                    x_sf,
-                    self.w3_w1_weight_scale,
-                    self.fc31_alpha,
-                    None,  # alpha_post: no post-SwiGLU scaling
-                    self.fc2_input_scale,
-                    expert_count=self.expert_size_per_partition,
-                    weight_per_expert=2 * self.intermediate_size_per_partition,
-                    output_dtype=torch.float4_e2m1fn_x2,
-                    scaling_vector_size=self.scaling_vector_size,
-                )
-            )
-
-            with torch.cuda.stream(self.aux_stream_dict[AuxStreamType.MoeFc2Alpha]):
-                self.event_dict[EventType.Main].wait()
-                fc2_alpha = gen_fc2_alpha_fused(
-                    token_selected_experts,
-                    token_final_scales,
-                    self.fc2_alpha,
-                    output=fc2_alpha_buffer,  # Use pre-allocated buffer
-                )
-                self.event_dict[EventType.MoeFc2Alpha].record()
-
-            self.event_dict[EventType.MoeFc2Alpha].wait()
-
-            # FC2: input k = expert_count * intermediate_size (after SwiGLU)
-            final_hidden_states = torch.ops.trtllm.cute_dsl_nvfp4_dense_gemm_fc2_blackwell(
-                fc1_output,
-                self.w2_weight.view(torch.uint8).reshape(self.hidden_size, -1),
-                fc1_output_sf.reshape(-1),
-                self.w2_weight_scale,
-                fc2_alpha,
-                expert_count=self.expert_size_per_partition,
-                weight_per_expert=self.intermediate_size_per_partition,
-                output_dtype=torch.bfloat16,
-                scaling_vector_size=self.scaling_vector_size,
-            )
-
-        return final_hidden_states
+        return dense_gemm_nvfp4_experts(
+            x,
+            x_sf,
+            token_selected_experts,
+            token_final_scales,
+            self.w3_w1_weight,
+            self.w3_w1_weight_scale,
+            self.fc31_alpha,
+            self.fc2_input_scale,
+            self.w2_weight,
+            self.w2_weight_scale,
+            self.fc2_alpha,
+            fc2_alpha_buffer,
+            num_experts=self.expert_size_per_partition,
+            hidden_size=self.hidden_size,
+            intermediate_size=self.intermediate_size_per_partition,
+            scaling_vector_size=self.scaling_vector_size,
+            fc2_alpha_max=self.fc2_alpha_max if self.use_fused_fc2_alpha else None,
+            alpha_stream=self.aux_stream_dict[AuxStreamType.MoeFc2Alpha],
+            main_event=self.event_dict[EventType.Main],
+            alpha_event=self.event_dict[EventType.MoeFc2Alpha],
+        )
 
     def run_moe(
         self,

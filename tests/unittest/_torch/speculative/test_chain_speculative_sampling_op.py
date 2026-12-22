@@ -211,6 +211,29 @@ def test_bonus_token_follows_the_last_target() -> None:
     assert tv < 0.02, f"total-variation distance {tv:.4f} from the last target"
 
 
+@pytest.mark.parametrize(
+    "draft,target",
+    [
+        ([0.5, 0.25, 0.25], [0.5, 0.5, 0.0]),
+        ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+    ],
+)
+def test_acceptance_probability_one_survives_uniform_endpoint(draft, target) -> None:
+    """Seed 6267487 makes the first curand_uniform draw exactly 1.0f; a draft
+    with acceptance probability 1 must still be accepted, plus its bonus.
+    The bonus distribution is non-degenerate: the second draw selects token 1,
+    while reusing the first draw (acceptance draw skipped) would select token 0,
+    so this also pins the RNG stream position."""
+    draft_probs = torch.tensor([[draft]], dtype=torch.float32, device=DEV)
+    draft_tokens = torch.zeros(1, 1, dtype=torch.int32, device=DEV)
+    target_probs = torch.tensor([[target, [0.25, 0.25, 0.5]]], dtype=torch.float32, device=DEV)
+    tokens, num_tokens = rejection_sampling_one_model(
+        draft_probs, draft_tokens, target_probs, *_rng(1, seed=6267487)
+    )
+    assert tokens.tolist() == [[0, 1]]
+    assert num_tokens.tolist() == [2]
+
+
 def test_empty_residual_falls_back_to_the_target() -> None:
     """Draft probs that dominate the target leave max(0, p - q) with no mass; the
     correction then comes from the target instead of an out-of-range id."""

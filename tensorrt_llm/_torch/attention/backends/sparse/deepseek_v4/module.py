@@ -993,6 +993,7 @@ def forward_generation_sparse_attn(
         and fused_q_fp8_scale is not None
         and (fused_q_fp8_pe is not None or fused_q_rope_applied)
     )
+    gen_offset = 0
     if use_fused_q_fp8:
         # Suffix slice: the Q branch ran over the whole batch.
         gen_offset = fused_q_fp8_buf.shape[0] - num_tokens
@@ -1114,8 +1115,8 @@ def forward_generation_sparse_attn(
         cu_q_seqlens=cu_q_seqlens,
         cu_kv_seqlens=cu_kv_seqlens,
         fmha_scheduler_counter=fmha_scheduler_counter,
-        mla_bmm1_scale=mla_bmm1_scale,
-        mla_bmm2_scale=mla_bmm2_scale,
+        bmm1_scale=mla_bmm1_scale,
+        bmm2_scale=mla_bmm2_scale,
         quant_q_buffer=quant_q_buffer,
         dsv4_inv_rope_cos_sin_cache=inverse_rope_cos_sin,
         enable_dsv4_epilogue_fusion=enable_dsv4_epilogue_fusion,

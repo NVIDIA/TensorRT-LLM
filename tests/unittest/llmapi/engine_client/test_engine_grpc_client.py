@@ -9,23 +9,30 @@ import asyncio
 import collections
 import contextlib
 import json
+import math
 import struct
 import threading
 import time
+from collections.abc import AsyncIterator, Awaitable
 from http import HTTPStatus
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, TypeVar
 
 import grpc
 import pytest
 from google.protobuf.message import Message as ProtoMessage
 from grpc_health.v1 import health_pb2, health_pb2_grpc
+from test_common.engine_client import make_stub_proxy as _make_stub_proxy
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi.engine_client.grpc import frame_decoder as frame_decoder_mod
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
+    LocalTokenizerFingerprint,
     check_param_domain,
     compare_tokenizer_fingerprint,
     compute_local_tokenizer_fingerprint,
@@ -66,7 +73,55 @@ from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import (
 from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream, SessionClient
 from tensorrt_llm.scheduling_params import SchedulingParams
 
+if TYPE_CHECKING:
+    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
+
+def _register(
+    proxy: GenerationExecutorGrpcProxy,
+    client_id: int,
+    handle: int,
+    request: GenerationRequest | None = None,
+    *,
+    streaming: bool = False,
+) -> GenerationResult:
+    """Register a pending request without a session."""
+    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    handler = proxy._handle_background_error if request is None else None
+    if request is None:
+        request = GenerationRequest(
+            prompt_token_ids=[1],
+            sampling_params=SamplingParams(max_tokens=10 if streaming else 4, end_id=2, pad_id=0),
+            streaming=streaming,
+        )
+    request.set_id(client_id)
+    result = GenerationResult(request, background_error_handler=handler, executor=proxy)
+    proxy._results[client_id] = result
+    proxy._client_to_handle[client_id] = handle
+    proxy._handle_to_client[handle] = client_id
+    proxy._client_session_gen[client_id] = proxy._session_gen
+    return result
+
+
+def _check_prompt_perplexity(result: GenerationResult, mean_logprob: float) -> None:
+    from tensorrt_llm.metrics import MetricNames, RequestEventTiming
+
+    result.record_stats(
+        result.outputs[0],
+        {
+            RequestEventTiming.ARRIVAL_TIME: 1.0,
+            RequestEventTiming.FIRST_TOKEN_TIME: 1.5,
+            RequestEventTiming.LAST_TOKEN_TIME: 2.0,
+        },
+    )
+    assert result.metrics_dict[MetricNames.PREFILL_PERPLEXITY] == pytest.approx(
+        math.exp(-mean_logprob)
+    )
 
 
 class _DummyTokenizer:
@@ -264,24 +319,42 @@ def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
 
     # Without local tokenizer files the proxy still compares the in-memory fields and ignores
     # only the file hashes.
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
-
-    proxy = object.__new__(GenerationExecutorGrpcProxy)
-    proxy._check_fingerprint = True
+    proxy = _make_stub_proxy(check_fingerprint=True)
     proxy._verify_tokenizer_files = False
     proxy._tokenizer = tok
     proxy._hf_model_dir = str(tmp_path)
-    proxy._tokenizer_dir = ""
-    files_only_proto = pb.capabilities_pb2.TokenizerFingerprint()
-    files_only_proto.CopyFrom(proto_fp)
+    files_only_proto = compute_local_tokenizer_fingerprint(tok).to_proto()
     files_only_proto.files_sha256 = b"\x00" * 32
     caps_files_only = _make_caps()
     caps_files_only.tokenizer.CopyFrom(files_only_proto)
     proxy._capabilities = CapabilityCache(caps_files_only)
-    proxy._verify_tokenizer_fingerprint()
+    # The generation config on disk declares an extra EOS, which must not be read.
+    from unittest.mock import patch
+
+    with patch.object(Path, "is_file", side_effect=AssertionError("unexpected file probe")):
+        asyncio.run(proxy._verify_session_tokenizer())
+    caps_files_only.tokenizer.eos_token_ids.append(9)
+    with pytest.raises(EngineStartupError, match="eos_token_ids"):
+        asyncio.run(proxy._verify_session_tokenizer())
+
+    # Combine the tokenizer's 2 with the cached generation EOS without probing either directory.
+    proxy._generation_eos_token_ids = (9,)
+    with patch.object(Path, "is_file", side_effect=AssertionError("unexpected file probe")):
+        asyncio.run(proxy._verify_session_tokenizer())
+    proxy._generation_eos_token_ids = (7,)
+    with pytest.raises(EngineStartupError, match="eos_token_ids"):
+        asyncio.run(proxy._verify_session_tokenizer())
+    proxy._generation_eos_token_ids = ()
     proxy._capabilities = CapabilityCache(caps_bad)
     with pytest.raises(EngineStartupError, match="vocab_size"):
-        proxy._verify_tokenizer_fingerprint()
+        asyncio.run(proxy._verify_session_tokenizer())
+    proxy._tokenizer = SimpleNamespace(vocab_size="invalid")
+    with pytest.raises(EngineStartupError, match="cannot fingerprint"):
+        asyncio.run(proxy._verify_session_tokenizer())
+
+    vocab_only = SimpleNamespace(get_vocab=lambda: {"a": 0, "b": 1})
+    assert compute_local_tokenizer_fingerprint(vocab_only).vocab_size == 2
+    assert compute_local_tokenizer_fingerprint(SimpleNamespace(n_vocab=3)).vocab_size == 3
 
     rng = pb.capabilities_pb2.FloatParamDomain(
         kind=pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE,
@@ -349,7 +422,8 @@ def test_request_mapper_and_capability_validation() -> None:
     assert req.stop.end_id == 2
     assert req.stop.max_tokens == 16
     assert req.output.logprobs == 2
-    assert req.output.logprob_rank is False  # engine caps.logprobs.rank == False
+    assert req.output.HasField("logprob_rank") and not req.output.logprob_rank
+    assert not req.output.HasField("prompt_logprob_rank")  # Inherits generation rank.
     assert req.output.metrics.perf is True
     assert req.kv.cache_salt == "salt-1"
     assert req.trace.traceparent == "00-abc-def-01"
@@ -420,6 +494,42 @@ def test_request_mapper_and_capability_validation() -> None:
         mapper.prepare_request(
             handle=16, prompt_token_ids=[1, 2], sampling_params=sp_lp_unknown, validate=True
         )
+
+
+@pytest.mark.parametrize("prompt", [False, True])
+def test_request_mapper_logprob_rank_defaults(prompt: bool) -> None:
+    """Omitted rank defaults to true, so a mapper must opt out on rankless engines."""
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    cache = CapabilityCache(_make_caps())
+    params = SamplingParams(prompt_logprobs=2) if prompt else SamplingParams(logprobs=2)
+    req = (
+        RequestMapper(cache, tokenizer=_DummyTokenizer())
+        .prepare_request(handle=1, prompt_token_ids=[1], sampling_params=params)
+        .request
+    )
+    rank = "prompt_logprob_rank" if prompt else "logprob_rank"
+    assert req.output.HasField(rank) and not getattr(req.output, rank)
+    req.output.ClearField(rank)
+    with pytest.raises(EngineValidationError) as exc:
+        cache.validate_request(req)
+    assert exc.value.field == f"output.{rank}"
+    assert exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+
+
+@pytest.mark.parametrize("end_id", [-1, 128001, 7])
+def test_request_mapper_explicit_end_id_replaces_model_eos(end_id: int) -> None:
+    """An explicit end id suppresses model EOS defaults while preserving user stops."""
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    mapper = RequestMapper(CapabilityCache(_make_caps()), extra_eos_token_ids=[128001, 128009])
+    req = mapper.prepare_request(
+        handle=1,
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(end_id=end_id, stop_token_ids=[9]),
+    ).request
+    assert req.stop.end_id == end_id
+    assert [list(seq.tokens) for seq in req.stop.sequences] == [[9]]
 
 
 def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> None:
@@ -550,7 +660,7 @@ def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> No
 
     inner_tekken = _InnerTekken()
     outer_wrapper = _OuterMistralWrapper(inner_tekken)
-    entries_outer = tokenize_stop_sequences(outer_wrapper, stop_strings=["END"])
+    entries_outer = tokenize_stop_sequences(outer_wrapper, stop_strings=["END", "END"])
     assert entries_outer == [("END", (40, 41))]
     assert outer_wrapper.outer_calls == [("END", False)]
     assert inner_tekken.calls == []
@@ -559,6 +669,47 @@ def test_request_mapper_omitted_defaults_extra_eos_and_mistral_tokenizer() -> No
     entries_inner = tokenize_stop_sequences(inner_only_wrapper, stop_strings=["END"])
     assert entries_inner == [("END", (30, 31))]
     assert inner_tekken.calls == [("END", False, False)]
+
+
+def test_request_mapper_missing_tokenizer_and_unknown_vocab() -> None:
+    """A missing tokenizer or vocabulary limit must still produce field-specific errors."""
+    caps = _make_caps()
+    caps.model.vocab_size = 0
+    mapper = RequestMapper(CapabilityCache(caps))
+    with pytest.raises(EngineValidationError) as exc:
+        mapper.prepare_request(handle=1, prompt_token_ids=[-1])
+    assert exc.value.field == "prompt_tokens"
+    with pytest.raises(EngineValidationError) as exc:
+        mapper.prepare_request(
+            handle=1, prompt_token_ids=[1], sampling_params=SimpleNamespace(bad="x")
+        )
+    assert exc.value.field == "stop.bad_sequences"
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_request_mapper_conversation_id(supported: bool) -> None:
+    """Only the mapper may omit an unsupported conversation hint."""
+    caps = _make_caps()
+    caps.sched.conversation_id = supported
+    cache = CapabilityCache(caps)
+    req = (
+        RequestMapper(cache)
+        .prepare_request(
+            handle=1,
+            prompt_token_ids=[1],
+            conversation_params=ConversationParams(conversation_id="sess-1"),
+        )
+        .request
+    )
+    if supported:
+        assert req.sched.conversation_id == "sess-1"
+    else:
+        assert not req.sched.HasField("conversation_id")
+        req.sched.conversation_id = "sess-1"
+        with pytest.raises(EngineValidationError) as exc:
+            cache.validate_request(req)
+        assert exc.value.field == "sched.conversation_id"
+        assert exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
 
 
 def _make_sched_caps(
@@ -615,9 +766,62 @@ def test_request_mapper_omits_dp_targeting_without_attention_dp(
     assert not req.HasField("sched")
 
 
-def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
+@pytest.mark.parametrize(
+    "sched, field",
+    [
+        (SchedulingParams(attention_dp_rank=False), "sched.attention_dp_rank"),
+        (SchedulingParams(attention_dp_rank=-1), "sched.attention_dp_rank"),
+        (SimpleNamespace(attention_dp_relax=0), "sched.attention_dp_relax"),
+        (SimpleNamespace(agent_hierarchy=[("planner",)]), "sched.agent_hierarchy"),
+        (SimpleNamespace(agent_hierarchy=[("planner", 1 << 63)]), "sched.agent_hierarchy"),
+    ],
+)
+def test_request_mapper_validates_before_omitting_hints(
+    sched: SchedulingParams | SimpleNamespace, field: str
+) -> None:
+    """Malformed hints fail before the mapper can omit them or invoke protobuf."""
+    mapper = RequestMapper(CapabilityCache(_make_sched_caps(parallel=_NO_ADP)))
+    with pytest.raises(EngineValidationError) as exc:
+        mapper.prepare_request(
+            handle=1, prompt_token_ids=[1], scheduling_params=sched, validate=False
+        )
+    assert exc.value.field == field
+
+
+def test_request_mapper_dp_targeting_defaults() -> None:
+    """Relax defaults are harmless without DP, but an explicit opt-out can require support."""
+    caps = _make_sched_caps(parallel=_NO_ADP)
+    req = _map_sched(caps, SchedulingParams(attention_dp_rank=0), validate=True)
+    assert not req.HasField("sched")
+
+    caps.parallel.attention_dp_enabled = True
+    caps.parallel.attention_dp_size = 4
+    with pytest.raises(EngineValidationError) as exc:
+        _map_sched(caps, SchedulingParams(attention_dp_relax=False), validate=True)
+    assert exc.value.field == "sched.attention_dp_relax"
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [
+        _NO_ADP,
+        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=4, attention_dp_enabled=True),
+    ],
+)
+def test_request_mapper_dp_targeting_kept_when_it_has_effect(
+    parallel: pb.capabilities_pb2.ParallelCapabilities,
+) -> None:
+    """Engines that accept DP targeting receive rank zero unchanged, whatever their topology."""
+    caps = _make_sched_caps(parallel=parallel, dp_targeting=True)
+    sched = SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
+    req = _map_sched(caps, sched, validate=True)
+    assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
+    assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
+
+
+def test_request_mapper_rejects_unsupported_or_out_of_range_dp_rank() -> None:
+    """Nonzero ranks require targeting support and must fit the declared DP size."""
     sched_rank1 = SchedulingParams(attention_dp_rank=1, attention_dp_relax=False)
-    sched_rank0 = SchedulingParams(attention_dp_rank=0, attention_dp_relax=False)
 
     # A nonzero rank on an engine without attention DP is still sent, and rejected.
     no_adp_caps = _make_sched_caps(parallel=_NO_ADP)
@@ -626,16 +830,6 @@ def test_request_mapper_dp_targeting_kept_when_it_has_effect() -> None:
     assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
     with pytest.raises(ValueError, match="sched.attention_dp_rank is not supported"):
         _map_sched(no_adp_caps, sched_rank1, validate=True)
-
-    # Engines that accept DP targeting receive rank 0 unchanged, whatever their topology.
-    for parallel in (
-        pb.capabilities_pb2.ParallelCapabilities(attention_dp_size=4, attention_dp_enabled=True),
-        _NO_ADP,
-    ):
-        targeting_caps = _make_sched_caps(parallel=parallel, dp_targeting=True)
-        req = _map_sched(targeting_caps, sched_rank0, validate=True)
-        assert req.sched.HasField("attention_dp_rank") and req.sched.attention_dp_rank == 0
-        assert req.sched.HasField("attention_dp_relax") and not req.sched.attention_dp_relax
 
     with pytest.raises(ValueError, match=r"attention_dp_rank must be in \[0, 4\), got 4"):
         _map_sched(
@@ -774,6 +968,70 @@ def test_frame_decoder_tokens_logprobs_and_prompt_logprobs() -> None:
         decoder.decode(f_beam)
 
 
+def test_native_iteration_stats_include_disaggregated_request_and_rank_metrics() -> None:
+    """Preserve per-request transfer units and expose rank observations at the top level."""
+    from tensorrt_llm.executor.zmq_wire.control_stats import iteration_stats_from_native
+
+    observations = {
+        "kvTransferOutcomes": {"success": 1, "error": 2, "timeout": 3},
+        "conversationActivity": {"10m": {"unique": 4, "complete": 1}},
+    }
+    stat = pb.stats_pb2.IterationStats(kv_iter_stats_json=json.dumps(observations).encode())
+    transfer = stat.request_stats.add(engine_request_id=1).dis_serving
+    transfer.kv_transfer_ms = 1.25
+    transfer.kv_size_bytes = 2**35 + 3
+    stat.request_stats.add(engine_request_id=2)
+
+    row = iteration_stats_proto_to_native(stat)
+    requests = row["requestStats"]
+    assert isinstance(requests, list) and len(requests) == 2
+    assert requests[0]["disServingStats"] == {"kvCacheTransferMS": 1.25, "kvCacheSize": 2**35 + 3}
+    assert "disServingStats" not in requests[1]
+    assert "kvCacheIterationStats" not in row
+    for key, value in observations.items():
+        assert row[key] == value
+
+    # Engines following stats.proto pack untyped top-level metrics and queue-snapshot flags
+    # into native_extra_json.
+    wire_stat = iteration_stats_from_native(
+        {
+            "iter": 1,
+            **observations,
+            "isQueueSnapshot": True,
+            "hostStepTimeMS": 0.0,
+            "sharedPrefixAttnStats": {"hitCount": 3},
+            "unlistedExtra": 9,
+        }
+    )
+    assert wire_stat.HasField("native_extra_json") and not wire_stat.HasField("kv_iter_stats_json")
+    wire_row = iteration_stats_proto_to_native(wire_stat)
+    for key, value in observations.items():
+        assert wire_row[key] == value
+    assert wire_row["isQueueSnapshot"] is True
+    assert wire_row["sharedPrefixAttnStats"] == {"hitCount": 3}
+    assert "unlistedExtra" not in wire_row
+
+    # kv_iter_stats_json takes precedence over native_extra_json on overlapping non-null keys;
+    # explicit nulls, malformed payloads, and overly deep JSON objects are ignored cleanly.
+    merged_stat = pb.stats_pb2.IterationStats(
+        iter=2,
+        kv_iter_stats_json=json.dumps(
+            {"kvTransferOutcomes": {"success": 9}, "conversationActivity": None}
+        ).encode(),
+        native_extra_json=json.dumps(observations).encode(),
+    )
+    merged_row = iteration_stats_proto_to_native(merged_stat)
+    assert merged_row["kvTransferOutcomes"] == {"success": 9}
+    assert merged_row["conversationActivity"] == observations["conversationActivity"]
+    deep_payload = b'{"kvTransferOutcomes":' + b"[" * 40 + b"1" + b"]" * 40 + b"}"
+    for bad_extra in (b"7", b"\xff", deep_payload):
+        bad_row = iteration_stats_proto_to_native(
+            pb.stats_pb2.IterationStats(iter=3, native_extra_json=bad_extra)
+        )
+        assert bad_row["iter"] == 3
+        assert "kvTransferOutcomes" not in bad_row
+
+
 def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> None:
     async def _run() -> None:
         caps = _make_caps()
@@ -850,7 +1108,7 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
         class _SessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -961,8 +1219,10 @@ def test_session_and_control_client_roundtrip_batching_cancel_and_stats() -> Non
             load = await ctrl.get_load()
             assert load_info_proto_to_iteration_stat(load)["numActiveRequests"] == 2
             stats_resp = await ctrl.get_iteration_stats()
+            assert isinstance(stats_resp, pb.control_pb2.GetIterationStatsResponse)
             assert iteration_stats_proto_to_native(stats_resp.stats[0])["iter"] == 7
             cap_resp = await ctrl.get_kv_capacity()
+            assert isinstance(cap_resp, pb.control_pb2.KvCapacityResponse)
             assert cap_resp.tokens_per_block == 32
 
             sess = SessionClient(channel, endpoint=f"127.0.0.1:{port}")
@@ -1028,7 +1288,7 @@ def test_session_submit_ack_batch_seq_zero_does_not_crash_reader_loop() -> None:
         class _ZeroBatchSeqSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1162,7 +1422,7 @@ def test_session_client_frame_sink_mode_and_error_handling() -> None:
         class _SinkSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1306,7 +1566,10 @@ def test_session_client_frame_sink_mode_and_error_handling() -> None:
                 cancelled_on_server
             )
             drained_stats = sess.drain_iteration_stats()
-            assert len(drained_stats) == 1 and int(drained_stats[0].iter) == 1
+            assert len(drained_stats) == 1
+            stat = drained_stats[0]
+            assert isinstance(stat, pb.stats_pb2.IterationStats)
+            assert int(stat.iter) == 1
         finally:
             if sess is not None:
                 await sess.close(cancel_inflight=True)
@@ -1421,6 +1684,7 @@ def test_finalize_step_responses_direct_and_parity() -> None:
 
     ok_rsp, ok_proxy = finalized[0], via_proxy[0]
     assert ok_rsp.client_id == ok_proxy.client_id == 11
+    assert not isinstance(ok_rsp, ErrorResponse) and not isinstance(ok_proxy, ErrorResponse)
     assert ok_rsp.result is not None and ok_proxy.result is not None
     assert ok_rsp.result.is_final is True and ok_proxy.result.is_final is True
     assert ok_rsp.result.output_token_ids == ok_proxy.result.output_token_ids == [[5, 6]]
@@ -1434,6 +1698,7 @@ def test_finalize_step_responses_direct_and_parity() -> None:
 
     beam_rsp, beam_proxy = finalized[2], via_proxy[2]
     assert beam_rsp.client_id == beam_proxy.client_id == 13
+    assert not isinstance(beam_rsp, ErrorResponse) and not isinstance(beam_proxy, ErrorResponse)
     assert beam_rsp.result is not None and beam_proxy.result is not None
     assert (
         beam_rsp.result.output_token_ids
@@ -1457,7 +1722,7 @@ def test_session_client_frame_sink_unknown_finish_and_exception_isolation() -> N
         class _BadFinishSessionSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -1590,18 +1855,12 @@ def test_session_client_frame_sink_unknown_finish_and_exception_isolation() -> N
 def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Verify metadata-only download, stats/KV contracts, rollback, reassembly, stops, and redaction."""
+    """Check metadata, stats, rollback, reassembly, stop sequences and public errors."""
     import concurrent.futures
 
-    from tensorrt_llm.executor import (
-        GenerationExecutor,
-        GenerationRequest,
-        GenerationResult,
-        RequestError,
-    )
+    from tensorrt_llm.executor import GenerationExecutor, GenerationRequest, RequestError
     from tensorrt_llm.executor.zmq_wire.codec import encode_prompt_logprobs
     from tensorrt_llm.llmapi import RequestOutput
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
     from tensorrt_llm.llmapi.llm_utils import CachedModelLoader
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -1660,13 +1919,10 @@ def test_grpc_proxy_edge_cases_and_contracts(
             captured_proxy_kwargs["endpoint"] = endpoint
             captured_proxy_kwargs.update(kwargs)
 
-        @staticmethod
-        def _resolve_hub_tokenizer_dir(
-            tokenizer_spec: str, *, llm_args: object = None
-        ) -> Path | None:
-            del tokenizer_spec, llm_args
-            return None
+    from unittest.mock import Mock
 
+    download = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.download_hf_partial", download)
     tok_dir = tmp_path / "custom_tok"
     tok_dir.mkdir()
     monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
@@ -1685,6 +1941,18 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert captured_proxy_kwargs["tokenizer_dir"] == tok_dir
     assert captured_proxy_kwargs["verify_tokenizer_files"] is True
 
+    monkeypatch.chdir(tmp_path)
+    GenerationExecutor.create(
+        hf_model_dir=tok_dir, llm_args=SimpleNamespace(tokenizer="./custom_tok/", model=tok_dir)
+    )
+    assert captured_proxy_kwargs["tokenizer_dir"] == tok_dir.resolve()
+    GenerationExecutor.create(
+        hf_model_dir=tmp_path, llm_args=SimpleNamespace(tokenizer="org/model/", model="org/model")
+    )
+    assert captured_proxy_kwargs["tokenizer_dir"] == tmp_path
+    assert captured_proxy_kwargs["verify_tokenizer_files"] is True
+    download.assert_not_called()
+
     # A separate tokenizer source that does not resolve must not be fingerprinted against the
     # model directory's tokenizer files: only the in-memory fields are checked.
     captured_proxy_kwargs.clear()
@@ -1698,22 +1966,30 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert captured_proxy_kwargs["verify_tokenizer_files"] is False
     assert captured_proxy_kwargs["want_iteration_stats"] is False
 
-    # enable_iter_perf_stats on the LLM args opens the session with iteration stats.
-    captured_proxy_kwargs.clear()
-    GenerationExecutor.create(
-        hf_model_dir=tmp_path,
-        model_world_size=8,
-        tokenizer=None,
-        llm_args=SimpleNamespace(tokenizer=None, enable_iter_perf_stats=True),
-        tokenizer_dir=tok_dir,
-    )
-    assert captured_proxy_kwargs["want_iteration_stats"] is True
+    # enable_iter_perf_stats on the LLM args opens the session with iteration stats,
+    # and TRTLLM_DISAGG_ROLE uses normalize_disagg_role (ctx0/gen0/coordinator).
+    for raw_env_role, expected_role in (
+        ("ctx0", "context"),
+        ("gen0", "generation"),
+        ("coordinator", None),
+    ):
+        captured_proxy_kwargs.clear()
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_env_role)
+        GenerationExecutor.create(
+            hf_model_dir=tmp_path,
+            model_world_size=8,
+            tokenizer=None,
+            llm_args=SimpleNamespace(tokenizer=None, enable_iter_perf_stats=True),
+            tokenizer_dir=tok_dir,
+        )
+        assert captured_proxy_kwargs["want_iteration_stats"] is True
+        assert captured_proxy_kwargs["server_role"] == expected_role
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
 
     # A malformed endpoint fails before any tokenizer download is attempted.
-    def _forbid_hub(tokenizer_spec: str, *, llm_args: object = None) -> Path | None:
-        raise AssertionError("tokenizer download must not run for a malformed endpoint")
-
-    monkeypatch.setattr(_DummyProxy, "_resolve_hub_tokenizer_dir", staticmethod(_forbid_hub))
+    download.assert_called_once()
+    assert download.call_args.args == ("org/other-tokenizer",)
+    download.reset_mock()
     monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "bad host:1")
     with pytest.raises(ValueError, match="TLLM_ENGINE_ENDPOINT"):
         GenerationExecutor.create(
@@ -1722,61 +1998,8 @@ def test_grpc_proxy_edge_cases_and_contracts(
             tokenizer=None,
             llm_args=SimpleNamespace(tokenizer="org/other-tokenizer", model="org/model"),
         )
-    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
-
-    # Helper to construct a lightweight proxy instance without starting a real gRPC channel.
-    def _make_stub_proxy() -> GenerationExecutorGrpcProxy:
-        from queue import Queue
-
-        proxy = object.__new__(GenerationExecutorGrpcProxy)
-        proxy.endpoint = "10.23.45.67:50051"
-        proxy._closing = False
-        proxy._shutdown_lock = threading.Lock()
-        proxy.doing_shutdown = False
-        proxy._engine_dead = False
-        proxy._engine_lost_notified = False
-        proxy._on_engine_lost = None
-        proxy._engine_lost_close_task = None
-        proxy._fatal_error = None
-        proxy._error_queue = Queue()
-        proxy._healthy = True
-        proxy._verified_ready = True
-        proxy._reconnecting = False
-        proxy._control_timeout = 2.0
-        proxy._engine_lost_timeout = 5.0
-        proxy._health_poll_interval = 0.2
-        proxy._max_queued_responses = 16384
-        proxy._llm_args = None
-        proxy._tokenizer = None
-        proxy._hf_model_dir = ""
-        proxy._tokenizer_dir = ""
-        proxy._check_fingerprint = False
-        proxy._verify_tokenizer_files = True
-        proxy._cap_notice_gen = 0
-        proxy._session_gen = 1
-        proxy._results = {}
-        proxy._results_lock = threading.Lock()
-        proxy._client_id_lock = threading.Lock()
-        proxy._client_to_handle = {}
-        proxy._handle_to_client = {}
-        proxy._client_session_gen = {}
-        proxy._stop_entries_by_client = {}
-        proxy._frag_states = {}
-        proxy._wire_decode_logged_handles = set()
-        proxy._close_task = None
-        proxy._ack_tasks = set()
-        proxy._health_task = None
-        proxy._session = None
-        proxy._control = None
-        proxy._channel = None
-        proxy._loop = None
-        proxy._thread = None
-        proxy._last_iter_seen_by_rank = {}
-        proxy._last_load_stat_key = None
-        proxy._capabilities = CapabilityCache()
-        proxy._last_client_id = 1
-        proxy.postproc_config = SimpleNamespace(num_postprocess_workers=0)
-        return proxy
+    download.assert_not_called()
+    monkeypatch.undo()
 
     # get_kv_events / aget_kv_events return empty without AssertionError.
     proxy = _make_stub_proxy()
@@ -1899,13 +2122,27 @@ def test_grpc_proxy_edge_cases_and_contracts(
             assert full_batch[-1]["iter"] == 1124
             assert proxy.get_stats(0) == []
 
-            # Repeated aget_stats(timeout=0) timeouts must never lose drained stats.
+            # Zero-timeout async polls use the same 0.25 s cross-thread grace as get_stats(0)
+            # and deliver all pushed stats without dropping rows.
             async def _check_aget_zero_no_drop() -> None:
                 seen_iters: list[int] = []
-                for it in range(2000, 2020):
-                    buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
-                    entries = [e async for e in proxy.aget_stats(timeout=0)]
-                    seen_iters.extend(int(e["iter"]) for e in entries)
+                wait_timeouts: list[float | None] = []
+                orig_wait_for = asyncio.wait_for
+
+                _T = TypeVar("_T")
+
+                async def _spy_wait_for(aw: Awaitable[_T], timeout: float | None = None) -> _T:
+                    wait_timeouts.append(timeout)
+                    return await orig_wait_for(aw, timeout=timeout)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(asyncio, "wait_for", _spy_wait_for)
+                    for it in range(2000, 2020):
+                        buffered_stats.append(pb.stats_pb2.IterationStats(iter=it))
+                        entries = [e async for e in proxy.aget_stats(timeout=0)]
+                        seen_iters.extend(int(e["iter"]) for e in entries)
+                assert len(wait_timeouts) == 20
+                assert all(t == pytest.approx(0.25) for t in wait_timeouts)
                 deadline_a = time.monotonic() + 2.0
                 while len(seen_iters) < 20 and time.monotonic() < deadline_a:
                     more = proxy.get_stats(0)
@@ -1915,34 +2152,42 @@ def test_grpc_proxy_edge_cases_and_contracts(
                 assert seen_iters == list(range(2000, 2020))
 
             asyncio.run(_check_aget_zero_no_drop())
+            assert rpc_calls == []
+
+            # A caller can abandon a completed handoff after a reconnect cleared the buffer.
+            buffered_stats.append(pb.stats_pb2.IterationStats(iter=2020))
+            assert proxy._loop is not None
+            submitted = proxy._submit_fetch_stats(proxy._loop, rpc_timeout=0.0)
+            assert submitted is not None
+            stats_future, abandon = submitted
+            assert [e["iter"] for e in stats_future.result(timeout=2.0)] == [2020]
+            proxy._session_gen += 1
+            proxy._pending_stats_deque.clear()
+            abandon()
+            assert not proxy._pending_stats_deque
 
             # GetIterationStats timeout salvage + busy-loop margin + rank=0 & multi-rank skew:
             # 1) When the proxy loop is briefly busy (0.3 s > 0.1 s RPC timeout), get_stats waits
             #    past the RPC deadline and returns the records in one RPC without dropping them.
             # 2) When a >1,024-record GetIterationStats reply finishes after caller timeout, the
             #    entire batch is buffered into _pending_stats_deque without eviction and delivered
-            #    on the next poll (including explicit rank=0 where since_iter stays None).
+            #    on the next poll, including explicit rank=0 on a single-rank engine.
             # 3) Multi-rank DP skew (>1,024 iters ahead on one rank) also advances without livelock.
             proxy._session = None
             proxy._last_iter_seen_by_rank.clear()
-            proxy._capabilities.update(
-                pb.capabilities_pb2.Capabilities(
-                    metrics=pb.capabilities_pb2.MetricsCapabilities(iteration_stats=True)
-                )
-            )
+            proxy._capabilities.update(_make_sched_caps(parallel=_NO_ADP))
             rpc_stats_rank0 = [
                 pb.stats_pb2.IterationStats(iter=3000 + i, rank=0) for i in range(1030)
             ]
-            rank0_rpc_calls = 0
+            rank0_cursors: list[int | None] = []
 
             async def _rank0_get_iter_stats(
                 *,
                 since_iter: int | None = None,
                 timeout: float | None = None,
             ) -> object:
-                nonlocal rank0_rpc_calls
                 del timeout
-                rank0_rpc_calls += 1
+                rank0_cursors.append(since_iter)
                 remaining = [
                     s for s in rpc_stats_rank0 if since_iter is None or int(s.iter) > since_iter
                 ]
@@ -1961,8 +2206,10 @@ def test_grpc_proxy_edge_cases_and_contracts(
             proxy._loop.call_soon_threadsafe(_hold_loop_300ms)
             assert busy_entered.wait(timeout=2.0)
             busy_batch = proxy.get_stats(timeout=0.1)
-            assert rank0_rpc_calls == 1
+            assert rank0_cursors == [None]
             assert [int(e["iter"]) for e in busy_batch] == list(range(3000, 4030))
+            assert proxy.get_stats(timeout=1.0) == []
+            assert rank0_cursors == [None, 4029]
 
             # Subsequent poll with new rank=0 records past 1,024 must not stall either, and if
             # the caller gives up past the wait margin, the late batch is salvaged whole.
@@ -1999,6 +2246,14 @@ def test_grpc_proxy_edge_cases_and_contracts(
 
             # Multi-rank DP skew: rank 0 lags at iter 100 while rank 1 advances >1,024 iters.
             proxy._last_iter_seen_by_rank.clear()
+            proxy._capabilities.update(
+                _make_sched_caps(
+                    parallel=pb.capabilities_pb2.ParallelCapabilities(
+                        attention_dp_enabled=True, attention_dp_size=3
+                    )
+                )
+            )
+            skew_cursors: list[int | None] = []
             skew_stats = [pb.stats_pb2.IterationStats(iter=100, rank=0)] + [
                 pb.stats_pb2.IterationStats(iter=100 + i, rank=1) for i in range(1, 1150)
             ]
@@ -2009,6 +2264,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
                 timeout: float | None = None,
             ) -> object:
                 del timeout
+                skew_cursors.append(since_iter)
                 return SimpleNamespace(
                     stats=[s for s in skew_stats if since_iter is None or int(s.iter) > since_iter]
                 )
@@ -2019,9 +2275,44 @@ def test_grpc_proxy_edge_cases_and_contracts(
             )
             first_skew = proxy.get_stats(timeout=1.0)
             assert len(first_skew) == 1150
+            skew_stats.append(pb.stats_pb2.IterationStats(iter=12, rank=2))
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [12]
             skew_stats.append(pb.stats_pb2.IterationStats(iter=1250, rank=1))
             next_skew = proxy.get_stats(timeout=1.0)
             assert [int(e["iter"]) for e in next_skew] == [1250]
+            assert skew_cursors == [None, None, 12]
+
+            # Aggregated (rank-unset) stats from an attention-DP engine advance as a single stream.
+            proxy._last_iter_seen_by_rank.clear()
+            proxy._capabilities.update(
+                _make_sched_caps(
+                    parallel=pb.capabilities_pb2.ParallelCapabilities(
+                        attention_dp_enabled=True, attention_dp_size=4
+                    )
+                )
+            )
+            agg_cursors: list[int | None] = []
+            agg_stats = [pb.stats_pb2.IterationStats(iter=50)]
+
+            async def _agg_get_iter_stats(
+                *,
+                since_iter: int | None = None,
+                timeout: float | None = None,
+            ) -> object:
+                del timeout
+                agg_cursors.append(since_iter)
+                return SimpleNamespace(
+                    stats=[s for s in agg_stats if since_iter is None or int(s.iter) > since_iter]
+                )
+
+            proxy._control = SimpleNamespace(
+                get_iteration_stats=_agg_get_iter_stats,
+                get_load=_rec_get_load,
+            )
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [50]
+            agg_stats.append(pb.stats_pb2.IterationStats(iter=51))
+            assert [e["iter"] for e in proxy.get_stats(timeout=1.0)] == [51]
+            assert agg_cursors == [None, 50]
         finally:
             proxy._session = None
             proxy._control = None
@@ -2114,15 +2405,11 @@ def test_grpc_proxy_edge_cases_and_contracts(
             prompt_logprobs_simple_format=True,
         ),
     )
-    req_frag.set_id(1)
-    res_frag = GenerationResult(req_frag, executor=proxy_frag)
-    proxy_frag._results[1] = res_frag
-    proxy_frag._client_to_handle[1] = 101
-    proxy_frag._handle_to_client[101] = 1
-    proxy_frag._client_session_gen[1] = 1
+    res_frag = _register(proxy_frag, 1, 101, req_frag)
 
-    frag1 = encode_prompt_logprobs([-0.1, -0.2], [10, 20], start=0, has_more=True)
-    frag2 = encode_prompt_logprobs([-0.3, -0.4], [30, 40], start=2, has_more=False)
+    # Each entry predicts the next token, including the first generated token.
+    frag1 = encode_prompt_logprobs([-0.1, -0.2], [20, 30], start=0, has_more=True)
+    frag2 = encode_prompt_logprobs([-0.3, -0.4], [40, 5], start=2, has_more=False)
     row1 = wire_codec.FrameRow(
         handle=101,
         seq=0,
@@ -2153,6 +2440,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert out_frag.outputs[0].token_ids == [5, 6]
     assert out_frag.outputs[0].prompt_logprobs == pytest.approx([-0.1, -0.2, -0.3, -0.4])
     assert proxy_frag._frag_states == {}
+    _check_prompt_perplexity(out_frag, -0.25)
 
     # stop_index resolution (extra EOS, user stop_token_id, and string stop mismatch).
     class _MiniTok:
@@ -2169,15 +2457,13 @@ def test_grpc_proxy_edge_cases_and_contracts(
 
     # (a) Extra EOS hit via STOP_SEQUENCE -> rewritten to END_ID (stop_reason=None, untrimmed).
     proxy_stop = _make_stub_proxy()
-    sp_a = SamplingParams(max_tokens=8, end_id=2, pad_id=0, include_stop_str_in_output=False)
+    sp_a = SamplingParams(max_tokens=8)._setup(_DummyTokenizer(), None, None)
+    eos_mapper = RequestMapper(CapabilityCache(_make_caps()), extra_eos_token_ids=[2, 99])
+    mapped_a = eos_mapper.prepare_request(handle=201, prompt_token_ids=[1], sampling_params=sp_a)
+    assert [list(seq.tokens) for seq in mapped_a.request.stop.sequences] == [[99]]
     req_a = GenerationRequest(prompt_token_ids=[1], sampling_params=sp_a)
-    req_a.set_id(1)
-    res_a = GenerationResult(req_a, executor=proxy_stop)
-    proxy_stop._results[1] = res_a
-    proxy_stop._client_to_handle[1] = 201
-    proxy_stop._handle_to_client[201] = 1
-    proxy_stop._client_session_gen[1] = 1
-    proxy_stop._stop_entries_by_client[1] = ([(99, (99,))], set())
+    res_a = _register(proxy_stop, 1, 201, req_a)
+    proxy_stop._stop_entries_by_client[1] = (mapped_a.stop_sequence_entries, set())
     proxy_stop._on_frame_rows(
         1,
         [
@@ -2203,12 +2489,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
         max_tokens=8, end_id=2, pad_id=0, stop_token_ids=[11], include_stop_str_in_output=False
     )
     req_b = GenerationRequest(prompt_token_ids=[1], sampling_params=sp_b)
-    req_b.set_id(2)
-    res_b = GenerationResult(req_b, executor=proxy_stop)
-    proxy_stop._results[2] = res_b
-    proxy_stop._client_to_handle[2] = 202
-    proxy_stop._handle_to_client[202] = 2
-    proxy_stop._client_session_gen[2] = 1
+    res_b = _register(proxy_stop, 2, 202, req_b)
     proxy_stop._stop_entries_by_client[2] = ([(11, (11,))], {11})
     proxy_stop._on_frame_rows(
         2,
@@ -2236,13 +2517,8 @@ def test_grpc_proxy_edge_cases_and_contracts(
     )
     sp_c._stop_word_ids = [[999]]  # Force token-id tail mismatch against engine sequence [12].
     req_c = GenerationRequest(prompt_token_ids=[1], sampling_params=sp_c)
-    req_c.set_id(3)
-    res_c = GenerationResult(req_c, executor=proxy_stop)
+    res_c = _register(proxy_stop, 3, 203, req_c)
     out_c_wrap = RequestOutput._from_generation_result(res_c, "hi", tok)
-    proxy_stop._results[3] = res_c
-    proxy_stop._client_to_handle[3] = 203
-    proxy_stop._handle_to_client[203] = 3
-    proxy_stop._client_session_gen[3] = 1
     proxy_stop._stop_entries_by_client[3] = ([("STOP", (12,))], set())
     proxy_stop._on_frame_rows(
         3,
@@ -2265,22 +2541,9 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert out_c_wrap.outputs[0].text == "foo"
 
     # Internal ERROR rows emit stable, endpoint-free messages without leaking engine addresses.
-    proxy_redact = _make_stub_proxy()
-    req_redact = GenerationRequest(
-        prompt_token_ids=[1],
-        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
-    )
-    req_redact.set_id(1)
-    res_redact = GenerationResult(
-        req_redact,
-        background_error_handler=proxy_redact._handle_background_error,
-        executor=proxy_redact,
-    )
-    proxy_redact._results[1] = res_redact
-    proxy_redact._client_to_handle[1] = 301
-    proxy_redact._handle_to_client[301] = 1
-    proxy_redact._client_session_gen[1] = 1
-    proxy_redact._on_frame_rows(
+    proxy_internal = _make_stub_proxy()
+    res_internal = _register(proxy_internal, 1, 301)
+    proxy_internal._on_frame_rows(
         1,
         [
             wire_codec.FrameRow(
@@ -2299,7 +2562,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
         ],
     )
     with pytest.raises(RequestError) as exc_info:
-        res_redact.result(timeout=5.0)
+        res_internal.result(timeout=5.0)
     err_text = str(exc_info.value)
     assert "10.23.45.67" not in err_text
     assert "192.168.1.9" not in err_text
@@ -2336,20 +2599,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", _forbid_decode)
 
     # (a) SHM PromptLogprobs (as protobuf RowExtra)
-    req_shm_plp = GenerationRequest(
-        prompt_token_ids=[1],
-        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
-    )
-    req_shm_plp.set_id(1)
-    res_shm_plp = GenerationResult(
-        req_shm_plp,
-        background_error_handler=proxy_inline._handle_background_error,
-        executor=proxy_inline,
-    )
-    proxy_inline._results[1] = res_shm_plp
-    proxy_inline._client_to_handle[1] = 401
-    proxy_inline._handle_to_client[401] = 1
-    proxy_inline._client_session_gen[1] = 1
+    res_shm_plp = _register(proxy_inline, 1, 401)
     proxy_inline._on_frame_rows(
         1,
         [
@@ -2438,20 +2688,7 @@ def test_grpc_proxy_edge_cases_and_contracts(
         ],
         start=2,
     ):
-        req_t = GenerationRequest(
-            prompt_token_ids=[1],
-            sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
-        )
-        req_t.set_id(cid_case)
-        res_t = GenerationResult(
-            req_t,
-            background_error_handler=proxy_inline._handle_background_error,
-            executor=proxy_inline,
-        )
-        proxy_inline._results[cid_case] = res_t
-        proxy_inline._client_to_handle[cid_case] = handle_case
-        proxy_inline._handle_to_client[handle_case] = cid_case
-        proxy_inline._client_session_gen[cid_case] = 1
+        res_t = _register(proxy_inline, cid_case, handle_case)
         proxy_inline._on_frame_rows(
             idx_case,
             [
@@ -2471,17 +2708,67 @@ def test_grpc_proxy_edge_cases_and_contracts(
     monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", real_decode_frame_rows)
 
 
+@pytest.mark.parametrize("first_lp", [-0.5, -1600.0])
+def test_prompt_perplexity_with_hidden_first_token(first_lp: float) -> None:
+    """Score the trimmed stop token and isolate unrepresentable perplexity."""
+    from datetime import timedelta
+
+    from tensorrt_llm.executor import GenerationRequest
+    from tensorrt_llm.executor.zmq_wire.codec import encode_prompt_logprobs
+    from tensorrt_llm.metrics import MetricNames
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    proxy = _make_stub_proxy()
+    req = GenerationRequest(
+        prompt_token_ids=[10, 20],
+        sampling_params=SamplingParams(
+            max_tokens=4,
+            end_id=2,
+            pad_id=0,
+            stop_token_ids=[7],
+            prompt_logprobs=0,
+            prompt_logprobs_simple_format=False,
+        ),
+        arrival_time=timedelta(seconds=1),
+    )
+    pending = _register(proxy, 1, 11, req)
+    proxy._stop_entries_by_client[1] = ([(7, (7,))], {7})
+    plp = encode_prompt_logprobs([first_lp, -0.25], [20, 7], start=0, has_more=False)
+    row = wire_codec.FrameRow(
+        handle=11,
+        seq=0,
+        tokens=[7],
+        finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+        stop_index=0,
+        row_flags=wire_codec.ROW_FLAG_FIRST_ROW
+        | wire_codec.ROW_FLAG_SEQ_FINAL
+        | wire_codec.ROW_FLAG_REQUEST_DONE
+        | wire_codec.ROW_FLAG_HAS_EXTRA,
+        extra=pb.output_pb2.RowExtra(
+            prompt_info=pb.output_pb2.PromptInfo(prompt_len=2, prompt_logprobs=plp)
+        ),
+    )
+    proxy._on_frame_rows(1, [row])
+    result = pending.result(timeout=5.0)
+    assert result.outputs[0].token_ids == []
+    assert result.outputs[0].stop_reason == 7
+    assert result.metrics_dict[MetricNames.PROMPT_TOKENS] == 2
+    if first_lp == -0.5:
+        assert result.metrics_dict[MetricNames.PREFILL_PERPLEXITY] == pytest.approx(math.exp(0.375))
+    else:
+        assert MetricNames.PREFILL_PERPLEXITY not in result.metrics_dict
+
+
 def test_grpc_proxy_inline_refs_cancel_reason_and_prompt_logprobs_span() -> None:
     import enum
 
     from tensorrt_llm.executor.zmq_wire.codec import ZmqFinishReason
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import (
-        GenerationExecutorGrpcProxy,
         _check_prompt_logprobs_span,
         _is_cancelled_reason,
     )
 
-    proxy = object.__new__(GenerationExecutorGrpcProxy)
+    proxy = _make_stub_proxy()
 
     def _tensor(**location: object) -> pb.output_pb2.OutputTensor:
         return pb.output_pb2.OutputTensor(
@@ -2518,15 +2805,11 @@ def test_grpc_proxy_inline_refs_cancel_reason_and_prompt_logprobs_span() -> None
 def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Regression suite for GenerationExecutorGrpcProxy lifecycle, mapping and decode edge cases."""
     import datetime
-    from queue import Queue
 
-    from tensorrt_llm.executor import GenerationExecutor, GenerationRequest, GenerationResult
+    from tensorrt_llm.executor import GenerationExecutor, GenerationRequest
     from tensorrt_llm.executor.logprobs import Logprob
     from tensorrt_llm.executor.utils import RequestError
     from tensorrt_llm.executor.zmq_wire.codec import encode_prompt_logprobs
-    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
-    from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import RequestMapper
-    from tensorrt_llm.llmapi.engine_client.grpc.session import SessionClient
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import (
         GenerationExecutorGrpcProxy,
         _arrival_time_to_ns,
@@ -2582,7 +2865,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     )
     mapped_strict = mapper_strict.prepare_request(
         handle=1,
-        request_id="r6",
+        request_id="default-perf",
         prompt_token_ids=[1, 2, 3],
         sampling_params=sp_model_eos,
         validate=True,
@@ -2595,65 +2878,16 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     with pytest.raises(ValueError, match="perf"):
         mapper_strict.prepare_request(
             handle=2,
-            request_id="r6-explicit",
+            request_id="explicit-perf",
             prompt_token_ids=[1, 2, 3],
             sampling_params=sp_explicit_perf,
             validate=True,
         )
 
-    # Helper stub proxy for frame/session-gen/overflow checks.
-    def _make_proxy(*, max_queued_responses: int = 16384) -> GenerationExecutorGrpcProxy:
-        p = object.__new__(GenerationExecutorGrpcProxy)
-        p.endpoint = "127.0.0.1:50051"
-        p._closing = False
-        p._shutdown_lock = threading.Lock()
-        p.doing_shutdown = False
-        p._engine_dead = False
-        p._engine_lost_notified = False
-        p._fatal_error = None
-        p._error_queue = Queue()
-        p._healthy = True
-        p._verified_ready = True
-        p._reconnecting = False
-        p._control_timeout = 2.0
-        p._engine_lost_timeout = 5.0
-        p._health_poll_interval = 0.2
-        p._max_queued_responses = max_queued_responses
-        p._llm_args = None
-        p._tokenizer = None
-        p._hf_model_dir = ""
-        p._tokenizer_dir = ""
-        p._check_fingerprint = False
-        p._cap_notice_gen = 0
-        p._session_gen = 1
-        p._results = {}
-        p._results_lock = threading.Lock()
-        p._client_id_lock = threading.Lock()
-        p._client_to_handle = {}
-        p._handle_to_client = {}
-        p._client_session_gen = {}
-        p._stop_entries_by_client = {}
-        p._frag_states = {}
-        p._wire_decode_logged_handles = set()
-        p._close_task = None
-        p._ack_tasks = set()
-        p._health_task = None
-        p._session = None
-        p._control = None
-        p._channel = None
-        p._loop = None
-        p._thread = None
-        p._last_iter_seen_by_rank = {}
-        p._last_load_stat_key = None
-        p._capabilities = CapabilityCache()
-        p._last_client_id = 1
-        p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
-        return p
-
     # PromptLogprobs start > 0 pads leading None entries AND logprobs=0 with
     # logprobs_simple_format=False preserves dict[int, Logprob] even when rank=False.
-    proxy_r7 = _make_proxy()
-    req_r7 = GenerationRequest(
+    proxy_logprobs = _make_stub_proxy(endpoint="127.0.0.1:50051")
+    req_logprobs = GenerationRequest(
         prompt_token_ids=[10, 20, 30, 40],
         sampling_params=SamplingParams(
             max_tokens=4,
@@ -2665,14 +2899,9 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             prompt_logprobs_simple_format=False,
         ),
     )
-    req_r7.set_id(1)
-    res_r7 = GenerationResult(req_r7, executor=proxy_r7)
-    proxy_r7._results[1] = res_r7
-    proxy_r7._client_to_handle[1] = 11
-    proxy_r7._handle_to_client[11] = 1
-    proxy_r7._client_session_gen[1] = 1
-    partial_plp = encode_prompt_logprobs([-0.5, -0.25], [30, 40], start=2, has_more=False)
-    proxy_r7._on_frame_rows(
+    res_logprobs = _register(proxy_logprobs, 1, 11, req_logprobs)
+    partial_plp = encode_prompt_logprobs([-0.5, -0.25], [40, 7], start=2, has_more=False)
+    proxy_logprobs._on_frame_rows(
         1,
         [
             wire_codec.FrameRow(
@@ -2694,36 +2923,25 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             )
         ],
     )
-    out_r7 = res_r7.result(timeout=5.0)
-    assert out_r7.outputs[0].prompt_logprobs is not None
-    assert len(out_r7.outputs[0].prompt_logprobs) == 4
-    assert out_r7.outputs[0].prompt_logprobs[0] is None
-    assert out_r7.outputs[0].prompt_logprobs[1] is None
-    assert isinstance(out_r7.outputs[0].prompt_logprobs[2], dict)
-    assert isinstance(out_r7.outputs[0].prompt_logprobs[2][30], Logprob)
-    assert out_r7.outputs[0].prompt_logprobs[2][30].logprob == pytest.approx(-0.5)
-    assert isinstance(out_r7.outputs[0].logprobs[0], dict)
-    assert isinstance(out_r7.outputs[0].logprobs[0][7], Logprob)
-    assert out_r7.outputs[0].logprobs[0][7].logprob == pytest.approx(-0.75)
+    logprobs_result = res_logprobs.result(timeout=5.0)
+    output = logprobs_result.outputs[0]
+    assert output.prompt_logprobs is not None
+    assert len(output.prompt_logprobs) == 4
+    assert output.prompt_logprobs[:2] == [None, None]
+    assert isinstance(output.prompt_logprobs[2], dict)
+    assert isinstance(output.prompt_logprobs[2][40], Logprob)
+    assert output.prompt_logprobs[2][40].logprob == pytest.approx(-0.5)
+    assert isinstance(output.prompt_logprobs[3], dict)
+    assert output.prompt_logprobs[3][7].logprob == pytest.approx(-0.25)
+    assert output.logprobs is not None
+    assert isinstance(output.logprobs[0], dict)
+    assert isinstance(output.logprobs[0][7], Logprob)
+    assert output.logprobs[0][7].logprob == pytest.approx(-0.75)
+    _check_prompt_perplexity(logprobs_result, -0.375)
 
     # Unexpected frame_sink exception triggers on_sink_error so GenerationResult never hangs.
-    from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream
-
-    proxy_r4 = _make_proxy()
-    req_r4 = GenerationRequest(
-        prompt_token_ids=[1],
-        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
-    )
-    req_r4.set_id(1)
-    res_r4 = GenerationResult(
-        req_r4,
-        background_error_handler=proxy_r4._handle_background_error,
-        executor=proxy_r4,
-    )
-    proxy_r4._results[1] = res_r4
-    proxy_r4._client_to_handle[1] = 21
-    proxy_r4._handle_to_client[21] = 1
-    proxy_r4._client_session_gen[1] = 1
+    proxy_sink = _make_stub_proxy(endpoint="127.0.0.1:50051")
+    res_sink = _register(proxy_sink, 1, 21)
 
     async def _run_sink_error_direct() -> None:
         ch = grpc.aio.insecure_channel("127.0.0.1:50051")
@@ -2735,7 +2953,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             sc = SessionClient(
                 ch,
                 frame_sink=_boom,
-                on_sink_error=proxy_r4._on_session_sink_error,
+                on_sink_error=proxy_sink._on_session_sink_error,
             )
             stream = RequestStream(sc, 21, pb.common_pb2.PHASE_AGGREGATED)
             sc._inflight[21] = stream
@@ -2758,76 +2976,74 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
 
     asyncio.run(_run_sink_error_direct())
     with pytest.raises(RequestError, match="Failed to decode engine response"):
-        res_r4.result(timeout=5.0)
+        res_sink.result(timeout=5.0)
+
+    # Phased sink error releases accepted context handoff and preserves phase-aware RetryScope.
+    sink_released: list[tuple[str, int]] = []
+    proxy_sink_ctx = _make_stub_proxy(endpoint="127.0.0.1:50051")
+    proxy_sink_ctx._on_release_handoff = lambda inst, rid: sink_released.append((inst, rid))
+    res_sink_ctx = _register(proxy_sink_ctx, 2, 22)
+
+    async def _run_phased_sink_error() -> None:
+        ch = grpc.aio.insecure_channel("127.0.0.1:50051")
+        try:
+            sc = SessionClient(
+                ch,
+                frame_sink=lambda _f, _r: (_ for _ in ()).throw(RuntimeError("ctx sink boom")),
+                on_sink_error=proxy_sink_ctx._on_session_sink_error,
+            )
+            stream = RequestStream(sc, 22, pb.common_pb2.PHASE_CONTEXT_ONLY)
+            stream.sent = True
+            stream.accepted = True
+            proxy_sink_ctx._handoff_tracker().register(
+                2, pb.common_pb2.PHASE_CONTEXT_ONLY, ("ctx-sink", 9902), can_release_gen_key=False
+            )
+            proxy_sink_ctx._handoff_tracker().attach_stream(2, stream)
+            sc._inflight[22] = stream
+            sc._invoke_frame_sink(
+                1,
+                [
+                    wire_codec.FrameRow(
+                        handle=22,
+                        seq=0,
+                        tokens=[],
+                        finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_REQUEST_DONE,
+                    )
+                ],
+            )
+        finally:
+            await ch.close()
+
+    asyncio.run(_run_phased_sink_error())
+    assert sink_released == [("ctx-sink", 9902)]
+    with pytest.raises(EngineRequestError) as exc_sink_ctx:
+        res_sink_ctx.result(timeout=5.0)
+    assert exc_sink_ctx.value.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
 
     # Generation guard blocks stale cancel / abort from pre-reconnect session handle.
-    proxy_r5 = _make_proxy()
-    cancelled_r5: list[tuple[int, int]] = []
-    aborted_r5: list[tuple[int, int]] = []
+    reconnected = _make_stub_proxy(endpoint="127.0.0.1:50051")
+    cancelled: list[tuple[int, int]] = []
+    aborted: list[tuple[int, int]] = []
 
-    class _FakeSessionR5:
+    class _ReconnectedSession:
         def cancel(self, handle: int, *, reason: int = 0) -> None:
-            cancelled_r5.append((handle, reason))
+            cancelled.append((handle, reason))
 
         def abort_inflight_handle(
             self, handle: int, *, reason: int = 0, send_cancel: bool = True
         ) -> None:
             del send_cancel
-            aborted_r5.append((handle, reason))
+            aborted.append((handle, reason))
 
-    proxy_r5._session = _FakeSessionR5()
-    proxy_r5._session_gen = 2
-    proxy_r5._cancel_on_loop(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED, 1)
-    proxy_r5._abort_handle_on_loop(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED, 1)
-    assert cancelled_r5 == []
-    assert aborted_r5 == []
-    proxy_r5._cancel_on_loop(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED, 2)
-    assert cancelled_r5 == [(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)]
-
-    # Slow-consumer queue overflow fails request cleanly and cancels engine handle.
-    proxy_r8 = _make_proxy(max_queued_responses=2)
-    aborted_r8: list[int] = []
-
-    class _FakeSessionR8:
-        def abort_inflight_handle(
-            self, handle: int, *, reason: int = 0, send_cancel: bool = True
-        ) -> None:
-            del reason, send_cancel
-            aborted_r8.append(handle)
-
-    proxy_r8._session = _FakeSessionR8()
-    proxy_r8._thread = threading.current_thread()
-    req_r8 = GenerationRequest(
-        prompt_token_ids=[1],
-        sampling_params=SamplingParams(max_tokens=10, end_id=2, pad_id=0),
-        streaming=True,
-    )
-    req_r8.set_id(1)
-    res_r8 = GenerationResult(
-        req_r8,
-        background_error_handler=proxy_r8._handle_background_error,
-        executor=proxy_r8,
-    )
-    proxy_r8._results[1] = res_r8
-    proxy_r8._client_to_handle[1] = 88
-    proxy_r8._handle_to_client[88] = 1
-    proxy_r8._client_session_gen[1] = 1
-    for step_idx in range(3):
-        proxy_r8._on_frame_rows(
-            step_idx + 1,
-            [
-                wire_codec.FrameRow(
-                    handle=88,
-                    seq=0,
-                    tokens=[10 + step_idx],
-                    finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
-                    row_flags=wire_codec.ROW_FLAG_FIRST_ROW if step_idx == 0 else 0,
-                )
-            ],
-        )
-    assert aborted_r8 == [88]
-    with pytest.raises(RequestError, match="Slow consumer queue overflow"):
-        res_r8.result(timeout=5.0)
+    reconnected._session = _ReconnectedSession()
+    reconnected._session_gen = 2
+    reconnected._cancel_on_loop(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED, 1)
+    reconnected._abort_handle_on_loop(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED, 1)
+    assert cancelled == []
+    assert aborted == []
+    reconnected._cancel_on_loop(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED, 2)
+    assert cancelled == [(1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)]
 
     # download_hf_partial supports org/repo/subfolder via split_hf_repo_subfolder.
     snapshot_calls: list[tuple[str, list[str]]] = []
@@ -2868,22 +3084,9 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
             wait_ready=False,
             start_health_watcher=False,
         )
-    proxy_r12 = _make_proxy()
-    req_r12 = GenerationRequest(
-        prompt_token_ids=[1],
-        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
-    )
-    req_r12.set_id(1)
-    res_r12 = GenerationResult(
-        req_r12,
-        background_error_handler=proxy_r12._handle_background_error,
-        executor=proxy_r12,
-    )
-    proxy_r12._results[1] = res_r12
-    proxy_r12._client_to_handle[1] = 91
-    proxy_r12._handle_to_client[91] = 1
-    proxy_r12._client_session_gen[1] = 1
-    proxy_r12._on_frame_rows(
+    proxy_invalid_seq = _make_stub_proxy(endpoint="127.0.0.1:50051")
+    res_invalid_seq = _register(proxy_invalid_seq, 1, 91)
+    proxy_invalid_seq._on_frame_rows(
         1,
         [
             wire_codec.FrameRow(
@@ -2896,7 +3099,7 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         ],
     )
     with pytest.raises(RequestError, match="Failed to decode engine response"):
-        res_r12.result(timeout=5.0)
+        res_invalid_seq.result(timeout=5.0)
 
 
 def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
@@ -2907,65 +3110,10 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     Truncation by truncate_prompt_tokens happens before the GenerationResult is built.
     """
     from collections.abc import Coroutine
-    from queue import Queue
 
-    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.executor import GenerationRequest
     from tensorrt_llm.executor.utils import EngineDeadError, RequestError
-    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
     from tensorrt_llm.sampling_params import SamplingParams
-
-    def _make_proxy() -> GenerationExecutorGrpcProxy:
-        p = object.__new__(GenerationExecutorGrpcProxy)
-        p.endpoint = "10.23.45.67:50051"
-        p._closing = False
-        p._shutdown_lock = threading.Lock()
-        p.doing_shutdown = False
-        p._engine_dead = False
-        p._engine_lost_notified = False
-        p._on_engine_lost = None
-        p._fatal_error = None
-        p._error_queue = Queue()
-        p._healthy = True
-        p._verified_ready = True
-        p._reconnecting = False
-        p._control_timeout = 2.0
-        p._max_queued_responses = 16384
-        p._llm_args = None
-        p._session = None
-        p._loop = None
-        p._thread = None
-        p._session_gen = 1
-        p._results = {}
-        p._results_lock = threading.Lock()
-        p._client_id_lock = threading.Lock()
-        p._client_to_handle = {}
-        p._handle_to_client = {}
-        p._client_session_gen = {}
-        p._stop_entries_by_client = {}
-        p._frag_states = {}
-        p._wire_decode_logged_handles = set()
-        p._capabilities = CapabilityCache()
-        p._last_client_id = 1
-        p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
-        return p
-
-    def _register(
-        proxy: GenerationExecutorGrpcProxy, client_id: int, handle: int
-    ) -> GenerationResult:
-        req = GenerationRequest(
-            prompt_token_ids=[1],
-            sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
-        )
-        req.set_id(client_id)
-        res = GenerationResult(
-            req, background_error_handler=proxy._handle_background_error, executor=proxy
-        )
-        proxy._results[client_id] = res
-        proxy._client_to_handle[client_id] = handle
-        proxy._handle_to_client[handle] = client_id
-        proxy._client_session_gen[client_id] = 1
-        return res
 
     def _error_row(
         handle: int,
@@ -2994,8 +3142,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
 
     # A non-fatal client-fault ERROR row reaches the caller as EngineRequestError with its
     # proto-allowlisted field and static public message (never echoing embedded endpoints).
-    proxy = _make_proxy()
-    proxy.endpoint = "dns:///sampling"
+    proxy = _make_stub_proxy(endpoint="dns:///sampling")
     res_row = _register(proxy, 1, 101)
     proxy._on_frame_rows(
         1,
@@ -3009,13 +3156,13 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     )
     with pytest.raises(EngineRequestError) as row_exc:
         res_row.result(timeout=5.0)
-    assert isinstance(row_exc.value, RequestError)
     assert row_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert row_exc.value.field == "sampling.top_k"
     assert row_exc.value.status_code == HTTPStatus.BAD_REQUEST
     assert row_exc.value.engine_message == error_code_to_public_message(
         pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     )
+    assert isinstance(row_exc.value, RequestError)
     assert "10.23.45.67" not in str(row_exc.value)
     assert "/run/private/engine.sock" not in str(row_exc.value)
     assert isinstance(res_row.error, str) and "sampling.top_k" in res_row.error
@@ -3044,7 +3191,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
 
     # An engine_fatal ERROR row fails the request with its typed error (withholding raw detail
     # and suppressing field), then fails every other pending request and blocks new submissions.
-    proxy_fatal = _make_proxy()
+    proxy_fatal = _make_stub_proxy()
     res_fatal = _register(proxy_fatal, 1, 201)
     res_other = _register(proxy_fatal, 2, 202)
     proxy_fatal._on_frame_rows(
@@ -3069,16 +3216,17 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     with pytest.raises(EngineDeadError):
         res_other.result(timeout=5.0)
     # An engine_fatal row whose own request is no longer pending still fails the engine.
-    proxy_gone = _make_proxy()
+    proxy_gone = _make_stub_proxy()
     res_gone_other = _register(proxy_gone, 2, 402)
     proxy_gone._on_frame_rows(1, [_error_row(401, engine_fatal=True)])
     assert proxy_gone._engine_dead
     with pytest.raises(EngineDeadError):
         res_gone_other.result(timeout=5.0)
     # ERROR_CODE_UNSPECIFIED is normalized to ERROR_CODE_INTERNAL like SubmitAck errors.
-    proxy_unspec = _make_proxy()
+    proxy_unspec = _make_stub_proxy()
     res_unspec = _register(proxy_unspec, 1, 501)
     unspec_row = _error_row(501, engine_fatal=False)
+    assert isinstance(unspec_row.extra, pb.output_pb2.RowExtra)
     unspec_row.extra.error.code = pb.common_pb2.ERROR_CODE_UNSPECIFIED
     unspec_row.extra.error.ClearField("field")
     proxy_unspec._on_frame_rows(1, [unspec_row])
@@ -3104,7 +3252,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             raise self._exc
 
     for fatal in (False, True):
-        proxy_ack = _make_proxy()
+        proxy_ack = _make_stub_proxy()
         res_ack = _register(proxy_ack, 1, 301)
         res_ack_other = _register(proxy_ack, 2, 302)
         rejected = error_info_to_exception(
@@ -3135,7 +3283,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             assert 2 in proxy_ack._results
 
     # A fatal SubmitAck rejection for a request that is no longer pending still fails the engine.
-    proxy_ack_gone = _make_proxy()
+    proxy_ack_gone = _make_stub_proxy()
     asyncio.run(
         proxy_ack_gone._watch_stream_accepted(
             7,
@@ -3146,9 +3294,18 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     )
     assert proxy_ack_gone._engine_dead
 
+    failed = _make_stub_proxy()
+    first = _register(failed, 1, 701)
+    second = _register(failed, 2, 702)
+    cause = RuntimeError("engine lost")
+    failed._fail_all_pending_results(EngineDeadError(cause))
+    err1, err2 = first.queue.get(timeout=1), second.queue.get(timeout=1)
+    assert isinstance(err1, EngineDeadError) and isinstance(err2, EngineDeadError)
+    assert err1 is not err2 and err1.root_cause is err2.root_cause is cause
+
     # Untyped str passed to _fail_all_pending_results is converted to a static INTERNAL error,
     # and _typed_row_errors maps post-processing decode failures vs untyped strings distinctly.
-    proxy_str = _make_proxy()
+    proxy_str = _make_stub_proxy()
     res_str = _register(proxy_str, 1, 601)
     proxy_str._fail_all_pending_results("raw disconnect on 10.23.45.67:50051")
     with pytest.raises(EngineRequestError) as str_exc:
@@ -3157,6 +3314,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert "10.23.45.67" not in str(str_exc.value)
 
     from tensorrt_llm.executor.utils import ErrorResponse as _ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse
     from tensorrt_llm.llmapi.engine_client._error_policy import (
         PUBLIC_DECODE_ERROR_MESSAGE as _PUB_DECODE,
     )
@@ -3172,6 +3330,39 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert isinstance(typed_dec[0], _ErrorResponse)
     assert isinstance(typed_dec[0].error_msg, EngineRequestError)
     assert typed_dec[0].error_msg.engine_message == _PUB_DECODE
+    assert typed_dec[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_NONE
+
+    typed_dec_ctx = proxy_str._typed_row_errors(
+        [_ErrorResponse(13, "Failed to decode response payload", 13)],
+        [],
+        decode_error_client_ids={13},
+        client_phases={13: int(pb.common_pb2.PHASE_CONTEXT_ONLY)},
+    )
+    assert isinstance(typed_dec_ctx[0], _ErrorResponse)
+    assert isinstance(typed_dec_ctx[0].error_msg, EngineRequestError)
+    assert typed_dec_ctx[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+
+    typed_gen_row = proxy_str._typed_row_errors(
+        [_ErrorResponse(14, "kv transfer failed", 14)],
+        [
+            ZmqStepResponse(
+                client_id=14,
+                request_id=14,
+                result=None,
+                error_msg="kv transfer failed",
+                error_info={
+                    "code": int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED),
+                    "retry_scope": int(pb.common_pb2.RETRY_SCOPE_NONE),
+                    "message": "kv transfer failed",
+                },
+                frame_seq=1,
+            )
+        ],
+        client_phases={14: int(pb.common_pb2.PHASE_GENERATION_ONLY)},
+    )
+    assert isinstance(typed_gen_row[0], _ErrorResponse)
+    assert isinstance(typed_gen_row[0].error_msg, EngineRequestError)
+    assert typed_gen_row[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
 
     typed_untyped = proxy_str._typed_row_errors(
         [_ErrorResponse(12, "leak 10.23.45.67:50051", 12)],
@@ -3185,10 +3376,13 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     # _on_session_disconnect classifies slow-consumer UNAVAILABLE as SLOW_CONSUMER (503) with
     # PHASE_AGGREGATED retry scope and delivers distinct EngineRequestError instances per pending
     # request (avoiding shared-traceback O(N^2) growth when re-raised across concurrent callers).
-    proxy_sc = _make_proxy()
+    # Unread rows already queued before the disconnect are preserved ahead of the terminal error.
+    proxy_sc = _make_stub_proxy()
     res_sc_1 = _register(proxy_sc, 1, 701)
     res_sc_2 = _register(proxy_sc, 2, 702)
     res_sc_3 = _register(proxy_sc, 3, 703)
+    backlog = object()
+    res_sc_1.queue.put(backlog)
     proxy_sc._on_session_disconnect(
         grpc.aio.AioRpcError(
             grpc.StatusCode.UNAVAILABLE,
@@ -3197,6 +3391,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
             details="session closed: slow consumer on 10.23.45.67:50051",
         )
     )
+    assert res_sc_1.queue.get_nowait() is backlog
     sc_errs: list[EngineRequestError] = []
     for pending_res in (res_sc_1, res_sc_2, res_sc_3):
         with pytest.raises(EngineRequestError) as sc_exc:
@@ -3208,8 +3403,18 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
         sc_errs.append(sc_exc.value)
     assert len({id(e) for e in sc_errs}) == 3
 
+    proxy_dead = _make_stub_proxy()
+    proxy_dead._engine_dead = True
+    res_dead = _register(proxy_dead, 1, 704)
+    dead_backlog = object()
+    res_dead.queue.put(dead_backlog)
+    proxy_dead._on_session_disconnect(None)
+    assert res_dead.queue.get_nowait() is dead_backlog
+    with pytest.raises(EngineDeadError):
+        res_dead.result(timeout=5.0)
+
     # truncate_prompt_tokens on a token-id prompt is reflected in the GenerationResult.
-    proxy_trunc = _make_proxy()
+    proxy_trunc = _make_stub_proxy()
 
     def _fake_run_coro_sync(
         coro: Coroutine[object, object, object], timeout: float | None = None
@@ -3227,17 +3432,67 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert list(res_trunc.prompt_token_ids) == [14, 15]
 
 
-def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
-    """Remote-frontend prompt limits, arrival-time clock scope and the shutdown sweep.
+def test_a_remote_invalid_argument_logs_as_a_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Both request-error loggers treat a remote non-fatal INVALID_ARGUMENT as a rejection.
 
-    Remote frontends skip local prompt limits, send arrival time only over a Unix socket and
-    fail pending results at shutdown even when the caller holds the results lock.
+    The decoder logs the engine's withheld raw text once; the server logs the
+    request's outcome once.
     """
-    from queue import Queue
+    import logging
 
-    from tensorrt_llm.executor import GenerationRequest, GenerationResult
-    from tensorrt_llm.executor.utils import EngineDeadError
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+    import tensorrt_llm.serve.openai_server as openai_server
+    from tensorrt_llm.executor.utils import is_request_rejection
+    from tensorrt_llm.llmapi.utils import print_traceback_on_error
+
+    logged = []
+    for level in ("error", "warning"):
+        monkeypatch.setattr(openai_server.logger, level, lambda msg, lv=level: logged.append(lv))
+    invalid, internal = pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, pb.common_pb2.ERROR_CODE_INTERNAL
+    for code, fatal, rejected in (
+        (invalid, False, True),
+        (invalid, True, False),
+        (internal, False, False),
+    ):
+        logged.clear()
+        caplog.clear()
+        with caplog.at_level(
+            logging.WARNING, logger="tensorrt_llm.llmapi.engine_client.grpc.errors"
+        ):
+            error = error_info_to_exception(
+                pb.common_pb2.ErrorInfo(code=code, message="raw detail", engine_fatal=fatal)
+            )
+        assert [(r.name, r.levelname, "raw detail" in r.getMessage()) for r in caplog.records] == [
+            (
+                "tensorrt_llm.llmapi.engine_client.grpc.errors",
+                "WARNING" if rejected else "ERROR",
+                True,
+            )
+        ]
+
+        @print_traceback_on_error
+        def fail() -> None:
+            raise error
+
+        try:
+            fail()
+        except EngineRequestError as e:
+            openai_server._log_request_error(e)
+        assert logged == ["warning" if rejected else "error"]
+        assert ("Traceback" in capfd.readouterr().err) != rejected
+
+    class Lookalike(Exception):
+        code_name, engine_fatal = "ERROR_CODE_INVALID_ARGUMENT", False
+
+    assert not is_request_rejection(Lookalike("bad"))  # only a request error can be a rejection
+
+
+def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
+    """Check remote prompt limits, arrival timestamps and synchronous shutdown."""
+    from tensorrt_llm.executor.utils import EngineDeadError, RequestRejectedError
     from tensorrt_llm.llmapi.llm import LLM
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -3254,6 +3509,11 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
             )
 
     _RemoteArgsLLM()._check_arguments(20000, SamplingParams(max_tokens=4), is_gen_only=False)
+    # A local frontend refuses the same prompt as a client error.
+    local = _RemoteArgsLLM()
+    local._is_remote_engine_frontend = False
+    with pytest.raises(RequestRejectedError, match="should not exceed max_num_tokens"):
+        local._check_arguments(20000, SamplingParams(max_tokens=4), is_gen_only=False)
 
     # arrival_time_ns is a same-machine stamp: only Unix-socket endpoints receive it.
     for endpoint, expected in (
@@ -3262,52 +3522,158 @@ def test_grpc_proxy_remote_frontend_limits_clock_and_shutdown_sweep() -> None:
         ("127.0.0.1:50051", False),
         ("dns:///engine:50051", False),
     ):
-        p = object.__new__(GenerationExecutorGrpcProxy)
-        p.endpoint = endpoint
-        assert p._endpoint_is_local_socket() is expected
+        assert _make_stub_proxy(endpoint=endpoint)._endpoint_is_local_socket() is expected
 
-    # shutdown() run from a thread that already holds _results_lock (a GC finalizer on the
-    # event-loop thread) must not deadlock; the pending result is failed once it is released.
-    proxy = object.__new__(GenerationExecutorGrpcProxy)
-    proxy.endpoint = "127.0.0.1:50051"
-    proxy._closing = False
-    proxy._shutdown_lock = threading.Lock()
-    proxy.doing_shutdown = False
-    proxy._engine_dead = False
-    proxy._fatal_error = None
-    proxy._error_queue = Queue()
-    proxy._healthy = True
-    proxy._verified_ready = True
-    proxy._loop = None
-    proxy._thread = None
-    proxy._close_task = None
-    proxy._results = {}
-    proxy._results_lock = threading.Lock()
-    proxy._client_to_handle = {}
-    proxy._handle_to_client = {}
-    proxy._client_session_gen = {}
-    proxy._stop_entries_by_client = {}
-    proxy._frag_states = {}
-    proxy._wire_decode_logged_handles = set()
-    req = GenerationRequest(
-        prompt_token_ids=[1],
-        sampling_params=SamplingParams(max_tokens=4, end_id=2, pad_id=0),
+    # With both locks available, shutdown must finish the sweep before it returns.
+    proxy = _make_stub_proxy()
+    pending = _register(proxy, 1, 101)
+    proxy.shutdown()
+    with pytest.raises(EngineDeadError):
+        pending.result(timeout=0)
+
+
+@pytest.mark.parametrize("held_lock", ["none", "results", "queue"])
+def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
+    """Shutdown sweeps inline when locks are free and defers when either lock is held."""
+    from tensorrt_llm.executor.utils import EngineDeadError
+
+    writers: list[threading.Thread] = []
+
+    class _RecordingQueue(Queue[object]):
+        def put(self, item: object, block: bool = True, timeout: float | None = None) -> None:
+            writers.append(threading.current_thread())
+            super().put(item, block, timeout)
+
+    proxy = _make_stub_proxy()
+    pending = _register(proxy, 1, 101)
+    queue = _RecordingQueue()
+    pending.queue = queue
+    lock = (
+        None
+        if held_lock == "none"
+        else (proxy._results_lock if held_lock == "results" else queue.mutex)
     )
-    req.set_id(1)
-    pending = GenerationResult(req, executor=proxy)
-    proxy._results[1] = pending
-    finished = threading.Event()
+
+    def _shutdown_maybe_holding_lock() -> None:
+        if lock is None:
+            proxy.shutdown()
+        else:
+            with lock:
+                proxy.shutdown()
+
+    caller = threading.Thread(target=_shutdown_maybe_holding_lock, daemon=True)
+    caller.start()
+    caller.join(timeout=2.0)
+    assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
+    with pytest.raises(EngineDeadError):
+        pending.result(timeout=2.0)
+    (sweeper,) = writers
+    if lock is None:
+        assert sweeper is caller
+    else:
+        sweeper.join(timeout=2.0)
+        assert sweeper.daemon and not sweeper.is_alive()
+        assert sweeper is not caller
+    assert not proxy._results
+
+
+def test_grpc_proxy_shutdown_can_retry_after_thread_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused sweep must not turn a later shutdown into a no-op."""
+    from tensorrt_llm.executor.utils import EngineDeadError
+
+    proxy = _make_stub_proxy()
+    pending = _register(proxy, 1, 101)
+    real_start = threading.Thread.start
+    errors: list[BaseException] = []
+
+    def _reject_start(thread: threading.Thread) -> None:
+        if thread.name == "grpc_proxy_shutdown_sweep":
+            raise RuntimeError("cannot create thread")
+        real_start(thread)
 
     def _shutdown_holding_lock() -> None:
         with proxy._results_lock:
-            proxy.shutdown()
-        finished.set()
+            try:
+                proxy.shutdown()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
 
-    caller = threading.Thread(target=_shutdown_holding_lock, daemon=True)
-    caller.start()
-    assert finished.wait(timeout=30.0), "shutdown() deadlocked while holding _results_lock"
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", _reject_start)
+        caller = threading.Thread(target=_shutdown_holding_lock, daemon=True)
+        caller.start()
+        caller.join(timeout=2.0)
+    assert not caller.is_alive(), "shutdown blocked on a lock held by its caller"
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert "cannot create thread" in str(errors[0])
+    proxy.shutdown()
     with pytest.raises(EngineDeadError):
-        pending.result(timeout=10.0)
+        pending.result(timeout=0)
+    assert not proxy._results
+
+
+def test_grpc_proxy_frame_row_remap_preserves_all_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remapping handle or stop reason keeps every FrameRow field intact without mutating input."""
+    import copy
+    import dataclasses
+
+    from tensorrt_llm.executor import GenerationRequest
+    from tensorrt_llm.llmapi.engine_client import grpc_proxy as grpc_proxy_mod
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    proxy = _make_stub_proxy()
+    req = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(use_beam_search=True, best_of=4, n=4, max_tokens=4),
+    )
+    _register(proxy, 42, 7, req)
+    proxy._stop_entries_by_client[42] = ([(99, (99,))], set())
+    captured: list[wire_codec.FrameRow] = []
+
+    def _capture_decode(
+        rows: list[wire_codec.FrameRow], *_args: object, **_kwargs: object
+    ) -> list[object]:
+        captured.extend(rows)
+        return []
+
+    monkeypatch.setattr(grpc_proxy_mod, "_decode_frame_rows", _capture_decode)
+    row = wire_codec.FrameRow(
+        handle=7,
+        tokens=[11, 12],
+        finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+        seq=3,
+        stop_index=0,
+        replace_from=1,
+        cum_logprob=-1.25,
+        decoding_iter=5,
+        cached_tokens=8,
+        lp_sampled=[-0.5, -0.75],
+        lp_rank=[1, 2],
+        lp_topk=[[(11, -0.5)], [(12, -0.75)]],
+        extra=pb.output_pb2.RowExtra(),
+        avg_decoded_tokens_per_iter=2.5,
+    )
+    original = copy.deepcopy(row)
+    proxy._on_frame_rows(1, [row])
+    assert len(captured) == 1
+    remapped = captured[0]
+    assert remapped is not row
+    assert row.handle == 7
+    assert row.finish == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE
+    assert row.stop_index == 0
+    assert remapped.handle == 42
+    assert remapped.finish == pb.common_pb2.FINISH_REASON_END_ID
+    assert remapped.stop_index == wire_codec.NO_STOP_INDEX
+    for field in dataclasses.fields(wire_codec.FrameRow):
+        assert getattr(row, field.name) == getattr(original, field.name), field.name
+        if field.name in ("handle", "finish", "stop_index"):
+            continue
+        assert getattr(remapped, field.name) == getattr(original, field.name), field.name
 
 
 def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:
@@ -3317,7 +3683,6 @@ def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:
 
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import (
         _MAX_CONTINUATION_ENTRIES,
-        GenerationExecutorGrpcProxy,
         _FragmentAssemblyState,
     )
 
@@ -3363,7 +3728,7 @@ def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:
         state.feed_prompt_logprobs(last)
 
     # REQUEST_DONE rejects a sibling sequence that is still waiting for continuation rows.
-    proxy = object.__new__(GenerationExecutorGrpcProxy)
+    proxy = _make_stub_proxy()
     pending = _FragmentAssemblyState()
     pending.plp_active = True
     proxy._frag_states = {(5, 1): pending}
@@ -3379,73 +3744,9 @@ def test_grpc_proxy_review_followups_end_id_pickle_and_fragments() -> None:
 
 def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     """Pin engine-lost teardown, typed slow-consumer errors, perf gating and state cleanup."""
-    from queue import Queue
-
-    from tensorrt_llm.executor import GenerationRequest, GenerationResult
+    from tensorrt_llm.executor.utils import RequestError
     from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import perf_metrics_emitted
-    from tensorrt_llm.llmapi.engine_client.grpc_proxy import (
-        GenerationExecutorGrpcProxy,
-        _FragmentAssemblyState,
-    )
-    from tensorrt_llm.sampling_params import SamplingParams
-
-    def _make_proxy(*, max_queued_responses: int = 16384) -> GenerationExecutorGrpcProxy:
-        p = object.__new__(GenerationExecutorGrpcProxy)
-        p.endpoint = "127.0.0.1:50051"
-        p._closing = False
-        p._shutdown_lock = threading.Lock()
-        p.doing_shutdown = False
-        p._engine_dead = False
-        p._engine_lost_notified = False
-        p._on_engine_lost = None
-        p._fatal_error = None
-        p._error_queue = Queue()
-        p._healthy = True
-        p._verified_ready = True
-        p._reconnecting = False
-        p._control_timeout = 2.0
-        p._health_poll_interval = 0.0
-        p._max_queued_responses = max_queued_responses
-        p._llm_args = None
-        p._session_gen = 1
-        p._results = {}
-        p._results_lock = threading.Lock()
-        p._client_to_handle = {}
-        p._handle_to_client = {}
-        p._client_session_gen = {}
-        p._stop_entries_by_client = {}
-        p._frag_states = {}
-        p._wire_decode_logged_handles = set()
-        p._health_task = None
-        p._close_task = None
-        p._engine_lost_close_task = None
-        p._session = None
-        p._control = None
-        p._loop = None
-        p._thread = None
-        p._cap_notice_gen = 0
-        p._server_info_cache = None
-        p._capabilities = CapabilityCache()
-        p.postproc_config = SimpleNamespace(num_postprocess_workers=0)
-        return p
-
-    def _register(
-        proxy: GenerationExecutorGrpcProxy, client_id: int, handle: int
-    ) -> GenerationResult:
-        req = GenerationRequest(
-            prompt_token_ids=[1],
-            sampling_params=SamplingParams(max_tokens=10, end_id=2, pad_id=0),
-            streaming=True,
-        )
-        req.set_id(client_id)
-        res = GenerationResult(
-            req, background_error_handler=proxy._handle_background_error, executor=proxy
-        )
-        proxy._results[client_id] = res
-        proxy._client_to_handle[client_id] = handle
-        proxy._handle_to_client[handle] = client_id
-        proxy._client_session_gen[client_id] = 1
-        return res
+    from tensorrt_llm.llmapi.engine_client.grpc_proxy import _FragmentAssemblyState
 
     def _token_row(handle: int, token: int, *, first: bool) -> wire_codec.FrameRow:
         return wire_codec.FrameRow(
@@ -3464,7 +3765,7 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
             health_calls.append(timeout)
             return SimpleNamespace(state=pb.control_pb2.HEALTH_STATE_SERVING)
 
-    watched = _make_proxy()
+    watched = _make_stub_proxy(health_poll_interval=0.0)
     watched._control = _Control()
     watched._engine_dead = True
     asyncio.run(asyncio.wait_for(watched._watch_health(), timeout=2.0))
@@ -3478,7 +3779,7 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
             closed.append(cancel_inflight)
 
     async def _lose_engine() -> asyncio.Task[None]:
-        p = _make_proxy()
+        p = _make_stub_proxy()
         p._loop = asyncio.get_running_loop()
         p._session = _Session()
         p._health_task = asyncio.create_task(asyncio.sleep(30))
@@ -3495,7 +3796,7 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     assert closed == [True]
 
     # Slow-consumer overflow fails with a typed 503 error ahead of the unread backlog.
-    overflow = _make_proxy(max_queued_responses=2)
+    overflow = _make_stub_proxy(max_queued_responses=2)
     aborted: list[int] = []
 
     class _AbortSession:
@@ -3507,7 +3808,7 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
 
     overflow._session = _AbortSession()
     overflow._thread = threading.current_thread()
-    res = _register(overflow, 1, 88)
+    res = _register(overflow, 1, 88, streaming=True)
     for step_idx in range(3):
         overflow._on_frame_rows(step_idx + 1, [_token_row(88, 10 + step_idx, first=step_idx == 0)])
     assert aborted == [88]
@@ -3518,6 +3819,8 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
         res.result(timeout=5.0)
     assert overflow_exc.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
     assert overflow_exc.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert overflow_exc.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+    assert isinstance(overflow_exc.value, RequestError)
 
     # The time breakdown follows the same perf gate as RequestMapper.
     from_args = SimpleNamespace(return_perf_metrics=True, _return_perf_metrics_from_llm_args=True)
@@ -3538,20 +3841,75 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
                 grpc.StatusCode.UNAVAILABLE, grpc.aio.Metadata(), grpc.aio.Metadata(), "down"
             )
 
-    stale = _make_proxy()
+    stale = _make_stub_proxy(check_fingerprint=True)
     stale._control = _FailingControl()
     stale._server_info_cache = object()
-    stale._last_iter_seen_by_rank = {}
-    stale._last_load_stat_key = None
-    stale._verify_tokenizer_fingerprint = lambda: None
-    stale._build_request_mapper = lambda: None
+    loop_thread = threading.current_thread()
+
+    stale._tokenizer = _DummyTokenizer()
+    stale._capabilities.update(_make_caps())
+    stale._capabilities.capabilities.tokenizer.eos_token_ids.append(2)
+
+    def _close_during_check() -> LocalTokenizerFingerprint | None:
+        assert threading.current_thread() is not loop_thread
+        stale._closing = True
+        return compute_local_tokenizer_fingerprint(_DummyTokenizer())
+
+    stale._compute_local_tokenizer_fingerprint = _close_during_check
+    stale._build_request_mapper = lambda: pytest.fail("rebuilding mapper during shutdown")
     asyncio.run(stale._on_session_reconnected())
     assert stale._server_info_cache is None
+    assert stale._closing
+
+    async def _change_during_verification(mode: str) -> None:
+        p = _make_stub_proxy(check_fingerprint=True)
+        p._tokenizer = _DummyTokenizer()
+        p._verify_tokenizer_files = False
+        p._generation_eos_token_ids = (9,)
+        p._last_iter_seen_by_rank = {0: 100}
+        caps_init = _make_caps()
+        caps_init.tokenizer.eos_token_ids.extend([2, 9])
+        caps_init.tokenizer.files_sha256 = b"\x01" * 32
+        p._capabilities.update(caps_init)
+        loop = asyncio.get_running_loop()
+        orig_compute = p._compute_local_tokenizer_fingerprint
+
+        def _update() -> None:
+            caps = _make_caps()
+            if mode == "reordered_and_hash":
+                caps.tokenizer.eos_token_ids.extend([9, 2])
+                caps.tokenizer.files_sha256 = b"\x02" * 32
+            elif mode == "cleared":
+                caps.ClearField("tokenizer")
+            else:
+                caps.tokenizer.eos_token_ids.extend([2, 7])
+            p._capabilities.update(caps)
+            p._collect_new_iteration_stats([pb.stats_pb2.IterationStats(iter=1, rank=0)])
+
+        def _compute_and_refresh() -> LocalTokenizerFingerprint | None:
+            local_fp = orig_compute()
+            loop.call_soon_threadsafe(_update)
+            return local_fp
+
+        p._compute_local_tokenizer_fingerprint = _compute_and_refresh
+        if mode == "mismatch":
+            with pytest.raises(EngineStartupError, match="eos_token_ids"):
+                await p._on_session_reconnected()
+        elif mode == "cleared":
+            with pytest.raises(EngineStartupError, match="disappeared"):
+                await p._on_session_reconnected()
+        else:
+            await p._on_session_reconnected()
+        assert p._last_iter_seen_by_rank == {0: 1}
+
+    asyncio.run(_change_during_verification("reordered_and_hash"))
+    asyncio.run(_change_during_verification("mismatch"))
+    asyncio.run(_change_during_verification("cleared"))
 
     # A decode failure drops the fragment state of every sequence of that request.
-    leaking = _make_proxy()
+    leaking = _make_stub_proxy()
     leaking._thread = threading.current_thread()
-    _register(leaking, 5, 55)
+    _register(leaking, 5, 55, streaming=True)
     pending = _FragmentAssemblyState()
     pending.plp_active = True
     leaking._frag_states = {(5, 1): pending, (6, 0): _FragmentAssemblyState()}
@@ -3564,7 +3922,7 @@ def test_grpc_proxy_engine_lost_overflow_perf_gating_and_cleanup() -> None:
     assert list(leaking._frag_states) == [(6, 0)]
 
     # The event-loop thread clears _loop and _thread only after its teardown finishes.
-    looped = _make_proxy()
+    looped = _make_stub_proxy()
     looped._start_event_loop_thread()
     loop_thread = looped._thread
     assert loop_thread is not None and looped._loop is not None
@@ -3981,7 +4339,7 @@ def test_frame_decoder_sibling_continuation_check_and_state_cleanup() -> None:
     multi_err_rows = decoder.decode(f_err_and_sibling)
     assert [r.seq for r in multi_err_rows] == [0, 1]
     assert multi_err_rows[1].is_request_done is True
-    assert multi_err_rows[1].error is not None
+    assert isinstance(multi_err_rows[1].error, pb.common_pb2.ErrorInfo)
     assert multi_err_rows[1].error.message == "seq 1 done"
     assert multi_err_rows[1].all_token_ids == [42]
     assert decoder.get_state(24, 0) is None
@@ -4007,24 +4365,11 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     )
 
     # 1. Pure-stdlib helpers: strict logical-field allowlist & bounded client-message cleanup.
-    assert sanitize_logical_field_name("sampling.top_k") == "sampling.top_k"
-    assert sanitize_logical_field_name("mm.io.video.num_frames") == "mm.io.video.num_frames"
-    assert (
-        sanitize_logical_field_name(
-            "internal.corp.example",
-            allowed_fields={"sampling.top_k"},
-            allowed_prefixes=("mm.io.",),
-        )
-        is None
-    )
-    assert (
-        sanitize_logical_field_name(
-            "mm.io.video.num_frames",
-            allowed_fields={"sampling.top_k"},
-            allowed_prefixes=("mm.io.",),
-        )
-        == "mm.io.video.num_frames"
-    )
+    assert sanitize_logical_field_name("sampling.top_k") is None
+    assert sanitize_logical_field_name("db.internal.corp") is None
+    allowed = {"sampling.top_k"}
+    assert sanitize_logical_field_name("sampling.top_k", allowed_fields=allowed) == "sampling.top_k"
+    assert sanitize_logical_field_name("internal.corp.example", allowed_fields=allowed) is None
     for bad_field in (
         "",
         "   ",
@@ -4035,7 +4380,13 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
         "a" * 129,
         "sampling.top-k",
     ):
-        assert sanitize_logical_field_name(bad_field) is None
+        assert sanitize_logical_field_name(bad_field, allowed_fields={bad_field}) is None
+
+    for field, expected in (("stop.max_tokens", "stop.max_tokens"), ("10.0.0.1:50051", None)):
+        error = pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE, field=field, message="mismatch"
+        )
+        assert error_info_to_exception(error).field == expected
 
     assert sanitize_public_client_message("  bad\x00\nvalue\r\n ", fallback="fallback") == (
         "bad value"
@@ -4341,8 +4692,6 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
             ),
             validate=True,
         )
-    assert isinstance(cap_exc.value, RequestError)
-    assert isinstance(cap_exc.value, ValueError)
     assert cap_exc.value.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
     assert cap_exc.value.http_status == HTTPStatus.BAD_REQUEST
     assert cap_exc.value.field == "guided.structural_tag"
@@ -4352,6 +4701,8 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
     assert cloned_val.code == cap_exc.value.code
     assert cloned_val.field == cap_exc.value.field
     assert str(cloned_val) == str(cap_exc.value)
+    assert isinstance(cap_exc.value, RequestError)
+    assert isinstance(cap_exc.value, ValueError)
 
     # Unregistered logits_processors and unsupported kv.hints.protocol_version errors must not
     # reflect untrusted remote Capabilities strings (engine_name / kv.hints.versions).
@@ -4418,7 +4769,7 @@ def test_public_error_policy_categories_disagg_dynamo_and_logging(
         class _FailHandshakeSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 await request_iterator.__anext__()
@@ -4484,7 +4835,7 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
         class _AcceptOnlySvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 first = await request_iterator.__anext__()
@@ -4545,6 +4896,7 @@ def test_session_writer_loop_does_not_swallow_progress_on_oversized_submit() -> 
             s1 = sess.submit(req1, validate=False)
             s2 = sess.submit(req2, validate=False)
 
+            assert isinstance(sess.state.limits, pb.session_pb2.SessionLimits)
             tight_limit = req1.ByteSize() // 2
             sess.state.limits.max_submit_bytes = tight_limit
 
@@ -4661,7 +5013,7 @@ def test_session_reconnect_does_not_retry_fatal_or_protocol_errors() -> None:
         class _HandshakeFailSvc(grpc_stubs.SessionServiceServicer):
             async def Stream(
                 self,
-                request_iterator: grpc.aio.StreamStreamCall[object, object],
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
                 context: grpc.aio.ServicerContext[object, object],
             ) -> None:
                 nonlocal attempts
@@ -4811,5 +5163,134 @@ def test_session_apply_submit_ack_batch_seq_zero_with_multiple_inflight_batches(
             assert not sess._pending_batches
         finally:
             await channel.close()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("prompt_logprobs", [True, False])
+def test_frame_decoder_cancelled_continuation(prompt_logprobs: bool) -> None:
+    """Cancellation may interrupt a continuation, but normal completion may not."""
+    extra = pb.output_pb2.RowExtra()
+    if prompt_logprobs:
+        extra.prompt_info.prompt_logprobs.has_more = True
+    else:
+        extra.final_info.time_breakdown.has_more = True
+    first = wire_codec.FrameRow(
+        handle=1, tokens=[], row_flags=wire_codec.ROW_FLAG_FIRST_ROW, extra=extra
+    )
+    start = wire_codec.encode_frame([first], frame_seq=1)
+    decoder = FrameDecoder()
+    final = wire_codec.ROW_FLAG_SEQ_FINAL
+    done = final | wire_codec.ROW_FLAG_REQUEST_DONE
+    for flags in (final, done):
+        decoder.decode(start)
+        cancelled = wire_codec.FrameRow(
+            handle=1, tokens=[], finish=pb.common_pb2.FINISH_REASON_CANCELLED, row_flags=flags
+        )
+        (row,) = decoder.decode(wire_codec.encode_frame([cancelled], frame_seq=2))
+        assert row.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+        assert decoder.get_state(1) is None
+
+    decoder.decode(start)
+    normal = wire_codec.FrameRow(
+        handle=1, tokens=[], finish=pb.common_pb2.FINISH_REASON_END_ID, row_flags=done
+    )
+    with pytest.raises(EngineProtocolError, match="Incomplete .* continuation"):
+        decoder.decode(wire_codec.encode_frame([normal], frame_seq=2))
+
+
+@pytest.mark.parametrize("use_sink", [False, True])
+def test_session_cancel_unsent_multiple_sequences(use_sink: bool) -> None:
+    """Each sequence gets a terminal row before the unsent request is retired."""
+
+    async def _run() -> None:
+        received: list[wire_codec.FrameRow] = []
+
+        def _sink(frame_seq: int, frame_rows: list[wire_codec.FrameRow]) -> None:
+            received.extend(frame_rows)
+
+        async with grpc.aio.insecure_channel("127.0.0.1:1") as channel:
+            session = SessionClient(channel, frame_sink=_sink if use_sink else None)
+            request = pb.request_pb2.Request(handle=1)
+            request.sampling.num_sequences = 3
+            stream = RequestStream(session, 1, pb.common_pb2.PHASE_AGGREGATED)
+            session._pending_submits.append((request, stream))
+            session._inflight[1] = stream
+            reason = pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+            assert session._cancel_unsent_submits(handles_to_cancel={1: reason}) == {1}
+            assert not session._pending_submits and not session._inflight
+            assert stream.accepted and stream.done and stream.cancelled_by_client
+            rows = received if use_sink else [row async for row in stream]
+            assert [row.seq for row in rows] == [0, 1, 2]
+            flags = wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_SEQ_FINAL
+            assert [row.row_flags for row in rows] == [
+                flags,
+                flags,
+                flags | wire_codec.ROW_FLAG_REQUEST_DONE,
+            ]
+            assert all(row.finish == pb.common_pb2.FINISH_REASON_CANCELLED for row in rows)
+            assert all(row.replace_from == wire_codec.NO_REPLACE_FROM for row in rows)
+
+    asyncio.run(_run())
+
+
+def test_session_retired_handle_forwards_only_engine_fatal_rows() -> None:
+    """A late engine failure must reach the sink even after request retirement."""
+
+    async def _run() -> None:
+        received: list[wire_codec.FrameRow] = []
+        async with grpc.aio.insecure_channel("127.0.0.1:1") as channel:
+            session = SessionClient(channel, frame_sink=lambda _, rows: received.extend(rows))
+            errors = [
+                wire_codec.FrameRow(
+                    handle=1,
+                    tokens=[],
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    extra=pb.output_pb2.RowExtra(error=pb.common_pb2.ErrorInfo(engine_fatal=fatal)),
+                )
+                for fatal in (False, True)
+            ]
+            session._forward_rows_to_sink(1, errors)
+            assert received == [errors[1]]
+
+    asyncio.run(_run())
+
+
+def test_cancelled_wait_accepted_observes_late_rejection() -> None:
+    """Abandoning an ack must neither leak a future exception nor hide a live waiter's error."""
+    import gc
+    import weakref
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        messages: list[str] = []
+        loop.set_exception_handler(lambda _, context: messages.append(str(context["message"])))
+        try:
+            async with grpc.aio.insecure_channel("127.0.0.1:1") as channel:
+                session = SessionClient(channel)
+                for shared in (False, True):
+                    stream = RequestStream(session, 1, pb.common_pb2.PHASE_AGGREGATED)
+                    waiter = asyncio.create_task(stream.wait_accepted())
+                    other = asyncio.create_task(stream.wait_accepted()) if shared else None
+                    loop.call_soon(waiter.cancel)
+                    with pytest.raises(asyncio.CancelledError):
+                        await waiter
+                    assert stream._accepted_future is not None
+                    future_ref = weakref.ref(stream._accepted_future)
+                    rejection = EngineRequestError(pb.common_pb2.ERROR_CODE_OVERLOADED, "busy")
+                    stream._mark_rejected(rejection)
+                    if other is not None:
+                        with pytest.raises(EngineRequestError) as caught:
+                            await asyncio.wait_for(other, timeout=1.0)
+                        assert caught.value is rejection
+                    else:
+                        del stream, waiter
+                        await asyncio.sleep(0)  # Drain callbacks scheduled by set_exception.
+                        gc.collect()
+                        assert future_ref() is None
+            assert "Future exception was never retrieved" not in messages
+        finally:
+            loop.set_exception_handler(previous)
 
     asyncio.run(_run())

@@ -8,9 +8,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
+from tensorrt_llm._torch.attention.backends.fmha import phased
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm.bindings import DataType
@@ -21,6 +20,17 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
 from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig, KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, GPU_LEVEL, PageIndexMode
+
+
+@pytest.fixture(autouse=True)
+def _no_kv_pool_growth_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the V2 page extent to the current page bound.
+
+    ``_get_total_num_blocks`` takes the larger of the current bound and a growth bound
+    no pool can outgrow; these tests check the current bound against the physical
+    slots, and test_phased_fmha_kv_extent.py covers the growth bound.
+    """
+    monkeypatch.setattr(phased, "get_current_kv_pool_growth_bound_bytes", lambda: 0)
 
 
 def _make_manager(
@@ -65,7 +75,7 @@ def make_manager(request: pytest.FixtureRequest) -> Callable[..., KVCacheManager
 
 def _extent(manager: KVCacheManagerV2, layer: int) -> int:
     attn = SimpleNamespace(local_layer_idx=layer)
-    fmha = object.__new__(FlashInferTrtllmGenFmha)
+    fmha = object.__new__(TrtllmGenFmha)
     fmha._attn_ref = lambda: attn
     return fmha._get_total_num_blocks(SimpleNamespace(kv_cache_manager=manager))
 
@@ -95,6 +105,7 @@ def test_trtllm_gen_reads_final_slot_from_per_layer_extent() -> None:
     manager._use_per_layer_page_tables = True
     manager.impl = SimpleNamespace(
         get_page_index_upper_bound=lambda *_: 8,
+        get_page_stride=lambda *_: 1,
         get_page_index_converter=lambda *_: SimpleNamespace(layer_offset=4, expansion=1),
     )
     pool = torch.zeros((12, 1, 32, 128), device="cuda", dtype=torch.bfloat16)

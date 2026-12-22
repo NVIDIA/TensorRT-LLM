@@ -39,6 +39,9 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import (
     get_quant_algorithm,
 )
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.common.hot_tile import (
+    hot_views,
+)
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention.runtime import num_sms
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
@@ -53,6 +56,7 @@ V_DTYPES = ("fp8", "nvfp4")
 # Sequence lengths that no other forward of the process uses, one per request.
 _UNSEEN_LENGTHS = itertools.count(2001)
 MIN_SEQ_LEN = deco_backend.MIN_SEQ_LEN
+MIN_CROSS_SEQ_LEN = deco_backend.MIN_CROSS_SEQ_LEN
 
 
 @pytest.fixture
@@ -71,13 +75,16 @@ def kernel_calls(monkeypatch: pytest.MonkeyPatch) -> list:
 
 @pytest.fixture
 def kernel_inputs(monkeypatch: pytest.MonkeyPatch) -> list:
-    """The rows, valid lengths and raw Grams passed to the kernels' ``prepare`` during the test,
-    newest last."""
+    """The rows, valid lengths (``valid_seq_lens`` or ``valid_kv_lens``) and raw Grams passed to
+    the kernels' ``prepare`` during the test, newest last."""
     calls: list = []
     prepare = deco_backend.deco_attention.prepare
 
     def recording(*args, **kwargs):
-        calls.append((kwargs.get("rows"), kwargs.get("valid_seq_lens"), kwargs.get("grams")))
+        lens = kwargs.get("valid_seq_lens")
+        if lens is None:
+            lens = kwargs.get("valid_kv_lens")
+        calls.append((kwargs.get("rows"), lens, kwargs.get("grams")))
         return prepare(*args, **kwargs)
 
     monkeypatch.setattr(deco_backend.deco_attention, "prepare", recording)
@@ -86,9 +93,9 @@ def kernel_inputs(monkeypatch: pytest.MonkeyPatch) -> list:
 
 @pytest.fixture(autouse=True)
 def _kernels_serve_short_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The tests run the kernels on short sequences; ``test_deco_delegates_short_calls`` puts
-    the backend's limit back."""
+    """Allow small kernel inputs except in tests that restore the dispatch thresholds."""
     monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", 1)
+    monkeypatch.setattr(deco_backend, "MIN_CROSS_SEQ_LEN", 1)
 
 
 def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
@@ -121,25 +128,30 @@ def _random_qkv(
     device: torch.device,
     seed: int = 0,
     q_scale: float = 1.0,
+    seq_len_kv: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Normal Q and K, V with a per-channel offset, as [B, S, H, D] bfloat16.
 
     The scores have standard deviation ``q_scale``: 1 gives nearly uniform attention weights,
-    4 gives rows that a few keys dominate.
+    4 gives rows that a few keys dominate. ``seq_len_kv`` gives K and V a length of their own.
     """
     gen = torch.Generator(device=device).manual_seed(seed)
     shape = (batch_size, seq_len, num_heads, HEAD_DIM)
+    kv_shape = (batch_size, seq_len_kv or seq_len, num_heads, HEAD_DIM)
     q = torch.randn(shape, generator=gen, device=device) * q_scale
-    k = torch.randn(shape, generator=gen, device=device)
-    v = torch.randn(shape, generator=gen, device=device)
+    k = torch.randn(kv_shape, generator=gen, device=device)
+    v = torch.randn(kv_shape, generator=gen, device=device)
     v = v + torch.randn((1, 1, num_heads, HEAD_DIM), generator=gen, device=device)
     return q.bfloat16(), k.bfloat16(), v.bfloat16()
 
 
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
-    """FP32 SDPA reference on [B, S, H, D] tensors."""
+    """FP32 SDPA reference on [B, S, H, D] tensors; K and V with fewer heads than Q are repeated
+    for the Q heads of their group."""
+    groups = q.shape[2] // k.shape[2]
+    k, v = (x.float().repeat_interleave(groups, dim=2) for x in (k, v))
     out = F.scaled_dot_product_attention(
-        q.float().transpose(1, 2), k.float().transpose(1, 2), v.float().transpose(1, 2), **kwargs
+        q.float().transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), **kwargs
     )
     return out.transpose(1, 2)
 
@@ -152,7 +164,8 @@ def _kernels(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, v_dtype: str = "fp8", **kwargs
 ) -> torch.Tensor:
     """The output of the kernel package on a workspace of its own; ``kwargs`` go to
-    ``prepare``, and a ``rank`` or ``bases`` among them size the workspace as well."""
+    ``prepare``, and a ``rank``, ``bases``, ``qk`` or ``qk_smoothing`` among them size the
+    workspace as well."""
     batch_size, seq_len, num_heads, _ = q.shape
     num_bytes = deco_attention.workspace_size(
         batch_size,
@@ -162,6 +175,9 @@ def _kernels(
         v_dtype,
         kwargs.get("rank"),
         bases=kwargs.get("bases", "shared"),
+        qk=kwargs.get("qk"),
+        qk_smoothing=kwargs.get("qk_smoothing", False),
+        seq_len_kv=k.shape[1],
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
     operands = deco_attention.prepare(q, k, v, workspace, v_dtype, **kwargs)
@@ -175,8 +191,47 @@ def _assert_follows_the_scores(
     ignores Q and K (uniform weights) on rows that a few keys dominate."""
     assert torch.isfinite(out).all()
     ref = _sdpa(q, k, v)
-    uniform_weights = v.float().mean(dim=1, keepdim=True).expand_as(ref)
-    assert _relative_error(out, ref) < max(0.5 * _relative_error(uniform_weights, ref), 0.02)
+    groups = q.shape[2] // k.shape[2]
+    uniform_weights = v.float().repeat_interleave(groups, dim=2).mean(dim=1, keepdim=True)
+    error = _relative_error(out, ref)
+    uniform = _relative_error(uniform_weights.expand_as(ref), ref)
+    assert error < max(0.5 * uniform, 0.02), (error, uniform)
+
+
+def _has_hot_tile(
+    k: torch.Tensor, valid_seq_lens: torch.Tensor | None, v_dtype: str = "fp8"
+) -> bool:
+    """Return whether a call has a hot tile: FP8 PV, no valid lengths, at least two key tiles."""
+    return v_dtype == "fp8" and valid_seq_lens is None and k.shape[1] >= 256
+
+
+def _assert_grouped_as_repeated(
+    out: torch.Tensor,
+    repeated_out: torch.Tensor,
+    q: torch.Tensor,
+    k_repeated: torch.Tensor,
+    v_repeated: torch.Tensor,
+    hot: bool,
+) -> None:
+    """A call on grouped K/V heads returns the bits of the call on the repeated heads; with a hot
+    tile the key orders can differ, and both follow the scores."""
+    if not hot:
+        assert torch.equal(out, repeated_out)
+        return
+    _assert_follows_the_scores(out, q, k_repeated, v_repeated)
+    _assert_follows_the_scores(repeated_out, q, k_repeated, v_repeated)
+
+
+def _grams_budget(attn: DeCoAttention, length: int, operand: str) -> int:
+    """The visual row budget of the backend's sampling defaults for a sequence of this length."""
+    config = attn.quant_attention_config
+    rate = config.q_sample_rate if operand == "q" else config.k_sample_rate
+    return min(
+        length,
+        deco_attention.sample_count(
+            length, attn._rank, rate, min(config.min_sample_rows, length), qk=config.qk_dtype
+        ),
+    )
 
 
 def _split_plan(kernel: str):
@@ -201,7 +256,7 @@ def _multi_launch_call(device: torch.device, v_dtype: str = "fp8") -> tuple[int,
     sms = num_sms(device)
     if deco_attention.target.kernel_family() == "tcgen05":
         seq_len, num_heads = 256 * (sms // 4 + 1), 8
-        plan = _split_plan("tcgen05.fp8pv")(seq_len, num_heads, 1, sms)
+        plan = _split_plan("tcgen05.fp8pv")(seq_len, seq_len, num_heads, 1, sms)
         units, main_units, pieces = plan
         tail_units = units % sms
         assert units >= 2 * sms and tail_units > 0, (plan, sms)
@@ -212,14 +267,37 @@ def _multi_launch_call(device: torch.device, v_dtype: str = "fp8") -> tuple[int,
             assert main_units == units and pieces == 1, (plan, sms)
         return 1, seq_len, num_heads, seq_len - 256 * tail_units + 100
     seq_len, num_heads = 3072, sms // 4 + 1
-    tiles = seq_len // 128
-    if v_dtype == "fp8":
-        plan = _split_plan("sm120.fp8pv")(tiles * num_heads, tiles, sms)
-    else:
-        plan = _split_plan("sm120.nvfp4pv")(1, seq_len, num_heads, sms)
+    plan = _split_plan(f"sm120.{v_dtype}pv")(1, seq_len, seq_len, num_heads, sms)
     whole_units, split_units, _ = plan
     assert whole_units > 0 and split_units > 0 and 4 * num_heads > sms, (plan, sms)
     return 1, seq_len, num_heads, seq_len // 2 - 156
+
+
+def _split_cross_call(device: torch.device, v_dtype: str = "fp8") -> tuple[int, int, int]:
+    """Return (query rows, key rows, heads) of a cross-attention call with more keys than
+    queries, sized from the SM count of the device.
+
+    Its plan, asserted from ``split_plan`` of the kernels, follows the key sequence:
+
+    * tcgen05: four units of two heads, a partial wave, over nine key tiles. A GPU whose kernels
+      have the split launch runs each unit there as two pieces of the key sequence. The query
+      sequence alone has three key tiles, too few to split.
+    * SM120: fewer units than SMs over 25 key tiles, so the attention launch splits every unit,
+      and more (batch, head) pairs than a quarter of the SMs, so the V pass of the preparation
+      is a launch of its own over the key sequence. The query sequence alone has two key tiles.
+    """
+    sms = num_sms(device)
+    if deco_attention.target.kernel_family() == "tcgen05":
+        seq_len, seq_len_kv, num_heads = 333, 1025, 2
+        plan = _split_plan("tcgen05.fp8pv")(seq_len, seq_len_kv, num_heads, 1, sms)
+        tuning = importlib.import_module(f"{deco_attention.__name__}.tcgen05.fp8pv.tuning")
+        assert plan == ((4, 0, 2) if tuning.tuning().kv_split else (4, 4, 1)), (plan, sms)
+        return seq_len, seq_len_kv, num_heads
+    seq_len, seq_len_kv, num_heads = 200, 3073, sms // 4 + 1
+    plan = _split_plan(f"sm120.{v_dtype}pv")(1, seq_len, seq_len_kv, num_heads, sms)
+    whole_units, split_units, _ = plan
+    assert whole_units == 0 and split_units == 2 * num_heads and 4 * num_heads > sms, (plan, sms)
+    return seq_len, seq_len_kv, num_heads
 
 
 def test_deco_selection(deco_recipe) -> None:
@@ -263,15 +341,44 @@ def test_deco_selection(deco_recipe) -> None:
     assert get_padding_support(config("CUTEDSL", deco_recipe())) == (True, False, True)
 
 
-def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_recipe) -> None:
-    """The Attention module builds a cross-attention layer on VANILLA under a DeCo-Attention
-    recipe, with separate or fused K and V projections, even when the two sequences are the
-    same length. Layers marked as self-attention use the DeCo backend."""
+@pytest.mark.cpu_only
+def test_deco_cross_bf16_backend(deco_recipe) -> None:
+    """Only a DeCo cross-attention layer needs VANILLA when it skips quantization."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.vanilla import VanillaAttention
+
+    for recipe, cross, expected in (
+        (deco_recipe(), True, VanillaAttention),
+        (deco_recipe(), False, CuTeDSLAttention),
+        (QuantAttentionConfig(qk_dtype="nvfp4"), True, CuTeDSLAttention),
+        (None, True, CuTeDSLAttention),
+    ):
+        config = AttentionConfig.model_construct(backend="CUTEDSL", quant_attention_config=recipe)
+        backend = create_attention(
+            backend="CUTEDSL",
+            layer_idx=0,
+            num_heads=2,
+            head_dim=HEAD_DIM,
+            attention_config=config,
+            is_cross_attention=cross,
+            skip_quantization=True,
+        )
+        assert type(backend) is expected
+        if isinstance(backend, CuTeDSLAttention):
+            assert backend.quant_attention_config is None
+        assert config.quant_attention_config is recipe
+
+
+def test_deco_cross_attention_layers(
+    require_deco_kernels, deco_recipe, kernel_inputs: list
+) -> None:
+    """Both projections use DeCo. Masked calls and ignored steps keep the exact key mask."""
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
-    from tensorrt_llm._torch.visual_gen.attention.backends import VanillaAttention
-    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
+    from tensorrt_llm._torch.visual_gen.config import (
+        DiffusionModelConfig,
+        create_attention_metadata_state,
+    )
 
     device = require_deco_kernels()
     num_heads, hidden_size = 2, 2 * HEAD_DIM
@@ -279,20 +386,35 @@ def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_r
         pretrained_config=SimpleNamespace(
             hidden_size=hidden_size, num_attention_heads=num_heads, attention_head_dim=HEAD_DIM
         ),
-        attention=AttentionConfig(backend="CUTEDSL", quant_attention_config=deco_recipe()),
+        attention=AttentionConfig(
+            backend="CUTEDSL", quant_attention_config=deco_recipe(ignore_steps=[0])
+        ),
+        attention_metadata_state=create_attention_metadata_state(),
         skip_create_weights_in_init=True,
     )
+    assert config.attention_metadata_state is not None
 
-    q, k, v = _random_qkv(1, 32, num_heads, device)
-    key_mask = (torch.arange(32, device=device) % 3 != 0)[None]
+    q, k, v = _random_qkv(1, 256, num_heads, device, q_scale=4.0)
+    key_mask = (torch.arange(256, device=device) % 3 != 0)[None]
+    query_tags = (torch.arange(256, device=device) % 5 == 0).int()
     reference = _sdpa(q, k, v, attn_mask=key_mask[:, None, None, :]).flatten(2)
     for cross in (
         Attention(hidden_size, num_heads, qkv_mode=QKVMode.SEPARATE_QKV, config=config),
         Attention(hidden_size, num_heads, qkv_mode=QKVMode.FUSE_KV, config=config),
     ):
-        assert type(cross.attn) is VanillaAttention
-        out = cross._attn_impl(q.flatten(2), k.flatten(2), v.flatten(2), key_padding_mask=key_mask)
-        assert _relative_error(out, reference) < 2e-2
+        assert type(cross.attn) is DeCoAttention
+        kernel_inputs.clear()
+        assert cross.attn.is_cross_attention
+        inputs = q.flatten(2), k.flatten(2), v.flatten(2)
+        out = cross._attn_impl(*inputs, token_tags=query_tags)
+        _assert_follows_the_scores(out.view_as(q), q, k, v)
+        # Excluding a step bypasses DeCo. Both paths must preserve holes in the mask.
+        for ignored in (False, True):
+            config.attention_metadata_state["attention_quant_ignored"] = ignored
+            out = cross._attn_impl(*inputs, key_padding_mask=key_mask)
+            assert _relative_error(out, reference) < 2e-2
+        config.attention_metadata_state["attention_quant_ignored"] = False
+        assert len(kernel_inputs) == 1
     for self_attention in (
         Attention(hidden_size, num_heads, qkv_mode=QKVMode.FUSE_QKV, config=config),
         Attention(
@@ -311,12 +433,14 @@ def test_deco_cross_attention_layers_run_on_vanilla(require_deco_kernels, deco_r
         ),
     ):
         assert type(self_attention.attn) is DeCoAttention
+        assert not self_attention.attn.is_cross_attention
 
 
 def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls: list) -> None:
     """A layer needs a DeCo-Attention config with a kernel on this GPU (NVFP4 PV: SM120 only)
-    and no more compensation channels than its kernels offer. A layer whose head dimension or
-    K/V head count the kernels do not take is built and runs all its calls on VANILLA."""
+    and no more compensation channels than its kernels offer. A layer whose head dimension the
+    kernels do not take is built and runs all its calls on VANILLA. A layer with grouped K/V
+    heads runs on the kernels, which read the K/V head of each Q head in place."""
     device = require_deco_kernels()
     args = dict(num_heads=4, head_dim=HEAD_DIM, quant_attention_config=deco_recipe())
     with pytest.raises(ValueError, match="needs a DeCoQuantAttentionConfig"):
@@ -357,7 +481,7 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
                 **{**args, "quant_attention_config": DeCoQuantAttentionConfig(qk_dtype="mxfp8")}
             )
 
-    for geometry in ({"head_dim": 64}, {"num_kv_heads": 2}):
+    for geometry in ({"head_dim": 64}, {"head_dim": 64, "num_kv_heads": 2}):
         attn = DeCoAttention(**{**args, **geometry})
         head_dim, num_kv_heads = attn.head_dim, attn.num_kv_heads
 
@@ -384,6 +508,37 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
             attn.forward(q, k, v, key_padding_mask=mask[:, :-1])
         assert not kernel_calls
 
+    # Grouped K/V heads run on the kernels, which read each K/V head in place for its Q heads.
+    # The output equals that of a layer without grouped heads on the repeated heads, with and
+    # without padding and with the Grams of tagged tokens.
+    grouped = DeCoAttention(**{**args, "num_kv_heads": 2})
+    q, k, v = _random_qkv(1, 2048, 4, device)
+    k, v = k[:, :, ::2].contiguous(), v[:, :, ::2].contiguous()
+    repeated = [x.repeat_interleave(2, dim=2) for x in (k, v)]
+    mask = torch.arange(2048, device=device)[None] < 1000
+    tags = (torch.arange(2048, device=device) < 300).int()
+    for kwargs in ({}, {"key_padding_mask": mask}, {"token_tags": tags}):
+        out = grouped.forward(q, k, v, **kwargs)
+        repeated_out = DeCoAttention(**args).forward(q, *repeated, **kwargs)
+        hot = _has_hot_tile(k, kwargs.get("key_padding_mask"))
+        _assert_grouped_as_repeated(
+            out, repeated_out, q, k_repeated=repeated[0], v_repeated=repeated[1], hot=hot
+        )
+    # The same holds for keys and values of another length, as the generation attention of
+    # Cosmos3 passes them: the keys of its text before those of the generated tokens.
+    out = grouped.forward(q, k[:, :777], v[:, :777])
+    shorter = [x[:, :777] for x in repeated]
+    repeated_out = DeCoAttention(**args).forward(q, *shorter)
+    _assert_grouped_as_repeated(
+        out,
+        repeated_out,
+        q,
+        k_repeated=shorter[0],
+        v_repeated=shorter[1],
+        hot=_has_hot_tile(shorter[0], None),
+    )
+    assert kernel_calls == [tuple(q.shape)] * 8
+
 
 def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_inputs: list) -> None:
     """The algorithm-only recipe uses FP8 PV and a shared basis, and reaches the kernels with the
@@ -393,6 +548,7 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
         {"backend": "CUTEDSL", "quant_attention_config": {"algorithm": "deco_attention"}}
     )
     recipe = config.quant_attention_config
+    assert isinstance(recipe, DeCoQuantAttentionConfig)
     attn = create_attention(
         backend="CUTEDSL", layer_idx=0, num_heads=2, head_dim=HEAD_DIM, attention_config=config
     )
@@ -429,21 +585,22 @@ def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_in
 def test_deco_unmasked_draw_matches_a_full_prefix(
     require_deco_kernels, kernel_inputs: list
 ) -> None:
-    """An all-valid mask preserves the default draw and output, including next to a shorter
-    sample. Replaying with a new prefix changes only that sample."""
+    """An all-valid mask preserves the default draw, including next to a shorter sample.
+    Replaying with a new prefix changes only that sample."""
     device = require_deco_kernels()
     seq_len = MIN_SEQ_LEN
     q, k, v = _random_qkv(2, seq_len, 1, device, q_scale=4.0)
     attn = _backend(1, DeCoQuantAttentionConfig())
-    unmasked = attn.forward(q, k, v)
+    attn.forward(q, k, v)
     rows = kernel_inputs[-1][0]
     assert rows.shape == (1024,)
     order = torch.randperm(seq_len, device=device, generator=torch.Generator(device).manual_seed(0))
     assert torch.equal(rows, order[:1024].int())
 
     mask = torch.ones(2, seq_len, dtype=torch.bool, device=device)
-    assert torch.equal(attn.forward(q, k, v, key_padding_mask=mask), unmasked)
+    full = attn.forward(q, k, v, key_padding_mask=mask)
     assert torch.equal(kernel_inputs[-1][0], rows.expand(2, -1))
+    _assert_follows_the_scores(full, q, k, v)
     # The capture must succeed after sixteen other sequence lengths were warmed.
     for other_len in range(seq_len + 1, seq_len + 17):
         deco_attention.inputs._permutation_ranks(other_len, device)
@@ -456,7 +613,7 @@ def test_deco_unmasked_draw_matches_a_full_prefix(
     shorter_rows = kernel_inputs[-1][0]
     expected_short = order[order < 700].repeat(2)[:1024]
     assert torch.equal(shorter_rows[0], rows) and torch.equal(shorter_rows[1], expected_short.int())
-    assert torch.equal(shorter[0], unmasked[0]) and not shorter[1, 700:].any()
+    assert torch.equal(shorter[0], full[0]) and not shorter[1, 700:].any()
 
     graph.replay()
     assert torch.equal(captured, shorter)
@@ -632,9 +789,15 @@ def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> Non
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 @pytest.mark.parametrize(
-    "batch_size, seq_len, num_heads",
-    [(1, 1024, 4), (2, 333, 3), (1, 1, 1)],
-    ids=["tiles", "partial_tile", "one_token"],
+    "batch_size, seq_len, num_heads, seq_len_kv",
+    [
+        (1, 1024, 4, None),
+        (2, 333, 3, None),
+        (1, 1, 1, None),
+        (1, 333, 64, 2048),
+        (1, 2048, 64, 333),
+    ],
+    ids=["tiles", "partial_tile", "one_token", "longer_keys", "shorter_keys"],
 )
 def test_deco_forward_matches_sdpa(
     require_deco_kernels,
@@ -644,13 +807,19 @@ def test_deco_forward_matches_sdpa(
     batch_size: int,
     seq_len: int,
     num_heads: int,
+    seq_len_kv: int | None,
 ) -> None:
     """The output follows the scores: its error against FP32 SDPA stays below half the error of
-    an attention that ignores Q and K (uniform weights) on rows that a few keys dominate."""
+    an attention that ignores Q and K (uniform weights) on rows that a few keys dominate. The
+    last two cases have keys and values of another length; with 8 K/V heads for their 64 Q heads,
+    more Q and K tiles than SMs, each QK format of the GPU returns the bits of the call on the
+    repeated heads (``_assert_grouped_as_repeated``)."""
     device = require_deco_kernels(v_dtype)
-    if seq_len < deco_attention.min_seq_len(v_dtype):
+    if min(seq_len, seq_len_kv or seq_len) < deco_attention.min_seq_len(v_dtype):
         pytest.skip(f"The {v_dtype} PV kernel of this GPU takes at least one key tile.")
-    q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
+    q, k, v = _random_qkv(
+        batch_size, seq_len, num_heads, device, q_scale=4.0, seq_len_kv=seq_len_kv
+    )
     attn = _backend(num_heads, deco_recipe(v_dtype))
 
     out = attn.forward(q, k, v)
@@ -660,31 +829,133 @@ def test_deco_forward_matches_sdpa(
     _assert_follows_the_scores(out, q, k, v)
     # A repeated call returns the same bits.
     assert torch.equal(attn.forward(q, k, v), out)
+    if seq_len_kv is not None:
+        k, v = (x[:, :, ::8].contiguous() for x in (k, v))
+        repeated = {name: x.repeat_interleave(8, dim=2) for name, x in (("k", k), ("v", v))}
+        for qk in deco_backend.supported_qk_dtypes():
+            out = _kernels(q, k, v, v_dtype, qk=qk)
+            _assert_follows_the_scores(out, q, k, v)
+            _assert_grouped_as_repeated(
+                out,
+                _kernels(q, v_dtype=v_dtype, qk=qk, **repeated),
+                q,
+                repeated["k"],
+                repeated["v"],
+                _has_hot_tile(k, None, v_dtype),
+            )
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
-@pytest.mark.parametrize("with_lengths", [False, True], ids=["full", "lengths"])
+@pytest.mark.parametrize(
+    "with_lengths, longer_keys",
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["full", "lengths", "longer_keys", "longer_keys_lengths"],
+)
 def test_deco_whole_units_and_split_tail_follow_the_scores(
-    require_deco_kernels, v_dtype: str, with_lengths: bool
+    require_deco_kernels, v_dtype: str, with_lengths: bool, longer_keys: bool
 ) -> None:
     """A call whose plan has whole units and a tail, split where the kernels of the GPU split it
     (``_multi_launch_call``), follows the scores, with and without valid lengths, and a second
-    call returns the same bits."""
+    call returns the same bits. So does a cross-attention call whose units are split along a
+    key sequence longer than its queries (``_split_cross_call``). It takes ``valid_kv_lens``,
+    the valid keys of each sample, and every query row is valid. With lengths the keys after them
+    have no influence. With grouped K/V heads each of these calls returns the bits of the call on the
+    repeated heads (``_assert_grouped_as_repeated``)."""
     device = require_deco_kernels(v_dtype)
-    batch_size, seq_len, num_heads, valid_seq_len = _multi_launch_call(device, v_dtype)
-    q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
-    lens = None
-    if with_lengths:
-        lens = torch.tensor([valid_seq_len], dtype=torch.int32, device=device)
+    seq_len_kv = None
+    if longer_keys:
+        seq_len, seq_len_kv, num_heads = _split_cross_call(device, v_dtype)
+        # With lengths: two samples, one with all its keys valid, one with its first key tiles only.
+        batch_size, lengths = (2, [seq_len_kv, 300]) if with_lengths else (1, [None])
     else:
-        valid_seq_len = seq_len
+        batch_size, seq_len, num_heads, valid_seq_len = _multi_launch_call(device, v_dtype)
+        lengths = [valid_seq_len if with_lengths else None]
+    q, k, v = _random_qkv(
+        batch_size, seq_len, num_heads, device, q_scale=4.0, seq_len_kv=seq_len_kv
+    )
+    lens = torch.tensor(lengths, dtype=torch.int32, device=device) if with_lengths else None
+    lens_kw = {"valid_kv_lens" if longer_keys else "valid_seq_lens": lens}
 
-    out = _kernels(q, k, v, v_dtype, valid_seq_lens=lens)
+    out = _kernels(q, k, v, v_dtype, **lens_kw)
 
-    assert not out[:, valid_seq_len:].any()
-    tokens = slice(valid_seq_len)
-    _assert_follows_the_scores(out[:, tokens], q[:, tokens], k[:, tokens], v[:, tokens])
-    assert torch.equal(_kernels(q, k, v, v_dtype, valid_seq_lens=lens), out)
+    for sample, n in enumerate(lengths):
+        one = slice(sample, sample + 1)
+        # In self-attention the rows from the length on are zeros. With keys of another length
+        # every row is valid.
+        rows = slice(None if longer_keys else n)
+        if rows.stop is not None:
+            assert not out[one, rows.stop :].any()
+        _assert_follows_the_scores(out[one, rows], q[one, rows], k[one, :n], v[one, :n])
+    assert torch.equal(_kernels(q, k, v, v_dtype, **lens_kw), out)
+    if with_lengths:
+        padded_k, padded_v = k.clone(), v.clone()
+        for sample, n in enumerate(lengths):
+            padded_k[sample, n:] = float("nan")
+            padded_v[sample, n:] = float("nan")
+        assert torch.equal(_kernels(q, padded_k, padded_v, v_dtype, **lens_kw), out)
+
+    # Grouped K/V heads: K and V hold one head per group of Q heads, which the preparation reads
+    # in place for every Q head of the group. Groups of the smallest size that divides the heads,
+    # and one group of all heads.
+    smallest = min(n for n in range(2, num_heads + 1) if num_heads % n == 0)
+    for groups in sorted({smallest, num_heads}):
+        k_grouped, v_grouped = (x[:, :, ::groups].contiguous() for x in (k, v))
+        k_repeated, v_repeated = (
+            x.repeat_interleave(groups, dim=2) for x in (k_grouped, v_grouped)
+        )
+        out = _kernels(q, k_grouped, v_grouped, v_dtype, **lens_kw)
+        repeated_out = _kernels(q, k_repeated, v_repeated, v_dtype, **lens_kw)
+        _assert_grouped_as_repeated(
+            out, repeated_out, q, k_repeated, v_repeated, _has_hot_tile(k, lens, v_dtype)
+        )
+
+
+@pytest.mark.parametrize("v_dtype", V_DTYPES)
+def test_deco_query_lengths_bound_the_rows(require_deco_kernels, v_dtype: str) -> None:
+    """``valid_q_lens`` give the valid queries of each sample, alone or with ``valid_kv_lens``,
+    for keys longer than, as long as and shorter than the queries. The output rows from the query
+    length on are zeros, the valid rows follow the scores on the valid keys, and the queries and
+    keys after the lengths have no influence. A sample without valid queries or keys returns
+    zeros. The split cross-attention call does the same."""
+    device = require_deco_kernels(v_dtype)
+    cases = [(2, 1024, 4, seq_len_kv) for seq_len_kv in (1536, 1024, 640)]
+    split_q, split_kv, split_heads = _split_cross_call(device, v_dtype)
+    cases.append((2, split_q, split_heads, split_kv))
+    for batch_size, seq_len, num_heads, seq_len_kv in cases:
+        q, k, v = _random_qkv(
+            batch_size, seq_len, num_heads, device, q_scale=4.0, seq_len_kv=seq_len_kv
+        )
+        for q_lens, kv_lens in (
+            ([seq_len - 77, 130], None),
+            ([seq_len - 77, 130], [seq_len_kv, 300]),
+            ([0, 130], [seq_len_kv, 300]),
+            ([seq_len, 130], [0, 300]),
+        ):
+            lens = {"valid_q_lens": torch.tensor(q_lens, dtype=torch.int32, device=device)}
+            if kv_lens is not None:
+                lens["valid_kv_lens"] = torch.tensor(kv_lens, dtype=torch.int32, device=device)
+            keys = kv_lens or [seq_len_kv] * batch_size
+            padded_q, padded_k, padded_v = q.clone(), k.clone(), v.clone()
+            for sample, (n_q, n_kv) in enumerate(zip(q_lens, keys)):
+                padded_q[sample, n_q:] = float("nan")
+                padded_k[sample, n_kv:] = float("nan")
+                padded_v[sample, n_kv:] = float("nan")
+            for qk in deco_backend.supported_qk_dtypes():
+                for kwargs in ({}, {"qk_smoothing": True}):
+                    out = _kernels(q, k, v, v_dtype, qk=qk, **lens, **kwargs)
+                    for sample, (n_q, n_kv) in enumerate(zip(q_lens, keys)):
+                        one = slice(sample, sample + 1)
+                        assert not out[one, n_q:].any()
+                        if n_q and n_kv:
+                            _assert_follows_the_scores(
+                                out[one, :n_q], q[one, :n_q], k[one, :n_kv], v[one, :n_kv]
+                            )
+                        else:
+                            assert not out[one].any()
+                    padded = _kernels(
+                        padded_q, padded_k, padded_v, v_dtype, qk=qk, **lens, **kwargs
+                    )
+                    assert torch.equal(padded, out)
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
@@ -765,6 +1036,15 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     _backend(num_heads, equal_rates).forward(q, k, v)
     equal_rows = kernel_inputs[-1][0]
     assert isinstance(equal_rows, torch.Tensor) and equal_rows.shape == (seq_len // 32,)
+    # Keys of another length get a draw over their own length, also with an equal budget.
+    cross = _backend(num_heads, deco_recipe(min_sample_rows=64))
+    cross.forward(q[:, :512], k[:, :1024], v[:, :1024])
+    cross_rows = kernel_inputs[-1][0]
+    assert isinstance(cross_rows, tuple) and len(cross_rows) == 2
+    for rows, length in zip(cross_rows, (512, 1024)):
+        expected = deco_attention.sample_rows(length, device, cross._rank, min_rows=64)
+        assert rows.shape == (64,) and torch.equal(rows, expected)
+    assert not torch.equal(*cross_rows)
 
     num_q_rows, num_k_rows = 100, seq_len // 16
     attn = _backend(
@@ -897,7 +1177,8 @@ def test_deco_basis_spans_the_leading_eigenspace(
     of as many leading eigenvectors. The rows give a Gram matrix whose nearly equal eigenvalues
     run across the last direction of a term, and then fewer distinct rows than directions. Two
     further cases give each operand its own row set and exceed one Gram part in both kernel
-    families."""
+    families. The last calls are cross-attention, with the rows of K in a longer sequence, as a pair
+    and as one tensor for both operands."""
     device = require_deco_kernels()
     max_channels = deco_attention.max_comp_channels()
     default = deco_attention.default_rank()
@@ -911,7 +1192,7 @@ def test_deco_basis_spans_the_leading_eigenspace(
     # Q-residual term on the Gram matrix of K, the K-residual term on that of Q.
     terms = [(0.0, (r_q,)), (1.0, (r_k,))] if bases == "separate" else [(0.5, (r_q, r_k))]
     num_bytes = deco_attention.workspace_size(
-        1, seq_len, num_heads, device, "fp8", rank, bases=bases
+        1, seq_len, num_heads, device, "fp8", rank, bases=bases, seq_len_kv=2 * seq_len
     )
     workspace = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     rounds = torch.arange(3 * HEAD_DIM, dtype=torch.int32, device=device)
@@ -925,6 +1206,22 @@ def test_deco_basis_spans_the_leading_eigenspace(
         basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
         share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
         assert share_gap <= 1e-5 and deviation <= 1e-5, (share_gap, deviation)
+    # Cross-attention: the rows of K lie in its own sequence, here past the length of Q.
+    k, v = (torch.cat((x, x.flip(1)), dim=1) for x in (k, v))
+    rows = (rounds, rounds + seq_len)
+    operands = deco_attention.prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
+    basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
+    share_gap, deviation = _basis_gaps(q, k, rows, basis, terms)
+    assert share_gap <= 1e-5 and deviation <= 1e-5, (share_gap, deviation)
+    # One row tensor for both operands gives the basis of a pair of equal tensors: K takes its
+    # rows past the length of Q, and Q takes its last row for them.
+    shared = rounds + (seq_len - HEAD_DIM)
+    bases_of_calls = []
+    for rows in (shared, (shared, shared.clone())):
+        operands = deco_attention.prepare(q, k, v, workspace, "fp8", rank, rows=rows, bases=bases)
+        basis = operands.basis if isinstance(operands.basis, tuple) else (operands.basis,)
+        bases_of_calls.append([u.clone() for u in basis])
+    assert all(torch.equal(a, b) for a, b in zip(*bases_of_calls))
 
 
 def test_deco_large_caller_draw_follows_the_scores(require_deco_kernels) -> None:
@@ -1054,6 +1351,21 @@ def test_deco_kernel_api_host_checks(
         assert torch.equal(attn.forward(misaligned, k, v), attn.forward(q, k, v))
     with pytest.raises(ValueError, match="empty dimension"):
         deco_attention.prepare(q[:, :0], k[:, :0], v[:, :0], workspace, "fp8")
+    # K and V keep the batch of q with a head count that divides that of q. valid_seq_lens is of
+    # self-attention, and it excludes valid_kv_lens and valid_q_lens.
+    full = torch.full((1,), 128, dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="one sequence length"):
+        deco_attention.prepare(q, k[:, :128], v[:, :128], workspace, "fp8", valid_seq_lens=full)
+    for other in ("valid_kv_lens", "valid_q_lens"):
+        with pytest.raises(ValueError, match="excludes"):
+            deco_attention.prepare(q, k, v, workspace, "fp8", valid_seq_lens=full, **{other: full})
+    with pytest.raises(ValueError, match="valid_q_lens must be"):
+        deco_attention.prepare(q, k, v, workspace, "fp8", valid_q_lens=full.long())
+    with pytest.raises(ValueError, match="batch of q"):
+        deco_attention.prepare(q, k.repeat(2, 1, 1, 1), v.repeat(2, 1, 1, 1), workspace, "fp8")
+    three_heads = q.repeat(1, 1, 2, 1)[:, :, :3].contiguous()
+    with pytest.raises(ValueError, match="head count that divides"):
+        deco_attention.prepare(three_heads, k, v, workspace, "fp8")
     # rows and valid_seq_lens are read through descriptors that assume 16-byte addresses: a view at an offset
     # of one element is rejected, not misread.
     ints = torch.zeros(9, dtype=torch.int32, device=device)
@@ -1108,9 +1420,9 @@ def test_deco_reads_the_slices_of_a_fused_projection(
     require_deco_kernels, deco_recipe, v_dtype: str
 ) -> None:
     """The preparation reads q, k and v in place from a fused QKV projection, whose slices are
-    strided over the heads: the bits of contiguous copies, with and without valid lengths, and
-    the backend hands such slices to the kernels without a copy. A slice of another layout is
-    rejected by the kernel API, and the output must be contiguous."""
+    strided over the heads: the bits of contiguous copies, with and without valid lengths, also
+    with grouped K/V heads, and the backend hands such slices to the kernels without a copy. A
+    slice of another layout is rejected by the kernel API, and the output must be contiguous."""
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_heads = 2, 1024, 3
     gen = torch.Generator(device=device).manual_seed(0)
@@ -1125,6 +1437,19 @@ def test_deco_reads_the_slices_of_a_fused_projection(
             q.contiguous(), k.contiguous(), v.contiguous(), v_dtype, valid_seq_lens=valid_seq_lens
         )
         assert torch.equal(_kernels(q, k, v, v_dtype, valid_seq_lens=valid_seq_lens), expected)
+    # Grouped K/V heads in the fused projection [B, S, Hq + 2 Hkv, 128]: five and sixteen Q heads
+    # per K/V head, read in place at the pitch of the projection.
+    for groups in (5, 16):
+        wide = torch.randn(
+            (batch_size, seq_len, (groups + 2) * 2, 128), generator=gen, device=device
+        ).bfloat16()
+        wide_q, wide_k, wide_v = wide[:, :, : 2 * groups], wide[:, :, -4:-2], wide[:, :, -2:]
+        assert deco_attention.token_rows(wide_k) and wide_k.stride(1) == wide_q.stride(1)
+        q_c, k_c, v_c = (x.contiguous() for x in (wide_q, wide_k, wide_v))
+        for valid_seq_lens in (None, lens):
+            expected = _kernels(q_c, k_c, v_c, v_dtype, valid_seq_lens=valid_seq_lens)
+            actual = _kernels(wide_q, wide_k, wide_v, v_dtype, valid_seq_lens=valid_seq_lens)
+            assert torch.equal(actual, expected)
     attn = _backend(num_heads, deco_recipe(v_dtype))
     contiguous_out = attn.forward(q.contiguous(), k.contiguous(), v.contiguous())
     assert torch.equal(attn.forward(q, k, v), contiguous_out)
@@ -1220,10 +1545,13 @@ def test_deco_forward_keeps_its_caller_compiled(require_deco_kernels, deco_recip
 
 
 def test_deco_delegates_unsupported_calls(
-    require_deco_kernels, deco_recipe, kernel_calls: list, monkeypatch: pytest.MonkeyPatch
+    require_deco_kernels,
+    deco_recipe,
+    kernel_calls: list,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cross-attention, a causal mask and other dtypes run on VANILLA, unquantized; the layer
-    notes its first delegated call with what keeps it from the kernels."""
+    """The layer delegates a causal mask and unsupported dtypes to VANILLA.
+    The kernels accept a key padding mask on keys of another length."""
     device = require_deco_kernels()
     num_heads = 2
     q, k, v = _random_qkv(1, 256, num_heads, device)
@@ -1238,15 +1566,12 @@ def test_deco_delegates_unsupported_calls(
         attn.forward(q, k.float(), v.float())
     assert attn._noted_unquantized
 
-    # A cross-attention key mask can contain holes and never masks the query sequence.
     key_mask = (torch.arange(128, device=device) % 3 != 0)[None]
     out = attn.forward(q, k[:, :128], v[:, :128], key_padding_mask=key_mask)
     assert out.shape == q.shape
-    ref = _sdpa(q, k[:, :128], v[:, :128], attn_mask=key_mask[:, None, None, :])
-    assert _relative_error(out, ref) < 2e-2
-    # A layer whose first delegated call is cross-attention notes that.
-    _backend(num_heads, deco_recipe()).forward(q, k[:, :128], v[:, :128])
-    assert len(notes) == 2 and "cross-attention" in notes[1]
+    # The kernels read the key mask of keys of another length as a prefix of its count of keys.
+    prefix = (torch.arange(128, device=device) < key_mask.sum())[None]
+    assert torch.equal(out, attn.forward(q, k[:, :128], v[:, :128], key_padding_mask=prefix))
 
     out = attn.forward(q, k, v, attention_mask=PredefinedAttentionMask.CAUSAL)
     assert _relative_error(out, _sdpa(q, k, v, is_causal=True)) < 2e-2
@@ -1265,17 +1590,34 @@ def test_deco_delegates_unsupported_calls(
     assert not out[~prefix].any()
     assert _relative_error(out[prefix], ref[prefix]) < 2e-2
 
-    assert not kernel_calls
+    # So does a delegated call with keys of another length: a mask with holes reads as the prefix
+    # of its count of keys, whatever the padded keys hold, and a sample without valid keys returns
+    # zeros.
+    holed = torch.ones(2, 128, dtype=torch.bool, device=device)
+    holed[0, 10:40] = False
+    holed[1] = False
+    prefix = torch.arange(128, device=device)[None] < holed.sum(dim=1, keepdim=True)
+    q2, k2, v2 = (x.expand(2, -1, -1, -1).half() for x in (q, k[:, :128], v[:, :128]))
+    nan_k, nan_v = (x.masked_fill(~prefix[:, :, None, None], float("nan")) for x in (k2, v2))
+    out = attn.forward(q2, nan_k, nan_v, key_padding_mask=holed)
+    assert torch.equal(out, attn.forward(q2, k2, v2, key_padding_mask=prefix))
+    ref = _sdpa(q2[:1], k2[:1], v2[:1], attn_mask=prefix[:1, None, None, :])
+    assert _relative_error(out[:1], ref) < 2e-2
+    assert not out[1].any()
+
+    # Only the two calls with a key mask of keys of another length reach the kernels.
+    assert len(kernel_calls) == 2
     # The layer notes once, whatever its later calls are delegated for.
-    assert len(notes) == 2 and "torch.float32" in notes[0]
+    assert len(notes) == 1 and "torch.float32" in notes[0]
 
 
 def test_deco_delegates_short_calls(
-    require_deco_kernels, deco_recipe, kernel_calls: list, monkeypatch: pytest.MonkeyPatch
+    require_deco_kernels,
+    deco_recipe,
+    kernel_calls: list,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A self-attention call over fewer than ``MIN_SEQ_LEN`` rows, such as the text sequence
-    of a token refiner, runs on VANILLA, with the note; a call of that many rows runs on the
-    kernels."""
+    """Keep short self-attention and small cross-attention on VANILLA."""
     device = require_deco_kernels()
     monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", MIN_SEQ_LEN)
     assert MIN_SEQ_LEN > 256
@@ -1302,6 +1644,29 @@ def test_deco_delegates_short_calls(
     assert not kernel_calls
     attn.forward(*_random_qkv(1, MIN_SEQ_LEN, num_heads, device))
     assert kernel_calls == [(1, MIN_SEQ_LEN, num_heads, 128)]
+
+
+def test_deco_cross_dispatch(
+    require_deco_kernels, deco_recipe, kernel_calls: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit cross-attention can have equal lengths. Unequal lengths imply cross-attention."""
+    device = require_deco_kernels()
+    monkeypatch.setattr(deco_backend, "MIN_SEQ_LEN", MIN_SEQ_LEN)
+    monkeypatch.setattr(deco_backend, "MIN_CROSS_SEQ_LEN", MIN_CROSS_SEQ_LEN)
+    assert MIN_CROSS_SEQ_LEN == 2048
+    layer = _backend(2, deco_recipe())
+    cross = DeCoAttention(
+        num_heads=2, quant_attention_config=deco_recipe(), is_cross_attention=True
+    )
+    inputs = _random_qkv(1, 2048, 2, device)
+    layer.forward(*inputs)
+    for sq, sk in ((2047, 8192), (8192, 2047)):
+        layer.forward(*_random_qkv(1, sq, 2, device, seq_len_kv=sk))
+    assert not kernel_calls
+    cross.forward(*inputs)
+    for sq, sk in ((2048, 8192), (8192, 2048)):
+        layer.forward(*_random_qkv(1, sq, 2, device, seq_len_kv=sk))
+    assert kernel_calls == [(1, sq, 2, HEAD_DIM) for sq in (2048, 2048, 8192)]
 
 
 @pytest.mark.cpu_only
@@ -1345,6 +1710,13 @@ def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
     beyond[0], last[0] = seq_len + 5, seq_len - 1
     assert torch.equal(_kernels(q, k, v, rows=beyond), _kernels(q, k, v, rows=last))
 
+    # Without rows, keys of another length get the default draw of their own length.
+    cross = q[:, :512], k[:, :1024], v[:, :1024]
+    draws = tuple(deco_attention.sample_rows(length, device) for length in (512, 1024))
+    assert draws[0].shape == draws[1].shape and not torch.equal(*draws)
+    assert torch.equal(_kernels(*cross), _kernels(*cross, rows=draws))
+    assert not torch.equal(_kernels(*cross), _kernels(*cross, rows=draws[0]))
+
     # With a mask the rows come from the tokens of the mask; fewer tokens than the draw repeat,
     # and a sample without tokens draws row 0.
     positions = torch.arange(seq_len, device=device)[None]
@@ -1361,8 +1733,7 @@ def test_deco_prefix_mask_attends_the_prefix(
     require_deco_kernels, kernel_inputs: list, v_dtype: str
 ) -> None:
     """The tokens of a sample are its first rows and the rows after them padding: the tokens
-    attend their own keys only, whatever the padding holds, and the padded rows come back zero.
-    A mask without padding gives the bits of an unmasked call."""
+    attend their own keys only, whatever the padding holds, and the padded rows come back zero."""
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_tokens, num_heads = 2, 1024, 700, 3
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
@@ -1377,13 +1748,15 @@ def test_deco_prefix_mask_attends_the_prefix(
     assert expected.shape == q.shape and expected.dtype == torch.bfloat16
     assert not expected[:, num_tokens:].any()
     prefix = expected[:, :num_tokens]
-    ref = _sdpa(q[:, :num_tokens], k[:, :num_tokens], v[:, :num_tokens])
-    uniform_weights = v[:, :num_tokens].float().mean(dim=1, keepdim=True).expand_as(ref)
-    assert _relative_error(prefix, ref) < max(0.5 * _relative_error(uniform_weights, ref), 0.02)
+    tokens = slice(num_tokens)
+    _assert_follows_the_scores(prefix, q[:, tokens], k[:, tokens], v[:, tokens])
 
     full = torch.ones_like(prefix_mask)
-    assert torch.equal(attn.forward(q, k, v, key_padding_mask=full), attn.forward(q, k, v))
-
+    full_out = attn.forward(q, k, v, key_padding_mask=full)
+    if _has_hot_tile(k, None, v_dtype):
+        _assert_follows_the_scores(full_out, q, k, v)
+    else:
+        assert torch.equal(full_out, attn.forward(q, k, v))
     # The token counts follow the content of the mask: a write into the tensor is seen.
     full[:, num_tokens:] = False
     assert torch.equal(attn.forward(q, k, v, key_padding_mask=full), expected)
@@ -1460,11 +1833,8 @@ def test_deco_batch_stride_past_2_to_the_24_tokens(require_deco_kernels) -> None
     lens = torch.full((batch_size,), valid, dtype=torch.int32, device=device)
     out = _kernels(q, k, v, valid_seq_lens=lens)
     for b in range(batch_size):
-        ref = _sdpa(q[b : b + 1, :valid], k[b : b + 1, :valid], v[b : b + 1, :valid])
-        uniform = v[b : b + 1, :valid].float().mean(dim=1, keepdim=True).expand_as(ref)
-        assert _relative_error(out[b : b + 1, :valid], ref) < max(
-            0.5 * _relative_error(uniform, ref), 0.02
-        )
+        rows = (slice(b, b + 1), slice(valid))
+        _assert_follows_the_scores(out[rows], q[rows], k[rows], v[rows])
     assert not torch.equal(out[0, :valid], out[1, :valid])
     assert not out[:, valid:].any()
 
@@ -1495,7 +1865,9 @@ def test_deco_sm120_fp8_takes_at_least_one_key_tile(require_deco_kernels) -> Non
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: str) -> None:
-    """Successive key tiles raise the softmax anchor. Each offered threshold tracks FP32 SDPA."""
+    """Successive key tiles raise the softmax anchor. Each offered threshold tracks FP32 SDPA. With
+    FP8 PV, 128 dominant keys per K/V head swap into the last full key tile in index order, and the
+    output equals that of a call on the moved K and V (lengths keep their order)."""
     device = require_deco_kernels(v_dtype)
     batch, seq_len, heads = 1, 768, 2
     q, k, v = _random_qkv(batch, seq_len, heads, device)
@@ -1513,6 +1885,55 @@ def test_deco_rescale_threshold_on_rising_scores(require_deco_kernels, v_dtype: 
         changed |= not torch.equal(out, default)
     assert changed
 
+    if v_dtype != "fp8":
+        return
+    # 1000 keys: the last full key tile holds keys 768 to 895
+    seq_len, num_heads, num_kv_heads, hot_keys = 1000, 4, 2, 128
+    gen = torch.Generator(device=device).manual_seed(0)
+    q = torch.randn(1, seq_len, num_heads, HEAD_DIM, device=device, generator=gen)
+    k, v = (
+        torch.randn(1, seq_len, num_kv_heads, HEAD_DIM, device=device, generator=gen)
+        for _ in range(2)
+    )
+    shared = torch.randn(HEAD_DIM, device=device, generator=gen)
+    shared /= shared.norm()
+    q += 2.0 * shared
+    hot = [
+        torch.randperm(seq_len, device=device, generator=gen)[:hot_keys]
+        for _ in range(num_kv_heads)
+    ]
+    for head, keys in enumerate(hot):
+        k[0, keys, head] += 12.0 * shared
+    q, k, v = (x.to(torch.bfloat16) for x in (q, k, v))
+    tile = set(range(768, 896))
+    lens = torch.full((1,), seq_len, dtype=torch.int32, device=device)
+    for qk in deco_attention.qk_formats():
+        size = deco_attention.workspace_size(1, seq_len, num_heads, device, v_dtype, qk=qk)
+        workspace = torch.empty(size, dtype=torch.uint8, device=device)
+        operands = deco_attention.prepare(q, k, v, workspace, v_dtype, qk=qk)
+        perm = hot_views(operands.buffers["hot"], 1, num_heads, seq_len).perm
+        perm = perm[0, :num_kv_heads, :seq_len].clone()
+        for head, keys in enumerate(hot):
+            keys = set(keys.tolist())
+            expected = list(range(seq_len))
+            for outside, cold in zip(sorted(keys - tile), sorted(tile - keys)):
+                expected[outside], expected[cold] = cold, outside
+            assert perm[head].tolist() == expected, (qk, head)
+        out = deco_attention.attention(operands, torch.empty_like(q))
+        index = perm.T[None, :, :, None].long().expand_as(k)
+        k_moved, v_moved = (torch.gather(x, 1, index) for x in (k, v))
+        moved = deco_attention.prepare(
+            q,
+            k_moved,
+            v_moved,
+            workspace.clone(),
+            v_dtype,
+            valid_seq_lens=lens,
+            basis=operands.basis,
+            qk=qk,
+        )
+        assert torch.equal(out, deco_attention.attention(moved, torch.empty_like(q))), qk
+
 
 def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) -> None:
     """The SM120 NVFP4 PV kernel splits the units of a long sequence into two key halves when
@@ -1522,7 +1943,9 @@ def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) 
     device = require_deco_kernels("nvfp4")
     seq_len, valid_seq_len, num_heads = 3200, 2049, 1
     split_plan = _split_plan("sm120.nvfp4pv")
-    full_units, split_units, split_tile = split_plan(1, seq_len, num_heads, num_sms(device))
+    full_units, split_units, split_tile = split_plan(
+        1, seq_len, seq_len, num_heads, num_sms(device)
+    )
     # The split units are the last query tiles: the first of them starts below the valid length, and the valid
     # keys reach past the split point, so the merge of a valid query tile has two non-empty halves.
     assert split_units > 0 and full_units * 128 < valid_seq_len and split_tile * 128 < valid_seq_len
@@ -1542,11 +1965,8 @@ def test_deco_sm120_nvfp4_split_units_merge_a_padded_half(require_deco_kernels) 
 
     out = run()
     assert not out[:, valid_seq_len:].any()
-    ref = _sdpa(q[:, :valid_seq_len], k[:, :valid_seq_len], v[:, :valid_seq_len])
-    uniform_weights = v[:, :valid_seq_len].float().mean(dim=1, keepdim=True).expand_as(ref)
-    assert _relative_error(out[:, :valid_seq_len], ref) < max(
-        0.5 * _relative_error(uniform_weights, ref), 0.02
-    )
+    tokens = slice(valid_seq_len)
+    _assert_follows_the_scores(out[:, tokens], q[:, tokens], k[:, tokens], v[:, tokens])
     assert torch.equal(run(), out)
 
 
@@ -1556,7 +1976,9 @@ def test_deco_key_padding_mask_attends_the_tokens(
 ) -> None:
     """With a ``key_padding_mask`` every sample attends its own tokens only and the masked rows
     come back zero. A sample whose mask excludes every row comes back zero, on the kernels and
-    on a delegated call, with and without token tags, next to a sample that is served."""
+    on a delegated call, with and without token tags, next to a sample that is served. With keys
+    of another length the mask marks the keys alone, and ``kv_token_tags`` tag the keys: such a
+    call runs on the kernels with the Grams of the tags of its valid keys."""
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_heads = 2, 1024, 3
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
@@ -1616,6 +2038,67 @@ def test_deco_key_padding_mask_attends_the_tokens(
         inference_mask[:, 700:] = False
         out = attn.forward(q, k, v, key_padding_mask=inference_mask)
     assert torch.equal(out, attn.forward(q, k, v, key_padding_mask=inference_mask.clone()))
+
+    # Keys of another length: a key mask, key tags (such as a text prefix ahead of the keys of the
+    # generated tokens), query and key tags, and all three with Q/K smoothing.
+    seq_len_kv = 1536
+    q, k, v = _random_qkv(
+        batch_size, seq_len, num_heads, device, q_scale=4.0, seq_len_kv=seq_len_kv
+    )
+    lengths = torch.tensor([seq_len_kv, 900], dtype=torch.int32, device=device)
+    key_mask = torch.arange(seq_len_kv, device=device) < lengths[:, None]
+    key_tags = (torch.arange(seq_len_kv, device=device) < 128).int()
+    query_tags = (torch.arange(seq_len, device=device) % 7 == 0).int()
+    # New layers: the delegated call above set the note of attn.
+    attn = _backend(num_heads, deco_recipe(v_dtype))
+    smoothing = _backend(num_heads, deco_recipe(v_dtype, qk_smoothing=True))
+    both_tags = {"token_tags": query_tags, "kv_token_tags": key_tags}
+    for layer, kwargs in (
+        (attn, {"key_padding_mask": key_mask}),
+        (attn, {"kv_token_tags": key_tags}),
+        (attn, both_tags),
+        (smoothing, {"key_padding_mask": key_mask, **both_tags}),
+    ):
+        out = layer.forward(q, k, v, **kwargs)
+        assert not layer._noted_unquantized
+        rows, valid_lengths, grams = kernel_inputs[-1]
+        mask = kwargs.get("key_padding_mask")
+        assert valid_lengths is None if mask is None else torch.equal(valid_lengths, lengths)
+        if "kv_token_tags" in kwargs:
+            assert rows is None
+            expected = deco_attention.modality_grams(
+                q,
+                k,
+                kwargs.get("token_tags"),
+                mask,
+                q_rows=_grams_budget(layer, seq_len, "q"),
+                k_rows=_grams_budget(layer, seq_len_kv, "k"),
+                visual_weight=0.7,
+                kv_token_tags=key_tags,
+            )
+            assert torch.equal(grams, expected)
+        keys = lengths.tolist() if mask is not None else [seq_len_kv] * batch_size
+        for sample, n in enumerate(keys):
+            one = slice(sample, sample + 1)
+            _assert_follows_the_scores(out[one], q[one], k[one, :n], v[one, :n])
+    with pytest.raises(ValueError, match="key token tags"):
+        attn.forward(q, k, v, kv_token_tags=key_tags[1:])
+
+    # With kv_token_tags the mask marks the keys alone, also when the keys have the length of the
+    # queries: every query row of a sample attends its valid keys.
+    q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
+    lengths = torch.tensor([seq_len, 300], dtype=torch.int32, device=device)
+    key_mask = torch.arange(seq_len, device=device) < lengths[:, None]
+    key_tags = (torch.arange(seq_len, device=device) < 128).int()
+    out = attn.forward(q, k, v, key_padding_mask=key_mask, kv_token_tags=key_tags)
+    assert torch.equal(kernel_inputs[-1][1], lengths)
+    delegated = attn.forward(
+        q.half(), k.half(), v.half(), key_padding_mask=key_mask, kv_token_tags=key_tags
+    )
+    for sample, n in enumerate(lengths.tolist()):
+        one = slice(sample, sample + 1)
+        _assert_follows_the_scores(out[one], q[one], k[one, :n], v[one, :n])
+        _assert_follows_the_scores(delegated[one], q[one], k[one, :n], v[one, :n])
 
 
 def _all_rows_modality_grams(
@@ -1749,6 +2232,113 @@ def test_deco_tagged_bases_against_fp64_grams(
         assert max(gaps) < 1e-5, gaps
 
 
+def test_deco_key_tags_of_another_length(require_deco_kernels) -> None:
+    """kv_token_tags give the keys of another length tags and a draw of their own: with budgets that
+    take every row, the Grams and the K mean match FP64 ones of each operand over its own tags."""
+    device = require_deco_kernels()
+    batch_size, seq_len, seq_len_kv, num_heads = 2, 384, 640, 4
+    q, k, _ = _random_qkv(batch_size, seq_len, num_heads, device, seq_len_kv=seq_len_kv)
+    k = k[:, :, ::2].contiguous()  # grouped K/V heads
+    key_tags = torch.zeros(seq_len_kv, dtype=torch.int32, device=device)
+    key_tags[:100] = 1
+    key_tags[300:310] = -1
+    query_tags = (torch.arange(seq_len, device=device) % 5 == 0).int()
+    every_query = torch.ones((batch_size, seq_len), dtype=torch.bool, device=device)
+    every_key = torch.ones((batch_size, seq_len_kv), dtype=torch.bool, device=device)
+    repeated = k.repeat_interleave(2, dim=2)
+    for tags in (None, query_tags):
+        grams, k_mean = deco_attention.modality_grams_and_k_mean(
+            q,
+            k,
+            tags,
+            None,
+            q_rows=seq_len,
+            k_rows=seq_len_kv,
+            visual_weight=0.7,
+            kv_token_tags=key_tags,
+        )
+        q_tags = torch.zeros_like(query_tags) if tags is None else tags
+        expected = torch.stack(
+            (
+                _all_rows_modality_grams(q, q, q_tags, every_query, visual_weight=0.7)[0],
+                _all_rows_modality_grams(
+                    repeated, repeated, key_tags, every_key, visual_weight=0.7
+                )[1],
+            )
+        )
+        torch.testing.assert_close(grams.double(), expected, rtol=2e-5, atol=2e-6)
+        assert torch.equal(
+            grams,
+            deco_attention.modality_grams(
+                q,
+                k,
+                tags,
+                None,
+                q_rows=seq_len,
+                k_rows=seq_len_kv,
+                visual_weight=0.7,
+                kv_token_tags=key_tags,
+            ),
+        )
+        # FP64 reference on the repeated heads: the visual keys weigh 0.7 and the text keys 0.3.
+        visual, text = (
+            repeated.double()[:, rows].mean(dim=1) for rows in (key_tags == 0, key_tags > 0)
+        )
+        expected_mean = 0.7 * visual + 0.3 * text
+        torch.testing.assert_close(k_mean.double(), expected_mean, rtol=2e-5, atol=2e-6)
+    with pytest.raises(ValueError, match="SK == SQ without kv_token_tags"):
+        deco_attention.modality_grams(q, k, query_tags, None, q_rows=1, k_rows=1, visual_weight=0.7)
+    with pytest.raises(ValueError, match="the valid keys"):
+        deco_attention.modality_grams(
+            q, k, None, every_query, q_rows=1, k_rows=1, visual_weight=0.7, kv_token_tags=key_tags
+        )
+    with pytest.raises(ValueError, match="kv_token_tags must hold"):
+        deco_attention.modality_grams(
+            q, k, None, None, q_rows=1, k_rows=1, visual_weight=0.7, kv_token_tags=key_tags[1:]
+        )
+
+
+def test_deco_cross_mask(require_deco_kernels, deco_recipe, kernel_calls: list) -> None:
+    """A key mask never drops queries. Masked NaNs and empty samples produce no NaNs."""
+    device = require_deco_kernels()
+    attn = DeCoAttention(num_heads=2, quant_attention_config=deco_recipe(), is_cross_attention=True)
+    q, k, v = _random_qkv(3, 256, 2, device)
+    pos = torch.arange(256, device=device)
+    mask = torch.stack((pos < 128, pos % 2 == 0, pos < 0))
+    ref = _sdpa(q[:2], k[:2], v[:2], attn_mask=mask[:2, None, None, :])
+    k, v = (x.masked_fill(~mask[:, :, None, None], float("nan")) for x in (k, v))
+    out = attn.forward(q, k, v, key_padding_mask=mask)
+    assert _relative_error(out[:2], ref) < 2e-2
+    assert not out[2].any()
+    assert not kernel_calls
+
+
+def test_deco_cross_query_tags(require_deco_kernels, deco_recipe, kernel_inputs: list) -> None:
+    """Query tags alone leave keys uniform. Packed self-attention shares token_tags."""
+    device = require_deco_kernels()
+    attn = _backend(2, deco_recipe(qk_smoothing=True))
+    q, k, v = _random_qkv(1, 256, 2, device, seq_len_kv=384, q_scale=4.0)
+    tags = (torch.arange(256, device=device) % 5 == 0).int()
+    cross = DeCoAttention(
+        num_heads=2, quant_attention_config=deco_recipe(qk_smoothing=True), is_cross_attention=True
+    )
+    with pytest.raises(ValueError, match="query token tags"):
+        attn.forward(q, k, v, token_tags=tags[1:])
+    mask = (torch.arange(384, device=device) < 151)[None]
+    for layer, sk, prefix in ((cross, 256, None), (attn, 384, mask)):
+        out = layer.forward(q, k[:, :sk], v[:, :sk], key_padding_mask=prefix, token_tags=tags)
+        n = sk if prefix is None else 151
+        _assert_follows_the_scores(out, q, k[:, :n], v[:, :n])
+        _, lengths, grams = kernel_inputs[-1]
+        assert lengths is None if prefix is None else torch.equal(lengths, prefix.sum(1))
+        keys = k[:, :n].double().transpose(1, 2)
+        torch.testing.assert_close(grams[1].double(), keys.mT @ keys / n, rtol=2e-5, atol=2e-6)
+    attn.forward(q, k[:, :256], v[:, :256], token_tags=tags)
+    packed = kernel_inputs[-1][2]
+    torch.testing.assert_close(grams[0], packed[0])
+    assert not torch.equal(grams[1], packed[1])
+
+
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
 def test_deco_cuda_graph_with_a_key_padding_mask(
     require_deco_kernels, deco_recipe, kernel_inputs: list, v_dtype: str
@@ -1871,6 +2461,11 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     torch.testing.assert_close(km_out[0], torch.full_like(km_out[0], 4.4), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(km_out[1], torch.full_like(km_out[1], 2.0), rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(km_out[2], torch.zeros_like(km_out[2]), rtol=0.0, atol=0.0)
+    # Grouped k: head h of the result is head h // 2 of k.
+    km_grouped = deco_attention.modality_k_mean(km_k, km_tags, km_mask, k_rows=64, heads=4)
+    torch.testing.assert_close(km_grouped, km_out.repeat_interleave(2, dim=1), rtol=0.0, atol=0.0)
+    with pytest.raises(ValueError, match="heads must be a positive multiple"):
+        deco_attention.modality_k_mean(km_k, km_tags, km_mask, k_rows=64, heads=3)
 
     # 2. Host check: k_mean overlapping workspace is rejected.
     num_heads = 2
@@ -1996,7 +2591,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     # 4. Main-launch + cluster_m=2 multicast for MXFP8 (16, 16) and NVFP4 (64, 64).
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     mc_b, mc_s, mc_h = 1, 512, max(2, ((sm_count + 3) // 4) * 2)
-    _, n_full, _ = fp8pv_launch.split_plan(mc_s, mc_h, mc_b, sm_count)
+    _, n_full, _ = fp8pv_launch.split_plan(mc_s, mc_s, mc_h, mc_b, sm_count)
     assert n_full > 0 and n_full % 2 == 0 and min(sm_count, n_full) % 2 == 0
     assert ((mc_s + 255) // 256) % 2 == 0
     q_mc, k_mc, v_mc = _random_qkv(mc_b, mc_s, mc_h, device, q_scale=4.0, seed=3)

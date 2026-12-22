@@ -378,6 +378,7 @@ class MoEScheduler(ABC):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """``unrouted_rows`` (bool ``[rows, 1]``) marks filler rows to route to no expert, where
         ``routes_padding_nowhere`` holds; elsewhere they route like the others."""
@@ -393,7 +394,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
     Steps:
 
-    1. Fill ``all_rank_num_tokens`` with local token count when missing.
+    1. Require complete DP token counts for cross-rank communication; otherwise
+       fill missing counts with the local token count.
     2. Apply DP padding metadata when requested.
     3. Compute ``num_chunks`` via ``moe.calculate_num_chunks``.
     4. Validate / fallback comm strategy via
@@ -437,15 +439,26 @@ class ExternalCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """``input_ready_event``: ``x`` is written on another stream. The join
         is deferred to the first kernel that reads ``x`` so routing overlaps it.
         ``prerouted``: the routing of ``x`` (single chunk, no communication).
         ``lamport_fc2_out``: see ``MoERunContext`` (single chunk).
+        ``dispatch_start_event``: recorded right before ``comm.dispatch`` on the
+        single-chunk path (after routing without ``comm``); the chunked path
+        records it at entry.
         """
         moe = self.moe
 
         # ========== Step 1: Handle padding ==========
+        if moe.use_dp and moe.comm is not None and moe.mapping.dp_size > 1:
+            count = 0 if all_rank_num_tokens is None else len(all_rank_num_tokens)
+            if count != moe.mapping.dp_size:
+                raise ValueError(
+                    "all_rank_num_tokens must contain one count per DP rank for MoE communication; "
+                    f"expected {moe.mapping.dp_size}, got {count}"
+                )
         if all_rank_num_tokens is None:
             all_rank_num_tokens = [x.shape[0]]
 
@@ -523,9 +536,12 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 unrouted_rows=unrouted_rows,
                 prerouted=prerouted,
                 lamport_fc2_out=lamport_fc2_out,
+                dispatch_start_event=dispatch_start_event,
             )
         else:
             input_ready_event = _wait_input_ready(input_ready_event)
+            if dispatch_start_event is not None:
+                dispatch_start_event.record()
             outputs = self._forward_multiple_chunks(
                 x,
                 router_logits,
@@ -638,9 +654,9 @@ class ExternalCommMoEScheduler(MoEScheduler):
         # Mirror ``_prepare_workspace_deepgemm``: DeepEPLowLatency dispatches
         # expert-major outputs sized ``num_slots * max_tokens_per_rank`` per
         # rank (one shard per slot), while other comms produce
-        # ``num_dp_ranks * max_tokens_per_rank``. Using the wrong formula
-        # under-allocates the workspace for DeepEPLowLatency multi-chunk
-        # runs and is caught by ``DeepGemmFusedMoE.run_moe``.
+        # ``num_dp_ranks * max_tokens_per_rank``. The workspace must cover
+        # every valid row for each local expert; the FP8 block-scale core
+        # bounds its views by the workspace size.
         if moe.use_dp and all_rank_num_tokens_list[0] is not None:
             max_tokens = max(all_rank_num_tokens_list[0])
             if isinstance(moe.comm, DeepEPLowLatency):
@@ -680,6 +696,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         moe = self.moe
         is_first_call = moe.repeat_idx == 0
@@ -705,6 +722,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             unrouted_rows=unrouted_rows,
             prerouted=prerouted,
             lamport_fc2_out=lamport_fc2_out,
+            dispatch_start_event=dispatch_start_event,
         )
 
     def _forward_chunk_impl(
@@ -727,6 +745,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """Unified per-chunk execution flow for all external-comm backends.
 
@@ -771,6 +790,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             or routing_aux is not None
         )
         supports_post_quant = moe.comm is None or moe.comm.supports_post_quant_dispatch()
+        x_sf = None
         used_fused_route_quant = False
         fused_result = None
         sort_tables = None
@@ -954,8 +974,6 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
         # ========== Step 4: Communication prepare phase (NVLINK two-sided only) ==========
         local_statistic_tensor_for_dispatch = None
-        eplb_dispatch_kwargs = {}
-        should_update_eplb_after_dispatch = False
         if self._is_using_nvlink_two_sided():
             local_statistic_tensor = None
             if is_last_call:
@@ -975,19 +993,20 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 local_statistic_tensor_for_dispatch = (
                     moe._load_balancer_get_local_statistic_tensor()
                 )
-            if local_statistic_tensor_for_dispatch is not None:
-                eplb_dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
-                should_update_eplb_after_dispatch = True
 
         # ========== Step 5: Quantization + dispatch (pre/post-quant adaptive ordering) ==========
         input_ready_event = _wait_input_ready(input_ready_event)
         use_deep_ep_direct_metadata = False
+        if dispatch_start_event is not None and moe.comm is None:
+            dispatch_start_event.record()
         if moe.comm is not None:
             # Debug: optional dummy AllReduce to break load-balancing artifacts
             if moe.enable_dummy_allreduce:
                 moe.dummy_allreduce()
 
-            dispatch_kwargs = dict(eplb_dispatch_kwargs)
+            dispatch_kwargs = {}
+            if local_statistic_tensor_for_dispatch is not None:
+                dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
             # Only DeepEP.dispatch reads this; every other strategy absorbs it
             # through **kwargs, so the request does not need a comm-side test.
             if moe.backend.input_requirement.requires_sanitized_expert_ids:
@@ -1010,6 +1029,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 if hasattr(moe, "quant_scales") and moe.quant_scales is not None:
                     if hasattr(moe.quant_scales, "pre_quant_scale_1"):
                         dispatch_kwargs["pre_quant_scale"] = moe.quant_scales.pre_quant_scale_1
+                if dispatch_start_event is not None:
+                    dispatch_start_event.record()
                 x, x_sf, token_selected_slots, token_final_scales = moe.comm.dispatch(
                     hidden_states=x,
                     hidden_states_sf=x_sf,
@@ -1019,11 +1040,13 @@ class ExternalCommMoEScheduler(MoEScheduler):
                     use_dp_padding=use_dp_padding,
                     **dispatch_kwargs,
                 )
-                if should_update_eplb_after_dispatch:
+                if local_statistic_tensor_for_dispatch is not None:
                     gathered_stats = moe.comm.get_eplb_gathered_statistics()
                     moe._load_balancer_update_statistic_with_gathered_statistic(gathered_stats)
             else:
                 # Dispatch -> Quantize
+                if dispatch_start_event is not None:
+                    dispatch_start_event.record()
                 x, x_sf, token_selected_slots, token_final_scales = moe.comm.dispatch(
                     hidden_states=x,
                     hidden_states_sf=None,  # not quantized yet
@@ -1225,6 +1248,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         moe = self.moe
 
         # ========== Chunk preparation ==========
+        all_rank_chunk_size_list = None
         if moe.use_dp:
             # DP: need all ranks' token counts for reducescatter
             all_rank_chunk_size_list = [
@@ -1626,6 +1650,7 @@ class FusedCommMoEScheduler(MoEScheduler):
         unrouted_rows: Optional[torch.Tensor] = None,
         prerouted: Optional[PreroutedRouting] = None,
         lamport_fc2_out: Optional[torch.Tensor] = None,
+        dispatch_start_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """Sequential multi-chunk path for MegaMoE-style backends.
 
@@ -1642,6 +1667,8 @@ class FusedCommMoEScheduler(MoEScheduler):
         if lamport_fc2_out is not None:
             raise ValueError("fused-comm MoE backends finalize in-kernel")
         _wait_input_ready(input_ready_event)
+        if dispatch_start_event is not None:
+            dispatch_start_event.record()
 
         # Fused-comm (MegaMoE) backends cannot carry LoRA adapters; routed-expert
         # MoE LoRA is supported only on the CUTLASS backend. Reject rather than
