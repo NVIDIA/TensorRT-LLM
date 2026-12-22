@@ -430,8 +430,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # The scheduler warp also zeroes [zero_addr, zero_addr + zero_bytes) (the FC2 finalize
         # output), a slice per produced tile, in place of a memset FC2 would wait for.
         self.zero_fill = zero_fill
-        # Expert weights (B, SFB) are loaded with the L2 evict-first hint.
-        self.weight_evict_first = weight_evict_first
+        # On 256x256 gather tiles, evict the large B stream before the activations.
+        # Keep the smaller scale factors at normal priority unless requested otherwise.
+        self.b_evict_first = weight_evict_first or (
+            mma_tiler_mn == (256, 256) and not use_expert_counts
+        )
+        self.sfb_evict_first = weight_evict_first
         self.topk = topk
         self.activation_type = validate_activation_type(activation_type)
         self.is_gated = is_gated_activation(self.activation_type)
@@ -501,10 +505,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=3,
             num_threads=32 * len((self.mma_warp_id, *self.epilog_warp_id)),
-        )
-        self.sched_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=4,
-            num_threads=self.threads_per_warp,
         )
 
         self.num_smem_capacity = utils.get_smem_capacity_in_bytes("sm_100")
@@ -692,6 +692,13 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.epi_tile_cnt = (
             self.cta_tile_shape_mnk_c[0] // self.epi_tile[0],
             self.cta_tile_shape_mnk_c[1] // self.epi_tile[1],
+        )
+
+        self.gated_fp4_2cta_n256 = (
+            self.use_2cta_instrs
+            and self.is_gated
+            and self.cta_tile_shape_mnk[1] == 256
+            and self.c_dtype == cutlass.Float4E2M1FN
         )
 
         # Setup A/B/C/Scale stage count in shared memory and ACC stage count in tensor memory
@@ -1357,11 +1364,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             cta_layout_vmnk=cluster_layout_vmnk,
         )
 
-        # Pipeline Init:Initialize tile info pipeline (barrier) and states
-        tile_info_pipeline_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            self.threads_per_warp * 1,
-        )
+        # Only the elected scheduler lane writes and publishes sInfo. All accesses
+        # use the generic proxy, so the pipeline's release/acquire orders them.
+        tile_info_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         tile_info_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
             self.threads_wo_sched,
@@ -1604,14 +1609,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             sInfo[(4, tile_info_producer_state.index)] = mn_limit
                             if cutlass.const_expr(self.use_expert_counts):
                                 sInfo[(5, tile_info_producer_state.index)] = expanded_row_start
-                            # fence view async shared
-                        cute.arch.fence_proxy(
-                            "async.shared",
-                            space="cta",
-                        )
-
-                        self.sched_sync_barrier.arrive_and_wait()
-                        tile_info_pipeline.producer_commit(tile_info_producer_state)
+                            tile_info_pipeline.producer_commit(tile_info_producer_state)
                         tile_info_producer_state.advance()
                         if cutlass.const_expr(self.zero_fill):
                             z_stop = cutlass.min(z_cur + z_step, z_end)
@@ -1656,14 +1654,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             sInfo[(4, tile_info_producer_state.index)] = mn_limit
                             if cutlass.const_expr(self.use_expert_counts):
                                 sInfo[(5, tile_info_producer_state.index)] = expanded_row_start
-                            # fence view async shared
-                        cute.arch.fence_proxy(
-                            "async.shared",
-                            space="cta",
-                        )
-
-                        self.sched_sync_barrier.arrive_and_wait()
-                        tile_info_pipeline.producer_commit(tile_info_producer_state)
+                            tile_info_pipeline.producer_commit(tile_info_producer_state)
                         tile_info_producer_state.advance()
                         if cutlass.const_expr(self.zero_fill):
                             z_stop = cutlass.min(z_cur + z_step, z_end)
@@ -1694,12 +1685,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 sInfo[(4, tile_info_producer_state.index)] = -1
                 if cutlass.const_expr(self.use_expert_counts):
                     sInfo[(5, tile_info_producer_state.index)] = -1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
-            self.sched_sync_barrier.arrive_and_wait()
-            tile_info_pipeline.producer_commit(tile_info_producer_state)
+                tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
 
@@ -1790,10 +1776,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             if cutlass.const_expr(self.use_expert_counts):
                 tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -1898,7 +1880,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         )
                     ]
 
-                    for i in range(8):
+                    for i in cutlass.range_constexpr(8):
                         #
                         # Load A matrix: 8x LDGSTS.128 per thread with swizzle_128B
                         # Each LDGSTS.128 loads 32 elements (128 bits) from GMEM to SMEM
@@ -1926,24 +1908,24 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             a_atom_copy, tAgA_slice, tAsA_slice, pred=a_predicate_slice
                         )
 
-                    for i in range(4):
-                        #
-                        # Load SFA: 4x LDGSTS.32 per thread with 512-element block swizzling
-                        # Each LDGSTS.32 loads 4 scale factor elements (32 bits) from GMEM to SMEM
-                        # Uses same token offset as A matrix for consistent gather operation
-                        #
-                        swizzled_iterator = (tidx_in_warpgroup % 32) // 8 ^ i
-                        tAgSFA_slice_ptr = tAgSFA_ktile.iterator + 4 * swizzled_iterator
-                        tAgSFA_slice = cute.make_tensor(
-                            tAgSFA_slice_ptr, layout=cute.make_layout((4,))
-                        )
+                        # Interleave the four scattered SFA loads with the eight A loads so
+                        # their latency can overlap within the same cp.async stage.
+                        if cutlass.const_expr(i % 2 == 0):
+                            # Adjacent lanes start in different 512-byte SFA blocks.
+                            swizzled_iterator = (tidx_in_warpgroup % 4) ^ (i // 2)
+                            tAgSFA_slice_ptr = tAgSFA_ktile.iterator + 4 * swizzled_iterator
+                            tAgSFA_slice = cute.make_tensor(
+                                tAgSFA_slice_ptr, layout=cute.make_layout((4,))
+                            )
 
-                        tAsSFA_slice_ptr = tAsSFA_ktile.iterator + 512 * swizzled_iterator
-                        tAsSFA_slice = cute.make_tensor(tAsSFA_slice_ptr, cute.make_layout((4,)))
+                            tAsSFA_slice_ptr = tAsSFA_ktile.iterator + 512 * swizzled_iterator
+                            tAsSFA_slice = cute.make_tensor(
+                                tAsSFA_slice_ptr, cute.make_layout((4,))
+                            )
 
-                        cute.copy_atom_call(
-                            sfa_atom_copy, tAgSFA_slice, tAsSFA_slice, pred=sfa_predicate_tensor
-                        )
+                            cute.copy_atom_call(
+                                sfa_atom_copy, tAgSFA_slice, tAsSFA_slice, pred=sfa_predicate_tensor
+                            )
 
                     a_pipeline.producer_commit(a_producer_state)
 
@@ -1963,10 +1945,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 if cutlass.const_expr(self.use_expert_counts):
                     tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
@@ -2008,10 +1986,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
@@ -2021,16 +1995,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     peek_a_full_status = cutlass.Boolean(1)
                     if a_consumer_state.count < k_tile_cnt:
                         peek_a_full_status = a_pipeline.consumer_try_wait(a_consumer_state)
-                    # Peek (try_wait) a sync transform buffer empty
                     a_sync_transform_producer_state.reset_count()
 
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # Conditionally wait for A buffer full
                         a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
                         cute.arch.fence_proxy("async.shared", space="cta")
-                        release_gather_warp(a_pipeline, a_consumer_state)
-
                         a_sync_transform_pipeline.producer_commit(a_sync_transform_producer_state)
+                        release_gather_warp(a_pipeline, a_consumer_state)
                         a_sync_transform_producer_state.advance()
 
                         # Peek (try_wait) AB buffer full for k_tile = k_tile + 1
@@ -2045,17 +2017,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                     tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                     is_valid_tile = tile_info[3] == 1
-                    cute.arch.fence_proxy(
-                        "async.shared",
-                        space="cta",
-                    )
                     tile_info_pipeline.consumer_release(tile_info_consumer_state)
                     tile_info_consumer_state.advance()
 
-                #
-                # Wait A sync transform buffer empty
-                #
-                a_sync_transform_pipeline.producer_tail(a_sync_transform_producer_state)
+                # The relay advances once per A stage and shares its MMA completion.
+                a_pipeline.producer_tail(a_sync_transform_producer_state)
 
         #
         # Specialized TMA B/SFB load warp (warp 9)
@@ -2088,10 +2054,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -2132,7 +2094,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         mcast_mask=b_full_mcast_mask,
                         **(
                             {"cache_policy": cutlass.Int64(_TMA_L2_EVICT_FIRST)}
-                            if cutlass.const_expr(self.weight_evict_first)
+                            if cutlass.const_expr(self.b_evict_first)
                             else {}
                         ),
                     )
@@ -2144,7 +2106,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         mcast_mask=sfb_full_mcast_mask,
                         **(
                             {"cache_policy": cutlass.Int64(_TMA_L2_EVICT_FIRST)}
-                            if cutlass.const_expr(self.weight_evict_first)
+                            if cutlass.const_expr(self.sfb_evict_first)
                             else {}
                         ),
                     )
@@ -2163,10 +2125,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
             #
@@ -2266,10 +2224,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
@@ -2353,12 +2307,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 #
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
 
-                for k_tile in cutlass.range(k_tile_cnt):
+                k_unroll = 2 if self.gated_fp4_2cta_n256 else 0
+                for k_tile in cutlass.range(k_tile_cnt, unroll=k_unroll):
                     # Set tensor memory buffer for current tile
                     # (MMA, MMA_M, MMA_N)
 
                     if is_leader_cta:
-                        # Conditionally wait for AB buffer full
+                        # Wait for the TMA operand while the gather finishes publishing A.
+                        b_pipeline.consumer_wait(b_consumer_state, peek_b_full_status)
                         if cutlass.const_expr(self.use_2cta_instrs):
                             a_sync_transform_pipeline.consumer_wait(
                                 a_sync_transform_consumer_state, peek_a_sync_transform_full_status
@@ -2366,8 +2322,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         else:
                             a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
                             cute.arch.fence_proxy("async.shared", space="cta")
-                            release_gather_warp(a_pipeline, a_consumer_state)
-                        b_pipeline.consumer_wait(b_consumer_state, peek_b_full_status)
 
                         #  Copy SFA/SFB from smem to tmem
                         s2t_stage_coord = (
@@ -2424,10 +2378,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
                         # Async arrive AB buffer empty
                         a_pipeline.consumer_release(a_consumer_state)
-                        if cutlass.const_expr(self.use_2cta_instrs):
-                            a_sync_transform_pipeline.consumer_release(
-                                a_sync_transform_consumer_state
-                            )
+                        if cutlass.const_expr(not self.use_2cta_instrs):
+                            release_gather_warp(a_pipeline, a_consumer_state)
                         b_pipeline.consumer_release(b_consumer_state)
 
                     # Peek (try_wait) AB buffer full for k_tile = k_tile + 1
@@ -2472,10 +2424,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
             #
@@ -2567,8 +2515,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 pipeline.Agent.Thread,
                 32 * len(self.epilog_warp_id),
             )
+            # The two N64 outputs of a gated N256 tile share a TMA commit.
+            # Only complete buffer groups participate in the store pipeline.
+            store_width = 2 if self.gated_fp4_2cta_n256 else 1
+            store_stages = self.num_c_stage // store_width
             c_pipeline = pipeline.PipelineTmaStore.create(
-                num_stages=self.num_c_stage,
+                num_stages=store_stages,
                 producer_group=c_producer_group,
             )
 
@@ -2587,14 +2539,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             if cutlass.const_expr(self.has_row_scales):
                 tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
-            cute.arch.fence_proxy(
-                "async.shared",
-                space="cta",
-            )
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
-            num_prev_subtiles = cutlass.Int32(0)
+            store_idx = cutlass.Int32(0)
             while is_valid_tile:
                 mma_tile_coord_mnl = (
                     tile_info[0] // cute.size(tiled_mma.thr_id.shape),
@@ -2830,10 +2778,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
                                 vec0 = tTR_rAcc_frg[None, vi]
                                 vec1 = tTR_rAcc_frg[None, vi + 1]
-                                for ei in cutlass.range_constexpr(self.sf_vec_size):
-                                    vec0[ei], vec1[ei] = cute.arch.mul_packed_f32x2(
-                                        (vec0[ei], vec1[ei]),
-                                        (acc_scale_min0, acc_scale_min1),
+                                # Preserve adjacent pairs for the packed FP4 conversion.
+                                for ei in cutlass.range_constexpr(0, self.sf_vec_size, 2):
+                                    vec0[ei], vec0[ei + 1] = cute.arch.mul_packed_f32x2(
+                                        (vec0[ei], vec0[ei + 1]),
+                                        (acc_scale_min0, acc_scale_min0),
+                                    )
+                                    vec1[ei], vec1[ei + 1] = cute.arch.mul_packed_f32x2(
+                                        (vec1[ei], vec1[ei + 1]),
+                                        (acc_scale_min1, acc_scale_min1),
                                     )
                         else:
                             for vi in cutlass.range_constexpr(cute.size(tCrSFC)):
@@ -2860,33 +2813,33 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     #
                     # Store C to shared memory
                     #
-                    num_prev_subtiles = num_prev_subtiles + 1
-                    c_buffer = num_prev_subtiles % self.num_c_stage
-
+                    c_buffer = store_idx
+                    if cutlass.const_expr(store_width == 2):
+                        assert subtile_cnt == 4
+                        c_buffer = store_idx * store_width + real_subtile_idx
                     cute.copy(
                         tiled_copy_r2s,
                         tRS_rC,
                         tRS_sC[(None, None, None, c_buffer)],
                     )
-                    # Fence and barrier to make sure shared memory store is visible to TMA store
-                    cute.arch.fence_proxy(
-                        "async.shared",
-                        space="cta",
-                    )
-                    self.epilog_sync_barrier.arrive_and_wait()
-                    #
-                    # TMA store C to global memory
-                    #
-                    if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(
-                            tma_atom_c,
-                            bSG_sC[(None, c_buffer)],
-                            bSG_gC[(None, real_subtile_idx)],
-                        )
-                        # Fence and barrier to make sure shared memory store is visible to TMA store
-                        c_pipeline.producer_commit()
-                        c_pipeline.producer_acquire()
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    # Publish both FP4 halves together once the second subtile is ready.
+                    if cutlass.const_expr(store_width == 1) or subtile_idx + 2 == subtile_cnt:
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        self.epilog_sync_barrier.arrive_and_wait()
+                        if warp_idx == self.epilog_warp_id[0]:
+                            first_n = (
+                                real_subtile_idx if cutlass.const_expr(store_width == 1) else 0
+                            )
+                            for n in cutlass.range_constexpr(store_width):
+                                cute.copy(
+                                    tma_atom_c,
+                                    bSG_sC[(None, store_idx * store_width + n)],
+                                    bSG_gC[(None, first_n + n)],
+                                )
+                            c_pipeline.producer_commit()
+                            c_pipeline.producer_acquire()
+                        self.epilog_sync_barrier.arrive_and_wait()
+                        store_idx = (store_idx + 1) % store_stages
 
                 #
                 # Async arrive accumulator buffer empty
@@ -2906,10 +2859,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 if cutlass.const_expr(self.has_row_scales):
                     tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
-                cute.arch.fence_proxy(
-                    "async.shared",
-                    space="cta",
-                )
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
             #
