@@ -303,6 +303,8 @@ class _Gemma4GeluQuantMLP(GatedMLP):
                 and getattr(dp, "input_scale", None) is not None
                 and getattr(dp, "pre_quant_scale", None) is None
                 and getattr(dp, "scaling_vector_size", None) == 16
+                # Four Over Six quantizes its own input.
+                and not getattr(dp, "requires_unquantized_activation", False)
             )
             logger.info_once(
                 f"Gemma4 fused gelu_tanh+NVFP4-quant MLP path: "
@@ -1106,6 +1108,8 @@ class Gemma4DecoderLayer(DecoderLayer):
                 and getattr(gu, "input_scale", None) is not None
                 and getattr(gu, "pre_quant_scale", None) is None
                 and getattr(gu, "scaling_vector_size", None) == 16
+                # Four Over Six quantizes its own input.
+                and not getattr(gu, "requires_unquantized_activation", False)
             )
             logger.info_once(
                 f"Gemma4 fused pre-ffn norm+NVFP4-quant path: "

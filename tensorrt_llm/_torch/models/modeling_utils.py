@@ -475,6 +475,52 @@ def fused_checkpoint_names(module: nn.Module, name: str) -> list[str]:
     return [f"{prefix}.{leaf}" for leaf in leaves]
 
 
+def _check_fused_activation_4over6(quant_config_dict: dict, prefix_name: str,
+                                   parts: tuple[str, ...]) -> None:
+    """Raise when the parts of a fused projection disagree on Four Over Six.
+
+    The fused projection takes the first part's config, so a different
+    activation_4over6 on another part would be dropped. A part without an
+    entry cannot be checked, so it may not join a part that enables it.
+    """
+    settings = {}
+    missing = []
+    for part in parts:
+        for n, q in quant_config_dict.items():
+            if f'{prefix_name}.{part}' in n:
+                settings[n] = q.activation_4over6
+                break
+        else:
+            missing.append(f'{prefix_name}.{part}')
+    values = list(settings.values())
+    if missing and any(v is not None for v in values):
+        raise ValueError(
+            f"{', '.join(settings)} set activation_4over6, but "
+            f"{', '.join(missing)} in the same fused projection has no "
+            f"quantization entry.")
+    if any(v != values[0] for v in values[1:]):
+        raise ValueError(
+            f"{', '.join(settings)} load into one fused projection and need "
+            f"the same activation_4over6, got {values}.")
+
+
+def reject_fused_mla_activation_4over6(quant_config_dict: Optional[dict],
+                                       kv_a_quant_config, prefix: str) -> None:
+    """Raise when the fused MLA A projection would use Four Over Six.
+
+    q_a_proj and kv_a_proj_with_mqa load into one layer, and its loader sets
+    the input scale directly, without the Four Over Six scale conversion.
+    """
+    q_a_quant_config = (quant_config_dict or {}).get(f"{prefix}.q_a_proj")
+    if any(
+            getattr(q, "activation_4over6", None) is not None
+            for q in (kv_a_quant_config, q_a_quant_config)):
+        raise ValueError(
+            "activation_4over6 is not supported on the fused MLA projection "
+            f"({prefix}.q_a_proj and kv_a_proj_with_mqa): its loader sets the "
+            "input scale directly.")
+
+
 def apply_layerwise_quant_config(
         model_config: ModelConfig,
         named_modules: Iterator[tuple[str, nn.Module]]) -> None:
@@ -504,12 +550,18 @@ def apply_layerwise_quant_config(
                                 f"got {configs}.")
                         module.quant_config = configs[0]
                 elif weight_mode == WeightMode.FUSED_GATE_UP_LINEAR:
+                    _check_fused_activation_4over6(quant_config_dict,
+                                                   prefix_name,
+                                                   ('gate_proj', 'up_proj'))
                     for n, q in quant_config_dict.items():
                         # gate_proj and up_proj share the same quant config
                         if prefix_name + '.gate_proj' in n or prefix_name + '.gate_up_proj' in n:
                             module.quant_config = q
                             break
                 elif weight_mode == WeightMode.FUSED_QKV_LINEAR:
+                    _check_fused_activation_4over6(
+                        quant_config_dict, prefix_name,
+                        ('q_proj', 'k_proj', 'v_proj'))
                     for n, q in quant_config_dict.items():
                         # q_proj, k_proj and v_proj share the same quant config
                         if prefix_name + '.q_proj' in n:

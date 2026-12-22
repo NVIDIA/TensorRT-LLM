@@ -29,6 +29,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.visual_gen.args import reject_activation_4over6
 
 from .wan_vae import WanVAE, WanVAEConfig, _nvfp4_supported_sm_names, _supports_nvfp4_device
 
@@ -90,17 +91,21 @@ def _use_native_wan_vae() -> bool:
     return True
 
 
-def _is_nvfp4_vae_ckpt(vae_dir: Path) -> bool:
-    """Return whether the VAE config declares ModelOpt NVFP4 quantization."""
+def _vae_ckpt_quantization_config(vae_dir: Path) -> dict | None:
+    """Return the ``quantization_config`` dictionary of the VAE config, if any."""
     config_path = vae_dir / "config.json"
     if not config_path.exists():
-        return False
+        return None
     with open(config_path, encoding="utf-8") as config_file:
         config = json.load(config_file)
     quantization_config = config.get("quantization_config")
-    return (
-        isinstance(quantization_config, dict) and quantization_config.get("quant_algo") == "NVFP4"
-    )
+    return quantization_config if isinstance(quantization_config, dict) else None
+
+
+def _is_nvfp4_vae_ckpt(vae_dir: Path) -> bool:
+    """Return whether the VAE config declares ModelOpt NVFP4 quantization."""
+    quantization_config = _vae_ckpt_quantization_config(vae_dir)
+    return quantization_config is not None and quantization_config.get("quant_algo") == "NVFP4"
 
 
 def _warn_dequantized_nvfp4_weights(
@@ -398,6 +403,11 @@ def load_wan_vae(
         ).to(device)
 
     vae_dir = Path(checkpoint_dir) / "vae"
+    if quant_config is None:
+        # Checkpoint-driven selection: refuse settings VisualGen cannot apply.
+        checkpoint_quant = _vae_ckpt_quantization_config(vae_dir)
+        if checkpoint_quant is not None:
+            reject_activation_4over6(checkpoint_quant)
     checkpoint_is_fp4 = _is_nvfp4_vae_ckpt(vae_dir)
     # None means checkpoint-driven selection. An explicit QuantConfig with no
     # quant_algo requests BF16, including dequantizing a packed FP4 checkpoint.

@@ -3,6 +3,7 @@
 
 """Configuration and executed BF16/quantized routing tests."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -198,6 +199,86 @@ def test_typed_quantization_preserves_explicit_fields_and_loading_mode(
     assert parsed.model_dump() == original == typed.model_dump()
     assert layer_config is None
     assert not dynamic_weights and not dynamic_activations
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"quant_config": {"quant_algo": "NVFP4", "activation_4over6": {}}},
+        {"quant_config": QuantConfig(quant_algo="NVFP4", activation_4over6={})},
+        {"quant_config": LinearQuantConfig(quant_algo="NVFP4", activation_4over6={})},
+        {"vae_config": {"quant_conv_config": {"quant_algo": "FP8", "activation_4over6": {}}}},
+        {"vae_config": {"quant_conv_config": QuantConfig(activation_4over6={})}},
+    ],
+    ids=["dict", "quant_config", "linear_quant_config", "vae_dict", "vae_quant_config"],
+)
+def test_activation_4over6_is_rejected(config: dict) -> None:
+    with pytest.raises(ValidationError, match="activation_4over6"):
+        VisualGenArgs(**config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        {"quant_algo": "NVFP4", "activation_4over6": {}},
+        {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "blocks.0.attn.to_q": {"quant_algo": "NVFP4", "activation_4over6": {}}
+            },
+        },
+    ],
+)
+def test_activation_4over6_from_checkpoint_is_rejected(checkpoint: dict) -> None:
+    """The checkpoint path drops unknown keys, so it must reject the recipe itself."""
+    with pytest.raises(ValueError, match="activation_4over6"):
+        DiffusionPipelineConfig.load_diffusion_quant_config(checkpoint)
+
+
+@pytest.mark.cpu_only
+def test_vae_checkpoint_activation_4over6_applies_only_when_inherited() -> None:
+    """A user VAE dictionary that sets quant_algo does not use the checkpoint recipe."""
+    checkpoint = {"quant_algo": "NVFP4", "activation_4over6": {}}
+    config, _, _ = DiffusionPipelineConfig.load_vae_conv_quant_config(
+        {"quant_algo": "NVFP4", "dynamic": True}, checkpoint
+    )
+    assert config.activation_4over6 is None
+    for inherits in ({"dynamic": True}, {"quant_algo": None, "dynamic": True}):
+        with pytest.raises(ValueError, match="activation_4over6"):
+            DiffusionPipelineConfig.load_vae_conv_quant_config(inherits, checkpoint)
+
+
+@pytest.mark.cpu_only
+def test_wan_vae_checkpoint_activation_4over6_is_rejected(tmp_path: Path, monkeypatch) -> None:
+    """Without a user setting, the Wan VAE loader follows the checkpoint and must refuse it."""
+    from tensorrt_llm._torch.visual_gen.models.wan import vae_loader
+
+    monkeypatch.delenv(vae_loader.TRTLLM_USE_DIFFUSER_VAE_ENV, raising=False)
+    (tmp_path / "vae").mkdir()
+    (tmp_path / "vae" / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_algo": "NVFP4", "activation_4over6": {}}})
+    )
+    with pytest.raises(ValueError, match="activation_4over6"):
+        vae_loader.load_wan_vae(str(tmp_path), torch.device("cpu"))
+
+
+@pytest.mark.cpu_only
+def test_flux3_variant_rejects_activation_4over6() -> None:
+    from tensorrt_llm._torch.visual_gen.models.flux3.variants import variant_quantization_config
+
+    hf_quant_config = {"quantization": {"quant_algo": "NVFP4", "activation_4over6": {}}}
+    with pytest.raises(ValueError, match="activation_4over6"):
+        variant_quantization_config("nvfp4", hf_quant_config, [])
+
+
+@pytest.mark.cpu_only
+def test_activation_4over6_null_is_accepted() -> None:
+    VisualGenArgs(
+        quant_config={"quant_algo": "NVFP4", "activation_4over6": None},
+        vae_config={"quant_conv_config": {"quant_algo": "FP8", "activation_4over6": None}},
+    )
 
 
 @pytest.mark.cpu_only

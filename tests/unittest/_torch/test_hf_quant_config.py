@@ -18,7 +18,7 @@ import json
 import pytest
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm.models.modeling_utils import QuantAlgo
+from tensorrt_llm.models.modeling_utils import NVFP4FourOverSixConfig, QuantAlgo, QuantConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -189,6 +189,173 @@ _HF_EXCLUDE_MODULES = [
     "model.layers.11.mlp.shared_expert_gate",
     "model.layers.2.linear_attn.in_proj_ba",
 ]
+
+
+def test_modelopt_parses_activation_4over6() -> None:
+    quant_config, _ = ModelConfig.load_hf_quant_config(
+        _modelopt_hf_quant_config(
+            "NVFP4", 16, activation_4over6={"err_mode": "MAE", "input_scale_e4m3_max": 256}
+        ),
+        moe_backend="CUTLASS",
+    )
+    assert quant_config.activation_4over6 == NVFP4FourOverSixConfig(
+        err_mode="MAE", input_scale_e4m3_max=256
+    )
+    quant_config, _ = ModelConfig.load_hf_quant_config(
+        _modelopt_hf_quant_config("NVFP4", 16), moe_backend="CUTLASS"
+    )
+    assert quant_config.activation_4over6 is None
+
+
+@pytest.mark.parametrize(
+    ("quant_algo", "entry"),
+    [
+        ("NVFP4", {"e4m3_max": 300}),
+        ("NVFP4", {"err_mode": "L1"}),
+        ("NVFP4", {"search": "true"}),
+        ("NVFP4", {"input_scale_e4m3_max": 128}),
+        ("NVFP4", {"unknown": 1}),
+        ("NVFP4", "MSE"),
+        ("FP8", {}),
+    ],
+)
+def test_modelopt_rejects_invalid_activation_4over6(quant_algo: str, entry: object) -> None:
+    with pytest.raises(ValueError, match="activation_4over6|validation error"):
+        ModelConfig.load_hf_quant_config(
+            _modelopt_hf_quant_config(quant_algo, activation_4over6=entry), moe_backend="CUTLASS"
+        )
+
+
+def test_modelopt_mixed_precision_applies_activation_4over6_per_layer() -> None:
+    quantized_layers = {
+        "model.layers.0.mlp.down_proj": {"quant_algo": "NVFP4"},
+        "model.layers.0.self_attn.o_proj": {"quant_algo": "FP8"},
+        "model.layers.1.mlp.down_proj": {
+            "quant_algo": "NVFP4",
+            "activation_4over6": {"err_mode": "MAE"},
+        },
+        # An explicit null keeps this NVFP4 layer on the standard encoding.
+        "model.layers.2.mlp.down_proj": {"quant_algo": "NVFP4", "activation_4over6": None},
+    }
+    _, layer_quant_config = ModelConfig.load_hf_quant_config(
+        _modelopt_hf_quant_config(
+            "MIXED_PRECISION", quantized_layers=quantized_layers, activation_4over6={}
+        ),
+        moe_backend="CUTLASS",
+    )
+    assert layer_quant_config["model.layers.0.mlp.down_proj"].activation_4over6.err_mode == "MSE"
+    assert layer_quant_config["model.layers.0.self_attn.o_proj"].activation_4over6 is None
+    assert layer_quant_config["model.layers.1.mlp.down_proj"].activation_4over6.err_mode == "MAE"
+    assert layer_quant_config["model.layers.2.mlp.down_proj"].activation_4over6 is None
+
+
+def test_modelopt_rejects_activation_4over6_on_non_nvfp4_layer() -> None:
+    quantized_layers = {
+        "model.layers.0.self_attn.o_proj": {"quant_algo": "FP8", "activation_4over6": {}},
+    }
+    with pytest.raises(ValueError, match="model.layers.0.self_attn.o_proj"):
+        ModelConfig.load_hf_quant_config(
+            _modelopt_hf_quant_config("MIXED_PRECISION", quantized_layers=quantized_layers),
+            moe_backend="CUTLASS",
+        )
+
+
+@pytest.mark.parametrize(
+    ("entry", "warned"),
+    [
+        ({}, {"err_mode", "e4m3_max"}),
+        ({"err_mode": "MSE"}, {"e4m3_max"}),
+        ({"err_mode": "MAE", "e4m3_max": 256}, set()),
+        ({"search": False}, set()),
+    ],
+)
+def test_activation_4over6_warns_on_defaulted_fields(monkeypatch, entry, warned) -> None:
+    import tensorrt_llm._torch.model_config as model_config_module
+
+    keys = []
+    monkeypatch.setattr(
+        model_config_module.logger, "warning_once", lambda *msg, key: keys.append(key)
+    )
+    ModelConfig._parse_activation_4over6(entry)
+    assert {key.removeprefix("activation_4over6_default_") for key in keys} == warned
+
+
+def test_uses_activation_4over6() -> None:
+    plain = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    four_six = QuantConfig(quant_algo=QuantAlgo.NVFP4, activation_4over6=NVFP4FourOverSixConfig())
+    assert not ModelConfig(quant_config=plain).uses_activation_4over6
+    assert ModelConfig(quant_config=four_six).uses_activation_4over6
+    assert ModelConfig(
+        quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION),
+        quant_config_dict={"model.layers.0.mlp.down_proj": four_six},
+    ).uses_activation_4over6
+
+
+@pytest.mark.parametrize(
+    ("parts", "prefix"),
+    [
+        (("gate_proj", "up_proj"), "model.layers.0.mlp"),
+        (("q_proj", "k_proj", "v_proj"), "model.layers.0.self_attn"),
+    ],
+)
+def test_fused_projection_rejects_mixed_activation_4over6(parts, prefix) -> None:
+    from tensorrt_llm._torch.models.modeling_utils import _check_fused_activation_4over6
+
+    four_six = QuantConfig(quant_algo=QuantAlgo.NVFP4, activation_4over6=NVFP4FourOverSixConfig())
+    plain = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    same = {f"{prefix}.{part}": four_six for part in parts}
+    _check_fused_activation_4over6(same, prefix, parts)
+    mixed = dict(same, **{f"{prefix}.{parts[-1]}": plain})
+    with pytest.raises(ValueError, match="same activation_4over6"):
+        _check_fused_activation_4over6(mixed, prefix, parts)
+    # Only the last part has an entry: the others cannot be checked.
+    partial = {f"{prefix}.{parts[-1]}": four_six}
+    with pytest.raises(ValueError, match="has no quantization entry"):
+        _check_fused_activation_4over6(partial, prefix, parts)
+    # A partial entry without Four Over Six keeps loading as before.
+    _check_fused_activation_4over6({f"{prefix}.{parts[-1]}": plain}, prefix, parts)
+
+
+@pytest.mark.parametrize("enabled_on", [None, "kv_a_proj_with_mqa", "q_a_proj"])
+def test_fused_mla_projection_rejects_activation_4over6(enabled_on) -> None:
+    from tensorrt_llm._torch.models.modeling_utils import reject_fused_mla_activation_4over6
+
+    four_six = QuantConfig(quant_algo=QuantAlgo.NVFP4, activation_4over6=NVFP4FourOverSixConfig())
+    plain = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    prefix = "model.layers.0.self_attn"
+    configs = {
+        part: four_six if part == enabled_on else plain
+        for part in ("q_a_proj", "kv_a_proj_with_mqa")
+    }
+    quant_config_dict = {f"{prefix}.{part}": q for part, q in configs.items()}
+    if enabled_on is None:
+        reject_fused_mla_activation_4over6(quant_config_dict, configs["kv_a_proj_with_mqa"], prefix)
+        return
+    with pytest.raises(ValueError, match="fused MLA projection"):
+        reject_fused_mla_activation_4over6(quant_config_dict, configs["kv_a_proj_with_mqa"], prefix)
+
+
+def test_qwen35_in_proj_qkvz_rejects_mixed_activation_4over6() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.models.modeling_qwen3_5 import _normalize_qwen35_quant_config_dict
+
+    four_six = QuantConfig(quant_algo=QuantAlgo.NVFP4, activation_4over6=NVFP4FourOverSixConfig())
+    plain = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    prefix = "model.language_model.layers.0.linear_attn"
+
+    def normalize(z_config):
+        config = SimpleNamespace(
+            quant_config_dict={f"{prefix}.in_proj_qkv": four_six, f"{prefix}.in_proj_z": z_config},
+            pretrained_config=SimpleNamespace(num_hidden_layers=1),
+        )
+        _normalize_qwen35_quant_config_dict(config)
+        return config.quant_config_dict
+
+    fused = normalize(four_six)["model.layers.0.linear_attn.in_proj_qkvz"]
+    assert fused.activation_4over6 is not None
+    with pytest.raises(ValueError, match="same activation_4over6"):
+        normalize(plain)
 
 
 def _compressed_tensors_fp8_block_config(**overrides):

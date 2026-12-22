@@ -1,6 +1,9 @@
 methods:
   __init__:
     parameters:
+      activation_4over6:
+        annotation: Optional[tensorrt_llm.models.modeling_utils.NVFP4FourOverSixConfig]
+        default: null
       clamp_val:
         annotation: Optional[List[float]]
         default: null

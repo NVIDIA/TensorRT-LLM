@@ -42,6 +42,7 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._features import (
+    ActivationFourOverSix,
     AdvancedFeature,
     BasicFeature,
     MoeLoadBalancer,
@@ -79,7 +80,7 @@ from tensorrt_llm.llmapi.llm_args import (
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.models.modeling_utils import NVFP4FourOverSixConfig, QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
@@ -838,6 +839,44 @@ def test_a_moe_tactic_keeps_the_builtin_implementation():
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match="moe_config.tactic='cutlass' pins a MoE implementation"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_activation_4over6_keeps_the_builtin_implementation():
+    """gpt-oss's target does not declare Four Over Six, so the built-in model serves it."""
+    config = _model_config(_gpt_oss_config())
+    four_six = NVFP4FourOverSixConfig()
+    global_cfg = replace(
+        config,
+        quant_config=config.quant_config.model_copy(update={"activation_4over6": four_six}),
+    )
+    per_layer = replace(
+        config,
+        quant_config_dict={
+            "model.layers.0.mlp.down_proj": QuantConfig(
+                quant_algo=QuantAlgo.NVFP4, activation_4over6=four_six
+            )
+        },
+    )
+    for cfg in (global_cfg, per_layer):
+        assert modeling_v2_resolve(cfg, _llm_args("auto")) is None
+        with pytest.raises(ValueError, match="does not support activation_4over6"):
+            modeling_v2_resolve(cfg, _llm_args("require"))
+
+
+@ActivationFourOverSix.supported()
+class _TargetWithActivationFourOverSix:
+    """A target that runs Four Over Six NVFP4 activations."""
+
+
+def test_activation_4over6_builds_a_declaring_target(monkeypatch):
+    config = _claimed_by(monkeypatch, _TargetWithActivationFourOverSix)
+    config = replace(
+        config,
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.NVFP4, activation_4over6=NVFP4FourOverSixConfig()
+        ),
+    )
+    assert modeling_v2_resolve(config, _llm_args("require")) is _TargetWithActivationFourOverSix
 
 
 def test_a_draft_moe_tactic_keeps_the_builtin_implementation():

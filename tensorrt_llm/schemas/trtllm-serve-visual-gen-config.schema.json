@@ -1523,6 +1523,20 @@
             },
             {
               "additionalProperties": true,
+              "properties": {
+                "activation_4over6": {
+                  "type": "null"
+                },
+                "quantized_layers": {
+                  "additionalProperties": {
+                    "properties": {
+                      "activation_4over6": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                }
+              },
               "type": "object"
             },
             {
@@ -1899,12 +1913,24 @@
         {
           "additionalProperties": true,
           "properties": {
+            "activation_4over6": {
+              "type": "null"
+            },
             "ignore_steps": {
               "items": {
                 "minimum": 0,
                 "type": "integer"
               },
               "type": "array"
+            },
+            "quantized_layers": {
+              "additionalProperties": {
+                "properties": {
+                  "activation_4over6": {
+                    "type": "null"
+                  }
+                }
+              }
             }
           },
           "type": "object"

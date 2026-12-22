@@ -82,7 +82,8 @@ from ..utils import (AuxStreamType, EventType, Fp4QuantizedTensor,
                      create_lm_head_tp_mapping)
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, EagerFusionConfig, filter_weights,
-                             layerwise_moe_quant_config, register_auto_model)
+                             layerwise_moe_quant_config, register_auto_model,
+                             reject_fused_mla_activation_4over6)
 
 
 @triton.jit
@@ -548,6 +549,9 @@ class DeepseekV3WeightLoader:
                             f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype == fp4_utils.float4_e2m1x2
                     q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
+                        reject_fused_mla_activation_4over6(
+                            self.model_config.quant_config_dict,
+                            module.quant_config, '.'.join(names[:-1]))
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
                             f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.input_scale"]

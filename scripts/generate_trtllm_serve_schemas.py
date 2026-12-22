@@ -958,6 +958,21 @@ def generate_visual_gen_schema() -> dict:
     for branch in quant_attention["anyOf"][0]["oneOf"]:
         if branch["$ref"].rsplit("/", 1)[-1] != QuantAttentionConfig.__name__:
             branch["required"] = ["algorithm"]
+    # VisualGen rejects Four Over Six activation quantization in every quant config.
+    # The shared QuantConfig definitions keep the field for LLM checkpoints only.
+    for name in ("QuantConfig", "LinearQuantConfig"):
+        schema["$defs"][name]["properties"].pop("activation_4over6", None)
+    schema["$defs"].pop("NVFP4FourOverSixConfig", None)
+    quant_conv_config = schema["$defs"]["VAEConfig"]["properties"]["quant_conv_config"]
+    for config in (schema["properties"]["quant_config"], quant_conv_config):
+        for branch in config.get("anyOf", []):
+            if branch.get("type") == "object" and branch.get("additionalProperties") is True:
+                properties = branch.setdefault("properties", {})
+                properties["activation_4over6"] = {"type": "null"}
+                # Per-layer entries of a ModelOpt dictionary are rejected the same way.
+                properties["quantized_layers"] = {
+                    "additionalProperties": {"properties": {"activation_4over6": {"type": "null"}}}
+                }
     # ModelOpt dictionaries remain extensible, but their diffusion step selector
     # has the same constraint as the typed LinearQuantConfig branch.
     quant_config = schema["properties"]["quant_config"]

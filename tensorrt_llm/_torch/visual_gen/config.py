@@ -45,6 +45,7 @@ from tensorrt_llm.visual_gen.args import (
     TeaCacheConfig,
     TorchCompileConfig,
     VisualGenArgs,
+    reject_activation_4over6,
 )
 
 # =============================================================================
@@ -358,6 +359,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             - dynamic_weight_quant: Whether to quantize weights at load time
             - dynamic_activation_quant: Whether to quantize activations dynamically
         """
+        reject_activation_4over6(quant_config_dict)
         quant_algo_str = quant_config_dict.get("quant_algo")
         quant_algo = None
         if isinstance(quant_algo_str, QuantAlgo):
@@ -447,6 +449,11 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         the VAE checkpoint algorithm; an explicit ``QuantConfig`` is handled by
         the caller and can disable checkpoint-driven quantization.
         """
+        reject_activation_4over6(quant_config_dict)
+        # The checkpoint settings apply only when the user dictionary inherits
+        # the checkpoint algorithm, that is, when its quant_algo is absent or None.
+        if checkpoint_quant_config_dict is not None and quant_config_dict.get("quant_algo") is None:
+            reject_activation_4over6(checkpoint_quant_config_dict)
         has_shorthand = "dynamic" in quant_config_dict
         has_groups = "config_groups" in quant_config_dict
         if has_shorthand and has_groups:
@@ -855,6 +862,9 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             vae_conv_dynamic_weight_quant = None
             vae_conv_dynamic_activation_quant = None
         else:
+            # Without a user setting, the VAE loader follows the checkpoint.
+            if isinstance(checkpoint_vae_quant, dict):
+                reject_activation_4over6(checkpoint_vae_quant)
             vae_conv_quant_config = None
             vae_conv_dynamic_weight_quant = None
             vae_conv_dynamic_activation_quant = None

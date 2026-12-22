@@ -52,7 +52,8 @@ from tensorrt_llm.llmapi.llm_args import (CSA2SparseAttentionConfig,
 # yapf: enable
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.models.modeling_utils import (NVFP4FourOverSixConfig,
+                                                QuantConfig)
 from tensorrt_llm.models.quant_config_utils import \
     update_quant_config_from_compressed_tensors
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -861,6 +862,17 @@ class ModelConfig(Generic[TConfig]):
                     return True
         return False
 
+    @property
+    def uses_activation_4over6(self) -> bool:
+        """Whether any layer quantizes its NVFP4 activations with Four Over Six.
+
+        Such a layer quantizes its own input, so a fused producer must not hand
+        it an NVFP4 tensor.
+        """
+        configs = [self.quant_config, *(self.quant_config_dict or {}).values()]
+        return any(
+            getattr(q, "activation_4over6", None) is not None for q in configs)
+
     def get_quant_config(self, name: Optional[str] = None) -> QuantConfig:
         if name is None or self.per_layer_quant_configs is None:
             return self.quant_config
@@ -1167,6 +1179,38 @@ class ModelConfig(Generic[TConfig]):
                 "only supported by the dense W4A16_NVFP4 Linear path).")
 
     @staticmethod
+    def _parse_activation_4over6(
+            entry: Optional[Dict[str,
+                                 Any]]) -> Optional[NVFP4FourOverSixConfig]:
+        """Return the ``activation_4over6`` entry, or None when it is absent."""
+        if entry is None:
+            return None
+        if not isinstance(entry, dict):
+            raise ValueError("activation_4over6 must be an object")
+        config = NVFP4FourOverSixConfig(**entry)
+        if config.search:
+            for name in ("err_mode", "e4m3_max"):
+                if name not in config.model_fields_set:
+                    logger.warning_once(
+                        f"activation_4over6 has no {name}; using "
+                        f"{getattr(config, name)}. Set it to match how this "
+                        "checkpoint was calibrated.",
+                        key=f"activation_4over6_default_{name}")
+        return config
+
+    @staticmethod
+    def _validate_activation_4over6(quant_config: QuantConfig,
+                                    layer_name: Optional[str] = None) -> None:
+        """Allow Four Over Six on NVFP4 and MIXED_PRECISION configs only."""
+        if quant_config.activation_4over6 is None:
+            return
+        if quant_config.quant_algo in (QuantAlgo.NVFP4,
+                                       QuantAlgo.MIXED_PRECISION):
+            return
+        where = f" in layer {layer_name}" if layer_name else ""
+        raise ValueError(f"activation_4over6{where} requires NVFP4")
+
+    @staticmethod
     def _build_modelopt_quant_config(
         json_quant_configs, checkpoint_dir,
         moe_request: Optional["MoEImplRequest"], *, architecture: str
@@ -1199,6 +1243,10 @@ class ModelConfig(Generic[TConfig]):
             quant_config.has_zero_point = json_quant_configs['has_zero_point']
         if 'pre_quant_scale' in json_quant_configs:
             quant_config.pre_quant_scale = json_quant_configs['pre_quant_scale']
+        activation_4over6 = ModelConfig._parse_activation_4over6(
+            json_quant_configs.get('activation_4over6'))
+        quant_config.activation_4over6 = activation_4over6
+        ModelConfig._validate_activation_4over6(quant_config)
 
         if quant_config.quant_algo == QuantAlgo.MIXED_PRECISION:
             json_extended_quant_configs: dict = {}
@@ -1250,6 +1298,14 @@ class ModelConfig(Generic[TConfig]):
                     config.has_zero_point = layer_cfg['has_zero_point']
                 if 'pre_quant_scale' in layer_cfg:
                     config.pre_quant_scale = layer_cfg['pre_quant_scale']
+                # Every NVFP4 layer uses the checkpoint entry unless the layer
+                # has its own entry.
+                if 'activation_4over6' in layer_cfg:
+                    config.activation_4over6 = ModelConfig._parse_activation_4over6(
+                        layer_cfg['activation_4over6'])
+                elif config.quant_algo == QuantAlgo.NVFP4:
+                    config.activation_4over6 = activation_4over6
+                ModelConfig._validate_activation_4over6(config, layer)
                 mixed_quant_configs[layer] = config
             layer_quant_config = mixed_quant_configs
         elif quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES:

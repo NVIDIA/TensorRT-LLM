@@ -399,3 +399,21 @@ class PrefillCudaGraph(AdvancedFeature):
     def __str__(self) -> str:
         words = f"prefill_cuda_graph_backend='{self.backend.value}'"
         return f"{words} with attention DP" if self.attention_dp else words
+
+
+@dataclass(frozen=True)
+class ActivationFourOverSix(AdvancedFeature):
+    """Four Over Six NVFP4 activation quantization (``activation_4over6`` in the checkpoint).
+
+    The built-in ``Linear`` quantizes these activations itself. A target that quantizes
+    activations in its own kernels would run the standard encoding instead, so a target
+    that does not declare this feature must refuse it. Do not declare it with
+    ``warning_if_not_support=True``.
+    """
+
+    @classmethod
+    def from_args(cls, model_config, llm_args) -> Optional["ActivationFourOverSix"]:
+        return cls() if model_config.uses_activation_4over6 else None
+
+    def __str__(self) -> str:
+        return "activation_4over6 (Four Over Six NVFP4 activation quantization)"

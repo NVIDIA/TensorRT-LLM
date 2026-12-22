@@ -421,8 +421,10 @@ class Llama4DecoderLayer(DecoderLayer):
         )
         self.is_fp8_quant = self.is_quanted and model_config.quant_config.quant_mode.has_fp8_qdq(
         )
+        # Four Over Six layers quantize their own input, so the fused NVFP4
+        # producers stay off.
         self.is_nvfp4 = self.is_quanted and model_config.quant_config.quant_mode.has_nvfp4(
-        )
+        ) and not model_config.uses_activation_4over6
 
         self.enable_attention_dp = model_config.mapping.enable_attention_dp
 
@@ -693,8 +695,10 @@ class LlamaDecoderLayer(DecoderLayer):
         )
         self.is_fp8_quant = self.is_quanted and model_config.quant_config.quant_mode.has_fp8_qdq(
         )
+        # Four Over Six layers quantize their own input, so the fused NVFP4
+        # producers stay off.
         self.is_nvfp4 = self.is_quanted and model_config.quant_config.quant_mode.has_nvfp4(
-        )
+        ) and not model_config.uses_activation_4over6
         # Self Attention
         self.self_attn = LlamaAttention(
             model_config,
