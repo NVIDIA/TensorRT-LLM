@@ -5123,24 +5123,26 @@ def test_codec_load_treats_a_short_read_as_a_failure(store_config, fake_store, m
 
 
 def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, monkeypatch):
-    """Batches before the failure are decoded and drained on the load stream; nothing after it is
-    read or decoded."""
+    """Batches before the failure are decoded and drained on the load stream, in a result wait
+    (synchronize_stream); nothing after it is read or decoded. Fail-before: the drain called the
+    load stream's synchronize, which spins under every mode."""
     set_pool_setting(store_config, transfer_batch_size=1)
     codec = FakeCodec({0: 24})
     events: list[str] = []
     monkeypatch.setattr(worker_module, "_record_event", lambda _stream, _kind: None)
     monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
+    load_stream = SimpleNamespace(cuda_stream=23)
 
-    class RecordingLoadStream:
-        cuda_stream = 23
+    def synchronize_stream(stream: object, kind: str) -> None:
+        assert stream is load_stream
+        events.append(f"{kind} wait")
 
-        def synchronize(self):
-            events.append("sync")
+    monkeypatch.setattr(worker_module, "synchronize_stream", synchronize_stream)
 
     with make_worker(fake_store, layout=codec_layout(codec)) as worker:
         # A rank that cannot restart the request, so the miss is fatal.
         worker._recover_failed_loads = False
-        worker._load_stream = RecordingLoadStream()
+        worker._load_stream = load_stream
         hashes = [bytes([index + 20]) * 16 for index in range(3)]
         for block_hash in hashes:
             fake_store.objects.add(worker._namespaces[0].key(block_hash))
@@ -5159,7 +5161,7 @@ def test_codec_load_stops_at_the_first_failed_batch(store_config, fake_store, mo
         with pytest.raises(RuntimeError, match="already reported as computed"):
             worker.start_load_kv(None)
         events.append("raised")
-        assert events == ["sync", "raised"]
+        assert events == ["result wait", "raised"]
     assert len(fake_store.get_calls) == 2
     assert [call[3] for call in codec.calls] == [[1]]
 

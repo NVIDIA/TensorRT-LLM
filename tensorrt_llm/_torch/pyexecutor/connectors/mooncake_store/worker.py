@@ -1829,7 +1829,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # Earlier batches may still be decoding out of the arena; nothing
             # may reuse or free it until they are done.
             if decode_stream is not None:
-                decode_stream.synchronize()
+                synchronize_stream(decode_stream, "result")
             raise
         if last is not None:
             # The pass reads these pages, and a restarted request's pages are
