@@ -2619,7 +2619,7 @@ class DSv4DSparkDraftModel(nn.Module):
         # checkpoint before the generic zero-argument post-load walk. Only that
         # explicit draft load owns these derived projections; a target-model
         # reload does not reload the separate draft model.
-        # A MEGAMOE_CUTEDSL draft shares the target's workspaces; the target follows this decision.
+        # The target honors this decision for matching MegaMoE layouts and combine formats.
         self.megamoe_shared_expert_fusion = fuse_megamoe_shared_experts(self.mtp_layers)
         attn_linear_ids = set()
         if weights is None or self._use_bf16_linear:
