@@ -4398,6 +4398,7 @@ class GvrMainKernel:
         load_ahead: bool = False,
         pdl: bool = False,
         adaptive_split: int = 0,
+        adaptive_sms: int = 0,
         fuse_remap: bool = False,
         remap_bs_shift: int = 0,
         remap_sort: bool = False,
@@ -4468,6 +4469,7 @@ class GvrMainKernel:
         self.ck_key_shift = 16 if (dtype is cutlass.BFloat16 and self.prefill) else 0
         self.warp_rank = bool(warp_rank) and not self.det
         self.adaptive_split = int(adaptive_split)
+        self.adaptive_sms = int(adaptive_sms) if self.adaptive_split > 0 else 0
         if self.adaptive_split > 0:
             assert (
                 self.varlen
@@ -4896,6 +4898,39 @@ class GvrMainKernel:
                         r_eff_a = cutlass.Int32(2)
                     if r_eff_a > cutlass.Int32(self.r_const):
                         r_eff_a = cutlass.Int32(self.r_const)
+                    if cutlass.const_expr(self.adaptive_sms > 0):
+                        _, grid_y_a, _ = cute.arch.grid_dim()
+                        tid_a, _, _ = cute.arch.thread_idx()
+                        lane_a = tid_a & cutlass.Int32(31)
+                        n_req_a = grid_y_a // cutlass.Int32(self.next_n)
+                        lim_a = k_a
+                        if cutlass.Int32(self.adaptive_split) > lim_a:
+                            lim_a = cutlass.Int32(self.adaptive_split)
+                        need_raw_a = (lim_a + cutlass.Int32(1)) << cutlass.Int32(self.cr_shift)
+                        c_long = cutlass.Int32(0)
+                        j_a = lane_a
+                        while j_a < n_req_a:
+                            kvl_j = kv_lens[j_a]
+                            if kvl_j > cutlass.Int32(0):
+                                base_j = kvl_j - cutlass.Int32(self.next_n - 1)
+                                if base_j >= need_raw_a:
+                                    c_long = c_long + cutlass.Int32(self.next_n)
+                                elif cutlass.const_expr(self.next_n > 1):
+                                    r0_j = need_raw_a - base_j
+                                    if r0_j < cutlass.Int32(self.next_n):
+                                        c_long = c_long + (cutlass.Int32(self.next_n) - r0_j)
+                            j_a = j_a + cutlass.Int32(32)
+                        c_long = c_long + cute.arch.shuffle_sync_bfly(c_long, offset=16)
+                        c_long = c_long + cute.arch.shuffle_sync_bfly(c_long, offset=8)
+                        c_long = c_long + cute.arch.shuffle_sync_bfly(c_long, offset=4)
+                        c_long = c_long + cute.arch.shuffle_sync_bfly(c_long, offset=2)
+                        c_long = c_long + cute.arch.shuffle_sync_bfly(c_long, offset=1)
+                        if c_long > cutlass.Int32(0):
+                            r_sm_cap = cutlass.Int32(self.adaptive_sms) // c_long
+                            if r_sm_cap < cutlass.Int32(1):
+                                r_sm_cap = cutlass.Int32(1)
+                            if r_eff_a > r_sm_cap:
+                                r_eff_a = r_sm_cap
             if bx_a < r_eff_a:
                 self._body(
                     logits,
@@ -11328,6 +11363,7 @@ def get_compiled(
     load_ahead: bool = False,
     pdl: bool = False,
     adaptive_split: int = 0,
+    adaptive_sms: int = 0,
     fuse_remap: bool = False,
     remap_bs_shift: int = 0,
     remap_sort: bool = False,
@@ -11363,6 +11399,7 @@ def get_compiled(
                 lbm,
                 fused_k,
                 adaptive_split=adaptive_split,
+                adaptive_sms=adaptive_sms,
                 fuse_remap=fuse_remap,
                 remap_bs_shift=remap_bs_shift,
                 remap_sort=remap_sort,
@@ -11398,7 +11435,7 @@ def get_compiled(
             + (("regsel",) if regsel else ())
             + (("envf",) if envf else ())
             + (("pdl",) if pdl else ())
-            + ((("as", int(adaptive_split)),) if adaptive_split else ())
+            + ((("as", int(adaptive_split), int(adaptive_sms)),) if adaptive_split else ())
             + ((("rm", int(remap_bs_shift)),) if fuse_remap else ())
         )
         if l2ef:
@@ -11469,6 +11506,7 @@ def get_compiled(
                 load_ahead=bool(load_ahead),
                 pdl=pdl,
                 adaptive_split=int(adaptive_split),
+                adaptive_sms=int(adaptive_sms),
                 fuse_remap=bool(fuse_remap),
                 remap_bs_shift=int(remap_bs_shift),
             )
@@ -11551,6 +11589,7 @@ def _get_compiled_lbm(
     lbm: bool = False,
     fused_k: int = 0,
     adaptive_split: int = 0,
+    adaptive_sms: int = 0,
     fuse_remap: bool = False,
     remap_bs_shift: int = 0,
     remap_sort: bool = False,
@@ -11568,7 +11607,7 @@ def _get_compiled_lbm(
     pre_idx ABI slot to a 1-D align-4 fake (it carries 4B-aligned row_ends)."""
     key = (
         (tuple(tpl), options_extra, bool(hint_free), bool(prefill), bool(lbm), int(fused_k))
-        + ((("as", int(adaptive_split)),) if adaptive_split else ())
+        + ((("as", int(adaptive_split), int(adaptive_sms)),) if adaptive_split else ())
         + ((("rm", int(remap_bs_shift), bool(remap_sort)),) if fuse_remap else ())
     )
     hit = _COMPILE_CACHE.get(key)
@@ -11611,6 +11650,7 @@ def _get_compiled_lbm(
             det=True,
             fused_k=fused_k,
             adaptive_split=int(adaptive_split),
+            adaptive_sms=int(adaptive_sms),
             fuse_remap=bool(fuse_remap),
             remap_bs_shift=int(remap_bs_shift),
             remap_sort=bool(remap_sort),

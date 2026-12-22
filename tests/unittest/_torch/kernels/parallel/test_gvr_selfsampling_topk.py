@@ -6136,7 +6136,7 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
         458755,
         262147,
     ]
-    for seq_lens in (req_lens_a, req_lens_b, [131072] * batch):
+    for seq_lens in (req_lens_a, req_lens_b, [524288] * batch, [131072] * batch):
         row_lens = [
             max(0, min(seq_lens[r // next_n] - next_n + (r % next_n) + 1, npad))
             for r in range(rows)
@@ -6358,8 +6358,8 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             assert torch.equal(s_glob, s_ref)
         else:
             assert torch.equal(torch.sort(s_glob, dim=1).values, torch.sort(s_ref, dim=1).values)
-        # fused_only=True must leave host-fallback paths untouched with done=False.
-        s_fo_remap = {**s_remap, "fused_only": True, "done": False}
+        # fused_only=True must reset a stale done=True flag and leave fallback outputs local.
+        s_fo_remap = {**s_remap, "fused_only": True, "done": True}
         s_fo_out = torch.empty((s_rows, s_k), dtype=torch.int32, device=_DEV)
         ss_host.run_varlen(
             s_lg,

@@ -2080,7 +2080,7 @@ def _varlen_cache_for(dtype: torch.dtype) -> dict:
 # non-split gvr_main as one 1,024-thread CTA per row: twice the loads in flight per row.
 # Rubin's shorter envelopes retain the sampling slab. Same exact Top-K.
 _WIDE_CTA_ROWS = (149, 296)
-_ADAPTIVE_SPLIT_MIN_N = 196608
+_ADAPTIVE_SPLIT_MIN_N = 262144
 _ADAPTIVE_SPLIT_MAX_ROWS = 160
 
 
@@ -3797,6 +3797,7 @@ def _varlen_launcher(
             )
             if adaptive_split > 0:
                 main_options["adaptive_split"] = adaptive_split
+                main_options["adaptive_sms"] = int(num_sms)
             if can_fuse_remap:
                 main_options["fuse_remap"] = True
                 main_options["remap_bs_shift"] = int(remap_bs_shift)
@@ -4559,6 +4560,8 @@ def run_varlen(
     selection (streaming main / clustered register-resident) is a pure
     function of the capture-stable launcher key.
     """
+    if remap is not None:
+        remap["done"] = False
     if logits.dtype is not torch.float32:
         if logits.dtype in _DTYPES_16BIT:
             if deterministic or sorting is not None:
@@ -4580,7 +4583,9 @@ def run_varlen(
                 max_seq_len=max_seq_len,
                 workspace=workspace,
             )
-            if remap_parsed is not None and not remap.get("fused_only", False):
+            if remap is not None and logits.shape[0] == 0:
+                remap["done"] = True
+            elif remap_parsed is not None and not remap.get("fused_only", False):
                 _apply_remap_fallback(
                     indices,
                     remap_parsed[0],
