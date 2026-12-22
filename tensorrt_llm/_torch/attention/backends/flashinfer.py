@@ -1726,19 +1726,16 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         if self._multi_item_cuda_graph_stride is None or params is None:
             raise ValueError("Multi-item CUDA graph metadata is uninitialized.")
 
-        staged = self._process_multi_item_part_lens(
-            multi_item_part_lens, device=params.prefix_len_ptr.device)
-        site = CopySite.ATTN_MULTI_ITEM_MASK
-        device_copy.copy(site, params.prefix_len_ptr, staged.prefix_len_ptr)
-        device_copy.copy(site, params.max_item_len_ptr, staged.max_item_len_ptr)
-        device_copy.copy(site, params.token_pos_in_items_ptr,
-                         staged.token_pos_in_items_ptr)
+        self._process_multi_item_part_lens(multi_item_part_lens,
+                                           device=params.prefix_len_ptr.device,
+                                           out=params)
 
     def _process_multi_item_part_lens(
         self,
         multi_item_part_lens: list[list[int]],
         *,
         device: torch.device,
+        out: FlashInferMultiItemParams | None = None,
     ) -> FlashInferMultiItemParams:
         if self.num_generations > 0:
             raise ValueError(
@@ -1773,12 +1770,21 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             [req_part_lens[0] for req_part_lens in multi_item_part_lens],
             pin_memory=prefer_pinned(),
             dtype=torch.uint32,
-        ).to(device=device, non_blocking=True)
+        )
         max_item_len_ptr = torch.tensor(
             [max(req_part_lens[1:]) for req_part_lens in multi_item_part_lens],
             pin_memory=prefer_pinned(),
             dtype=torch.uint16,
-        ).to(device=device, non_blocking=True)
+        )
+        if out is None:
+            prefix_len_ptr = prefix_len_ptr.to(device=device, non_blocking=True)
+            max_item_len_ptr = max_item_len_ptr.to(device=device,
+                                                   non_blocking=True)
+        else:
+            device_copy.copy(CopySite.ATTN_MULTI_ITEM_PREFIX_LENS,
+                             out.prefix_len_ptr, prefix_len_ptr)
+            device_copy.copy(CopySite.ATTN_MULTI_ITEM_MAX_LENS,
+                             out.max_item_len_ptr, max_item_len_ptr)
 
         # token_pos_in_items_ptr is obtained by concatenating range(item_len + 1) for each item in
         # every request, followed by [0] (final delimiter) which is fused with padding for simplicity.
@@ -1825,6 +1831,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         token_pos_in_items_ptr.masked_fill_(padding_mask, 0)
         token_pos_in_items_ptr = token_pos_in_items_ptr.to(dtype=torch.uint16,
                                                            non_blocking=True)
+
+        if out is not None:
+            device_copy.copy(CopySite.ATTN_MULTI_ITEM_MASK,
+                             out.token_pos_in_items_ptr, token_pos_in_items_ptr)
+            return out
 
         return FlashInferMultiItemParams(
             prefix_len_ptr=prefix_len_ptr,

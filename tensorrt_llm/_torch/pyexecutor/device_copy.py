@@ -125,6 +125,8 @@ class CopySite(CopySiteEnum):
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # FlashInferAttentionMetadata.
+    ATTN_MULTI_ITEM_PREFIX_LENS = ("attn.multi_item_prefix_lens", Direction.H2D)
+    ATTN_MULTI_ITEM_MAX_LENS = ("attn.multi_item_max_lens", Direction.H2D)
     ATTN_MULTI_ITEM_MASK = ("attn.multi_item_mask", Direction.D2D)
     # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
     RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
