@@ -3,6 +3,7 @@
 """GEN preemption policy, startup prerequisites, and resident-state regressions."""
 
 import math
+from dataclasses import replace
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -370,7 +371,12 @@ def test_decisions_are_rank_identical(settings):
             p.step(reqs, 100.0, 4, 4, queue([(1, 9.2)]))
             p.step(reqs[1:], 103.0, 4, 3, queue())
             complete(p, tokens=50)
-        results.append((p.credit, p.theta, p.paused_ids, repr(p._reqs)))
+        # A lifetime identifies the local request object, not a cross-rank value.
+        assert p._reqs.keys() == {req.py_request_id for req in reqs[1:]}
+        for req in reqs[1:]:
+            assert p._reqs[req.py_request_id].lifetime is req.py_scheduler_lifetime
+        states = [(rid, replace(state, lifetime=None)) for rid, state in p._reqs.items()]
+        results.append((p.credit, p.theta, p.paused_ids, states))
     assert results[0] == results[1] == results[2]
 
 
