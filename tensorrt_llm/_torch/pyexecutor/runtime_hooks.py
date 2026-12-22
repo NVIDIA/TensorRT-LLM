@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    from .kv_cache.kv_cache_manager_v2 import ContextCachePlan
     from .resource_manager import KVCacheCompressionManager
     from .step_inputs import StepInputPack
 
@@ -623,6 +624,8 @@ class RuntimeHooks:
     # (PyExecutor rejects a class that is not a subclass). None keeps the stock class.
     conversation_adp_router_cls: Optional[type] = None
     dflash_policy: DFlashRuntimePolicy = DFlashRuntimePolicy()
+    # A disaggregated context worker can recover its windowed layers on first match.
+    context_cache_plan: Optional[ContextCachePlan] = None
 
     @property
     def skips_unchanged_metadata_uploads(self) -> bool:
