@@ -90,7 +90,8 @@ class MediaTokenizer(ABC):
 
         if not cls._supports(processor):
             return
-        tokenizer = processor.tokenizer
+        # ProcessorMixin installs its modality-specific attributes at runtime.
+        tokenizer: PreTrainedTokenizerFast = getattr(processor, "tokenizer")
         if not tokenizer.is_fast:
             return
         backend = tokenizer.backend_tokenizer
@@ -125,7 +126,7 @@ class MediaTokenizer(ABC):
         ):
             return
         if set(cls._markers) <= {t.content for t in added}:
-            processor.tokenizer = cls(tokenizer)
+            setattr(processor, "tokenizer", cls(tokenizer))
 
     def __reduce__(self) -> tuple:
         """Rebuild copies with a private tokenizer and an empty cache."""

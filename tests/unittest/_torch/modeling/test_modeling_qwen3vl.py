@@ -1629,7 +1629,13 @@ def _make_qwen_media_processor(model, tokenizer=None):
     return processor
 
 
-def _qwen_media_tokenizer(message_marker: str = "<|im_start|>"):
+def _install_qwen_media_tokenizer(hf) -> None:
+    adapter = Qwen3VLInputProcessorBase.media_tokenizer
+    assert adapter is not None
+    adapter.install(hf)
+
+
+def _qwen_media_tokenizer(message_marker: str = "<|im_start|>", **kwargs):
     from tokenizers import processors
     from tokenizers.pre_tokenizers import ByteLevel
     from transformers import Qwen2Tokenizer
@@ -1645,6 +1651,7 @@ def _qwen_media_tokenizer(message_marker: str = "<|im_start|>"):
             "<|image_pad|>",
             "<|video_pad|>",
         ],
+        **kwargs,
     )
     tokenizer.backend_tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)
     return tokenizer
@@ -1656,9 +1663,10 @@ def test_qwen_media_prefix_cache(model, monkeypatch) -> None:
     from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
 
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
-    base = _make_qwen_media_processor(
-        "qwen3" if model == "qwen4" else model, _qwen_media_tokenizer()
-    )
+    # Transformers merges the checkpoint's padding side into the processor's text options.
+    options = {"padding_side": "left"} if model == "qwen2" else {}
+    tokenizer = _qwen_media_tokenizer(**options)
+    base = _make_qwen_media_processor("qwen3" if model == "qwen4" else model, tokenizer)
     cls = Qwen4ExpInputProcessor if model == "qwen4" else type(base)
     outer = copy.deepcopy(base.processor.tokenizer)
     outer.add_tokens(["caller_only"])
@@ -1781,7 +1789,7 @@ def test_qwen_media_prefix_cache_eviction(monkeypatch) -> None:
 
     def make() -> MediaTokenizer:
         hf = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer()).processor
-        Qwen3VLInputProcessorBase.media_tokenizer.install(hf)
+        _install_qwen_media_tokenizer(hf)
         return hf.tokenizer
 
     first, second = "system A<|im_start|>", "system B<|im_start|>"
@@ -1884,8 +1892,9 @@ def test_qwen_media_prefix_cache_call_options(monkeypatch) -> None:
     parts = ["system " * 4 + "<|im_start|>", "user<|vision_start|>", "<|image_pad|><|vision_end|>"]
     parts.append("tail")
     prompt = ["".join(parts)]
-    result = adapter(prompt, padding=True)
-    assert type(result) is dict and result == dict(tokenizer(prompt, padding=True))
+    result = adapter(prompt, padding=True, padding_side="right")
+    expected = tokenizer(prompt, padding=True, padding_side="right")
+    assert type(result) is type(expected) and result == expected
     assert set(adapter._cache._segments) == set(parts)
     with patch.object(adapter, "_tokenizer") as original:
         for args in (
@@ -1900,6 +1909,8 @@ def test_qwen_media_prefix_cache_call_options(monkeypatch) -> None:
             original.assert_called_with(*args, padding=True)
         for options in (
             {"padding": False},
+            {"padding": True, "padding_side": "invalid"},
+            {"padding": True, "padding_side": MagicMock(__eq__=lambda *_: True)},
             {"padding": True, "return_token_type_ids": True},
             {"padding": True, "return_tensors": "pt"},
             {"padding": True, "truncation": True},
@@ -1916,7 +1927,7 @@ def test_qwen_media_prefix_cache_copy(monkeypatch) -> None:
     hf = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer()).processor
     text = ["system<|vision_start|><|image_pad|><|vision_end|>"]
     expected = dict(hf.tokenizer(text, padding=True))
-    Qwen3VLInputProcessorBase.media_tokenizer.install(hf)
+    _install_qwen_media_tokenizer(hf)
     assert hf.tokenizer._plain.backend_tokenizer is not hf.tokenizer.backend_tokenizer
     assert hf.tokenizer(text, padding=True) == expected
     assert hf.tokenizer._cache._segments
@@ -1977,7 +1988,7 @@ def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
 
     def reject(tokenizer: Qwen2Tokenizer) -> None:
         hf = _make_qwen_media_processor("qwen3", tokenizer).processor
-        Qwen3VLInputProcessorBase.media_tokenizer.install(hf)
+        _install_qwen_media_tokenizer(hf)
         assert hf.tokenizer is tokenizer
 
     overlap = _qwen_media_tokenizer()

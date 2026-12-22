@@ -94,7 +94,7 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
 
 if TYPE_CHECKING:
-    from transformers import ProcessorMixin
+    from transformers import BatchEncoding, ProcessorMixin
 
     from ..pyexecutor.llm_request import LlmRequest
 
@@ -363,20 +363,26 @@ class _QwenMediaTokenizer(MediaTokenizer):
         if type(processor) not in (Qwen2VLProcessor, Qwen2_5_VLProcessor,
                                    Qwen3VLProcessor):
             return False
-        return type(processor.tokenizer) in (Qwen2Tokenizer,
-                                             PreTrainedTokenizerFast)
+        tokenizer = getattr(processor, "tokenizer")
+        return type(tokenizer) in (Qwen2Tokenizer, PreTrainedTokenizerFast)
 
-    def _try_encode(
-            self, prompt: str,
-            kwargs: dict[str, Any]) -> dict[str, list[list[int]]] | None:
-        if (kwargs.get("padding") is True
+    def _try_encode(self, prompt: str,
+                    kwargs: dict[str, Any]) -> "BatchEncoding | None":
+        # Padding to the longest sequence adds nothing to one prompt.
+        side = kwargs.get("padding_side", "right")
+        if (kwargs.get("padding") is True and isinstance(side, str)
+                and side in ("left", "right")
                 and kwargs.get("return_token_type_ids", False) is False
-                and kwargs.get("return_tensors") is None and kwargs.keys()
-                <= {"padding", "return_token_type_ids", "return_tensors"}):
+                and kwargs.get("return_tensors") is None and kwargs.keys() <= {
+                    "padding", "padding_side", "return_token_type_ids",
+                    "return_tensors"
+                }):
             vision = prompt.rfind(self._VISION)
             message = prompt.rfind(self._MESSAGE)
             if vision >= 0 and max(vision, message) >= self._min_chars:
-                return self._encode(prompt)
+                from transformers import BatchEncoding
+
+                return BatchEncoding(self._encode(prompt))
         return None
 
 

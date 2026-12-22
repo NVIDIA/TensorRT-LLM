@@ -598,7 +598,8 @@ def test_media_tokenization_cache(glm_processor, monkeypatch) -> None:
         "unused", _config(), tokenizer=_MergeTokenizer(), enable_tokenization_cache=True
     )
     with patch("transformers.AutoProcessor.from_pretrained", return_value=hf):
-        cached = processor.processor.tokenizer
+        assert processor.processor is hf
+    cached = hf.tokenizer
     options = dict(
         padding=False, padding_side="left", return_token_type_ids=False, return_tensors="pt"
     )
