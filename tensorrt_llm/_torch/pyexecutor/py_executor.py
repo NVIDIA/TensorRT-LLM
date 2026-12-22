@@ -115,7 +115,7 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative import spec_host
 from ..speculative.drafter import Drafter
 from ..speculative.interface import get_force_num_accepted_tokens_float
-from ..speculative.spec_sampler_base import SpecSampler
+from ..speculative.spec_sampler_base import SampleStateSpec, SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
                                  update_draft_len)
@@ -171,6 +171,7 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           release_consumed_mm_items)
 # yapf: enable
 from .model_engine import ModelEngine
+from .multistep_decode import MultistepDecode
 from .perf_metrics_manager import PerfMetricsManager, arm_gpu_timestamps
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
@@ -854,6 +855,9 @@ class BatchState:
     # sampler event has been synchronized (_take_capturable_guided_failures);
     # None until then.
     guided_failures: Optional[List[Tuple[int, str]]] = None
+    # Earlier samples in a DSpark graph group. The final sample provides the
+    # next forward's inputs, with its device offset covering the whole group.
+    multistep_prefix: tuple[SampleStateSpec, ...] = ()
 
 
 @dataclasses.dataclass
@@ -1077,6 +1081,8 @@ class PyExecutor:
     # receive start; both run after the step's forward is launched, and only
     # while the overlap loop runs (``_postlaunch_in_loop``).
     _postlaunch_admission_opted_in = False
+    # Resolve the model opt-in before warmup. Ordinary executors have no group state.
+    _multistep: MultistepDecode | None = None
     _postlaunch_build = False
     _postlaunch_genprep = False
     _postlaunch_in_loop = False
@@ -1889,6 +1895,11 @@ class PyExecutor:
                 raise NotImplementedError(
                     "Speculative decoding with CUDA graph is not supported "
                     "for encoder-decoder models.")
+
+        self._multistep = None
+        if model_hooks.multistep_decode_graph is not None:
+            self._multistep = MultistepDecode.configure(
+                self, model_hooks.multistep_decode_graph)
 
         # Synchronize all ranks before warmup. This prevents a PP
         # communication deadlock when ranks on the last PP stage are delayed
@@ -9613,7 +9624,7 @@ class PyExecutor:
             return
         batch = self.previous_batch
         if batch is not None:
-            self._update_requests(batch.sample_state)
+            self._commit_overlap_samples(batch)
             if self.speculation_gate is not None:
                 self._update_batch_acceptance_rate(
                     batch.scheduled_requests,
@@ -10065,7 +10076,7 @@ class PyExecutor:
                                        or self.disable_overlap_scheduler):
             return
         if previous_batch is not None:
-            self._update_requests(previous_batch.sample_state)
+            self._commit_overlap_samples(previous_batch)
             self._send_kv_async(
                 previous_batch.scheduled_requests.all_requests())
         self._flush_pending_transfer_responses()
@@ -10452,6 +10463,7 @@ class PyExecutor:
         # The events' optional per-iteration call (ExecutorEvents).
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
+        multistep = self._multistep
         with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector, self._postlaunch_admission_scope():
             iter_start_time = time.time()
@@ -10542,6 +10554,8 @@ class PyExecutor:
                                              for_recompute=True)
 
                 gpu_forward_events_from_perf_pool = False
+                multistep_reservation = 0
+                multistep_samples = []
                 # Per-iteration scope labels for torch.profiler. The
                 # overlap loop runs ``_update_requests`` for the previous
                 # batch between the forward and the sampling region, so the
@@ -10555,6 +10569,14 @@ class PyExecutor:
 
                 can_queue, can_queue_this_rank = self._can_queue(
                     scheduled_batch)
+                if multistep is not None:
+                    if can_queue:
+                        self._handle_dynamic_draft_len(scheduled_batch)
+                    can_queue, multistep_reservation = multistep.admit(
+                        self, scheduled_batch, can_queue)
+                    # Under pure TP, all ranks must also harvest together when
+                    # a peer could not schedule the next ordinary step.
+                    can_queue_this_rank = can_queue
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
 
@@ -10562,7 +10584,8 @@ class PyExecutor:
                     self._prepare_disagg_gen_transmission_complete(
                         scheduled_batch)
 
-                    self._handle_dynamic_draft_len(scheduled_batch)
+                    if multistep is None:
+                        self._handle_dynamic_draft_len(scheduled_batch)
 
                     # The generation requests that do not have batch_idx
                     # need to be in front of the batch due to the assumptions
@@ -10655,6 +10678,11 @@ class PyExecutor:
                         can_queue_this_rank = False
                         should_process_previous_batch = False
                         prev = self.previous_batch
+                        if multistep_reservation:
+                            MultistepDecode.release(
+                                self, scheduled_batch.generation_requests[0],
+                                multistep_reservation)
+                            multistep_reservation = 0
                         if prev is not None and prev.gpu_forward_events_from_perf_pool:
                             self.perf_manager.release_forward_timing_events(
                                 prev.gpu_forward_start_event,
@@ -10688,7 +10716,7 @@ class PyExecutor:
                     self._intake_window_started = time.monotonic()
                     self._intake_window.set()
                     try:
-                        self._update_requests(self.previous_batch.sample_state)
+                        self._commit_overlap_samples(self.previous_batch)
                     finally:
                         if not self.is_shutdown:
                             self._intake_window.clear()
@@ -10768,6 +10796,12 @@ class PyExecutor:
                             self._stage_mark('update_prev')
                             sample_state = self._sample_async(
                                 scheduled_batch, batch_outputs)
+                            if multistep_reservation:
+                                multistep_samples = MultistepDecode.launch(
+                                    self,
+                                    scheduled_batch.generation_requests[0],
+                                    batch_outputs, sample_state,
+                                    multistep_reservation)
 
                     assert sample_state is not None, "Sampling failed"
 
@@ -10853,6 +10887,11 @@ class PyExecutor:
                             fwd_timing.start_time, fwd_timing.end_time,
                             sample_timing.start_time, sample_timing.end_time)
 
+                    multistep_prefix = ()
+                    if multistep_samples:
+                        multistep_prefix = (sample_state,
+                                            *multistep_samples[:-1])
+                        sample_state = multistep_samples[-1]
                     self.previous_batch = BatchState(
                         scheduled_requests=scheduled_batch,
                         sample_state=sample_state,
@@ -10865,7 +10904,8 @@ class PyExecutor:
                         gpu_forward_end_event=gpu_forward_end,
                         gpu_forward_events_from_perf_pool=
                         gpu_forward_events_from_perf_pool,
-                        guided_batch_id=self._capturable_guided_batch_id())
+                        guided_batch_id=self._capturable_guided_batch_id(),
+                        multistep_prefix=multistep_prefix)
                 elif not can_queue_this_rank:
                     # If the batch is empty on this rank, we need to clear the previous batch.
                     self.previous_batch = None
@@ -10892,6 +10932,11 @@ class PyExecutor:
                 self._stage_mark('tail')
                 self._stage_end(can_queue)
                 self.iter_counter += 1
+
+    def _commit_overlap_samples(self, batch: BatchState) -> None:
+        if batch.multistep_prefix:
+            MultistepDecode.harvest(self, batch)
+        self._update_requests(batch.sample_state)
 
     def _update_v2_generation_resources(
             self, scheduled_requests: ScheduledRequests) -> None:
@@ -13380,8 +13425,17 @@ class PyExecutor:
                 prefill_sync_entered = True
                 adp_cadence_active = prefill_sync.before_schedule(
                     scheduling_requests, self.inflight_req_ids)
-            scheduler_output = self.scheduler.schedule_request(
-                scheduling_requests, self.inflight_req_ids)
+            if (getattr(self, "_multistep", None) is not None
+                    and self.previous_batch is not None
+                    and self.previous_batch.multistep_prefix):
+                request = self.previous_batch.multistep_prefix[0].requests[0]
+                scheduler_output = self.scheduler.schedule_request(
+                    scheduling_requests,
+                    self.inflight_req_ids,
+                    pending_multistep_request_id=request.py_request_id)
+            else:
+                scheduler_output = self.scheduler.schedule_request(
+                    scheduling_requests, self.inflight_req_ids)
         finally:
             if prefill_sync_entered and prefill_sync is not None:
                 prefill_sync.after_schedule()
