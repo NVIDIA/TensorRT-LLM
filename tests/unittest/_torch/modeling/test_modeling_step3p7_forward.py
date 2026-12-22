@@ -55,7 +55,7 @@ def test_registered_wrapper_text_forward_matches_reference():
     model_cls = get_registered_model_class("Step3p7ForConditionalGeneration")
     assert model_cls is Step3p7VLForConditionalGeneration
 
-    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+    with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
         torch.manual_seed(41)
         model = (
             model_cls(
