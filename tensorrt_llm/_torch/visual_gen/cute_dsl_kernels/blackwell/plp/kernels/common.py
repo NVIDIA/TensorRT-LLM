@@ -86,36 +86,6 @@ def select_pipeline(index, pipe0, pipe1):
     )
 
 
-def acquire_next_slot(producer, stage: int, stages: int):
-    """Acquire the next buffer of `stage` in a pipeline that `stages` stages share, and return
-    its handle.
-
-    The buffers of the pipeline go to the stages in turn: stage 0 has the first buffer, stage 1
-    the second, and so on. The function steps over the buffers of the stages before `stage`,
-    acquires the buffer of `stage`, and steps over the buffers of the stages after it.
-    """
-    for _ in range(stage):
-        producer.advance()
-    handle = producer.acquire_and_advance()
-    for _ in range(stages - 1 - stage):
-        producer.advance()
-    return handle
-
-
-def wait_next_slot(consumer, stage: int, stages: int):
-    """Wait for the data in the next buffer of `stage` in a pipeline that `stages` stages share,
-    and return its handle.
-
-    The buffers of the pipeline go to the stages in turn, as for `acquire_next_slot`.
-    """
-    for _ in range(stage):
-        consumer.advance()
-    handle = consumer.wait_and_advance()
-    for _ in range(stages - 1 - stage):
-        consumer.advance()
-    return handle
-
-
 def subgroup_sync(barrier):
     cute.arch.inline_ptx(f"barrier.cta.sync {barrier.barrier_id}, {barrier.num_threads};")
 

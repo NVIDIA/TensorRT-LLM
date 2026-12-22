@@ -55,7 +55,6 @@ from .common import (
     _pack_float8_codes,
     _tmem_acquire,
     _tmem_release,
-    acquire_next_slot,
     cp_async_bulk_1d_global2shared,
     make_aligned_tensor,
     select_pipeline,
@@ -64,7 +63,6 @@ from .common import (
     tcgen05_mma_f8f6f4,
     thread_fmax,
     tma_partition_tiles,
-    wait_next_slot,
 )
 from .tail_plan import TailLimits
 
@@ -1035,10 +1033,17 @@ class _BlackwellRotatedAttention:
         p_addr = tmem + self.probability_column[stage]
         o_addr = tmem + self.output_column[stage]
         v_base = kv_base + self.packed_v_offset
+        if cutlass.const_expr(stage == 1):
+            out_writer.advance()
         while work.is_valid_tile:
             first, count = self.key_tile_range(work.tile_idx[1][0], self.key_tiles)
             has_next = select_ternary(count > 1, 1, 0, Int32)
-            q_handle = wait_next_slot(q_reader, stage, self.query_stages)
+            if cutlass.const_expr(stage == 0):
+                q_handle = q_reader.wait_and_advance()
+                q_reader.advance()
+            else:
+                q_reader.advance()
+                q_handle = q_reader.wait_and_advance()
             query = None
             if cutlass.const_expr(not self.fp16_scores):
                 query = operands[1][None, None, None, q_handle.index]
@@ -1052,7 +1057,8 @@ class _BlackwellRotatedAttention:
                 score_writer = self.issue_qk(
                     self.tile_operands(operands, query, k_handle), score_writer, stage
                 )
-            ready = acquire_next_slot(out_writer, stage, self.query_stages)
+            ready = out_writer.acquire_and_advance()
+            out_writer.advance()
 
             for i in cutlass.range(1, count - 1, unroll=1):
                 # Score one tile ahead while the softmax warpgroup publishes the
