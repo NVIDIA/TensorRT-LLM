@@ -548,6 +548,7 @@ def test_qwen35_dense_vl_keeps_w4a16_nvfp4_for_32_element_blocks(sm_version: int
             "lm_head": cfg,
         },
         lm_head_output_dtype=None,
+        quant_config=None,
     )
 
     with patch(
@@ -576,6 +577,7 @@ def test_qwen35_lm_head_requires_native_nvfp4_blocks(sm_version: int, group_size
             "lm_head": QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4, group_size=group_size),
         },
         lm_head_output_dtype=None,
+        quant_config=None,
     )
     with patch(
         "tensorrt_llm._torch.models.modeling_qwen3_5.get_sm_version", return_value=sm_version
@@ -604,12 +606,44 @@ def test_qwen35_lm_head_quant_respects_output_dtype(
         mapping=Mapping(),
         quant_config_dict={"lm_head": QuantConfig(quant_algo=quant_algo, group_size=16)},
         lm_head_output_dtype=output_dtype,
+        quant_config=None,
     )
     with patch("tensorrt_llm._torch.models.modeling_qwen3_5.get_sm_version", return_value=100):
         keep = _lm_head_nvfp4_enabled(model_config)
         assert keep is (output_dtype is None)
         _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep)
     assert ("lm_head" in model_config.quant_config_dict) is (output_dtype is None)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pattern", ["lm_head", "lm_head.*"], ids=["exact", "subtree"])
+def test_qwen35_mapper_dequantizes_excluded_nvfp4_lm_head(pattern: str) -> None:
+    model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(vocab_size=2, torch_dtype=torch.bfloat16),
+        mapping=Mapping(),
+        quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION, exclude_modules=[pattern]),
+        quant_config_dict={"lm_head": QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)},
+        lm_head_output_dtype=None,
+    )
+    with patch("tensorrt_llm._torch.models.modeling_qwen3_5.get_sm_version", return_value=100):
+        keep = _lm_head_nvfp4_enabled(model_config)
+        _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=keep)
+        _normalize_qwen35_quant_config_dict(model_config, keep_lm_head_quant=keep)
+
+    mapper = SimpleNamespace(
+        config=model_config,
+        _E2M1_VALUES=Qwen3_5MoeHfWeightMapper._E2M1_VALUES,
+    )
+    weights = {
+        "lm_head.weight": torch.full((2, 8), 0x22, dtype=torch.uint8),
+        "lm_head.weight_scale": torch.ones((2, 1)).to(torch.float8_e4m3fn),
+        "lm_head.weight_scale_2": torch.tensor(1.0),
+    }
+    result = Qwen3_5MoeHfWeightMapper._dequantize_lm_head_nvfp4(mapper, weights)
+
+    assert "lm_head" not in model_config.quant_config_dict
+    assert set(result) == {"lm_head.weight"}
+    torch.testing.assert_close(result["lm_head.weight"], torch.ones((2, 16), dtype=torch.bfloat16))
 
 
 @pytest.mark.cpu_only

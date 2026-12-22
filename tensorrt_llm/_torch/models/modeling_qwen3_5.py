@@ -462,6 +462,7 @@ def _lm_head_nvfp4_enabled(model_config: ModelConfig) -> bool:
     - COLUMN TP pads the vocab shard when it doesn't divide evenly, which the
       quantized path does not support (vocab 248320 divides all common tp);
     - An explicit ``lm_head_output_dtype`` requires an unquantized LM head.
+    - An exclusion that matches ``lm_head`` takes precedence over its quantization entry.
 
     Must be evaluated BEFORE _normalize_qwen35_quant_config_dict runs (it
     promotes the entry to NVFP4 or drops it).
@@ -470,6 +471,7 @@ def _lm_head_nvfp4_enabled(model_config: ModelConfig) -> bool:
     cfg = qcd.get("lm_head")
     pretrained = model_config.pretrained_config
     mapping = model_config.mapping
+    quant_config = model_config.quant_config
     sm = get_sm_version()
     return (
         cfg is not None
@@ -480,6 +482,9 @@ def _lm_head_nvfp4_enabled(model_config: ModelConfig) -> bool:
         and not mapping.enable_attention_dp
         and getattr(pretrained, "vocab_size", 0) % mapping.tp_size == 0
         and model_config.lm_head_output_dtype is None
+        and (
+            quant_config is None or not quant_config.is_module_excluded_from_quantization("lm_head")
+        )
     )
 
 
@@ -628,7 +633,8 @@ def _normalize_qwen35_quant_config_dict(
                     "unsupported configuration for quantized LMHead "
                     "(requires an SM100-family or SM120-family GPU, 16-element scale blocks, "
                     "untied embeddings, no attention-DP, vocab divisible by tp_size, "
-                    "and lm_head_output_dtype=auto). LM head weights use BF16."
+                    "lm_head_output_dtype=auto, and no matching quantization exclusion). "
+                    "LM head weights use BF16."
                 )
             continue
         from_mtp = name.startswith("mtp.")
