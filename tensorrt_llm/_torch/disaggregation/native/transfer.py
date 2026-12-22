@@ -7089,9 +7089,10 @@ def _create_nixl_agent(
         if backend == "UCX":
             kwargs["device_list"] = resolve_nixl_ucx_device_list(ucx_devices)
         else:
-            logger.warning(
-                f"ucx_devices has no effect on the {backend} backend. "
-                "Only the NIXL UCX backend uses it."
+            logger.warning_once(
+                f"cache_transceiver_config.ucx_devices has no effect on the {backend} backend. "
+                "Only the UCX backend of NIXL uses it.",
+                key="nixl_ucx_devices_without_ucx_backend",
             )
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])

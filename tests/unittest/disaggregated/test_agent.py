@@ -505,6 +505,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         with (
             patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent),
             patch.object(transfer_mod.logger, "warning", side_effect=warnings.append),
+            patch.object(transfer_mod.logger, "warning_once") as warning_once,
             patch.dict(
                 os.environ,
                 {"TRTLLM_NIXL_KVCACHE_BACKEND": "LIBFABRIC", "TRTLLM_NIXL_NUM_THREADS": "8"},
@@ -518,8 +519,11 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             )
             self.assertNotIn("device_list", base_config.call_args.kwargs["backend_params"])
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 0)
-            self.assertEqual(len(warnings), 1)
-            self.assertIn("ucx_devices has no effect on the LIBFABRIC backend", warnings[0])
+            self.assertEqual(warnings, [])
+            self.assertIn(
+                "ucx_devices has no effect on the LIBFABRIC backend",
+                warning_once.call_args.args[0],
+            )
 
             transfer_mod._create_nixl_agent(
                 "efa_explicit", rank=0, world_size=1, progress_thread_delay_us=2000

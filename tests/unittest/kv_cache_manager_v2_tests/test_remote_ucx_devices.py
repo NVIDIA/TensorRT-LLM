@@ -31,36 +31,37 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor import make_donor
 
 
 @pytest.mark.cpu_only
-def test_ucx_device_list_follows_nvidia_smi_index_of_current_device():
-    nvml = mock.Mock()
-    nvml.nvmlDeviceGetIndex.return_value = 3
-    properties = types.SimpleNamespace(pci_domain_id=2, pci_bus_id=0x41, pci_device_id=3)
-    devices = {0: "mlx5_0", 3: "mlx5_7:1,mlx5_2"}
+def test_ucx_device_list_follows_host_gpu_index_of_current_device(tmp_path):
+    for entry in ("0009:01:00.0", "0000:ba:00.0", "0008:01:00.0", "0000:18:00.0", "bind", "module"):
+        (tmp_path / entry).touch()
+    properties = types.SimpleNamespace(pci_domain_id=9, pci_bus_id=1, pci_device_id=0)
+    devices = {0: "mlx5_0", 2: "mlx5_2", 3: "mlx5_10:1,mlx5_11"}
     with (
-        mock.patch.dict(sys.modules, {"pynvml": nvml}),
+        mock.patch.object(ucx_device_selection, "_NVIDIA_DRIVER", tmp_path),
         mock.patch("torch.cuda.current_device", return_value=1),
         mock.patch("torch.cuda.get_device_properties", return_value=properties) as get_properties,
     ):
-        assert resolve_nixl_ucx_device_list(devices) == "mlx5_7, mlx5_2"
+        assert resolve_nixl_ucx_device_list(devices) == "mlx5_10, mlx5_11"
         get_properties.assert_called_once_with(1)
-        nvml.nvmlDeviceGetHandleByPciBusId.assert_called_once_with("2:41:3")
-        with pytest.raises(ValueError, match="nvidia-smi index 3"):
+        with pytest.raises(ValueError, match="host GPU index 3"):
             resolve_nixl_ucx_device_list({0: "mlx5_0"})
-    assert nvml.nvmlShutdown.call_count == 2
     with pytest.raises(ValueError, match="ucx_devices"):
         resolve_nixl_ucx_device_list("rail{GPU}:1")
 
 
-def _nvidia_smi_index_by_uuid(cuda_ordinal):
+def _host_gpu_index_by_uuid(cuda_ordinal):
+    """Find the host GPU index from the PCI address that NVML reports for the GPU's UUID."""
     import pynvml
     import torch
 
     pynvml.nvmlInit()
     try:
         uuid = f"GPU-{torch.cuda.get_device_properties(cuda_ordinal).uuid}"
-        return pynvml.nvmlDeviceGetIndex(pynvml.nvmlDeviceGetHandleByUUID(uuid))
+        pci = pynvml.nvmlDeviceGetPciInfo(pynvml.nvmlDeviceGetHandleByUUID(uuid))
     finally:
         pynvml.nvmlShutdown()
+    address = f"{pci.domain:04x}:{pci.bus:02x}:{pci.device:02x}.0"
+    return ucx_device_selection._host_gpu_addresses().index(address)
 
 
 class TestNixlAgentDeviceList(unittest.TestCase):
@@ -100,7 +101,7 @@ class TestNixlAgentDeviceList(unittest.TestCase):
                 transport="nixl",
                 chunk_bytes=2 << 20,
                 device=0,
-                ucx_devices={_nvidia_smi_index_by_uuid(0): "mlx5_0:1,mlx5_3:1"},
+                ucx_devices={_host_gpu_index_by_uuid(0): "mlx5_0:1,mlx5_3:1"},
             )
             with (
                 mock.patch.dict(sys.modules, {binding.__name__: binding}),
@@ -132,11 +133,11 @@ class TestNixlAgentDeviceList(unittest.TestCase):
             with (
                 mock.patch("torch.cuda.current_device", return_value=1),
                 mock.patch.object(
-                    ucx_device_selection, "_nvidia_smi_index", return_value=2
-                ) as nvidia_smi_index,
+                    ucx_device_selection, "_locate_host_gpu", return_value=(2, "0000:3a:00.0")
+                ) as locate_host_gpu,
             ):
                 manager._add_remote_level(config, tiers)
-            nvidia_smi_index.assert_called_once_with(1)
+            locate_host_gpu.assert_called_once_with(1)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(len(tiers), 1)
@@ -144,7 +145,7 @@ class TestNixlAgentDeviceList(unittest.TestCase):
 
     @pytest.mark.cpu_only
     def test_a_rank_without_a_remote_level_does_not_select_devices(self):
-        """A rank without a remote level does not look up its GPU for a remote cache reader."""
+        """A rank without a remote cache level does not look up its host GPU index."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
         from tensorrt_llm.llmapi.llm_args import RemoteCacheConfig
 
@@ -160,9 +161,9 @@ class TestNixlAgentDeviceList(unittest.TestCase):
                 donor={"size": 1 << 30, "ranks": [1]},
                 transport={"kind": "nixl", "ucx_devices": {5: "mlx5_0"}},
             )
-            with mock.patch.object(ucx_device_selection, "_nvidia_smi_index") as nvidia_smi_index:
+            with mock.patch.object(ucx_device_selection, "_locate_host_gpu") as locate_host_gpu:
                 manager._add_remote_level(config, tiers)
-            nvidia_smi_index.assert_not_called()
+            locate_host_gpu.assert_not_called()
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         self.assertEqual(tiers, [])

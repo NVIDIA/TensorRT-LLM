@@ -3697,8 +3697,9 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
     for ucx_devices, error in (({
             3: "mlx5_0",
             "3": "mlx5_1"
-    }, "Duplicate GPU index 3"), ("rdma_vf_rail{GPU}:1",
-                                  "does not expand {GPU} or {SIBLING_GPU}")):
+    }, "Duplicate host GPU index 3"),
+                               ("rdma_vf_rail{GPU}:1",
+                                "does not expand {GPU} or {SIBLING_GPU}")):
         with pytest.raises(ValidationError, match=re.escape(error)):
             remote(directory=str(tmp_path),
                    donor={"size": 1 << 30},

@@ -230,17 +230,24 @@ The following `cache_transceiver_config` fields configure the C++ NIXL bindings 
 
 #### Select UCX devices by GPU
 
-Set `cache_transceiver_config.ucx_devices` to select the UCX devices for the KV cache transfers of the Python transceiver.
-Set `kv_cache_config.remote_cache_config.transport.ucx_devices` to select the UCX devices of the remote cache level and donor.
-The two fields are independent.
-If you omit a field, its agents keep the UCX environment of the process, for example `UCX_NET_DEVICES`.
-A set field overrides `UCX_NET_DEVICES` for its agents.
-Only the NIXL UCX backend uses the device names. On LIBFABRIC, the device names have no effect.
+Set `cache_transceiver_config.ucx_devices` to select the NICs for the KV cache transfers of the Python transceiver.
+Set `kv_cache_config.remote_cache_config.transport.ucx_devices` to select the NICs of the [remote cache level and donor](kvcache.md#remote-cache-level-in-donated-host-memory-prototype).
+The two fields are independent. Each worker reads them from its own configuration.
+
+On nodes where each GPU has its own NIC on the same PCIe switch, UCX already sends the traffic of each GPU through that NIC.
+Use the fields to select other NICs, for example the NIC of a neighboring GPU, or to limit the NICs that the agents use.
+
+- If you do not set a field, its agents use the UCX environment of the process, for example `UCX_NET_DEVICES`. A set field replaces `UCX_NET_DEVICES` for its agents.
+- Only the C++ NIXL agent of the Python transceiver (`TRTLLM_USE_PY_NIXL_KVCACHE=0`) uses `cache_transceiver_config.ucx_devices`. The C++ transceiver and the pure-Python NIXL agent ignore it and log a warning.
+- With `TRTLLM_NIXL_KVCACHE_BACKEND=LIBFABRIC`, NIXL ignores the device names. A remote cache mapping still needs an entry for each GPU.
+- The fields do not change transfers in a node through `cuda_ipc`.
 
 Each field accepts one of two forms:
 
-- A comma-separated list of device names, for example `"mlx5_0:1,mlx5_1"`. A name can have the port `:1`. NIXL always uses port 1. All ranks use the same list.
-- A mapping from the nvidia-smi index of a GPU to such a list. Each rank finds the nvidia-smi index of its CUDA device through the PCI bus ID and NVML. For example, if CUDA device 0 of a worker has nvidia-smi index 3, the worker uses the entry `"3"`. The rank number has no effect.
+- A device list: comma-separated RDMA device names, as `ibv_devices` shows them where the worker runs. An example is `"mlx5_0:1,mlx5_1"`. A name can have the port `:1`. NIXL always uses port 1. All ranks use the same device list.
+- A mapping from the host GPU index to a device list. The host GPU index is the GPU number that `nvidia-smi` shows on the host, where it sees all GPUs of the node. Each rank finds the host GPU index of its CUDA device from the PCI bus ID and the GPUs in `/sys/bus/pci/devices`. `CUDA_VISIBLE_DEVICES` does not change the host GPU index. A container or job step that gets only some of the GPUs does not change it either. For example, if the CUDA device of a rank is host GPU 3, the rank uses the entry `"3"`.
+
+This example is for a worker that runs on host GPUs 1 and 3:
 
 ```yaml
 cache_transceiver_config:
@@ -250,13 +257,22 @@ cache_transceiver_config:
     "3": "mlx5_7:1,mlx5_2:1"
 ```
 
-Write each nvidia-smi index as a quoted string. YAML can read an unquoted number with a leading zero as an octal number.
-The nvidia-smi index is the index in the container of the worker. A container that gets only some of the GPUs numbers them from 0.
-Include an entry for each GPU that runs a transceiver or a remote cache level. A missing entry stops the initialization of that rank.
-A remote cache donor with a missing entry does not start. It writes a failure marker in the rendezvous directory.
-Workers can share a mapping across nodes that have the same GPU and NIC layout.
+Include an entry for each GPU that runs a transceiver, a remote cache level or a donor.
+A missing entry for a transceiver or a remote cache level stops the initialization of that rank.
+A donor with a missing entry does not start and writes a failure marker in the rendezvous directory. Its rank continues without the donation.
+Remote cache levels that set `level.expected` can then stop because the capacity is too small.
+Workers can share one mapping across nodes that have the same GPU and NIC layout.
 
-The mapping limits the devices that each agent can use. It does not balance traffic between them.
+To find the NICs near each GPU, run `nvidia-smi topo -m` on the host, where it sees all GPUs of the node.
+Its GPU numbers are the host GPU indices. The legend of its output gives the device name of each NIC.
+Each rank that uses a mapping logs its CUDA device, host GPU index, PCI address and selected device list at the INFO level.
+A rank with no entry gives the same values in its error message. Use these values when you cannot run `nvidia-smi` on the host.
+TensorRT-LLM does not check the device names. For a name that UCX does not find, UCX logs `network device '<name>:1' is not available`.
+
+Use RDMA device names only. NIXL adds the port `:1` to each name, so TCP interface names such as `eth0` do not match.
+The value `all` selects no device. To use all devices, do not set the field. To use TCP, set `UCX_NET_DEVICES` instead.
+
+NIXL lets UCX use up to two of the listed devices for one transfer. `UCX_MAX_RMA_RAILS` changes this limit. The order of the list has no effect.
 Compare throughput and tail latency with and without the field for each workload, especially when GPUs share NICs.
 
 #### KV transfer lifecycle enforcement (PACT)
@@ -858,7 +874,7 @@ A. NVLink domain can be found with `nvidia-smi -q` in the `Fabric.ClusterUUID` f
 
 * `UCX_CUDA_IPC_ENABLE_MNNVL`: Set to `n`. This also can reduce UCX timeout error messages like `UCX  ERROR   cuMemImportFromShareableHandle failed: invalid resource handle`, although these errors don't necessarily cause your trtllm-serve to fail.
 
-* `UCX_NET_DEVICES`: Check if this is set correctly, or unset this variable to allow UCX to use all possible devices.
+* `UCX_NET_DEVICES`: Check if this is set correctly, or unset this variable to allow UCX to use all possible devices. If a `ucx_devices` field is set, it replaces `UCX_NET_DEVICES` for its agents.
 
 * `UCX_RNDV_SCHEME`: Set to `get_zcopy` or `put_zcopy` on GB200 for better performance. The default value is `auto`.
 

@@ -7285,9 +7285,8 @@ _GPU_INDEX_PATTERN = r"^(0|[1-9][0-9]*)$"
 def _reject_gpu_templates(value: object) -> object:
     """Reject {GPU} and {SIBLING_GPU} with a message that tells how to replace them."""
     if isinstance(value, str) and ("{" in value or "}" in value):
-        raise ValueError(
-            "ucx_devices does not expand {GPU} or {SIBLING_GPU}. "
-            "Map the nvidia-smi index of each GPU to literal device names.")
+        raise ValueError("ucx_devices does not expand {GPU} or {SIBLING_GPU}. "
+                         "Map each host GPU index to a device list.")
     return value
 
 
@@ -7305,7 +7304,7 @@ def _normalize_gpu_keys(value: object) -> object:
         if isinstance(key, str) and re.fullmatch(_GPU_INDEX_PATTERN, key):
             key = int(key)
         if key in devices:
-            raise ValueError(f"Duplicate GPU index {key} in ucx_devices")
+            raise ValueError(f"Duplicate host GPU index {key} in ucx_devices")
         devices[key] = entry
     return devices
 
@@ -7331,11 +7330,13 @@ UcxDevices: TypeAlias = Annotated[_TaggedUcxNetDevices
                                   | _TaggedUcxNetDevicesByGpu,
                                   Discriminator(_ucx_devices_form)]
 _UCX_DEVICES_DESCRIPTION = (
-    "The value is a comma-separated list of UCX device names, each with "
-    "optional port :1, for example 'mlx5_0:1,mlx5_1'. "
-    "The value can also map the nvidia-smi index of each GPU to such a list. "
-    "A set value overrides UCX_NET_DEVICES for these agents. "
-    "None keeps the UCX environment of the process. "
+    "The value is a device list: comma-separated RDMA device names, each "
+    "with optional port :1, for example 'mlx5_0:1,mlx5_1'. "
+    "The value can also map each host GPU index to a device list. "
+    "The host GPU index is the GPU number that nvidia-smi shows on the host. "
+    "A set value replaces UCX_NET_DEVICES for these agents. "
+    "If you do not set the value (null), these agents keep the UCX "
+    "environment of the process. "
     "Only the NIXL UCX backend uses this value.")
 
 
@@ -7351,8 +7352,8 @@ class RemoteNixlTransportConfig(StrictBaseModel):
     ucx_devices: Optional[UcxDevices] = Field(
         default=None,
         status="prototype",
-        description="Selects the UCX devices of the NIXL agents of the remote "
-        "cache level and donor. " + _UCX_DEVICES_DESCRIPTION)
+        description="Selects the NICs of the NIXL agents of the remote cache "
+        "level and donor. " + _UCX_DEVICES_DESCRIPTION)
 
     transfer_timeout_s: _RemoteTimeoutSeconds = Field(
         default=30.0,
@@ -8538,8 +8539,8 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     ucx_devices: Optional[UcxDevices] = Field(
         default=None,
         status="prototype",
-        description="Selects the UCX devices of the C++ NIXL agent of the "
-        "Python transceiver. " + _UCX_DEVICES_DESCRIPTION)
+        description="Selects the NICs of the C++ NIXL agent of the Python "
+        "transceiver. " + _UCX_DEVICES_DESCRIPTION)
 
     nixl_num_workers: Optional[PositiveInt] = Field(
         default=None,

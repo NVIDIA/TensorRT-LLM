@@ -600,12 +600,24 @@ or write into it: a user who can write one of its parent directories can move it
 aside before a rank opens it.
 
 **Transport.** `transport: {kind: nixl}` (the default) moves pages with one-sided
-NIXL RDMA. Set `transport.ucx_devices` to a device string or a
+NIXL RDMA. Set `transport.ucx_devices` to a device list or a
 [per-GPU mapping](disagg-serving.md#select-ucx-devices-by-gpu) for the remote cache level and donor.
 
-**Migrating UCX templates.** Replace `{GPU}` and `{SIBLING_GPU}` strings with explicit device names.
-For example, on a four-GPU node where the rail numbers match the nvidia-smi indices,
-replace `"rdma_vf_rail{GPU}:1"` with this mapping under `kv_cache_config.remote_cache_config`.
+`transport: {kind: fabric}` donates CUDA fabric memory, which claimants in the
+same multi-node NVLink domain copy over NVLink. A fabric donation fills the GPU's
+host NUMA node first, then the other nodes, keeping `donor_reserve_size` bytes
+free on each node, and is published short when it does not fit; with
+`compact_host_memory: true` a node that refuses a chunk first gets
+reclaim-and-compact passes (one donor per node at a time), otherwise that is left
+to the job prolog. Every rank that shares a directory must use the same
+transport.
+
+**Migrating UCX templates.** TensorRT-LLM rejects `ucx_devices` values that contain `{GPU}` or `{SIBLING_GPU}`.
+Replace these templates with device names.
+`{GPU}` came from `CUDA_VISIBLE_DEVICES` or the CUDA device number.
+In a container that gets only some of the GPUs, the host GPU index can be different.
+For example, take a four-GPU node where the rail numbers match the host GPU indices.
+Replace `"rdma_vf_rail{GPU}:1"` with this mapping under `kv_cache_config.remote_cache_config`.
 
 ```yaml
 transport:
@@ -617,17 +629,7 @@ transport:
     "3": "rdma_vf_rail3:1"
 ```
 
-For the previous `"rdma_vf_rail{SIBLING_GPU}:1"` behavior, use rails 1, 0, 3, 2 for nvidia-smi indices 0, 1, 2, 3 respectively.
-Check the GPU and NIC numbering on each node before sharing a mapping across workers.
-
-`transport: {kind: fabric}` donates CUDA fabric memory, which claimants in the
-same multi-node NVLink domain copy over NVLink. A fabric donation fills the GPU's
-host NUMA node first, then the other nodes, keeping `donor_reserve_size` bytes
-free on each node, and is published short when it does not fit; with
-`compact_host_memory: true` a node that refuses a chunk first gets
-reclaim-and-compact passes (one donor per node at a time), otherwise that is left
-to the job prolog. Every rank that shares a directory must use the same
-transport.
+For the previous `"rdma_vf_rail{SIBLING_GPU}:1"` behavior, use rails 1, 0, 3, 2 for host GPU indices 0, 1, 2, 3 respectively.
 
 With the default lossless codec, TensorRT LLM copies KV pages directly between
 the GPU or host tier and mapped fabric memory. TensorRT LLM batches independent
