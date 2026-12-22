@@ -608,7 +608,7 @@ def _rows_per_generation(md, spec_metadata) -> int:
 
 
 @MoeLoadBalancer.supported(
-    when=lambda feature: feature.mode == "static" and feature.moe_ep_size == 8
+    when=lambda feature: feature.mode == "static" and feature.moe_ep_size in (8, 16)
 )
 class _Target:
     """One execution path of the ModelCore: prefill (the general case: context rows, and
@@ -649,13 +649,14 @@ class _Target:
         self._collective = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
+        self._expert_ranks = mapping.moe_ep_size
         if (
             decode
             and not core.attention_dp
-            and mapping.world_size == 8
+            and (mapping.world_size, d.local_experts) in ((8, 32), (16, 16))
             and mapping.gpus_per_node == 4
             and device.type == "cuda"
-            and (d.hidden, d.inter, d.top_k, d.local_experts) == (8192, 4096, 8, 32)
+            and (d.hidden, d.inter, d.top_k) == (8192, 4096, 8)
         ):
             from ..kernels.routed_experts import DecodeExpertPlan
 
@@ -1001,7 +1002,7 @@ class _Target:
         expert, plan, ones = L.owner, self._decode_expert_plan, self._scale_ones
         offset, local = d.expert_offset, d.local_experts
         if self._replica_plan is not None and 0 < route_rows <= MAX_REPLICA_ROWS:
-            ids = ergo_replica_slots(ids, self._expert_rank)
+            ids = ergo_replica_slots(ids, self._expert_rank, self._expert_ranks)
             expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
             offset, local = 0, d.local_slots
         if collective is not None:

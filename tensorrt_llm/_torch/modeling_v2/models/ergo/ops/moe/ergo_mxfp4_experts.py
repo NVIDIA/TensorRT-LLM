@@ -331,6 +331,20 @@ class ErgoMxfp4Experts(OpWrapper):
             ),
         ),
         Cell(
+            why="a TP16 owner appends shared rows after nine speculative rows",
+            spec=dict(
+                tokens=9,
+                hidden=8192,
+                intermediate=4096,
+                experts=256,
+                local=16,
+                top_k=8,
+                rank=15,
+                append=True,
+                fused=True,
+            ),
+        ),
+        Cell(
             why="a partial 16-row tile just above the small decode bucket on TEP8",
             spec=dict(
                 tokens=65,

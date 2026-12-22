@@ -243,7 +243,7 @@ about 0.1 of each other.
   ends in `<ctrl1><ctrl2>`, so they do not guard that reply. `<ctrl1>` itself is banned in
   the whole reply.
 
-## Static expert replicas on two GB300 trays
+## Static expert replicas on two or four GB300 trays
 
 By default each EP rank loads only its own experts. A TP8/EP8 deployment can trade
 about 67 GiB of additional weights per rank for shorter decode steps. Request the
@@ -251,7 +251,10 @@ existing `moe_config.load_balancer` in `standard` mode with `num_slots: 512`, ze
 `layer_updates_per_iter`, and explicit `initial_global_assignments` for every MoE
 layer (1 through 63). Each list is in global slot order: for rank `r = 0..7`,
 append experts `32*r..32*r+31`, then the 32 experts of rank `(r-1) % 8`.
-No placement updates, warmup swaps or attention DP are supported for this layout.
+For TP16/EP16, use the same 512 slots and layer range. Each rank now stores
+16 of its own experts followed by the previous rank’s 16 experts. For each
+rank `r = 0..15`, append `16*r..16*r+15` followed by the corresponding block
+for `(r-1) % 16`. Both layouts require fixed placement and attention TP.
 
 On decode steps of at most 36 rows, ranks independently choose the same copy for
 each selected expert using the step's route counts. Prefill and larger decode
