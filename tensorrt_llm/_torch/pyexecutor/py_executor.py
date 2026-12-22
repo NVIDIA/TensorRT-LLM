@@ -1801,9 +1801,17 @@ class PyExecutor:
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
-        if hasattr(router, "set_publish_uncached_estimate"):
-            router.set_publish_uncached_estimate(
-                getattr(self.scheduler, "ctx_demote_uncached_tokens", 0) > 0)
+        demote = bool(getattr(self.scheduler, "ctx_demote_uncached_tokens", 0))
+        publish = getattr(router, "set_publish_uncached_estimate", None)
+        if publish is not None:
+            publish(demote)
+        if (demote and not (self.enable_attention_dp and publish is not None)
+                and not getattr(self.scheduler, "_ctx_demote_probe", False)):
+            logger.warning_once(
+                "Context demotion has no uncached prefill estimates. Use an "
+                "attention-DP conversation or work-aware router, or a non-ADP "
+                "disaggregated context worker.",
+                key="scheduler_config.context_demote_no_estimates")
 
         self.previous_batch: Optional[BatchState] = None
         self.num_scheduled_requests: int = 0
@@ -2322,6 +2330,11 @@ class PyExecutor:
                     "RuntimeHooks.conversation_adp_router_cls must be a "
                     f"ConversationAwareADPRouter subclass, got {conv_router_cls!r}"
                 )
+            if adp_cfg.kv_cache_routing_cached_token_weight:
+                logger.warning_once(
+                    "kv_cache_routing_cached_token_weight applies only to the generic "
+                    f"conversation router. This model uses {conv_router_cls.__name__}.",
+                    key="attention_dp_config.custom_router_cached_token_weight")
             from_config = getattr(conv_router_cls, "from_config", None)
             if not callable(from_config):
                 raise TypeError(

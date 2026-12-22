@@ -6436,6 +6436,14 @@ def create_py_executor_resources(
         logger.warning(
             "scheduler_config.context_chunk_cap applies only to the KV cache "
             "manager V2 scheduler; it is ignored.")
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
+            and scheduler_config is not None
+            and (scheduler_config.context_demote_uncached_tokens is not None
+                 or scheduler_config.context_demote_max_iters is not None)):
+        logger.warning(
+            "scheduler_config.context_demote_uncached_tokens and "
+            "scheduler_config.context_demote_max_iters require the KV cache manager V2 scheduler."
+        )
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
         draft_kv_cache_manager = resources.get(
@@ -6453,15 +6461,6 @@ def create_py_executor_resources(
         kv_connector_config = getattr(llm_args, "kv_connector_config", None)
         admission = (kv_connector_config.admission_query
                      if kv_connector_config is not None else None)
-        demote_tokens = (scheduler_config.context_demote_uncached_tokens
-                         if scheduler_config is not None else None)
-        if is_disagg and demote_tokens:
-            # Without recompute, two interleaved prefills can pin every page
-            # before either completes. Leave legacy environment overrides alone.
-            logger.warning(
-                "scheduler_config.context_demote_uncached_tokens is ignored "
-                "on disaggregated workers.")
-            demote_tokens = 0
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
@@ -6478,7 +6477,9 @@ def create_py_executor_resources(
             # A disaggregated generation worker must not replay context locally.
             enable_recompute_pause=not is_disagg,
             context_scheduling_policy=context_scheduling_policy,
-            context_demote_uncached_tokens=demote_tokens,
+            context_demote_uncached_tokens=(
+                scheduler_config.context_demote_uncached_tokens
+                if scheduler_config is not None else None),
             context_demote_max_iters=(scheduler_config.context_demote_max_iters
                                       if scheduler_config is not None else
                                       None),

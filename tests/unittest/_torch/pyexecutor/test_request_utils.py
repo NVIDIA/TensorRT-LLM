@@ -2591,7 +2591,10 @@ def test_suppressed_response_preserves_pending_logprobs() -> None:
 
 
 @pytest.mark.parametrize("broadcast_kind", ["single_round", "tensor_parallel", "pipeline_parallel"])
-def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: str) -> None:
+@pytest.mark.parametrize("prompts_to_owners", [False, True])
+def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(
+    broadcast_kind: str, prompts_to_owners: bool
+) -> None:
     # Other ranks get the identity; first-stage TP ranks receive each chunk's
     # rows from TP rank 0 when it runs.
     from contextlib import nullcontext
@@ -2615,7 +2618,9 @@ def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: st
     transport.is_first_pp_rank, transport.is_last_pp_rank = True, False
     transport.pp_size = 2
     transport.tp_cp_broadcast.side_effect = lambda value, root: value
-    broadcaster = RequestBroadcaster(transport, SimpleNamespace(pause=nullcontext))
+    broadcaster = RequestBroadcaster(
+        transport, SimpleNamespace(pause=nullcontext), prompts_to_owners=prompts_to_owners
+    )
     with patch.dict("os.environ", {"TRTLLM_PP_REQ_SEND_ASYNC": "0"}):
         assert broadcaster.broadcast(items, known_nonempty=True) is items
         if broadcast_kind == "single_round":
@@ -2631,6 +2636,7 @@ def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: st
     assert sent_calls
     for call in sent_calls:
         sent, sent_generation_only, cancel = pickle.loads(pickle.dumps(call.args[0]))
+        assert sent.request.num_input_tokens == (1 if prompts_to_owners else 3)
         peer = sent.request.inputs.prompt_embeds
         assert peer.embeds is None and peer.prefillable
         assert peer.digest == prompt_embeds.digest

@@ -1428,7 +1428,7 @@ class ConversationAwareADPRouter(ADPRouter):
     ``strict_affinity_max_wait_iters`` iterations (0: no limit).
 
     With ``least_prefill`` placement, or while long-prefill demotion is on
-    (``TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS``), every routed request gets
+    (``scheduler_config.context_demote_uncached_tokens`` or its environment fallback), every routed request gets
     ``py_uncached_prefill_tokens`` once placed: a conversation's prompt grows by
     appending, so a later turn on the rank that served its previous turn there adds
     ``prompt_len`` minus that turn's prompt, which the rank caches; a first turn, a
@@ -1496,7 +1496,7 @@ class ConversationAwareADPRouter(ADPRouter):
         self._cached_token_threshold = cached_token_threshold
 
     def _prefill_load(self, pending: int, prompt_len: int) -> int:
-        """Include a fraction of the cached prefix for long prompts, even during decode."""
+        """Weight prompt tokens already cached or processed, including during decode."""
         if prompt_len <= self._cached_token_threshold:
             return pending
         return pending + int(max(0, prompt_len - pending) * self._cached_token_weight)
@@ -1980,7 +1980,7 @@ class WorkAwareADPRouter(ADPRouter):
     requests, so the tables stay identical across ranks. `create_rank_state`
     only reads them. The estimate is also published as
     `py_uncached_prefill_tokens` for the V2 scheduler's long-prefill demotion
-    (`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS`) while that is enabled (see
+    when enabled by configuration or environment (see
     `set_publish_uncached_estimate`).
     """
 

@@ -181,7 +181,7 @@
         },
         "kv_cache_routing_cached_token_threshold": {
           "default": 0,
-          "description": "Apply kv_cache_routing_cached_token_weight only to prompts whose total token count exceeds this threshold. Zero includes all nonempty prompts.",
+          "description": "Only used with a positive kv_cache_routing_cached_token_weight in the generic 'least_prefill' conversation router. Weight a prompt only when its total length exceeds this threshold in tokens. Zero includes all nonempty prompts.",
           "minimum": 0,
           "status": "prototype",
           "title": "Kv Cache Routing Cached Token Threshold",
@@ -189,7 +189,7 @@
         },
         "kv_cache_routing_cached_token_weight": {
           "default": 0.0,
-          "description": "Fraction of each estimated cached prompt prefix to add to pending prefill work for 'least_prefill' placement in the generic conversation router. Zero disables weighting. Conversation pins and the scheduler's uncached token estimates stay unchanged.",
+          "description": "Fraction of cached or already processed prompt tokens to add to pending prefill work. Only used with conversation affinity and 'least_prefill' placement in the generic attention-DP router. Model-specific routers such as Kimi K3.1 ignore it. Zero disables weighting. Conversation pins and uncached estimates stay unchanged.",
           "maximum": 1.0,
           "minimum": 0.0,
           "status": "prototype",
@@ -11187,7 +11187,7 @@
             }
           ],
           "default": null,
-          "description": "Maximum scheduling iterations to defer a long prefill before restoring its arrival order. Zero allows unlimited deferral. None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0).",
+          "description": "Maximum scheduling iterations to demote a long prefill before restoring its arrival order. Zero sets no limit. None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0).",
           "status": "prototype",
           "title": "Context Demote Max Iters"
         },
@@ -11202,7 +11202,7 @@
             }
           ],
           "default": null,
-          "description": "With chunked V2 scheduling on an aggregated worker, defer requests whose estimated uncached prefill exceeds this many tokens. Requests without an estimate keep their priority. Zero disables demotion. None uses TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS (default 0).",
+          "description": "With chunked V2 prefill, demote requests whose estimated uncached token count exceeds this threshold. Estimates come from attention DP with conversation affinity or active work-aware routing, or from the prefix probe on disaggregated context workers without attention DP. Requests without estimates are not demoted but can wait behind an earlier started prefill. Zero disables demotion. None uses TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS (default 0).",
           "status": "prototype",
           "title": "Context Demote Uncached Tokens"
         },
