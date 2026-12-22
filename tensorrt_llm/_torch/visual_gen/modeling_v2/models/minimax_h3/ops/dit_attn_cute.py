@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-import weakref
-
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -21,38 +19,57 @@ from ..kernels.dit_attn_cute import (
 )
 from ..kernels.dit_attn_cute import run as run_dit_attn_cute
 
-# Minimum query and key length for dispatching H3FA4Attention to the 2-CTA kernel.
-# Short calls stay on FA4, which splits keys across idle SMs without per-length JIT compiles.
+# Minimum query and key length for dispatching dense CUTEDSL attention to the 2-CTA kernel.
+# Short calls stay on cute_fmha or SDPA without launching 2-CTA cluster waves on idle SMs.
 MIN_DISPATCH_SEQ_LEN = 2048
 _MIN_KEY_ROWS_TO_SPLIT = 4 * 128 + 1
-_MAX_MASK_CACHE_ENTRIES = 64
 
 
 class H3DitAttnCuteCache:
-    """Pipeline-owned workspace, tail-length, and prefix-mask cache for ``h3_dit_attn_cute``.
+    """Pipeline-owned workspace and tail-length cache for ``h3_dit_attn_cute``.
 
     Satisfies ``H3SharedResource`` so ``H3AttentionRuntime.cleanup()`` releases all retained
-    GPU buffers on sleep or shutdown.
+    GPU buffers on sleep or shutdown. Uses one grow-only contiguous workspace per
+    ``(device_index, heads)`` so varying prompt lengths do not accumulate allocations.
     """
 
     def __init__(self) -> None:
-        self.workspaces: dict[
-            tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-        ] = {}
+        self.workspaces: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self.tail_lengths: dict[tuple[int, int], torch.Tensor] = {}
-        self._prefix_masks: dict[int, tuple[weakref.ref[torch.Tensor], int | None, int | None]] = {}
+        self.last_flags: torch.Tensor | None = None
+        self.last_certified: torch.Tensor | None = None
 
     def get_workspace(
         self, device: torch.device, total_clusters: int, heads: int, norm_tiles: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return reusable scratch buffers for ``(device, total_clusters, heads, norm_tiles)``."""
+        """Return reusable contiguous scratch views for ``(device, total_clusters, heads, norm_tiles)``."""
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        key = (dev_idx, total_clusters, heads, norm_tiles)
+        flags_len = 2 * total_clusters + 2
+        partials_numel = heads * 2 * norm_tiles
+        key = (dev_idx, heads)
         ws = self.workspaces.get(key)
         if ws is None:
-            ws = allocate_workspace(device, total_clusters, heads, norm_tiles)
+            flags_buf, partials_buf, certified_buf = allocate_workspace(
+                device, total_clusters, heads, norm_tiles
+            )
+            ws = (flags_buf, partials_buf.reshape(-1), certified_buf)
             self.workspaces[key] = ws
-        return ws
+        else:
+            flags_buf, partials_buf, certified_buf = ws
+            if flags_buf.numel() < flags_len or partials_buf.numel() < partials_numel:
+                if flags_buf.numel() < flags_len:
+                    flags_buf = torch.zeros((flags_len,), dtype=torch.int32, device=device)
+                if partials_buf.numel() < partials_numel:
+                    partials_buf = torch.empty(
+                        (partials_numel,), dtype=torch.float32, device=device
+                    )
+                ws = (flags_buf, partials_buf, certified_buf)
+                self.workspaces[key] = ws
+        flags = flags_buf[:flags_len]
+        partials = partials_buf[:partials_numel].view(heads, 2, norm_tiles)
+        self.last_flags = flags
+        self.last_certified = certified_buf
+        return flags, partials, certified_buf
 
     def get_tail_lengths(self, device: torch.device, valid_keys: int) -> torch.Tensor:
         """Return a cached 1-element int32 tensor ``[valid_keys]`` on ``device``."""
@@ -64,34 +81,12 @@ class H3DitAttnCuteCache:
             self.tail_lengths[key] = tensor
         return tensor
 
-    def resolve_prefix_keys(self, mask: torch.Tensor, seq_len: int) -> int | None:
-        """Resolve a ``[1, seq_len]`` bool prefix mask to its valid key count, or None."""
-        if mask.ndim != 2 or mask.shape != (1, seq_len) or mask.dtype != torch.bool:
-            return None
-        try:
-            version = mask._version
-        except RuntimeError:
-            version = None
-        cached = self._prefix_masks.get(id(mask))
-        if (
-            cached is not None
-            and version is not None
-            and cached[0]() is mask
-            and cached[1] == version
-        ):
-            return cached[2]
-        keys = int(mask.sum().item())
-        valid: int | None = keys if (keys >= 1 and bool(mask[0, :keys].all().item())) else None
-        if len(self._prefix_masks) >= _MAX_MASK_CACHE_ENTRIES:
-            self._prefix_masks.clear()
-        self._prefix_masks[id(mask)] = (weakref.ref(mask), version, valid)
-        return valid
-
     def cleanup(self) -> None:
-        """Release all cached GPU workspaces, tail-length tensors, and mask entries."""
+        """Release all cached GPU workspaces, tail-length tensors, and diagnostic views."""
         self.workspaces.clear()
         self.tail_lengths.clear()
-        self._prefix_masks.clear()
+        self.last_flags = None
+        self.last_certified = None
 
 
 class H3DitAttnCute(OpWrapper):
@@ -108,8 +103,8 @@ class H3DitAttnCute(OpWrapper):
             dict(q_len=513, kv_len=500, heads=13, head_stride_heads=14, extreme=False),
         ),
         Cell(
-            "High-magnitude logits triggering Pass-2 online-softmax fallback",
-            dict(q_len=512, kv_len=512, heads=2, head_stride_heads=2, extreme=True),
+            "Pass-2 persistent multi-wave fallback with odd Q tile and 1-key tail",
+            dict(q_len=2816, kv_len=129, heads=32, head_stride_heads=32, extreme=True),
         ),
     )
 
@@ -122,6 +117,52 @@ class H3DitAttnCute(OpWrapper):
         """Return True when the SM100/SM103 2-CTA CuTe-DSL kernel can run on ``device``."""
         return dit_attn_cute_available(device, capability=capability)
 
+    def decline_reason(
+        self,
+        q: object,
+        k: object,
+        v: object,
+        *,
+        softmax_scale: float,
+        min_seq_len: int = MIN_DISPATCH_SEQ_LEN,
+        check_available: bool = True,
+    ) -> str | None:
+        """Return why a call is ineligible for ``h3_dit_attn_cute``, or None when eligible."""
+        if not (
+            isinstance(q, torch.Tensor)
+            and isinstance(k, torch.Tensor)
+            and isinstance(v, torch.Tensor)
+        ):
+            return "Q/K/V are not tensors"
+        if not q.is_cuda or k.device != q.device or v.device != q.device:
+            return "Q/K/V are not on one CUDA device"
+        if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
+            return f"dtype {q.dtype} is not BF16"
+        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+            return "Q/K/V are not 4D BSHD tensors"
+        if q.shape[0] != 1 or k.shape[0] != 1 or v.shape[0] != 1:
+            return "batch size is not 1"
+        if q.shape[3] != D or k.shape[3] != D or v.shape[3] != D:
+            return f"head_dim is not {D}"
+        if q.shape[2] < 1 or k.shape[2] != q.shape[2] or v.shape[2] != q.shape[2]:
+            return "Q/K/V head counts do not match"
+        if k.shape[1] != v.shape[1]:
+            return "K and V sequence lengths do not match"
+        if q.shape[1] < min_seq_len or k.shape[1] < min_seq_len:
+            return f"sequence length is below {min_seq_len}"
+        if abs(float(softmax_scale) - SCALE) > 1e-6:
+            return "softmax_scale does not match 1/sqrt(128)"
+        if check_available and not self.available(q.device):
+            return "device or CuTe-DSL target does not support SM100/SM103 2-CTA attention"
+        if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
+            return "autograd is active on Q/K/V"
+        num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+        num_clusters = max(1, num_sms // 2)
+        total_clusters = q.shape[2] * -(-q.shape[1] // CLUSTER_M)
+        if total_clusters <= num_clusters // 2:
+            return "total 2-CTA clusters do not exceed half of the device cluster budget"
+        return None
+
     def can_use(
         self,
         q: object,
@@ -133,44 +174,17 @@ class H3DitAttnCute(OpWrapper):
         check_available: bool = True,
     ) -> bool:
         """Check per-call eligibility for ``h3_dit_attn_cute``."""
-        if not (
-            isinstance(q, torch.Tensor)
-            and isinstance(k, torch.Tensor)
-            and isinstance(v, torch.Tensor)
-        ):
-            return False
-        if (
-            not q.is_cuda
-            or k.device != q.device
-            or v.device != q.device
-            or q.dtype != torch.bfloat16
-            or k.dtype != torch.bfloat16
-            or v.dtype != torch.bfloat16
-            or q.ndim != 4
-            or k.ndim != 4
-            or v.ndim != 4
-            or q.shape[0] != 1
-            or k.shape[0] != 1
-            or v.shape[0] != 1
-            or q.shape[3] != D
-            or k.shape[3] != D
-            or v.shape[3] != D
-            or q.shape[2] < 1
-            or k.shape[2] != q.shape[2]
-            or v.shape[2] != q.shape[2]
-            or k.shape[1] != v.shape[1]
-            or q.shape[1] < min_seq_len
-            or k.shape[1] < min_seq_len
-            or abs(float(softmax_scale) - SCALE) > 1e-6
-            or (check_available and not self.available(q.device))
-        ):
-            return False
-        if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
-            return False
-        num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        num_clusters = max(1, num_sms // 2)
-        total_clusters = q.shape[2] * -(-q.shape[1] // CLUSTER_M)
-        return total_clusters > num_clusters // 2
+        return (
+            self.decline_reason(
+                q,
+                k,
+                v,
+                softmax_scale=softmax_scale,
+                min_seq_len=min_seq_len,
+                check_available=check_available,
+            )
+            is None
+        )
 
     @staticmethod
     def tail_split_rows(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> int:
@@ -242,9 +256,17 @@ class H3DitAttnCute(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
+        out: torch.Tensor | None = None,
+        workspace_cache: H3DitAttnCuteCache | None = None,
+        return_flags: bool = False,
         softmax_scale: float = SCALE,
     ) -> torch.Tensor:
-        """Float64 non-causal self-attention reference matching the op's output dtype."""
+        """Float64 non-causal self-attention reference matching the op's output dtype.
+
+        Ignores ``out``, ``workspace_cache``, and ``return_flags``, which control kernel buffer
+        management and diagnostics only.
+        """
+        del out, workspace_cache, return_flags
         qh = q.transpose(1, 2).double()
         kh = k.transpose(1, 2).double()
         vh = v.transpose(1, 2).double()
@@ -257,9 +279,17 @@ class H3DitAttnCute(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
+        out: torch.Tensor | None = None,
+        workspace_cache: H3DitAttnCuteCache | None = None,
+        return_flags: bool = False,
         softmax_scale: float = SCALE,
     ) -> None:
-        """Validate tensor shapes, dtypes, devices, and scale for ``h3_dit_attn_cute``."""
+        """Validate tensor shapes, dtypes, devices, and scale for ``h3_dit_attn_cute``.
+
+        Ignores ``workspace_cache`` and ``return_flags``, which control buffer reuse and
+        diagnostics only.
+        """
+        del workspace_cache, return_flags
         assert q.is_cuda and k.device == q.device and v.device == q.device
         assert q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
         assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
@@ -268,6 +298,8 @@ class H3DitAttnCute(OpWrapper):
         assert q.shape[2] >= 1 and k.shape[2] == q.shape[2] and v.shape[2] == q.shape[2]
         assert q.shape[1] >= 1 and k.shape[1] >= 1 and v.shape[1] == k.shape[1]
         assert abs(float(softmax_scale) - SCALE) <= 1e-6
+        if out is not None:
+            assert out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
 
 
 h3_dit_attn_cute = H3DitAttnCute()

@@ -27,6 +27,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_peer_write 
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
     MiniMaxH3Attention,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.cute_fmha import (
+    H3CuteFMHAAttention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fa4 import (
     H3FA4Attention,
 )
@@ -544,6 +547,26 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         # Every call at the two lengths derived from the SM count, and none of the references.
         assert by_copy_engine >= 12
         assert exchange.ce_outputs == by_copy_engine, exchange.facts()
+
+        # Dense CUTEDSL on the same wave-crossing sequence (boundary + 8): peer-write CE output
+        # with host valid_seq_len matches stock Ulysses bit for bit.
+        cute_inner = H3CuteFMHAAttention(
+            None, num_heads=local_heads, head_dim=HEAD_DIM, runtime=runtime
+        )
+        cute_stock = H3UlyssesAttention(cute_inner, group)
+        cute_candidate = H3UlyssesPeerWriteAttention(
+            cute_inner, group, exchange, peer_push=push, ce_output=True
+        )
+        cute_forward = cute_candidate.forward_push if push else cute_candidate.forward
+        for cute_kwargs in ({}, {"valid_seq_len": sequence - 3}):
+            with torch.inference_mode():
+                expected = cute_stock.forward(q, k, v, **dict(cute_kwargs))
+                poison(exchange)
+                before = exchange.ce_outputs
+                actual = call(cute_forward, cute_kwargs)
+                assert exchange.ce_outputs == before + 1, exchange.facts()
+                assert exchange.last_ce_copies == world_size - 1, exchange.facts()
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         del actual
         dist.barrier()
 

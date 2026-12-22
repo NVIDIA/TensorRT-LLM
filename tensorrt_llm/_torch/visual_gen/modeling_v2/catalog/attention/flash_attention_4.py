@@ -574,6 +574,10 @@ class FlashAttention4(AttentionOpWrapper):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
         return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between, two_cta)
 
+    def split_key_available(self) -> bool:
+        """Whether ``split_key_forward`` can run in this process."""
+        return _flash_attn_fwd is not None
+
     @torch.compiler.disable
     def split_key_forward(
         self,
@@ -592,6 +596,12 @@ class FlashAttention4(AttentionOpWrapper):
         Used for short tail query blocks where splitting keys across idle SMs avoids a
         partial trailing scheduling round.
         """
+        if (
+            q.dtype not in (torch.float16, torch.bfloat16)
+            or q.dtype != k.dtype
+            or q.dtype != v.dtype
+        ):
+            raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
         if _flash_attn_fwd is None:
             raise ImportError(
                 f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"

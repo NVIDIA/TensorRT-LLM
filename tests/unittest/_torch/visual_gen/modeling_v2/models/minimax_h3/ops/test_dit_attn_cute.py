@@ -3,26 +3,82 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+from _torch.modeling_v2._validating import validating
 
 from tensorrt_llm._torch import cute_dsl_utils
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.fa4 import (
-    H3FA4Attention,
+from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
+    flash_attention_4 as fa4_catalog_mod,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.runtime import (
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
     H3AttentionRuntime,
+    H3CuteFMHAAttention,
+    H3SkipSoftmax,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    cute_fmha as cute_adapter_mod,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels import (
     dit_attn_cute as kernel_mod,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.dit_attn_cute import (
+    MIN_DISPATCH_SEQ_LEN,
     H3DitAttnCuteCache,
     h3_dit_attn_cute,
 )
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.logger import logger
+from tensorrt_llm.visual_gen.args import QuantAttentionConfig
+
+_BF16_U = 2.0**-8
+
+
+def _float64_reference_and_elem_scale(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return float64 exact attention output and ``sum_j p_ij |v_je|`` in BSHD layout."""
+    qh = q.transpose(1, 2).double()
+    kh = k.transpose(1, 2).double()
+    vh = v.transpose(1, 2).double()
+    probs = ((qh @ kh.transpose(-1, -2)) * kernel_mod.SCALE).softmax(-1)
+    ref = (probs @ vh).transpose(1, 2)
+    elem_scale = (probs @ vh.abs()).transpose(1, 2)
+    return ref, elem_scale
+
+
+def _assert_bf16_rounding_bounds(
+    out: torch.Tensor, ref: torch.Tensor, elem_scale: torch.Tensor
+) -> None:
+    """Assert lossless BF16 accuracy against float64 reference using ``u = 2^-8`` bounds."""
+    assert torch.isfinite(out).all()
+    diff = (out.double() - ref).abs()
+    elem_limit = 3.0 * _BF16_U * elem_scale + 1e-6
+    assert (diff <= elem_limit).all(), (
+        f"Max element error ratio to u: {(diff / (elem_scale + 1e-12)).max().item() / _BF16_U:.3f}u"
+    )
+    row_err = diff.norm(dim=-1)
+    row_ref = ref.norm(dim=-1).clamp_min(1e-6)
+    rel_row = row_err / row_ref
+    assert (rel_row <= 4.0 * _BF16_U).all(), (
+        f"Max row rel L2 error: {rel_row.max().item() / _BF16_U:.3f}u"
+    )
+    assert rel_row.median().item() <= _BF16_U, (
+        f"Median row rel L2 error: {rel_row.median().item() / _BF16_U:.3f}u"
+    )
+
+
+def _expected_certified(q: torch.Tensor, k: torch.Tensor, kv_len: int) -> torch.Tensor:
+    """Compute exact per-head norm certification flags matching ``h3_dit_attn_certify_heads_cute``."""
+    weight_shift = kernel_mod._compute_weight_shift(kv_len)
+    limit_sq = kernel_mod._compute_norm_limit_sq(weight_shift)
+    q_max = q.float().square().sum(dim=-1).amax(dim=(0, 1))
+    k_max = k.float().square().sum(dim=-1).amax(dim=(0, 1))
+    return (((q_max + 1.0) * (k_max + 1.0)) <= limit_sq).to(torch.int32)
 
 
 @pytest.mark.cpu_only
@@ -134,24 +190,76 @@ def test_tail_split_rows_derives_boundaries_from_sm_count(
 
 
 @pytest.mark.cpu_only
-def test_cache_resolves_prefix_masks_and_releases_on_cleanup():
+def test_norm_limit_sq_bounds_certified_exponents():
+    for kv_len in (128, 2048, 32769, 37912, 65536):
+        shift = kernel_mod._compute_weight_shift(kv_len)
+        limit_sq = kernel_mod._compute_norm_limit_sq(shift)
+        max_score_log2 = math.sqrt(limit_sq) * kernel_mod.SCALE_LOG2
+        assert max_score_log2 + shift <= kernel_mod._CERT_EXP_BOUND
+        assert -max_score_log2 - shift >= -kernel_mod._CERT_EXP_BOUND
+    assert kernel_mod._compute_norm_limit_sq(kernel_mod._CERT_EXP_BOUND) == 0.0
+    assert kernel_mod._compute_norm_limit_sq(kernel_mod._CERT_EXP_BOUND + 5) == 0.0
+
+
+@pytest.mark.cpu_only
+def test_cache_reuses_high_water_mark_workspace_and_releases_on_cleanup():
     runtime = H3AttentionRuntime()
     cache = runtime.get_resource(H3DitAttnCuteCache)
-    cache.workspaces[(0, 4, 2, 1)] = (torch.zeros(10), torch.zeros(4), torch.zeros(2))
+    cpu = torch.device("cpu")
+
+    f1, p1, c1 = cache.get_workspace(cpu, total_clusters=10, heads=7, norm_tiles=8)
+    assert f1.shape == (22,) and p1.shape == (7, 2, 8) and c1.shape == (7,)
+    assert cache.last_flags is f1 and cache.last_certified is c1
+    ptr_f1, ptr_p1 = f1.data_ptr(), p1.data_ptr()
+
+    # Smaller request reuses the exact same backing buffers without growing dict entries.
+    f2, p2, c2 = cache.get_workspace(cpu, total_clusters=4, heads=7, norm_tiles=3)
+    assert len(cache.workspaces) == 1
+    assert f2.shape == (10,) and p2.shape == (7, 2, 3) and c2 is c1
+    assert f2.data_ptr() == ptr_f1 and p2.data_ptr() == ptr_p1
+
+    # Larger request grows the backing buffer in place under the same (dev, heads) key.
+    f3, p3, c3 = cache.get_workspace(cpu, total_clusters=20, heads=7, norm_tiles=16)
+    assert len(cache.workspaces) == 1
+    assert f3.shape == (42,) and p3.shape == (7, 2, 16) and c3 is c1
+    assert cache.last_flags is f3
+
     cache.tail_lengths[(0, 128)] = torch.tensor([128], dtype=torch.int32)
-
-    prefix = torch.tensor([[True, True, True, False, False]], dtype=torch.bool)
-    non_prefix = torch.tensor([[True, False, True, True, False]], dtype=torch.bool)
-    empty = torch.zeros((1, 5), dtype=torch.bool)
-    assert cache.resolve_prefix_keys(prefix, 5) == 3
-    assert cache.resolve_prefix_keys(prefix, 5) == 3
-    assert cache.resolve_prefix_keys(non_prefix, 5) is None
-    assert cache.resolve_prefix_keys(empty, 5) is None
-
     runtime.cleanup()
     assert not cache.workspaces
     assert not cache.tail_lengths
-    assert not cache._prefix_masks
+    assert cache.last_flags is None
+    assert cache.last_certified is None
+
+
+@pytest.mark.cpu_only
+def test_op_wrapper_signature_parity_for_is_valid_and_reference(monkeypatch):
+    q = torch.randn((1, 8, 2, kernel_mod.D), dtype=torch.bfloat16)
+    k = torch.randn((1, 8, 2, kernel_mod.D), dtype=torch.bfloat16)
+    v = torch.randn((1, 8, 2, kernel_mod.D), dtype=torch.bfloat16)
+    out = torch.empty_like(q)
+    cache = H3DitAttnCuteCache()
+
+    ref = h3_dit_attn_cute.reference(q, k, v, out=out, workspace_cache=cache, return_flags=True)
+    assert ref.shape == q.shape and ref.dtype == q.dtype
+
+    # Exercise OpWrapper validating() forwarding with all keyword-only __call__ arguments.
+    class _FakeCuda(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    q_c, k_c, v_c, out_c = (t.as_subclass(_FakeCuda) for t in (q, k, v, out))
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.dit_attn_cute.run_dit_attn_cute",
+        lambda q_, k_, v_, o_, **_kw: (
+            o_.copy_(h3_dit_attn_cute.reference(q_, k_, v_)),
+            torch.zeros(4, dtype=torch.int32),
+        )[1],
+    )
+    with validating(h3_dit_attn_cute):
+        res = h3_dit_attn_cute(q_c, k_c, v_c, out=out_c, workspace_cache=cache, return_flags=False)
+    assert torch.equal(res, ref)
 
 
 @pytest.mark.cpu_only
@@ -167,7 +275,7 @@ def test_compile_failure_propagates_without_latching(monkeypatch):
     q = torch.zeros((1, 16, 2, kernel_mod.D), dtype=torch.bfloat16)
     out = torch.empty_like(q)
 
-    def _boom(*_args):
+    def _boom(*_args, **_kwargs):
         raise RuntimeError("transient compile error")
 
     monkeypatch.setattr(kernel_mod, "_get_compiled", _boom)
@@ -179,12 +287,128 @@ def test_compile_failure_propagates_without_latching(monkeypatch):
     monkeypatch.setattr(
         kernel_mod,
         "_get_compiled",
-        lambda *_a: lambda q_v, k_v, v_v, o_v, *_ws: (o_v.fill_(1.5), calls.append(q_v.shape)),
+        lambda *_a, **_kw: lambda q_v, k_v, v_v, o_v, *_ws: (
+            o_v.fill_(1.5),
+            calls.append(tuple(q_v.shape)),
+        ),
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _d: _NullContext())
     kernel_mod.run(q, q, q, out)
-    assert calls == [(1, 16, 2, kernel_mod.D)]
+    assert calls == [(16, 2, kernel_mod.D)]
     assert float(out[0, 0, 0, 0]) == 1.5
+
+
+@pytest.mark.cpu_only
+def test_h3_cute_adapter_dispatch_and_fallback_gates(monkeypatch):
+    """Verify H3CuteFMHAAttention rejects ineligible shapes/dtypes/recipes without host sync."""
+    runtime = H3AttentionRuntime()
+    dense = H3CuteFMHAAttention(None, num_heads=7, head_dim=kernel_mod.D, runtime=runtime)
+    quant = H3CuteFMHAAttention(
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
+        num_heads=7,
+        head_dim=kernel_mod.D,
+        runtime=runtime,
+    )
+    sparse = H3CuteFMHAAttention(
+        None,
+        num_heads=7,
+        head_dim=kernel_mod.D,
+        sparse_params=H3SkipSoftmax(threshold=8.0, disabled_until_timestep=None),
+        runtime=runtime,
+    )
+    assert dense.is_dense and dense.accepted_inputs == frozenset({"valid_seq_len"})
+    assert not quant.is_dense and quant.accepted_inputs == frozenset()
+    assert not sparse.is_dense and sparse.accepted_inputs == frozenset({"timestep"})
+
+    q_short = torch.randn((1, 16, 7, kernel_mod.D), dtype=torch.bfloat16)
+    mask = torch.ones((1, 16), dtype=torch.bool)
+    with pytest.raises(NotImplementedError, match="valid_seq_len"):
+        dense.forward(q_short, q_short, q_short, key_padding_mask=mask)
+    with pytest.raises(NotImplementedError, match="unpadded"):
+        quant.forward(q_short, q_short, q_short, valid_seq_len=10)
+    with pytest.raises(ValueError, match="host integer"):
+        dense.forward(q_short, q_short, q_short, valid_seq_len=torch.tensor(10))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="host integer"):
+        dense.forward(q_short, q_short, q_short, valid_seq_len=-1)
+    assert torch.equal(
+        dense.forward(q_short, q_short, q_short, valid_seq_len=0), torch.zeros_like(q_short)
+    )
+
+    # Short padded dense call routes to SDPA prefix fallback with zero CuTe-DSL calls.
+    dit_calls: list[tuple[int, int]] = []
+    cute_calls: list[tuple[int, int]] = []
+    sdpa_calls: list[tuple[int, int]] = []
+
+    monkeypatch.setattr(
+        cute_adapter_mod,
+        "_cute_output",
+        lambda q_, k_, v_, *_a, **_kw: (cute_calls.append((q_.shape[1], k_.shape[1])), q_)[1],
+    )
+    monkeypatch.setattr(
+        cute_adapter_mod,
+        "_sdpa_prefix_output",
+        lambda q_, k_, v_, *_a, **_kw: (sdpa_calls.append((q_.shape[1], k_.shape[1])), q_)[1],
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.dit_attn_cute.run_dit_attn_cute",
+        lambda q_, k_, v_, o_, **_kw: (dit_calls.append((q_.shape[1], k_.shape[1])), None)[1],
+    )
+    monkeypatch.setattr(dense, "_dit_attn_available", lambda _dev: True)
+    monkeypatch.setattr(fa4_catalog_mod.flash_attention_4, "split_key_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=None: SimpleNamespace(multi_processor_count=148),
+    )
+
+    class _FakeCuda(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    def _cuda_like(seq: int, heads: int = 7, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        return torch.empty((1, seq, heads, kernel_mod.D), dtype=dtype).as_subclass(_FakeCuda)
+
+    with (
+        patch.object(logger, "_appeared_keys", set()),
+        patch.object(logger, "log", wraps=logger.log) as emitted,
+    ):
+        # Short BF16 unpadded -> falls back to cute_fmha, never calls h3_dit_attn_cute.
+        dense.forward(_cuda_like(64), _cuda_like(64), _cuda_like(64))
+        assert not dit_calls and cute_calls == [(64, 64)]
+
+        # Short BF16 with host valid_seq_len -> falls back to SDPA prefix, never calls h3_dit_attn_cute.
+        dense.forward(_cuda_like(64), _cuda_like(64), _cuda_like(64), valid_seq_len=50)
+        assert not dit_calls and sdpa_calls == [(64, 50)]
+
+        # FP16 long -> falls back to cute_fmha, never calls h3_dit_attn_cute.
+        q_fp16 = _cuda_like(MIN_DISPATCH_SEQ_LEN * 2, dtype=torch.float16)
+        dense.forward(q_fp16, q_fp16, q_fp16)
+        assert not dit_calls and cute_calls[-1] == (
+            MIN_DISPATCH_SEQ_LEN * 2,
+            MIN_DISPATCH_SEQ_LEN * 2,
+        )
+
+        # Eligible long BF16 with host valid_seq_len -> dispatches to h3_dit_attn_cute.
+        q_long = _cuda_like(4096)
+        dense.forward(q_long, q_long, q_long, valid_seq_len=4090)
+        assert dit_calls == [(4096, 4090)]
+
+        # Short-wave sequence declines CE (splitting adds a 2-CTA wave); wave-aligned accepts.
+        assert dense.last_head_apart_decline(q_long, q_long[:, :4090]) is not None
+        q_wave = _cuda_like(37888)
+        assert dense.last_head_apart_decline(q_wave, q_wave[:, :1024]) is not None
+        assert dense.last_head_apart_decline(q_wave, q_wave[:, :37880]) is None
+        assert quant.last_head_apart_decline(q_long, q_long) is not None
+
+        # Active log fires once; repeated calls do not spam logs.
+        dense.forward(q_long, q_long, q_long, valid_seq_len=4090)
+    active_logs = [c for c in emitted.call_args_list if "dispatches eligible dense BF16" in str(c)]
+    fallback_logs = [
+        c for c in emitted.call_args_list if "falls back from h3_dit_attn_cute" in str(c)
+    ]
+    assert len(active_logs) == 1
+    assert len(fallback_logs) >= 2
 
 
 class _NullContext:
@@ -238,12 +462,23 @@ def test_h3_dit_attn_cute_matches_reference(cell):
     h3_dit_attn_cute.is_valid(q, k, v)
     cache = H3DitAttnCuteCache()
     out, flags = h3_dit_attn_cute(q, k, v, workspace_cache=cache, return_flags=True)
-    ref = h3_dit_attn_cute.reference(q, k, v)
+    ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
     assert out.shape == q.shape and out.dtype == q.dtype
-    assert torch.isfinite(out).all()
+    assert cache.last_certified is not None
+    expected_cert = _expected_certified(q, k, kv_len)
+    assert torch.equal(cache.last_certified, expected_cert)
     if extreme:
-        assert int(flags[-1].item()) > 0
-    torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=2e-2)
+        assert int(flags[-1].item()) == 1
+        assert int(flags[:-2].sum().item()) > 0
+        # Reusing the same cache on a normal call resets flags[-1] cleanly to 0.
+        q_norm = q / scale_factor
+        k_norm = k / scale_factor
+        _, flags2 = h3_dit_attn_cute(q_norm, k_norm, v, workspace_cache=cache, return_flags=True)
+        assert int(flags2[-1].item()) == 0
+    else:
+        assert int(flags[-1].item()) == 0
+        assert int(flags[:-2].sum().item()) == 0
+    _assert_bf16_rounding_bounds(out, ref, elem_scale)
     cache.cleanup()
 
 
@@ -251,12 +486,104 @@ def test_h3_dit_attn_cute_matches_reference(cell):
     not torch.cuda.is_available() or get_sm_version() not in (100, 103),
     reason="MiniMax-H3 CuTe-DSL 2-CTA attention requires Blackwell SM100 or SM103",
 )
-def test_h3_fa4_adapter_cute_forward_and_last_head_apart_match_bit_for_bit():
-    """H3FA4Attention forward and forward_last_head_apart match bit for bit on SM100/SM103."""
+def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
+    """Verify 0.9x certified, 1.1x uncertified, and extreme Pass-2 heads in one call."""
+    q_len, kv_len, heads = 512, 256, 3
+    weight_shift = kernel_mod._compute_weight_shift(kv_len)
+    limit_sq = kernel_mod._compute_norm_limit_sq(weight_shift)
+    # Target (norm_sq + 1)^2 == factor * limit_sq -> norm_sq = sqrt(factor * limit_sq) - 1.
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    q = torch.randn(
+        (1, q_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+    )
+    k = torch.randn(
+        (1, kv_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+    )
+    v = torch.randn(
+        (1, kv_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+    )
+
+    # Normalize every row to unit norm, then scale per head to exact 0.9x, 1.1x, and retry regimes.
+    q_unit = (q.float() / q.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)).to(torch.bfloat16)
+    k_unit = (k.float() / k.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)).to(torch.bfloat16)
+    target_09 = math.sqrt(math.sqrt(0.9 * limit_sq) - 1.0)
+    target_11 = math.sqrt(math.sqrt(1.1 * limit_sq) - 1.0)
+    q = q_unit.clone()
+    k = k_unit.clone()
+    # Head 0: certified (0.9x limit), moderate scores -> Pass-1 polynomial, no retry.
+    q[:, :, 0] = (q_unit[:, :, 0].float() * (target_09 * 0.2)).to(torch.bfloat16)
+    k[:, :, 0] = (k_unit[:, :, 0].float() * (target_09 * 0.2)).to(torch.bfloat16)
+    q[:, 0, 0] = (q_unit[:, 0, 0].float() * target_09).to(torch.bfloat16)
+    k[:, 0, 0] = (k_unit[:, 0, 0].float() * target_09).to(torch.bfloat16)
+    # Head 1: uncertified (1.1x limit), moderate dot products -> Pass-1 native exp2, no retry.
+    q[:, :, 1] = (q_unit[:, :, 1].float() * 0.5).to(torch.bfloat16)
+    k[:, :, 1] = (k_unit[:, :, 1].float() * 0.5).to(torch.bfloat16)
+    q[:, 0, 1] = (q_unit[:, 0, 1].float() * target_11).to(torch.bfloat16)
+    k[:, 0, 1] = (k_unit[:, 0, 1].float() * target_11).to(torch.bfloat16)
+    k[:, 0, 1] = -q[:, 0, 1]  # keeps max score moderate while norm exceeds limit_sq
+    # Head 2: extreme aligned vectors -> uncertified AND overflows Pass-1 window -> Pass-2 retry.
+    q[:, :, 2] = (q_unit[:, :, 2].float() * 200.0).to(torch.bfloat16)
+    k[:, :, 2] = q[:, :kv_len, 2].clone()
+
+    cache = H3DitAttnCuteCache()
+    out, flags = h3_dit_attn_cute(q, k, v, workspace_cache=cache, return_flags=True)
+    ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
+    assert cache.last_certified is not None
+    assert cache.last_certified.tolist() == [1, 0, 0]
+    assert int(flags[-1].item()) == 1
+    # Head 0 and head 1 CTAs stay on Pass 1; head 2 CTAs trigger Pass 2.
+    assert flags[0:4].tolist() == [0, 0, 0, 0]
+    assert sum(flags[4:6].tolist()) > 0
+    _assert_bf16_rounding_bounds(out, ref, elem_scale)
+    cache.cleanup()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
+    reason="MiniMax-H3 CuTe-DSL 2-CTA attention requires Blackwell SM100 or SM103",
+)
+def test_h3_dit_attn_cute_dynamic_shapes_compile_once(monkeypatch):
+    """Varying sequence lengths in the same weight_shift bucket compile only one binary."""
+    monkeypatch.setattr(kernel_mod, "_compiled", {})
+    heads = 7
+    cache = H3DitAttnCuteCache()
+    gen = torch.Generator(device="cuda").manual_seed(41)
+    shapes = [
+        (2049, 2049),
+        (2304, 2100),
+        (2560, 2557),
+        (2816, 2500),
+        (3073, 3001),
+    ]
+    for q_len, kv_len in shapes:
+        q = torch.randn(
+            (1, q_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+        )
+        k = torch.randn(
+            (1, kv_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+        )
+        v = torch.randn(
+            (1, kv_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+        )
+        out = h3_dit_attn_cute(q, k, v, workspace_cache=cache)
+        ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
+        _assert_bf16_rounding_bounds(out, ref, elem_scale)
+    assert len(kernel_mod._compiled) == 1
+    assert len(cache.workspaces) == 1
+    cache.cleanup()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
+    reason="MiniMax-H3 CuTe-DSL 2-CTA attention requires Blackwell SM100 or SM103",
+)
+def test_h3_cute_adapter_forward_and_last_head_apart_match_bit_for_bit():
+    """Dense H3CuteFMHAAttention forward and last_head_apart match bit for bit and match reference."""
     runtime = H3AttentionRuntime()
     heads = 7
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     seq_len = (sms // 2) * kernel_mod.CLUSTER_M + 8
+    valid_seq_len = seq_len - 3
     gen = torch.Generator(device="cuda").manual_seed(23)
     q = torch.randn(
         (1, seq_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
@@ -267,31 +594,50 @@ def test_h3_fa4_adapter_cute_forward_and_last_head_apart_match_bit_for_bit():
     v = torch.randn(
         (1, seq_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
     )
-    mask = torch.ones((1, seq_len), dtype=torch.bool, device="cuda")
-    mask[:, seq_len - 3 :] = False
+    # Poison padded keys to prove the host valid_seq_len prefix excludes them completely.
+    v[:, valid_seq_len:] = 100.0
 
-    adapter = H3FA4Attention(num_heads=heads, head_dim=kernel_mod.D, runtime=runtime)
-    assert adapter.last_head_apart_decline(q, k) is None
+    adapter = H3CuteFMHAAttention(None, num_heads=heads, head_dim=kernel_mod.D, runtime=runtime)
+    assert adapter.last_head_apart_decline(q, k[:, :valid_seq_len]) is None
+    assert adapter.last_head_apart_decline(q, k[:, :1024]) is not None
 
     seen_first: list[torch.Tensor] = []
     with torch.inference_mode():
-        full = adapter.forward(q, k, v, key_padding_mask=mask)
+        full = adapter.forward(q, k, v, valid_seq_len=valid_seq_len)
         last, tail = adapter.forward_last_head_apart(
-            q, k, v, between=seen_first.append, key_padding_mask=mask
+            q, k, v, between=seen_first.append, valid_seq_len=valid_seq_len
         )
 
     assert len(seen_first) == 1
-    assert tail is not None
-    main_rows = seen_first[0].shape[1]
-    assert main_rows == (sms // 2) * kernel_mod.CLUSTER_M
-    assert torch.equal(
-        seen_first[0].view(torch.int16), full[:, :main_rows, :-1].contiguous().view(torch.int16)
+    if fa4_catalog_mod.flash_attention_4.split_key_available():
+        assert tail is not None
+        main_rows = seen_first[0].shape[1]
+        assert main_rows == (sms // 2) * kernel_mod.CLUSTER_M
+        assert torch.equal(
+            seen_first[0].view(torch.int16),
+            full[:, :main_rows, :-1].contiguous().view(torch.int16),
+        )
+        assert torch.equal(
+            last[:, :main_rows].view(torch.int16),
+            full[:, :main_rows, -1:].contiguous().view(torch.int16),
+        )
+        assert torch.equal(
+            tail.view(torch.int16), full[:, main_rows:].contiguous().view(torch.int16)
+        )
+    else:
+        assert tail is None
+        assert torch.equal(
+            seen_first[0].view(torch.int16), full[:, :, :-1].contiguous().view(torch.int16)
+        )
+        assert torch.equal(last.view(torch.int16), full[:, :, -1:].contiguous().view(torch.int16))
+
+    # Validate masked output accuracy against float64 reference on sampled main and all tail rows.
+    check_rows = list(range(0, 16)) + list(range(seq_len - 16, seq_len))
+    ref, elem_scale = _float64_reference_and_elem_scale(
+        q[:, check_rows], k[:, :valid_seq_len], v[:, :valid_seq_len]
     )
-    assert torch.equal(
-        last[:, :main_rows].view(torch.int16),
-        full[:, :main_rows, -1:].contiguous().view(torch.int16),
-    )
-    assert torch.equal(tail.view(torch.int16), full[:, main_rows:].contiguous().view(torch.int16))
+    _assert_bf16_rounding_bounds(full[:, check_rows], ref, elem_scale)
+
     assert runtime.find_resource(H3DitAttnCuteCache) is not None
     runtime.cleanup()
     cache = runtime.find_resource(H3DitAttnCuteCache)

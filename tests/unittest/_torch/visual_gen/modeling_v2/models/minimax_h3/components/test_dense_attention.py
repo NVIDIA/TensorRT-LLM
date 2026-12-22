@@ -119,8 +119,8 @@ from tensorrt_llm.visual_gen.sparse_attention import (
         (
             AttentionConfig(backend="CUTEDSL"),
             H3CuteFMHAAttention,
-            KeyPadding.NONE,
-            H3PaddingDelivery.NONE,
+            KeyPadding.PREFIX,
+            H3PaddingDelivery.HOST_PREFIX,
             False,
         ),
         (
@@ -346,7 +346,7 @@ def test_h3_attention_claims_cover_validated_config_product(monkeypatch):
         delivery = padding_delivery(config)
         if kp is KeyPadding.NONE:
             assert delivery is H3PaddingDelivery.NONE
-        elif backend == "TRTLLM":
+        elif backend == "TRTLLM" or cls is H3CuteFMHAAttention:
             assert delivery is H3PaddingDelivery.HOST_PREFIX
         else:
             assert delivery is H3PaddingDelivery.MASK
@@ -363,6 +363,7 @@ def test_padded_attention_summary_is_derived_from_registered_classes():
         H3VanillaAttention,
         H3FA4Attention,
         H3FlashInferAttention,
+        H3CuteFMHAAttention,
         H3DeCoAttention,
         H3TrtllmContextAttention,
         H3PrimsRoutedAttention,
@@ -778,10 +779,16 @@ def test_h3_dense_attention_padding(backend):
     ]
     mask = torch.arange(seq, device="cuda")[None, :] < torch.tensor(lengths, device="cuda")[:, None]
     v.masked_fill_(~mask[:, :, None, None], 100)
-    if backend in ("CUTEDSL", "CUDNN"):
+    if backend == "CUDNN":
         with pytest.raises(NotImplementedError, match="unpadded"):
             attention.forward(q, k, v, key_padding_mask=mask)
         mask = None
+    elif backend == "CUTEDSL":
+        with pytest.raises(NotImplementedError, match="valid_seq_len"):
+            attention.forward(q, k, v, key_padding_mask=mask)
+        q, k, v = q[:1], k[:1], v[:1]
+        mask = mask[:1]
+        valid_seq_len = lengths[0]
     q_hnd, k_hnd, v_hnd = (x.transpose(1, 2) for x in (q, k, v))
     expected = F.scaled_dot_product_attention(
         q_hnd.double(),
@@ -791,6 +798,8 @@ def test_h3_dense_attention_padding(backend):
     )
     if backend == "VANILLA":
         actual = attention.forward(q_hnd, k_hnd, v_hnd, key_padding_mask=mask)
+    elif backend == "CUTEDSL":
+        actual = attention.forward(q, k, v, valid_seq_len=valid_seq_len).transpose(1, 2)
     else:
         actual = attention.forward(q, k, v, key_padding_mask=mask).transpose(1, 2)
     torch.testing.assert_close(actual.float(), expected.float(), rtol=0.02, atol=0.02)
