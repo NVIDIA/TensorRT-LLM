@@ -4,6 +4,7 @@
 import contextlib
 import copy
 import weakref
+from abc import ABC, abstractmethod
 from collections import namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -894,6 +895,34 @@ class AttentionMetadata:
             cache_name=cache_name,
             capture_graph=capture_graph,
         )
+
+
+@dataclass(kw_only=True)
+class MultiItemCudaGraphMetadata(AttentionMetadata, ABC):
+    """Opt in to fixed-layout encoder capture independently of eager scoring."""
+
+    max_seq_len: Optional[int] = field(init=False, default=None)
+    # Serial layouts may share scratch. Plans and masks belong to each layout.
+    workspace_buffer: Optional[torch.Tensor] = None
+
+    @abstractmethod
+    def prepare_multi_item_cuda_graph(
+        self,
+        seq_lens: list[int],
+        multi_item_part_lens: list[list[int]],
+    ) -> None:
+        """Prepare a fixed layout before warmup."""
+
+    @abstractmethod
+    def can_capture_multi_item_cuda_graph(self) -> bool:
+        """Check that the warmed plans can be captured."""
+
+    @abstractmethod
+    def update_multi_item_cuda_graph(
+        self,
+        multi_item_part_lens: list[list[int]],
+    ) -> None:
+        """Refresh boundaries in stable storage before replay."""
 
 
 class PositionalEmbedder(Protocol):
