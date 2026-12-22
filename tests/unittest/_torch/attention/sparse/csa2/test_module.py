@@ -4438,7 +4438,7 @@ def _prefill_outputs(layers, manager, requests, hidden):
 
 
 @skip_no_fused_context
-@pytest.mark.parametrize("fused_context_cache", [(2, (4096, 4096), 4096)], indirect=True)
+@pytest.mark.parametrize("fused_context_cache", [(2, (4096, 2304), 8192)], indirect=True)
 @torch.inference_mode()
 def test_sm103_context_swa_dispatch(monkeypatch, fused_context_cache):
     """Run two continuations together, then one alone. Only the single request may reuse windows."""
