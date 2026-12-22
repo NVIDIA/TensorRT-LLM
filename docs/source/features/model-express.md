@@ -507,8 +507,9 @@ row loads Qwen3.5-397B-A17B at TP=4, about 188 GiB per GPU, so each role fills
 one GB300 node. `TRTLLM_MX_QWEN3_5_397B_MODEL` overrides its default
 `Qwen3.5-397B-A17B` checkpoint. Its roles get 3000 seconds each instead of
 `TRTLLM_MX_E2E_TIMEOUT_S`. To run the rows outside CI, start
-`tests/integration/defs/model_express/mx_peer_agent.py --spool <dir> --worker
-tests/integration/defs/model_express/mx_e2e_worker.py` on the donor's node. Use
+`python3 tests/integration/defs/model_express/mx_peer_agent.py --spool <dir>
+--worker tests/integration/defs/model_express/mx_e2e_worker.py` on the donor's
+node. Use
 a spool directory that both nodes share. Then run pytest on the other node with
 `MX_E2E_PEER_DIR=<dir>`. The donor gets `MODEL_EXPRESS_URL` from the agent's
 environment. In both environments, set it to an address of the server that both
