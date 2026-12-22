@@ -216,7 +216,14 @@ TEST_F(ConnectionManagerBootstrapTest, UcxMpiBootstrapValidatesGatheredSizes)
         },
         [&]() { return makeUcx(); },
         [](texec::kv_cache::ConnectionManager const& mgr)
-        { EXPECT_EQ(mgr.getCommState().getSocketState().size(), 2u); });
+        {
+            auto const& states = mgr.getCommState().getSocketState();
+            EXPECT_EQ(states.size(), 2u);
+            if (states.size() == 2u)
+            {
+                EXPECT_FALSE(states[0] == states[1]);
+            }
+        });
 #endif
 }
 
@@ -264,7 +271,14 @@ TEST_F(ConnectionManagerBootstrapTest, NixlMpiBootstrapValidatesGatheredSizes)
             return std::make_unique<texec::kv_cache::AgentConnectionManager>(managers, *cacheState, "nixl");
         },
         [](texec::kv_cache::ConnectionManager const& mgr)
-        { EXPECT_EQ(mgr.getCommState().getAgentState().size(), 2u); });
+        {
+            auto const& states = mgr.getCommState().getAgentState();
+            EXPECT_EQ(states.size(), 2u);
+            if (states.size() == 2u)
+            {
+                EXPECT_FALSE(states[0] == states[1]);
+            }
+        });
 #endif
 }
 #endif // ENABLE_MULTI_DEVICE && defined(BUILD_PYT)

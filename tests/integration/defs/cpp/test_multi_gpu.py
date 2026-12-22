@@ -112,7 +112,7 @@ def run_cache_transceiver_tests(build_dir: _pl.Path,
                      env=mgpu_env,
                      timeout=timeout)
 
-    if nprocs == 2:
+    if nprocs == 2 and kv_cache_type == KVCacheType.UCX:
         bootstrap_test = [
             "mpirun",
             "-n",
