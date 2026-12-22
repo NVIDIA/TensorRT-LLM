@@ -3440,11 +3440,12 @@ BlockKey KvCache::retainedPrefixKey(int numTokens) const
         if (block && block->tokens.size() == static_cast<size_t>(mTokensPerBlock))
         {
             int const end = full * mTokensPerBlock;
-            return end == numTokens ? block->key
-                                    : Block::makeKey(block->key, mCommittedTokens.data() + end, numTokens - end);
+            return end == numTokens
+                ? block->key
+                : Block::makeKey(block->key, mCommittedTokens.data() + end, numTokens - end, mTextOnly);
         }
     }
-    auto next = sequenceToBlockchainKeys(mTokensPerBlock, mReuseScope, mCommittedTokens.data(), numTokens);
+    auto next = sequenceToBlockchainKeys(mTokensPerBlock, mReuseScope, mCommittedTokens.data(), numTokens, mTextOnly);
     auto key = next()->key;
     while (auto const step = next())
     {

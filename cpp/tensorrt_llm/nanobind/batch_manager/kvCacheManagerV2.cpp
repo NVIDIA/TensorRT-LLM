@@ -2439,7 +2439,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("_retained_prefix_key",
             [](kv::KvCache const& self, int numTokens)
             {
-                auto const key = self.retainedPrefixKey(numTokens);
+                kv::BlockKey key;
+                {
+                    nb::gil_scoped_release release;
+                    key = self.retainedPrefixKey(numTokens);
+                }
                 return nb::bytes(reinterpret_cast<char const*>(key.data()), key.size());
             })
         .def("_get_committed_prefix_key",
