@@ -48,6 +48,7 @@ class Batch;
 class KvCacheIntrospection;
 class KvCacheManager;
 class StorageManager;
+struct BackgroundPrefetch;
 
 // ---------------------------------------------------------------------------
 // BlockPage — what a SeqBlock holds per (beamIndex, lifeCycleId):
@@ -326,6 +327,9 @@ public:
     KVCacheStatsDelta commitPendingStats();
     void discardPendingStats();
 
+    // End all request-ID bookkeeping before this handle leaves the executor.
+    void detachRequestStats();
+
     //! Record the prompt tokens [tokenBegin, tokenEnd) as loaded by a KV connector from an external
     //! store rather than computed by the forward pass. They count as connector cached tokens, and
     //! the uncommitted allocations of the blocks they fill completely count as reused. A block the
@@ -334,8 +338,8 @@ public:
     //! before an asynchronous transfer completes.
     void recordConnectorReuse(int tokenBegin, int tokenEnd);
 
-    // Best-effort prefetch active pages to the target cache level.
-    bool prefetch(CacheLevel target);
+    // Only the background helper forbids eviction and tracks migration completion.
+    bool prefetch(CacheLevel target, BackgroundPrefetch* background = nullptr);
 
     // ---- Capacity / history ------------------------------------------------
 
@@ -973,6 +977,7 @@ private:
     int mNumReusableTokensBeforePruning;
     int mNumReusableTokensBeforeAlignment;
     bool mEnableRequestStats = false;
+    std::optional<bool> mStatsExcludedAtDetach;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
     //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.

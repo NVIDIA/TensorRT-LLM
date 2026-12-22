@@ -120,7 +120,7 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
     # draft KV of the last reused position may then come from a different
     # continuation, which affects draft acceptance only.
     _supports_reuse_match_backoff = False
-    # With whole-block claims (_context_reuse_tokens) the page a generation
+    # With whole-block claims (_context_reuse_limit) the page a generation
     # step appends to is never a reused one: the request allocated it, and its
     # earlier rows carry the packed-V sidecar of the request's own steps. A
     # generation step may therefore write packed V directly with block reuse
@@ -385,7 +385,9 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
             return kv_cache_config.avg_seq_len
         return min(self.max_seq_len, _FP4_MLA_DEFAULT_TYPICAL_SEQ_LEN)
 
-    def _context_reuse_tokens(self, req: "LlmRequest", reuse_limit: Optional[int] = None):
+    def _context_reuse_limit(
+        self, req: "LlmRequest", reuse_limit: Optional[int] = None
+    ) -> Optional[int]:
         """Restrict prefix matching to whole blocks of the recomputed prompt.
 
         The radix tree can also hold a request's trailing partial block, and an
@@ -400,7 +402,7 @@ class Fp4MlaV2CacheLayoutPolicy(Fp4MlaLayoutHooks):
             aligned_limit = min(
                 aligned_limit, reuse_limit // self.tokens_per_block * self.tokens_per_block
             )
-        return KVCacheManagerV2._context_reuse_tokens(self, req, aligned_limit)
+        return aligned_limit
 
     def get_cache_bytes_per_token(self) -> int:
         sizes, _ = self._get_runtime_cache_size_layer_components()

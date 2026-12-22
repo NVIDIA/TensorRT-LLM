@@ -555,7 +555,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             cache_salt = "deepseek-v41-csa2-encoder:approximate:" + repr(cache_salt)
         return super()._derive_reuse_salt(cache_salt)
 
-    def _context_reuse_tokens(self, req, reuse_limit: int | None = None):
+    def _context_reuse_limit(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         from .....pyexecutor.ced_replay import requires_full_decoder_prefill
 
         remote_tail_start = getattr(req, "py_csa2_remote_tail_start", None)
@@ -570,7 +570,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         if req.is_disagg_generation_init_state:
             # The context worker supplies missing working pages, including the
             # private Decoder window. No local prefill/HC replay is needed.
-            return super()._context_reuse_tokens(req, reuse_limit)
+            return super()._context_reuse_limit(req, reuse_limit)
         if self._decoder_replay_window and requires_full_decoder_prefill(req):
             # Decoder pages are private in this lifecycle. Full-row consumers
             # must run from the beginning instead of resuming only Encoder KV.
@@ -581,7 +581,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             # deliberately no cross-request HC tail snapshot.
             limit = max(0, req.prompt_len - self._decoder_replay_window)
             reuse_limit = limit if reuse_limit is None else min(limit, reuse_limit)
-        return super()._context_reuse_tokens(req, reuse_limit)
+        return super()._context_reuse_limit(req, reuse_limit)
 
     def _resume_context_cache(self, req: LlmRequest, cache) -> bool:
         """Select Encoder reuse before the normal context-cache activation."""

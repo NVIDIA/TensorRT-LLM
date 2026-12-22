@@ -1112,7 +1112,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
     return true;
 }
 
-bool KvCache::prefetch(CacheLevel target)
+bool KvCache::prefetch(CacheLevel target, BackgroundPrefetch* background)
 {
     KVCM2_API_GUARD();
     auto const apiLock = mManager->lockExclusive();
@@ -1128,6 +1128,7 @@ bool KvCache::prefetch(CacheLevel target)
     LifeCycleId const numLifeCycles = storageMgr.numLifeCycles();
     TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> pagesByDestination(numTiers);
     std::set<Page*> seen;
+    bool hasColdPages = false;
     for (auto const& activePage : _activePages())
     {
         auto page = _page(activePage.ordinal, activePage.beamIdx, activePage.lcId);
@@ -1139,7 +1140,19 @@ bool KvCache::prefetch(CacheLevel target)
         {
             continue;
         }
+        hasColdPages = hasColdPages || page->cacheLevel > target;
         pagesByDestination.at(target).push_back(std::move(page));
+    }
+
+    if (!hasColdPages && (background != nullptr || (target == kHotLevel && mManager->numLocalityDomains() > 1)))
+    {
+        return true;
+    }
+    if (hasColdPages && target == kHotLevel && mManager->numLocalityDomains() > 1)
+    {
+        TLLM_CHECK_WITH_INFO(
+            mLocalityDomainId && *mLocalityDomainId >= 0 && *mLocalityDomainId < mManager->numLocalityDomains(),
+            "GPU prefetch requires a valid locality_domain_id for a localized tier");
     }
 
     try
@@ -1155,7 +1168,8 @@ bool KvCache::prefetch(CacheLevel target)
             for (auto const& page : pagesByDestination[destination])
                 allPages.at(page->lifeCycle).at(page->cacheLevel).push_back(page);
 
-            int64_t const diskBlocksMigrated = storageMgr.prefetch(destination, allPages, localityDomainId());
+            int64_t const diskBlocksMigrated
+                = storageMgr.prefetch(destination, allPages, localityDomainId(), background);
             if (diskBlocksMigrated > 0 && _shouldRecordManagerStats())
                 mManager->recordDiskPrefetchBlocks(diskBlocksMigrated);
         }
@@ -1359,7 +1373,7 @@ void KvCache::close()
     // sequence length, and mAvgSqrCapacity is an RMS -- so a handful of them dominates the
     // statistic outright and the tuner sizes pools for sequences that never arrive. They are
     // already tracked as stats-excluded at creation; honour that here too.
-    if (mCapacity > 0 && !mManager->isStatsExcluded(id))
+    if (mCapacity > 0 && !(mStatsExcludedAtDetach ? *mStatsExcludedAtDetach : mManager->isStatsExcluded(id)))
     {
         mAvgCapacity.update(static_cast<double>(mCapacity));
         mManager->updateAvgSqrCapacity(mAvgCapacity.value() * mAvgCapacity.value());
@@ -1425,7 +1439,22 @@ void KvCache::discardPendingStats()
     KVCM2_REJECT_IF_POISONED();
     auto const apiLock = mManager->lockExclusive();
     mPendingStats.clear();
-    mManager->clearStatsDirty(id);
+    if (!mStatsExcludedAtDetach)
+    {
+        mManager->clearStatsDirty(id);
+    }
+}
+
+void KvCache::detachRequestStats()
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = mManager->lockExclusive();
+    if (!mStatsExcludedAtDetach)
+    {
+        // close() also discards stats. It must preserve a successor's dirty flag.
+        discardPendingStats();
+        mStatsExcludedAtDetach = mManager->isStatsExcluded(id);
+    }
 }
 
 void KvCache::recordConnectorReuse(int tokenBegin, int tokenEnd)

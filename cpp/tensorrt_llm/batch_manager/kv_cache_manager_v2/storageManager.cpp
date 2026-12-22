@@ -4691,9 +4691,28 @@ void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<P
 
 int64_t StorageManager::prefetch(CacheLevel dstLevel,
     TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
-    std::optional<LocalityDomainId> dstLocalityDomainId)
+    std::optional<LocalityDomainId> dstLocalityDomainId, BackgroundPrefetch* background)
 {
     TypedVec<PoolGroupIndex, SlotCount> numSlotsToMigrate(numPoolGroups(dstLevel), 0);
+    if (background)
+    {
+        // Check all groups before changing even one eviction queue.
+        auto const domain = resolveLocalityDomain(dstLevel, dstLocalityDomainId);
+        auto const& storage = *mLevels.at(dstLevel).storage;
+        for (LifeCycleId lc{0}; lc < pages.size(); ++lc)
+        {
+            auto const pg = getPoolGroupIndex(dstLevel, lc);
+            for (CacheLevel src = dstLevel + 1; src < numCacheLevels(); ++src)
+            {
+                auto const count = slotCountValueFromSize(pages.at(lc).at(src).size());
+                if (count > storage.numFreeSlots(pg, domain) - numSlotsToMigrate.at(pg))
+                {
+                    return 0;
+                }
+                numSlotsToMigrate.at(pg) += count;
+            }
+        }
+    }
     int64_t diskBlocksMigrated = 0;
     std::vector<SharedPtr<Page>> scheduled;
 
@@ -4727,7 +4746,7 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
                 {
                     scheduled.push_back(page);
                 }
-                if (level != dstLevel)
+                if (!background && level != dstLevel)
                 {
                     auto const dstPgIdx = getPoolGroupIndex(dstLevel, lifeCycle);
                     ++numSlotsToMigrate.at(dstPgIdx);
@@ -4736,7 +4755,10 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         }
     }
 
-    prepareFreeSlots(dstLevel, numSlotsToMigrate, {}, {}, dstLocalityDomainId);
+    if (!background)
+    {
+        prepareFreeSlots(dstLevel, numSlotsToMigrate, {}, {}, dstLocalityDomainId);
+    }
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> migrationGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < pages.size(); ++lifeCycle)
     {
@@ -4757,6 +4779,16 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
         CacheLevel const srcLevel = migrationPath.first;
         _batchedMigrate(
             dstLevel, srcLevel, migrationPages, /*updateSrc=*/true, {}, /*defrag=*/false, dstLocalityDomainId);
+        if (background)
+        {
+            // All pages in this batch share the migration stream's finish event.
+            if (!background->completion)
+            {
+                background->completion.emplace();
+            }
+            background->completion->waitEvent(migrationPages.front()->readyEvent);
+            background->submittedPages += migrationPages.size();
+        }
         // Per batch, after it landed: the pages are already grouped by source level, so this costs
         // nothing per page and never credits a batch that did not run.
         if (cacheTier(srcLevel) == CacheTier::DISK)

@@ -31,11 +31,13 @@ from typing import TYPE_CHECKING, cast
 if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
     from kv_cache_manager_v2 import (
         BAD_PAGE_INDEX,
+        GPU_LEVEL,
         AttentionLayerConfig,
         BufferConfig,
         CudaStream,
         DataRole,
         GpuCacheTierConfig,
+        HostCacheTierConfig,
         KVCacheManager,
         KVCacheManagerConfig,
         LayerId,
@@ -46,11 +48,13 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
 else:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         BAD_PAGE_INDEX,
+        GPU_LEVEL,
         AttentionLayerConfig,
         BufferConfig,
         CudaStream,
         DataRole,
         GpuCacheTierConfig,
+        HostCacheTierConfig,
         KVCacheManager,
         KVCacheManagerConfig,
         LayerId,
@@ -96,11 +100,13 @@ def _make_config(
     tokens_per_block: int = _TOKENS_PER_BLOCK,
     kv_buf_size: int = _KV_BUF_SIZE,
     enable_locality_domains: bool = False,
+    host_quota: int = 0,
 ) -> KVCacheManagerConfig:
     return KVCacheManagerConfig(
         tokens_per_block=tokens_per_block,
         cache_tiers=[
-            GpuCacheTierConfig(quota=gpu_quota, enable_locality_domains=enable_locality_domains)
+            GpuCacheTierConfig(quota=gpu_quota, enable_locality_domains=enable_locality_domains),
+            *([HostCacheTierConfig(quota=host_quota)] if host_quota else []),
         ],
         layers=[
             AttentionLayerConfig(
@@ -267,6 +273,37 @@ class TestLocalizedReuse(_ManagerTestCase):
         kv_b = self.manager.create_kv_cache(None, tokens[:-1], locality_domain_id=1)
         self.assertGreater(kv_b.num_committed_tokens, 0)
         kv_b.close()
+
+    def test_prefetch_restores_cold_prefix_to_requested_domain(self) -> None:
+        self.manager = _make_localized_manager(gpu_quota=32 << 20, host_quota=32 << 20)
+        scope = ReuseScope()
+        tokens = list(range(_TOKENS_PER_BLOCK))
+        self.assertFalse(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1))
+        cache = self.manager.create_kv_cache(locality_domain_id=0)
+        self._commit_and_close(cache, tokens, len(tokens))
+        del cache
+        self.assertGreater(self.manager.probe_reuse_domains(scope, tokens)[0], 0)
+        self.assertFalse(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1))
+
+        # Fill domain zero with private pages. The prefix must now reside on the host.
+        filler = self.manager.create_kv_cache(locality_domain_id=0)
+        try:
+            with TemporaryCudaStream([]) as stream:
+                self.assertTrue(filler.resume(cast(CudaStream, stream.handle)))
+                free = _introspection.locality_domain_free_slots(self.manager)
+                self.assertTrue(filler.resize((free[0] + 1) * _TOKENS_PER_BLOCK))
+            self.assertEqual(self.manager.probe_reuse_domains(scope, tokens), [0, 0])
+            self.assertEqual(self.manager.probe_reuse(scope, tokens), len(tokens))
+            self.assertGreater(_introspection.locality_domain_free_slots(self.manager)[1], 0)
+            self.assertEqual(self.manager._prefetch_reuse_to_gpu(scope, tokens, 0), 0)
+            self.assertEqual(self.manager.probe_reuse_domains(scope, tokens), [0, 0])
+            self.assertGreater(self.manager._prefetch_reuse_to_gpu(scope, tokens, 1), 0)
+        finally:
+            filler.close()
+        self.assertTrue(self.manager.prefetch_reuse(scope, tokens, GPU_LEVEL, locality_domain_id=1))
+        resident = self.manager.probe_reuse_domains(scope, tokens)
+        self.assertEqual(resident[0], 0)
+        self.assertGreater(resident[1], 0)
 
     def test_non_localized_reuse_unaffected(self) -> None:
         self.manager = _make_non_localized_manager()

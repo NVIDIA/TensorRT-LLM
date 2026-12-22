@@ -148,7 +148,7 @@ def test_deferred_close_that_raises_still_forgets_its_request() -> None:
     manager.free_resources(_finished_request(7))
     later = Mock()
     assert isinstance(manager._deferred_closes, deque)
-    manager._deferred_closes.append((8, later))
+    manager._deferred_closes.append(later)
     cache.close.side_effect = RuntimeError("close failed")
 
     with pytest.raises(RuntimeError, match="close failed"):
@@ -156,7 +156,7 @@ def test_deferred_close_that_raises_still_forgets_its_request() -> None:
 
     manager.impl.clear_stats_excluded.assert_called_once_with(7)
     later.close.assert_not_called()
-    assert list(manager._deferred_closes) == [(8, later)]
+    assert list(manager._deferred_closes) == [later]
 
 
 def test_an_id_reused_before_the_flush_keeps_its_own_early_free() -> None:
@@ -174,7 +174,7 @@ def test_an_id_reused_before_the_flush_keeps_its_own_early_free() -> None:
 
 
 @pytest.mark.parametrize("defer", [False, True])
-def test_lender_hears_of_the_free_right_before_the_close(defer: bool) -> None:
+def test_lender_hears_of_the_free_before_id_reuse(defer: bool) -> None:
     manager, cache = _manager_for_release(7)
     order = Mock()
     manager._sharing = order.sharing
@@ -183,9 +183,13 @@ def test_lender_hears_of_the_free_right_before_the_close(defer: bool) -> None:
 
     manager.free_resources(_finished_request(7))
     if defer:
-        # The pages are still held, so the lender must not count them free yet.
-        assert order.mock_calls == []
+        assert order.mock_calls == [call.sharing._on_free(7, cache)]
+        cache._detach_request_stats.assert_called_once_with()
+        manager.impl.clear_stats_excluded.assert_called_once_with(7)
+        manager.kv_cache_map[7] = Mock()
+        manager.impl.clear_stats_excluded.reset_mock()
         manager.flush_deferred_closes()
+        manager.impl.clear_stats_excluded.assert_not_called()
 
     assert order.mock_calls == [call.sharing._on_free(7, cache), call.close()]
 

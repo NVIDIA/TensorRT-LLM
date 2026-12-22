@@ -2244,6 +2244,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("target"), nb::call_guard<nb::gil_scoped_release>())
         .def("close", &kv::KvCache::close, nb::call_guard<nb::gil_scoped_release>())
         .def("commit_pending_stats", &kv::KvCache::commitPendingStats, nb::call_guard<nb::gil_scoped_release>())
+        .def("_detach_request_stats", &kv::KvCache::detachRequestStats, nb::call_guard<nb::gil_scoped_release>())
         .def("discard_pending_stats", &kv::KvCache::discardPendingStats, nb::call_guard<nb::gil_scoped_release>())
         .def("record_connector_reuse", &kv::KvCache::recordConnectorReuse, nb::arg("token_begin"), nb::arg("token_end"),
             nb::call_guard<nb::gil_scoped_release>())
@@ -3795,17 +3796,52 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("refresh_retention", &kv::KvCacheManager::refreshRetention, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "prefetch_reuse",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target)
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target,
+                std::optional<int> localityDomainId)
             {
                 auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                std::optional<kv::LocalityDomainId> domainId;
+                if (localityDomainId.has_value())
+                {
+                    domainId = kv::LocalityDomainId{*localityDomainId};
+                }
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
                         nb::gil_scoped_release release;
-                        return self->prefetchReuse(std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest);
+                        return self->prefetchReuse(
+                            std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest, domainId);
                     });
             },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"),
+            nb::arg("locality_domain_id").none() = std::nullopt)
+        .def(
+            "_prefetch_reuse_to_gpu",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                std::optional<int> localityDomainId)
+            {
+                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                std::optional<kv::LocalityDomainId> domainId;
+                if (localityDomainId)
+                {
+                    domainId = kv::LocalityDomainId{*localityDomainId};
+                }
+                return withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        kv::BackgroundPrefetch progress;
+                        self->prefetchReuse(
+                            std::move(reuseScope), view, kv::kHotLevel, knownNoDigest, domainId, &progress);
+                        // Only this helper waits. No GIL or manager lock is held here.
+                        if (progress.completion)
+                        {
+                            progress.completion->synchronize();
+                        }
+                        return progress.submittedPages;
+                    });
+            },
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("locality_domain_id").none() = std::nullopt)
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,

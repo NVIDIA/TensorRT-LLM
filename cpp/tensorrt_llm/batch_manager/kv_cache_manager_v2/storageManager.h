@@ -51,6 +51,14 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+// A background prefetch uses free slots only. Each submitted migration
+// adds its existing ready event to this stream before the API lock drops.
+struct BackgroundPrefetch
+{
+    std::optional<CachedCudaStream> completion;
+    size_t submittedPages = 0;
+};
+
 // Forward declarations.
 class Page;
 class StaticHostMem;
@@ -294,7 +302,7 @@ public:
     // dstLocalityDomainId is required when the destination is a localized GPU tier.
     int64_t prefetch(CacheLevel dstLevel,
         TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
-        std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
+        std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt, BackgroundPrefetch* background = nullptr);
 
     // ---- Query helpers -----------------------------------------------------
 
