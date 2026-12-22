@@ -35,7 +35,7 @@ from ...device.constants import WARP_LANES
 
 
 from ...device.layout import (
-    TASK_CACHE_TMEM_BASE_OFFSET,
+    warp_tmem_base,
     get_task_cache,
     num_packed_p_regs,
     num_softmax_scale_groups,
@@ -392,7 +392,7 @@ class TmemPResource(MlaResource):
     @cute.jit
     def p_base_addr(self, stage_info: StageInfo, task_cache):
         p_base = (
-            task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+            warp_tmem_base(task_cache)
             + Int32(self.tmem_alias_ref.tmem_alloc.offset)
             + stage_info.stage_idx * Int32(self.cfg.tmem_s_cols)
         )

@@ -37,6 +37,7 @@ from .constants import (
     STSM_WARPS_PER_SLICE_SHIFT,
     SWIZZLE_ROW_MASK,
     TCGEN05_SECOND_PANEL_ADDR_OFFSET,
+    WARP_LANES,
 )
 from .math import ceil_div, mma_k_step_for_qkv
 
@@ -52,6 +53,13 @@ TASK_CACHE_LOCAL_KV_TILES = 5
 # Keys ``[0, end)`` visible to every query row of the work tile
 # (``cta_visible_kv_end``). Softmax masks only K tiles reaching past it.
 TASK_CACHE_KV_VISIBLE_END = 6
+
+
+@cute.jit
+def warp_tmem_base(task_cache):
+    """Select the issuing warp's 32 TMEM lanes for register loads and stores."""
+    row = task_cache[TASK_CACHE_WARP_IDX] * Int32(WARP_LANES)
+    return task_cache[TASK_CACHE_TMEM_BASE_OFFSET] + (row << Int32(16))
 
 
 @cute.jit
