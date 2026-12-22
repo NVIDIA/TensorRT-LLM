@@ -370,9 +370,9 @@ CBTS_EXCLUDE_STAGES = [] as Set
 // (tensorrt_llm/kernel_cache.py) from the store of its Slurm cluster, which the Jenkins
 // environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names: comma-separated <cluster>=<directory>
 // entries, each a directory that exists on every node of the cluster and that only the CI user can
-// write to. Only the stages of post-merge pipelines add their kernels to it, and no stage removes
-// any: `python3 -I tensorrt_llm/kernel_cache.py prune` does, from a job of its own. Stages on other
-// clusters share nothing.
+// write to. Only the stages of post-merge pipelines change it: they add their kernels, and their
+// jobs of one node remove the kernels that no run added or read in the last 10 days
+// (jenkins/scripts/slurm_kernel_cache.sh). Stages on other clusters share nothing.
 // Where the store is mounted in the test container.
 KERNEL_CACHE_STORE_MOUNT = "/trtllm_ci_kernel_cache_store"
 
@@ -2207,9 +2207,9 @@ def getKernelCacheHostDir(String clusterName)
 
 // Returns the container mount and the launch-script exports with which a stage on the Slurm
 // cluster loads the JIT kernels of the cluster's store (jenkins/scripts/slurm_kernel_cache.sh),
-// or null when the cluster has no store. A stage of a post-merge pipeline also adds its kernels;
-// any other stage, such as a post-merge stage that a pull request runs, gets the store read-only
-// and no run name, so it only loads.
+// or null when the cluster has no store. A stage of a post-merge pipeline also adds its kernels and
+// prunes the store; any other stage, such as a post-merge stage that a pull request runs, gets the
+// store read-only and no run name, so it only loads.
 def getKernelCacheLaunch(String stageName, String clusterName)
 {
     if (isInfraDryRun()) {

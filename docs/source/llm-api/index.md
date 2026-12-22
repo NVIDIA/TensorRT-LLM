@@ -420,8 +420,11 @@ reads; it removes nothing. Run `store` once every process that uses the director
 has exited, since a process that still runs can leave a file half written.
 `prune` removes the units that no job added or read
 in the last 10 days (`--keep-days`), for every GPU and library version, at most
-once an hour. Nothing else removes units, so run `prune` from a job of its own,
-such as one after each run of the jobs that store. Units are kept apart by GPU
+once an hour. Nothing else removes units, so run `prune` after `store`, for
+example at the end of each job that stores. Jobs can load, store and prune at
+the same time without locks: files appear whole by link or rename and never
+change, and `prune` removes a file only after no record named it for a day, so
+a load that started before the prune still finds it. Units are kept apart by GPU
 architecture and Python ABI, and each cache's units also by what its own keys
 leave out: the CUDA version, the GPU driver for the CUDA cache, and the versions
 of the JIT libraries that build them (PyTorch, Triton, FlashInfer, TVM FFI and

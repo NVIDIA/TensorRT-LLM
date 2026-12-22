@@ -44,6 +44,19 @@ starts afresh only the units of its caches.
 * ``usage`` reports which of the files that ``load`` copied the processes read since, and which
   they added.
 
+Jobs on any number of hosts can load, store and prune one store at the same time, without locks:
+
+* A job writes each file of the pool under a temporary name, then links or renames it into place.
+  Other jobs thus see all of the file or none of it. No file changes in place.
+* An object keeps the contents of a file under their sha256 and is never replaced. Of the jobs
+  that store the same contents at the same time, the first keeps its object.
+* Each job writes records of its own, each after the objects that it names.
+* Of the jobs that prune at the same time, one prunes a type. Two prunes of a type start an hour
+  apart at least.
+* A prune removes an object only when no record named it for a day (:data:`GRACE_SECONDS`). A load
+  that read a record before a prune thus still finds the objects of the record.
+* A load leaves out a unit that it cannot copy whole, and the processes then build it again.
+
 Run the script as ``python3 -I <path of this file>``; ``python3 -m tensorrt_llm.kernel_cache`` also
 works but imports TensorRT-LLM first. The module uses only the standard library.
 """
@@ -91,7 +104,8 @@ TYPE_KEY = "KEY.json"
 INDEX = "INDEX.json"
 #: Seconds between the starts of two prunes of a type of units, at least.
 PRUNE_INTERVAL = 3600.0
-#: Seconds that an object that no record names, or an unfinished file, stays in the pool.
+#: Seconds that an object stays in the pool after no record names it, as does an unfinished file
+#: after its last change.
 GRACE_SECONDS = 24 * 3600
 #: Marks a kernel cache directory that ``load`` made, which a later ``load`` may replace.
 MARKER = ".trtllm_kernel_cache.json"
@@ -1161,12 +1175,14 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
 
     The lists of read units go into the type's index of when a job last added or read each unit
     (:data:`INDEX`), which loads do not read. Without a valid index, every unit of the pool counts
-    as read now. A record keeps the units that remain and goes with the last of them; an object that
-    no record names goes when it is a day old, as do unfinished files.
+    as read now. A record keeps the units that remain and goes with the last of them. An object
+    goes when no record named it for a day (:data:`GRACE_SECONDS`), and an unfinished file when it
+    is a day old.
     """
     now = time.time()
     horizon = now - keep_days * 24 * 3600
     records = list_records(unit_type)
+    objects = unit_type.path / OBJECTS
     uses = []
     for path in _entries(unit_type.path / USES):
         if not path.name.startswith(".") and path.suffix == ".json":
@@ -1187,21 +1203,42 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
         mark(used, at)
     live = {unit for unit, at in last_used.items() if at >= horizon}
     recent = {record.path for record in records if record.data["published_at"] >= horizon}
+    # The records that lose units, each with the units that it keeps.
+    changes = []
+    dropped = set()
     referenced = set()
     for record in records:
         units = record.units
         if record.path not in recent:
-            units = {unit: files for unit, files in units.items() if unit in live}
-            try:
-                if not units:
-                    record.path.unlink()
-                    continue
-                if len(units) < len(record.units):
-                    _replace(record.path, {**record.data, "units": units, "used": []})
-            except OSError as error:
-                log(f"cannot prune {record.path}: {error}")
-                units = record.units
+            kept = {unit: files for unit, files in units.items() if unit in live}
+            if not kept or len(kept) < len(units):
+                changes.append((record, kept))
+                dropped.update(
+                    entry[1]
+                    for unit, files in units.items()
+                    if unit not in kept
+                    for entry in files.values()
+                )
+                units = kept
         referenced.update(entry[1] for files in units.values() for entry in files.values())
+    # A new mtime starts the grace of the objects that no record will name, before the records
+    # change: a load that read a record before then can still copy the record's objects.
+    for sha256 in dropped - referenced:
+        try:
+            os.utime(objects / sha256[:2] / sha256)
+        except OSError:
+            pass
+    for record, kept in changes:
+        try:
+            if kept:
+                _replace(record.path, {**record.data, "units": kept, "used": []})
+            else:
+                record.path.unlink()
+        except OSError as error:
+            log(f"cannot prune {record.path}: {error}")
+            referenced.update(
+                entry[1] for files in record.units.values() for entry in files.values()
+            )
     index = {unit: at for unit, at in sorted(last_used.items()) if at >= horizon}
     try:
         _replace(unit_type.path / INDEX, {"format": FORMAT, "pruned_at": now, "last_used": index})
@@ -1219,7 +1256,6 @@ def prune_pool(unit_type: UnitType, keep_days: float) -> None:
         except OSError:
             pass
 
-    objects = unit_type.path / OBJECTS
     if objects.is_dir():
         for path in objects.iterdir():
             if path.name.startswith("."):
@@ -1464,6 +1500,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     store_arg(sub)
     keep_days_arg(sub)
+    sub.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Seconds after which no other type of units is pruned.",
+    )
 
     sub = commands.add_parser(
         "usage", help="Report which loaded files the processes read since, and which they added."
@@ -1517,7 +1559,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if stored else 1
     if args.command == "prune":
         try:
-            prune_store(args.store, args.keep_days)
+            prune_store(args.store, args.keep_days, deadline=time.monotonic() + args.timeout)
         except (OSError, StoreError) as error:
             log(f"not pruning: {error}")
             return 1
