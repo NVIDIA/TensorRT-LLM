@@ -5897,7 +5897,7 @@
         },
         "megamoe_fuse_shared_expert": {
           "default": false,
-          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; ignored otherwise.",
+          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is ignored otherwise.",
           "status": "prototype",
           "title": "Megamoe Fuse Shared Expert",
           "type": "boolean"
@@ -5918,7 +5918,7 @@
         },
         "use_low_precision_moe_combine": {
           "default": false,
-          "description": "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance.",
+          "description": "Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput.",
           "title": "Use Low Precision Moe Combine",
           "type": "boolean"
         }

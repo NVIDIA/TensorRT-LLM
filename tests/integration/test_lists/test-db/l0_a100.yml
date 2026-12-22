@@ -89,6 +89,7 @@ l0_a100:
     - unittest/_torch/sampler/test_token_ban.py
     - unittest/_torch/sampler/test_in_graph_sampling.py
     - unittest/_torch/sampler/test_beam_search.py
+    - unittest/_torch/sampler/test_beam_search_handoff.py
     - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
     - unittest/_torch/sampler/test_best_of_n.py
     - unittest/_torch/sampler/test_greedy_tokens.py

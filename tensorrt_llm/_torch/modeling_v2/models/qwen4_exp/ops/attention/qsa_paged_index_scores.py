@@ -462,7 +462,11 @@ def _qsa_index_scores_group_kernel(
 _NO_POSITION: tl.constexpr = tl.constexpr(1 << 60)
 
 
-@triton.jit
+# The row count follows the batch; the metadata views begin at any row of a step.
+@triton.jit(
+    do_not_specialize=["rows"],
+    do_not_specialize_on_alignment=["query_positions", "request_indices"],
+)
 def _qsa_index_scores_group_prefetch_kernel(
     q,
     index_cache,
@@ -1472,6 +1476,16 @@ class QsaPagedIndexScores(OpWrapper):
     fewer -- and is otherwise dropped silently: a 1024-row verify step passing it
     runs the plain PDL kernel.
 
+    `prefetch` with `use_pdl` and `rows_per_request` above 1 (2, 4 or 8 index heads) takes
+    the prefetching request-group kernel instead (`_qsa_index_scores_group_prefetch_kernel`):
+    one 128-column tile a program, the dependents released at its start, the run's pages and
+    keys loaded before the wait, and after it every anchor from the run's smallest position
+    minus one compressed block read again. That range holds everything the prologue's index
+    store and compression write: the rows' own positions and the anchor of a block ending at
+    one of them. The same
+    loads, dot and epilogue as the request-group kernel, so its scores are bitwise that
+    kernel's. Sound only behind the prologue, as above.
+
     Every cell runs `only_visible_blocks=True` (the target never passes False),
     4 index heads x 128, compress ratio 4, 32-token pages, bf16 operands, int64
     positions and int32 request indices. The NVFP4-pool page stride (49344) is
@@ -1503,11 +1517,29 @@ class QsaPagedIndexScores(OpWrapper):
     table (65568 columns) with positions to 262143 at 1, 2, 4, 16 and 32 rows
     (empty windows, 1 and 2 rows a request, 8-row requests across two tiles, small
     context steps from position 0); on the request-group kernel 2, 4 and 8 rows a
-    request, up to 256 rows, a 32 x 8200 table and positions to 262143. Not certified:
+    request, up to 256 rows, a 32 x 8200 table and positions to 262143; on the prefetching
+    request-group kernel 1 and 2 requests of 4 rows over a 128 x 8200 table to position
+    262143, on the tep4 trunk plane and on Qwen4-35B-A3B's (the FP8 target's `TARGET_CELLS`
+    in the test). Not certified:
     more than 8192 rows, tables wider than 516 pages on the row-wise and query-tile
     kernels (the tune's context-sized calls), any other head geometry, compress ratio,
     page size or operand dtype, a context step's mixed request rows on the pool
     layout, the fp8 side-plane stride at a measured pool, and the `-inf` padded mode.
+
+    The qwen4_35b_a3b_bf16 target's calls (`TARGET_CELLS` in the test, run on sm_103):
+    a 64 x 164-page table (1312 columns, max_seq_len 5120) over its trunk plane -- the
+    10 attention layers' index buffers coalesced, page stride 10 x 4096 = 40960, the last
+    layer's plane -- at the stock manager's pools at the gates' KV quotas, 138393 pages
+    without MTP and 123033 under MTP, so the last page lies past 5e9 elements from the
+    plane's base. Decode at 1 row (position 5119) and 64 rows (2052..5119) on the
+    visible-split kernel with `use_pdl` and `wide_split`; MTP3 verify, 64 requests x 4
+    rows to 5123, on the request-group kernel; context steps of one 5120-token prompt and
+    of 5120 + 3072 prompts (8192 rows, max_num_tokens) on the deeper query-tile launch.
+    At most 1.91e-6 against the reference (scores to 11.0), relative L2 below 7.1e-8; the
+    decode and verify cells also replay bitwise under capture. Not certified for it: the
+    MTP depth-1 verify (64 x 2 rows), the MTP draft layer's own plane (dense, page stride
+    4096: 191488 pages at the draft manager's quota), and a mixed step's generation rows
+    at the eager context site.
     """
 
     def __call__(

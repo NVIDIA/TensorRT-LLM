@@ -2803,7 +2803,7 @@ class MoeConfig(StrictBaseModel):
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
         "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
-        "attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; "
+        "attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "
         "ignored otherwise.",
         status="prototype",
     )
@@ -2811,7 +2811,8 @@ class MoeConfig(StrictBaseModel):
     use_low_precision_moe_combine: bool = Field(
         default=False,
         description=
-        "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance."
+        "Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets "
+        "use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput."
     )
 
     @field_validator("load_balancer", mode="before")

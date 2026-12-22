@@ -2780,6 +2780,8 @@ class _TorchLLM(BaseLLM):
             input_processor_kwargs['video_pruning_rate'] = video_pruning_rate
         if self.args.multimodal_config.vision_gpu_normalize:
             input_processor_kwargs['vision_gpu_normalize'] = True
+        if getattr(self.args, "mm_encoder_only", False):
+            input_processor_kwargs['mm_encoder_only'] = True
         self.input_processor = create_input_processor(
             self._hf_model_dir,
             self.tokenizer,
