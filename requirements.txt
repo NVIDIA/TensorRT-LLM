@@ -1,3 +1,4 @@
+# Keep the PyTorch mirror in jenkins/requirements-index.txt in sync when updating this URL.
 --extra-index-url https://download.pytorch.org/whl/cu132
 -c constraints.txt
 # filelock 4.2.1 requires Python 3.11+. Pin Python 3.10 to 3.20.3 to exclude
