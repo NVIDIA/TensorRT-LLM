@@ -6260,9 +6260,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         //   pre-installs a platform-specific wheel) — install deps but skip the wheel.
         timeout(time: 60, unit: 'MINUTES') {
             if (!isFatSqsh) {
-                // Reused build archives can predate the CI index file.
-                def indexArgs = fileExists("${llmSrc}/jenkins/requirements-index.txt") ? "-r jenkins/requirements-index.txt" : ""
-                trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmSrc} && pip3 install -r requirements-dev.txt ${indexArgs}")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmSrc} && pip3 install -r requirements-dev.txt -r jenkins/requirements-index.txt")
                 // SMG's generated package remains an opt-in dependency. OpenEngine's
                 // private bindings and grpcio dependency are part of the base package.
                 trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmSrc} && pip3 install -r requirements-grpc-smg.txt")
