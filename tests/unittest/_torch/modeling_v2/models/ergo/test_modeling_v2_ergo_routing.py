@@ -25,6 +25,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     LoadFormat,
     MoeConfig,
+    MoeLoadBalancerConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     TorchLlmArgs,
@@ -69,6 +70,8 @@ def _qualified(target) -> str:
 @pytest.fixture(autouse=True)
 def _on_sm103(monkeypatch):
     """Route as if this were a GB300, wherever the test actually runs."""
+    monkeypatch.delenv("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", raising=False)
+    monkeypatch.delenv("TRTLLM_KV_SWA_WARMUP", raising=False)
     monkeypatch.setattr(_router_index, "_RESOLVED_MODES", _router_index._RESOLVED_MODES.copy())
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: _SM103)
@@ -383,10 +386,118 @@ def test_standalone_dspark_matches_over_an_fp8_kv_cache(standalone_dspark):
     assert _qualified(modeling_v2_resolve(config, llm_args)) == _TARGET
 
 
+def _paged_worker(tmp_path, mapping, *, context, overrides=None):
+    spec = DSparkDecodingConfig(
+        max_draft_len=8,
+        block_size=8,
+        speculative_model=str(tmp_path),
+        use_rejection_sampling=True,
+        rejection_sample_method="block",
+        use_ancestral_draft_sampling=True,
+    )
+    cfg = _model_config(_ergo_config(), spec_config=spec, **({"gpus_per_node": 4} | mapping))
+    opts = dict(
+        model=_DUMMY_MODEL,
+        cache_transceiver_config=dict(backend="NIXL", transceiver_runtime="PYTHON"),
+        kv_cache_config=dict(
+            tokens_per_block=32, enable_block_reuse=context, enable_partial_reuse=context
+        ),
+        disable_overlap_scheduler=context,
+        prefill_cuda_graph_backend="breakable" if context else "disabled",
+    )
+    return cfg, TorchLlmArgs(**(opts | (overrides or {})))
+
+
+def test_load_policy_selects_only_the_requested_worker(tmp_path, monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import modeling
+
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *_: True))
+    cfg, args = _paged_worker(tmp_path, _TEP4, context=True)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", "fp8")
+    assert modeling_v2_resolve(cfg, args) is modeling.ModelingV2ErgoMxfp4Sm103Paged
+    monkeypatch.setenv("TRTLLM_KV_SWA_WARMUP", "1")
+    assert modeling_v2_resolve(cfg, args) is modeling.ModelingV2ErgoMxfp4Sm103PagedRecovery
+    cfg, args = _paged_worker(tmp_path, _TEP8, context=False, overrides={"modeling_v2": "require"})
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with pytest.raises(ValueError, match="recovery requires a context worker"):
+        modeling_v2_resolve(cfg, args)
+    monkeypatch.setenv("TRTLLM_KV_SWA_WARMUP", "0")
+    assert modeling_v2_resolve(cfg, args) is modeling.ModelingV2ErgoMxfp4Sm103Paged
+    monkeypatch.setenv("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", "auto")
+    assert modeling_v2_resolve(cfg, args) is modeling.ModelingV2ErgoMxfp4Sm103Default
+
+
+@pytest.mark.parametrize(
+    ("dtype", "warmup", "role", "overrides", "why"),
+    [
+        ("auto", "1", "context", {}, "requires global-only"),
+        ("nvfp4", "0", "context", {}, "GLOBAL_KV_CACHE_DTYPE"),
+        (
+            "fp8",
+            "0",
+            "context",
+            {"model_kwargs": {"global_kv_cache_dtype": "bf16"}},
+            "cannot be combined",
+        ),
+        (
+            "auto",
+            "0",
+            "context",
+            {"model_kwargs": {"global_kv_cache_dtype": "fp8"}},
+            "cannot be combined",
+        ),
+        ("fp8", "2", "context", {}, "KV_SWA_WARMUP"),
+        ("fp8", "0", "generation", {}, "TP4 breakable context"),
+        ("fp8", "0", "context", {"cache_transceiver_config": None}, "disaggregated Python NIXL"),
+        ("fp8", "0", "context", {"kv_cache_config": {"dtype": "fp8"}}, "BF16 queries and KV only"),
+        (
+            "fp8",
+            "1",
+            "context",
+            {"kv_cache_config": {"enable_block_reuse": False}},
+            "partial block reuse",
+        ),
+    ],
+)
+def test_explicit_cache_policy_refuses_incompatible_deployment(
+    tmp_path, monkeypatch, dtype, warmup, role, overrides, why
+):
+    monkeypatch.setenv("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", dtype)
+    monkeypatch.setenv("TRTLLM_KV_SWA_WARMUP", warmup)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
+    cfg, args = _paged_worker(tmp_path, _TEP4, context=True, overrides=overrides)
+    with pytest.raises(NoTarget, match=why):
+        modeling_v2_resolve(cfg, args)
+
+
 def test_standalone_dspark_matches_under_attention_dp(standalone_dspark):
     """Under attention DP every rank drafts and verifies its own requests."""
     config = _model_config(_ergo_config(), spec_config=standalone_dspark, **_DEP4)
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TARGET
+
+
+def test_breakable_prefill_routes_only_two_tray_dspark(standalone_dspark, monkeypatch) -> None:
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
+    args = _llm_args("require", prefill_cuda_graph_backend="breakable")
+    config = _model_config(_ergo_config(), spec_config=standalone_dspark, **_TEP8)
+    assert modeling_v2_resolve(config, args).__name__ == "ModelingV2ErgoBreakablePrefill"
+    _assert_declined(
+        config,
+        "BF16 queries and KV only",
+        prefill_cuda_graph_backend="breakable",
+        kv_cache_config=KvCacheConfig(dtype="fp8"),
+    )
+    for layout, spec in (
+        (_DEP8, standalone_dspark),
+        (_TEP8_ONE_NODE, standalone_dspark),
+        (_TEP8, None),
+    ):
+        _assert_declined(
+            _model_config(_ergo_config(), spec_config=spec, **layout),
+            "does not support prefill_cuda_graph_backend='breakable'",
+            prefill_cuda_graph_backend="breakable",
+        )
 
 
 @pytest.mark.parametrize("backend", ["piecewise", "breakable"])
@@ -685,3 +796,94 @@ def test_another_expert_format_does_not_match(quantization_config, missed):
     """Only the MXFP4 release routes here; the MXFP8 and bf16 releases share its shape."""
     config = _model_config(_ergo_config(quantization_config=quantization_config))
     _assert_declined(config, missed)
+
+
+@pytest.mark.parametrize(("rank", "breakable"), [(0, False), (7, False), (0, True)])
+def test_static_replica_ring_routes_before_loading(standalone_dspark, monkeypatch, rank, breakable):
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
+    cfg = _model_config(
+        _ergo_config(),
+        spec_config=standalone_dspark if breakable else None,
+        **dict(_TEP8, rank=rank),
+    )
+    slots = [32 * block + n for r in range(8) for block in (r, (r - 1) % 8) for n in range(32)]
+    cfg.moe_load_balancer = MoeLoadBalancerConfig(
+        num_slots=512, initial_global_assignments={i: slots for i in range(1, 64)}
+    )
+    if breakable:
+        args = _llm_args("require", prefill_cuda_graph_backend="breakable")
+        assert modeling_v2_resolve(cfg, args).__name__ == "ModelingV2ErgoBreakablePrefill"
+    else:
+        assert _qualified(modeling_v2_resolve(cfg, _llm_args("require"))) == _TARGET
+
+
+@pytest.mark.parametrize(
+    "case,missed",
+    [
+        ("no-placement", "explicit"),
+        ("online", "static"),
+        ("wrong-order", "left neighbor"),
+        ("missing-layer", "each routed layer"),
+        ("attention-dp", "attention TP8"),
+    ],
+)
+def test_static_replica_ring_refuses_unsupported_placement(monkeypatch, case, missed):
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
+    cfg = _model_config(_ergo_config(), **(_DEP8 if case == "attention-dp" else _TEP8))
+    slots = [32 * block + n for r in range(8) for block in (r, (r - 1) % 8) for n in range(32)]
+    placements = {i: slots for i in range(1, 64)}
+    if case == "wrong-order":
+        placements[63] = list(reversed(slots))
+    if case == "missing-layer":
+        placements.pop(63)
+    cfg.moe_load_balancer = MoeLoadBalancerConfig(
+        num_slots=512,
+        initial_global_assignments=None if case == "no-placement" else placements,
+        layer_updates_per_iter=int(case == "online"),
+    )
+    _assert_declined(cfg, missed)
+
+
+def test_mixed_global_storage_requires_qualified_tep_layout(standalone_dspark, monkeypatch):
+    monkeypatch.setattr(MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *a, **k: True))
+    spec = standalone_dspark.model_copy(update={"attention_backend": "TRTLLM"})
+    config = _model_config(_ergo_config(), spec_config=spec, **_TEP8)
+    common = dict(prefill_cuda_graph_backend="breakable", attn_backend="TRTLLM")
+    args = dict(**common, model_kwargs={"global_kv_cache_dtype": "fp8"})
+    assert (
+        modeling_v2_resolve(config, _llm_args("require", **args)).__name__
+        == "ModelingV2ErgoMixedGlobalKV"
+    )
+    assert (
+        modeling_v2_resolve(config, _llm_args("require", **common)).__name__
+        == "ModelingV2ErgoBreakablePrefill"
+    )
+    _assert_declined(
+        config,
+        "fixed pool sizes",
+        **args,
+        kv_cache_config=KvCacheConfig(enable_kv_pool_rebalance=True),
+    )
+    # First/last token counts select no storage format when the cache dtype is auto.
+    auto = KvCacheConfig(dtype="auto", mixed_precision_first_n=32, mixed_precision_last_n=64)
+    assert (
+        modeling_v2_resolve(config, _llm_args("require", **args, kv_cache_config=auto)).__name__
+        == "ModelingV2ErgoMixedGlobalKV"
+    )
+    _assert_declined(
+        config, "global_kv_cache_dtype", **common, model_kwargs={"global_kv_cache_dtype": "fp4"}
+    )
+    _assert_declined(
+        config, "global FP8 KV requires", **args, kv_cache_config=KvCacheConfig(dtype="fp8")
+    )
+    _assert_declined(
+        config, "global FP8 KV requires", **args, kv_cache_config=KvCacheConfig(tokens_per_block=64)
+    )
+    single_tray = _model_config(_ergo_config(), spec_config=spec, **_TEP4)
+    assert (
+        modeling_v2_resolve(single_tray, _llm_args("require", **args)).__name__
+        == "ModelingV2ErgoMixedGlobalKV"
+    )
+    _assert_declined(
+        _model_config(_ergo_config(), spec_config=spec, **_DEP4), "global FP8 KV requires", **args
+    )

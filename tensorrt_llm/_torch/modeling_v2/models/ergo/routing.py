@@ -10,14 +10,18 @@ has no built-in model, so a deployment no ModelCore takes does not load.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple
+import os
+from typing import TYPE_CHECKING, Literal, Tuple
 
 import torch
+from pydantic import ValidationError
 
 from tensorrt_llm._utils import get_hf_rope_theta
+from tensorrt_llm.llmapi.utils import StrictBaseModel
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
+from .placement import placement_refusal
 
 # The GPUs the default ModelCore serves: sm_103 (GB300 and B300).
 _SMS = frozenset({(10, 3)})
@@ -79,6 +83,110 @@ def _expert_quant_method(pretrained_config: PretrainedConfig) -> str | None:
     if isinstance(quant, dict):
         return quant.get("quant_method")
     return getattr(quant, "quant_method", None)
+
+
+class _GlobalKVPolicy(StrictBaseModel):
+    """Ergo's target-only storage override inside model_kwargs; the engine KV dtype stays auto."""
+
+    global_kv_cache_dtype: Literal["bf16", "fp8"] = "bf16"
+
+
+def _cache_policy() -> tuple[str, bool]:
+    """Read the per-global-layer storage and window recovery requests at model selection."""
+    # Default to the engine KV format. Select fp8 only for workers that store global KV in E4M3.
+    # Retire this switch when the loader can select storage per attention layer.
+    dtype = os.environ.get("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", "").strip().lower()
+    # Recovery defaults to off. Enable it on context workers that rebuild missing KV windows.
+    # Retire this switch when cache policy selects recovery for each worker.
+    warmup = os.environ.get("TRTLLM_KV_SWA_WARMUP", "0")
+    if dtype not in ("", "auto", "fp8"):
+        raise NoTarget("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE must be unset, auto or fp8")
+    if warmup not in ("", "0", "1"):
+        raise NoTarget("TRTLLM_KV_SWA_WARMUP must be unset, 0 or 1")
+    if warmup == "1" and dtype != "fp8":
+        raise NoTarget("Ergo window recovery requires global-only E4M3 KV")
+    return dtype, warmup == "1"
+
+
+def _validate_paged_worker(
+    config: ModelConfig, args: TorchLlmArgs, nodes: int, recover: bool
+) -> None:
+    from .kernels.paged_verify_launch import HEAD_DIM, HEADS, MAX_UNITS, PAGE, QUERY_ROWS
+
+    mapping, spec, cache = config.mapping, config.spec_config, args.kv_cache_config
+    transport = args.cache_transceiver_config
+    if (
+        transport is None
+        or transport.backend != "NIXL"
+        or transport.transceiver_runtime != "PYTHON"
+        or args.attn_backend != "TRTLLM"
+        or args.kv_cache_compression_config is not None
+        or cache.use_kv_cache_manager_v2 is False
+        or cache.tokens_per_block != PAGE
+        or config.moe_load_balancer is not None
+        or config.sparse_attention_config is not None
+    ):
+        raise NoTarget(
+            "Paged Ergo requires disaggregated Python NIXL, TRTLLM attention and "
+            "native 32-token V2 pages without compression, sparse attention or expert replicas"
+        )
+    if (
+        spec is None
+        or spec.max_draft_len != QUERY_ROWS - 1
+        or spec.block_size != QUERY_ROWS - 1
+        or spec.attention_backend not in ("AUTO", "TRTLLM")
+        or not spec.use_rejection_sampling
+        or spec.rejection_sample_method != "block"
+        or not spec.use_ancestral_draft_sampling
+    ):
+        raise NoTarget(
+            "Paged Ergo requires standalone linear DSpark with eight draft tokens, "
+            "block verification and ancestral sampling"
+        )
+
+    # Shared draft KV requires a fixed draft length even when a schedule only toggles speculation.
+    if spec.draft_len_schedule is not None:
+        raise NoTarget("Paged Ergo requires a fixed draft length without draft_len_schedule")
+    if args.max_beam_width != 1:
+        raise NoTarget("Paged Ergo requires a single beam")
+    cfg = config.pretrained_config
+    if (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim) != (8 * HEADS, 8, HEAD_DIM):
+        raise NoTarget("Paged Ergo requires 64 query heads, 8 KV heads and head dimension 128")
+
+    # The launcher supplies the worker role. TP width alone also describes aggregated deployments.
+    role = os.environ.get("TRTLLM_DISAGG_ROLE")
+    graph = args.prefill_cuda_graph_backend.value
+    prefill = role == "context" and (mapping.world_size, nodes, graph) == (4, 1, "breakable")
+    decode = role == "generation" and (mapping.world_size, nodes, graph) == (8, 2, "disabled")
+    if (
+        mapping.enable_attention_dp
+        or mapping.tp_size != mapping.world_size
+        or mapping.gpus_per_node != 4
+        or not (prefill or decode)
+    ):
+        raise NoTarget(
+            "Paged Ergo requires a TP4 breakable context worker or a two-tray TP8 generation worker"
+        )
+
+    # The loader resolves the model once for defaults before it sets the serving limits.
+    if config.max_batch_size is not None:
+        kv_heads = cfg.num_key_value_heads // mapping.attn_tp_size
+        if not 0 < config.max_batch_size * kv_heads <= MAX_UNITS:
+            raise NoTarget(f"Paged Ergo requires max_batch_size in [1, {MAX_UNITS // kv_heads}]")
+    if config.max_seq_len is not None and not 0 < config.max_seq_len <= cfg.max_position_embeddings:
+        raise NoTarget("Paged Ergo requires max_seq_len within the checkpoint position limit")
+
+    if recover and not (
+        prefill
+        and args.disable_overlap_scheduler
+        and cache.enable_block_reuse
+        and cache.enable_partial_reuse
+        and not cache.enable_swa_scratch_reuse
+    ):
+        raise NoTarget(
+            "Ergo window recovery requires a context worker with partial block reuse, "
+            "no scratch reuse and no scheduler overlap"
+        )
 
 
 def _speculation(spec_config: DecodingBaseConfig | None) -> Tuple[str, bool]:
@@ -232,8 +340,11 @@ def route(
     of modeling code.
     """
     pretrained_config = model_config.pretrained_config
+    checkpoint = pretrained_config.to_dict()
     mapping = model_config.mapping
     spec_config = model_config.spec_config
+    worker_storage, recover = _cache_policy()
+    paged = worker_storage == "fp8"
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     # The checkpoint is recognized by its config shape and its expert format. A
     # fine-tune with the same shape routes here too; the accuracy gate is what
@@ -317,7 +428,7 @@ def route(
     # Attention TP covers every rank, or attention DP replaces it; the LM head is whole
     # under attention DP.
     attn_tp_whole = (
-        not getattr(mapping, "enable_lm_head_tp_in_adp", False)
+        not mapping.enable_lm_head_tp_in_adp
         if mapping.enable_attention_dp
         else mapping.attn_tp_size == mapping.tp_size
     )
@@ -326,9 +437,9 @@ def route(
     tp_reach = tp_reaches_across_nodes(mapping)
     # The ModelCore attends over a bf16 or an fp8-e4m3 KV pool; it asserts so at construction.
     kv_pool = kv_cache_quant_algo in (None, QuantAlgo.FP8)
-    # A prefill CUDA graph is not checked here: the ModelCore does not declare the feature,
-    # so `modeling_v2_resolve` declines it once this returns.
-    windows, windows_kept = _kept_attention_windows(pretrained_config, model_config, llm_args)
+    window_description, windows_kept = _kept_attention_windows(
+        pretrained_config, model_config, llm_args
+    )
     tokens, tokens_needed, tokens_fit = _tp_sum_across_nodes(
         pretrained_config, mapping, model_config.max_num_tokens
     )
@@ -339,7 +450,83 @@ def route(
 
     cold_window = getattr(llm_args.kv_cache_compression_config, "mixed_precision_high_window", None)
     sparse = model_config.sparse_attention_config or llm_args.sparse_attention_config
-    load_balancer = moe.load_balancer or model_config.moe_load_balancer
+    dspark = spec_config is not None and speculation_served
+    bf16_kv = kv_cache_quant_algo is None and model_config.torch_dtype == torch.bfloat16
+    prefill_graph = llm_args.prefill_cuda_graph_backend.value
+
+    # This is a deployment precision choice, never inferred from memory pressure or model size.
+    model_kwargs = llm_args.model_kwargs or {}
+    global_kv = model_kwargs.get("global_kv_cache_dtype", "bf16")
+    try:
+        policy = _GlobalKVPolicy.model_validate({"global_kv_cache_dtype": global_kv})
+    except ValidationError as exc:
+        raise NoTarget("Ergo global_kv_cache_dtype must be bf16 or fp8") from exc
+    mixed_global = policy.global_kv_cache_dtype == "fp8"
+    if (paged and "global_kv_cache_dtype" in model_kwargs) or (
+        mixed_global and worker_storage == "auto"
+    ):
+        raise NoTarget("Ergo aggregate and worker KV storage requests cannot be combined")
+    # Mixed KV views bind a fixed page extent for each layer. Pool growth would invalidate it.
+    if (mixed_global or paged) and llm_args.kv_cache_config.enable_kv_pool_rebalance:
+        raise NoTarget("Ergo global FP8 KV requires fixed pool sizes")
+    breakable = (
+        prefill_graph == "breakable"
+        and dspark
+        and (layout == (8, 2, False, 1, 8) or (mixed_global and layout == (4, 1, False, 1, 4)))
+    )
+    if mixed_global:
+        cache = llm_args.kv_cache_config
+        every = checkpoint.get("global_attention_every_n_layers")
+        window = checkpoint.get("local_attention_window")
+        schedule = checkpoint.get("layer_types")
+        if not (isinstance(every, int) and every > 1 and isinstance(window, int) and window > 0):
+            raise NoTarget("global FP8 KV needs a sliding/global attention schedule")
+        full = [(i + 1) % every == 0 for i in range(pretrained_config.num_hidden_layers)]
+        if schedule != ["full_attention" if f else "sliding_attention" for f in full]:
+            raise NoTarget("global FP8 KV needs a checkpoint schedule matching its global layers")
+        windows = cache.max_attention_window
+        if windows is not None and not (
+            len(windows) in (every, len(full))
+            and llm_args.max_seq_len is not None
+            and all(
+                windows[i % len(windows)] >= llm_args.max_seq_len
+                if f
+                else windows[i % len(windows)] == window
+                for i, f in enumerate(full)
+            )
+        ):
+            raise NoTarget(
+                "global FP8 KV needs full global histories and the checkpoint sliding window"
+            )
+        if cache.pool_ratio is not None and (windows is None or len(cache.pool_ratio) != 3):
+            raise NoTarget(
+                "a unified global FP8 KV pool ratio needs explicit target windows and three lifecycle shares"
+            )
+        if not (
+            bf16_kv
+            and breakable
+            and spec_config.max_draft_len == 8
+            and spec_config.attention_backend == "TRTLLM"
+            and spec_config.draft_len_schedule is None
+            and llm_args.attn_backend == "TRTLLM"
+            and llm_args.max_beam_width == 1
+            and llm_args.cache_transceiver_config is None
+            and llm_args.kv_cache_compression_config is None
+            and cache.use_kv_cache_manager_v2 is True
+            and cache.tokens_per_block == 32
+            and not cache.enable_swa_scratch_reuse
+            and cache.dtype == "auto"
+            and (
+                checkpoint.get("head_dim"),
+                checkpoint.get("num_attention_heads"),
+                checkpoint.get("num_key_value_heads"),
+            )
+            == (128, 64, 8)
+        ):
+            raise NoTarget(
+                "Ergo global FP8 KV requires BF16 target/draft defaults, native 32-token V2 pages, "
+                "and TEP4 or two-tray TEP8 with breakable prefill and eight-token TRTLLM DSpark"
+            )
 
     # Each requirement of the ModelCore, as what this deployment has and what it would need.
     unmet = [
@@ -409,7 +596,7 @@ def route(
             (
                 f"attention_dp={bool(mapping.enable_attention_dp)} attn_tp={mapping.attn_tp_size} "
                 f"tp={mapping.tp_size} "
-                f"lm_head_tp_in_adp={bool(getattr(mapping, 'enable_lm_head_tp_in_adp', False))}",
+                f"lm_head_tp_in_adp={bool(mapping.enable_lm_head_tp_in_adp)}",
                 "attention TP over every rank, or attention DP with a whole LM head",
                 attn_tp_whole,
             ),
@@ -420,7 +607,7 @@ def route(
             ),
             (f"KV cache {kv_cache_quant_algo or 'bf16'}", "bf16 or fp8", kv_pool),
             (
-                windows,
+                window_description,
                 "every layer keeping the keys the ModelCore attends over: "
                 "local_attention_window on a local layer, max_seq_len on a global one",
                 windows_kept,
@@ -470,13 +657,18 @@ def route(
             ),
             (
                 "moe_config.load_balancer",
-                "unset: expert load balancing (EPLB) is not implemented",
-                load_balancer is None,
+                "unset or resolved to static expert replicas",
+                moe.load_balancer is None or model_config.moe_load_balancer is not None,
             ),
             (
                 f"load_format {load_format}",
                 "not DUMMY: the dummy initializer has no values for the uint8 MXFP4 experts",
                 load_format != "DUMMY",
+            ),
+            (
+                f"KV cache {kv_cache_quant_algo or model_config.torch_dtype}",
+                "BF16 queries and KV only for mixed storage and breakable prefill",
+                not (paged or breakable) or bf16_kv,
             ),
             (
                 f"{mapping.world_size} ranks on {nodes} node(s) with "
@@ -490,7 +682,30 @@ def route(
         )
         if not met
     ]
+    refusal = placement_refusal(model_config, layout)
+    if refusal is not None:
+        unmet.append(refusal)
     if not unmet:
+        if paged:
+            _validate_paged_worker(model_config, llm_args, nodes, recover)
+            if recover:
+                from .ergo_mxfp4__sm_103__default.modeling import (
+                    ModelingV2ErgoMxfp4Sm103PagedRecovery,
+                )
+
+                return ModelingV2ErgoMxfp4Sm103PagedRecovery
+            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103Paged
+
+            return ModelingV2ErgoMxfp4Sm103Paged
+        if mixed_global:
+            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMixedGlobalKV
+
+            return ModelingV2ErgoMixedGlobalKV
+        if breakable:
+            from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoBreakablePrefill
+
+            return ModelingV2ErgoBreakablePrefill
+
         from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoMxfp4Sm103Default
 
         return ModelingV2ErgoMxfp4Sm103Default

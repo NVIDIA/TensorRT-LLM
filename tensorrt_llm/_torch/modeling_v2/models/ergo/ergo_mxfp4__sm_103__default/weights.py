@@ -128,9 +128,17 @@ def _kernel_scales(t: torch.Tensor, core) -> torch.Tensor:
     return kernel_scales(t)
 
 
-def _expert_window(d) -> slice:
-    """This rank's expert window, along dim 0 of an expert stack."""
-    return slice(d.expert_offset, d.expert_offset + d.local_experts)
+@dataclass(frozen=True)
+class _ExpertWindows:
+    owner: slice
+    replica: slice
+
+
+def _expert_window(d) -> slice | _ExpertWindows:
+    owner = slice(d.expert_offset, d.expert_offset + d.local_experts)
+    if d.replica_offset is None:
+        return owner
+    return _ExpertWindows(owner, slice(d.replica_offset, d.replica_offset + d.local_experts))
 
 
 class ErgoMxfp4DefaultWeights:
@@ -198,7 +206,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc1_w",
-            lambda d: (d.local_experts, d.inter, d.hidden // 2),
+            lambda d: (d.local_slots, d.inter, d.hidden // 2),
             "{p}.feed_forward.up_proj",
             U8,
             layers=MOE_LAYERS,
@@ -207,7 +215,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc1_s",
-            lambda d: (d.local_experts, d.inter, d.hidden // 32),
+            lambda d: (d.local_slots, d.inter, d.hidden // 32),
             "{p}.feed_forward.up_proj_scale",
             U8,
             layers=MOE_LAYERS,
@@ -216,7 +224,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc2_w",
-            lambda d: (d.local_experts, d.hidden, d.inter // 2),
+            lambda d: (d.local_slots, d.hidden, d.inter // 2),
             "{p}.feed_forward.down_proj",
             U8,
             layers=MOE_LAYERS,
@@ -225,7 +233,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "fc2_s",
-            lambda d: (d.local_experts, d.hidden, d.inter // 32),
+            lambda d: (d.local_slots, d.hidden, d.inter // 32),
             "{p}.feed_forward.down_proj_scale",
             U8,
             layers=MOE_LAYERS,
@@ -234,7 +242,7 @@ class ErgoMxfp4DefaultWeights:
         ),
         W(
             "expert_norm",
-            lambda d: (d.local_experts, d.hidden),
+            lambda d: (d.local_slots, d.hidden),
             "{p}.feed_forward.expert_output_norm.scale",
             FP32,
             layers=MOE_LAYERS,
@@ -297,6 +305,7 @@ class ErgoMxfp4DefaultWeights:
         heads_q = cfg.num_attention_heads // attn_tp
         heads_kv = cfg.num_key_value_heads // attn_tp
         local_experts = cfg.num_experts // m.moe_ep_size
+        replicated = core.model_config.moe_load_balancer is not None
         return SimpleNamespace(
             num_layers=cfg.num_hidden_layers,
             num_dense=cfg.num_dense_blocks,
@@ -313,6 +322,10 @@ class ErgoMxfp4DefaultWeights:
             num_experts=cfg.num_experts,
             top_k=cfg.num_experts_per_tok,
             local_experts=local_experts,
+            local_slots=2 * local_experts if replicated else local_experts,
+            replica_offset=((m.moe_ep_rank - 1) % m.moe_ep_size) * local_experts
+            if replicated
+            else None,
             expert_offset=m.moe_ep_rank * local_experts,
             inter=cfg.moe_intermediate_size,
             shared_local=cfg.shared_intermediate_size // attn_tp,
@@ -368,7 +381,7 @@ class ErgoMxfp4DefaultWeights:
         manifest = self.manifest(core)
         consumed: set[str] = set()
 
-        def fill(param: nn.Parameter, ckpt_key: str, window, transform) -> None:
+        def fill(param: torch.Tensor, ckpt_key: str, window, transform) -> None:
             if ckpt_key not in weights:
                 raise ValueError(f"checkpoint key missing: {ckpt_key}")
             dst = param.data
@@ -396,7 +409,13 @@ class ErgoMxfp4DefaultWeights:
         )
         for param_key, (ckpt_key, entry) in manifest.items():
             window = entry.window(d) if entry.window is not None else None
-            fill(core.w[param_key], ckpt_key, window, entry.transform)
+            dst = core.w[param_key]
+            if isinstance(window, _ExpertWindows):
+                # Pack each window directly into its final slots without a double-width staging copy.
+                fill(dst[: d.local_experts], ckpt_key, window.owner, entry.transform)
+                fill(dst[d.local_experts :], ckpt_key, window.replica, entry.transform)
+            else:
+                fill(dst, ckpt_key, window, entry.transform)
         # The transforms leave temporaries in the allocator's cache.
         torch.cuda.empty_cache()
 
