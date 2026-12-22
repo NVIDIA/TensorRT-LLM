@@ -1794,11 +1794,10 @@ class ModelingV2Core(DecoderModel):
         # a context step's Encoder recovery: per request its Global end and the floor of its SWA reads
         hist_end = floor = None
         if not paged and self._recovery is not None:
-            hist_end, floor = (
-                maybe_pin_memory(torch.tensor(v, dtype=torch.int64)).to(
-                    step.positions.device, non_blocking=True
-                )
-                for v in self._recovery
+            ends, floors = self._recovery
+            hist_end = ends if any(ends) else None
+            floor = maybe_pin_memory(torch.tensor(floors, dtype=torch.int64)).to(
+                step.positions.device, non_blocking=True
             )
         swa = engine_swa_tables(attn_metadata, self.cfg.num_hidden_layers)
         return StepCtx(
