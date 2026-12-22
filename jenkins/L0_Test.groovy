@@ -254,9 +254,7 @@ REQUIRED_NO_DRIVER_TYPES = ["dgx-h100", "dgx-h200", "gh200", "gb10x"]
 // Capped at 1 (2 attempts) because each SLURM attempt that times out at the
 // partition walltime burns ~4 hours, and the dominant retryable failure
 // (AgentOfflineException after test ran for hours) is a test-timeout
-// proxy — not a transient blip worth multi-retry. Cross-layer total is also
-// capped at 2: SLURM dispatcher pods pass singleAttempt:true to the outer
-// K8s pod retry, so 1 pod × 2 SLURM attempts = 2 total.
+// proxy. All dispatcher pods share one SLURM attempt counter.
 SLURM_INFRA_RETRY_MAX = 1
 
 // Only source-specific signatures are safe to match against arbitrary test
@@ -287,9 +285,7 @@ PYTEST_TIMEOUT_EVIDENCE_LIMIT = 128
 // independently as production telemetry comes in. Patterns tagged scope=K8S
 // or BOTH in the shared-lib PATTERN_CATALOG.
 //
-// Capped at 1 (2 attempts) so a non-SLURM K8s stage runs at most 2 pods.
-// For SLURM dispatcher pods this budget is bypassed (singleAttempt:true)
-// to avoid nesting with the inner SLURM retry.
+// A dispatcher replacement shares the launch budget and preserves the SLURM attempt.
 K8S_INFRA_RETRY_MAX = 1
 
 // Infra-scoped fail-fast master switch. When true, a branch whose post-retry
@@ -330,11 +326,10 @@ SLURM_TIMEOUT_RETRY_FRACTION = 0.9
 // monitor/agent exception surfaces while the job is in one of these, the failure
 // is a transient infra blip (lost SSH/agent) -- not a test result -- so the stage
 // should retry rather than defer an opaque exception to the classifier (which
-// could mistake it for a test failure and not retry). Mirrors the active-state
-// set the sbatch resubmit guard reuses an existing job on.
+// could mistake it for a test failure and not retry). Keep in sync with slurm_track.sh.
 SLURM_NON_TERMINAL_STATES = [
     "RUNNING", "PENDING", "CONFIGURING", "COMPLETING",
-    "REQUEUED", "RESIZING", "SUSPENDED", "SIGNALING", "STOPPED",
+    "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "RESIZING", "SUSPENDED", "SIGNALING", "STOPPED",
 ]
 
 // How often the checkpoint watcher (jenkins/scripts/progress_upload_watcher.sh)
@@ -633,9 +628,12 @@ def collectSlurmTimeoutEvidence(def pipeline, Map remote, String remoteLogPath, 
 // results.xml left by a progress snapshot may be partial. Empty CBTS shards emit
 // results-cbts-empty.xml instead of results.xml.
 def requireFinalSlurmResults(String stageName, String finalXmlMarker) {
-    def hasResults = (fileExists("${stageName}/results.xml") && readFile("${stageName}/results.xml").trim()) ||
-        (fileExists("${stageName}/results-cbts-empty.xml") && readFile("${stageName}/results-cbts-empty.xml").trim())
-    if (!fileExists(finalXmlMarker) || !hasResults) {
+    boolean copied = slurmRecovery.dispatcherStep {
+        def hasResults = (fileExists("${stageName}/results.xml") && readFile("${stageName}/results.xml").trim()) ||
+            (fileExists("${stageName}/results-cbts-empty.xml") && readFile("${stageName}/results-cbts-empty.xml").trim())
+        fileExists(finalXmlMarker) && hasResults
+    }
+    if (!copied) {
         throw new InfraFailure("The final test results of ${stageName} were not copied back; refusing to report success.",
             null, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-final-results-missing>")
     }
@@ -665,16 +663,8 @@ def uploadPhaseTimeline(String llmSrc, String timelineFile, String stageName, St
 // `postTag` uniquifies the uploaded tar filename, the Artifactory guard key and
 // the locally-staged result XMLs when the same stageName is uploaded more than
 // once in a build (e.g. SLURM infra-failure retries). First attempt passes "".
-def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String nodeName, String stageName, String postTag="", boolean suppressTestReporting=false) {
-    boolean localResultDirectoryMissing = false
-    pipeline.stage('Submit Test Result') {
-        sh "ls -al ${stageName}/ || true"
-        if (!fileExists(stageName)) {
-            echo "No local test-result directory for ${stageName}; skipping upload."
-            localResultDirectoryMissing = true
-            return
-        }
-
+def collectSlurmResults(def pipeline, SlurmCluster cluster, String clusterName, String nodeName, String stageName, String postTag, boolean suppressTestReporting) {
+    slurmRecovery.dispatcherStep {
         if (suppressTestReporting) {
             // This attempt is superseded by a planned retry. Rename its XMLs so
             // Collect Test Result does not ingest them after extracting the tar.
@@ -687,8 +677,8 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
             """
         }
 
-        // Collect coverage before packaging results.
-        if (isCbtsStage(stageName)) {
+        // Do not create a result directory just for optional coverage.
+        if (isCbtsStage(stageName) && fileExists(stageName)) {
             boolean interruptionWasActualInsideTimeout = false
             try {
                 timeout(time: 5, unit: 'MINUTES') {
@@ -697,7 +687,7 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             def remoteWs = "/home/svc_tensorrt/bloom/scripts/${nodeName}"
                             def cbtsLocalDir = "${stageName}/cbts${postTag}"
                             def cbtsArchive = "cbts_coverage_${stageName}.tar.gz"
-                            sh "mkdir -p ${cbtsLocalDir}"
+                            slurmRecovery.dispatcherStep { sh "mkdir -p ${cbtsLocalDir}" }
                             def archiveScript = "cd '${remoteWs}' && { sleep 2; " +
                                 "if tar czf '${cbtsArchive}' .cbtscov.${stageName}*.sqlite; then " +
                                 "tar tzf '${cbtsArchive}' >/dev/null; else rm -f '${cbtsArchive}'; exit 1; fi; }"
@@ -717,7 +707,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                                 if (gotArchive) {
                                     // Aggregation flattens directories; tag retry filenames too.
                                     def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|'" : ""
-                                    sh "tar xzf ${cbtsLocalDir}/${cbtsArchive} ${coverageTransformOpt} -C ${cbtsLocalDir}/ && rm -f ${cbtsLocalDir}/${cbtsArchive}"
+                                    slurmRecovery.dispatcherStep {
+                                        sh "tar xzf ${cbtsLocalDir}/${cbtsArchive} ${coverageTransformOpt} -C ${cbtsLocalDir}/ && rm -f ${cbtsLocalDir}/${cbtsArchive}"
+                                    }
                                 } else {
                                     echo "CBTS: coverage archive transfer failed for ${stageName}."
                                 }
@@ -739,21 +731,24 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
             } catch (InterruptedException e) {
                 throw e
             } catch (Exception e) {
+                if (e instanceof InfraFailure || ContextDeath.isContextDeath(e) || !CloudManager.isNodeOnline(env.NODE_NAME)) throw e
                 echo "CBTS: coverage pull for ${stageName} skipped (${e.message}); continuing."
             }
         }
-
-        // Archive current results, tagging XML members without renaming local files.
-        ensureStageResultNotUploaded("${stageName}${postTag}")
-        def transformOpt = postTag ? "--transform 's|^\\(${stageName}/results[^/]*\\)\\.xml\$|\\1${postTag}.xml|'" : ""
-        sh "tar -czvf results-${stageName}${postTag}.tar.gz ${transformOpt} ${stageName}/"
-        uploadTestResult("results-${stageName}${postTag}.tar.gz", "test-results")
-        deleteProgressArtifact(pipeline, stageName, postTag)
     }
+}
 
-    if (localResultDirectoryMissing) {
+def uploadResults(def pipeline, String stageName, String postTag, boolean suppressTestReporting) {
+    if (!fileExists(stageName)) {
+        echo "No local test-result directory for ${stageName}; skipping upload."
         return
     }
+    // Archive current results, tagging XML members without renaming local files.
+    ensureStageResultNotUploaded("${stageName}${postTag}")
+    def transformOpt = postTag ? "--transform 's|^\\(${stageName}/results[^/]*\\)\\.xml\$|\\1${postTag}.xml|'" : ""
+    sh "tar -czvf results-${stageName}${postTag}.tar.gz ${transformOpt} ${stageName}/"
+    uploadTestResult("results-${stageName}${postTag}.tar.gz", "test-results")
+    deleteProgressArtifact(pipeline, stageName, postTag)
 
     // For a reportable attempt, rename local results*.xml with postTag so
     // junit() reports each attempt separately. Superseded attempts were already
@@ -890,12 +885,12 @@ def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
     def stageDir = "${pipeline.pwd(tmp: true)}/slurm-upload-${UUID.randomUUID().toString()}"
     def scripts = slurmUploadScripts(stageDir, workspace, files)
     try {
-        pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
-        LocalTimeout.convert("upload the SLURM workspace files") { Utils.exec(
-            pipeline,
-            script: "cat '${stageDir}.tar' | " + Utils.sshUserCmd(remote, "\"${scripts.unpack}\""),
-            numRetries: 3
-        ) }
+        slurmRecovery.dispatcherStep {
+            pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
+        }
+        LocalTimeout.convert("upload the SLURM workspace files") {
+            dispatcherSsh(pipeline, remote, scripts.unpack, "${stageDir}.tar", numRetries: 3)
+        }
     } finally {
         pipeline.sh(label: "Remove staged files", script: "rm -rf '${stageDir}' '${stageDir}.tar'")
     }
@@ -1031,7 +1026,7 @@ def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
     }
 }
 
-def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID){
+def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID, String knownId=null){
     CloudManager.withSlurmFrontendFailover(pipeline, clusterName, cluster) { remote ->
         def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
         def s3SpoolRoot = "/home/svc_tensorrt/bloom/scripts/.s3-spool-${jobUID}"
@@ -1039,7 +1034,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         Utils.exec(pipeline, script: "echo \"=== [Clean Up Slurm Resource] START: \$(date '+%Y-%m-%d %H:%M:%S') jobUID=${jobUID} ===\"")
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job completion; sleep 30")
 
-        def slurmJobID = LocalTimeout.convert("read the SLURM job id") { Utils.exec(
+        def slurmJobID = knownId ?: LocalTimeout.convert("read the SLURM job id") { Utils.exec(
             pipeline,
             // Try to grab the job id from ${jobWorkspace}/slurm_job_id.txt.
             // The slurm_run.sh will add the slurm job id in that file.
@@ -1103,7 +1098,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             // in sync. Drop the S3 spool and anything holding credentials right away: the launch
             // script embeds HF/GitHub tokens and OpenSearch credentials, and the
             // netrc files hold the Artifactory credentials.
-            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
+            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc",
         ].join(" ; ")
         LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
             pipeline,
@@ -1113,6 +1108,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             )
         ) }
 
+        confirmSlurmCleanup(pipeline, remote, slurmJobID)
         Utils.exec(pipeline, script: "echo \"=== [Clean Up Slurm Resource] END: \$(date '+%Y-%m-%d %H:%M:%S') gpu_job_id=${slurmJobID} jobUID=${jobUID} cleaned up ===\"")
     }
 }
@@ -1225,7 +1221,8 @@ void registerSlurmResource(String stageName, Map fields) {
         resourceLedger.register(id: "${stageName}/slurm/${fields.jobUID ?: fields.nodeName}",
             type: fields.usedSbatch ? 'slurmJob' : 'slurmNode',
             fields: [clusterName: fields.clusterName, nodeName: fields.nodeName,
-                     jobUID: fields.jobUID, slurmJobId: fields.slurmJobId, usedSbatch: fields.usedSbatch],
+                     jobUID: fields.jobUID, slurmJobId: fields.slurmJobId, usedSbatch: fields.usedSbatch,
+                     submittedAt: fields.submittedAt],
             ownerBuildTag: env.BUILD_TAG)
     }
 }
@@ -1278,7 +1275,12 @@ def reconcileSlurmResource(pipeline, def entry, def podSpecOverride = null) {
         def stageName = entry.id.toString().replaceFirst(/\/slurm\/[^\/]+$/, "")
         launchKubernetesStagePod(pipeline, podSpec, containerName, stageName, [reportFailure: false], {
             if (entry.usedSbatch) {
-                cleanUpSlurmResources(pipeline, cluster, entry.clusterName, entry.jobUID)
+                if (entry.submittedAt && !entry.slurmJobId) {
+                    CloudManager.withSlurmFrontendFailover(pipeline, entry.clusterName, cluster) { remote ->
+                        entry.slurmJobId = recoverSlurmJobId(pipeline, remote, entry, true)
+                    }
+                }
+                cleanUpSlurmResources(pipeline, cluster, entry.clusterName, entry.jobUID, entry.slurmJobId)
             } else {
                 cleanUpNodeResources(pipeline, cluster, entry.clusterName, entry.nodeName, entry.slurmJobId)
             }
@@ -1291,16 +1293,16 @@ def reconcileSlurmResource(pipeline, def entry, def podSpecOverride = null) {
     }
 }
 
-// Reconcile this stage's orphaned SLURM jobs/nodes off-pod, every attempt's (in-catch,
-// on a detected dispatcher-pod death). podSpecOverride is the failing attempt's pod
-// spec so reconciliation never depends on the sibling entry surviving.
-def finalizeOrphanedSlurmResource(pipeline, String stageName, def podSpecOverride = null) {
+// Keep all previous host exclusions and exclude the failed host from cleanup and the final sweep.
+def finalizeOrphanedSlurmResource(pipeline, String stageName, def podSpec, def failedHost) {
     if (!stageName) {
         return
     }
+    def cleanupSpec = trtllm_utils.withKubernetesHostNodeExclusion(podSpec, failedHost)
+    if (cleanupSpec) registerSlurmResource(stageName, [podSpec: cleanupSpec])
     resourceLedger.reconcile(pipeline,
         { (it.id as String).startsWith("${stageName}/slurm/") },
-        { p, entry -> reconcileSlurmResource(p, entry, podSpecOverride) })
+        { p, entry -> reconcileSlurmResource(p, entry, cleanupSpec) })
 }
 
 // Post-build backstop: reconcile any SLURM job/node still registered at the end of
@@ -1354,6 +1356,43 @@ def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, S
 
 boolean isNonTerminalSlurmState(String state) {
     return state != null && SLURM_NON_TERMINAL_STATES.contains(state.toUpperCase(java.util.Locale.ROOT))
+}
+
+// A best-effort scancel is not proof that the allocation was reclaimed.
+void confirmSlurmCleanup(pipeline, remote, String id) {
+    if (!isValidSlurmJobId(id)) return
+    boolean stopped = slurmRecovery.stopped(id) { command ->
+        Utils.exec(pipeline, returnStdout: true, retryOnFail: false,
+            script: Utils.sshUserCmd(remote, "\"${command}\"")).trim()
+    }
+    if (!stopped) error "SLURM job ${id} not confirmed stopped. Keeping it registered for cleanup."
+}
+
+String recoverSlurmJobId(pipeline, remote, Map job, boolean cleanup = false) {
+    return slurmRecovery.recoverId(job, cleanup) { cmd ->
+        dispatcherSsh(pipeline, remote, cmd, returnStdout: true, retryOnFail: false)
+    }
+}
+
+// Keep the login node's output separate from the SSH client's diagnostics.
+def dispatcherSsh(Map options = [:], pipeline, Map remote, String command, String input = null) {
+    def redirect = options.returnStdout ? '2>/dev/null' : '2>&1'
+    def ssh = Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("exec ${redirect}; ${command}"), "-o LogLevel=ERROR")
+    if (input) ssh += " < '${input}'"
+    return dispatcherClient(options, pipeline, ssh)
+}
+
+def dispatcherClient(Map options = [:], pipeline, String command) {
+    def errors = Utils.createTempLocation(pipeline, "dispatcher-client-${UUID.randomUUID()}.err")
+    def script = """#!/bin/bash
+        ${command} 2>'${errors}'
+        rc=\$?
+        sed 's/^/[DISPATCHER] /' '${errors}' >&2
+        exit \$rc
+    """
+    return slurmRecovery.dispatcherStep({ Utils.exec(options + [script: script], pipeline) }) {
+        pipeline.fileExists(errors) ? pipeline.readFile(errors) : ''
+    }
 }
 
 def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null)
@@ -2432,7 +2471,8 @@ def boltedTarArtifactPath(pipeline, String config, String tarName)
 
 def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map placementContext=null, Map retryContext=null)
 {
-    SlurmPartition partition = SlurmConfig.resolvePlatform(platform)
+    Map job = retryContext?.job ?: [phase: 'PREPARING']
+    SlurmPartition partition = slurmRecovery.partition(job, platform, SlurmConfig)
     SlurmCluster cluster = SlurmConfig.clusterConfig[partition.clusterName]
 
     // Record which cluster this attempt ran on so a failed node is remembered
@@ -2443,7 +2483,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
     // Create a unique suffix for the job name
     String customSuffix = "${getShortenedJenkinsInstanceName()}-${env.BUILD_TAG}-${UUID.randomUUID().toString().replaceAll("-", "").substring(0, 6)}".toLowerCase()
-    def jobUID = "${cluster.host}-multi_node_test-${customSuffix}"
+    String jobUID = job.jobUID ?: "${cluster.host}-multi_node_test-${customSuffix}".toString()
+    job.jobUID = jobUID
     def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
     def disaggMultiNodeMode = stageName.contains("Disagg-PerfSanity")
     def aggMultiNodeMode = !disaggMultiNodeMode && nodeCount > 1 && stageName.contains("PerfSanity")
@@ -2460,11 +2501,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
         splits = 1
     }
 
-    clearTimeoutEvidence(stageName)
-    sh "rm -f '${WORKSPACE}/${stageName}/phase_timeline.jsonl'"
-
-    Utils.exec(pipeline, script: "env | sort && pwd && ls -alh")
-
     // Captured so the finally can suppress this attempt's junit when the failure is
     // a retryable infra failure (a retry follows) -- otherwise a stage that fails
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
@@ -2479,6 +2515,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     def fatEarlySubmit = [result: null]
 
     try {
+        clearTimeoutEvidence(stageName)
+        sh "rm -f '${WORKSPACE}/${stageName}/phase_timeline.jsonl'"
+        Utils.exec(pipeline, script: "env | sort && pwd && ls -alh")
         // Run ssh command to start node in desired cluster via SLURM
         withCredentials([
             string(credentialsId: 'TRTLLM_HF_TOKEN', variable: 'HF_TOKEN'),
@@ -2487,7 +2526,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
         ]) {
             CloudManager.withSlurmFrontendFailover(pipeline, partition.clusterName, cluster) { remote ->
             def tarName = BUILD_CONFIGS[config][TARNAME]
-            def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
+            def llmTarArtifactPath
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def resourcePathNode = "/tmp"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
@@ -2530,7 +2569,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def scriptSubmitPathLocal = Utils.createTempLocation(pipeline, "./slurm_submit.sh")
             def scriptSubmitPathNode = "${jobWorkspace}/${jobUID}-slurm_submit.sh"
             def sbatchFailureMarker = "[TRTLLM_SBATCH_FINAL_FAILURE]"
-            def slurmStateQueryFailureMarker = "[TRTLLM_SLURM_STATE_QUERY_FAILURE]"
             def scriptTrackPathLocal = Utils.createTempLocation(pipeline, "./slurm_track.sh")
             def scriptTrackPathNode = "${jobWorkspace}/${jobUID}-slurm_track.sh"
             def s3SecretKeyPathLocal = Utils.createTempLocation(pipeline, "./s3_secret_key")
@@ -2564,11 +2602,26 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // helper. The URL that --exists resolves is for the older slurm_install.sh inside a
                 // package built before the helper existed, which downloads that URL instead.
                 def llmTarfileLocation = ""
-                LocalTimeout.run(pipeline, 30, "package download") {
-                    llmTarfileLocation = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists")
-                    fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
+                slurmRecovery.dispatcherStep({
+                    llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
+                    LocalTimeout.run(pipeline, 30, "package download") {
+                        llmTarfileLocation = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists")
+                        fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
+                    }
+                    sh "cd ${llmPath} && tar -zxf ${BUILD_CONFIGS[config][TARNAME]}"
+                }) { failure ->
+                    FailureEvidenceCollector.collectOriginatingStepEvidence(
+                        pipeline, failure, [[id: 'dispatcher-curl', anyOf: ['curl: ']]]).matchedMessage
                 }
-                sh "cd ${llmPath} && tar -zxf ${BUILD_CONFIGS[config][TARNAME]}"
+                // A replacement needs its own watcher and reporting scripts,
+                // but must not regenerate inputs or touch the live workspace.
+                if (job.phase != 'PREPARING') {
+                    if (splits.toString() == "1") {
+                        unsplitTestListLocal = "${llmPath}/recovered-test-list.txt"
+                        dispatcherClient(pipeline, scpFromRemoteCmd(remote, testListPathNode, unsplitTestListLocal))
+                    }
+                    return
+                }
                 def llmTarfile = llmTarfileLocation.tokenize(" ")[0]
                 // One name for the builder, Prepare Container and the srun prologue.
                 def fatSqshPath = null
@@ -3114,28 +3167,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     set -xEeuo pipefail
                     trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
 
-                    # Resume monitoring an existing job, including terminal results.
-                    if [ -f "${jobWorkspace}/slurm_job_id.txt" ]; then
-                        previous_job_id=\$(cat "${jobWorkspace}/slurm_job_id.txt")
-                        echo "Found previous Slurm job ID: \${previous_job_id}"
-                        previous_state=\$(sacct -j "\${previous_job_id}" --format=State -Pn --allocations 2>/dev/null | head -1 | cut -d'|' -f1 | awk '{print \$1}' || true)
-                        if [ -z "\${previous_state}" ]; then
-                            previous_state=\$(scontrol show job "\${previous_job_id}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 || true)
-                        fi
-                        case "\${previous_state}" in
-                            ""|UNKNOWN)
-                                echo "${sbatchFailureMarker} ${slurmStateQueryFailureMarker} Cannot determine state for existing Slurm job \${previous_job_id}; refusing resubmission."
-                                exit 1
-                                ;;
-                            *)
-                                echo "Reusing existing Slurm job \${previous_job_id} in state \${previous_state}"
-                                exit 0
-                                ;;
-                        esac
+                    # The shared filesystem serializes admission even across login nodes.
+                    if ! mkdir "${jobWorkspace}/.submit-once"; then
+                        # Another frontend won the race. Let the caller read its receipt.
+                        [ -d "${jobWorkspace}/.submit-once" ] && exit 0
+                        exit 75
                     fi
 
                     # Clean up workspace: remove all files/dirs not in the keep list
-                    find "${jobWorkspace}" -maxdepth 1 -mindepth 1 ${findKeepWhenRetryArgs} -exec rm -rf {} +
+                    find "${jobWorkspace}" -maxdepth 1 -mindepth 1 ! -name .submit-once ${findKeepWhenRetryArgs} -exec rm -rf {} +
 
                     echo "=== [Run Pytest] Submitting GPU SLURM job: \$(date '+%Y-%m-%d %H:%M:%S') on \$(hostname) ==="
                     # Prepare Container stage has already completed; fat sqsh is ready on disk
@@ -3206,6 +3246,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "\$jobId" > "${jobWorkspace}/slurm_job_id.txt"
                 """.replaceAll("(?m)^\\s*", "").trim()
 
+                pipeline.writeFile(file: scriptTrackPathLocal, text: libraryResource('trtllm/ci/slurm_track.sh'))
+                jobFiles += [[local: scriptTrackPathLocal, remote: scriptTrackPathNode, mode: "755", label: "SLURM tracker"]]
                 pipeline.writeFile(file: scriptSubmitPathLocal, text: scriptSubmit)
                 jobFiles += [[local: scriptSubmitPathLocal, remote: scriptSubmitPathNode, mode: "755", label: "Script to submit the final Slurm job"]]
 
@@ -3273,90 +3315,50 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 }
             }
 
-            // Submit the CPU fat-sqsh builder job (if configured) and poll until it
-            // completes. Non-fatal: any failure here lets the GPU job fall back to base
-            // sqsh + full pip install. Runs on every attempt: prepare_container.sh exits
-            // immediately if the fat sqsh already exists, and a retry whose attempt 1
-            // died before the build still needs one.
+            // A remote builder failure permits a full install. A dispatcher failure requires a new pod.
             stage("[${stageName}] Prepare Container") {
+                if (job.phase != 'PREPARING') return
                 try {
-                    Utils.exec(
-                        pipeline,
-                        timeout: false,
-                        script: Utils.sshUserCmd(remote, scriptPreparePathNode),
-                        numRetries: 3
-                    )
+                    dispatcherSsh(pipeline, remote, scriptPreparePathNode, timeout: false, numRetries: 3)
                 } catch (InterruptedException e) {
                     throw e
                 } catch (Exception e) {
+                    if (e instanceof InfraFailure || isDispatcherPodFailure(e)) throw e
                     echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU job will fall back to base sqsh + full install."
                 }
             }
 
             runPytestStage(stageName) {
-                // Submit the Slurm job. Submit/metadata/track all run on the one
-                // frontend the enclosing withSlurmFrontendFailover pinned, so they
-                // share the job workspace (slurm_job_id.txt, scripts) on that login
-                // node; a frontend disconnect fails the whole closure over to a fresh
-                // frontend as a unit (the submit script reuses an active job).
+                String slurmJobId
                 try {
-                    Utils.exec(
-                        pipeline,
-                        timeout: false,
-                        script: Utils.sshUserCmd(remote, scriptSubmitPathNode),
-                        numRetries: 3
-                    )
+                    slurmJobId = slurmRecovery.submitOrRecover(job, {
+                        registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID,
+                            submittedAt: job.submittedAt, usedSbatch: true])
+                        dispatcherSsh(pipeline, remote, scriptSubmitPathNode, timeout: false, retryOnFail: false)
+                    }, { recoverSlurmJobId(pipeline, remote, job) })
                 } catch (InterruptedException e) {
                     throw e
                 } catch (Exception submitEx) {
-                    // The step log contains set -x command text, including catalog
-                    // signatures used by the submit script itself. Prefer the bounded
-                    // final-failure line so only the actual final sbatch output is
-                    // classified; let the outer retry boundary scan the whole step log
-                    // only if no marker exists.
+                    // Only the final sbatch output describes the submission failure.
                     def diagnosticEvidence = FailureEvidenceCollector.collectOriginatingStepEvidence(
                         pipeline,
                         submitEx,
                         [
-                            [id: "slurm-state-query-failure", anyOf: [slurmStateQueryFailureMarker]],
                             [id: "slurm-sbatch-final-failure", anyOf: [sbatchFailureMarker]],
                         ]
                     )
                     if (diagnosticEvidence.collectionStatus == "MATCHED") {
-                        if (diagnosticEvidence.matchedQueryId == "slurm-state-query-failure") {
-                            throw new InfraFailure(
-                                diagnosticEvidence.matchedMessage, submitEx,
-                                InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-state-query-failure>")
+                        if (slurmRecovery.rejected(diagnosticEvidence.matchedMessage)) {
+                            job.phase = 'REJECTED'
                         }
                         throw FailureClassifier.classify(submitEx, InfraFailure.SLURM, diagnosticEvidence)
                     }
                     throw submitEx
                 }
 
-                def slurmMetadata = captureSlurmWorkspaceMetadata(pipeline, remote, jobWorkspace, placementContext, stageName)
-                def slurmJobId = slurmMetadata.slurmJobId
-                if (!slurmJobId) {
-                    // `|| true` so a missing file (submission never wrote it) yields
-                    // an empty string and reaches the typed throw below, instead of a
-                    // generic "script returned exit code 1" the classifier can't act on.
-                    slurmJobId = LocalTimeout.convert("read the SLURM job id") { Utils.exec(
-                        pipeline,
-                        script: Utils.sshUserCmd(remote, "\"cat ${jobWorkspace}/slurm_job_id.txt 2>/dev/null || true\""),
-                        returnStdout: true,
-                        numRetries: 3
-                    ) }.trim()
-                    recordSlurmPlacementContext(placementContext, slurmJobId, null, stageName)
-                }
-                if (!isValidSlurmJobId(slurmJobId)) {
-                    // The job never entered the SLURM queue (sbatch failed or the ID
-                    // was never captured), so nothing ran on any node: retryable
-                    // infra by construction, and node-avoidance has nothing to avoid.
-                    throw new InfraFailure(
-                        "SLURM job submission for ${stageName} produced no usable job ID " +
-                        "(slurm_job_id.txt missing, empty, or non-numeric in ${jobWorkspace}); " +
-                        "the job never entered the queue.",
-                        null, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-submit-no-jobid>")
-                }
+                job.slurmJobId = slurmJobId
+                job.phase = 'MONITORING'
+                recordSlurmPlacementContext(placementContext, slurmJobId, null, stageName)
                 Utils.exec(pipeline, script: "echo Slurm job ID: ${slurmJobId}")
                 // Record the live SLURM job so a dispatcher-pod death can be reconciled
                 // off-pod (the in-pod cleanup can't reach the login node once the pod is
@@ -3365,138 +3367,28 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 def fullOutputLink = trtllm_utils.llmArtifactsBrowseUrl("aws",
                     "${UPLOAD_PATH}/test-results/results-${stageName}${postTag}.tar.gz")
-                def scriptTrack = """#!/bin/bash
-                    set -xEeuo pipefail
-                    trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
-
-                    jobId=${slurmJobId}
-                    echo "=== [Run Pytest] Tracking GPU SLURM job_id=\$jobId START: \$(date '+%Y-%m-%d %H:%M:%S') ==="
-                    tail -n +1 -F -- "${slurmJobLogPath}" &
-                    tailPid=\$!
-
-                    noLogTimeoutSecs=7200
-                    lastLogSize=-1
-                    lastLogChangeEpoch=\$(date +%s)
-
-                    # Wait until Slurm job is done
-                    while true; do
-                        # Use --allocations to ensure we match the exact job ID and not job steps (like 123.batch, 123.0)
-                        # Tolerate transient sacct failures (e.g. slurmdbd unreachable) so the tracker survives controller blips.
-                        if ! STATUS=\$(sacct -j \$jobId --format=State -Pn --allocations 2>&1); then
-                            echo "Warning: sacct failed for job \$jobId: \$STATUS"
-                            sleep 60
-                            continue
-                        fi
-
-                        if [[ -z \$STATUS || \$STATUS == "RUNNING" || \$STATUS == "PENDING" || \$STATUS == "CONFIGURING" ]]; then
-                            echo "Slurm job \$jobId state: \${STATUS:-UNKNOWN}"
-                            if [[ \$STATUS == "RUNNING" ]]; then
-                                currentLogSize=0
-                                if [ -f "${slurmJobLogPath}" ]; then
-                                    currentLogSize=\$(stat -c %s "${slurmJobLogPath}" 2>/dev/null || echo 0)
-                                fi
-                                nowEpoch=\$(date +%s)
-                                if [ "\$currentLogSize" != "\$lastLogSize" ]; then
-                                    lastLogSize=\$currentLogSize
-                                    lastLogChangeEpoch=\$nowEpoch
-                                else
-                                    staleSecs=\$((nowEpoch - lastLogChangeEpoch))
-                                    if [ "\$staleSecs" -ge "\$noLogTimeoutSecs" ]; then
-                                        echo "Warning: no new log output for \${staleSecs}s (>= \${noLogTimeoutSecs}s), job \$jobId is likely stuck/timed out. Cancelling it."
-                                        scancel \$jobId || true
-                                    fi
-                                fi
-                            fi
-                            sleep 300
-                        else
-                            echo "Slurm job \$jobId finished with state: \$STATUS"
-                            break
-                        fi
-                    done
-
-                    # A failed job can reach a terminal accounting state before
-                    # its final output is visible on the login node's shared FS.
-                    if [[ \$STATUS != "COMPLETED" ]]; then
-                        sleep 15
-                    fi
-
-                    # Stop and reap the log follower. It may have already exited
-                    # when the remote log stream closes; that is not a test failure.
-                    kill \$tailPid 2>/dev/null || true
-                    wait \$tailPid 2>/dev/null || true
-
-                    # Wait briefly to ensure accounting is consistent
-                    sleep 10
-
-                    # Get exit code (STATUS is already known from loop break)
-                    # Retry for exit code if missing
-                    for i in {1..3}; do
-                        # Use awk to parse exit code from format like "0:0"
-                        EXIT_CODE=\$(sacct -j \$jobId --format=ExitCode -Pn --allocations | awk -F: '{print \$1}')
-
-                        if [ -n "\$EXIT_CODE" ]; then
-                            break
-                        fi
-                        echo "Waiting for sacct exit code to update... attempt \$i"
-                        sleep 10
-                    done
-
-                    if [ -z "\$EXIT_CODE" ]; then
-                        echo "Error: Failed to get exit code from sacct after retries, defaulting to 1."
-                        EXIT_CODE=1
-                    fi
-
-                    # We already have valid STATUS from the loop that caused the break
-                    NODE_LIST=""
-                    if [ -s "${jobWorkspace}/slurm_node_list.txt" ]; then
-                        NODE_LIST=\$(awk 'NF { print; exit }' "${jobWorkspace}/slurm_node_list.txt" || true)
-                    fi
-                    if [ -z "\$NODE_LIST" ]; then
-                        NODE_LIST=\$(sacct -j \$jobId --format=NodeList -Pn --allocations 2>/dev/null | head -1 || true)
-                    fi
-                    echo "Slurm job \$jobId nodelist: \${NODE_LIST:-UNKNOWN}"
-                    printf '%s\n' "\$NODE_LIST" > "${jobWorkspace}/slurm_node_list.txt"
-
-                    echo "=== [Run Pytest] Tracking GPU SLURM job_id=\$jobId END: \$(date '+%Y-%m-%d %H:%M:%S') node=\${NODE_LIST:-UNKNOWN} status=\$STATUS exit_code=\$EXIT_CODE ==="
-                    # Record the verdict and always exit 0: a re-run can't change a
-                    # terminal state, so numRetries should only fire on transport loss.
-                    printf '%s|%s\n' "\$STATUS" "\$EXIT_CODE" > "${jobWorkspace}/slurm_job_result.txt"
-                    if [[ "\$STATUS" == "COMPLETED" && \$EXIT_CODE -eq 0 ]]; then
-                        echo "Pytest succeed in Slurm job \$jobId"
-                    else
-                        echo "Pytest failed in Slurm job \$jobId"
-                        echo "Full test output (logs not shown above) is uploaded after stage teardown to:"
-                        echo "  ${fullOutputLink}"
-                    fi
-                    echo "Status: \$STATUS | Exit_code \$EXIT_CODE"
-                    exit 0
-                """.replaceAll("(?m)^\\s*", "").trim()
-
-                pipeline.writeFile(file: scriptTrackPathLocal, text: scriptTrack)
-                Utils.exec(pipeline, script: "echo \"Script to track Slurm job and pull the log: \" && cat ${scriptTrackPathLocal}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptTrackPathLocal,
-                    scriptTrackPathNode,
-                    true
-                )
-
-                // Monitor the job. The track script always exits 0 once it records a
-                // verdict, so a re-run can't change a terminal state. A frontend lost
-                // mid-monitor is recovered by the enclosing withSlurmFrontendFailover
-                // -- it fails the closure over to another frontend and the submit guard
-                // reuses the existing job -- so the monitor needs no same-frontend
-                // retries of its own.
                 // The job is tracked in the foreground of one step and the checkpoint
                 // watcher runs in its background, so that Blue Ocean draws the stage as
                 // one box. Every PROGRESS_UPLOAD_INTERVAL_SEC, the watcher copies the
                 // job's results back when the remote results.xml's mtime has advanced and
                 // uploads them as a checkpoint.
                 def remoteWorkspaceTrk = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
-                // Keep the long-lived track session off the ControlMaster socket so it
-                // does not share fate with short ssh/scp calls or checkpoint polling.
-                def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode, CloudManager.SLURM_SSH_NO_MUX_OPTIONS)
+                def collectTimeoutResults = {
+                    // Join timeout records from all ranks with the final unfinished test list.
+                    collectSlurmTimeoutEvidence(pipeline, remote, slurmJobLogPath, stageName)
+                    try {
+                        generateTimeoutTestResultXml(pipeline, stageName)
+                    } catch (InterruptedException interruptedError) {
+                        throw interruptedError
+                    } catch (Exception generationError) {
+                        echo "Ignorable warning: could not generate timeout XML for ${stageName}: " +
+                            generationError.message
+                    }
+                }
+                // Only the SSH client writes to local stderr.
+                def trackErrors = Utils.createTempLocation(pipeline, "slurm-track-${slurmJobId}.err")
+                def trackCmd = Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(
+                    "bash '${scriptTrackPathNode}' ${slurmJobId} '${jobWorkspace}' '${fullOutputLink}' 2>&1"), CloudManager.SLURM_SSH_NO_MUX_OPTIONS)
                 // Stat on the compute node via srun --overlap to bypass the login
                 // node's NFS attribute cache.  The login node's NFS client can cache
                 // a stale directory view for up to acdirmax seconds after the compute
@@ -3514,6 +3406,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/*results*.xml", "${stageName}/")
                 // Written only when the final copy of the result XMLs succeeds.
                 def finalXmlMarker = "${stageName}/.final-xml-copied"
+                def hasRemoteXml = Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("test -s '${remoteWorkspaceTrk}/results.xml'"))
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
@@ -3542,22 +3435,31 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         "SNAPSHOT_REQUIRES=${WORKSPACE}/${stageName}/results.xml",
                         "FINAL_REQUIRES=${WORKSPACE}/${stageName}/results.xml",
                     ]) {
-                        sh """#!/bin/bash
+                        slurmRecovery.track(job, trackErrors, collectTimeoutResults) {
+                            sh(returnStatus: true, script: """#!/bin/bash
                             set +e
                             rm -f "\$PROGRESS_DONE_FILE" "\$PROGRESS_STOP_FILE" "\$PROGRESS_STOP_FILE.busy"
                             bash '${llmSrcLocal}/jenkins/scripts/progress_upload_watcher.sh' &
                             WATCHER_PID=\$!
                             ${checkpointNetrcWait(watcher.netrcDir)}
-                            # Retry the track up to 3 times on failure.
+                            # Retry transport failures, never a known stall or an unknown scheduler verdict.
                             attempt=0
                             rc=1
                             while [ \$attempt -lt 3 ]; do
-                                ${trackCmd}
+                                ${trackCmd} 2>'${trackErrors}'
                                 rc=\$?
-                                [ \$rc -eq 0 ] && break
+                                sed 's/^/[DISPATCHER] /' '${trackErrors}' >&2
+                                case "\$rc" in 0|42|43|255) break ;; esac
                                 attempt=\$((attempt+1))
                                 [ \$attempt -lt 3 ] && echo "Track failed (rc=\$rc), retry \$attempt/3" && sleep 30
                             done
+                            if [ "\$rc" -ne 0 ] && [ "\$rc" -ne 42 ]; then
+                                if ! touch "\$PROGRESS_DONE_FILE"; then
+                                    kill -s USR1 \$WATCHER_PID 2>/dev/null
+                                fi
+                                wait \$WATCHER_PID
+                                exit \$rc
+                            fi
                             # Once the job has ended, copy back its last results, unfinished_test.txt,
                             # and perf folders for the final snapshot. The watcher first finishes any
                             # checkpoint under way and then starts no other, so that the copy and a
@@ -3589,9 +3491,14 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
                             ${scpPhaseTimelineCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no phase_timeline.jsonl to fetch"
                             ${sshRefreshCacheCmd}
+                            xml_rc=0
                             rm -f '${finalXmlMarker}'
                             for _attempt in 1 2 3; do
-                                ${scpXmlCmd} && { touch '${finalXmlMarker}'; break; }
+                                {
+                                    ${scpXmlCmd} && { touch '${finalXmlMarker}'; break; }
+                                    xml_rc=\$?
+                                } 2>'${trackErrors}'
+                                sed 's/^/[DISPATCHER] /' '${trackErrors}' >&2
                                 [ \$_attempt -lt 3 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp xml failed, retry \$_attempt/3" && sleep 10
                             done || true
                             _unfinished_ok=0
@@ -3614,6 +3521,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             done < <(eval '${sshListPerfCmd}' 2>/dev/null || true)
                             # Give the final snapshot this job's timeout markers.
                             [ -f "\$TIMEOUT_EVIDENCE_FILE" ] && ${timeoutLogCmd} >> "\$TIMEOUT_EVIDENCE_FILE"
+                            if [ "\$rc" -eq 0 ] && [ ! -e '${finalXmlMarker}' ]; then
+                                # A healthy remote XML must never cost another GPU execution.
+                                if [ "\$xml_rc" -eq 255 ]; then
+                                    rc=255
+                                else
+                                    ${hasRemoteXml} 2>>'${trackErrors}'
+                                    # Only exit 1 confirms the remote file is missing.
+                                    [ "\$?" -eq 1 ] || rc=1
+                                fi
+                            fi
                             # A signal stands in for a done file that cannot be created. A watcher
                             # that ended above gets no signal: its PID may belong to another
                             # process by now. The step has waited for it already.
@@ -3622,7 +3539,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 wait \$WATCHER_PID
                             fi
                             exit \$rc
-                        """
+                            """)
+                        }
                     }
                 } finally {
                     removeCheckpointNetrc(pipeline, watcher.netrcDir)
@@ -3634,9 +3552,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def resultFields = jobResult ? jobResult.tokenize('|') : []
                 def jobState = resultFields ? resultFields[0]?.tokenize(' ')?.getAt(0) : null
                 def jobExit = resultFields.size() > 1 ? resultFields[1] : null
+                def slurmState = jobState ?: querySlurmJobState(pipeline, cluster, partition.clusterName, slurmJobId)
+                job.terminal = slurmRecovery.terminal(slurmState)
                 if (jobState != "COMPLETED" || jobExit != "0") {
-                    // Verdict unreadable: fall back to an authoritative sacct query.
-                    def slurmState = jobState ?: querySlurmJobState(pipeline, cluster, partition.clusterName, slurmJobId)
                     // ... and re-confirm success, so a transient read blip on a job
                     // that actually passed doesn't fail the stage.
                     if (jobState == null && slurmState == "COMPLETED") {
@@ -3647,26 +3565,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // Verdict unreadable but the job is still alive: a transport blip
                     // dropped the monitor while the job kept running, so this is infra,
                     // not a test failure.
+                    if (!slurmState) throw slurmRecovery.unknownState(job)
                     if (isNonTerminalSlurmState(slurmState)) {
-                        throw new InfraFailure(
-                            "SLURM job ${slurmJobId} for ${stageName} is still in non-terminal state ${slurmState}; " +
-                            "the monitor lost contact while the job was alive (transient infra), so this is not a " +
-                            "test failure.",
-                            null, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-job-still-running>")
+                        throw slurmRecovery.dispatcherFailure(
+                            "Monitor lost the verdict for ${slurmJobId} (state=${slurmState ?: 'unknown'})")
                     }
 
-                    // The terminal job log contains structured timeout records
-                    // from every Slurm rank. The XML generator later joins them
-                    // to the final unfinished_test.txt nodeids.
-                    collectSlurmTimeoutEvidence(pipeline, remote, slurmJobLogPath, stageName)
-                    try {
-                        generateTimeoutTestResultXml(pipeline, stageName)
-                    } catch (InterruptedException interruptedError) {
-                        throw interruptedError
-                    } catch (Exception generationError) {
-                        echo "Ignorable warning: could not generate timeout XML for ${stageName}: " +
-                            generationError.message
-                    }
+                    collectTimeoutResults()
 
                     // TIMEOUT is a walltime kill -- typed UserFailure so neither
                     // retry layer re-runs a job that would just time out again.
@@ -3684,7 +3589,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         remote,
                         slurmJobLogPath,
                     )
-                    def classified = FailureClassifier.classify(jobFailure, InfraFailure.SLURM, evidence)
+                    def classified = slurmRecovery.classifyJob(job, slurmState, jobFailure, evidence)
                     if (classified instanceof InfraFailure) {
                         def classificationSource = evidence.collectionStatus == "MATCHED" ? "job log" : "job state"
                         echo "[INFRA-RETRY] ${stageName}: SLURM ${classificationSource} matched " +
@@ -3728,8 +3633,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     throw jobFailure
                 }
                 requireFinalSlurmResults(stageName, finalXmlMarker)
+                echo "Finished test stage execution."
             }
-            echo "Finished test stage execution."
             }  // end CloudManager.withSlurmFrontendFailover
         }  // end withCredentials
     } catch (InterruptedException e) {
@@ -3741,30 +3646,33 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
         throw e
     } finally {
         preservePrimaryFailure(primaryError) {
-        // Resource cleanup must run even if metadata capture or result upload is interrupted.
-        try {
-            captureSlurmJobNodeList(pipeline, cluster, partition.clusterName, placementContext?.slurmJobId ?: null, placementContext, stageName, jobWorkspace)
+        boolean suppressTestReporting = false
+        slurmRecovery.finishSbatch(job, primaryError, { CloudManager.isNodeOnline(env.NODE_NAME) }, {
+            captureSlurmJobNodeList(pipeline, cluster, partition.clusterName, job.slurmJobId, placementContext, stageName, jobWorkspace)
             // Suppress this attempt's junit when a retry is still planned (a retryable
             // infra failure with budget), so a retried-and-passed stage doesn't leave
             // the build UNSTABLE from an intermediate attempt's results. A genuine test
             // failure classifies as UserFailure -> not suppressed -> reported.
-            boolean suppressTestReporting = (caughtStageError != null && retryContext != null) &&
+            suppressTestReporting = (caughtStageError != null && retryContext != null) &&
                 retryContextAllowsRetry(pipeline, retryContext, caughtStageError, false)
+            collectSlurmResults(pipeline, cluster, partition.clusterName, jobUID, stageName, postTag, suppressTestReporting)
+        }, {
             uploadPhaseTimeline(llmSrcLocal, "${WORKSPACE}/${stageName}/phase_timeline.jsonl", stageName, "sbatch", postTag, [
                 "PHASE_TIMELINE_CLUSTER=${partition.clusterName ?: ''}",
                 "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",
                 "PHASE_TIMELINE_SLURM_JOB_ID=${placementContext?.slurmJobId ?: ''}",
             ])
-            uploadResults(pipeline, cluster, partition.clusterName, jobUID, stageName, postTag, suppressTestReporting)
-        } finally {
-            try {
-                stage("Clean Up Slurm Resource") {
+            uploadResults(pipeline, stageName, postTag, suppressTestReporting)
+        }, {
+            stage("Clean Up Slurm Resource") {
+                try {
                     // A pending stage failure should be reported promptly. Otherwise,
                     // retry transient cleanup failures before leaving recovery to the sweep.
                     int cleanupAttempts = primaryError == null ? 3 : 1
                     retry(cleanupAttempts) {
                         try {
-                            cleanUpSlurmResources(pipeline, cluster, partition.clusterName, jobUID)
+                            cleanUpSlurmResources(pipeline, cluster, partition.clusterName, jobUID, job.slurmJobId)
+                            job.terminal = true
                         } catch (InterruptedException e) {
                             throw e
                         } catch (Exception e) {
@@ -3776,14 +3684,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 e, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-cleanup-failure>")
                         }
                     }
+                    // Leave the entry for the sweep if cleanup fails.
+                    deregisterSlurmResource(stageName, jobUID)
+                } finally {
+                    clearTimeoutEvidence(stageName)
                 }
-                // Reaching here means cleanup succeeded within its retry budget. If all
-                // attempts fail, the throw skips deregistration and leaves the entry for sweep.
-                deregisterSlurmResource(stageName, jobUID)
-            } finally {
-                clearTimeoutEvidence(stageName)
             }
-        }
+        })
         }
     }
 }
@@ -3878,7 +3785,7 @@ boolean isDispatcherPodFailure(Throwable e) {
     return ContextDeath.isContextDeath(e)
 }
 
-def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", boolean useClusterDurations=false, Integer infraRetryMax=null)
+def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", boolean useClusterDurations=false, Map stageContext=null)
 {
   echo "Run Slurm job with native sbatch: $runWithSbatch"
   if (isModelExpressStage(stageName) && !runWithSbatch) {
@@ -3892,19 +3799,23 @@ def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
   // Per-stage override of the SLURM infra-retry budget (from opts.infraRetryMax,
   // threaded via the dispatcher's retryContext). Lets resource-scarce pools cap
   // or disable stage-level retries (0 = no retry). Null falls back to the global.
-  int slurmInfraRetryMax = resolveInfraRetryMax(InfraFailure.SLURM, infraRetryMax)
-
-  def attempt = 0
+  int slurmInfraRetryMax = resolveInfraRetryMax(InfraFailure.SLURM, stageContext?.infraRetryMax as Integer)
+  Map sbatchState = null
+  if (nodeCount > 1 || runWithSbatch) {
+    sbatchState = slurmRecovery.sbatchStage(stageContext?.dispatcher)
+  }
+  def attempt = sbatchState?.retries ?: 0
   // Avoided SLURM nodes keyed by cluster. The platform can resolve to a
   // different cluster on each attempt (auto: platforms pick one at random), and
   // a node name from one cluster is unknown to another's controller -- passing
   // it to --exclude makes sbatch hard-fail with "Invalid node name specified".
   // Keying by cluster lets each attempt exclude only nodes that belong to the
   // cluster it actually submits to.
-  def avoidedSlurmNodeListsByCluster = [:]
+  def avoidedSlurmNodeListsByCluster = sbatchState ? sbatchState.excluded : [:]
 
   while (true) {
     attempt++
+    Map job = sbatchState?.job
     Map attemptPlacementContext = [
       excludedSlurmNodeListsByCluster: avoidedSlurmNodeListsByCluster.collectEntries { c, ns -> [(c): ns.collect()] }
     ]
@@ -3915,6 +3826,7 @@ def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
     Map slurmRetryContext = [
       scope: InfraFailure.SLURM,
       dispatcherNodeName: dispatcherNodeName,
+      job: job,
       stageName: stageName,
       attempt: attempt,
       backoffMs: 60L * 1000L,
@@ -3934,16 +3846,11 @@ def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
       // clobbered and the ensureStageResultNotUploaded guard does not trip on
       // the retry. First attempt keeps the canonical unsuffixed name so existing
       // downstream consumers (dashboards, the JIRA bot, etc.) are unaffected.
-      //
-      // outerAttemptTag is the K8s outer dispatcher pod's tag ("" for outer
-      // attempt 1, "-pod-${N}" for outer attempt N>=2). Prefixing the inner
-      // postTag with it ensures the new dispatcher pod's inner attempt 1
-      // upload doesn't collide with the dead pod's already-recorded upload
-      // in GlobalState.uploadResultStageNames.
+      // Reconnecting to an sbatch job preserves its tag.
       def innerSuffix = (attempt == 1) ? "" : "-attempt-${attempt}"
       def postTag = "${outerAttemptTag}${innerSuffix}"
 
-      if (nodeCount > 1 || runWithSbatch) {
+      if (sbatchState != null) {
         runLLMTestlistWithSbatch(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, nodeCount, skipInstallWheel, postTag, useClusterDurations, attemptPlacementContext, slurmRetryContext)
       } else {
         runLLMTestlistWithAgent(pipeline, platform, testList, config, stageName, splitId, splits, gpuCount, skipInstallWheel, postTag, useClusterDurations, attemptPlacementContext, slurmRetryContext)
@@ -3959,6 +3866,7 @@ def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
       // User abort / pipeline timeout -- never retry
       throw e
     } catch (Exception e) {
+      if (job && slurmRecovery.blocksSlurmRetry(job, e)) throw e
       // classifyFailure() handles FlowInterruptedException + exit-code-143 +
       // typed throws + originating-step evidence and cause-chain fallback, returning one of
       // PipelineInterruption / InfraFailure / UserFailure. Scope=SLURM
@@ -4007,6 +3915,7 @@ def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
              "not starting another SLURM attempt."
         throw e
       }
+      if (sbatchState) slurmRecovery.nextAttempt(sbatchState)
     }
   }
 }
@@ -4340,12 +4249,14 @@ int retryMaxForFailure(String scope, InfraFailure failure, Integer infraRetryMax
     return (failure.severity == InfraFailure.PERSISTENT) ? Math.min(1, base) : base
 }
 
-boolean hasBudgetForInfraRetry(def pipeline, String stageName, String scope, InfraFailure failure, int attempt, int effectiveMax, long backoffMs, boolean logDecision)
+boolean hasBudgetForInfraRetry(def pipeline, String stageName, String scope, InfraFailure failure, int attempt, int effectiveMax, long backoffMs, boolean logDecision, boolean reattach=false)
 {
     if (attempt > effectiveMax) {
         return false
     }
-    long estimateMs = estimateStageRetryRuntimeMs(stageName, scope)
+    // Reattachment needs only the existing K8s startup allowance. The
+    // original job keeps running against its existing deadlines.
+    long estimateMs = reattach ? 30L * 60L * 1000L : estimateStageRetryRuntimeMs(stageName, scope)
     long safetyMs = retrySafetyMarginMs(scope)
     return trtllm_utils.canSpendCiBudget(pipeline, [
         globalVars: globalVars,
@@ -4435,6 +4346,7 @@ boolean retryContextAllowsRetry(def pipeline, Map retryContext, Throwable error,
         return false
     }
     if (scope == InfraFailure.SLURM) {
+        if (retryContext.job && slurmRecovery.blocksSlurmRetry(retryContext.job, error)) return false
         String dispatcherNodeName = retryContext.dispatcherNodeName
         if (!dispatcherNodeName || !CloudManager.isNodeOnline(dispatcherNodeName)) {
             return false
@@ -4491,22 +4403,17 @@ def rememberAvoidedSlurmNodeLists(Map avoidedNodeListsByCluster, String clusterN
 def readSlurmWorkspaceFile(def pipeline, Map remote, String path, String stageName, int numRetries=1)
 {
     try {
-        def value = LocalTimeout.convert("read a SLURM workspace file") { Utils.exec(
-            pipeline,
-            script: Utils.sshUserCmd(
-                remote,
-                Utils.bashWrappedRemoteCmd("cat ${path} 2>/dev/null || true")
-            ),
-            returnStdout: true,
-            numRetries: numRetries
-        ) }.trim()
+        def value = LocalTimeout.convert("read a SLURM workspace file") {
+            dispatcherSsh(pipeline, remote, "cat ${path} 2>/dev/null || true",
+                returnStdout: true, numRetries: numRetries)
+        }.trim()
         return value.readLines().collect { it.trim() }.find { it } ?: ""
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        // Propagate agent loss and let the caller switch frontends on a connection failure.
-        // Other read errors leave the metadata unavailable.
-        if (trtllm_utils.hasAgentOfflineFailure(e) || CloudManager.isSlurmFrontendConnectionFailure(pipeline, e)) {
+        // Preserve classified failures and let the caller try another frontend on connection loss.
+        if (e instanceof TrtllmCiException || trtllm_utils.hasAgentOfflineFailure(e) ||
+            CloudManager.isSlurmFrontendConnectionFailure(pipeline, e)) {
             throw e
         }
         echo "[INFRA-RETRY] ${stageName}: unable to read SLURM metadata file ${path}: ${e.toString()}"
@@ -7412,13 +7319,8 @@ def uploadAgentStartFailureResult(pipeline, String stageName, String postTag, Th
 // recovers from.
 //
 // Options (Map; all optional):
-//   singleAttempt (bool, default false) skip the retry loop entirely; run
-//                                       once with attemptTag="" and
-//                                       isFinalAttempt=true. Used by SLURM
-//                                       dispatcher closures so the outer
-//                                       pod-level retry does not nest on top
-//                                       of the inner SLURM retry and inflate
-//                                       the worst-case attempt budget.
+//   singleAttempt keeps the execution tag stable. Only sbatch can reconnect
+//   to an existing allocation before publication.
 //   reportAgentStartFailure (bool, default true) report a stage with a final
 //                                       failure before its body starts. A
 //                                       final failure gets no retry. The cause
@@ -7449,15 +7351,9 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
         return
     }
 
-    // singleAttempt opts out of the outer pod-level *execution* retry: the inner
-    // retry (e.g. SLURM) owns re-runs, and re-running after work has started
-    // could double-submit. But a failure *before* the runner body begins is a
-    // pod/agent launch failure (the JNLP agent never came online, the node was
-    // pulled during provisioning, etc.): nothing has been dispatched yet, so
-    // relaunching a fresh pod -- steered off the bad node by host-node avoidance
-    // -- is safe and is the only way these recover. Retry launch failures only;
-    // once the runner starts (runnerStarted), honor singleAttempt and rethrow.
     if (singleAttempt) {
+        // Only sbatch sets dispatcher.job. Agent execution keeps the launch-only policy.
+        Map dispatcher = slurmDispatcher ? [:] : null
         def avoidedKubernetesHostNodes = []
         def launchAttempt = 0
         while (true) {
@@ -7468,6 +7364,8 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
             // declaration inside the try is not visible in the catch (it would
             // resolve as an undefined property and throw MissingPropertyException).
             def attemptPodSpec = null
+            Map failedJob = null
+            boolean retrying = false
             try {
                 if (launchAttempt > 1 && !avoidedKubernetesHostNodes.isEmpty()) {
                     echo "[INFRA-RETRY] ${stageName}: relaunching pod (attempt ${launchAttempt}), avoiding prior host node(s): ${avoidedKubernetesHostNodes.join(', ')}"
@@ -7484,24 +7382,17 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
                      retryContext: [scope: InfraFailure.K8S, stageName: stageName, attempt: launchAttempt,
                          backoffMs: 60L * 1000L, infraRetryMax: K8S_INFRA_RETRY_MAX, launchOnly: true]], {
                     attemptPlacementContext.runnerStarted = true
-                    runner("", true, null)
+                    runner("", true, slurmDispatcher ? [dispatcher: dispatcher] : null)
                 })
                 return
             } catch (Exception e) {
-                def c = classifyFailure(pipeline, e, InfraFailure.K8S)
+                failedJob = dispatcher?.job
+                def c = failedJob && attemptPlacementContext.runnerStarted ?
+                    slurmRecovery.replacementReason(failedJob, e) : classifyFailure(pipeline, e, InfraFailure.K8S)
                 if (c instanceof PipelineInterruption) throw e
-                // Once the runner has started, this is an execution failure the
-                // inner retry owns -- honor singleAttempt and do not re-run. But if
-                // the dispatcher pod itself died mid-run, its in-pod cleanup could not
-                // reach the login node, leaking the SLURM job / Jenkins node. We are
-                // back on the parent context here, so reconcile them from a fresh
-                // cleanup pod before failing closed.
-                if (attemptPlacementContext.runnerStarted) {
+                if (attemptPlacementContext.runnerStarted && !failedJob) {
                     if (slurmDispatcher && isDispatcherPodFailure(c)) {
-                        // Pass this attempt's pod spec explicitly so the finalizer
-                        // never depends on the registry entry's podSpec surviving a
-                        // prior attempt's deregister.
-                        finalizeOrphanedSlurmResource(pipeline, stageName, attemptPodSpec)
+                        finalizeOrphanedSlurmResource(pipeline, stageName, attemptPodSpec, attemptPlacementContext.lastHostNode)
                     }
                     throw (c instanceof InfraFailure ? c : e)
                 }
@@ -7517,20 +7408,28 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
                 rememberAvoidedKubernetesHostNodes(avoidedKubernetesHostNodes, attemptPlacementContext.lastHostNode, stageName)
 
                 if (launchAttempt > K8S_INFRA_RETRY_MAX) {
-                    echo "[INFRA-RETRY] ${stageName}: pod launch failed before execution (${c.detectedPattern}), " +
+                    echo "[INFRA-RETRY] ${stageName}: pod failed (${c.detectedPattern}), " +
                          "but max launch retries (${K8S_INFRA_RETRY_MAX}) exhausted after ${launchAttempt} attempts. Failing."
                     throw c
                 }
-                if (!hasBudgetForInfraRetry(pipeline, stageName, InfraFailure.K8S, c, launchAttempt, K8S_INFRA_RETRY_MAX, 60L * 1000L, true)) {
-                    echo "[INFRA-RETRY] ${stageName}: pod launch failed (${c.detectedPattern}) is retryable, " +
+                if (!hasBudgetForInfraRetry(pipeline, stageName, InfraFailure.K8S, c, launchAttempt,
+                        K8S_INFRA_RETRY_MAX, 60L * 1000L, true, failedJob?.submittedAt != null)) {
+                    echo "[INFRA-RETRY] ${stageName}: pod failed (${c.detectedPattern}) is retryable, " +
                          "but remaining CI timeout budget is too small for a relaunch. Failing without retry."
                     throw c
                 }
 
-                echo "[INFRA-RETRY] ${stageName}: pod/agent launch failed before execution on attempt ${launchAttempt}: ${c.detectedPattern}"
+                echo "[INFRA-RETRY] ${stageName}: pod failed on attempt ${launchAttempt}: ${c.detectedPattern}"
                 echo "[INFRA-RETRY] ${stageName}: Exception: ${e.toString()}"
                 echo "[INFRA-RETRY] ${stageName}: Will relaunch (attempt ${launchAttempt + 1} of ${K8S_INFRA_RETRY_MAX + 1}) after 60s cooldown."
                 sleep(60)
+                retrying = true
+            } finally {
+                // Reclaim pre-submit credentials. Keep a submitted job for the next pod.
+                if (failedJob && (!retrying || failedJob.phase == 'PREPARING')) {
+                    finalizeOrphanedSlurmResource(pipeline, stageName, attemptPodSpec, attemptPlacementContext.lastHostNode)
+                    if (retrying) dispatcher.job = [phase: 'PREPARING']
+                }
             }
         }
     }
@@ -8005,12 +7904,6 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     x86SlurmTestConfigs = cbtsResizeSplits(x86SlurmTestConfigs)
 
     parallelSlurmJobs = x86SlurmTestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(X86_64_DOCKER_IMAGE, "slurm", "amd64"), { attemptTag, isFinalAttempt, retryContext = null ->
-        // attemptTag comes from runKubernetesPodWithInfraRetry for the outer
-        // dispatcher pod (when retry is enabled — see opts below) and is
-        // threaded into runLLMTestlistOnSlurm so a future re-enable of outer
-        // pod retry composes a unique postTag instead of colliding with the
-        // dead pod's recorded upload. With singleAttempt:true (default for
-        // SLURM stages) the outer retry is off and attemptTag is always "".
         def config = VANILLA_CONFIG
         if (key.contains("single-device")) {
             config = SINGLE_DEVICE_CONFIG
@@ -8018,16 +7911,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         if (key.contains("llvm")) {
             config = LLVM_CONFIG
         }
-        runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, false, retryContext?.infraRetryMax)
+        runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, false, retryContext)
     }, [singleAttempt: true, slurmDispatcher: true]]]}
-    // SLURM dispatcher pods run their own inner retry loop
-    // (runLLMTestlistOnSlurm with SLURM_INFRA_RETRY_MAX). Disabling the outer
-    // K8s pod retry (singleAttempt:true) here caps total attempts at
-    // SLURM_INFRA_RETRY_MAX+1 instead of (SLURM_INFRA_RETRY_MAX+1) *
-    // (K8S_INFRA_RETRY_MAX+1). Each SLURM attempt that hits the partition
-    // walltime burns ~4h, so nesting the two layers cost up to ~36h per stage
-    // on consistently-timing-out tests before this cap.
-
     parallelJobs += parallelSlurmJobs
 
     // SBSA machines from the Blossom machine pool
@@ -8126,14 +8011,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         }]]}
 
         // Add SBSA Slurm jobs
-        // singleAttempt:true disables the outer K8s pod retry; see the x86
-        // SLURM closure above for the full rationale (cap nested retry budget
-        // so consistently-timing-out tests don't burn ~36h on retry cascades).
         parallelSlurmJobs = SBSASlurmTestConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(X86_64_DOCKER_IMAGE, "slurm", "amd64"), { attemptTag, isFinalAttempt, retryContext = null ->
-            // attemptTag is threaded into runLLMTestlistOnSlurm as the outer
-            // dispatcher pod's tag so the inner SLURM retry's postTag can't
-            // collide with a previous dispatcher pod's upload. See the x86
-            // SLURM closure for the full rationale.
             def config = LINUX_AARCH64_CONFIG
             if (key.contains("single-device")) {
                 config = SINGLE_DEVICE_CONFIG
@@ -8141,12 +8019,11 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             if (key.contains("llvm")) {
                 config = LLVM_CONFIG
             }
-            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, values[7] ?: false, retryContext?.infraRetryMax)
+            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 1, values[6] ?: false, false, attemptTag, values[7] ?: false, retryContext)
         }, [singleAttempt: true, slurmDispatcher: true]]]}
         parallelJobs += parallelSlurmJobs
 
         // Add SBSA multi node Slurm jobs
-        // singleAttempt:true disables the outer K8s pod retry; see above.
         parallelMultiNodesSBSAJobs = multiNodesSBSAConfigs.collectEntries{key, values -> [key, [createKubernetesPodConfig(X86_64_DOCKER_IMAGE, "slurm", "amd64"), { attemptTag, isFinalAttempt, retryContext = null ->
             def config = LINUX_AARCH64_CONFIG
             if (key.contains("single-device")) {
@@ -8155,7 +8032,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
             if (key.contains("llvm")) {
                 config = LLVM_CONFIG
             }
-            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 2, values[6] ?: false, false, attemptTag, values[7] ?: false, retryContext?.infraRetryMax)
+            runLLMTestlistOnSlurm(pipeline, values[0], values[1], config, key, values[2], values[3], values[4] ?: 1, values[5] ?: 2, values[6] ?: false, false, attemptTag, values[7] ?: false, retryContext)
         }, [singleAttempt: true, slurmDispatcher: true]]]}
 
         parallelJobs += parallelMultiNodesSBSAJobs
@@ -8513,7 +8390,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
                 // parallelJobs entries are either [podSpec, runner] or
                 // [podSpec, runner, opts] where opts is a Map passed through
                 // to runKubernetesPodWithInfraRetry (e.g. singleAttempt:true
-                // for SLURM dispatcher pods to disable nested pod retry).
+                // for SLURM dispatchers to keep the same execution tag).
                 def opts = (values.size() >= 3 && values[2] instanceof Map) ? values[2] : [:]
                 runKubernetesPodWithInfraRetry(opts, pipeline, values[0], "trt-llm", key, { attemptTag, isFinalAttempt, retryContext = null ->
                     // Carry a per-stage infra-retry override (opts.infraRetryMax) to the
