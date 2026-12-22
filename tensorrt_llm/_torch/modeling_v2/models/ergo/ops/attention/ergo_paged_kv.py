@@ -13,7 +13,7 @@ from ...kernels.paged_kv import append_kv, stage_kv
 
 def _valid_pool(pool: torch.Tensor, table: torch.Tensor) -> None:
     assert pool.is_cuda and pool.dtype == torch.float8_e4m3fn and pool.is_contiguous()
-    assert pool.ndim == 4 and pool.size(1) in (1, 2) and pool.shape[2:] == (32, 128)
+    assert pool.ndim == 4 and pool.size(1) in (1, 2, 8) and pool.shape[2:] == (32, 128)
     assert table.device == pool.device and table.dtype == torch.int32
     assert table.ndim == 3 and table.size(1) == 2 and table.stride(2) == 1
 
@@ -31,6 +31,7 @@ class ErgoAppendKV(OpWrapper):
             why="context plus speculative generation and a padded request",
             spec=dict(ctx=(3, 5), kv_heads=2),
         ),
+        Cell(why="append all local heads in attention DP", spec=dict(ctx=(7,), kv_heads=8)),
         Cell(why="uniform decode with no context operands", spec=dict(ctx=())),
         Cell(why="four query heads and a replicated KV head", spec=dict(ctx=(7,), group=4)),
     )
@@ -85,7 +86,7 @@ class ErgoAppendKV(OpWrapper):
         _valid_pool(pool, table)
         assert qkv.dtype == torch.bfloat16 and qkv.device == pool.device
         assert qkv.ndim == 2 and qkv.stride(1) == 1
-        assert (pool.size(1), qkv.size(1)) in ((1, 768), (1, 1280), (2, 2560))
+        assert (pool.size(1), qkv.size(1)) in ((1, 768), (1, 1280), (2, 2560), (8, 10240))
         assert all(
             t.device == pool.device and t.dtype == torch.int32 and t.ndim == 1 and t.is_contiguous()
             for t in (lengths, cu_q, ctx_q, ctx_kv)
@@ -157,6 +158,10 @@ class ErgoStageKV(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(
+            why="all eight KV heads and independent page tables",
+            spec=dict(pages=(4, 5), kv_heads=8),
+        ),
         Cell(why="one short history without a shared K/V index", spec=dict(pages=(1,))),
         Cell(
             why="ragged histories across more than one group of eight pages",

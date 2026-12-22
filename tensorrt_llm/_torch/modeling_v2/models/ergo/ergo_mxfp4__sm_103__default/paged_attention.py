@@ -168,10 +168,10 @@ class PageStep:
 class GlobalAttention:
     def __init__(self, config, layers, device, kv_heads: int):
         self.kv_heads = kv_heads
-        self.query_heads = (
-            config.pretrained_config.num_attention_heads // config.mapping.attn_tp_size
+        self.query_heads = config.pretrained_config.num_attention_heads // (
+            1 if config.mapping.enable_attention_dp else config.mapping.attn_tp_size
         )
-        if (kv_heads, self.query_heads) not in ((1, 4), (1, 8), (2, 16)):
+        if (kv_heads, self.query_heads) not in ((1, 4), (1, 8), (2, 16), (8, 64)):
             raise ValueError("Unsupported rank-local query and KV head counts")
         self.layers = tuple(layers)
         max_seq = config.max_seq_len

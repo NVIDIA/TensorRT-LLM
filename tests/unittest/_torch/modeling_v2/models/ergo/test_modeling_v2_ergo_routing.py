@@ -408,6 +408,23 @@ def _paged_worker(tmp_path, mapping, *, context, overrides=None):
     return cfg, TorchLlmArgs(**(opts | (overrides or {})))
 
 
+@pytest.mark.parametrize("context", [True, False])
+def test_paged_attention_dp_worker(tmp_path, monkeypatch, context):
+    monkeypatch.setenv("TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE", "fp8")
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context" if context else "generation")
+    cfg, args = _paged_worker(
+        tmp_path,
+        _DEP8 if context else _DEP16,
+        context=context,
+        overrides=dict(modeling_v2="require", prefill_cuda_graph_backend="disabled"),
+    )
+    cfg.max_batch_size = 32 if context else 12
+    assert modeling_v2_resolve(cfg, args).__name__ == "ModelingV2ErgoPagedAttentionDP"
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation" if context else "context")
+    with pytest.raises(ValueError, match="DEP8 context or DEP16 generation"):
+        modeling_v2_resolve(cfg, args)
+
+
 def test_load_policy_selects_only_the_requested_worker(tmp_path, monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import modeling
 

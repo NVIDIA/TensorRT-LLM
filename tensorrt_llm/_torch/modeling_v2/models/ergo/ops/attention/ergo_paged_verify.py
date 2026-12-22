@@ -12,6 +12,8 @@ from ...kernels.paged_verify import PagedVerifyPlan
 class ErgoPagedVerify(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(why="attention DP with a padded sequence", spec=dict(batch=12, rows=9, kv_heads=8)),
+        Cell(why="attention DP with one decode request", spec=dict(batch=1, rows=1, kv_heads=8)),
         Cell(why="one TP16 verify request", spec=dict(batch=1, rows=9, kv_heads=1, group=4)),
         Cell(why="padded TP16 decode", spec=dict(batch=3, rows=1, kv_heads=1, group=4)),
         Cell(
