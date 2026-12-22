@@ -26,7 +26,7 @@ dimension, and one product of twice the width computes x0 * y0 + x1 * y1:
     queries:  x0 = NVFP4(3/4 x),  x1 = NVFP4(x - x0)
     keys:     y0 = NVFP4(y),      y1 = NVFP4(y + g (y - y0))    with g = 2.75
 
-The weights and the values are E4M3, and the bias of the keys is folded into the values.
+The probabilities and the values are E4M3, and the bias of the keys is folded into the values.
 """
 
 import math
@@ -272,7 +272,7 @@ class PlpQuantized:
                KV head, before the bias is limited to KEY_BIAS_SPAN
 
     q_mult * SCORE_STEPS * log2(e) / SF_UNIT**2 is an integer. The scores take no bias: the
-    weight of key j is exp(score) times a factor of the key, at most 1, that multiplies the
+    probability of key j is exp(score) times a factor of the key, at most 1, that multiplies the
     key's value row before it is scaled and cast.
     """
 
@@ -307,7 +307,7 @@ class PlpInputs:
         (B, H, 128-row atoms, 64-element atoms, row % 32, row // 32, 4 scales),
         rows = queries / keys, elements = the 2 D codes of a row
     q_mult: (B, S_q, H_q) FP32, the integer row multiplier: the tensor-core score times it is
-        the score in steps of 1 / SCORE_STEPS of a factor of two of the weight
+        the score in steps of 1 / SCORE_STEPS of a factor of two of the probability
     q, v_scale and scale as in `PlpQuantized`.
 
     The kernel takes the other fields as launch arguments and does not read them: v_sf (a
@@ -362,7 +362,7 @@ def plp_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpQuanti
     GROUP_CENTER_SHARE of the mean query of their KV head's group of query heads, less where
     the bias of the KV head's keys would span more than KEY_BIAS_SPAN: the bias is then one
     value per KV head and key, the scores need none, and its exponential multiplies the key's
-    value row and the key's weight in the denominator. The query center and the largest query
+    value row and the key's probability in the denominator. The query center and the largest query
     row come from every ceil(S_q / QUERY_SAMPLES)-th query.
 
     Each key row is packed relative to its own largest magnitude rounded up to a power of two,
@@ -370,7 +370,7 @@ def plp_quantize(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> PlpQuanti
     their scales among QUERY_SCALE_FITS, the key blocks among KEY_SCALE_FITS. Powers of two are
     taken out of the stored scales of the queries (per row) and of the keys (per KV head) so
     that a row's tensor-core score times an integer is its score in steps of 1 / SCORE_STEPS
-    of a factor of two of the weight.
+    of a factor of two of the probability.
 
     The values are scaled per channel and stored as E4M3, in their original layout.
     """

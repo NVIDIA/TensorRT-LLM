@@ -188,7 +188,7 @@ def test_output_is_finite_and_repeatable_inputs(kind) -> None:
 
 
 @pytest.mark.parametrize("keys", [512, 8192])
-def test_kernel_preserves_weight_after_an_early_score_peak(keys) -> None:
+def test_kernel_preserves_probability_after_an_early_score_peak(keys) -> None:
     """A zero query attends uniformly even when group centering gives the first tile high scores."""
     _require_blackwell()
     q = torch.zeros((1, 128, 2, 128), device="cuda", dtype=torch.bfloat16)

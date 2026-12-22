@@ -160,7 +160,7 @@ def _pack_float8_codes(pair01, pair23) -> Int32:
     and 3. Input 0 goes to the lowest byte.
 
     The code increases by a constant each time the value of the float doubles, because the
-    lowest exponent bit has that weight: 4 for E5M2, 8 for E4M3. Thus a code that is a linear
+    lowest exponent bit has that place value: 4 for E5M2, 8 for E4M3. Thus a code that is a linear
     function of a score is a float that is an exponential function of the score. The softmax
     uses this to make probabilities without an exponential instruction. The caller selects the
     format with the slope and the offset of its linear function. Code 0 is the value 0.0.

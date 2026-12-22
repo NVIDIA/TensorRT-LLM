@@ -47,7 +47,15 @@ from cutlass.cute.nvgpu.common import OperandMajorMode
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from ..constants import E4M3_MAX, PARTIAL_ROW_PITCH, SCORE_STEPS, TILE, VALUE_ROWS
+from ..constants import (
+    E4M3_MAX,
+    E5M2_CODES_PER_OCTAVE,
+    E5M2_EXPONENT_BIAS,
+    PARTIAL_ROW_PITCH,
+    SCORE_STEPS,
+    TILE,
+    VALUE_ROWS,
+)
 from . import tile_scheduler
 from .common import (
     BOX_MODES,
@@ -69,16 +77,14 @@ from .tail_plan import TailLimits
 LOG2_P8_SCALE_SPLIT = 15.75
 # The kernel stores a probability as an E5M2 float: one sign bit, five exponent bits and two
 # mantissa bits. Its code is that bit pattern read as an integer. The lowest exponent bit has
-# the weight 4, thus the code increases by 4 each time the probability doubles:
+# the place value 4, thus the code increases by 4 each time the probability doubles:
 #   1.0 = 0 01111 00 = 60
 #   2.0 = 0 10000 00 = 64
 #   4.0 = 0 10001 00 = 68
 # The softmax calculates the code as a linear function of the score.
-PROBABILITY_EXPONENT_BIAS = 15.0
-PROBABILITY_CODES_PER_OCTAVE = 4.0
 ROW_HEADROOM_OCTAVES = 10.0
 # The largest probability code.
-CODE_TOP = (LOG2_P8_SCALE_SPLIT + PROBABILITY_EXPONENT_BIAS) * PROBABILITY_CODES_PER_OCTAVE
+CODE_TOP = (LOG2_P8_SCALE_SPLIT + E5M2_EXPONENT_BIAS) * E5M2_CODES_PER_OCTAVE
 LOAD_POLL_NS = 32
 
 THREADS_PER_WARP = 32
@@ -221,7 +227,7 @@ def cvt_f16x2_low_to_f32(x: Int32) -> Float32:
 
 
 def _codes_f16(p0: Int32, p1: Int32, scale: Int32, offset: Int32) -> Int32:
-    """Four E5M2 weight codes from four FP16 scores: score * scale + offset lands in [1024, 2048)
+    """Four E5M2 probability codes from four FP16 scores: score * scale + offset lands in [1024, 2048)
     where FP16 steps are integers, so the FMA rounds to the code; codes below zero clamp to the
     1536 offset; the low byte of each half is the code."""
     return cute.arch.inline_ptx(
@@ -1216,13 +1222,13 @@ class _BlackwellRotatedAttention:
             # exponent of its probability (octaves), a second one into steps of the FP8 code.
             steps = abs(q_scale[row, head] * scale_k)
             to_octaves = steps * Float32(1.0 / SCORE_STEPS)
-            to_code = to_octaves * Float32(PROBABILITY_CODES_PER_OCTAVE)
+            to_code = to_octaves * Float32(E5M2_CODES_PER_OCTAVE)
             # The largest exponent that a score of this row can have.
             scaled_bound = to_octaves * Float32(TILE * self.q_max * self.k_max)
             pipelines = (score_reader, prob_writer)
             copies = (score_source, store, p_dst, p_shape, carry_copies)
             anchor = -Float32.inf
-            reference_scale = Float32(1.0 / PROBABILITY_CODES_PER_OCTAVE)
+            reference_scale = Float32(1.0 / E5M2_CODES_PER_OCTAVE)
             # Absolute mode: the exponents of all rows of the warp are small. The anchor is in
             # code steps and goes into the offset of the code. Relative mode: the anchor is in
             # score units and is subtracted from the scores in FP32 before the scale, which keeps
@@ -1233,7 +1239,7 @@ class _BlackwellRotatedAttention:
                 anchor, pipelines = self.softmax_loop(
                     count, last_keys, to_octaves, to_code, pipelines, copies, False
                 )
-                reference_scale = Float32(1.0 / PROBABILITY_CODES_PER_OCTAVE)
+                reference_scale = Float32(1.0 / E5M2_CODES_PER_OCTAVE)
             else:
                 anchor, pipelines = self.softmax_loop(
                     count, last_keys, to_octaves, to_code, pipelines, copies, True
@@ -1401,8 +1407,8 @@ class _BlackwellRotatedAttention:
                     anchor = select_ternary(changed, peak, anchor, Float32)
             shift = (Float32(0.0) - anchor, Float32(0.0) - anchor)
             intercept = Float32(
-                (LOG2_P8_SCALE_SPLIT + PROBABILITY_EXPONENT_BIAS - ROW_HEADROOM_OCTAVES)
-                * PROBABILITY_CODES_PER_OCTAVE
+                (LOG2_P8_SCALE_SPLIT + E5M2_EXPONENT_BIAS - ROW_HEADROOM_OCTAVES)
+                * E5M2_CODES_PER_OCTAVE
             )
         else:
             code_scale = to_code
@@ -1413,7 +1419,7 @@ class _BlackwellRotatedAttention:
             max_code, proposed = cute.arch.fma_packed_f32x2(
                 (tile_max, peak),
                 (code_scale, code_scale),
-                (Float32(0.0), Float32(ROW_HEADROOM_OCTAVES * PROBABILITY_CODES_PER_OCTAVE)),
+                (Float32(0.0), Float32(ROW_HEADROOM_OCTAVES * E5M2_CODES_PER_OCTAVE)),
             )
             if cutlass.const_expr(phase == 0):
                 anchor = proposed
@@ -1457,9 +1463,7 @@ class _BlackwellRotatedAttention:
                         changed, -raw_delta * to_octaves, Float32(0.0), Float32
                     )
                 else:
-                    rescale = (previous_anchor - anchor) * Float32(
-                        1.0 / PROBABILITY_CODES_PER_OCTAVE
-                    )
+                    rescale = (previous_anchor - anchor) * Float32(1.0 / E5M2_CODES_PER_OCTAVE)
                 self.rescale_local_pv(carry_copies, cute.math.exp2(rescale, fastmath=True))
         cute.arch.fence_view_async_tmem_store()
         _tmem_release()

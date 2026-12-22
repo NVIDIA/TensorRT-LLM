@@ -22,6 +22,12 @@ TILE = 128
 # Largest magnitudes of the formats of the stored operands.
 E4M3_MAX = 448.0
 E2M1_MAX = 6.0
+# The code of an FP8 value is its bit pattern read as an integer. The exponent bias is
+# 2^(exponent bits - 1) - 1. The code increases by 2^(mantissa bits) each time the value doubles.
+E4M3_EXPONENT_BIAS = 7.0
+E4M3_CODES_PER_OCTAVE = 8.0
+E5M2_EXPONENT_BIAS = 15.0
+E5M2_CODES_PER_OCTAVE = 4.0
 
 # Value rows of a key tile in a packed K/V slot: one row for each channel, then
 # EXTRA_VALUE_ROWS rows that the kernels use for sums over the keys of the tile.
@@ -35,7 +41,7 @@ PARTIAL_ROW_PITCH = -(-(HEAD_DIM + 3 * 2) // 8) * 8
 PACKED_QUERY_ROWS_PER_HEAD = 32
 
 # A tensor-core score of a row times the integer multiplier of the row is the score in steps
-# of 1 / SCORE_STEPS of a factor of two of the weight.
+# of 1 / SCORE_STEPS of a factor of two of the probability.
 SCORE_STEPS = 1024.0
 
 # NVFP4 kernel.

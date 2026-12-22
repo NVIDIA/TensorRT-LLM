@@ -29,14 +29,14 @@
 # ruff: noqa: I001, E501, F841, E712, E741
 
 """PLP attention kernel (Blackwell): full attention for head_dim 128 on paired NVFP4 queries
-and keys, with the weights and the values in E4M3 and the bias of the keys in the values.
+and keys, with the probabilities and the values in E4M3 and the bias of the keys in the values.
 
 Per query row r of query head h and key j of its KV head, over 128-key tiles:
 
     steps[r, j] = mma(q4, k4)[r, j] * q_mult[r]
-    w[r, j]     = E4M3 weight of steps[r, j] against the row's reference m[r]
-    out[r]      = sum_j w[r, j] * v8[:, j]
-    den[r]      = sum_j w[r, j] * f[j]
+    p[r, j]     = E4M3 probability of steps[r, j] against the row's reference m[r]
+    out[r]      = sum_j p[r, j] * v8[:, j]
+    den[r]      = sum_j p[r, j] * f[j]
     answer[r]   = out[r] / den[r] * v_scale
 
 Q4 and K4 carry two NVFP4 blocks per row side by side along the contracted dimension (256 E2M1
@@ -47,10 +47,10 @@ the width computes x0 * y0 + x1 * y1:
     keys:     y0 = NVFP4(y),      y1 = NVFP4(y + g (y - y0))    with g = 2.75
 
 q_mult is an integer: steps[r, j] is the score in steps of 1 / 1024 of a factor of two of the
-weight. The reference of a row lies a few factors of two above the largest score the row has
+probability. The reference of a row lies a few factors of two above the largest score the row has
 met (ROW_HEADROOM_OCTAVES, ROW_REFERENCE_PHASES); when it moves, the row's accumulator and sums
-are rescaled. The weights take no exponential: with u the score in factors of two against the
-reference, the weight is 2^floor(u) * (1 + frac(u)) rounded to E4M3, exact where u is an integer
+are rescaled. The probabilities take no exponential: with u the score in factors of two against the
+reference, the probability is 2^floor(u) * (1 + frac(u)) rounded to E4M3, exact where u is an integer
 and up to 6% high in between. f[j] is the weight factor of key j, at most 1. The value tile of a
 KV head is head_dim + 8 rows over its keys: the value channels v8 (each key's row already times
 f[j], as E4M3 of v f / v_scale * 448), two rows whose sum is 448 f[j], and zero rows. The PV
@@ -69,25 +69,25 @@ Operands:
 - The Q scale factors and row multipliers must be non-negative and finite (as the producers of
   the launcher make them): the kernel applies them as they are.
 - A warp whose rows have bounded scores (from the Q scale sums, the largest K scale of the KV
-  head and |q_mult|) keeps its row reference in E4M3-code units and forms each weight code as
+  head and |q_mult|) keeps its row reference in E4M3-code units and forms each probability code as
   an affine function of the score, rounded to nearest; other warps take the general path.
-  Weights whose codes fall below the E4M3 subnormal range may be truncated on both paths.
+  Probabilities whose codes fall below the E4M3 subnormal range may be truncated on both paths.
 - With `pack_query_tail`, the query rows behind the last full 256-row tile come from one packed
   tile per KV head (`launch_pack_query_tail`). With `tail_config`, the CTAs of the last wave of
   work tiles split its keys among them and `launch_merge_tail` merges their partial rows.
 
 Warp roles: two softmax warpgroups (one per 128-row half of the 256-row CTA tile) turn the
-scores of a key tile into weights and rescale the accumulator and the sums of the rows whose
+scores of a key tile into probabilities and rescale the accumulator and the sums of the rows whose
 reference moved; each softmax stage has a product warp, which issues the stage's QK and PV
 products and copies the Q and K scale factors to tensor memory; one warp loads the query tiles
 and the K/V slots; the correction warpgroup normalizes and stores the result of a work tile.
 
 Tensor memory (512 columns): the score tile [0, 128), written by the QK products of the two
-stages in turn; the weights of stage 0 at [128, 160) and of stage 1 at [160, 192); the Q scale
+stages in turn; the probabilities of stage 0 at [128, 160) and of stage 1 at [160, 192); the Q scale
 factors of stage 0 at [192, 208) and of stage 1 at [208, 224); the K scale factors at
 [224, 240); the PV accumulator of stage 0 at [240, 368) with its sums behind it, [368, 376);
-that of stage 1 at [376, 504) with its sums at [504, 512). With `wide_qk` the weight columns
-of a stage hold its query codes for all key tiles, and the weights go to the PV product through
+that of stage 1 at [376, 504) with its sums at [504, 512). With `wide_qk` the probability columns
+of a stage hold its query codes for all key tiles, and the probabilities go to the PV product through
 shared memory.
 
 The class also holds the code of variants the launcher (../nvfp4.py) does
@@ -116,6 +116,8 @@ from cutlass.cute.typing import Int32, Int64, Float32
 
 from ....helpers import fmha_helpers as fmha_utils
 from ..constants import (
+    E4M3_CODES_PER_OCTAVE,
+    E4M3_EXPONENT_BIAS,
     E4M3_MAX,
     ORIG_PITCH,
     PACKED_K_BYTES,
@@ -159,11 +161,11 @@ MMA_UNIT = SF_UNIT * SF_UNIT
 # inside the E4M3 range) and V as E4M3 of v / v_scale * V8_SCALE.
 P8_SCALE = 256.0
 LOG2_P8_SCALE = math.log2(P8_SCALE)
-# Weights without an exponential: a row's tensor-core score times its integer multiplier is the
-# score in steps of 1 / SCORE_STEPS of a factor of two of the weight. STEP is one step as an
+# Probabilities without an exponential: a row's tensor-core score times its integer multiplier is the
+# score in steps of 1 / SCORE_STEPS of a factor of two of the probability. STEP is one step as an
 # FP32 subnormal, where a number of steps is its own bit pattern.
 STEP = 2.0**-149
-# Steps of the weight P8_SCALE as FP16 bits (exponent bias 15), plus half of the 128 steps
+# Steps of the probability P8_SCALE as FP16 bits (exponent bias 15), plus half of the 128 steps
 # between E4M3 values so that dropping the low seven bits rounds to nearest.
 STEPS_OF_P8_SCALE = (LOG2_P8_SCALE + 15.0) * SCORE_STEPS + 64.0
 # A number of steps times these two factors, one after the other, is the same quantity in
@@ -179,7 +181,7 @@ TAIL_LIMITS = TailLimits(cluster_ctas=2, min_keys=8, max_splits=8, helpers=True)
 # Query heads of a KV head whose leftover rows fill one packed query tile.
 PACKED_QUERY_HEADS = (2 * TILE) // PACKED_QUERY_ROWS_PER_HEAD
 # The row maximum tracks the scores that stay in P, so an exact score may exceed it. Its
-# weight exp(exact - maximum) is capped at exp(EXACT_LOGIT_CAP) so that the PV accumulator,
+# probability exp(exact - maximum) is capped at exp(EXACT_LOGIT_CAP) so that the PV accumulator,
 # which also carries MMA_UNIT, stays finite in FP32.
 EXACT_LOGIT_CAP = 60.0
 # Distance (in units of the scores) from a row's largest score to the reference its
@@ -189,7 +191,7 @@ ROW_REFERENCE_MARGIN = 2.0
 # reference is exactly 1/4, which E4M3 stores without rounding.
 ROW_REFERENCE_MARGIN_FP8 = 2.0 * LN_2
 ROW_HEADROOM_OCTAVES = 2.75
-# An E4M3 weight code is affine in the score: the weight is exact where the score falls on an
+# An E4M3 probability code is affine in the score: the probability is exact where the score falls on an
 # octave edge of the row's reference and up to 6% high in between. The rows of a tile put their
 # references at this many places inside an octave, so that this error is not the same function
 # of the score in every row: one E4M3 code (an eighth of an octave) apart, which keeps the code
@@ -199,14 +201,12 @@ ROW_REFERENCE_MARGIN_SPLIT = ROW_HEADROOM_OCTAVES * LN_2
 LOG2_P8_SCALE_SPLIT = 8.75
 # The kernel stores a probability as an E4M3 float: one sign bit, four exponent bits and three
 # mantissa bits. Its code is that bit pattern read as an integer. The lowest exponent bit has
-# the weight 8, thus the code increases by 8 each time the probability doubles:
+# the place value 8, thus the code increases by 8 each time the probability doubles:
 #   1.0 = 0 0111 000 = 56
 #   2.0 = 0 1000 000 = 64
 #   4.0 = 0 1001 000 = 72
 # The softmax path that writes the codes directly calculates the code as a linear function of
 # the score.
-PROBABILITY_EXPONENT_BIAS = 7.0
-PROBABILITY_CODES_PER_OCTAVE = 8.0
 # Added (negated) to a score to take it out of P; exp2 of it is 0 and it cannot be reached by
 # a finite score of the kernel's inputs.
 REMOVED_SCORE = 1.0e30
@@ -267,7 +267,7 @@ def _multicast_packed_kv(dst, src, full_barrier, arrival, phase, lead):
 
 
 def _reference_top(raw_headroom, code_mult) -> Float32:
-    """Landed bits of a weight at a row's reference (its peak plus `raw_headroom`, in the units
+    """Landed bits of a probability at a row's reference (its peak plus `raw_headroom`, in the units
     of the raw scores); `code_mult` is the landed bits of one raw unit."""
     peak_top = Float32(((LOG2_P8_SCALE_SPLIT + 7.0) * 2048.0 + 128.0) * STEP)
     return cute.arch.fma_packed_f32x2(
@@ -962,7 +962,7 @@ class BlackwellPlpAttentionForward:
         if not (pair and pv_fp8 and exact_keys == 0):
             raise ValueError("This kernel is the paired kernel with FP8 P and V only.")
         self.pv_fp8 = pv_fp8
-        # Paired with FP8 P: weights without an exponential, see pack_fp8.
+        # Paired with FP8 P: probabilities without an exponential, see pack_fp8.
         self.exp_free_p = pair and pv_fp8
         # With exact value rows the correction warps keep the FP pipe busy: no polynomial.
         self.exp2_poly_pairs = () if exact_keys > 0 else EXP2_POLY_PAIRS
@@ -3770,7 +3770,7 @@ class BlackwellPlpAttentionForward:
             new_row_max = Float32(0.0)
         elif cutlass.const_expr(self.direct_p_bytes and not range_path):
             # The reference is the row's peak plus its headroom, in the units of the raw scores.
-            direct_mult = octave_mult * Float32(PROBABILITY_CODES_PER_OCTAVE)
+            direct_mult = octave_mult * Float32(E4M3_CODES_PER_OCTAVE)
             if cutlass.const_expr(prepared_step == 0):
                 row_max = row_peak + raw_headroom
             else:
@@ -3778,9 +3778,7 @@ class BlackwellPlpAttentionForward:
                 if any_row_advanced:
                     row_max = cute.arch.fmax(row_max, row_peak + raw_headroom)
             offset = (
-                Float32(
-                    (LOG2_P8_SCALE_SPLIT + PROBABILITY_EXPONENT_BIAS) * PROBABILITY_CODES_PER_OCTAVE
-                )
+                Float32((LOG2_P8_SCALE_SPLIT + E4M3_EXPONENT_BIAS) * E4M3_CODES_PER_OCTAVE)
                 - row_max * direct_mult
             )
             new_row_max = Float32(0.0)
@@ -3834,7 +3832,7 @@ class BlackwellPlpAttentionForward:
                 row_max = select_ternary(row_advanced, moved_max, row_max, Float32)
                 if cutlass.const_expr(prepared_step != 1):
                     row_max = select_ternary(row_max == neg_inf, 0.0, row_max, Float32)
-            # The E4M3 convert rounds the weights when the tensor core sums them.
+            # The E4M3 convert rounds the probabilities when the tensor core sums them.
             top = Float32(
                 (
                     (LOG2_P8_SCALE_SPLIT + 7.0) * 2048.0 + 128.0
@@ -4069,7 +4067,7 @@ class BlackwellPlpAttentionForward:
             if cutlass.const_expr(self.shared_s):
                 if cutlass.const_expr(self.affine_p and not code_mult_ready):
                     mult = cute.arch.mul_packed_f32x2((mult, mult), (Float32(2.0), Float32(2.0)))[0]
-                # The row sum is the tensor core's: the weights go to P as they land, and the
+                # The row sum is the tensor core's: the probabilities go to P as they land, and the
                 # E4M3 convert rounds them.
                 for e in range(0, TILE, 4):
                     z0 = cute.arch.fma_packed_f32x2(
@@ -4711,10 +4709,10 @@ class BlackwellPlpAttentionForward:
                 ).load()
             )
 
-    def exact_weights(self, stage, rVec, smem_args, value_args, den_exact):
-        """Exact scores of this tile's selected keys as weights relative to the new row maximum.
+    def exact_probabilities(self, stage, rVec, smem_args, value_args, den_exact):
+        """Exact scores of this tile's selected keys as probabilities relative to the new row maximum.
 
-        Returns the updated exact part of the denominator, the weights (BF16, in units of
+        Returns the updated exact part of the denominator, the probabilities (BF16, in units of
         the PV accumulator) and the in-tile keys.
         """
         sQO, sKO, sVO = smem_args
@@ -4723,7 +4721,7 @@ class BlackwellPlpAttentionForward:
         d = self.head_dim
         rVec_i32 = cute.recast_tensor(rVec, dtype=Int32)
         new_max = rVec[1]
-        weights = []
+        probabilities = []
         keys = []
         for k in range(n):
             idx = rVec_i32[2 + k]
@@ -4744,15 +4742,15 @@ class BlackwellPlpAttentionForward:
             dot = _sum_tree(sums)
             exact = dot * scale - q_shift
             excess = cute.arch.fmin(exact - new_max, Float32(EXACT_LOGIT_CAP))
-            weight = cute.math.exp2(excess * LOG2_E, fastmath=True)
-            weight = select_ternary(valid, weight, 0.0, Float32)
-            # The value row is multiplied by the weight rounded to BF16; the denominator
-            # takes the same rounded weight.
-            weight = cutlass.BFloat16(weight * Float32(self.pv_unit))
-            den_exact = den_exact + Float32(weight) * Float32(1.0 / self.pv_unit)
-            weights.append(weight)
+            probability = cute.math.exp2(excess * LOG2_E, fastmath=True)
+            probability = select_ternary(valid, probability, 0.0, Float32)
+            # The value row is multiplied by the probability rounded to BF16; the denominator
+            # takes the same rounded probability.
+            probability = cutlass.BFloat16(probability * Float32(self.pv_unit))
+            den_exact = den_exact + Float32(probability) * Float32(1.0 / self.pv_unit)
+            probabilities.append(probability)
             keys.append(key)
-        return (den_exact, *weights, *keys)
+        return (den_exact, *probabilities, *keys)
 
     def o_chunk_copies(self, thr_mma, tOtO, chunk):
         """This thread's tensor-memory load and store of `chunk` accumulator columns."""
@@ -4895,7 +4893,9 @@ class BlackwellPlpAttentionForward:
             carry = Float32(0.0)
             if cutlass.const_expr(not is_first):
                 carry = cute.math.exp2((rVec[0] - rVec[1]) * LOG2_E, fastmath=True)
-            state = self.exact_weights(stage, rVec, smem_args, value_args[:3], den_exact * carry)
+            state = self.exact_probabilities(
+                stage, rVec, smem_args, value_args[:3], den_exact * carry
+            )
             den_exact = state[0]
             # The value rows of the tile are needed from here on.
             if cutlass.const_expr(value_args[3] is not None):
@@ -4938,8 +4938,8 @@ class BlackwellPlpAttentionForward:
                         sVO.iterator + state[1 + n + k] * ORIG_PITCH + i * chunk,
                         cute.make_layout(chunk),
                     ).load()
-                    weights = cute.full_like(values, state[1 + k])
-                    weighted = values.to(Float32) * weights.to(Float32)
+                    probabilities = cute.full_like(values, state[1 + k])
+                    weighted = values.to(Float32) * probabilities.to(Float32)
                     for j in cutlass.range_constexpr(chunk):
                         rO[j] = rO[j] + weighted[j]
                 cute.copy(

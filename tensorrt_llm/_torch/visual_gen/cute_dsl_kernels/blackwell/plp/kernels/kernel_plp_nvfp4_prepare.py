@@ -235,7 +235,7 @@ class _HeadStatistics:
     """What the packing kernels read of the statistics kernels' output: the largest magnitude
     of a head's rotated, centered rows, one value per head."""
 
-    # Steps of the weight's exponent per unit of the product of the stored operands, before
+    # Steps of the probability's exponent per unit of the product of the stored operands, before
     # the query's and the keys' factors.
     steps_unit = SCORE_STEPS * math.log2(math.e) * PAIR_HEADROOM * HEAD_DIM**-0.5 / SF_UNIT**2
 
