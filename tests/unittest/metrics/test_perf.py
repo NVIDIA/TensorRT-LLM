@@ -337,31 +337,42 @@ def test_logger_reports_unavailable_kv_as_na(capacity: int | None) -> None:
     assert "kv_cache_util = N/A" in messages[0]
 
 
+_UNAVAILABLE_KV_MOVEMENT = (
+    ", kv_offload_blocks = N/A, kv_offload_blocks_by_pg = N/A"
+    ", kv_onboard_blocks = N/A, kv_onboard_blocks_by_pg = N/A"
+    ", kv_host_dropped_blocks = N/A, kv_host_dropped_blocks_by_pg = N/A"
+)
+
+
 @pytest.mark.parametrize(
-    ("snapshot", "expected_field"),
+    ("snapshot", "expected_suffix"),
     [
-        ({}, None),
-        ({"numPausedRequests": 0}, "num_paused_requests = 0"),
-        ({"kvCacheStorageStats": []}, "kv_pool_group_ids = []"),
+        pytest.param({}, "", id="unavailable"),
+        pytest.param(
+            {"numPausedRequests": 0},
+            ", num_paused_requests = 0, kv_alloc_total_blocks = N/A, kv_alloc_new_blocks = N/A"
+            ", kv_pool_group_ids = N/A, kv_free_blocks = N/A, kv_free_blocks_by_pg = N/A"
+            ", kv_evictable_blocks = N/A, kv_evictable_blocks_by_pg = N/A"
+            + _UNAVAILABLE_KV_MOVEMENT,
+            id="zero-paused",
+        ),
+        pytest.param(
+            {"kvCacheStorageStats": []},
+            ", num_paused_requests = N/A, kv_alloc_total_blocks = N/A, kv_alloc_new_blocks = N/A"
+            ", kv_pool_group_ids = [], kv_free_blocks = 0, kv_free_blocks_by_pg = []"
+            ", kv_evictable_blocks = 0, kv_evictable_blocks_by_pg = []" + _UNAVAILABLE_KV_MOVEMENT,
+            id="empty-pools",
+        ),
     ],
 )
-def test_logger_omits_only_unavailable_kv_diagnostics(
-    snapshot: dict, expected_field: str | None
-) -> None:
+def test_logger_omits_only_unavailable_kv_diagnostics(snapshot: dict, expected_suffix: str) -> None:
     collector = PerfMetricsCollector()
     collector.collect_rank(snapshot, capture_iter=0)
     messages = []
     LoggerExposure(messages.append).emit(collector.collect_loop(_loop()))
 
     (line,) = messages
-    if expected_field is None:
-        assert line.endswith("kv_movement_fresh = false")
-        assert "num_paused_requests" not in line
-        assert "kv_pool_group_ids" not in line
-        assert "kv_free_blocks" not in line
-    else:
-        assert expected_field in line
-        assert "kv_free_blocks = " in line
+    assert line.endswith(f"kv_movement_fresh = false{expected_suffix}")
 
 
 def test_prometheus_missing_used_count_does_not_infer_utilization() -> None:
