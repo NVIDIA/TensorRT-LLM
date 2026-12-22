@@ -11,13 +11,11 @@ has no built-in model, so a deployment no ModelCore takes does not load.
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Literal, Tuple
+from typing import TYPE_CHECKING, Tuple
 
 import torch
-from pydantic import ValidationError
 
 from tensorrt_llm._utils import get_hf_rope_theta
-from tensorrt_llm.llmapi.utils import StrictBaseModel
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
@@ -83,12 +81,6 @@ def _expert_quant_method(pretrained_config: PretrainedConfig) -> str | None:
     if isinstance(quant, dict):
         return quant.get("quant_method")
     return getattr(quant, "quant_method", None)
-
-
-class _GlobalKVPolicy(StrictBaseModel):
-    """Ergo's target-only storage override inside model_kwargs; the engine KV dtype stays auto."""
-
-    global_kv_cache_dtype: Literal["bf16", "fp8"] = "bf16"
 
 
 def _cache_policy() -> tuple[str, bool]:
@@ -344,7 +336,19 @@ def route(
     mapping = model_config.mapping
     spec_config = model_config.spec_config
     worker_storage, recover = _cache_policy()
-    paged = worker_storage == "fp8"
+    # A worker must validate both its role and its transport even if one is missing.
+    worker = (
+        bool(os.environ.get("TRTLLM_DISAGG_ROLE")) or llm_args.cache_transceiver_config is not None
+    )
+    paged = worker_storage == "fp8" and worker
+    mixed_global = worker_storage == "fp8" and not worker
+    if recover and not worker:
+        raise NoTarget("Ergo window recovery requires a context worker")
+    if "global_kv_cache_dtype" in (llm_args.model_kwargs or {}):
+        raise NoTarget(
+            "model_kwargs.global_kv_cache_dtype cannot be combined with Ergo cache policy; "
+            "use TRTLLM_ERGO_GLOBAL_KV_CACHE_DTYPE"
+        )
     kv_cache_quant_algo = engine_kv_cache_quant_algo(model_config, llm_args)
     # The checkpoint is recognized by its config shape and its expert format. A
     # fine-tune with the same shape routes here too; the accuracy gate is what
@@ -405,7 +409,12 @@ def route(
             "first_dense_intermediate_size",
         )
     )
-    splits_evenly = all(isinstance(size, int) and size % attn_tp == 0 for size in split)
+    # Only the four-tray aggregate serves one complete KV head per pair of ranks.
+    replicate_kv = mixed_global and attn_tp == 16 and split[0] == 64 and split[1] == 8
+    splits_evenly = all(
+        isinstance(size, int) and (size % attn_tp == 0 or (index == 1 and replicate_kv))
+        for index, size in enumerate(split)
+    )
     # Grouped-query attention: each KV head serves a whole number of query heads, on a rank's
     # share as in the checkpoint. 24 query and 16 KV heads split over TP 4, but leave a rank
     # 6 query heads on 4 KV heads.
@@ -454,25 +463,18 @@ def route(
     bf16_kv = kv_cache_quant_algo is None and model_config.torch_dtype == torch.bfloat16
     prefill_graph = llm_args.prefill_cuda_graph_backend.value
 
-    # This is a deployment precision choice, never inferred from memory pressure or model size.
-    model_kwargs = llm_args.model_kwargs or {}
-    global_kv = model_kwargs.get("global_kv_cache_dtype", "bf16")
-    try:
-        policy = _GlobalKVPolicy.model_validate({"global_kv_cache_dtype": global_kv})
-    except ValidationError as exc:
-        raise NoTarget("Ergo global_kv_cache_dtype must be bf16 or fp8") from exc
-    mixed_global = policy.global_kv_cache_dtype == "fp8"
-    if (paged and "global_kv_cache_dtype" in model_kwargs) or (
-        mixed_global and worker_storage == "auto"
-    ):
-        raise NoTarget("Ergo aggregate and worker KV storage requests cannot be combined")
     # Mixed KV views bind a fixed page extent for each layer. Pool growth would invalidate it.
     if (mixed_global or paged) and llm_args.kv_cache_config.enable_kv_pool_rebalance:
         raise NoTarget("Ergo global FP8 KV requires fixed pool sizes")
+    tep16 = replicate_kv and layout == (16, 4, False, 1, 16)
     breakable = (
         prefill_graph == "breakable"
         and dspark
-        and (layout == (8, 2, False, 1, 8) or (mixed_global and layout == (4, 1, False, 1, 4)))
+        and (
+            layout == (8, 2, False, 1, 8)
+            or (mixed_global and layout == (4, 1, False, 1, 4))
+            or tep16
+        )
     )
     if mixed_global:
         cache = llm_args.kv_cache_config
@@ -525,7 +527,7 @@ def route(
         ):
             raise NoTarget(
                 "Ergo global FP8 KV requires BF16 target/draft defaults, native 32-token V2 pages, "
-                "and TEP4 or two-tray TEP8 with breakable prefill and eight-token TRTLLM DSpark"
+                "and TEP4, two-tray TEP8 or four-tray TEP16 with breakable prefill and eight-token TRTLLM DSpark"
             )
 
     # Each requirement of the ModelCore, as what this deployment has and what it would need.
@@ -675,9 +677,9 @@ def route(
                 f"attention_dp={bool(mapping.enable_attention_dp)} "
                 f"moe_tp={mapping.moe_tp_size} moe_ep={mapping.moe_ep_size}",
                 "attention TP or DP at 4 ranks in one node, at 8 ranks in one eight-GPU node "
-                "or over two four-GPU nodes, or attention DP at 16 ranks over four four-GPU "
+                "or over two four-GPU nodes, or attention DP or mixed KV TP at 16 ranks over four four-GPU "
                 "nodes, the experts over an EP group of every rank",
-                layout in _LAYOUTS,
+                layout in _LAYOUTS or tep16,
             ),
         )
         if not met

@@ -133,7 +133,7 @@ def _tcgen05_ld_red_max(row, col, num: int, *, loc=None, ip=None):
         llvm.StructType.get_literal([f32] * (num + 1)),
         [tmem.ir_value(loc=loc, ip=ip)],
         f"tcgen05.ld.red.sync.aligned.32x32b.x{num}.max.f32 {{{regs}}}, ${num}, [${num + 1}];",
-        ",".join(["=f"] * (num + 1)) + ",r",
+        ",".join(["=f"] * (num + 1)) + ",r,~{memory}",
         has_side_effects=True,
         loc=loc,
         ip=ip,
@@ -217,7 +217,7 @@ def _tma_load_2d(
         ],
         "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx"
         "::bytes [$0], [$1, {$2, $3}], [$4];",
-        "r,l,r,r,r",
+        "r,l,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -274,12 +274,14 @@ class _Geometry:
         hkv: int,
         q_tokens: int,
         multi_reqs: bool,
+        heads_per_kv: int,
     ):
         assert num_ctas >= 1 and hkv >= 1 and 1 <= q_tokens <= MAX_QT
         self.num_ctas = num_ctas
         self.hkv = hkv
         self.q_tokens = q_tokens
         self.multi_reqs = multi_reqs
+        self.heads_per_kv = heads_per_kv
         self.q_rows = q_tokens * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
 
@@ -726,6 +728,10 @@ class PagedVerifyPartials(_Geometry):
         token = r // HEADS
         tok_clamped = r_clamped // HEADS
         head_clamped = r_clamped % HEADS
+        if const_expr(self.heads_per_kv < HEADS):
+            # A replicated KV head leaves the upper query rows of each MMA tile unused.
+            valid_row = valid_row & (head_clamped < Int32(self.heads_per_kv))
+            head_clamped = cutlass.min(head_clamped, Int32(self.heads_per_kv - 1))
         quad = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
 
         g2r = cute.make_copy_atom(
@@ -737,7 +743,7 @@ class PagedVerifyPartials(_Geometry):
         frag = cute.make_rmem_tensor(cute.make_layout((HEAD_DIM,)), BFloat16)
         q_row_stride = q.stride[0]
         q_off = (req * Int32(self.q_tokens) + tok_clamped) * q_row_stride + (
-            kv_head * Int32(HEADS) + head_clamped
+            kv_head * Int32(self.heads_per_kv) + head_clamped
         ) * Int32(HEAD_DIM)
         src = cute.make_tensor(
             q.iterator + cute.assume(q_off, divby=HEAD_DIM),
@@ -773,6 +779,7 @@ class PagedVerifyPartials(_Geometry):
             vs = [v0, v1]
 
             if tile_start + TILE > new_from:
+                last_visible = row_lim - tile_start
                 tmax = Float32(NEG_INF)
                 for c in cutlass.range_constexpr(4):
                     for e in cutlass.range_constexpr(0, 32, 2):
@@ -782,8 +789,8 @@ class PagedVerifyPartials(_Geometry):
                             (scale_log2, scale_log2),
                             (neg_max, neg_max),
                         )
-                        x0 = cutlass.select_(tile_start + k <= row_lim, x0, Float32(NEG_INF))
-                        x1 = cutlass.select_(tile_start + k + 1 <= row_lim, x1, Float32(NEG_INF))
+                        x0 = cutlass.select_(last_visible >= k, x0, Float32(NEG_INF))
+                        x1 = cutlass.select_(last_visible >= k + 1, x1, Float32(NEG_INF))
                         s[k] = x0
                         s[k + 1] = x1
                         tmax = cute.arch.fmax(tmax, cute.arch.fmax(x0, x1))
@@ -872,7 +879,9 @@ class PagedVerifyReduce(_Geometry):
             cute.recast_ptr(workspace.iterator, dtype=Float32),
             cute.make_layout((SLOT_F, self.q_rows, self.num_ctas, self.hkv)),
         )
-        rows = parts[None, row, None, kv_head]
+        token = row // self.heads_per_kv
+        head = row % self.heads_per_kv
+        rows = parts[None, token * HEADS + head, None, kv_head]
         per_warp = (self.num_ctas + MERGE_WARPS - 1) // MERGE_WARPS
         vbuf = cute.make_rmem_tensor(cute.make_layout((4, per_warp)), Float32)
         vbuf.fill(0.0)
@@ -919,11 +928,11 @@ class PagedVerifyReduce(_Geometry):
                 part = cute.local_tile(red[None, wi], (4,), (lane,)).load()
                 res.store(res.load() + part * cute.arch.shuffle_sync(f, wi))
             inv = cutlass.select_(tot > Float32(0.0), cute.arch.rcp_approx(tot), Float32(0.0))
-            token = row // HEADS
             if const_expr(MULTI_REQS):
                 token += req * Int32(self.q_tokens)
-            head = row % HEADS
-            dst = cute.local_tile(out[token, kv_head * Int32(HEADS) + head, None], (4,), (lane,))
+            dst = cute.local_tile(
+                out[token, kv_head * Int32(self.heads_per_kv) + head, None], (4,), (lane,)
+            )
             dst.store((res.load() * inv).to(BFloat16))
 
 
@@ -936,10 +945,10 @@ PagedVerifyReduce.kernel.set_name_prefix(
 
 
 class _PagedVerify(_Geometry):
-    def __init__(self, num_ctas: int, hkv: int, rows: int, multi: bool) -> None:
-        super().__init__(num_ctas, hkv, rows, multi)
-        self.partials = PagedVerifyPartials(num_ctas, hkv, rows, multi)
-        self.merge = PagedVerifyReduce(num_ctas, hkv, rows, multi)
+    def __init__(self, num_ctas: int, hkv: int, rows: int, multi: bool, heads_per_kv: int) -> None:
+        super().__init__(num_ctas, hkv, rows, multi, heads_per_kv)
+        self.partials = PagedVerifyPartials(num_ctas, hkv, rows, multi, heads_per_kv)
+        self.merge = PagedVerifyReduce(num_ctas, hkv, rows, multi, heads_per_kv)
 
     @cute.jit
     def __call__(
@@ -968,14 +977,16 @@ class _PagedVerify(_Geometry):
             min_blocks_per_mp=1,
         )
         self.merge.kernel(seq_lens, out, workspace).launch(
-            grid=(self.q_rows, seq_lens.shape[0], self.hkv),
+            grid=(self.q_tokens * self.heads_per_kv, seq_lens.shape[0], self.hkv),
             block=(32 * MERGE_WARPS, 1, 1),
             stream=stream,
         )
 
 
-def _compile(q_tokens: int, multi_reqs: bool, hkv: int, num_ctas: int) -> Callable[..., None]:
-    hq = hkv * HEADS
+def _compile(
+    q_tokens: int, multi_reqs: bool, hkv: int, num_ctas: int, heads_per_kv: int
+) -> Callable[..., None]:
+    hq = hkv * heads_per_kv
     reqs_dim = cute.sym_int32() if multi_reqs else 1
     tok_dim = cute.sym_int32() if multi_reqs else q_tokens
     q_fake = make_fake_tensor(
@@ -1004,7 +1015,7 @@ def _compile(q_tokens: int, multi_reqs: bool, hkv: int, num_ctas: int) -> Callab
     sl_fake = make_fake_tensor(Int32, (reqs_dim,), (cute.sym_int64(),))
     ws_fake = make_fake_tensor(Uint8, (cute.sym_int32(),), (1,), assumed_align=16)
     return cute.compile(
-        _PagedVerify(num_ctas, hkv, q_tokens, multi_reqs),
+        _PagedVerify(num_ctas, hkv, q_tokens, multi_reqs, heads_per_kv),
         q_fake,
         kv_fake,
         bt_fake,
@@ -1023,12 +1034,17 @@ class PagedVerifyPlan:
 
     rows: int
     kv_heads: int
+    heads_per_kv: int
     workspace: torch.Tensor
     single: Callable[..., None]
     batched: Callable[..., None]
 
     @classmethod
-    def build(cls, device: torch.device, rows: int, kv_heads: int) -> "PagedVerifyPlan":
+    def build(
+        cls, device: torch.device, rows: int, kv_heads: int, heads_per_kv: int = HEADS
+    ) -> "PagedVerifyPlan":
+        if heads_per_kv != HEADS and (kv_heads, heads_per_kv) != (1, 4):
+            raise ValueError("Four queries per KV head require one local KV head")
         if rows not in (1, 9) or kv_heads not in (1, 2) or device.type != "cuda":
             raise ValueError("paged verification requires one or nine rows and one or two KV heads")
         with torch.cuda.device(device):
@@ -1046,9 +1062,10 @@ class PagedVerifyPlan:
             return cls(
                 rows,
                 kv_heads,
+                heads_per_kv,
                 torch.empty(nbytes, device=device, dtype=torch.uint8),
-                _compile(rows, False, kv_heads, num_ctas),
-                _compile(rows, True, kv_heads, num_ctas),
+                _compile(rows, False, kv_heads, num_ctas, heads_per_kv),
+                _compile(rows, True, kv_heads, num_ctas, heads_per_kv),
             )
 
     def run(

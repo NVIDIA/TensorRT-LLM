@@ -45,9 +45,10 @@ def test_certified_cells(cell: Cell, certifying) -> None:  # noqa: F811
     cu_q = i32(tuple(accumulate(qs, initial=0)))
     cu_kv = i32(tuple(accumulate(kvs, initial=0)))
     lengths = i32(kvs)
-    q = torch.randn((sum(qs), 1280 * h), device="cuda", dtype=torch.bfloat16, generator=g)[
-        :, : 1024 * h
-    ].unflatten(-1, (8 * h, 128))
+    heads = cell.spec.get("group", 8) * h
+    q = torch.randn(
+        (sum(qs), heads + 2 * h, 128), device="cuda", dtype=torch.bfloat16, generator=g
+    )[:, :heads]
 
     def staged():
         return (
