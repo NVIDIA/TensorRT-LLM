@@ -1034,11 +1034,13 @@ def _test_moe_multi_gpu(
     swiglu_alpha: float = 1,
     swiglu_beta: float = 0,
     swiglu_limit: float = float("inf"),
+    worker_entry=_moe_worker_entry,
 ):
     """
     Test MoE module with multi-GPU support.
 
     Args:
+        worker_entry: Rank-local setup and forward pass with the reference check.
         executor: Shared module-scoped MPIPoolExecutor (see moe_multi_gpu_executor)
         comm_method_type: Communication method type
         impl_id: Full registered implementation ID
@@ -1062,7 +1064,7 @@ def _test_moe_multi_gpu(
     mapping = _create_mapping_for_parallel_mode(world_size, parallel_mode)
 
     results = executor.map(
-        _moe_worker_entry,
+        worker_entry,
         *zip(
             *[
                 (
@@ -1089,6 +1091,72 @@ def _test_moe_multi_gpu(
     )
     for r in results:
         assert r is None
+
+
+def _dedup_worker_entry(*args: object) -> None:
+    """Use the same dedup geometry for symmetric workspace sizing and execution."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as mega
+
+    default = mega._default_megamoe_tactic_for_key
+
+    def select(key: tuple, *, num_tokens: int, combine_dedup: bool = True) -> tuple:
+        plain = default(key, num_tokens=num_tokens, combine_dedup=False)
+        return mega._with_combine_dedup(plain) if combine_dedup else plain
+
+    create_config = _create_model_config
+
+    def configure(**kwargs: object) -> ModelConfig:
+        config = create_config(**kwargs)
+        config.pretrained_config.architectures = ["DeepseekV4ForCausalLM"]
+        return config
+
+    # Each token visits two experts on each of two ranks. Unit weights keep the
+    # post-FC2 reference exact when dedup applies the weights before quantization.
+    def routes(
+        self: DeepSeekV3MoeRoutingMethod,
+        logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = torch.arange(logits.shape[0], device=logits.device, dtype=torch.int32)
+        first = (rows * 2 + 4 * mpi_rank()) % 16
+        ids = torch.stack([first, first + 1, (first + 4) % 16, (first + 5) % 16], dim=1)
+        return ids, torch.ones_like(ids, dtype=torch.float32)
+
+    with (
+        patch(__name__ + "._create_model_config", configure),
+        patch.object(DeepSeekV3MoeRoutingMethod, "apply", routes),
+        patch.object(mega, "_default_megamoe_tactic_for_key", select),
+        patch.object(mega, "_MEGAMOE_LAUNCHED_TACTICS", {}),
+    ):
+        mega.record_megamoe_launched_tactics(True)
+        try:
+            _moe_worker_entry(*args)
+            launched = mega._MEGAMOE_LAUNCHED_TACTICS
+            assert launched and all(tactic[-1] for tactic in launched.values())
+        finally:
+            mega.record_megamoe_launched_tactics(False)
+
+
+@pytest.mark.gpu4
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 4 or get_sm_version() != 103, reason="needs four SM103 GPUs"
+)
+@pytest.mark.threadleak(enabled=False)
+def test_megamoe_dedup_accumulator_reuse(moe_multi_gpu_executor: MPIPoolExecutor) -> None:
+    """Exercise repeated FC2 handoffs and rank-local combine destinations against the MoE reference."""
+    _test_moe_multi_gpu(
+        moe_multi_gpu_executor,
+        MEGAMOE_IGNORE_COMM_METHOD,
+        "trtllm.cutedsl.mega_moe.nvfp4",
+        QuantAlgo.NVFP4,
+        torch.bfloat16,
+        world_size=4,
+        model_config=MoeModelConfig(16, 4, 1024, 1024),
+        seq_len=1024,
+        routing_method_cls=DeepSeekV3MoeRoutingMethod,
+        dtype_routing_logits=torch.float32,
+        worker_entry=_dedup_worker_entry,
+    )
 
 
 # ============================================================================
