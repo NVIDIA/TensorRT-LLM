@@ -110,8 +110,17 @@ class GenPreemption:
     laxity_min_frac, laxity_resume_frac = 0.02, 0.01  # x D
     laxity_max_pauses, below_target_max_pauses = 8, 3
 
-    def __init__(self, settings: GenPreemptionConfig, max_num_active_requests: int) -> None:
+    def __init__(
+        self,
+        settings: GenPreemptionConfig,
+        max_num_active_requests: int,
+        *,
+        forward_capacity: Optional[int] = None,
+    ) -> None:
         self.settings = settings
+        self._forward_capacity = (
+            max_num_active_requests if forward_capacity is None else forward_capacity
+        )
         self.slo = settings.target_output_tps is not None
         self.max_paused = paused_cap(max_num_active_requests)
         self._reqs: dict[int, _Req] = {}
@@ -170,7 +179,20 @@ class GenPreemption:
         gen_queue = isinstance(waiting_queue, GenAdmissionWaitingQueue)
         self.observe(active_requests, now, gen_queue and waiting_queue.target_s is not None)
         num_active -= len(self._paused)
-        num_active += self._resume(capacity - num_active)
+        # Handoff and prefetch slots can admit transfers but cannot run a decode.
+        # Resuming into a full forward must go through the forced-resume deadline.
+        free_slots = capacity - num_active
+        if self._paused and free_slots > 0 and capacity > self._forward_capacity:
+            receiving = sum(
+                req.state
+                in (
+                    LlmRequestState.DISAGG_GENERATION_INIT,
+                    LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+                )
+                for req in active_requests
+            )
+            free_slots = min(free_slots, self._forward_capacity - (num_active - receiving))
+        num_active += self._resume(free_slots)
         if num_active >= capacity and gen_queue:
             victim = self._victim(active_requests, waiting_queue.num_at_risk(self.slack_s))
             if victim is not None:
@@ -417,4 +439,10 @@ def create_gen_preemption(executor, settings: Optional[GenPreemptionConfig]):
             logger.info(f"[gen_preempt] GEN slot preemption (pause in place) enabled: {settings}")
         else:
             logger.warning(f"[gen_preempt] GEN slot preemption disabled: {reason}")
-    return None if reason else GenPreemption(settings, executor.max_num_active_requests)
+    if reason:
+        return None
+    return GenPreemption(
+        settings,
+        executor.max_num_active_requests,
+        forward_capacity=executor.scheduler.max_num_requests,
+    )

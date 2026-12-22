@@ -747,6 +747,10 @@ void tb::BasePeftCacheManagerBindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def("is_task_cached", &tb::PeftCacheManager::isTaskCached, nb::arg("taskId"),
             nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "has_active_device_ref",
+            [](tb::PeftCacheManager const& self, uint64_t taskId) { return self.getActiveTasks().count(taskId) != 0; },
+            nb::arg("taskId"))
         .def("is_task_cached_device", &tb::PeftCacheManager::isTaskCachedDevice, nb::arg("taskId"),
             nb::call_guard<nb::gil_scoped_release>()) // ;
         .def("configure_data_type", &tb::PeftCacheManager::configureDataType, nb::arg("data_type"),

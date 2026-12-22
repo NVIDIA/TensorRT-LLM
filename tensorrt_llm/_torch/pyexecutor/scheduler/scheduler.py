@@ -75,6 +75,14 @@ def _call_with_optional_summary(
     return fn(*args, cached_summary=cached_summary)
 
 
+def request_lifetime(req: LlmRequest) -> object:
+    """Identify one request without keeping its tensors alive after cancellation."""
+    token = getattr(req, "py_scheduler_lifetime", None)
+    if token is None:
+        token = req.py_scheduler_lifetime = object()
+    return token
+
+
 class SchedulerOutput(
     namedtuple(
         "_SchedulerOutputBase",
@@ -89,6 +97,7 @@ class SchedulerOutput(
             "scheduled_mm_encoder_items",
             "recompute_paused_requests",
             "failed_requests",
+            "kv_blocked_ids",
         ],
     )
 ):
@@ -98,6 +107,7 @@ class SchedulerOutput(
     ``recompute_paused_requests`` defaults to a fresh empty list so existing
     V1 schedulers can keep constructing the original six-field output.
     ``failed_requests`` carries V2 admission failures for executor cleanup.
+    ``kv_blocked_ids`` identifies decodes blocked on KV allocation in this pass only.
     """
 
     __slots__ = ()
@@ -113,6 +123,7 @@ class SchedulerOutput(
         scheduled_mm_encoder_items: dict[int, list[int]] | None = None,
         recompute_paused_requests: RequestList | None = None,
         failed_requests: RequestList | None = None,
+        kv_blocked_ids: frozenset[int] = frozenset(),
     ):
         return super(SchedulerOutput, cls).__new__(
             cls,
@@ -125,6 +136,7 @@ class SchedulerOutput(
             scheduled_mm_encoder_items,
             [] if recompute_paused_requests is None else recompute_paused_requests,
             [] if failed_requests is None else failed_requests,
+            kv_blocked_ids,
         )
 
 
@@ -278,8 +290,8 @@ class ScheduledRequests:
     selected for encoder execution this iteration (only items whose encoder
     outputs are still missing). ``None`` when no items were scheduled."""
     paused_in_place_ids: frozenset[int]
-    """Generation requests paused in place or displaced by a forced resume:
-    left out of this batch, but their drafter state must be kept."""
+    """Resident generation requests absent from this batch due to a policy
+    pause, forced displacement, or KV pressure. Keep their drafter state."""
 
     def __init__(self):
         self.attention_dp_phase: RemoteTailPhase | None = None
@@ -519,6 +531,7 @@ class SerializableSchedulerOutput:
     """Request ids of recompute-paused requests."""
     failed_requests: list[int] = dataclasses.field(default_factory=list)
     """Requests whose resource admission stalled past the scheduler limit."""
+    paused_in_place_ids: frozenset[int] = frozenset()
 
     @classmethod
     def from_scheduler_result(
@@ -548,6 +561,7 @@ class SerializableSchedulerOutput:
                 req.request_id for req in scheduled_requests.recompute_paused_requests
             ],
             failed_requests=[req.request_id for req in scheduled_requests.failed_requests],
+            paused_in_place_ids=scheduled_requests.paused_in_place_ids,
         )
 
     def to_scheduler_result(
@@ -574,6 +588,7 @@ class SerializableSchedulerOutput:
         scheduled_requests.recompute_paused_requests = [
             id_to_request[req_id] for req_id in self.recompute_paused_requests
         ]
+        scheduled_requests.paused_in_place_ids = self.paused_in_place_ids
         scheduled_requests.failed_requests = [
             id_to_request[req_id] for req_id in self.failed_requests
         ]
@@ -885,6 +900,10 @@ class MultimodalScheduler(RequestScheduler):
 
     def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
         self.scheduler.set_adp_prefill_cap(max_tokens)
+
+    @property
+    def context_prefetch_candidates(self) -> Optional[RequestList]:
+        return getattr(self.scheduler, "context_prefetch_candidates", None)
 
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(

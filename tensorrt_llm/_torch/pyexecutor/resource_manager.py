@@ -3609,5 +3609,9 @@ class PeftCacheManager(BaseResourceManager):
         self._batch_peft_table = None
         return batch_peft_table
 
+    def has_active_device_ref(self, task_id: int) -> bool:
+        """The executor thread owns both the active map and admission decisions."""
+        return self.impl.has_active_device_ref(task_id)
+
     def is_task_cached_device(self, task_id: int) -> bool:
         return self.impl.is_task_cached_device(task_id)
