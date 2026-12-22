@@ -385,6 +385,8 @@ def _logic_attention_layer_push(rank: int, world_size: int) -> None:
     reference.load_state_dict(weights, strict=True)
     candidate.load_state_dict(weights, strict=True)
     assert candidate._peer_push and reference._peer_push
+    assert isinstance(reference.attn, H3UlyssesPeerWriteAttention)
+    assert isinstance(candidate.attn, H3UlyssesPeerWriteAttention)
     unprepared = reference.attn.peer_write
     exchange = prepared_exchange(runtime, vgm.ulysses_group)
     with released_on_success(runtime.cleanup):

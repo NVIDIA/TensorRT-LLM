@@ -590,11 +590,12 @@ class MiniMaxH3TransformerBlock(nn.Module):
         valid_seq_len: Optional[int] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         token_tags: Optional[torch.Tensor] = None,
-        step_context: H3StepContext | None = None,
         precomputed_mod: Optional[torch.Tensor] = None,
         prev_ff_output: Optional[torch.Tensor] = None,
         prev_gate_mlp: Optional[torch.Tensor] = None,
         defer_mlp_residual: bool = False,
+        *,
+        step_context: H3StepContext | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self._can_use_fused_adaln(hidden_states):
             return self._forward_fused_adaln(
@@ -1274,9 +1275,10 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         static_context: Optional[MiniMaxH3StaticContext] = None,
         vsa_metadata: H3VSAMetadata | None = None,
         precomputed_adaln: Optional[MiniMaxH3StepAdaLN] = None,
-        step_context: H3StepContext | None = None,
         stack_cache: Callable[[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]], torch.Tensor]
         | None = None,
+        *,
+        step_context: H3StepContext | None = None,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor]:
         """Predict packed velocities using native conditioning and normalized attention time.
 

@@ -3,6 +3,7 @@
 """CPU-only unit tests for MiniMax-H3 V2 cross-step AdaLN precompute and layout-info fast paths."""
 
 import math
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -572,4 +573,42 @@ def test_h3_transformer_propagates_step_context_and_cuda_graph_extra_keys(
         ("refiner", "bf16", None),
         ("trunk", "bf16", None),
         ("trunk", "quant", H3StepContext(denoise_step=(10, 20), attention_quant_ignored=False)),
+    ]
+
+    recorded.clear()
+    stack_cache_calls = 0
+
+    def _positional_stack_cache(
+        x: torch.Tensor,
+        run_blocks: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        nonlocal stack_cache_calls
+        stack_cache_calls += 1
+        return run_blocks(x)
+
+    with torch.inference_mode():
+        model(
+            v_lat,
+            a_lat,
+            prompt,
+            torch.tensor([1.0]),
+            u_ts,
+            ts_idx,
+            layout.token_tags,
+            layout.position_ids,
+            layout.video_indices,
+            layout.audio_indices,
+            layout.text_indices,
+            None,
+            False,
+            None,
+            None,
+            None,
+            _positional_stack_cache,
+        )
+
+    assert stack_cache_calls == 1
+    assert recorded == [
+        ("refiner", "quant", None),
+        ("trunk", "quant", None),
     ]
