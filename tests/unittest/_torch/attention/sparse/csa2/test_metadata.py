@@ -1283,7 +1283,8 @@ def compressed_prefill_metadata(monkeypatch):
     "budget,count,groups",
     [
         (1 << 31, 16_304, 1),
-        (1 << 29, 16_303, 2),
+        (1 << 29, 8_225, 2),  # Only the last rank needs a second tile.
+        (1 << 23, 16_257, 128),  # A fixed stride of 128 leaves one row in the last tile.
         (1 << 29, 8192, 1),
         (1 << 28, 8192, 2),
     ],
@@ -1301,6 +1302,8 @@ def test_compressed_prefill_tiles_fit_each_tp_rank(
         plans.append(metadata.csa2_indexer_groups[0])
         assert len(plans[-1]) == groups
 
+    group_rows = [group.last - group.first for group in plans[0]]
+    assert max(group_rows) - min(group_rows) <= 1
     cursor = 0
     for shards in zip(*plans):
         first, last = shards[0].first, shards[0].last

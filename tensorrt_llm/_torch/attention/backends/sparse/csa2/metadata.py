@@ -940,6 +940,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         whole = (prefix, step)
                         step = end - begin
                 count = end - begin
+                tiles = ceil_div(count, step)
+                extra_rows = 0
                 if (
                     not fixed
                     and not decoded
@@ -949,19 +951,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     and self.mapping is not None
                     and self.mapping.cp_size == 1
                 ):
-                    # Apply the TP threshold to the request before tiling. The largest
-                    # shard determines how many local logits tiles are needed. Balance
-                    # the global groups so even the tail can use the same TP split.
+                    # Apply the TP threshold before tiling. Size the tiles for the largest shard.
                     _, _, sizes = _split_prefill_queries(count, self.mapping, split_threshold)
                     if sizes is not None:
-                        tiles = ceil_div(max(sizes), step)
-                        balanced = ceil_div(count, tiles)
-                        tail = count - (tiles - 1) * balanced
-                        if tail >= len(sizes):
-                            step = balanced
-                            split_threshold = min(split_threshold, tail)
-                for start in range(begin, end, step):
-                    stop = min(start + step, end)
+                        tp_tiles = ceil_div(max(sizes), step)
+                        rows_per_tile, remainder = divmod(count, tp_tiles)
+                        if rows_per_tile >= len(sizes):
+                            # Give the first tiles one extra row each so all ranks share every tile.
+                            tiles = tp_tiles
+                            step, extra_rows = rows_per_tile, remainder
+                            split_threshold = min(split_threshold, step)
+                stop = begin
+                for tile in range(tiles):
+                    start = stop
+                    stop = min(end, start + step + int(tile < extra_rows))
                     width = (
                         max_positions
                         if fixed
