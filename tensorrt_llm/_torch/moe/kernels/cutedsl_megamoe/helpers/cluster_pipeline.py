@@ -30,22 +30,31 @@ The cluster-scope acquire is a relaxed cluster-scope ``mbarrier.try_wait`` follo
 ``fence.acquire.sync_restrict::shared::cluster.cluster``, the PTX ISA's acquire pattern for an
 observed release (memory consistency model, release and acquire patterns). The
 ``.acquire.cluster`` qualifier on the wait itself would give the same ordering, but the
-assembler then adds an L1 invalidation after every try of the wait loop; the restricted fence
-after the loop costs nothing in the generated code.
+assembler then adds an L1 invalidation after every try of the wait loop.
 """
 
-from typing import Union
+from dataclasses import fields
+from typing import Any, Optional, Union
 
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
+from cutlass._mlir import ir
 from cutlass._mlir.dialects import nvvm as _nvvm
-from cutlass.cutlass_dsl import Int32
+from cutlass.cutlass_dsl import Boolean, Int32, dsl_user_op
 from cutlass.experimental import primitives as prims
 
 
-def _is_static_single_cta(cluster_size: Union[int, Int32, None]) -> bool:
-    return isinstance(cluster_size, int) and cluster_size == 1
+@cute.jit
+def mbarrier_wait_relaxed_cluster(mbar_ptr: cute.Pointer, phase: Int32) -> None:
+    """Wait for completion at cluster scope without acquiring shared memory."""
+    phase_complete = prims.mbarrier_try_wait_parity(
+        mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
+    )
+    while not phase_complete:
+        phase_complete = prims.mbarrier_try_wait_parity(
+            mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
+        )
 
 
 @cute.jit
@@ -58,14 +67,79 @@ def mbarrier_wait_acquire_cluster(mbar_ptr: cute.Pointer, phase: Int32) -> None:
     Spins on ``mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64`` (the default wait's
     suspend hint) and then issues ``fence.acquire.sync_restrict::shared::cluster.cluster``.
     """
-    phase_complete = prims.mbarrier_try_wait_parity(
-        mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
-    )
-    while not phase_complete:
-        phase_complete = prims.mbarrier_try_wait_parity(
-            mbar_ptr, phase, scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED
-        )
+    mbarrier_wait_relaxed_cluster(mbar_ptr, phase)
     prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+
+
+class _AccumulatorPipeline(pipeline.PipelineUmmaAsync):
+    """Order TMEM after each acquire or wait, including a successful probe."""
+
+    @dsl_user_op
+    def producer_acquire(
+        self, state: pipeline.PipelineState, try_acquire_token: Optional[Boolean] = None,
+        *, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None,
+    ) -> None:
+        super().producer_acquire(state, try_acquire_token, loc=loc, ip=ip)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+
+    @dsl_user_op
+    def consumer_wait(
+        self, state: pipeline.PipelineState, try_wait_token: Optional[Boolean] = None,
+        *, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None,
+    ) -> None:
+        super().consumer_wait(state, try_wait_token, loc=loc, ip=ip)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+
+
+class _TwoCtaUmmaPipeline(_AccumulatorPipeline):
+    """Both CTAs return the TMEM stage to the leader. Keep CUTLASS full-barrier acquires."""
+
+    @dsl_user_op
+    def producer_try_acquire(
+        self, state: pipeline.PipelineState, *, loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> Boolean:
+        return prims.mbarrier_wait_parity(
+            self.sync_object_empty.get_barrier(state.index), state.phase, prims.MBarrierWait.TEST,
+            scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED, loc=loc, ip=ip,
+        )
+
+    @cute.jit
+    def producer_acquire(
+        self, state: pipeline.PipelineState, try_acquire_token: Boolean = False,
+        *, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None,
+    ) -> None:
+        if not try_acquire_token:
+            mbarrier_wait_relaxed_cluster(self.sync_object_empty.get_barrier(state.index), state.phase)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+
+    @dsl_user_op
+    def consumer_release(
+        self, state: pipeline.PipelineState, *, loc: Optional[ir.Location] = None,
+        ip: Optional[ir.InsertionPoint] = None,
+    ) -> None:
+        cute.arch.mbarrier_arrive(
+            self.sync_object_empty.get_barrier(state.index), self.consumer_mask,
+            relaxed=True, scope=_nvvm.MemScopeKind.CLUSTER, loc=loc, ip=ip,
+        )
+
+
+def make_accumulator_pipeline(**kwargs: Any) -> pipeline.PipelineUmmaAsync:
+    """Build the local MegaMoE accumulator pipeline.
+
+    Args:
+        **kwargs: CUTLASS PipelineUmmaAsync.create arguments.
+
+    Wait and acquire fence TMEM. Callers drain and fence loads before release.
+    Only the 2-CTA empty barrier is remote. It carries no shared or global data.
+    """
+    pipe = pipeline.PipelineUmmaAsync.create(**kwargs)
+    cls = _AccumulatorPipeline if pipe.consumer_mask is None else _TwoCtaUmmaPipeline
+    return cls(**{field.name: getattr(pipe, field.name) for field in fields(pipe)})
+
+
+def _is_static_single_cta(cluster_size: Union[int, Int32, None]) -> bool:
+    return isinstance(cluster_size, int) and cluster_size == 1
 
 
 @cute.jit
@@ -162,6 +236,7 @@ def producer_tail_cluster(
 
 
 __all__ = [
+    "make_accumulator_pipeline",
     "consumer_release_cluster",
     "consumer_wait_cluster",
     "mbarrier_wait_acquire_cluster",

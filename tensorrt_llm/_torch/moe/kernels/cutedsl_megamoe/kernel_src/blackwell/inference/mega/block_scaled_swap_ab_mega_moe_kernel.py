@@ -2375,8 +2375,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         )
         finalize_barrier = pipeline.NamedBarrier(barrier_id=13, num_threads=finalize_barrier_thread_count)
 
-        if warp_idx == self.scheduler_warp_id:
+        # Scheduler, MMA and TMA share a warpgroup, including in the wide layout.
+        if (warp_idx >= len(self.epilogue_warp_ids)) & (warp_idx < self.transfer_warp_idx_start):
             cute.arch.warpgroup_reg_dealloc(self.scheduler_register_count)
+
+        if warp_idx == self.scheduler_warp_id:
             iket.range_push("mega.scheduler")
             iket.range_push("scheduler.register_group")
             scheduler.initialize_fallback_group()
@@ -2443,7 +2446,6 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.tma_a_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("mega.tma_a")
             sched_consumer = scheduler.make_consumer()
             self._mainloop.run_tma_a(
@@ -2464,7 +2466,6 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.tma_b_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("mega.tma_b")
             sched_consumer = scheduler.make_consumer()
             self._mainloop.run_tma_b(
@@ -2495,7 +2496,6 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             iket.range_pop()
 
         if warp_idx == self.mma_warp_id:
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
             iket.range_push("mega.mma")
             sched_consumer = scheduler.make_consumer()
             self._mainloop.run_mma(
@@ -2544,6 +2544,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 self.token_comm.relay_landing_tensor(self._device_workspace),
                 self.token_comm.fc2_done_fanout(self._device_workspace, peer_rank_ptr_mapper),
                 shared_args if cutlass.const_expr(self.fuse_shared) else None,
+                metadata_router=self.token_comm._router,
+                device_workspace=self._device_workspace,
             )
             tmem_allocator.relinquish_alloc_permit()
             tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)

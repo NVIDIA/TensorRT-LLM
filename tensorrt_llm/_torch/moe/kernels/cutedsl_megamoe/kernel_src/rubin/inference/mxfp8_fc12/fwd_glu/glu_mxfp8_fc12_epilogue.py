@@ -20,6 +20,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import Float32
 from cutlass.cutlass_dsl import Int64
+from cutlass.experimental import primitives as prims
 
 from ......communication.token_protocol import TokenSrcMetadata
 from ......helpers.flag_batch import GpuReleaseFlagBatchTracker
@@ -1509,6 +1510,7 @@ class GluMxfp8Epilogue:
         """Release the acc pipeline consumer."""
         if is_release:
             cute.arch.fence_view_async_tmem_load()
+            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
