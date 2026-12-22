@@ -51,6 +51,9 @@ def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh
         if hot_pools is None and movements is None
         else tuple(sorted(set(hot_pools or ()) | set(movements or ())))
     )
+    if groups is None and all(value == "N/A" for value in fields.values()):
+        return ""
+
     fields["kv_pool_group_ids"] = (
         "N/A" if groups is None else "/".join(map(str, groups)) if groups else "[]"
     )
@@ -63,7 +66,7 @@ def _kv_diagnostics(snapshot: Mapping[MetricKey, MetricValue], *, movement_fresh
         fields[name], fields[f"{name}_by_pg"] = _pool_counts(
             movements if movement_fresh else None, groups, source
         )
-    return ", ".join(f"{name} = {value}" for name, value in fields.items())
+    return "".join(f", {name} = {value}" for name, value in fields.items())
 
 
 def _format_pool_list(values: Sequence[float | None]) -> str:
@@ -169,7 +172,7 @@ class LoggerExposure:
             f"kv_capture_iter = {_format_count(snapshot.get('captureIter'))}, "
             f"kv_capture_time = {capture_text}, "
             f"kv_snapshot_fresh = {str(snapshot_fresh).lower()}, "
-            f"kv_movement_fresh = {str(movement_fresh).lower()}, "
+            f"kv_movement_fresh = {str(movement_fresh).lower()}"
             f"{diagnostic_text}"
         )
         self._previous_rank_snapshot = snapshot
