@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 
 if __package__:
@@ -35,6 +36,7 @@ _LOG = logging.getLogger("vendor-bot")
 _STATE_FILE = "state.sqlite"
 _STOP = threading.Event()
 _HEARTBEAT_SECONDS = 30
+_REVIEW_HOST = "tensorrt-llm-review-bot.sc2-paas.nvidia.com"
 _FEEDBACK_KEY = re.compile(r"<!-- vendor-bot-feedback:v1 ([0-9a-f]{64}) -->")
 _FEEDBACK_BASE = re.compile(r"<!-- vendor-bot-base:v1 ([^\s<>]+) -->")
 
@@ -58,7 +60,13 @@ def _now() -> str:
 def _summary(error: object) -> str:
     """Keep diagnostics single-line; exclude YAML excerpts and authentication secrets."""
     text = str(error).splitlines()[0] if str(error) else type(error).__name__
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+    for name in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "INFERENCE_API_KEY",
+    ):
         if os.environ.get(name):
             text = text.replace(os.environ[name], "[REDACTED]")
     text = re.sub(r"https?://[^\s/]+@", "https://[REDACTED]@", text)
@@ -910,6 +918,31 @@ class Monitor:
             timeout=3600,
         )
 
+    def _request_agent_review(self, number: int) -> None:
+        """Request an advisory review once, without blocking promotion on service errors."""
+        # The review API accepts only PR numbers in NVIDIA/TensorRT-LLM.
+        key = os.environ.get("INFERENCE_API_KEY", "").strip()
+        if not key or self.gh.consumer_repo.lower() != "nvidia/tensorrt-llm":
+            return
+        try:
+            with contextlib.closing(HTTPSConnection(_REVIEW_HOST, timeout=10)) as connection:
+                connection.request(
+                    "POST",
+                    "/api/review",
+                    body=json.dumps({"prs": [number]}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                )
+                with connection.getresponse() as response:
+                    status = response.status
+        except (HTTPException, OSError, ValueError) as error:
+            # Do not log headers, response bodies, or exceptions that can contain credentials.
+            _LOG.warning("PR #%d: review request failed (%s)", number, type(error).__name__)
+            return
+        if 200 <= status < 300:
+            _LOG.info("PR #%d: requested agent review", number)
+        else:
+            _LOG.warning("PR #%d: review request failed (HTTP %d)", number, status)
+
     def _publish(self, arguments: argparse.Namespace, plan: promote.Promotion) -> None:
         number = plan.number
         if plan.completed_pr is not None:
@@ -921,7 +954,7 @@ class Monitor:
             return
         self.progress.operation("publishing_promotion", number)
         self._transition(number, "promoting", "create or resume verified lock-only promotion")
-        followup = promote._publish(arguments, self.gh, plan)
+        followup = promote._publish(arguments, self.gh, plan, on_created=self._request_agent_review)
         self.store.put(f"promotion:{number}", followup["number"])
         latest = self.gh.get(f"{self.prefix}/pulls/{followup['number']}")
         if latest.get("merged"):

@@ -11,10 +11,12 @@ import copy
 import dataclasses
 import importlib
 import importlib.util
+import json
 import runpy
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import unquote
 
 import pytest
@@ -439,6 +441,7 @@ class World(m.GitHub):
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> World:
+    monkeypatch.delenv("INFERENCE_API_KEY", raising=False)
     instance = World(tmp_path, getattr(request, "param", m._LOCK))
 
     def github(*args, lock: str) -> World:
@@ -1425,10 +1428,27 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
     assert not any(route.startswith(f"repos/{_UPSTREAM}/pulls/") for _, route, _ in world.calls)
 
 
-def test_bot_promotes_merged_upstream_pin_without_metadata(world: World) -> None:
+def test_bot_promotes_merged_upstream_pin_without_metadata(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _pin_upstream(world)
-    with contextlib.closing(b.Store(":memory:")) as store:
-        b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
+    monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
+    with patch.object(b, "HTTPSConnection", autospec=True) as connect:
+        connection = connect.return_value
+        connection.getresponse.return_value.__enter__.return_value.status = 202
+        with contextlib.closing(b.Store(":memory:")) as store:
+            b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
+        # A new monitor without the SQLite cache must not request a second review.
+        with contextlib.closing(b.Store(":memory:")) as store:
+            b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
+        connection.request.assert_called_once()
+        request = connection.request.call_args
+        assert request.args == ("POST", "/api/review")
+        assert json.loads(request.kwargs["body"]) == {"prs": [99]}
+        assert request.kwargs["headers"] == {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer test-key",
+        }
     pr = world.prs[99]
     record = m._record_from_message(pr["auto_merge"]["commit_message"])
     assert record["version"] == 2

@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -1492,11 +1492,18 @@ def _prepare_followup(
     return existing, message
 
 
-def _publish(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> dict:
+def _publish(
+    args: argparse.Namespace,
+    gh: GitHub,
+    plan: Promotion,
+    *,
+    on_created: Callable[[int], None] | None = None,
+) -> dict:
     if plan.completed_pr is not None:
         _report_merged(plan.completed_pr)
         return plan.completed_pr
     existing = _find_followup(gh, plan)
+    creating = existing is None
     if existing:
         existing = gh.get(f"repos/{gh.consumer_repo}/pulls/{existing['number']}")
     with _disarm_on_rejection(gh, existing):
@@ -1505,6 +1512,8 @@ def _publish(args: argparse.Namespace, gh: GitHub, plan: Promotion) -> dict:
         _report_merged(existing)
         return existing
     print(f"Lock-only promotion PR: {existing['html_url']}")
+    if creating and on_created is not None:
+        on_created(existing["number"])
     with _disarm_on_rejection(gh, existing):
         existing = _ensure_ci_skip(gh, plan, existing)
     if existing.get("merged"):

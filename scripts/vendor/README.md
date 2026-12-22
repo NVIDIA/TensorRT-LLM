@@ -115,6 +115,12 @@ repository authorization. No GitHub App, repository-admin access, webhook
 server, or systemd unit is required merely to run the monitor. Repository rules,
 SSO/token policies, CI-bot authorization, and required owner reviews still apply.
 
+For `NVIDIA/TensorRT-LLM`, export `INFERENCE_API_KEY` before starting the monitor
+to request an agent review for each new promotion PR. The monitor sends the
+follow-up PR number, not the source PR number. It makes one attempt at creation
+and logs a warning if the request fails. CI and auto-merge continue as usual.
+Dry runs, resumed PRs, manual promotions, and runs without a key do not request reviews.
+
 Run only one **publishing** monitor per consumer repository/base/vendor. If
 multiple monitors share a canonical source branch, serialize their publications
 as well. The workdir lock prevents duplicate processes using the same directory;

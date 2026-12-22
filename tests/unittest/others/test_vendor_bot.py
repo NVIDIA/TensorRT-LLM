@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs
 
 import pytest
@@ -2594,9 +2595,10 @@ def test_monitor_revalidates_matching_until_committed_and_publishes_once_after_m
     monkeypatch.setattr(p, "_lock_at", lambda *args: reviewed)
     monkeypatch.setattr(p, "_check_current", lambda *args: None)
 
-    def publish(args, github, plan):
+    def publish(args, github, plan, *, on_created):
         publications.append(plan)
         assert plan.record["attribution"][reviewed.commit]["method"] == "same-edits"
+        on_created(8)
         return {"number": 8}
 
     original = gh.get
@@ -2625,6 +2627,30 @@ def test_monitor_revalidates_matching_until_committed_and_publishes_once_after_m
     monitor.inspect(7)
     assert len(publications) == 1
     assert monitor.store.get("complete:7").endswith("/8")
+
+
+def test_agent_review_requires_trtllm_and_a_key(
+    monitor: b.Monitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with patch.object(b, "HTTPSConnection") as connect:
+        monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
+        monitor._request_agent_review(8)  # The fixture targets another consumer repository.
+        monitor.gh.consumer_repo = "NVIDIA/TensorRT-LLM"
+        monkeypatch.delenv("INFERENCE_API_KEY")
+        monitor._request_agent_review(8)
+        connect.assert_not_called()
+
+
+def test_agent_review_failure_is_nonfatal_and_redacts_credentials(
+    monitor: b.Monitor, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monitor.gh.consumer_repo = "NVIDIA/TensorRT-LLM"
+    monkeypatch.setenv("INFERENCE_API_KEY", "private-review-token")
+    with patch.object(b, "HTTPSConnection") as connect:
+        connect.return_value.request.side_effect = TimeoutError("private-review-token")
+        monitor._request_agent_review(8)
+    assert "PR #8: review request failed" in caplog.text
+    assert "private-review-token" not in caplog.text
 
 
 def test_monitor_reports_attribution_to_author_and_retries_after_correction(
@@ -3195,9 +3221,10 @@ def test_log_and_status_errors_redact_secrets_and_yaml_excerpts(
 ) -> None:
     caplog.set_level(logging.INFO, logger="vendor-bot")
     monkeypatch.setenv("GH_TOKEN", "private-environment-token")
+    monkeypatch.setenv("INFERENCE_API_KEY", "private-review-token")
     detail = (
         "fetch failed https://user:password@example.invalid/repo "
-        "private-environment-token ghp_123456789 github_pat_abcdef\n"
+        "private-environment-token private-review-token ghp_123456789 github_pat_abcdef\n"
         "PR description text must not be logged"
     )
     monitor.progress.error(detail, 7)
@@ -3206,6 +3233,7 @@ def test_log_and_status_errors_redact_secrets_and_yaml_excerpts(
     for secret in (
         "user:password",
         "private-environment-token",
+        "private-review-token",
         "ghp_123456789",
         "github_pat_abcdef",
         "PR description text",
