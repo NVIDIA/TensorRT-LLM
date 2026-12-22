@@ -1927,8 +1927,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         static = isinstance(balancer, SingleLayerMoeLoadBalancer) and balancer.is_static_routing()
         top_k = self.routing_method.experts_per_token
         full_T = self._maxt_buckets[-1]
-        # ConfigurableMoE attaches the balancer after construction. Keep its calibration ladder.
-        if self.layer_load_balancer is None and get_sm_version() == 103 and full_T <= 4096:
+        # ConfigurableMoE attaches the balancer after construction. Keep its calibration ladder, and a
+        # ladder a model set after construction: only the construction-time ladder is re-resolved.
+        if (
+            self.layer_load_balancer is None
+            and get_sm_version() == 103
+            and full_T <= 4096
+            and list(self._maxt_buckets) == self._resolve_maxt_buckets(full_T)
+        ):
             probe = self._bind_kernel(self._maxt_buckets[0], self.compute_slot_count).properties
             self._maxt_buckets = self._resolve_maxt_buckets(full_T, flash_decode=probe.sm103_flash)
         has_helpers = self.compute_slot_count > self.expert_size_per_partition

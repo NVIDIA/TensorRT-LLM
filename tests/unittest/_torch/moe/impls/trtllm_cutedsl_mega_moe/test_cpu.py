@@ -36,7 +36,7 @@ from _torch.moe.impls.trtllm_cutedsl_mega_moe._weight_loading import (
     _StreamingMoEModule,
 )
 from _torch.moe.megamoe_staging_test_utils import preparation_backend
-from _torch.moe.megamoe_ugpu_test_utils import _localized, _packed, env
+from _torch.moe.megamoe_ugpu_test_utils import _backend, _localized, _packed, env
 
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
@@ -1506,6 +1506,83 @@ def test_symmetric_workspaces_share_storage_but_close_independently(
         executor._validate_moe_a2a_checkpoint_support()
     second.close()
     executor._validate_moe_a2a_checkpoint_support()
+
+
+# Launch-bucket ladder
+
+
+@pytest.fixture
+def sm103_backend(monkeypatch: pytest.MonkeyPatch):
+    """``make(flash)``: a backend on sm_103 with a per-rank cap of 160 tokens whose kernel reports
+    ``sm103_flash`` = ``flash``. Returns it and the bucket of each symmetric provider it acquires,
+    in order. Nothing is built: the kernel queries and the providers are recorded."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op_module
+
+    for name in ("MEGAMOE_COMBINE_FORMAT", "MEGAMOE_TACTIC_AUTOTUNE", "MEGAMOE_UGPU_LAYOUT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    buckets: list[int] = []
+
+    def provider(**kwargs: object) -> SimpleNamespace:
+        buckets.append(kwargs["max_tokens_per_rank"])
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(op_module, "get_megamoe_symm_provider", provider, raising=False)
+
+    def make(flash: bool) -> tuple[MegaMoECuteDsl, list[int]]:
+        def query(**kwargs: object) -> op_module.MegaMoeKernelProperties:
+            return op_module.MegaMoeKernelProperties(
+                shared_workspace_bytes=4096 * kwargs["max_tokens_per_rank"],
+                supports_direct_inputs=False,
+                masks_invalid_routes=True,
+                sm103_flash=flash,
+            )
+
+        monkeypatch.setattr(op_module, "query_megamoe_kernel_properties", query, raising=False)
+        backend = _backend(max_num_tokens=2048, moe_max_num_tokens=160)
+        backend.ep_size = 2
+        backend._ep_pg = object()
+        return backend, buckets
+
+    return make
+
+
+@pytest.mark.parametrize("flash", [False, True], ids=["plain_kernel", "flash_kernel"])
+def test_a_ladder_set_after_construction_keeps_a_provider_per_rung(sm103_backend, flash) -> None:
+    """A ladder a model sets after construction (before ``create_weights``) is kept, whatever the
+    kernel's ``sm103_flash`` probe says: one provider per rung, and a launch takes the smallest rung
+    that holds its lockstep token max."""
+    backend, buckets = sm103_backend(flash)
+    assert backend._maxt_buckets == [160]
+    rungs = [16, 32, 48, 64, 80, 96, 112, 128, 144, 160]
+    backend._maxt_buckets = list(rungs)
+
+    backend._alloc_symm_provider()
+
+    assert backend._maxt_buckets == rungs
+    assert buckets == rungs
+    assert list(backend._symm_providers) == rungs
+    assert backend._symm_provider.max_tokens_per_rank == 160
+    assert backend._select_launch_max_tokens(8) == 16
+    assert backend._select_launch_max_tokens(17) == 32
+    assert backend._select_launch_max_tokens(None) == 160
+
+
+@pytest.mark.parametrize(
+    "flash, ladder",
+    [(False, [160]), (True, [64, 96, 128, 160])],
+    ids=["plain_kernel", "flash_kernel"],
+)
+def test_the_construction_ladder_is_resolved_for_its_kernel(sm103_backend, flash, ladder) -> None:
+    """The ladder construction resolved from the cap is resolved again for the kernel's
+    ``sm103_flash`` probe."""
+    backend, buckets = sm103_backend(flash)
+    assert backend._maxt_buckets == [160]
+
+    backend._alloc_symm_provider()
+
+    assert backend._maxt_buckets == ladder
+    assert buckets == ladder
 
 
 # uGPU layout dispatch
