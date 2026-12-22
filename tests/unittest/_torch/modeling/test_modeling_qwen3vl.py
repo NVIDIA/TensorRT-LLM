@@ -1733,6 +1733,7 @@ def test_qwen2_media_prefix_cache_checkpoint(monkeypatch: pytest.MonkeyPatch) ->
     if root is None or not (root / model / "tokenizer.json").is_file():
         pytest.skip("Qwen2-VL-7B-Instruct tokenizer is unavailable")
     tokenizer = AutoTokenizer.from_pretrained(root / model, local_files_only=True)
+    assert isinstance(tokenizer, PreTrainedTokenizerFast)
     assert tokenizer.init_kwargs["padding_side"] == "left"
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
     processor = _make_qwen_media_processor("qwen2", tokenizer)
@@ -1819,19 +1820,30 @@ def test_qwen_media_prefix_cache_call_options(monkeypatch: pytest.MonkeyPatch) -
 
     processor._init_media_tokenization_cache(hf)
     adapter = getattr(hf, "tokenizer")
+    reference = copy.deepcopy(tokenizer)
     parts = ["system " * 4 + "<|im_start|>", "user<|vision_start|>", "<|image_pad|><|vision_end|>"]
     parts.append("tail")
     prompt = ["".join(parts)]
     result = adapter(prompt, padding=True, padding_side="right")
-    expected = tokenizer(prompt, padding=True, padding_side="right")
+    expected = reference(prompt, padding=True, padding_side="right")
     assert type(result) is type(expected) and result == expected
     assert "0/4 segments reused" in adapter._cache.summary()
     for side in ("center", UserString("left")):
         with pytest.raises((TypeError, ValueError)) as error:
-            tokenizer(prompt, padding=True, padding_side=side)
+            reference(prompt, padding=True, padding_side=side)
         with pytest.raises(type(error.value)) as actual:
             adapter(prompt, padding=True, padding_side=side)
         assert str(actual.value) == str(error.value)
+    # HF skips direction validation when the backend already pads on the left.
+    for side in ("left", UserString("left")):
+        expected = reference(prompt, padding=True, padding_side=side)
+        assert adapter(prompt, padding=True, padding_side=side) == expected
+    # A later uncached call changes the direction back to the right.
+    for call in (reference, adapter):
+        call(["short"], padding=True, padding_side="right")
+        with pytest.raises(TypeError):
+            call(prompt, padding=True, padding_side=UserString("left"))
+    assert adapter._cache.requests == 2
     with patch.object(adapter, "_tokenizer") as original:
         for args in (
             (prompt, prompt),

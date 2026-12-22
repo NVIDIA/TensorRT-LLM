@@ -75,6 +75,7 @@ class MediaTokenizer(ABC):
         self._cache = BoundaryPrefixTokenCache(config, self._markers)
         self._decline_lock = threading.Lock()
         self._warned = False
+        self._pending_padding_side: str | None = None
 
     @staticmethod
     @abstractmethod
@@ -187,8 +188,26 @@ class MediaTokenizer(ABC):
         if isinstance(text, list) and len(text) == 1 and isinstance(text[0], str):
             result = self._try_encode(text[0], kwargs)
             if result is not None:
+                if kwargs.get("padding") is True:
+                    self._pending_padding_side = kwargs.get(
+                        "padding_side", self._tokenizer.padding_side
+                    )
                 return result
-        self._warn_declined(text, kwargs)
+        self._warn_declined(args[0] if args else text, kwargs)
+        # HF validates a padding direction only when it changes. Restore the last
+        # cached call's setting here so misses never mutate a concurrent encode.
+        if self._pending_padding_side is not None:
+            from transformers.tokenization_utils_base import PaddingStrategy, TruncationStrategy
+
+            self._tokenizer.set_truncation_and_padding(
+                padding_strategy=PaddingStrategy.LONGEST,
+                truncation_strategy=TruncationStrategy.DO_NOT_TRUNCATE,
+                max_length=None,
+                stride=0,
+                pad_to_multiple_of=None,
+                padding_side=self._pending_padding_side,
+            )
+            self._pending_padding_side = None
         return self._tokenizer(*args, **kwargs)
 
     def _warn_declined(self, text: object, kwargs: dict[str, Any]) -> None:

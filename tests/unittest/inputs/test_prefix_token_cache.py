@@ -977,10 +977,14 @@ def test_media_cache_eviction() -> None:
     for count in (140, 80, 60, 240):
         assert cache.encode(tokenizer, pad * count) == [pad_id] * count
     # Neither an oversized string nor an oversized ID array may displace the two survivors.
-    for text in (pad * 320, "A" * 2000, pad * 60, pad * 240, pad * 80):
+    for text in (pad * 320, "A" * 2000, pad * 60, pad * 240):
         assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
         assert cache._total_bytes <= 8192
-    assert (cache.hits, cache.misses) == (2, 7)
+    assert (cache.hits, cache.misses) == (2, 6)
+    # Admit the smaller displaced segment on its first return.
+    for _ in range(2):
+        assert cache.encode(tokenizer, pad * 80) == [pad_id] * 80
+    assert (cache.hits, cache.misses) == (3, 7)
 
     tiny = _media_cache(128)
     for _ in range(2):
@@ -1163,6 +1167,8 @@ def test_media_adapter_rejects_unsafe_tokenizers() -> None:
     normalized.backend_tokenizer.normalizer = normalizers.Lowercase()
     reject(normalized)
     reject(_media_tokenizer("[OTHER]"))
+    with patch.object(_MediaAdapter, "_markers", ()):
+        reject(base)
     for flag in ("normalized", "single_word", "lstrip", "rstrip"):
         extra = copy.deepcopy(base)
         extra.add_tokens([AddedToken("<extra>", special=True, **{flag: True})])
