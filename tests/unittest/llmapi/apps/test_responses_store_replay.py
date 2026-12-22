@@ -27,7 +27,6 @@ from tensorrt_llm.serve.responses_utils import (
     ConversationHistoryStore,
     _create_input_messages,
     _create_output_messages,
-    _turn_history_to_store,
     request_preprocess,
 )
 from tensorrt_llm.serve.serving_extensions import ServingExtension
@@ -779,11 +778,14 @@ def test_a_follow_up_renders_only_its_own_instructions(
     assert [m["content"] for m in stored] == conversation
 
 
-def test_a_system_message_sent_in_input_carries_over(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_a_system_message_sent_in_input_carries_over(
+    monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
     turns = [
         dict(
             input=[
-                {"type": "message", "role": "system", "content": "Speak like a pirate."},
+                {"type": "message", "role": role, "content": "Speak like a pirate."},
                 {"type": "message", "role": "user", "content": "hi"},
             ],
             instructions="Be brief.",
@@ -791,13 +793,17 @@ def test_a_system_message_sent_in_input_carries_over(monkeypatch: pytest.MonkeyP
         dict(input="again", instructions="Be brief."),
     ]
     rendered, _ = asyncio.run(_chain_turns(monkeypatch, turns))
-    assert _system(rendered[1]) == ["Be brief.", "Speak like a pirate."]
+    assert [(m["role"], m["content"]) for m in rendered[1][:2]] == [
+        ("system", "Be brief."),
+        (role, "Speak like a pirate."),
+    ]
 
 
-def test_a_relayed_turn_without_instructions_keeps_its_whole_history(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("instructions", [None, "Be brief."], ids=["without", "with"])
+def test_a_relayed_turn_stores_its_whole_conversation(
+    monkeypatch: pytest.MonkeyPatch, instructions: str | None
 ) -> None:
-    turns = [dict(input="first"), dict(input="next")]
+    turns = [dict(input="first"), dict(input="next", instructions=instructions)]
     _, stored = asyncio.run(_chain_turns(monkeypatch, turns, relay_last=True))
     assert stored == [
         {"role": "user", "content": "first"},
@@ -805,19 +811,3 @@ def test_a_relayed_turn_without_instructions_keeps_its_whole_history(
         {"role": "user", "content": "next"},
         {"role": "assistant", "content": "answer 1"},
     ]
-
-
-@pytest.mark.parametrize(
-    "first",
-    [
-        {"role": "user", "content": "hi"},
-        {"role": "user", "content": "Be brief."},
-        {"role": "system", "content": "Be verbose."},
-    ],
-    ids=["user", "user-with-the-same-text", "other-system"],
-)
-def test_a_stored_turn_never_drops_a_message_other_than_its_instructions(first: dict) -> None:
-    """The message dropped from a stored turn must be its instructions, never the conversation."""
-    request = ResponsesRequest(model="m", input="hi", instructions="Be brief.")
-    with pytest.raises(AssertionError):
-        _turn_history_to_store(request, [first, {"role": "user", "content": "hi"}])
