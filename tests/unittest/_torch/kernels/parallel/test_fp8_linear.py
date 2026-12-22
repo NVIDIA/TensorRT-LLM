@@ -22,7 +22,8 @@ import torch
 from _torch.helpers import calc_diff, isolate_autotuner_cache
 from utils.util import skip_pre_hopper
 
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+from tensorrt_llm._torch.cute_dsl_utils import (IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+                                                gmem_ptr)
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -177,6 +178,54 @@ def test_cute_dsl_per_tensor_fp8(m: int, k: int, n: int, dtype: torch.dtype,
         dtype,
         f"m={m}, k={k}, n={n}, dtype={dtype}, use_tvm_ffi={use_tvm_ffi}",
     )
+
+
+@pytest.mark.skipif(
+    get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+    reason="The test requires SM107 and SM107 CuTe DSL support.",
+)
+@pytest.mark.parametrize("m,n,cluster_n", [(128, 256, 1), (256, 128, 2)])
+def test_rubin_fp8_direct_store_partial_cluster(m: int, n: int, cluster_n: int):
+    """CTAs outside the output must not store into the next row or past C."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    from cutlass.cute.typing import Float8E4M3FN, Float32
+
+    from tensorrt_llm._torch.kernels.rubin.dense_gemm_persistent import \
+        SM107PersistentDenseGemmKernel
+
+    k = 512
+    cluster = (2, cluster_n)
+    gemm = SM107PersistentDenseGemmKernel(
+        acc_dtype=Float32,
+        use_2cta_instrs=True,
+        mma_tiler=(256, 128, 128),
+        mma_inst_shape=(256, 128, 64),
+        cluster_shape_mn=cluster,
+        use_tma_store=False,
+    )
+    a = torch.ones((m, k), device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.ones((n, k), device="cuda", dtype=torch.float8_e4m3fn)
+    # Reserve the padded cluster so an incorrect store is safe to observe.
+    storage = torch.full((256, 256), -1., device="cuda", dtype=torch.bfloat16)
+    out = storage.flatten()[:m * n].view(m, n)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    c_view = out.view(1, m, n).permute(1, 2, 0)
+    c = from_dlpack(c_view).mark_layout_dynamic(leading_dim=1)
+    scale_ptr = gmem_ptr(scale, Float32, assumed_align=16)
+    args = (m, n, k, gmem_ptr(a, Float8E4M3FN, assumed_align=16),
+            gmem_ptr(b, Float8E4M3FN,
+                     assumed_align=16), scale_ptr, scale_ptr, c)
+    compiled = cute.compile(gemm.wrapper,
+                            *args,
+                            max_active_clusters=1,
+                            stream=stream)
+    compiled(*args, stream)
+    assert torch.all(out == k)
+    assert torch.all(storage.flatten()[m * n:] == -1)
 
 
 @pytest.mark.skipif(

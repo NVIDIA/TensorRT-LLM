@@ -29,7 +29,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
-from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
+from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr, wait_for_tmem_alloc
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 
@@ -442,7 +442,7 @@ class HcDecodeTcFirstKernel:
             ab_producer.tail()
 
         if warp_idx == self.mma_warp_id:
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             acc_producer_state = pipeline.make_pipeline_state(
@@ -470,7 +470,7 @@ class HcDecodeTcFirstKernel:
 
         if warp_idx < self.mma_warp_id:
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            wait_for_tmem_alloc(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             acc_consumer_state = pipeline.make_pipeline_state(
@@ -595,6 +595,13 @@ class HcDecodeTcFirstKernel:
         lo = owner * self.rows_per
         hi = cutlass.min(lo + self.rows_per, 128)
         return cutlass.max(cutlass.min(nreal, hi) - lo, 0)
+
+
+HcDecodeTcFirstKernel.kernel.set_name_prefix(
+    HcDecodeTcFirstKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _COMPILED: dict = {}

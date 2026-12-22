@@ -65,7 +65,7 @@ from .custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from .mxfp8_streamk_gemm import reduce_streamk, streamk_tile
 from .ptx_helpers import _policy_evict_first, _policy_evict_last
 from .utils import (TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents,
-                    griddepcontrol_wait, is_power_of_2)
+                    griddepcontrol_wait, is_power_of_2, wait_for_tmem_alloc)
 
 
 def _identity_epilogue_op(x):
@@ -1760,12 +1760,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem_ptr_read_threads = 32 * len(
-                (self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
-                barrier_id=self.tmem_ptr_sync_bar_id,
-                number_of_threads=tmem_ptr_read_threads,
-            )
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator/SFA/SFB tensor
@@ -2015,12 +2010,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem_ptr_read_threads = 32 * len(
-                (self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
-                barrier_id=self.tmem_ptr_sync_bar_id,
-                number_of_threads=tmem_ptr_read_threads,
-            )
+            wait_for_tmem_alloc(self.tmem_alloc_barrier)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
