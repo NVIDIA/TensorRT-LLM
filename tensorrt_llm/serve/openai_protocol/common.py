@@ -16,6 +16,7 @@
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/4db5176d9758b720b05460c50ace3c01026eb158/vllm/entrypoints/openai/protocol.py
 
+from collections.abc import Mapping
 from typing import Any, List, Literal, Optional, Union
 
 import xgrammar
@@ -36,8 +37,11 @@ EarlyStopping: TypeAlias = Union[bool, Literal["never"]]
 
 def ensure_request_chat_template_allowed(request: Any,
                                          allow_request_chat_template: bool):
-    if (getattr(request, "chat_template", None) is not None
-            and not allow_request_chat_template):
+    chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
+    if (not allow_request_chat_template
+            and (getattr(request, "chat_template", None) is not None or
+                 (isinstance(chat_template_kwargs, Mapping)
+                  and chat_template_kwargs.get("chat_template") is not None))):
         raise ValueError(
             "chat_template cannot be supplied per request unless request-level "
             "chat templates are enabled at server startup.")
