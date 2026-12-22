@@ -898,7 +898,11 @@ class BasePipeline(nn.Module):
             )
             model.register_cuda_graph_extra_key_fns(runner)
             logger.info(f"CUDA graph runner: wrapping {name}.forward{compile_note}")
-            model.forward = runner.wrap(model.forward)
+            model.forward = runner.wrap(
+                model.forward,
+                replay_guard=getattr(getattr(model, "sharder", None), "graph_replay", None),
+                capture_guard=getattr(getattr(model, "sharder", None), "graph_capture", None),
+            )
             self._cuda_graph_runners[name] = runner
 
     def _uses_blockwise_cuda_graphs(self) -> bool:
@@ -1799,9 +1803,11 @@ class BasePipeline(nn.Module):
 
         self._is_warmup = True
         try:
-            if needs_ce_eager_pass and post_tune_merge_dist is None:
-                # Reserve for every shape before the first graph captures CE pool addresses.
-                # Multi-rank autotune already runs all shapes with capture disabled below.
+            if post_tune_merge_dist is None and (
+                needs_ce_eager_pass or self._needs_eager_warmup_pass()
+            ):
+                # Every shape eagerly before any capture (the multi-rank autotune branch
+                # below already runs such a pass).
                 with self.disallow_cuda_graph_capture():
                     self._run_warmup_pass(shapes, steps)
             if not enable_autotune:
@@ -1834,6 +1840,22 @@ class BasePipeline(nn.Module):
         self._stop_block_graph_capture()
         elapsed = time.time() - warmup_start
         logger.info(f"Warmup completed in {elapsed:.2f}s")
+
+    def _needs_eager_warmup_pass(self) -> bool:
+        """Whether every warm-up shape must run eagerly before any CUDA graph is captured.
+
+        A token-sharded TP with the copy-engine gather or reduce-scatter sizes its grow-only
+        symmetric pools from the forwards, and a pool that grows after a capture would leave
+        that graph with stale buffers (``TokenShardedSequenceSharder.needs_eager_warmup``).
+        """
+        if not self.pipeline_config.cuda_graph.enable:
+            return False
+        return any(
+            getattr(
+                getattr(getattr(self, name, None), "sharder", None), "needs_eager_warmup", False
+            )
+            for name in self.transformer_components
+        )
 
     def _run_warmup_pass(self, shapes, steps) -> None:
         """Run one warmup pass over all shapes (denoise loop with dummy inputs)."""
@@ -2469,6 +2491,13 @@ class BasePipeline(nn.Module):
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
         self._clear_attention_metadata_caches()
+        # Token-sharded TP: release the group's copy-engine gather state (after the graphs
+        # that captured its buffers) through the model's sharder.
+        for name in self.transformer_components:
+            sharder = getattr(getattr(self, name, None), "sharder", None)
+            close = getattr(sharder, "close", None)
+            if close is not None:
+                close()
         # Captured graphs hold addresses inside the CE pool until their runners clear.
         context = getattr(self, "_ulysses_ce_context", None)
         if context is not None:

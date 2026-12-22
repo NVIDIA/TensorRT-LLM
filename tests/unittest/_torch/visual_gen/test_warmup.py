@@ -236,6 +236,8 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
         runners[name] = runner
 
     pipeline = object.__new__(BasePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = SimpleNamespace(sharder=MagicMock())
     pipeline._profiler = MagicMock()
     pipeline.offloader = MagicMock()
     pipeline._cuda_graph_runners = runners
@@ -246,7 +248,14 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
         assert all(graph.was_reset for graph in graphs)
         assert len(released_pools) == 2
 
-    pipeline._ulysses_ce_context.close.side_effect = close_ce
+    pipeline._clear_attention_metadata_caches = MagicMock(side_effect=close_ce)
+
+    def close_ce_after_metadata() -> None:
+        close_ce()
+        pipeline._clear_attention_metadata_caches.assert_called_once_with()
+
+    pipeline._ulysses_ce_context.close.side_effect = close_ce_after_metadata
+    pipeline.transformer.sharder.close.side_effect = close_ce_after_metadata
 
     def release_graph_pool(graph_pool):
         assert all(graph.was_reset for graph in graphs)
@@ -262,10 +271,12 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
     pipeline.cleanup()
 
     pipeline._profiler.close_window.assert_called_once_with()
+    pipeline._clear_attention_metadata_caches.assert_called_once_with()
     assert set(released_pools) == {first_pool, second_pool}
     assert len(released_pools) == 2
     assert all(runner.memory_pool is None for runner in runners.values())
     pipeline._ulysses_ce_context.close.assert_called_once_with()
+    pipeline.transformer.sharder.close.assert_called_once_with()
 
 
 @pytest.mark.cpu_only
@@ -868,7 +879,9 @@ class _BaseStubPipeline(BasePipeline):
     """Minimal stub that skips real __init__ (no DiffusionModelConfig needed)."""
 
     def __init__(self, warmup_cfg):
+        torch.nn.Module.__init__(self)
         self._warmed_up_shapes = set()
+        self.transformer = None
         self.pipeline_config = MagicMock()
         self.pipeline_config.compilation = warmup_cfg or CompilationConfig()
         # warmup() branches on this; keep the stub on the plain (no-autotune) path.
@@ -1124,6 +1137,113 @@ class TestWarmupPhasing:
             )
             == 1
         )
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("cuda_graph_enable", [False, True])
+    @pytest.mark.parametrize("needs_eager_warmup", [False, True])
+    @pytest.mark.parametrize("autotune_mode", ["off", "local", "merge"])
+    def test_eager_warmup_order(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        cuda_graph_enable: bool,
+        needs_eager_warmup: bool,
+        autotune_mode: str,
+    ) -> None:
+        events = []
+        pipe = _make_stub_pipeline(
+            CompilationConfig(resolutions=[(480, 832), (720, 1280)], num_frames=[33])
+        )
+        pipe.pipeline_config.torch_compile.enable_autotune = autotune_mode != "off"
+        pipe.pipeline_config.cuda_graph.enable = cuda_graph_enable
+        pipe.transformer = SimpleNamespace(
+            sharder=SimpleNamespace(
+                needs_eager_warmup=needs_eager_warmup, close=lambda: events.append("close")
+            )
+        )
+        runner = SimpleNamespace(allow_capture=True)
+        pipe._cuda_graph_runners = {"transformer": runner}
+        shapes, steps = pipe.resolve_warmup_plan()
+
+        def run_pass(actual_shapes: list[tuple[int, int, int]], actual_steps: int) -> None:
+            assert actual_shapes == shapes and actual_steps == steps
+            assert pipe._is_warmup
+            events.append(
+                "capture_pass" if cuda_graph_enable and runner.allow_capture else "eager_pass"
+            )
+
+        @contextlib.contextmanager
+        def disallow_capture() -> Iterator[None]:
+            events.append("capture_off")
+            with BasePipeline.disallow_cuda_graph_capture(pipe):
+                yield
+            events.append("capture_restored")
+
+        merge = object()
+
+        @contextlib.contextmanager
+        def autotune(**kwargs: object) -> Iterator[None]:
+            assert kwargs.get("post_tune_merge_dist") is (
+                merge if autotune_mode == "merge" else None
+            )
+            events.append("tune_enter")
+            yield
+            events.append("merge" if autotune_mode == "merge" else "tune_exit")
+
+        monkeypatch.setattr(pipe, "_run_warmup_pass", run_pass)
+        monkeypatch.setattr(pipe, "disallow_cuda_graph_capture", disallow_capture)
+        monkeypatch.setattr(pipeline_module, "autotune", autotune)
+        monkeypatch.setattr(pipeline_module, "_VisualGenAutotuneDist", lambda amap: merge)
+        monkeypatch.setattr(
+            pipeline_module.dist, "is_initialized", lambda: autotune_mode == "merge"
+        )
+        monkeypatch.setattr(pipeline_module.dist, "get_world_size", lambda: 2)
+
+        pipe.warmup()
+
+        regular_pass = "capture_pass" if cuda_graph_enable else "eager_pass"
+        if autotune_mode == "merge":
+            expected = ["capture_off", "tune_enter", "eager_pass", "merge", "capture_restored"]
+            if cuda_graph_enable:
+                expected.append("capture_pass")
+        else:
+            expected = (
+                ["capture_off", "eager_pass", "capture_restored"]
+                if cuda_graph_enable and needs_eager_warmup
+                else []
+            )
+            expected += (
+                ["tune_enter", regular_pass, "tune_exit"]
+                if autotune_mode == "local"
+                else [regular_pass]
+            )
+        assert events == expected
+        assert runner.allow_capture and not pipe._is_warmup
+        assert pipe._warmed_up_shapes == set(shapes)
+
+    @pytest.mark.cpu_only
+    def test_cleanup_clears_graphs_before_sharder_close(self) -> None:
+        events = []
+        pipe = _make_stub_pipeline()
+        pipe._profiler = MagicMock()
+        pipe.offloader = MagicMock()
+        runners = {}
+        for name in ("first", "second"):
+            runner = MagicMock()
+            runner._get_pool.return_value = None
+            runner.clear.side_effect = lambda name=name: events.append(f"clear_{name}")
+            runners[name] = runner
+        pipe._cuda_graph_runners = runners
+
+        def close() -> None:
+            for runner in runners.values():
+                runner.clear.assert_called_once_with()
+            events.append("close")
+
+        pipe.transformer = SimpleNamespace(
+            sharder=SimpleNamespace(needs_eager_warmup=True, close=close)
+        )
+        pipe.cleanup()
+        assert events == ["clear_first", "clear_second", "close"]
 
     @pytest.mark.cpu_only
     def test_ce_multi_rank_autotune_reuses_eager_pass(
