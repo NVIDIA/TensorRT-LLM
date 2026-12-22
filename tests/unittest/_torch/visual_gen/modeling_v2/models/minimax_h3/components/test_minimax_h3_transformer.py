@@ -180,6 +180,116 @@ def test_pipeline_passes_runtime_to_h3_attention_without_changing_metadata(
     assert metadata == {"h3_ulysses_streams": {}}
 
 
+@pytest.mark.cpu_only
+def test_pipeline_dense_cutedsl_ulysses_reaches_h3_dit_attn_cute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MiniMaxH3Pipeline wires dense CUTEDSL + Ulysses through HOST_PREFIX to h3_dit_attn_cute."""
+    from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
+        flash_attention_4 as fa4_catalog_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3CuteFMHAAttention,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.dit_attn_cute import (
+        H3DitAttnCuteCache,
+    )
+
+    parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan="auto")
+    model_config = _make_model_config(
+        num_layers=1,
+        num_refiner_layers=1,
+        num_attention_heads=2,
+        attention_head_dim=128,
+        hidden_size=256,
+        ffn_dim=256,
+    )
+    model_config.attention = AttentionConfig(backend="CUTEDSL")
+    model_config.parallel = parallel
+    model_config.visual_gen_mapping = SimpleNamespace(
+        world_size=2,
+        tp_size=1,
+        cfg_size=1,
+        cp_size=1,
+        ring_size=1,
+        attn2d_row_size=1,
+        attn2d_col_size=1,
+        ulysses_size=2,
+        seq_size=2,
+        seq_rank=0,
+        seq_group=lambda: object(),
+    )
+    pipeline_config = DiffusionPipelineConfig(
+        device="cpu",
+        cuda_graph={"enable": False},
+        parallel=parallel,
+        visual_gen_mapping=model_config.visual_gen_mapping,
+        attention=model_config.attention,
+        model_configs={"transformer": model_config},
+    )
+    wrapped_inners: list[H3CuteFMHAAttention] = []
+    runtimes: list[object] = []
+
+    class _PassthroughUlysses(nn.Module):
+        def __init__(self, inner: H3CuteFMHAAttention) -> None:
+            super().__init__()
+            self.inner = inner
+            self.heads_first = inner.heads_first
+
+        def forward(
+            self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: object
+        ) -> torch.Tensor:
+            return self.inner.forward(q, k, v, **kwargs)
+
+    def _capture_wrap(inner: object, **kwargs: object) -> nn.Module:
+        assert isinstance(inner, H3CuteFMHAAttention) and inner.is_dense
+        runtimes.append(kwargs["runtime"])
+        wrapped_inners.append(inner)
+        return _PassthroughUlysses(inner)
+
+    monkeypatch.setattr(attention_module, "wrap_parallel_attention", _capture_wrap)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    pipeline = MiniMaxH3Pipeline(pipeline_config)
+
+    assert len(wrapped_inners) == 2
+    assert all(rt is pipeline.attention_runtime for rt in runtimes)
+    assert pipeline.transformer._padding_delivery is H3PaddingDelivery.HOST_PREFIX
+    assert pipeline.transformer.token_refiner._padding_delivery is H3PaddingDelivery.HOST_PREFIX
+
+    dispatched: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.dit_attn_cute.run_dit_attn_cute",
+        lambda q_, k_, v_, o_, **_kw: (
+            dispatched.append((tuple(q_.shape), tuple(k_.shape))),
+            o_.copy_(q_),
+        )[1],
+    )
+    monkeypatch.setattr(fa4_catalog_mod.flash_attention_4, "split_key_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=148),
+    )
+    trunk_adapter = pipeline.transformer.transformer_blocks[0].attn.attn.inner
+    monkeypatch.setattr(trunk_adapter, "_dit_attn_available", lambda _dev: True)
+
+    class _FakeCuda(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    qkv = torch.randn((1, 10240, 256), dtype=torch.bfloat16).as_subclass(_FakeCuda)
+    out = pipeline.transformer.transformer_blocks[0].attn._attn_impl(
+        qkv, qkv, qkv, valid_seq_len=10235
+    )
+    assert out.shape == qkv.shape
+    assert dispatched == [((1, 10240, 2, 128), (1, 10235, 2, 128))]
+    cache = pipeline.attention_runtime.find_resource(H3DitAttnCuteCache)
+    assert cache is not None
+    pipeline.attention_runtime.cleanup()
+    assert not cache.workspaces
+
+
 def _make_dynamic_fp8_model_config(**overrides: object) -> DiffusionModelConfig:
     return _make_model_config(
         quant_config=QuantConfig(quant_algo=QuantAlgo.FP8),
@@ -1385,7 +1495,9 @@ def _attention_config(backend: str) -> AttentionConfig:
         ("FA4", True, True),
         ("TRTLLM", True, True),
         ("FLASHINFER", True, False),
-        ("CUTEDSL", False, False),
+        ("CUTEDSL", True, True),
+        ("CUTEDSL+FP8", False, False),
+        ("CUTEDSL+SKIP", False, False),
         ("CUDNN", False, False),
         ("DECO", True, True),
         ("FLASHINFER+NVFP4", False, False),
