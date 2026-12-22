@@ -31,6 +31,9 @@ from functools import wraps
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
+    disagg_role,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.kda_dsa_cache_manager import (
     _PP_ONBOARD_SIDE_STREAM,
 )
@@ -1649,7 +1652,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 prefix_router is not None
                 and reads_prompts
                 and bool(getattr(type(prefix_router), "_k31_pp_prefix_sync_patched", False))
-                and os.environ.get("TRTLLM_DISAGG_ROLE", "") in ("", "context")
+                and (not os.environ.get("TRTLLM_DISAGG_ROLE") or disagg_role() == "context")
                 and os.environ.get("TRTLLM_K31_PP_PREFIX_OWNER_PROMPTS", "1") != "0"
             )
             relay = (
@@ -2456,7 +2459,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
     #   zero-cost microbatch snapshot-plan retention stays active regardless).
     # - TRTLLM_K31_PP_MERGE_RESPONSE_VOTE (default "0"): set to "1" on disaggregated context
     #   workers to fold response-flush and transfer-timeout votes into the loop-head error vote.
-    context_role = os.environ.get("TRTLLM_DISAGG_ROLE") == "context"
+    context_role = disagg_role() == "context"
     _PP_RUNTIME_CFG["context_role"] = context_role
     _PP_RUNTIME_CFG["agree_pp_reuse"] = (
         context_role and os.environ.get("TRTLLM_K31_PP_AGREE_REUSE", "0") == "1"

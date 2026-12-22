@@ -5510,7 +5510,7 @@ class K31Nvfp4ForCausalLM(DecoderModelForCausalLM[K31Nvfp4TextModel, Any]):
             if (
                 self.draft_model is not None
                 and self.spec_config.spec_dec_mode.is_dspark()
-                and os.environ.get("TRTLLM_DISAGG_ROLE") == "context"
+                and disagg_role() == "context"
                 and os.environ.get("TRTLLM_K31_PP_COMPACT_DRAFT", "0") == "1"
             ):
                 self.draft_model.pp_draft_reservations_only = True
@@ -6955,7 +6955,7 @@ class K31Nvfp4DepDSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker)
             draft_model._group_wide_k5_heads = self.mapping.tp_size == 24
             draft_model._dep28_grouped_output = self.mapping.tp_size == 28
         if (
-            os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
+            disagg_role() == "generation"
             and self._k31_allow_tray_head
             and draft_model is not None
             and os.environ.get("TRTLLM_K31_TRAY_VOCAB_HEAD", "1") != "0"
@@ -7119,7 +7119,7 @@ class K31DFlashWorker(
         draft_ref = getattr(self, "_draft_model_ref", None)
         draft_model = draft_ref() if draft_ref is not None else None
         if (
-            os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
+            disagg_role() == "generation"
             and self.mapping is not None
             and (
                 self.mapping.tp_size in (32, 40)

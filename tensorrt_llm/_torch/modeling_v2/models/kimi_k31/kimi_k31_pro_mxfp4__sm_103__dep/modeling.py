@@ -5280,7 +5280,7 @@ class K31DSparkWorker(UnifiedDraftCacheWorkerMixin, _EngineDSparkWorker):
         draft_ref = getattr(self, "_draft_model_ref", None)
         draft_model = draft_ref() if draft_ref is not None else None
         if (
-            os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
+            disagg_role() == "generation"
             and self._k31_allow_tray_head
             and draft_model is not None
             and os.environ.get("TRTLLM_K31_TRAY_VOCAB_HEAD", "1") != "0"
@@ -5378,7 +5378,7 @@ class K31DFlashWorker(
         draft_ref = getattr(self, "_draft_model_ref", None)
         draft_model = draft_ref() if draft_ref is not None else None
         if (
-            os.environ.get("TRTLLM_DISAGG_ROLE", "") == "generation"
+            disagg_role() == "generation"
             and self.mapping is not None
             and (
                 self.mapping.tp_size == 32
