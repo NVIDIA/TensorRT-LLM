@@ -59,7 +59,6 @@ from tensorrt_llm.logger import logger
 
 from .host_memory import (
     MADV_HUGEPAGE,
-    bind_to_numa_node,
     host_numa_node_of,
     host_numa_nodes,
     node_compaction_lock,
@@ -118,19 +117,33 @@ def _physical_gpu_index(device: Optional[int]) -> int:
 
 
 def resolve_ucx_devices(devices: Optional[str], device: Optional[int] = None) -> Optional[str]:
-    """Replace ``{GPU}`` in `devices` with this rank's physical GPU index (CUDA device `device`, default the current
-    one, through CUDA_VISIBLE_DEVICES), so that "rdma_vf_rail{GPU}:1" gives each rank the rail next to its GPU."""
-    if not devices or "{" not in devices:
+    """Replace ``{GPU}`` and ``{SIBLING_GPU}`` in `devices` with this rank's physical GPU index
+    and its paired sibling (``phys_gpu ^ 1``), resolved through ``CUDA_VISIBLE_DEVICES`` for CUDA
+    device `device` (default: the current one).
+
+    For example, ``"rdma_vf_rail{GPU}:1"`` picks the rail next to the rank's GPU, whereas
+    ``"rdma_vf_rail{SIBLING_GPU}:1"`` picks the sibling rail (assuming paired GPUs per socket with
+    matching sibling RDMA devices visible to the rank) to steer remote KV RDMA traffic off the
+    GPU's primary GPUDirect rail.
+    """
+    if not devices or ("{" not in devices and "}" not in devices):
         return devices
-    resolved = devices.replace("{GPU}", str(_physical_gpu_index(device)))
+    resolved = devices
+    if "{GPU}" in resolved or "{SIBLING_GPU}" in resolved:
+        phys_gpu = _physical_gpu_index(device)
+        resolved = resolved.replace("{GPU}", str(phys_gpu)).replace(
+            "{SIBLING_GPU}", str(phys_gpu ^ 1)
+        )
     if "{" in resolved or "}" in resolved:
-        raise ValueError(f"UCX devices {devices!r}: unknown token (known: {{GPU}})")
+        raise ValueError(
+            f"UCX devices {devices!r}: unknown token (known: {{GPU}}, {{SIBLING_GPU}})"
+        )
     return resolved
 
 
 def nixl_ucx_backend_params(devices: Optional[str]) -> dict:
     """The NIXL UCX backend parameters that restrict an agent to `devices` (UCX_NET_DEVICES form, e.g.
-    "mlx5_0:1,mlx5_1:1", ``{GPU}`` already resolved); empty for None.
+    "mlx5_0:1,mlx5_1:1", ``{GPU}`` and ``{SIBLING_GPU}`` already resolved); empty for None.
 
     NIXL's UCX backend reads only ``device_list``: device names split on ", ", each given port 1 (``ucx_devices``, the
     key its plugin lists, is never read). A device on another port cannot be expressed and raises."""
@@ -474,6 +487,7 @@ class RemoteMemDonor:
     chunk_bytes: int = REMOTE_CACHE_CHUNK_BYTES
     numa_node: Optional[int] = None
     device: Optional[int] = None
+    prefer_gpu_numa_node: bool = True
     name: str = ""
     host: str = ""
     _files: Optional[_DonorFiles] = None  # files written, withdrawn by close() or the finalizer
@@ -494,6 +508,7 @@ class RemoteMemDonor:
         name: Optional[str] = None,
         numa_node: Optional[int] = None,
         device: Optional[int] = None,
+        prefer_gpu_numa_node: bool = True,
     ) -> None:
         if nbytes < chunk_bytes:
             raise ValueError(f"donation size {nbytes} is below one chunk ({chunk_bytes})")
@@ -504,6 +519,7 @@ class RemoteMemDonor:
         self.chunk_bytes = chunk_bytes
         self.numa_node = numa_node
         self.device = device
+        self.prefer_gpu_numa_node = prefer_gpu_numa_node
         host = socket.gethostname().split(".")[0]
         # Unique per donor, also within one process: clients never take claims from a withdrawn name again.
         self.name = name or f"kvcm2-donor-{host}-{os.getpid()}-{uuid.uuid4().hex[:12]}"
@@ -638,10 +654,180 @@ def _make_nixl_agent(name: str, backend_params: dict) -> "NixlTransferAgent":
     return NixlTransferAgent(config)
 
 
+# Linux <linux/mempolicy.h> policy modes and flags (architecture-independent UAPI).
+_MPOL_DEFAULT = 0
+_MPOL_PREFERRED = 1
+_MPOL_BIND = 2
+_MPOL_PREFERRED_MANY = 5
+_MPOL_MODE_FLAGS_MASK = 0x1FFF  # mode flags start at bit 13 (MPOL_F_NUMA_BALANCING)
+_MPOL_F_RELATIVE_NODES = 1 << 14
+_MPOL_F_MEMS_ALLOWED = 1 << 2
+
+
+def _mask_node_set(mask: Any, n_words: int, bits_per_long: int) -> set[int]:
+    """Decode a Linux ``get_mempolicy`` unsigned-long bitmask into NUMA node IDs."""
+    nodes: set[int] = set()
+    for word_idx in range(n_words):
+        word = int(mask[word_idx])
+        base = word_idx * bits_per_long
+        while word:
+            lsb = word & -word
+            nodes.add(base + lsb.bit_length() - 1)
+            word ^= lsb
+    return nodes
+
+
+def _launcher_allows_auto_numa(node: int, host_nodes: list[int]) -> Optional[bool]:
+    """Whether the current thread's NUMA memory policy allows automatic ``MPOL_PREFERRED``
+    placement on `node`.
+
+    Returns ``True`` when the launcher left the default policy (``MPOL_DEFAULT``, and `node` is
+    permitted by cpuset) or bound/preferred memory across all cpuset-allowed host memory nodes
+    including `node` (e.g., ``numactl -m 0,1`` on a two-socket host or a two-node cgroup). Returns
+    ``False`` when the launcher set an explicit policy that must be preserved (including
+    ``--localalloc`` whether reported as ``MPOL_LOCAL`` or empty-mask ``MPOL_PREFERRED``,
+    ``--interleave``, ``--preferred``, relative node masks, ``--membind`` excluding `node` or
+    restricting to a strict subset of allowed host nodes, or a single-node ``--membind``). Returns
+    ``None`` when libnuma or ``get_mempolicy`` is unavailable.
+    """
+    if node < 0:
+        return False
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    except OSError:
+        return None
+    if libnuma.numa_available() < 0:
+        return None
+    bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
+    max_possible_fn = getattr(libnuma, "numa_max_possible_node", None)
+    max_possible = int(max_possible_fn()) if callable(max_possible_fn) else 1023
+    max_node_id = max([node, max_possible, *host_nodes], default=node)
+    n_words = max(16, max_node_id // bits_per_long + 1)
+    maxnode = ctypes.c_ulong(n_words * bits_per_long + 1)
+    libnuma.get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+    ]
+    libnuma.get_mempolicy.restype = ctypes.c_long
+
+    mode = ctypes.c_int(-1)
+    policy_mask = (ctypes.c_ulong * n_words)()
+    if (
+        libnuma.get_mempolicy(ctypes.pointer(mode), policy_mask, maxnode, None, ctypes.c_ulong(0))
+        != 0
+    ):
+        return None
+    if mode.value & _MPOL_F_RELATIVE_NODES:
+        return False
+    allowed_mask = (ctypes.c_ulong * n_words)()
+    if (
+        libnuma.get_mempolicy(
+            None, allowed_mask, maxnode, None, ctypes.c_ulong(_MPOL_F_MEMS_ALLOWED)
+        )
+        != 0
+    ):
+        return None
+    allowed_nodes = _mask_node_set(allowed_mask, n_words, bits_per_long)
+    if node not in allowed_nodes:
+        return False
+
+    policy_mode = mode.value & _MPOL_MODE_FLAGS_MASK
+    if policy_mode == _MPOL_DEFAULT:
+        return True
+    if policy_mode in (_MPOL_BIND, _MPOL_PREFERRED_MANY):
+        policy_nodes = _mask_node_set(policy_mask, n_words, bits_per_long)
+        if node not in policy_nodes or len(policy_nodes) <= 1:
+            return False
+        effective_host_nodes = set(host_nodes) & allowed_nodes
+        return len(effective_host_nodes) > 1 and effective_host_nodes.issubset(policy_nodes)
+    return False
+
+
+def _mbind_numa_node(address: int, nbytes: int, node: int, mode: int) -> bool:
+    """Apply Linux ``mbind`` policy `mode` (``_MPOL_BIND`` or ``_MPOL_PREFERRED``) for NUMA node
+    `node` to [address, address + nbytes), returning ``True`` only when ``mbind`` returns 0."""
+    if node < 0:
+        return False
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+    except OSError:
+        return False
+    if libnuma.numa_available() < 0:
+        return False
+    bits_per_long = ctypes.sizeof(ctypes.c_ulong) * 8
+    n_words = node // bits_per_long + 1
+    mask = (ctypes.c_ulong * n_words)()
+    mask[node // bits_per_long] = 1 << (node % bits_per_long)
+    libnuma.mbind.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_uint,
+    ]
+    libnuma.mbind.restype = ctypes.c_long
+    return (
+        libnuma.mbind(
+            ctypes.c_void_p(address),
+            ctypes.c_ulong(nbytes),
+            ctypes.c_int(mode),
+            mask,
+            ctypes.c_ulong(n_words * bits_per_long + 1),
+            ctypes.c_uint(0),
+        )
+        == 0
+    )
+
+
+def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
+    """Target host NUMA node for an agent donation: explicit ``donor.numa_node`` when set,
+    otherwise the host NUMA node closest to ``donor.device`` on multi-NUMA hosts (``None`` on
+    single-socket/non-NUMA hosts or when the GPU's host NUMA locality is unavailable)."""
+    if donor.numa_node is not None:
+        return donor.numa_node
+    nodes = host_numa_nodes()
+    if len(nodes) <= 1:
+        return None
+    ordinal = 0 if donor.device is None else donor.device
+    try:
+        from cuda.bindings import driver as drv
+
+        with _donor_thread_cuda(None):
+            cu_dev = _cuda_check(drv.cuDeviceGet(ordinal))
+            err, target_numa = drv.cuDeviceGetAttribute(
+                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cu_dev
+            )
+    except (ImportError, OSError, RuntimeError, AttributeError) as error:
+        _log(f"{donor.name}: auto NUMA lookup failed ({error!r}); falling back to first touch")
+        return None
+    if err != drv.CUresult.CUDA_SUCCESS or target_numa < 0:
+        _log(
+            f"{donor.name}: GPU {ordinal} reports no host NUMA locality "
+            f"(err={err}, node={target_numa}); falling back to first touch"
+        )
+        return None
+    if target_numa not in nodes:
+        _log(
+            f"{donor.name}: auto NUMA node {target_numa} has no host memory "
+            f"(available: {nodes}); falling back to first touch"
+        )
+        return None
+    return target_numa
+
+
 class AgentDonorTransport(DonorTransport):
     """Anonymous memory registered with the donor's own transfer agent, through the ``BaseTransferAgent`` interface
     only (``make_agent``, default a NIXL agent); ``donor.<name>.desc`` holds the agent's ``AgentDesc``.
-    ``ucx_devices`` (``{GPU}`` resolved at start) selects the agent's UCX devices."""
+    ``ucx_devices`` (``{GPU}`` and ``{SIBLING_GPU}`` resolved at start) selects the agent's UCX devices. Before
+    fault-in, an explicit ``donor.numa_node`` is bound with ``MPOL_BIND``; otherwise, on multi-NUMA hosts when
+    ``donor.prefer_gpu_numa_node`` is true and ``_launcher_allows_auto_numa`` permits it (default policy or a
+    full-allowed-host ``MPOL_BIND`` / ``MPOL_PREFERRED_MANY`` mask), memory is placed with ``MPOL_PREFERRED`` on
+    the GPU's host NUMA node. When disabled, when preserving an explicit launcher memory policy, or when NUMA
+    calls are unavailable, placement falls back to first touch."""
 
     kind = "nixl"
     ucx_devices: Optional[str] = None
@@ -696,10 +882,38 @@ class AgentDonorTransport(DonorTransport):
             self._map.madvise(MADV_HUGEPAGE)
         except OSError:
             pass
-        if donor.numa_node is not None and not bind_to_numa_node(
-            self._address, donor.nbytes, donor.numa_node
-        ):
-            _log(f"libnuma unavailable; {donor.name} relies on first touch for NUMA placement")
+        bound_numa: Optional[int] = None
+        if donor.numa_node is not None:
+            if _mbind_numa_node(self._address, donor.nbytes, donor.numa_node, _MPOL_BIND):
+                bound_numa = donor.numa_node
+            else:
+                _log(
+                    f"NUMA binding unavailable for node {donor.numa_node}; "
+                    f"{donor.name} relies on first touch for NUMA placement"
+                )
+        elif not donor.prefer_gpu_numa_node:
+            _log(
+                f"{donor.name}: automatic GPU-local NUMA preference disabled; "
+                "relying on first touch for NUMA placement"
+            )
+        else:
+            target_numa = _resolve_donor_numa_node(donor)
+            if target_numa is not None:
+                allowed = _launcher_allows_auto_numa(target_numa, host_numa_nodes())
+                if allowed is False:
+                    _log(
+                        f"{donor.name}: preserving process NUMA policy instead of "
+                        f"preferring GPU-local node {target_numa}"
+                    )
+                elif allowed and _mbind_numa_node(
+                    self._address, donor.nbytes, target_numa, _MPOL_PREFERRED
+                ):
+                    bound_numa = target_numa
+                else:
+                    _log(
+                        f"NUMA preference unavailable for node {target_numa}; "
+                        f"{donor.name} relies on first touch for NUMA placement"
+                    )
         # Fault every page in now: registration does not pin memory where the NIC pages on demand, and a resident
         # donation fails here rather than mid-run and never makes a remote write wait on a page fault.
         populate(self._map, self._address, donor.nbytes)
@@ -714,10 +928,15 @@ class AgentDonorTransport(DonorTransport):
             self._registered = True
         t2 = time.monotonic()
         desc = self._agent.get_local_agent_desc().serialize()
+        details = [f"map + populate {t1 - t0:.1f} s", f"register {t2 - t1:.1f} s"]
+        if bound_numa is not None:
+            details.append(f"numa={bound_numa}")
+        if backend_params:
+            details.append(f"ucx={backend_params['device_list']}")
         donor._publish(
             [("desc", desc)],
             [f"segment {self._address} {donor.nbytes}"],
-            f"map + populate {t1 - t0:.1f} s, register {t2 - t1:.1f} s",
+            ", ".join(details),
         )
 
     def release_unowned(self) -> None:
@@ -943,6 +1162,7 @@ def make_donor(
     name: Optional[str] = None,
     numa_node: Optional[int] = None,
     device: Optional[int] = None,
+    prefer_gpu_numa_node: bool = True,
     **transport_options: object,
 ) -> RemoteMemDonor:
     """A donation of `nbytes` in `directory`, made reachable by `transport` (one of ``TRANSPORTS``) built with
@@ -957,23 +1177,35 @@ def make_donor(
         name=name,
         numa_node=numa_node,
         device=device,
+        prefer_gpu_numa_node=prefer_gpu_numa_node,
     )
 
 
-def _donor_for(remote_config: "RemoteCacheConfig", device: Optional[int]) -> RemoteMemDonor:
+def _donor_for(
+    remote_config: "RemoteCacheConfig",
+    device: Optional[int],
+    *,
+    prefer_gpu_numa_node: bool = True,
+) -> RemoteMemDonor:
     return make_donor(
         resolve_rendezvous_directory(remote_config.directory),
         remote_config.donor.size,
         remote_config.transport.kind,
         device=device,
+        prefer_gpu_numa_node=prefer_gpu_numa_node,
         **DONOR_TRANSPORTS[remote_config.transport.kind].options_from(remote_config),
     )
 
 
-def start_donation(remote_config: "RemoteCacheConfig", device: int) -> RemoteMemDonor:
+def start_donation(
+    remote_config: "RemoteCacheConfig",
+    device: int,
+    *,
+    prefer_gpu_numa_node: bool = True,
+) -> RemoteMemDonor:
     """Start donating ``remote_config.donor.size`` bytes of host memory near CUDA device `device`, in the background.
-    Every start error, ``{GPU}`` resolution included, surfaces as the donor's failure marker."""
-    donor = _donor_for(remote_config, device)
+    Every start error, UCX device token resolution included, surfaces as the donor's failure marker."""
+    donor = _donor_for(remote_config, device, prefer_gpu_numa_node=prefer_gpu_numa_node)
     directory = donor.directory
     donor.start_in_background()
     size = remote_config.donor.size

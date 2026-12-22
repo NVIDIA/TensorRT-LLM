@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -41,6 +41,14 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
+from tensorrt_llm._torch.modeling_v2._features import (
+    AdvancedFeature,
+    BasicFeature,
+    MoeLoadBalancer,
+    PrefillCudaGraph,
+    ReturnRoutedExperts,
+    Sleep,
+)
 from tensorrt_llm._torch.modeling_v2._router_index import (
     _RESOLVED_MODES,
     _ROUTES,
@@ -60,12 +68,14 @@ from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     DSparkDecodingConfig,
     KvCacheConfig,
+    MoeAdaptiveLoadBalancerConfig,
     MoeLoadBalancerConfig,
     MoePerLayerDynamicLoadBalancerConfig,
     MoeWarmupPlacementConfig,
     MTPDecodingConfig,
     MultimodalConfig,
     NGramDecodingConfig,
+    TorchCompileConfig,
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
@@ -309,20 +319,25 @@ def _model_config(
 ):
     """The loaded config. Its KV-cache algorithm is the checkpoint's own: FP8 for
     DeepSeek-R1-0528-NVFP4, GLM-5.2-NVFP4 and Mistral-Large-4-1T-A52B-NVFP4, none (a bf16
-    pool) for the others."""
+    pool) for the others. The Qwen3.8-Flash-Next-NVFP4 composite uses MIXED_PRECISION;
+    unquantized Qwen4-35B-A3B weights route separately."""
     mapping = Mapping(**mapping_kwargs) if mapping_kwargs else Mapping()
+    architecture = pretrained_config.architectures[0]
     if kv_cache_quant_algo is _CHECKPOINT_KV:
-        fp8_kv = pretrained_config.architectures[0] in (
+        fp8_kv = architecture in (
             "DeepseekV3ForCausalLM",
             "GlmMoeDsaForCausalLM",
             "MistralLarge4ForCausalLM",
         )
         kv_cache_quant_algo = QuantAlgo.FP8 if fp8_kv else None
+    quant_algo = (
+        QuantAlgo.MIXED_PRECISION if architecture == "Qwen4ExpForConditionalGeneration" else None
+    )
     return ModelConfig(
         pretrained_config=pretrained_config,
         mapping=mapping,
         spec_config=spec_config,
-        quant_config=QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo),
+        quant_config=QuantConfig(quant_algo=quant_algo, kv_cache_quant_algo=kv_cache_quant_algo),
         sparse_attention_config=(
             DeepSeekSparseAttentionConfig(index_n_heads=32, index_head_dim=128, index_topk=2048)
             if pretrained_config.architectures[0] == "GlmMoeDsaForCausalLM"
@@ -390,6 +405,9 @@ _TP8 = dict(_TEP8, moe_ep_size=1, moe_tp_size=8)
 _TP8_BARE = dict(world_size=8, tp_size=8, gpus_per_node=4)
 # Eight ranks over two nodes of four with attention data parallel (dep8): dep4 over eight ranks.
 _DEP8 = dict(_DEP4, world_size=8, tp_size=8, moe_ep_size=8, gpus_per_node=4)
+# Sixteen ranks over four nodes of four with tensor-parallel experts (tp16): sm_107 tp target only.
+_TP16 = dict(_TP8, world_size=16, tp_size=16, moe_tp_size=16, gpus_per_node=4)
+_TP16_BARE = dict(world_size=16, tp_size=16, gpus_per_node=4)
 
 
 @pytest.mark.parametrize("builtin", [None, object])
@@ -456,19 +474,20 @@ def test_a_set_mode_builds_a_target_disabled_by_default(monkeypatch, mode):
     assert modeling_v2_resolve(config, _llm_args(mode)) is _TargetDisabledByDefault
 
 
-# --- Expert load balancing: a target runs only the EPLB modes it lists -----------------------
+# --- Expert load balancing: a target runs only the EPLB modes it declares --------------------
 
 
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
 class _TargetWithStaticEplb:
     """A target that implements static EPLB and no other mode."""
-
-    EPLB_MODES = frozenset({"static"})
 
 
 def _eplb_config(eplb_mode, num_slots=288):
     """A ``moe_config.load_balancer`` that runs ``eplb_mode``."""
     if eplb_mode == "per_layer_dynamic":
         return MoePerLayerDynamicLoadBalancerConfig(num_slots=num_slots)
+    if eplb_mode == "adaptive":
+        return MoeAdaptiveLoadBalancerConfig(num_slots=num_slots)
     updates = 2 if eplb_mode == "online" else 0
     return MoeLoadBalancerConfig(num_slots=num_slots, layer_updates_per_iter=updates)
 
@@ -488,23 +507,32 @@ def _balance_the_claimed_arch(monkeypatch):
 
 
 @pytest.mark.parametrize("eplb_mode", sorted(MOE_LOAD_BALANCER_MODES))
-def test_eplb_declines_a_target_that_lists_no_mode(monkeypatch, eplb_mode):
+def test_eplb_declines_a_target_that_declares_no_mode(monkeypatch, eplb_mode):
     """The loader creates the load balancer around whatever class it builds. A target that registers no
     layer with it would serve the deployment on fixed expert windows, so ``auto`` keeps the built-in
     model and ``require`` says why."""
     _balance_the_claimed_arch(monkeypatch)
     config = _balanced(_claimed_by(monkeypatch, _TargetUsedByDefault, **_DEP4), eplb_mode)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match=f"{eplb_mode} EPLB .* implements no EPLB mode"):
+    with pytest.raises(ValueError, match=f"_TargetUsedByDefault does not support {eplb_mode} EPLB"):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
 @pytest.mark.parametrize("eplb_mode", sorted(MOE_LOAD_BALANCER_MODES))
-def test_eplb_builds_a_target_for_the_modes_it_lists(monkeypatch, eplb_mode):
+def test_eplb_builds_a_target_for_the_modes_it_declares(monkeypatch, eplb_mode):
     _balance_the_claimed_arch(monkeypatch)
     config = _balanced(_claimed_by(monkeypatch, _TargetWithStaticEplb, **_DEP4), eplb_mode)
     expected = _TargetWithStaticEplb if eplb_mode == "static" else None
     assert modeling_v2_resolve(config, _llm_args("auto")) is expected
+
+
+def test_adaptive_eplb_is_a_mode_of_its_own(monkeypatch):
+    """An adaptive balancer reports its own mode, so a target that declares only static EPLB is refused."""
+    _balance_the_claimed_arch(monkeypatch)
+    config = _balanced(_claimed_by(monkeypatch, _TargetWithStaticEplb, **_DEP4), "adaptive")
+    assert moe_load_balancer.moe_load_balancer_mode(config, config.mapping) == "adaptive"
+    with pytest.raises(ValueError, match="_TargetWithStaticEplb does not support adaptive EPLB"):
+        modeling_v2_resolve(config, _llm_args("require"))
 
 
 @pytest.mark.parametrize(
@@ -528,15 +556,252 @@ def test_eplb_config_without_a_balancer_changes_nothing(
     assert modeling_v2_resolve(config, _llm_args("require")) is _TargetUsedByDefault
 
 
-def test_an_unknown_eplb_mode_name_is_an_error(monkeypatch):
-    """A misspelled mode never matches, so the target would decline every EPLB deployment without a word."""
+def _warnings(monkeypatch):
+    """The modeling_v2 warnings logged from now on (constructing the engine arguments logs others)."""
+    warnings = []
 
-    class _TargetWithMisspelledMode:
-        EPLB_MODES = frozenset({"Static"})
+    def warning(message, *args, **kwargs):
+        if message.startswith("modeling_v2:"):
+            warnings.append(message)
 
-    config = _claimed_by(monkeypatch, _TargetWithMisspelledMode)
-    with pytest.raises(ValueError, match=r"EPLB_MODES names \['Static'\]"):
-        modeling_v2_resolve(config, _llm_args("auto"))
+    monkeypatch.setattr(_router_index.logger, "warning", warning)
+    return warnings
+
+
+class _TargetWithoutPrefillCudaGraph:
+    """A target that declares no feature."""
+
+
+def test_prefill_cuda_graph_refuses_undeclared_target(monkeypatch):
+    target = _TargetWithoutPrefillCudaGraph
+    config = _claimed_by(monkeypatch, target)
+    warnings = _warnings(monkeypatch)
+    assert modeling_v2_resolve(config, _llm_args("require")) is target
+    assert warnings == []
+    _declined(
+        config,
+        dict(prefill_cuda_graph_backend="breakable"),
+        match="_TargetWithoutPrefillCudaGraph does not support prefill_cuda_graph_backend='breakable'",
+    )
+
+
+@PrefillCudaGraph.supported()
+class _PrefillTarget:
+    """A step target for the steps with context rows that serves every prefill CUDA graph."""
+
+
+@PrefillCudaGraph.supported(when=lambda feature: not feature.compiles_decode)
+class _DecodeTarget:
+    """A step target for the steps without context rows, which it runs only uncompiled."""
+
+
+class _TargetWithStepTargets:
+    """A deployment whose core hands its steps to ``_PrefillTarget`` and ``_DecodeTarget``."""
+
+    step_targets = (_PrefillTarget, _DecodeTarget)
+
+
+def test_every_step_target_must_declare_prefill_cuda_graph(monkeypatch):
+    """A breakable prefill graph leaves the decode steps uncompiled, so the decode step target
+    serves it; a piecewise one compiles them too unless ``compile_only_piecewise_graphs`` or
+    ``use_fx_for_pcg_fallback=False`` keeps them eager."""
+    target = _TargetWithStepTargets
+    config = _claimed_by(monkeypatch, target)
+    warnings = _warnings(monkeypatch)
+    assert (
+        modeling_v2_resolve(config, _llm_args("require", prefill_cuda_graph_backend="breakable"))
+        is target
+    )
+    piecewise = dict(prefill_cuda_graph_backend="piecewise")
+    piecewise["torch_compile_config"] = TorchCompileConfig(compile_only_piecewise_graphs=True)
+    assert modeling_v2_resolve(config, _llm_args("require", **piecewise)) is target
+    assert warnings == []
+    del piecewise["torch_compile_config"]
+    _declined(
+        config,
+        piecewise,
+        match="_TargetWithStepTargets's _DecodeTarget does not support prefill_cuda_graph_backend='piecewise'",
+    )
+    warnings.clear()
+
+    class _TargetEagerDecode(_TargetWithStepTargets):
+        use_fx_for_pcg_fallback = False
+
+    eager_decode_cfg = _claimed_by(monkeypatch, _TargetEagerDecode)
+    assert (
+        modeling_v2_resolve(eager_decode_cfg, _llm_args("require", **piecewise))
+        is _TargetEagerDecode
+    )
+    assert warnings == []
+
+
+def test_a_basic_feature_the_target_declares_unsupported_is_an_error(monkeypatch):
+    """Every step target serves a basic feature until it says otherwise, and saying otherwise
+    fails the deployment in every mode rather than falling back."""
+    monkeypatch.setattr(BasicFeature, "_features", [])
+
+    class _Feature(BasicFeature):
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.enable_chunked_prefill else None
+
+        def __str__(self):
+            return "the feature"
+
+    @_Feature.unsupported()
+    class _Unsupporting:
+        pass
+
+    class _Target:
+        step_targets = (_PrefillTarget, _Unsupporting)
+
+    config = _claimed_by(monkeypatch, _Target)
+    assert modeling_v2_resolve(config, _llm_args("auto")) is _Target
+    for mode in ("auto", "require"):
+        with pytest.raises(
+            ValueError, match="_Target's _Unsupporting does not support the feature$"
+        ):
+            modeling_v2_resolve(config, _llm_args(mode, enable_chunked_prefill=True))
+
+    # A target the deployment has not opted into is not built, so it is not checked.
+    @disable_v2_by_default
+    class _TargetDisabledByDefault(_Target):
+        pass
+
+    config = _claimed_by(monkeypatch, _TargetDisabledByDefault)
+    llm_args = TorchLlmArgs(model=_DUMMY_MODEL, enable_chunked_prefill=True)
+    assert modeling_v2_resolve(config, llm_args) is None
+
+
+def test_advanced_feature_warning_if_not_support_and_refusal(monkeypatch):
+    monkeypatch.setattr(AdvancedFeature, "_features", [])
+
+    class _StrictFeature(AdvancedFeature):
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.enable_chunked_prefill else None
+
+        def __str__(self):
+            return "strict feature"
+
+    class _WarnFeature(AdvancedFeature):
+        warning_if_not_support = True
+
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.disable_overlap_scheduler else None
+
+        def __str__(self):
+            return "warn feature"
+
+    @_StrictFeature.supported()
+    class _Supporting:
+        pass
+
+    class _Target:
+        step_targets = (_Supporting, _DecodeTarget)
+
+    config = _claimed_by(monkeypatch, _Target)
+    warnings = _warnings(monkeypatch)
+    assert modeling_v2_resolve(config, _llm_args("require")) is _Target
+    _declined(
+        config,
+        dict(enable_chunked_prefill=True),
+        match="_Target's _DecodeTarget does not support strict feature$",
+    )
+    warnings.clear()
+    assert (
+        modeling_v2_resolve(config, _llm_args("require", disable_overlap_scheduler=True)) is _Target
+    )
+    assert warnings == [
+        "modeling_v2: _Target's _Supporting does not support warn feature; building it anyway"
+    ]
+
+    # Target decorator overrides feature default in both directions.
+    warnings.clear()
+
+    @_StrictFeature.supported(when=lambda _: False, warning_if_not_support=True)
+    @_WarnFeature.supported(when=lambda _: False, warning_if_not_support=False)
+    class _OverrideStepTarget:
+        pass
+
+    class _OverrideTarget:
+        step_targets = (_OverrideStepTarget,)
+
+    override_cfg = _claimed_by(monkeypatch, _OverrideTarget)
+    assert (
+        modeling_v2_resolve(override_cfg, _llm_args("require", enable_chunked_prefill=True))
+        is _OverrideTarget
+    )
+    assert warnings == [
+        "modeling_v2: _OverrideTarget's _OverrideStepTarget does not support strict feature; "
+        "building it anyway"
+    ]
+    _declined(
+        override_cfg,
+        dict(disable_overlap_scheduler=True),
+        match="_OverrideTarget's _OverrideStepTarget does not support warn feature$",
+    )
+
+
+def test_outer_class_with_step_targets_rejects_feature_decorators():
+    with pytest.raises(TypeError, match="defines step_targets"):
+
+        @PrefillCudaGraph.supported()
+        class _BadOuter:
+            step_targets = (_PrefillTarget,)
+
+    @PrefillCudaGraph.supported()
+    class _DynamicBadOuter:
+        pass
+
+    _DynamicBadOuter.step_targets = (_PrefillTarget,)
+    with pytest.raises(TypeError, match="defines step_targets"):
+        PrefillCudaGraph.gap(
+            _DynamicBadOuter, _model_config(_gpt_oss_config()), _llm_args("require")
+        )
+
+
+def test_step_target_subclass_inherits_feature_declarations(monkeypatch):
+    monkeypatch.setattr(BasicFeature, "_features", [])
+    monkeypatch.setattr(AdvancedFeature, "_features", [])
+
+    class _Adv(AdvancedFeature):
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.enable_chunked_prefill else None
+
+        def __str__(self):
+            return "adv"
+
+    class _Basic(BasicFeature):
+        @classmethod
+        def from_args(cls, model_config, llm_args):
+            return cls() if llm_args.disable_overlap_scheduler else None
+
+        def __str__(self):
+            return "basic"
+
+    @_Adv.supported()
+    @_Basic.unsupported()
+    class _BaseStepTarget:
+        pass
+
+    class _ChildStepTarget(_BaseStepTarget):
+        pass
+
+    class _ChildDeployment:
+        step_targets = (_ChildStepTarget,)
+
+    cfg = _claimed_by(monkeypatch, _ChildDeployment)
+    assert (
+        modeling_v2_resolve(cfg, _llm_args("require", enable_chunked_prefill=True))
+        is _ChildDeployment
+    )
+    with pytest.raises(
+        ValueError, match="_ChildDeployment's _ChildStepTarget does not support basic"
+    ):
+        modeling_v2_resolve(cfg, _llm_args("require", disable_overlap_scheduler=True))
 
 
 @pytest.mark.parametrize(
@@ -885,6 +1150,30 @@ def test_resolve_class_reads_the_decision_off_the_config():
     assert AutoModelForCausalLM._resolve_class(decided) is target
 
 
+def test_model_loader_preserves_routing_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    config = _model_config(_gpt_oss_config())
+    llm_args = _llm_args("require")
+
+    class Target:
+        pass
+
+    def resolve(routed_config: ModelConfig, args: TorchLlmArgs) -> type:
+        assert routed_config is config and args is llm_args
+        routed_config.extra_attrs["kimi_k3_ull_pin_executor"] = False
+        return Target
+
+    monkeypatch.setattr(model_loader, "modeling_v2_resolve_on_all_ranks", resolve)
+    checkpoint_loader = Mock(load_config=Mock(return_value=config))
+    loader = model_loader.ModelLoader(llm_args, config.mapping, None, None, 128, 128)
+    resolved = loader._load_and_validate_config(_DUMMY_MODEL, checkpoint_loader)
+
+    assert resolved.modeling_v2_target is Target
+    assert resolved.extra_attrs["kimi_k3_ull_pin_executor"] is False
+    assert resolved.extra_attrs is not config.extra_attrs
+
+
 @pytest.mark.parametrize(
     "config_kwargs, mapping_kwargs, missed",
     [
@@ -1018,7 +1307,8 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
 
     monkeypatch.setattr(modeling_auto, "get_registered_model_class", lambda arch: _BuiltIn)
     monkeypatch.setitem(_RESOLVED_MODES, _RefusingTarget, ModelingV2Mode(mode))
-    config = replace(_model_config(_gpt_oss_config()), modeling_v2_target=_RefusingTarget)
+    monkeypatch.delenv("TLLM_MULTIMODAL_DISAGGREGATED", raising=False)
+    config = replace(_model_config(_qwen4_exp_config()), modeling_v2_target=_RefusingTarget)
     config.extra_attrs["nvfp4_gemm_allowed_backends"] = ["cutlass"]
     if mode == "require":
         with pytest.raises(NoTarget, match="not the one the target is written for"):
@@ -1027,6 +1317,8 @@ def test_a_refusal_at_construction_falls_back_unless_required(monkeypatch, mode)
     model = AutoModelForCausalLM.from_config(config)
     assert isinstance(model, _BuiltIn)
     assert model.config.modeling_v2_target is None
+    # The built-in model gets the user's settings and runs its encoder.
+    assert not model.config.disable_mm_encoder
     # The loader's settings reach the built-in model.
     assert model.config.extra_attrs["nvfp4_gemm_allowed_backends"] == ["cutlass"]
 
@@ -1371,6 +1663,7 @@ def _m3_resolve_config(sparse, kv_checkpoint, tp=4, layout=None):
     pretrained = PretrainedConfig(
         architectures=["MiniMaxM3SparseForConditionalGeneration"],
         text_config=_m3_text_config(**(layout or {})),
+        vision_config={},
     )
     return ModelConfig(
         pretrained_config=pretrained,
@@ -1380,8 +1673,8 @@ def _m3_resolve_config(sparse, kv_checkpoint, tp=4, layout=None):
     )
 
 
-def _m3_llm_args(mode, kv_dtype):
-    return _llm_args(mode, kv_cache_config=dict(dtype=kv_dtype))
+def _m3_llm_args(mode, kv_dtype, **kwargs):
+    return _llm_args(mode, kv_cache_config=dict(dtype=kv_dtype), **kwargs)
 
 
 @pytest.mark.parametrize("tp", [4, 8])
@@ -1416,6 +1709,8 @@ def test_minimax_m3_pr_runtime_resolves_to_the_target(monkeypatch, mode, tp):
     config = _m3_resolve_config(_m3_sparse(), None, tp)
     target = modeling_v2_resolve(config, _m3_llm_args(mode, "nvfp4"))
     assert target.__name__ == f"ModelingV2MiniMaxM3Nvfp4Sm103Tp{tp}"
+    # The text-only target, not its route, turns the encoder off once built.
+    assert not config.disable_mm_encoder
 
 
 @pytest.mark.usefixtures("_minimax_m3_sm")
@@ -1517,6 +1812,70 @@ def test_minimax_m3_honors_a_draft_moe_tactic_only(monkeypatch, tp):
     assert modeling_v2_resolve(trunk, _m3_llm_args("auto", "nvfp4")) is None
     with pytest.raises(ValueError, match=rf"moe_config.tactic='cutlass' .*{target.__name__}"):
         modeling_v2_resolve(trunk, _m3_llm_args("require", "nvfp4"))
+
+
+def test_minimax_m3_sm107_tp2_breakable_requires_fused_projection(monkeypatch):
+    """The sm107 tp2 target declares breakable and piecewise prefill CUDA graphs, and its sparse
+    layers need ``fuse_qkv_index_projection`` for ``breakable``; without it ``breakable`` is
+    refused in ``route`` while ``disabled`` and ``piecewise`` still match."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+
+    monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    unfused = _m3_resolve_config(_m3_sparse(fuse_qkv_index_projection=False), None, tp=2)
+    breakable = dict(prefill_cuda_graph_backend="breakable")
+    assert modeling_v2_resolve(unfused, _m3_llm_args("auto", "nvfp4", **breakable)) is None
+    with pytest.raises(ValueError, match="fuse_qkv_index_projection"):
+        modeling_v2_resolve(unfused, _m3_llm_args("require", "nvfp4", **breakable))
+
+    warnings = _warnings(monkeypatch)
+    assert (
+        modeling_v2_resolve(unfused, _m3_llm_args("require", "nvfp4")).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"
+    )
+    fused = _m3_resolve_config(_m3_sparse(fuse_qkv_index_projection=True), None, tp=2)
+    assert (
+        modeling_v2_resolve(fused, _m3_llm_args("require", "nvfp4", **breakable)).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"
+    )
+    assert (
+        modeling_v2_resolve(
+            fused, _m3_llm_args("require", "nvfp4", prefill_cuda_graph_backend="piecewise")
+        ).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp2"
+    )
+    assert warnings == []
+
+
+def test_minimax_m3_prefill_cuda_graph_declarations(monkeypatch):
+    """sm103 tp8 refuses both prefill CUDA graph backends; sm107 tp4/tp8 admit piecewise and refuse breakable."""
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+
+    monkeypatch.setattr(routing, "_quant_algo", lambda cfg: QuantAlgo.MIXED_PRECISION)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    sm103_tp8 = _m3_resolve_config(_m3_sparse(), None, tp=8)
+    for backend in ("breakable", "piecewise"):
+        args = _m3_llm_args("auto", "nvfp4", prefill_cuda_graph_backend=backend)
+        assert modeling_v2_resolve(sm103_tp8, args) is None
+        with pytest.raises(ValueError, match=f"prefill_cuda_graph_backend='{backend}'"):
+            modeling_v2_resolve(
+                sm103_tp8, _m3_llm_args("require", "nvfp4", prefill_cuda_graph_backend=backend)
+            )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    sm107_tp4 = _m3_resolve_config(_m3_sparse(), None, tp=4)
+    assert (
+        modeling_v2_resolve(
+            sm107_tp4, _m3_llm_args("auto", "nvfp4", prefill_cuda_graph_backend="breakable")
+        )
+        is None
+    )
+    assert (
+        modeling_v2_resolve(
+            sm107_tp4, _m3_llm_args("require", "nvfp4", prefill_cuda_graph_backend="piecewise")
+        ).__name__
+        == "ModelingV2MiniMaxM3Nvfp4Sm107Tp4"
+    )
 
 
 # --- qwen4_exp: one-model MTP-Eagle over a linear chain, one rank ---------------
@@ -1641,11 +2000,16 @@ def test_qwen4_exp_piecewise_prefill_cuda_graph_falls_back():
 
 @pytest.mark.usefixtures("_qwen4_exp_sm")
 def test_qwen4_exp_encoder_attention_backend_falls_back():
-    """The target's own vision tower would ignore it; the built-in model applies it."""
+    """The target declares fixed vision attention and the built-in model applies the override."""
     config = _model_config(_qwen4_exp_config())
     selected = MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"})
-    _declined(config, dict(multimodal_config=selected), match="encoder_attention_backend")
-    _claimed(config, dict(multimodal_config=MultimodalConfig(encoder_attention_backend={})))
+    _declined(
+        config.copy_with(multimodal_config=selected),
+        dict(multimodal_config=selected),
+        match="vision encoder's attention backend cannot be changed",
+    )
+    default = MultimodalConfig(encoder_attention_backend={})
+    _claimed(config.copy_with(multimodal_config=default), dict(multimodal_config=default))
 
 
 @pytest.mark.usefixtures("_qwen4_exp_sm")
@@ -1895,31 +2259,36 @@ def test_eplb_at_dep4_keeps_the_builtin_gpt_oss(eplb_mode):
     model."""
     config = _balanced(_model_config(_gpt_oss_config(), **_DEP4), eplb_mode, num_slots=160)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match=f"{eplb_mode} EPLB .* implements no EPLB mode"):
+    with pytest.raises(
+        ValueError, match=f"GptOss120bSm10xDefault does not support {eplb_mode} EPLB"
+    ):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
 _R1_EPLB_LAYOUTS = {"dep4": _layout(4, True, 1, 4), "dep8": _layout(8, True, 1, 8)}
 
 
+@pytest.mark.parametrize("eplb_mode", ["static", "online"])
 @pytest.mark.parametrize("spec_config", [None, _MTP3], ids=["no_spec", "mtp3"])
 @pytest.mark.parametrize(
     "mapping_kwargs", list(_R1_EPLB_LAYOUTS.values()), ids=list(_R1_EPLB_LAYOUTS)
 )
-def test_r1_static_eplb_matches_at_dep4_and_dep8(mapping_kwargs, spec_config):
-    """The default target implements static EPLB, measured at dep4 and dep8, with and
-    without its MTP layer."""
+def test_r1_eplb_matches_at_dep4_and_dep8(mapping_kwargs, spec_config, eplb_mode):
+    """The default target implements static and online EPLB, measured at dep4 and dep8,
+    with and without its MTP layer."""
     config = _balanced(
-        _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs), "static"
+        _model_config(_r1_config(), spec_config=spec_config, **mapping_kwargs), eplb_mode
     )
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _R1_DEFAULT_TARGET
 
 
-@pytest.mark.parametrize("eplb_mode", ["online", "per_layer_dynamic"])
-def test_r1_eplb_beyond_static_keeps_the_builtin_model(eplb_mode):
-    config = _balanced(_model_config(_r1_config(), **_DEP4), eplb_mode)
+def test_r1_per_layer_dynamic_eplb_keeps_the_builtin_model():
+    config = _balanced(_model_config(_r1_config(), **_DEP4), "per_layer_dynamic")
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match=f"{eplb_mode} EPLB .* implements static"):
+    with pytest.raises(
+        ValueError,
+        match="R10528Nvfp4Sm10xDefault's PrefillTarget does not support per_layer_dynamic EPLB",
+    ):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
@@ -1932,12 +2301,13 @@ def test_r1_eplb_beyond_static_keeps_the_builtin_model(eplb_mode):
         pytest.param(_layout(16, True, 1, 16), id="dep16"),
     ],
 )
-def test_r1_static_eplb_is_refused_where_it_was_not_measured(mapping_kwargs):
+@pytest.mark.parametrize("eplb_mode", ["static", "online"])
+def test_r1_eplb_is_refused_where_it_was_not_measured(mapping_kwargs, eplb_mode):
     """EPLB balances attention DP over ranks that hold whole experts; the target runs it at
     the layouts it was measured at and declines the rest, which keep the built-in model."""
-    config = _balanced(_model_config(_r1_config(), **mapping_kwargs), "static")
+    config = _balanced(_model_config(_r1_config(), **mapping_kwargs), eplb_mode)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match="static EPLB at parallel layout"):
+    with pytest.raises(ValueError, match=f"{eplb_mode} EPLB at parallel layout"):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
@@ -1960,7 +2330,7 @@ def test_glm52_tep4_with_eplb_keeps_the_builtin_model():
     """The tep4 target is built by default; it must not serve an EPLB deployment on fixed expert windows."""
     config = _balanced(_model_config(_glm52_config(), **_TEP4), "static")
     assert modeling_v2_resolve(config, TorchLlmArgs(model=_DUMMY_MODEL)) is None
-    with pytest.raises(ValueError, match="static EPLB .* implements no EPLB mode"):
+    with pytest.raises(ValueError, match="Glm52Nvfp4Sm103Tep4 does not support static EPLB"):
         modeling_v2_resolve(config, _llm_args("require"))
 
 
@@ -2077,12 +2447,23 @@ def _m31_route(monkeypatch):
     import types
 
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
-    for directory, name in _M31_TARGETS.values():
+    for topology, (directory, name) in _M31_TARGETS.items():
         stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
-        setattr(stub, name, type(name, (), {"__module__": stub.__name__}))
+        attrs: dict[str, object] = {"__module__": stub.__name__}
+        if topology == "dep":
+            attrs["opt_in_feature_checks"] = (ReturnRoutedExperts, Sleep)
+            attrs["sleep_blocked_reason"] = SymmWorkspace.CHECKPOINT_BLOCKED_REASON
+        setattr(stub, name, type(name, (), attrs))
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MXFP8)
+    monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", True)
+    monkeypatch.delenv("ENABLE_PERFECT_ROUTER", raising=False)
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
+    monkeypatch.delenv("MEGAMOE_UGPU_LAYOUT", raising=False)
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     monkeypatch.delenv("TRTLLM_M3_KV_POOL_ZERO_INIT", raising=False)
     return routing
@@ -2090,17 +2471,154 @@ def _m31_route(monkeypatch):
 
 def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoint=None):
     """The M3.1 checkpoint as ``route`` reads it: text shape, layout, declared expert quantization and mapping."""
-    from types import SimpleNamespace
+    text_config = _m3_text_config(**(layout or _M31_LAYOUT))
+    quant_config_dict = None
+    if topology == "dep":
+        experts = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+        quant_config_dict = {
+            f"model.layers.{idx}.block_sparse_moe.experts": experts
+            for idx in range(text_config["num_hidden_layers"])
+        }
 
-    return SimpleNamespace(
-        pretrained_config=SimpleNamespace(
-            text_config=_m3_text_config(**(layout or _M31_LAYOUT)),
+    return ModelConfig(
+        pretrained_config=PretrainedConfig(
+            architectures=["MiniMaxM3SparseForConditionalGeneration"],
+            text_config=text_config,
             quantization_config=_M31_QUANTIZATION,
         ),
         mapping=Mapping(**(topology if isinstance(topology, dict) else _M31_LAYOUTS[topology])),
+        lora_config=None,
+        quant_config_dict=quant_config_dict,
+        moe_backend="MEGAMOE_CUTEDSL" if topology == "dep" else "AUTO",
         spec_config=spec_config,
         quant_config=QuantConfig(kv_cache_quant_algo=kv_checkpoint),
     )
+
+
+@pytest.mark.parametrize(
+    "name, value, reason",
+    [
+        ("MEGAMOE_TACTIC_AUTOTUNE", "1", "fixed MegaMoE tactics"),
+        ("MEGAMOE_UGPU_LAYOUT", "expert_half", "UGPU_LAYOUT"),
+    ],
+)
+def test_minimax_m3_1_dep_rejects_unsupported_launches(
+    _m31_route, monkeypatch, name, value, reason
+):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(NoTarget, match=reason):
+        _m31_route.route(_m31_model_config("dep"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+@pytest.mark.parametrize("combine", ["bf16", "32e4m3xe8m0", "16e2m1xbf16"])
+def test_minimax_m3_1_dep_accepts_megamoe_combine_formats(
+    _m31_route: ModuleType, monkeypatch: pytest.MonkeyPatch, combine: str
+) -> None:
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", combine)
+    target = _m31_route.route(_m31_model_config("dep"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+    assert target.__name__ == _M31_TARGETS["dep"][1]
+
+
+@pytest.mark.usefixtures("_on_sm107")
+@pytest.mark.parametrize(
+    "available, combine, reason",
+    [
+        (False, "bf16", "MegaMoE CuTe DSL is unavailable: missing dependency"),
+        (True, "32e5m2xe8m0", "Unsupported MEGAMOE_COMBINE_FORMAT='32e5m2xe8m0'"),
+    ],
+)
+def test_minimax_m3_1_dep_declines_unusable_megamoe_before_loading(
+    _m31_route: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+    combine: str,
+    reason: str,
+) -> None:
+    from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3VLForConditionalGeneration
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not available:
+        monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", False)
+        monkeypatch.setattr(op, "MEGAMOE_OP_UNAVAILABLE_REASON", "missing dependency")
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", combine)
+    config = _m31_model_config("dep")
+    assert modeling_v2_resolve(config, _m3_llm_args("auto", "nvfp4")) is None
+    assert AutoModelForCausalLM._resolve_class(config) is MiniMaxM3VLForConditionalGeneration
+    with pytest.raises(ValueError, match=reason):
+        modeling_v2_resolve(config, _m3_llm_args("require", "nvfp4"))
+    other = _m31_route.route(_m31_model_config("dep2ctx"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+    assert other.__name__ == _M31_TARGETS["dep2ctx"][1]
+
+
+@pytest.mark.parametrize(
+    "backend, sharded_head, reason",
+    [
+        ("CUTLASS", False, "MEGAMOE_CUTEDSL"),
+        ("megamoe_cutedsl", False, "MEGAMOE_CUTEDSL"),
+        ("MEGAMOE_CUTEDSL", True, "replicated lm_head"),
+    ],
+)
+def test_minimax_m3_1_dep_checks_backend_and_lm_head(
+    _m31_route: ModuleType, backend: str, sharded_head: bool, reason: str
+) -> None:
+    config = _m31_model_config("dep")
+    config.moe_backend = backend
+    config.mapping.enable_lm_head_tp_in_adp = sharded_head
+    with pytest.raises(NoTarget, match=reason):
+        _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+def test_minimax_m3_1_dep_does_not_ignore_a_requested_placement() -> None:
+    config = _balanced(_m31_model_config("dep"), "static", num_slots=136)
+    _declined(
+        config,
+        dict(
+            kv_cache_config=dict(dtype="nvfp4"),
+            moe_config=dict(load_balancer=config.moe_load_balancer),
+        ),
+        match="moe_config.load_balancer without an active balancer",
+    )
+
+
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        ({"enable_return_routed_experts": True}, "enable_return_routed_experts"),
+        ({"sleep_config": {}}, "sleep_config.*MegaMoE symmetric workspace"),
+    ],
+)
+def test_minimax_m3_1_dep_advanced_features(options: dict, reason: str) -> None:
+    kwargs = dict(kv_cache_config=dict(dtype="nvfp4"), **options)
+    _declined(_m31_model_config("dep"), kwargs, match=f"Sm107Dep does not support {reason}")
+    other = modeling_v2_resolve(_m31_model_config("tp4"), _llm_args("require", **kwargs))
+    assert other is not None and other.__name__ == _M31_TARGETS["tp4"][1]
+
+
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+def test_minimax_m3_1_dep_declines_perfect_router_before_feature_checks() -> None:
+    kwargs = dict(
+        kv_cache_config=dict(dtype="nvfp4"), env_overrides={"ENABLE_PERFECT_ROUTER": "expert_ids"}
+    )
+    with _router_index.without_feature_checks():
+        _declined(_m31_model_config("dep"), kwargs, match="ENABLE_PERFECT_ROUTER='expert_ids'")
+    other = modeling_v2_resolve(_m31_model_config("tp4"), _llm_args("require", **kwargs))
+    assert other is not None and other.__name__ == _M31_TARGETS["tp4"][1]
+
+
+@pytest.mark.parametrize("changed", ["expert_format", "excluded", "lora"])
+def test_minimax_m3_1_dep_checks_each_routed_layer(_m31_route, changed):
+    config = _m31_model_config("dep")
+    prefix = "model.layers.3.block_sparse_moe.experts"
+    if changed == "expert_format":
+        config.quant_config_dict[prefix] = QuantConfig(quant_algo=QuantAlgo.MXFP8)
+    elif changed == "excluded":
+        config.quant_config.exclude_modules = [prefix]
+    else:
+        config.lora_config = SimpleNamespace(lora_target_modules=["moe_gate"])
+    with pytest.raises(NoTarget, match="LoRA on routed experts" if changed == "lora" else prefix):
+        _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
 def _m31_dspark(tmp_path, **drafter):
@@ -2223,56 +2741,32 @@ def test_minimax_m3_1_route_declines_another_speculative_mode(_m31_route):
         _m31_route.route(_m31_model_config("tp2", _NGRAM), _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
-def test_minimax_m3_1_route_declines_a_windowed_draft_pool_that_needs_a_resize(
-    _m31_route, tmp_path
+@pytest.mark.parametrize("topology", sorted(_M31_TARGETS))
+@pytest.mark.parametrize("role", ["context", "generation", None])
+def test_minimax_m3_1_route_takes_the_disaggregated_windowed_drafter_deployment(
+    _m31_route, monkeypatch, tmp_path, topology, role
 ):
-    """A windowed drafter with chunked prefill and no host KV cache needs the separate draft pool's history-first
-    resize, which this engine does not have; a host KV cache, or no chunked prefill, keeps the target."""
-    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-
-    spec_config = _m31_dspark(tmp_path, sliding_window=4096)
-    config = _m31_model_config("tp2", spec_config)
-    chunked = _llm_args(
-        "auto", kv_cache_config=dict(dtype="nvfp4"), enable_chunked_prefill=True, max_seq_len=65536
-    )
-    with pytest.raises(NoTarget, match="history-first resize"):
-        _m31_route.route(config, chunked, (10, 7))
-    with_host_cache = _llm_args(
-        "auto",
-        kv_cache_config=dict(dtype="nvfp4", host_cache_size=1 << 30),
-        enable_chunked_prefill=True,
-        max_seq_len=65536,
-    )
-    assert _m31_route.route(config, with_host_cache, (10, 7)).__name__ == _M31_TARGETS["tp2"][1]
-    unchunked = _llm_args("auto", kv_cache_config=dict(dtype="nvfp4"), max_seq_len=65536)
-    assert _m31_route.route(config, unchunked, (10, 7)).__name__ == _M31_TARGETS["tp2"][1]
-
-
-@pytest.mark.parametrize("topology", ["tp2", "dep"])
-def test_minimax_m3_1_route_declines_a_windowed_drafter_on_a_generation_worker(
-    _m31_route, monkeypatch, tmp_path, topology
-):
-    """A disaggregated generation worker does not receive the drafter's windowed KV from the context worker on this
-    engine; the context worker itself is unaffected."""
-    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-
+    """The disaggregated deployment with the windowed DSpark drafter (a 4096-token window, chunked prefill, no host
+    KV cache, a KV cache transceiver) lands on every target: each one runs the drafter's separate draft pool and
+    ships or receives its context window."""
     spec_config = _m31_dspark(tmp_path, sliding_window=4096)
     config = _m31_model_config(topology, spec_config)
-    args = _llm_args("auto", kv_cache_config=dict(dtype="nvfp4"), max_seq_len=65536)
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
-    with pytest.raises(NoTarget, match="disaggregated generation worker"):
-        _m31_route.route(config, args, (10, 7))
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    args = _llm_args(
+        "require",
+        kv_cache_config=dict(dtype="nvfp4", host_cache_size=0),
+        enable_chunked_prefill=True,
+        max_seq_len=1048576,
+        cache_transceiver_config=dict(backend="NIXL"),
+    )
+    if role is not None:
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
     assert _m31_route.route(config, args, (10, 7)).__name__ == _M31_TARGETS[topology][1]
 
 
 def test_minimax_m3_1_route_declines_when_the_kv_pool_is_not_zeroed(_m31_route, monkeypatch):
-    """The targets rely on the engine's zero-initialized MSA KV pool when the engine has no hook for it."""
+    """The targets read unwritten page tails of the MSA KV pool, which the engine zero-initializes by default."""
     from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import runtime_hooks_compat
 
-    if runtime_hooks_compat.has_hook("msa_kv_cache_fixes"):
-        pytest.skip("this engine carries the MSA KV cache fixes as a hook")
     monkeypatch.setenv("TRTLLM_M3_KV_POOL_ZERO_INIT", "0")
     with pytest.raises(NoTarget, match="must be zero-initialized"):
         _m31_route.route(_m31_model_config("tp2"), _m3_llm_args("auto", "nvfp4"), (10, 7))
@@ -2598,6 +3092,25 @@ def test_mistral_large4_nvfp4_with_a_vision_encoder_serves_images(monkeypatch, m
     )
     assert serves_images(pretrained_config)
     assert not serves_images(_mistral_large4_nvfp4_config())
+
+
+@pytest.mark.usefixtures("_mistral_large4_sm")
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("mapping", [_TP16, _TP16_BARE], ids=["tp16", "tp16_bare"])
+def test_mistral_large4_nvfp4_sm107_tp16_routes_and_sm103_refuses(monkeypatch, mode, mapping):
+    """TP16 routes to the sm_107 tp target and is declined on sm_103."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    config = _model_config(_mistral_large4_nvfp4_config(), **mapping)
+    assert (
+        _qualified(modeling_v2_resolve(config, _llm_args(mode)))
+        == _MISTRAL_LARGE4_NVFP4_SM107_TP_TARGET
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
+    with pytest.raises(
+        ValueError, match=r"compute capability \(10, 3\).*world_size=16.*on sm107 tp also serves 16"
+    ):
+        modeling_v2_resolve(config, _llm_args("require"))
 
 
 @pytest.mark.usefixtures("_mistral_large4_sm")

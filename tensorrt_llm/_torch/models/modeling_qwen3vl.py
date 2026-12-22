@@ -24,7 +24,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 
 from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
-    _is_mm_disagg,
+    _qwen3vl_build_batched_input,
     filter_mm_token_from_input_ids,
     normalize_vision_pixels,
     vision_normalization_from_processor,
@@ -79,8 +79,6 @@ from .modeling_qwen2vl import (
     _check_prompt_mrope_positions_fit_table,
     _pad_qwen_vl_mrope_deltas,
     _prepare_qwen_vl_mrope_config,
-    _qwen_processor_for_media,
-    _qwen_vision_batch,
     _qwen_vision_groups,
     _qwen_vision_item_partitions,
 )
@@ -89,6 +87,7 @@ from .modeling_utils import (
     QuantConfig,
     _load_weights_impl,
     filter_weights,
+    prompt_embeds_unsupported_reason,
     register_auto_model,
     register_vision_encoder,
 )
@@ -200,61 +199,6 @@ def _expand_prompt_token_ids_for_mm_handoff(
         special_token_offsets=special_token_offsets,
     )
     return expanded_ids.to(torch.int32).tolist(), params
-
-
-def _decide_do_sample_frames(
-    video_datas: Optional[List[Any]],
-    mm_processor_kwargs: Dict[str, Any],
-) -> bool:
-    """Pick a single `do_sample_frames` flag for the HF processor call.
-
-    HF's video processor takes a scalar `do_sample_frames` that applies to
-    every video in the request. Decide it as follows:
-
-      1. If `mm_processor_kwargs.do_sample_frames` is explicitly set
-         (True or False), honor it.
-      2. If the caller supplies no frame target (`num_frames` / `fps`),
-         match HF's class default, which samples frames (returns True).
-      3. Otherwise, for each video compute the target frame count from the
-         kwargs (`num_frames` directly, or `floor(duration * fps)` if
-         `fps` is given) and compare to `len(vd.frames)`. If any video
-         needs a different count, the batch is sampled (returns True).
-
-    Per-video targets that match the IO-decoded count don't need HF
-    sampling; the all-or-nothing reduction over the batch means a single
-    video needing resampling pulls the rest along through a no-op
-    identity `np.linspace`.
-    """
-    if "do_sample_frames" in mm_processor_kwargs:
-        return bool(mm_processor_kwargs["do_sample_frames"])
-
-    if not video_datas:
-        return False
-
-    user_num_frames = mm_processor_kwargs.get("num_frames")
-    user_fps = mm_processor_kwargs.get("fps")
-    has_num_frames = user_num_frames is not None and user_num_frames != -1
-    has_fps = user_fps is not None and user_fps != -1
-
-    # No explicit frame target from the caller: defer to HF's class-default
-    # sampling (the stock processor sets `do_sample_frames=True` when neither
-    # `num_frames` nor `fps` is given). Returning False here would hand the
-    # IO-decoded frames straight to HF unchanged and diverge from stock HF
-    # whenever the IO loader decoded a different number of frames than HF's
-    # default sampler would select.
-    if not has_num_frames and not has_fps:
-        return True
-
-    for vd in video_datas:
-        n_decoded = len(vd.frames)
-        if has_num_frames:
-            n_target = user_num_frames
-        else:  # has_fps
-            duration = (vd.metadata or {}).get("duration") or 0
-            n_target = math.floor(duration * user_fps)
-        if n_target != n_decoded:
-            return True
-    return False
 
 
 class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
@@ -464,64 +408,34 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
 
     def _preprocess(
         self,
-        text: Dict[str, Any],
+        text: Optional[Any],
         mm_data: Dict[str, Any],
         mm_processor_kwargs: Dict[str, Any],
-    ):
+        *,
+        input_ids: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
         images = mm_data.get("image")
-        video_datas = mm_data.get("video")
-        if video_datas is not None:
-            videos = [video_data.frames for video_data in video_datas]
-        else:
-            videos = None
-        do_sample_frames = _decide_do_sample_frames(video_datas, mm_processor_kwargs)
+        reserved = {"text", "input_ids"} & mm_processor_kwargs.keys()
+        if reserved:
+            raise ValueError(f"mm_processor_kwargs cannot set reserved key(s): {sorted(reserved)}")
 
-        # Pass `do_sample_frames` plus, when sampling is needed, the
-        # caller's `num_frames` / `fps` target. Everything else the caller
-        # supplied (resize, normalize knobs, etc.) flows through unchanged.
-        proc_kwargs: Dict[str, Any] = {"do_sample_frames": do_sample_frames}
-        for k, v in mm_processor_kwargs.items():
-            if k in ("num_frames", "fps", "do_sample_frames"):
-                continue
-            proc_kwargs[k] = v
-        if do_sample_frames:
-            if "num_frames" in mm_processor_kwargs:
-                proc_kwargs["num_frames"] = mm_processor_kwargs["num_frames"]
-            if "fps" in mm_processor_kwargs:
-                proc_kwargs["fps"] = mm_processor_kwargs["fps"]
-            elif "num_frames" in mm_processor_kwargs:
-                # HF's `sample_frames` honors `num_frames` only when `fps` is
-                # not also set; the class-default `fps=2` would otherwise cap
-                # the returned count below the caller's requested
-                # `num_frames` for short clips. Null `fps` so `num_frames` is
-                # respected verbatim.
-                proc_kwargs["fps"] = None
-
-        # Forward per-video metadata with `total_num_frames` rewritten to the
-        # actual decoded frame count. HF's `sample_frames` computes indices
-        # via `np.linspace(0, total_num_frames - 1, num_frames)` and indexes
-        # the frame tensor with them; the rewrite keeps those indices in
-        # range and the no-sampling path consistent for downstream qwen3vl
-        # code that consults the metadata.
-        video_metadata: Optional[List[Dict[str, Any]]] = None
-        if video_datas:
-            video_metadata = []
-            for vd in video_datas:
-                m = dict(vd.metadata or {})
-                m["total_num_frames"] = len(vd.frames)
-                video_metadata.append(m)
-
-        processor = _qwen_processor_for_media(self.processor, proc_kwargs, images, videos)
-        normalization = self._get_vision_normalization(mm_data, mm_processor_kwargs)
+        processor, videos, proc_kwargs = self._prepare_video_inputs(
+            images, mm_data.get("video"), mm_processor_kwargs
+        )
+        normalization = self._get_vision_normalization(
+            {"image": images, "video": videos}, mm_processor_kwargs
+        )
         processor_kwargs = dict(
-            text=[text],
             images=images,
             videos=videos,
             padding=True,
             return_tensors="pt",
-            video_metadata=video_metadata,
             **proc_kwargs,
         )
+        if input_ids is not None:
+            processor_kwargs["input_ids"] = [input_ids]
+        else:
+            processor_kwargs["text"] = [text]
         if normalization:
             processor_kwargs.update(do_rescale=False, do_normalize=False)
         processed = processor(**processor_kwargs)
@@ -552,9 +466,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             items = mm_data.get(modality)
             if not items:
                 continue
-            frames = (
-                items if modality == "image" else [frame for item in items for frame in item.frames]
-            )
+            frames = items if modality == "image" else [frame for video in items for frame in video]
             processor = getattr(self.processor, f"{modality}_processor", None)
             params = vision_normalization_from_processor(frames, processor, self.dtype)
             if params is None:
@@ -572,30 +484,16 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         video_grid_thw: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> int:
-        merge = self.config.vision_config.spatial_merge_size
         if video_grid_thw is not None:
-            if video_grid_thw.dim() == 1:
-                t, h, w = (int(x) for x in video_grid_thw)
-                return t * (h // merge) * (w // merge)
-            token_counts = (
-                video_grid_thw[:, 0]
-                * (video_grid_thw[:, 1] // merge)
-                * (video_grid_thw[:, 2] // merge)
-            )
-            return int(token_counts.sum().item())
+            return super().get_num_tokens_per_video(video=video, video_grid_thw=video_grid_thw)
 
-        # HF's ``Qwen3VLProcessor._get_num_multimodal_tokens`` (what the base
-        # class default delegates to) raises on video-only calls and returns a
-        # wrong-formula fallback that would break chunked prefill, so we must
-        # run the full processor here.
-        do_rescale = not (len(video) and isinstance(video[0], torch.Tensor))
-        processed = self._processor(
-            text=["<|vision_start|><|video_pad|><|vision_end|>"],
-            videos=[video],
-            padding=True,
-            do_rescale=do_rescale,
-            return_tensors="pt",
-            **kwargs,
+        # Qwen3 bounds the aggregate pixels of the complete clip when resizing.
+        # A gridless recount needs the video processor's actual output geometry.
+        kwargs.pop("video_audio", None)
+        processed = self._preprocess(
+            "<|vision_start|><|video_pad|><|vision_end|>",
+            {"video": [video]},
+            kwargs,
         )
         vgt = processed.get("video_grid_thw")
         if vgt is None or len(vgt) == 0:
@@ -1519,24 +1417,6 @@ class _Qwen3VisionEncoderMetadataProvider(EncoderMetadataProvider[AttentionMetad
         self._vision.prepare_attn_metadata(list(padded_seq_lengths), metadata)
 
 
-def _qwen3vl_prepare_pixels(value: torch.Tensor, bucket: dict[str, Any]) -> torch.Tensor:
-    if value.dtype == torch.uint8:
-        shape = value.shape
-        return normalize_vision_pixels(
-            value.view(-1, 3, shape[-1] // 3), bucket["vision_normalization"]
-        ).view(shape)
-    if value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError(f"Unsupported pixel dtype: {value.dtype}")
-    return value
-
-
-def _qwen3vl_build_batched_input(
-    multimodal_params: list[MultimodalParams],
-) -> dict[str, Any]:
-    """Pack image patches and grids first, followed by video."""
-    return _qwen_vision_batch(multimodal_params, _qwen3vl_prepare_pixels)
-
-
 class Qwen3VisionModelBase(nn.Module):
     def __init__(
         self,
@@ -1629,6 +1509,13 @@ class Qwen3VisionModelBase(nn.Module):
 
 
 class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
+    # mRoPE positions of prompt-embedding rows are text positions.
+    supports_prompt_embeds = True
+
+    def prompt_embeds_config_unsupported_reason(self) -> Optional[str]:
+        """Refuse what the language model refuses."""
+        return prompt_embeds_unsupported_reason(self.llm)
+
     supported_encoder_attention_backends = {
         "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
     }
@@ -1780,7 +1667,7 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
         # Normal workers own the encoder. MM E/P handoff uses attached
         # embeddings; disable_mm_encoder serves the checkpoint text-only and
         # saves the encoder's GPU memory for the KV cache pool.
-        if not (_is_mm_disagg() or model_config.disable_mm_encoder):
+        if not model_config.disable_mm_encoder:
             vision_encoder_class = kwargs.get("vision_encoder_class")
             encoder_model_config = make_multimodal_encoder_model_config(model_config)
             if vision_encoder_class is None:
@@ -1792,7 +1679,7 @@ class Qwen3VLModelBase(MultimodalModelMixin, PreTrainedModel):
             # Reuse the encoder's own group definition so the aggregated and
             # mm-encoder-only paths share a single source of truth.
             self.mm_encoder_groups = self.mm_encoder.mm_encoder_groups
-        elif model_config.disable_mm_encoder:
+        else:
             logger.info(
                 f"{type(self).__name__}: multimodal encoder disabled "
                 "(disable_mm_encoder=True); serving text-only requests."

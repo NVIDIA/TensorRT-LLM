@@ -21,6 +21,8 @@ Bands:
   (3 ulp / 0.5 ulp RMS where `h` collapses the kernel's own `residual_cur` with TF32-class mixes upstream).
 """
 
+import importlib
+
 import pytest
 import torch
 from _v41_util import DEV, gen_for
@@ -30,7 +32,10 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtll
 __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_boundary import hc_boundary
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_boundary import (
+    hc_boundary,
+    hc_boundary_prewarm,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mega_boundary import (
     MIN_ROWS,
     hc_mega_boundary,
@@ -44,9 +49,14 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_map
     hc_pre_mapping,
 )
 
+_CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+# `hc_pre_mapping` is certified on sm_10x and sm_120 (the sm_120 target's boundary); the other kernels here on sm_10x.
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10),
-    reason="the mHC kernels are Blackwell (sm_10x) kernels",
+    not (_CAPABILITY[0] == 10 or _CAPABILITY == (12, 0)),
+    reason="the mHC kernels are certified on sm_10x, and hc_pre_mapping also on sm_120",
+)
+_SM10X = pytest.mark.skipif(
+    _CAPABILITY[0] != 10, reason="the mHC kernels are Blackwell (sm_10x) kernels"
 )
 _SM103 = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)),
@@ -126,6 +136,7 @@ def test_pre_mapping_cells(cell, certifying):  # noqa: F811
     assert_within_ulp(got[3], ref[3], element_ulp=2.0, rms_ulp=0.2)
 
 
+@_SM10X
 def test_pre_mapping_tf32_splitk_tactic_is_within_the_engines_band():
     """The tactic the autotuner may pick instead of the exact-fp32 one."""
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
@@ -149,6 +160,7 @@ def test_pre_mapping_tf32_splitk_tactic_is_within_the_engines_band():
     assert_within_ulp(h, ref[3], element_ulp=4.0, rms_ulp=1.0)
 
 
+@_SM10X
 @pytest.mark.parametrize("cell", hc_boundary.CELLS, ids=[c.why[:44] for c in hc_boundary.CELLS])
 def test_boundary_cells(cell, certifying):  # noqa: F811
     certifying(hc_boundary)
@@ -157,6 +169,7 @@ def test_boundary_cells(cell, certifying):  # noqa: F811
     _check_boundary(hc_boundary(*args), hc_boundary.reference(*args))
 
 
+@_SM10X
 @pytest.mark.parametrize("n,post", [(24, True), (160, False)])
 def test_boundary_sinkhorn_on_a_side_stream(n, post):
     """`sinkhorn_side`: the boundary without Sinkhorn iterations, then `mhc_sinkhorn` in place on another stream (the
@@ -172,6 +185,30 @@ def test_boundary_sinkhorn_on_a_side_stream(n, post):
     torch.testing.assert_close(got[3], plain[3], rtol=1e-5, atol=1e-6)
 
 
+@_SM10X
+def test_prewarm_compiles_every_tile_of_an_eager_step_once():
+    """After the prewarm every rows tile of the single-pass kernel is compiled in the four variants an eager step takes
+    (post update or not, MXFP8 layer input or not; Sinkhorn in the launch), so a serving step never compiles; a second
+    call does nothing."""
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary as kernel
+
+    if not hc_boundary.supported(5120):
+        pytest.skip("the single-pass kernel is not available here")
+    first = hc_boundary_prewarm(torch.device(DEV), 5120, ITERS)
+    assert all(r in {t * kernel.CLUSTERS for t in kernel.TILES} for r, _, _ in first), first
+    for tile in kernel.TILES:
+        for rows in (tile * kernel.CLUSTERS, max(1, (tile - 1) * kernel.CLUSTERS + 1)):
+            for post in (False, True):
+                for mx in (False, True):
+                    assert kernel.compiled(5120, post, ITERS, rows, mxfp8=mx), (
+                        tile,
+                        rows,
+                        post,
+                        mx,
+                    )
+    assert hc_boundary_prewarm(torch.device(DEV), 5120, ITERS) == ()
+
+
 @_SM103
 @pytest.mark.parametrize(
     "cell", hc_mega_boundary.CELLS, ids=[c.why[:44] for c in hc_mega_boundary.CELLS]
@@ -182,6 +219,28 @@ def test_mega_boundary_cells(cell, certifying):  # noqa: F811
     args = _mega_args(s["n"], s["d"], cell)
     assert hc_mega_boundary.available(s["n"], s["d"])
     _check_boundary(hc_mega_boundary(*args), hc_mega_boundary.reference(*args))
+
+
+# MV2-EXCEPTION(unit-test): verifies hc_mega_boundary prewarm creates the default capture stream before CUDA graph
+# capture (tests once-only prewarm behavior per CODE_RULES.md, not per-op graph replay).
+@_SM103
+def test_mega_boundary_capture_after_eager_launches_before_any_graph(monkeypatch):
+    """A capture whose eager launches all ran before any CUDA graph existed takes the kernel: the first eager launch
+    also runs on `torch.cuda.graph`'s default capture stream, creating that stream."""
+    mega_module = importlib.import_module(hc_mega_boundary.__module__)
+    # A process before its first graph: no capture stream, and no stream holds the kernel's split barriers.
+    monkeypatch.setattr(torch.cuda.graph, "default_capture_stream", None)
+    monkeypatch.setattr(mega_module, "_WARM_STREAMS", set())
+    args = _mega_args(MIN_ROWS, 5120, hc_mega_boundary.CELLS[0])
+    expected = hc_mega_boundary(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert hc_mega_boundary.available(MIN_ROWS, 5120), "a capture would keep the composition"
+        captured = hc_mega_boundary(*args)
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(captured, expected):
+        assert torch.equal(got, want)
 
 
 def _post_collapse_args(n, d, post, cell):
@@ -197,6 +256,7 @@ def _post_collapse_args(n, d, post, cell):
     return x, res, p, c, pre, w, NORM_EPS
 
 
+@_SM10X
 @pytest.mark.parametrize(
     "cell", hc_post_collapse_norm.CELLS, ids=[c.why[:44] for c in hc_post_collapse_norm.CELLS]
 )
@@ -244,6 +304,7 @@ def _assert_mxfp8_copy(h, copy, scales_exact=False):
     assert all(torch.equal(x, y) for x, y in zip(a, b))
 
 
+@_SM10X
 @pytest.mark.parametrize(
     "kind,n,post",
     [
@@ -268,6 +329,7 @@ def test_mxfp8_copy_of_the_layer_input(kind, n, post):
     _assert_mxfp8_copy(got[4], got[5], scales_exact=kind == "mega")
 
 
+@_SM10X
 def test_post_scale_and_row_ranges_are_refused():
     """The kernels hard-code the post multiplier 2 and serve fixed row ranges: another multiplier, or rows outside the
     range, would be computed with the wrong constant or not at all."""

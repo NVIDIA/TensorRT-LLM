@@ -55,13 +55,21 @@ _WEIGHT_CACHE_ENV = "TRTLLM_HF_WEIGHT_CACHE"
 _WEIGHT_CACHE_MAX_ENTRIES_ENV = "TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES"
 _SUPPORTED_IO_POLICIES = (CheckpointIOPolicy.NATIVE,
                           CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD)
+# If the user requests ``MODEL_STREAMER``, `HfWeightLoader` can still be used
+# to read a draft checkpoint.
 _SUPPORTED_REQUESTED_IO_POLICIES = (
-    CheckpointIOPolicy.AUTO, ) + _SUPPORTED_IO_POLICIES
+    CheckpointIOPolicy.AUTO,
+    CheckpointIOPolicy.MODEL_STREAMER) + _SUPPORTED_IO_POLICIES
 # Model families whose checkpoints are too large to materialize in host RAM;
 # their models stream rank-local slices out of the lazy mmapped handles. The
 # gate reads the raw config.json, so it names the checkpoint's own model_type.
 _LAZY_SAFETENSORS_MODEL_TYPES = ("kimi_k3", "kimi_k31", "kimi_linear",
-                                 "glm5_next", "glm5_next_text", "muse_spark")
+                                 "glm5_next", "glm5_next_text", "muse_spark",
+                                 "nemotron4", "nemotron4_text", "inkling2")
+# Lazily loaded families whose models drop the page cache of each shard file
+# after they read it, to keep the page cache small. Do not prefetch their
+# checkpoints into the page cache.
+_PAGE_CACHE_DROPPING_MODEL_TYPES = ("kimi_k3", "kimi_k31", "kimi_linear")
 # Default to a single cached checkpoint: each entry pins a full copy of the
 # raw weights in CPU RAM, so callers wanting cross-model caching must opt in
 # via TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES.
@@ -434,6 +442,19 @@ class HfWeightLoader(BaseWeightLoader):
         return weights
 
     @staticmethod
+    def _checkpoint_model_type(checkpoint_dir: str) -> str | None:
+        """Return the ``model_type`` of the checkpoint's raw config.json."""
+        config_path = os.path.join(checkpoint_dir, "config.json")
+        if not os.path.isfile(config_path):
+            return None
+        # Do not swallow read/parse failures: every rank must take the same
+        # branch here (the eager path enqueues collectives), so a rank-local
+        # transient error routing one rank differently would deadlock the job.
+        # Propagating fails fast on all ranks instead.
+        with open(config_path) as f:
+            return json.load(f).get("model_type")
+
+    @staticmethod
     def _requires_lazy_safetensors(checkpoint_dir: str) -> bool:
         """Whether this checkpoint must stay mmapped instead of being read
         into host RAM.
@@ -443,16 +464,8 @@ class HfWeightLoader(BaseWeightLoader):
         1.5 TB), and their models stream rank-local slices (expert-parallel
         expert ranges) out of the lazy handles during `load_weights`.
         """
-        config_path = os.path.join(checkpoint_dir, "config.json")
-        if not os.path.isfile(config_path):
-            return False
-        # Do not swallow read/parse failures: every rank must take the same
-        # branch here (the eager path enqueues collectives), so a rank-local
-        # transient error routing one rank differently would deadlock the job.
-        # Propagating fails fast on all ranks instead.
-        with open(config_path) as f:
-            model_type = json.load(f).get("model_type")
-        return model_type in _LAZY_SAFETENSORS_MODEL_TYPES
+        return (HfWeightLoader._checkpoint_model_type(checkpoint_dir)
+                in _LAZY_SAFETENSORS_MODEL_TYPES)
 
     def _load_lazy_safetensors(
             self,
@@ -978,6 +991,7 @@ class HfWeightLoader(BaseWeightLoader):
         self._last_checkpoint_io_status.selected = CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
         session = None
         setup_error = None
+        plan = None
         try:
             plan = build_local_plan(file_sizes, local_rank, local_size)
             session = RankStripedReadAheadSession(
@@ -997,7 +1011,7 @@ class HfWeightLoader(BaseWeightLoader):
                                             active_communicator,
                                             node_communicator, session,
                                             **kwargs), None
-        assert session is not None
+        assert session is not None and plan is not None
 
         status = self._last_checkpoint_io_status
         status.activated = True
@@ -1043,7 +1057,9 @@ class HfWeightLoader(BaseWeightLoader):
                              key_prefixes: tuple[str, ...] | None = None,
                              **kwargs) -> dict[str, Any]:
         """Load weights with the native (no read-ahead) I/O policy."""
-        if self._requires_lazy_safetensors(checkpoint_dir):
+        lazy_safetensors = self._requires_lazy_safetensors(checkpoint_dir)
+        if lazy_safetensors and (self._checkpoint_model_type(checkpoint_dir)
+                                 in _PAGE_CACHE_DROPPING_MODEL_TYPES):
             return self._load_lazy_safetensors(checkpoint_dir, use_consolidated)
         weight_files = glob.glob(f"{checkpoint_dir}/*.safetensors")
         # Some model checkpoint directories contain not only the sharded safetensors, but one
@@ -1065,6 +1081,14 @@ class HfWeightLoader(BaseWeightLoader):
                 "Reading every checkpoint file because a SafeTensors header "
                 f"could not be read: {error}{cause}.",
                 key="hf_weight_loader_key_prefix_header")
+        if lazy_safetensors:
+            # The lazy slices read only the bytes that the model asks for, as
+            # page faults on the mapped files. Read the files into the page
+            # cache first, as for the other checkpoints.
+            if weight_files:
+                self._prefetch_if_fits(weight_files, _local_communicator,
+                                       _allow_prefetch)
+            return self._load_lazy_safetensors(checkpoint_dir, use_consolidated)
         if weight_files:
             if _local_communicator is None and _allow_prefetch:
                 return self._with_weight_cache(
@@ -1107,6 +1131,22 @@ class HfWeightLoader(BaseWeightLoader):
         files total less than 90% of ``_get_local_available_host_memory()``
         and no layer override is set.
         """
+        self._prefetch_if_fits(weight_files, local_communicator, allow_prefetch)
+        return self._load_weights_in_parallel(
+            weight_files, self._load_safetensors_file,
+            "Loading safetensors weights in parallel")
+
+    def _prefetch_if_fits(self,
+                          weight_files: List[str],
+                          local_communicator=None,
+                          allow_prefetch: bool = True) -> None:
+        """Prefetch checkpoint files to the host page cache when they fit in
+        cgroup-aware available host memory.
+
+        See `_prefetch_and_load` for when prefetch is skipped. When
+        ``allow_prefetch`` is set, every local rank must call this, because
+        it ends with a barrier of the local ranks.
+        """
         # Prefetch the weight files to CPU memory if the size is less than 90% of the available memory.
         # This is a heuristic to avoid prefetching files that are too large and causing file cache thrashing.
         prefetch_size = sum(os.path.getsize(file) for file in weight_files)
@@ -1140,10 +1180,6 @@ class HfWeightLoader(BaseWeightLoader):
                 local_mpi_barrier()
             else:
                 local_communicator.Barrier()
-
-        return self._load_weights_in_parallel(
-            weight_files, self._load_safetensors_file,
-            "Loading safetensors weights in parallel")
 
     def _load_weights_in_parallel(self, weight_files: List[str], load_func,
                                   description: str) -> ConsumableWeightsDict:

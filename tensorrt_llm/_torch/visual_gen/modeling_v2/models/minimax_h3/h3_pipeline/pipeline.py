@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -30,8 +31,9 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.logger import logger
 
-from ..components.dense_attention import PADDED_ATTENTION
+from ..components.attention_adapters import PADDED_ATTENTION
 from ..components.linear import TensorParallelSubgroup
+from ..components.text_encoder import encode_text_tokens
 from ..components.transformer import (
     MiniMaxH3Transformer3DModel,
     takes_key_padding_mask,
@@ -39,6 +41,7 @@ from ..components.transformer import (
 )
 from ..packing import resolve_canvas_size
 from ..pipeline import H3PipelineBase
+from .ops.text_attention import text_causal_attention_available
 from .ref2va import load_references, prepare_references, validate_reference_order
 
 if TYPE_CHECKING:
@@ -47,6 +50,8 @@ if TYPE_CHECKING:
 
 class MiniMaxH3Pipeline(H3PipelineBase):
     """MiniMax H3 functional pipeline for text and reference conditioning."""
+
+    _supports_seacache = True
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         self.text_encoder_tp_size = int(
@@ -82,6 +87,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "configurations do not support the required packed-row padding mask."
                 )
         self._setup_text_encoder_group(world_size)
+        self._text_encoder_checkpoint_dir: str | None = None
 
         self.workflow = pipeline_config.extra_attrs.get("workflow", "fl2va")
         super().__init__(pipeline_config)
@@ -99,22 +105,26 @@ class MiniMaxH3Pipeline(H3PipelineBase):
 
     @property
     def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
+        specs = super().extra_param_specs
         if self.workflow != "ref2va":
-            return {}
+            return specs
         return {
+            **specs,
             "reference_order": ExtraParamSchema(
                 type="list",
                 default=None,
                 validator=validate_reference_order,
                 description="Ordered image:N/video:N/audio:N references (zero-based); "
                 "defaults to images, videos, then audio, preserving each slot's order.",
-            )
+            ),
         }
 
     def _init_transformer(self) -> None:
         config = self.pipeline_config.primary_model_config
         self.transformer = MiniMaxH3Transformer3DModel(
-            config, attention_cls=trunk_attention_for(config)
+            config,
+            attention_cls=trunk_attention_for(config),
+            attention_runtime=self.attention_runtime,
         )
 
     def load_transformer_weights(self, checkpoint_dir: str) -> dict:
@@ -262,17 +272,88 @@ class MiniMaxH3Pipeline(H3PipelineBase):
     def _encode_text_tokens(
         self, token_ids: list[int], vision_inputs: dict[str, torch.Tensor]
     ) -> torch.Tensor:
-        if not self._uses_tensor_parallel_text_encoder:
+        runtime = self.offloader.offload_pipeline
+        try:
+            if runtime is not None:
+                self.text_encoder = runtime.components["text_encoder"]
+            if self._uses_tensor_parallel_text_encoder:
+                input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+                if vision_inputs:
+                    raise NotImplementedError(
+                        "MiniMax-H3 tensor-parallel text encoder currently supports "
+                        "text-only prompts; set text_encoder_tp_size=1 for requests "
+                        "with Qwen3-VL vision inputs."
+                    )
+                with self.offloader.context_if_requested("text_encoder"):
+                    return self.text_encoder.encode(input_ids).to(
+                        device=self.device, dtype=self.dtype
+                    )
+            if getattr(self.text_encoder, "_text_encoder_is_fused", False):
+                if vision_inputs:
+                    checkpoint_dir = getattr(self, "_text_encoder_checkpoint_dir", None)
+                    if checkpoint_dir is None:
+                        raise RuntimeError(
+                            "MiniMax-H3 fused text encoder cannot fall back to vision inputs "
+                            "without a checkpoint directory."
+                        )
+                    logger.info(
+                        "MiniMax-H3 swapping fused 50-layer text encoder to HF Qwen3-VL "
+                        "for vision-conditioned request."
+                    )
+                    old_encoder = self.text_encoder
+                    candidate = None
+                    try:
+                        if runtime is not None:
+                            runtime.cleanup()
+                        old_encoder.to("cpu")
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        candidate = super()._load_text_encoder(
+                            checkpoint_dir,
+                            self.device,
+                            self.offloader.requested_components(),
+                        )
+                        with self.offloader.replacing_component("text_encoder", candidate):
+                            embeds = encode_text_tokens(
+                                candidate,
+                                self.processor,
+                                token_ids,
+                                vision_inputs,
+                                device=self.device,
+                                dtype=self.dtype,
+                                offloader=self.offloader,
+                            )
+                            if runtime is None:
+                                self.text_encoder = candidate
+                    except BaseException as error:
+                        selected = (
+                            runtime.components["text_encoder"] if runtime else self.text_encoder
+                        )
+                        candidate = None
+                        self.offloader.release_call_traceback(error)
+                        gc.collect()
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        if (
+                            "text_encoder" not in self.offloader.requested_components()
+                            and selected is old_encoder
+                        ):
+                            old_encoder.to(self.device)
+                        raise
+                    return embeds
+                input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+                with self.offloader.context_if_requested("text_encoder"):
+                    return self.text_encoder.encode(input_ids).to(
+                        device=self.device, dtype=self.dtype
+                    )
             return super()._encode_text_tokens(token_ids, vision_inputs)
-        input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
-        if vision_inputs:
-            raise NotImplementedError(
-                "MiniMax-H3 tensor-parallel text encoder currently supports "
-                "text-only prompts; set text_encoder_tp_size=1 for requests "
-                "with Qwen3-VL vision inputs."
-            )
-        with self.offloader.context_if_requested("text_encoder"):
-            return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
+        finally:
+            old_encoder = None
+            candidate = None
+            if runtime is not None:
+                if self.text_encoder is not runtime.components["text_encoder"]:
+                    self.text_encoder = runtime.components["text_encoder"]
+                runtime.release_discarded_pinned_cache()
 
     def _encode_reference_text_tokens(
         self,
@@ -296,11 +377,28 @@ class MiniMaxH3Pipeline(H3PipelineBase):
         return self._broadcast_tensor_from_rank0(prompt_embeds, dtype=self.dtype)
 
     def _load_text_encoder(self, checkpoint_dir, device, offloaded):
+        self._text_encoder_checkpoint_dir = checkpoint_dir
         if not self._loads_text_encoder_on_this_rank:
             logger.info("MiniMax-H3 rank %d receives prompt embeddings from rank 0", self.rank)
             return None
         if self._uses_tensor_parallel_text_encoder:
             return self._load_tensor_parallel_text_encoder(checkpoint_dir, device)
+        sleep_active = (
+            getattr(self, "_sleep_loading", False)
+            or getattr(self, "_sleep_manager", None) is not None
+        )
+        if (
+            device.type == "cuda"
+            and self.workflow != "ref2va"
+            and not sleep_active
+            and text_causal_attention_available()
+        ):
+            logger.info(
+                "MiniMax-H3 loading fused 50-layer text-only encoder at tp_size=1 "
+                "(replaces 64-layer HF Qwen3-VL for text-only prompts, saving ~15 GiB VRAM)"
+            )
+            load_device = torch.device("cpu") if "text_encoder" in offloaded else device
+            return self._load_tensor_parallel_text_encoder(checkpoint_dir, load_device)
         return super()._load_text_encoder(checkpoint_dir, device, offloaded)
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:

@@ -165,13 +165,11 @@ def test_shared_geometry_caches_are_released_at_module_teardown(failure: bool) -
     namespace = {
         "_DSV3": Layer(),
         "_DSR1": Layer(),
-        "_DSR1_SLICE": {256: Layer()},
         "_DSV41_SLICE": {2304: Layer()},
     }
     references = [
         weakref.ref(namespace["_DSV3"]),
         weakref.ref(namespace["_DSR1"]),
-        weakref.ref(namespace["_DSR1_SLICE"][256]),
         weakref.ref(namespace["_DSV41_SLICE"][2304]),
     ]
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
@@ -185,6 +183,5 @@ def test_shared_geometry_caches_are_released_at_module_teardown(failure: bool) -
         fixture.close()
     gc.collect()
     assert namespace["_DSV3"] is None and namespace["_DSR1"] is None
-    assert namespace["_DSR1_SLICE"] == {}
     assert namespace["_DSV41_SLICE"] == {}
     assert all(reference() is None for reference in references)

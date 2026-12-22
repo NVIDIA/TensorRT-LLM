@@ -67,6 +67,7 @@ Routing takes the attention-TP performance target for TEP8 with an FP8 KV cache,
 | Feature | Status |
 | :-- | :-- |
 | DFlash2 speculative decoding | Supported: one-engine DFlash with the DFlash2 drafter and block verification (`use_rejection_sampling: true`). |
+| DSpark speculative decoding | Supported on the general target `kimi_k31_pro_mxfp4__sm_10x__default` with a standalone GQA DSpark drafter. See [DSpark Speculative Decoding](#dspark-speculative-decoding). |
 | Image input | Supported on aggregated servers and through the disaggregated router when the context servers run MoonViT. |
 | KV cache block reuse | Opt-in (`kv_cache_config.enable_block_reuse: true`); it also keeps KDA recurrent-state snapshots. Works with DFlash2. |
 | Chunked prefill | Supported; required when prompts can be longer than `max_num_tokens`. |
@@ -270,7 +271,7 @@ These options are set in the YAML file passed to `trtllm-serve --config`. See th
 ### Kimi K3.1 Pro API Behavior
 
 * **Reasoning:** Thinking is on by default, with effort `max`. Turn it off per request with `"thinking": {"type": "disabled"}`, `"reasoning_effort": "none"` or `"chat_template_kwargs": {"thinking": false}`. Set the effort with `thinking.effort` or `reasoning_effort`: `low`, `high` or `max`; a `thinking.effort` outside these values returns HTTP 400, and a `reasoning_effort` with no Kimi equivalent (for example `medium`) leaves the default. Explicit `chat_template_kwargs` take precedence, then the `thinking` object, then `reasoning_effort`. With `--reasoning_parser kimi_k31`, the reasoning is returned in `reasoning_content` and the answer in `content`.
-* **Tool calling:** With `--tool_parser kimi_k3`, calls are returned in `tool_calls`. `tool_choice` accepts `auto`, `required` and `none`. Tools can also be declared on system messages (message-level tools, a Kimi API extension). With DFlash2, `tool_choice: "required"` is requested through the chat template: the model normally calls a tool, but a response without one is possible.
+* **Tool calling:** With `--tool_parser kimi_k3`, calls are returned in `tool_calls`. `tool_choice` accepts `auto`, `required` and `none`. Tools can also be declared on system messages (message-level tools, a Kimi API extension). With DFlash2, `tool_choice: "required"` is requested through the chat template: the model normally calls a tool, but a response without one is possible. Setting `TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1` (default `0`, off; requires `guided_decoding_backend: xgrammar`) enables strict JSON-schema tool constraints for `tool_choice: "auto"` and template-fallback `"required"` on `/v1/chat/completions` and `/v1/messages`, defaulting omitted/null `strict` to `true` (pass `strict: false` to opt out; schemas xgrammar cannot compile fall back to unconstrained bodies on omitted `strict`; K3.1's native required-tool grammar checks explicit `strict: true`). Keep it off unless needed—see the device-side assert note in the [Kimi K3 deployment guide](deployment-guide-for-kimi-k3-on-trtllm.md#kimi-specific-api-behavior-and-environment-variables).
 * **Sampling:** Use `temperature` 1.0 and `top_p` 0.95. `TRTLLM_KIMI_PARAM_POLICY=1` in the server environment enforces Kimi's pinned sampling parameters: `top_p` 0.95 (unset or `1.0` is coerced, other values return HTTP 400), no presence or frequency penalty, `n` 1 and `temperature` within [0, 1]. Kimi Vendor Verifier certification runs need it.
 * **Images:** Aggregated servers and the disaggregated router accept images as `image_url` content parts (data URLs, or `http(s)` URLs that the server downloads). Image tokens count against `max_seq_len`.
 * **Usage reporting:** Streaming responses report `usage` in the final chunk without `stream_options`. `usage.prompt_tokens` excludes the 3-token generation-channel opener that ends the rendered prompt.
@@ -546,6 +547,25 @@ LLM_MODELS_ROOT=/path/to/models pytest \
 | `test_gsm8k` | TEP8 / DEP16, FP8 KV cache | GSM8K 97.94 (`references/gsm8k.yaml`) |
 | `test_gpqa_diamond` | DEP16, FP8 KV cache | GPQA Diamond 91.41 (`references/gpqa_diamond.yaml`) |
 | `test_gsm8k_dflash2` | TEP8 / DEP16, DFlash2 at verify width 5 | GSM8K 97.94 on both layouts. TEP8 also checks a minimum acceptance length of 4.09 (`references/acceptance_length.yaml`) |
+
+## DSpark Speculative Decoding
+
+The MXFP4 checkpoint can also draft with a standalone DSpark drafter, such as [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark): a GQA drafter with a Markov head that decodes with a causal sliding window.
+
+```yaml
+speculative_config:
+  decoding_type: DSpark
+  max_draft_len: 7
+  speculative_model: /path/to/kimi-k3.1-dspark
+```
+
+* **Target.** Every DSpark deployment runs the general target `kimi_k31_pro_mxfp4__sm_10x__default`, including the TEP8 and DEP16 layouts that the performance targets take with DFlash2. The NVFP4 export does not run DSpark.
+* **Layouts.** Attention TP of 1, 2, 4, 8 or 16 (the drafter's 16 KV heads must split over the ranks), attention DP, and Helix context parallelism, as aggregated, context or generation servers. Helix runs any `tensor_parallel_size` x `context_parallel_size` over 2, 4, 8, 16 or 32 GPUs, for example TP 1 x CP 8, TP 2 x CP 4 or TP 4 x CP 2 on eight GPUs; DFlash2 runs Helix at `tensor_parallel_size: 1` only.
+* **Drafter.** The drafter's `config.json` must describe a Qwen3 backbone with plain RoPE in which every layer is a `sliding_attention` layer of one `sliding_window`, and it must state that the window is causal (`sliding_window_non_causal: false` or `is_causal: true`). It must also name its mask token (`mask_token_id`); for a drafter that names none, set `speculative_config.mask_token_id` to a token of the target's vocabulary. The drafter runs the Markov head its checkpoint ships, so a `markov_rank` or `markov_head_type` that differs from the checkpoint's is refused. The speculators format is accepted as it ships. The drafter's confidence head is not used: the target verifies a fixed block of `max_draft_len + 1` tokens on every step, so `enable_confidence_scheduling`, `draft_len_schedule` and the acceptance-rate gate are refused.
+* **Disaggregated serving.** Run the same DSpark configuration with `use_kv_cache_manager_v2: true` on the context and the generation servers. The KV cache transfer carries the last window of the drafter's context, so the generation server drafts from the first token. Helix generation servers shard that context by page over the CP ranks; they require block reuse off, as with DFlash2.
+* **Memory.** Outside Helix, every rank keeps the last window of the drafter's context for each of the `max_batch_size` sequence slots, beside the KV cache: about 43 MB per slot for the drafter above. Set `max_batch_size` explicitly. A batch size whose context takes more than 16 GiB per rank is refused at startup, and the default of 2048 is one.
+* **Block reuse.** On an aggregated server with `enable_block_reuse: true`, a request that reuses a cached prefix starts the drafter's context at its uncached tokens, so its acceptance is lower until the window refills; the output is unaffected. `context_recompute_tail` is refused. Disaggregated and Helix servers keep the drafter's window with the KV blocks.
+* **Sampling.** Sampled requests verify by exact match. `use_rejection_sampling: true` is accepted on aggregated servers without context parallelism only; `use_ancestral_draft_sampling` is refused.
 
 ## Known Limitations
 

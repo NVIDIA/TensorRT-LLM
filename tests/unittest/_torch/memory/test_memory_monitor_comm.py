@@ -107,6 +107,14 @@ def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
             )
             m.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
             m.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+            consensus_groups = []
+            m.setattr(
+                megamoe,
+                "_verify_megamoe_barrier_protocol_consensus",
+                lambda dist_mod, world_size, barrier_protocol, *, device=None, group=None: (
+                    consensus_groups.append(group)
+                ),
+            )
             pg = SimpleNamespace(group_name="ep_test")
             exec1 = providers.begin_executor()
             try:
@@ -123,6 +131,7 @@ def test_symm_mem_counts_registered_shared_buffers_once(monkeypatch):
                 )
                 p1 = megamoe.get_megamoe_symm_provider(**kw)
                 s1 = megamoe.get_megamoe_profiling_scratch(**kw)
+                assert consensus_groups and all(g is pg for g in consensus_groups)
                 symm_p = next(p for p in default_providers() if isinstance(p, SymmMemProvider))
                 assert symm_p.collect()[0].size_bytes == 6 * MB
             finally:
@@ -186,6 +195,34 @@ def test_mcast_allreduce_counts_active_and_retired_workspaces(monkeypatch):
 
     retired["tp0"] = _RetiredWhileRead([_workspace(6 * MB)])
     assert workspaces({}, retired)[0].size_bytes == 6 * MB
+
+    # Fused residual-RMSNorm _SlotWorkspace multicast buffers held in fused_norm_kernels
+    # are counted alongside active/retired Lamport workspaces.
+    from types import SimpleNamespace
+
+    slot_uc = torch.empty((8 * MB) // 4, dtype=torch.float32)
+    slot_kernel = SimpleNamespace(slot=SimpleNamespace(_buffers=(slot_uc, slot_uc)))
+    monkeypatch.setattr(MNNVLAllReduce, "fused_norm_kernels", {("tp0", 4096): (slot_kernel, None)})
+    fused_entries = workspaces({"tp0": _workspace(12 * MB)}, {})
+    assert fused_entries[0].size_bytes == 20 * MB
+
+    # SymmMemProvider also counts SymmetricMemoryAllGather _SymmetricMemory handles
+    # (via buffer_ptrs[rank] / buffer_size) and deduplicates by base pointer.
+    class _WeakSymmHandle:
+        def __init__(self, rank: int, buffer_ptrs: list[int], buffer_size: int) -> None:
+            self.rank = rank
+            self.buffer_ptrs = buffer_ptrs
+            self.buffer_size = buffer_size
+
+    handle = _WeakSymmHandle(rank=1, buffer_ptrs=[0x1000, 0x2000], buffer_size=64 * MB)
+    dup_handle = _WeakSymmHandle(rank=1, buffer_ptrs=[0x1000, 0x2000], buffer_size=64 * MB)
+    other_handle = _WeakSymmHandle(rank=0, buffer_ptrs=[0x1000, 0x2000], buffer_size=16 * MB)
+    symm_provider = SymmMemProvider(0)
+    symm_provider.add(handle)
+    symm_provider.add(dup_handle)
+    symm_provider.add(other_handle)
+    (symm_entry,) = symm_provider.collect()
+    assert symm_entry.size_bytes == 80 * MB
 
 
 @pytest.mark.cpu_only

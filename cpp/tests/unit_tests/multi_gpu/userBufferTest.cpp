@@ -18,6 +18,7 @@
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 
 #include <algorithm>
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #if ENABLE_MULTI_DEVICE
@@ -59,10 +60,17 @@ TEST(UserBuffer, basic)
     {
         GTEST_SKIP() << "UserBuffer is not supported";
     }
+    if (!tr::ub::ub_is_initialized())
+    {
+        EXPECT_FALSE(tr::ub::ub_mc_supported());
+    }
     auto& comm = mpi::MpiComm::world();
     auto world_size = comm.getSize();
     auto rank = comm.getRank();
     ASSERT_EQ(world_size % 2, 0) << "Requires even world size (got " << world_size << ")";
+    int deviceCount = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&deviceCount), cudaSuccess);
+    ASSERT_EQ(cudaSetDevice(rank % deviceCount), cudaSuccess);
 
     tr::ub::ub_initialize(world_size);
     EXPECT_EQ(tr::ub::ub_is_initialized(), true);
@@ -74,6 +82,19 @@ TEST(UserBuffer, basic)
     EXPECT_NE(p1, nullptr);
     EXPECT_EQ(tr::ub::ub_get(0).invalid(), false);
     EXPECT_EQ(tr::ub::ub_get(1).invalid(), false);
+
+#if ENABLE_MULTI_DEVICE
+    auto* ubComm = tr::ub::ub_comm();
+    int const originalUseMc = ubComm->use_mc;
+    bool const expectedMc = originalUseMc != 0;
+    EXPECT_EQ(tr::ub::ub_mc_supported(), expectedMc);
+    ubComm->use_mc = 0;
+    EXPECT_TRUE(tr::ub::ub_supported());
+    EXPECT_FALSE(tr::ub::ub_mc_supported());
+    ubComm->use_mc = originalUseMc;
+    EXPECT_EQ(tr::ub::ub_mc_supported(), expectedMc);
+#endif
+
     tr::ub::ub_deallocate(p0);
     tr::ub::ub_deallocate(p1);
 }
