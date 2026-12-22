@@ -652,10 +652,13 @@ private:
 
     [[nodiscard]] bool canStartWriteLocked() const noexcept;
     [[nodiscard]] bool backgroundReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
+    [[nodiscard]] std::list<Piece>::const_iterator firstReadyFlushLocked(
+        std::chrono::steady_clock::time_point now) const noexcept;
+    [[nodiscard]] std::chrono::steady_clock::time_point earliestFlushReadyAtLocked() const noexcept;
     [[nodiscard]] bool flushReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
     [[nodiscard]] bool hasWriteReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
     [[nodiscard]] bool hasWorkLocked(std::chrono::steady_clock::time_point now) const noexcept;
-    std::list<Piece>& nextQueueLocked(std::chrono::steady_clock::time_point now, bool& isWrite) noexcept;
+    void popNextPieceLocked(std::chrono::steady_clock::time_point now, std::list<Piece>& dst, bool& isWrite) noexcept;
     std::list<Piece>& queueForKindLocked(QueueKind kind) noexcept;
     std::list<Piece>& blockedQueueForKindLocked(QueueKind kind) noexcept;
 

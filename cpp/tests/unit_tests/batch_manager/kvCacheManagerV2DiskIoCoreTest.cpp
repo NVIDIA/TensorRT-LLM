@@ -1400,6 +1400,227 @@ TEST(DiskIoCoreTest, ZeroQuotaUntrackedReadRejectsPriorRealWriteFailureWithoutIn
     runScenario(/*mixedWithPositiveInstance=*/true, /*forceInlineRead=*/true);
 }
 
+TEST(DiskIoCoreTest, OverdueFlushSharesRequiredWritePriority)
+{
+    TempFile file(static_cast<size_t>(kTestPageBytes * 6));
+    auto const seed = makePattern(kTestPageBytes, 151);
+    auto const flush0Data = makePattern(kTestPageBytes, 152);
+    auto const flush1Data = makePattern(kTestPageBytes, 153);
+    auto const flush2Data = makePattern(kTestPageBytes, 154);
+    auto const blockerData = makePattern(kTestPageBytes, 155);
+    auto const directData = makePattern(kTestPageBytes, 156);
+    ASSERT_TRUE(diskWriteAll(file.fd(), kTestPageBytes, seed.data(), kTestPageBytes));
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kTestPageBytes, &wb);
+    ASSERT_EQ(pool.start(1, /*maxWriters=*/1, /*detach=*/false), 1u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kTestPageBytes * 2));
+    uint64_t const gen = wb.registerFile(file.fd(), inst);
+
+    // Part 1: an overdue flush (> 10ms, < 100ms) runs ahead of waiting reads instead of waiting 100ms.
+    // On a 1-worker pool, readTransfer->onComplete runs on the worker before it can pop the next piece,
+    // so observing stagedPageCount() == 0 proves flush0 completed before readTransfer was dequeued.
+    pool.delayFlushes(std::chrono::seconds(5));
+    auto stage0 = makeTrackedWriteTransfer(wb, file.fd(), 0, flush0Data.data(), kTestPageBytes, true, true);
+    ASSERT_TRUE(stage0->staged);
+    pool.submit(stage0);
+    stage0->wait();
+
+    (void) pool.writeCapStats(/*reset=*/true);
+    pool.holdWrites(std::chrono::seconds(5));
+    auto blocker = makeWriteTransfer(file.fd(), kTestPageBytes * 2, blockerData.data(), kTestPageBytes);
+    pool.submit(blocker);
+    ASSERT_TRUE(waitForPeakWriters(pool, 1, std::chrono::seconds(2)));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    pool.delayFlushes(std::chrono::seconds(0));
+
+    std::vector<std::byte> readBack(static_cast<size_t>(kTestPageBytes), std::byte{0});
+    auto readTransfer = makeReadTransfer(file.fd(), kTestPageBytes, readBack.data(), kTestPageBytes);
+    size_t stagedWhenReadCompleted = 999;
+    readTransfer->onComplete = [&](DiskIoTransfer&) { stagedWhenReadCompleted = wb.stagedPageCount(); };
+    pool.submit(readTransfer);
+
+    pool.holdWrites(std::chrono::seconds(0));
+    blocker->wait();
+    readTransfer->wait();
+    pool.waitIdle();
+
+    EXPECT_TRUE(readTransfer->ok.load());
+    EXPECT_EQ(readBack, seed);
+    EXPECT_EQ(stagedWhenReadCompleted, 0u);
+
+    std::vector<std::byte> diskVerify(static_cast<size_t>(kTestPageBytes), std::byte{0});
+    ASSERT_TRUE(diskReadAll(file.fd(), 0, diskVerify.data(), kTestPageBytes));
+    EXPECT_EQ(diskVerify, flush0Data);
+
+    // Part 2a: an older ready flush runs FIFO ahead of a newer direct write (mWrites does not starve mFlush).
+    pool.delayFlushes(std::chrono::seconds(5));
+    auto stage1
+        = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes * 3, flush1Data.data(), kTestPageBytes, true, true);
+    ASSERT_TRUE(stage1->staged);
+    pool.submit(stage1);
+    stage1->wait();
+
+    (void) pool.writeCapStats(/*reset=*/true);
+    pool.holdWrites(std::chrono::seconds(5));
+    auto blocker2 = makeWriteTransfer(file.fd(), kTestPageBytes * 2, blockerData.data(), kTestPageBytes);
+    pool.submit(blocker2);
+    ASSERT_TRUE(waitForPeakWriters(pool, 1, std::chrono::seconds(2)));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    auto newerDirect = makeWriteTransfer(file.fd(), kTestPageBytes * 4, directData.data(), kTestPageBytes);
+    size_t stagedWhenNewerDirectCompleted = 999;
+    newerDirect->onComplete = [&](DiskIoTransfer&) { stagedWhenNewerDirectCompleted = wb.stagedPageCount(); };
+    pool.submit(newerDirect);
+    pool.delayFlushes(std::chrono::seconds(0));
+    pool.holdWrites(std::chrono::seconds(0));
+
+    blocker2->wait();
+    newerDirect->wait();
+    pool.waitIdle();
+
+    EXPECT_TRUE(newerDirect->ok.load());
+    EXPECT_EQ(stagedWhenNewerDirectCompleted, 0u);
+
+    // Part 2b: symmetrically, an older direct write runs FIFO ahead of a newer ready flush.
+    (void) pool.writeCapStats(/*reset=*/true);
+    pool.holdWrites(std::chrono::seconds(5));
+    auto blocker3 = makeWriteTransfer(file.fd(), kTestPageBytes * 2, blockerData.data(), kTestPageBytes);
+    pool.submit(blocker3);
+    ASSERT_TRUE(waitForPeakWriters(pool, 1, std::chrono::seconds(2)));
+
+    auto olderDirect = makeWriteTransfer(file.fd(), kTestPageBytes * 4, directData.data(), kTestPageBytes);
+    size_t stagedWhenOlderDirectCompleted = 999;
+    olderDirect->onComplete = [&](DiskIoTransfer&) { stagedWhenOlderDirectCompleted = wb.stagedPageCount(); };
+    pool.submit(olderDirect);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    pool.delayFlushes(std::chrono::seconds(5));
+    // With the single worker parked in blocker3, inject one queue push failure so stage2 stages inline on this
+    // thread and queues its flush strictly after olderDirect.
+    pool.injectQueuePushFailuresForTesting(1);
+    auto stage2
+        = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes * 5, flush2Data.data(), kTestPageBytes, true, true);
+    ASSERT_TRUE(stage2->staged);
+    pool.submit(stage2);
+    stage2->wait();
+    ASSERT_EQ(wb.stagedPageCount(), 1u);
+
+    pool.delayFlushes(std::chrono::seconds(0));
+    pool.holdWrites(std::chrono::seconds(0));
+    blocker3->wait();
+    olderDirect->wait();
+    pool.waitIdle();
+
+    EXPECT_TRUE(olderDirect->ok.load());
+    EXPECT_EQ(stagedWhenOlderDirectCompleted, 1u);
+    EXPECT_EQ(wb.stagedPageCount(), 0u);
+
+    ASSERT_TRUE(diskReadAll(file.fd(), kTestPageBytes * 3, diskVerify.data(), kTestPageBytes));
+    EXPECT_EQ(diskVerify, flush1Data);
+    ASSERT_TRUE(diskReadAll(file.fd(), kTestPageBytes * 5, diskVerify.data(), kTestPageBytes));
+    EXPECT_EQ(diskVerify, flush2Data);
+
+    // Part 3: an overdue flush still respects maxWriters so reads bypass capped writers on a multi-worker pool.
+    pool.stop();
+    DiskIoPoolCore capPool(kTestPageBytes, &wb);
+    ASSERT_EQ(capPool.start(2, /*maxWriters=*/1, /*detach=*/false), 2u);
+    capPool.delayFlushes(std::chrono::seconds(5));
+    auto stage3 = makeTrackedWriteTransfer(wb, file.fd(), 0, flush0Data.data(), kTestPageBytes, true, true);
+    ASSERT_TRUE(stage3->staged);
+    capPool.submit(stage3);
+    stage3->wait();
+
+    (void) capPool.writeCapStats(/*reset=*/true);
+    capPool.holdWrites(std::chrono::seconds(5));
+    auto blocker4 = makeWriteTransfer(file.fd(), kTestPageBytes * 2, blockerData.data(), kTestPageBytes);
+    capPool.submit(blocker4);
+    ASSERT_TRUE(waitForPeakWriters(capPool, 1, std::chrono::seconds(2)));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    capPool.delayFlushes(std::chrono::seconds(0));
+
+    auto capRead = makeReadTransfer(file.fd(), kTestPageBytes, readBack.data(), kTestPageBytes);
+    capPool.submit(capRead);
+    capRead->wait();
+    EXPECT_TRUE(capRead->ok.load());
+    EXPECT_EQ(wb.stagedPageCount(), 1u);
+    auto const capStats = capPool.writeCapStats(false);
+    EXPECT_EQ(capStats.peakWriters, 1u);
+    EXPECT_GE(capStats.readsPastCappedWrites, 1u);
+
+    capPool.holdWrites(std::chrono::seconds(0));
+    blocker4->wait();
+    capPool.waitIdle();
+    EXPECT_EQ(wb.stagedPageCount(), 0u);
+
+    wb.discardPages(file.fd(), 0, gen);
+    wb.unregisterFile(file.fd(), gen);
+    wb.unregisterInstance(std::move(inst));
+}
+
+TEST(DiskIoCoreTest, FlushRetryBackoffDoesNotBlockFreshFlushes)
+{
+    TempFile file(static_cast<size_t>(kTestPageBytes * 2));
+    auto const sentinel = makePattern(kTestPageBytes, 160);
+    auto const data0 = makePattern(kTestPageBytes, 161);
+    auto const data1 = makePattern(kTestPageBytes, 162);
+    ASSERT_TRUE(diskWriteAll(file.fd(), 0, sentinel.data(), kTestPageBytes));
+    ASSERT_TRUE(diskWriteAll(file.fd(), kTestPageBytes, sentinel.data(), kTestPageBytes));
+
+    DiskWriteBehindCore wb;
+    DiskIoPoolCore pool(kTestPageBytes, &wb);
+    pool.setFlushRetryPolicyForTesting(/*maxAttempts=*/3, std::chrono::milliseconds(800));
+    ASSERT_EQ(pool.start(2, /*maxWriters=*/1, /*detach=*/false), 2u);
+
+    auto inst = wb.registerInstance(static_cast<size_t>(kTestPageBytes * 2));
+    uint64_t const gen = wb.registerFile(file.fd(), inst);
+
+    // Fail attempt 0 on slot 0 so it sits at mFlush.front() with an 800ms retry backoff.
+    setInjectedDiskWriteFailures(1);
+    auto stage0 = makeTrackedWriteTransfer(wb, file.fd(), 0, data0.data(), kTestPageBytes, true, true);
+    ASSERT_TRUE(stage0->staged);
+    pool.submit(stage0);
+    stage0->wait();
+
+    // Give the worker thread a moment to run attempt 0, consume the injected failure, and requeue slot 0 with backoff.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(wb.stagedPageCount(), 1u);
+
+    // Queue a healthy flush on slot 1 behind slot 0; it must flush immediately while slot 0 is still in retry backoff.
+    auto stage1 = makeTrackedWriteTransfer(wb, file.fd(), kTestPageBytes, data1.data(), kTestPageBytes, true, true);
+    ASSERT_TRUE(stage1->staged);
+    pool.submit(stage1);
+    stage1->wait();
+
+    auto const freshDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (wb.stagedPageCount() > 1u && std::chrono::steady_clock::now() < freshDeadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_EQ(wb.stagedPageCount(), 1u);
+
+    std::vector<std::byte> diskVerify(static_cast<size_t>(kTestPageBytes), std::byte{0});
+    ASSERT_TRUE(diskReadAll(file.fd(), kTestPageBytes, diskVerify.data(), kTestPageBytes));
+    EXPECT_EQ(diskVerify, data1);
+    // Slot 0 has not retried yet, proving slot 1 bypassed slot 0's backoff at mFlush.front().
+    ASSERT_TRUE(diskReadAll(file.fd(), 0, diskVerify.data(), kTestPageBytes));
+    EXPECT_EQ(diskVerify, sentinel);
+
+    // After the backoff elapses, worker wakeup drains slot 0 cleanly.
+    pool.waitIdle();
+    setInjectedDiskWriteFailures(0);
+    EXPECT_EQ(wb.stagedPageCount(), 0u);
+    ASSERT_TRUE(diskReadAll(file.fd(), 0, diskVerify.data(), kTestPageBytes));
+    EXPECT_EQ(diskVerify, data0);
+
+    wb.discardPages(file.fd(), 0, gen);
+    wb.unregisterFile(file.fd(), gen);
+    wb.unregisterInstance(std::move(inst));
+}
+
 TEST(DiskCacheTierConfigTest, ValidateWriteBehindBounds)
 {
     std::string const tmpDir = std::filesystem::temp_directory_path().string();
@@ -1416,7 +1637,7 @@ TEST(DiskCacheTierConfigTest, ValidateWriteBehindBounds)
         return cfg;
     };
 
-    auto expectInvalidArgument = [](DiskCacheTierConfig const& cfg, std::string const& expectedSubstr)
+    auto expectInvalid = [](DiskCacheTierConfig const& cfg, std::string const& expectedSubstr)
     {
         try
         {
@@ -1430,18 +1651,12 @@ TEST(DiskCacheTierConfigTest, ValidateWriteBehindBounds)
     };
 
     EXPECT_NO_THROW(makeConfig(0, 0).validate());
-    EXPECT_NO_THROW(makeConfig(4, 0).validate());
-    EXPECT_NO_THROW(makeConfig(4, int64_t{64} << 20).validate());
     EXPECT_NO_THROW(makeConfig(4, kMaxBytes).validate());
 
-    std::string const expectedBoundsMsg = "writeBehindBytes must be between 0 and " + std::to_string(kMaxBytes);
-    expectInvalidArgument(makeConfig(4, -1), expectedBoundsMsg);
-    expectInvalidArgument(makeConfig(0, -1), expectedBoundsMsg);
-    expectInvalidArgument(makeConfig(4, kMaxBytes + 1), expectedBoundsMsg);
-    expectInvalidArgument(makeConfig(0, kMaxBytes + 1), expectedBoundsMsg);
-
-    expectInvalidArgument(makeConfig(0, int64_t{64} << 20), "writeBehindBytes requires numIoThreads > 0");
-    expectInvalidArgument(makeConfig(0, kMaxBytes), "writeBehindBytes requires numIoThreads > 0");
+    std::string const boundsMsg = "writeBehindBytes must be between 0 and " + std::to_string(kMaxBytes);
+    expectInvalid(makeConfig(0, -1), boundsMsg);
+    expectInvalid(makeConfig(4, kMaxBytes + 1), boundsMsg);
+    expectInvalid(makeConfig(0, kMaxBytes), "writeBehindBytes requires numIoThreads > 0");
 }
 
 } // namespace

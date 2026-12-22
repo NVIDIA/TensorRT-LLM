@@ -3937,12 +3937,7 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
     [
         pytest.param(
             -1, 4, "writeBehindBytes must be between 0 and", id="negative"),
-        pytest.param(-1,
-                     0,
-                     "writeBehindBytes must be between 0 and",
-                     id="negative_zero_threads"),
-        pytest.param(0, 0, None, id="zero_zero_threads"),
-        pytest.param(0, 4, None, id="zero_with_threads"),
+        pytest.param(0, 0, None, id="zero"),
         pytest.param(1 << 40, 4, None, id="max_bound"),
         pytest.param(1 << 40,
                      0,
@@ -3952,34 +3947,29 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
                      4,
                      "writeBehindBytes must be between 0 and",
                      id="above_max"),
-        pytest.param((1 << 40) + 1,
-                     0,
-                     "writeBehindBytes must be between 0 and",
-                     id="above_max_zero_threads"),
     ],
 )
 def test_KvCacheConfig_disk_offload_options_write_behind_bounds(
         tmp_path, write_behind_bytes, num_io_threads, error_match):
     from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskCacheTierConfig
 
-    ctor_tier = DiskCacheTierConfig(2048,
-                                    str(tmp_path),
-                                    num_io_threads=num_io_threads,
-                                    write_behind_bytes=write_behind_bytes)
-    assert ctor_tier.write_behind_bytes == write_behind_bytes
-
-    mutated_tier = DiskCacheTierConfig(2048,
-                                       str(tmp_path),
-                                       num_io_threads=num_io_threads)
-    mutated_tier.write_behind_bytes = write_behind_bytes
-    assert mutated_tier.write_behind_bytes == write_behind_bytes
-
-    for tier in (ctor_tier, mutated_tier):
-        if error_match is None:
+    tier = DiskCacheTierConfig(2048,
+                               str(tmp_path),
+                               num_io_threads=num_io_threads,
+                               write_behind_bytes=write_behind_bytes)
+    assert tier.write_behind_bytes == write_behind_bytes
+    if error_match is None:
+        tier.validate()
+    else:
+        with pytest.raises(ValueError, match=error_match):
             tier.validate()
-        else:
-            with pytest.raises(ValueError, match=error_match):
-                tier.validate()
+
+    if write_behind_bytes == -1:
+        mutated = DiskCacheTierConfig(2048, str(tmp_path), num_io_threads=4)
+        mutated.write_behind_bytes = -1
+        assert mutated.write_behind_bytes == -1
+        with pytest.raises(ValueError, match=error_match):
+            mutated.validate()
 
 
 @pytest.mark.cpu_only

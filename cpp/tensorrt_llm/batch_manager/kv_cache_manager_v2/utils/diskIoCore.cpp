@@ -2548,14 +2548,37 @@ bool DiskIoPoolCore::backgroundReadyLocked(std::chrono::steady_clock::time_point
     return !mBackground.empty() && now - mBackground.front().queued >= mBackgroundDelay;
 }
 
+std::list<DiskIoPoolCore::Piece>::const_iterator DiskIoPoolCore::firstReadyFlushLocked(
+    std::chrono::steady_clock::time_point now) const noexcept
+{
+    for (auto it = mFlush.cbegin(); it != mFlush.cend(); ++it)
+    {
+        auto const delay = std::max(mFlushDelay, it->minDelay);
+        if (now - it->queued >= delay)
+        {
+            return it;
+        }
+    }
+    return mFlush.cend();
+}
+
+std::chrono::steady_clock::time_point DiskIoPoolCore::earliestFlushReadyAtLocked() const noexcept
+{
+    auto earliest = std::chrono::steady_clock::time_point::max();
+    for (auto const& piece : mFlush)
+    {
+        auto const readyAt = piece.queued + std::max(mFlushDelay, piece.minDelay);
+        if (readyAt < earliest)
+        {
+            earliest = readyAt;
+        }
+    }
+    return earliest;
+}
+
 bool DiskIoPoolCore::flushReadyLocked(std::chrono::steady_clock::time_point now) const noexcept
 {
-    if (mFlush.empty())
-    {
-        return false;
-    }
-    auto const delay = std::max(mFlushDelay, mFlush.front().minDelay);
-    return now - mFlush.front().queued >= delay;
+    return firstReadyFlushLocked(now) != mFlush.end();
 }
 
 bool DiskIoPoolCore::hasWriteReadyLocked(std::chrono::steady_clock::time_point now) const noexcept
@@ -2594,38 +2617,45 @@ std::list<DiskIoPoolCore::Piece>& DiskIoPoolCore::blockedQueueForKindLocked(Queu
     return mBlockedReads;
 }
 
-std::list<DiskIoPoolCore::Piece>& DiskIoPoolCore::nextQueueLocked(
-    std::chrono::steady_clock::time_point now, bool& isWrite) noexcept
+void DiskIoPoolCore::popNextPieceLocked(
+    std::chrono::steady_clock::time_point now, std::list<Piece>& dst, bool& isWrite) noexcept
 {
     if (!mStage.empty())
     {
         isWrite = false;
-        return mStage;
+        dst.splice(dst.end(), mStage, mStage.begin());
+        return;
     }
 
     bool const readsWaiting = !mReads.empty();
     bool const writeAllowed = canStartWriteLocked();
+    auto const readyFlush = writeAllowed ? firstReadyFlushLocked(now) : mFlush.end();
+    bool const flushReady = readyFlush != mFlush.end();
+
     if (writeAllowed && (!readsWaiting || !mServedAgedPiece))
     {
-        auto const overdue = [now](std::list<Piece> const& queue, auto maxWait)
-        { return !queue.empty() && now - queue.front().queued >= maxWait; };
-        if (overdue(mWrites, kRequiredWriteMaxWait))
+        bool const writeOverdue = !mWrites.empty() && now - mWrites.front().queued >= kRequiredWriteMaxWait;
+        bool const flushOverdue = flushReady && now - readyFlush->queued >= kRequiredWriteMaxWait;
+        if (writeOverdue || flushOverdue)
         {
             mServedAgedPiece = readsWaiting;
             isWrite = true;
-            return mWrites;
+            if (writeOverdue && (!flushOverdue || mWrites.front().queued <= readyFlush->queued))
+            {
+                dst.splice(dst.end(), mWrites, mWrites.begin());
+            }
+            else
+            {
+                dst.splice(dst.end(), mFlush, readyFlush);
+            }
+            return;
         }
-        if (flushReadyLocked(now) && overdue(mFlush, kBackgroundWriteMaxWait))
+        if (backgroundReadyLocked(now) && now - mBackground.front().queued >= kBackgroundWriteMaxWait)
         {
             mServedAgedPiece = readsWaiting;
             isWrite = true;
-            return mFlush;
-        }
-        if (backgroundReadyLocked(now) && overdue(mBackground, kBackgroundWriteMaxWait))
-        {
-            mServedAgedPiece = readsWaiting;
-            isWrite = true;
-            return mBackground;
+            dst.splice(dst.end(), mBackground, mBackground.begin());
+            return;
         }
     }
     mServedAgedPiece = false;
@@ -2636,18 +2666,23 @@ std::list<DiskIoPoolCore::Piece>& DiskIoPoolCore::nextQueueLocked(
             ++mReadsPastCappedWrites;
         }
         isWrite = false;
-        return mReads;
+        dst.splice(dst.end(), mReads, mReads.begin());
+        return;
     }
     isWrite = true;
-    if (!mWrites.empty())
+    if (!mWrites.empty() || flushReady)
     {
-        return mWrites;
+        if (!mWrites.empty() && (!flushReady || mWrites.front().queued <= readyFlush->queued))
+        {
+            dst.splice(dst.end(), mWrites, mWrites.begin());
+        }
+        else
+        {
+            dst.splice(dst.end(), mFlush, readyFlush);
+        }
+        return;
     }
-    if (flushReadyLocked(now))
-    {
-        return mFlush;
-    }
-    return mBackground;
+    dst.splice(dst.end(), mBackground, mBackground.begin());
 }
 
 void DiskIoPoolCore::waitWriteHold() noexcept
@@ -3404,8 +3439,7 @@ void DiskIoPoolCore::runWorker() noexcept
                     auto earliest = std::chrono::steady_clock::time_point::max();
                     if (!mFlush.empty())
                     {
-                        auto const flushDelay = std::max(mFlushDelay, mFlush.front().minDelay);
-                        earliest = std::min(earliest, mFlush.front().queued + flushDelay);
+                        earliest = std::min(earliest, earliestFlushReadyAtLocked());
                     }
                     if (!mBackground.empty())
                     {
@@ -3419,8 +3453,7 @@ void DiskIoPoolCore::runWorker() noexcept
             {
                 return;
             }
-            auto& queue = nextQueueLocked(now, isWrite);
-            node.splice(node.end(), queue, queue.begin());
+            popNextPieceLocked(now, node, isWrite);
             if (isWrite)
             {
                 ++mWritersRunning;
