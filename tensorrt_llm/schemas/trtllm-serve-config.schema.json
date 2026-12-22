@@ -1899,6 +1899,88 @@
     },
     "DecodeCudaGraphConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "expected_isl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_isl"
+            ]
+          },
+          "then": {
+            "properties": {
+              "expected_osl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_osl"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "expected_osl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_osl"
+            ]
+          },
+          "then": {
+            "properties": {
+              "expected_isl": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "expected_isl"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "shared_prefix_tokens": {
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "shared_prefix_tokens"
+            ]
+          },
+          "then": {
+            "allOf": [
+              {
+                "properties": {
+                  "expected_isl": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "expected_isl"
+                ]
+              },
+              {
+                "properties": {
+                  "expected_osl": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "expected_osl"
+                ]
+              }
+            ]
+          }
+        }
+      ],
       "description": "CUDA graph configuration for decode requests.",
       "properties": {
         "batch_sizes": {

@@ -2053,18 +2053,53 @@ _GIB = 1 << 30
             },
             False,
         ),
+        # DecodeCudaGraphConfig
+        ("cuda_graph_config", {}, True),
+        ("cuda_graph_config", {"expected_isl": 1024, "expected_osl": 512}, True),
+        (
+            "cuda_graph_config",
+            {"expected_isl": 1024, "expected_osl": 512, "shared_prefix_tokens": 64},
+            True,
+        ),
+        ("cuda_graph_config", {"expected_isl": None, "expected_osl": None}, True),
+        ("cuda_graph_config", {"shared_prefix_tokens": 0}, True),
+        (
+            "cuda_graph_config",
+            {"expected_isl": None, "expected_osl": None, "shared_prefix_tokens": 0},
+            True,
+        ),
+        ("cuda_graph_config", {"expected_isl": 1024}, False),
+        ("cuda_graph_config", {"expected_osl": 512}, False),
+        ("cuda_graph_config", {"expected_isl": 1024, "expected_osl": None}, False),
+        ("cuda_graph_config", {"expected_isl": None, "expected_osl": 512}, False),
+        ("cuda_graph_config", {"shared_prefix_tokens": 64}, False),
+        ("cuda_graph_config", {"expected_isl": 1024, "shared_prefix_tokens": 64}, False),
+        (
+            "cuda_graph_config",
+            {"expected_isl": None, "expected_osl": None, "shared_prefix_tokens": 64},
+            False,
+        ),
     ],
 )
 def test_cross_field_rules_match_runtime(
     schemas: dict[str, dict], section: str, config: dict, valid: bool
 ) -> None:
-    """Both schemas accept remote cache, attention-DP routing and waiting-queue options exactly when the models do."""
-    from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, KvCacheConfig, SchedulerConfig
+    """Both schemas accept cross-field options exactly when the models do.
+
+    Covers remote cache, attention-DP routing, waiting-queue and decode CUDA graph admit-limit options.
+    """
+    from tensorrt_llm.llmapi.llm_args import (
+        AttentionDpConfig,
+        DecodeCudaGraphConfig,
+        KvCacheConfig,
+        SchedulerConfig,
+    )
 
     model = {
         "kv_cache_config": KvCacheConfig,
         "attention_dp_config": AttentionDpConfig,
         "scheduler_config": SchedulerConfig,
+        "cuda_graph_config": DecodeCudaGraphConfig,
     }[section]
     if valid:
         model(**config)

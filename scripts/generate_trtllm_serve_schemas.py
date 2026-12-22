@@ -310,7 +310,7 @@ def _launch_rules() -> list[dict]:
 
 
 def _cross_field_rules(definitions: dict) -> None:
-    """Mirror the model validators of the KV cache, scheduler and attention-DP options.
+    """Mirror the model validators of the KV cache, scheduler, attention-DP and decode CUDA graph options.
 
     They hold only for values the YAML sets; defaults are taken from the models.
     """
@@ -458,6 +458,19 @@ def _cross_field_rules(definitions: dict) -> None:
                 }
             },
         )
+    )
+    # DecodeCudaGraphConfig.validate_admit_limit_fields().
+    isl = _is_set_to("expected_isl", {"type": "integer"})
+    osl = _is_set_to("expected_osl", {"type": "integer"})
+    definitions["DecodeCudaGraphConfig"].setdefault("allOf", []).extend(
+        [
+            when(isl, osl),
+            when(osl, isl),
+            when(
+                _is_set_to("shared_prefix_tokens", {"exclusiveMinimum": 0}),
+                {"allOf": [isl, osl]},
+            ),
+        ]
     )
 
 
