@@ -29,6 +29,7 @@
 #define dllGetSym(handle, name) dlsym(handle, name)
 #endif // defined(_WIN32)
 
+#include "../common/stubProcessGroup.h"
 #include "tensorrt_llm/batch_manager/cacheFormatter.h"
 #include "tensorrt_llm/batch_manager/cacheTransceiver.h"
 #include "tensorrt_llm/batch_manager/dataTransceiver.h"
@@ -40,6 +41,7 @@
 #include "tensorrt_llm/executor/cache_transmission/mpi_utils/connection.h"
 #include "tensorrt_llm/executor/dataTransceiverState.h"
 #include "tensorrt_llm/executor/executor.h"
+#include "tensorrt_llm/executor/serializeUtils.h"
 #include "tensorrt_llm/runtime/common.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
 #include "gtest/gtest.h"
@@ -54,6 +56,7 @@
 #include <gmock/gmock.h>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <tensorrt_llm/batch_manager/mlaCacheFormatter.h>
 #include <tensorrt_llm/executor/cache_transmission/cacheSplitConcat.h>
 
@@ -326,6 +329,83 @@ TEST_F(UcxCommTest, CommCache)
         }
 
         throw e;
+    }
+}
+
+TEST_F(UcxCommTest, ProcessGroupBootstrapValidation)
+{
+    namespace su = tensorrt_llm::executor::serialize_utils;
+    using tensorrt_llm::testing::ScopedProcessGroupGuard;
+    using tensorrt_llm::testing::StubProcessGroup;
+    try
+    {
+        // Valid 2-rank ProcessGroup bootstrap control.
+        {
+            texec::kv_cache::SocketState const peerState{12345, "127.0.0.1"};
+            std::ostringstream oss;
+            su::serialize(peerState, oss);
+            std::string const peerBytes = oss.str();
+            int32_t const peerSize = static_cast<int32_t>(peerBytes.size());
+
+            int callIdx = 0;
+            auto pg = c10::make_intrusive<StubProcessGroup>(0, 2,
+                [&](at::Tensor& out, at::Tensor& in)
+                {
+                    if (callIdx++ == 0)
+                    {
+                        out.narrow(0, 0, 1).copy_(in);
+                        out.index_put_({1}, peerSize);
+                    }
+                    else
+                    {
+                        int64_t const maxSize = in.numel();
+                        out.narrow(0, 0, maxSize).copy_(in);
+                        auto peerTensor = at::from_blob(
+                            const_cast<char*>(peerBytes.data()), {peerSize}, c10::TensorOptions{}.dtype(torch::kChar));
+                        out.narrow(0, maxSize, peerSize).copy_(peerTensor);
+                    }
+                });
+            ScopedProcessGroupGuard guard{pg};
+
+            auto connectionManager = makeOneUcxConnectionManager();
+            ASSERT_NE(connectionManager, nullptr);
+            EXPECT_EQ(pg->allgatherCount(), 2);
+            auto const& states = connectionManager->getCommState().getSocketState();
+            ASSERT_EQ(states.size(), 2u);
+            EXPECT_EQ(states[1], peerState);
+        }
+
+        // Negative peer size rejected before payload allgatherv.
+        {
+            auto pg = c10::make_intrusive<StubProcessGroup>(0, 2,
+                [](at::Tensor& out, at::Tensor& in)
+                {
+                    out.narrow(0, 0, 1).copy_(in);
+                    out.index_put_({1}, -1);
+                });
+            ScopedProcessGroupGuard guard{pg};
+
+            try
+            {
+                auto connectionManager = makeOneUcxConnectionManager();
+                FAIL() << "Expected TllmException for negative peer size";
+            }
+            catch (tensorrt_llm::common::TllmException const& e)
+            {
+                EXPECT_NE(std::string(e.what()).find("non-negative"), std::string::npos) << e.what();
+            }
+            EXPECT_EQ(pg->allgatherCount(), 1);
+        }
+    }
+    catch (std::exception const& e)
+    {
+        std::string error = e.what();
+        if (error.find("UCX wrapper library is not open correctly") != std::string::npos
+            || error.find("Unable to load UCX wrapper library symbol") != std::string::npos)
+        {
+            GTEST_SKIP() << "UCX wrapper library is not open correctly. Skip this test case.";
+        }
+        throw;
     }
 }
 

@@ -27,6 +27,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <regex>
@@ -372,28 +373,26 @@ UcxConnectionManager::UcxConnectionManager()
             auto serializedData = oStream.str();
             std::vector<char> buffer(serializedData.begin(), serializedData.end());
             std::vector<SizeType32> sizeofBuffer(mWorldSize);
-            SizeType32 bufferSize = buffer.size();
+            SizeType32 bufferSize = (buffer.size() <= static_cast<size_t>(std::numeric_limits<SizeType32>::max()))
+                ? static_cast<SizeType32>(buffer.size())
+                : -1;
 
             if (useMPI())
             {
                 mpi::MpiComm::session().barrier();
 
                 mpi::MpiComm::session().allgather(&bufferSize, sizeofBuffer.data(), 1, mpi::MpiType::kINT32);
-                SizeType32 recvBufferSize = std::accumulate(sizeofBuffer.begin(), sizeofBuffer.end(), 0);
-                std::vector<char> recvBuffer(recvBufferSize);
-                std::vector<int> displs(mpi::MpiComm::session().getSize());
-                for (int r = 0; r < mpi::MpiComm::session().getSize(); r++)
-                {
-                    displs[r] = (r == 0) ? 0 : (displs[r - 1] + sizeofBuffer[r - 1]);
-                }
+                auto const layout = mpi::computeCheckedGathervLayout(sizeofBuffer);
+                std::vector<char> recvBuffer(layout.totalCount);
                 mpi::MpiComm::session().allgatherv(buffer.data(), bufferSize, mpi::MpiType::kCHAR, recvBuffer.data(),
-                    sizeofBuffer, displs, mpi::MpiType::kCHAR);
+                    sizeofBuffer, layout.displs, mpi::MpiType::kCHAR);
 
                 // deserialize
-                for (int i = 0; i < mpi::MpiComm::session().getSize(); i++)
+                for (int i = 0; i < mWorldSize; i++)
                 {
-                    std::vector<char> serBuffer(
-                        recvBuffer.begin() + displs[i], recvBuffer.begin() + (displs[i] + sizeofBuffer[i]));
+                    auto const offset = static_cast<std::ptrdiff_t>(layout.displs[i]);
+                    auto const count = static_cast<std::ptrdiff_t>(sizeofBuffer[i]);
+                    std::vector<char> serBuffer(recvBuffer.begin() + offset, recvBuffer.begin() + offset + count);
                     su::VectorWrapBuf<char> strbuf(serBuffer);
                     std::istream is(&strbuf);
                     socketStates[i] = su::deserialize<executor::kv_cache::SocketState>(is);
@@ -407,17 +406,19 @@ UcxConnectionManager::UcxConnectionManager()
                 PGCHECK_THROW(worldPg->barrier());
 
                 PGCHECK_THROW(pgh.allgather(&bufferSize, std::ref(sizeofBuffer), {}));
-                SizeType32 recvBufferSize = std::accumulate(sizeofBuffer.begin(), sizeofBuffer.end(), 0);
-                std::vector<char> recvBuffer(recvBufferSize);
+                size_t const totalSize = mpi::computeCheckedGathervTotal(sizeofBuffer);
+                std::vector<char> recvBuffer(totalSize);
 
                 PGCHECK_THROW(pgh.allgatherv(std::ref(buffer), std::ref(recvBuffer), std::cref(sizeofBuffer), {}));
 
                 // deserialize
-                char* begin = reinterpret_cast<char*>(recvBuffer.data());
+                size_t offset = 0;
                 for (int r = 0; r < mWorldSize; ++r)
                 {
-                    std::vector<char> serBuffer(begin, begin + sizeofBuffer[r]);
-                    begin += sizeofBuffer[r];
+                    size_t const count = static_cast<size_t>(sizeofBuffer[r]);
+                    std::vector<char> serBuffer(recvBuffer.begin() + static_cast<std::ptrdiff_t>(offset),
+                        recvBuffer.begin() + static_cast<std::ptrdiff_t>(offset + count));
+                    offset += count;
                     su::VectorWrapBuf<char> strbuf(serBuffer);
                     std::istream is(&strbuf);
                     socketStates[r] = su::deserialize<executor::kv_cache::SocketState>(is);
@@ -471,6 +472,10 @@ UcxConnectionManager::UcxConnectionManager()
     }
     catch (std::exception const& e)
     {
+        for (auto& worker : mWorkersPool)
+        {
+            worker->stopProgressThread();
+        }
         std::string error = std::string("Error in UcxConnectionManager initialization for rank ") + e.what();
         TLLM_THROW(error);
     }

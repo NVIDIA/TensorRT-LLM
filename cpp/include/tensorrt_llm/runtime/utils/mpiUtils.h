@@ -473,6 +473,51 @@ private:
     bool mFreeComm;
 };
 
+struct CheckedGathervLayout
+{
+    std::vector<int> displs;
+    size_t totalCount{0};
+};
+
+[[nodiscard]] inline CheckedGathervLayout computeCheckedGathervLayout(std::vector<int> const& counts)
+{
+    CheckedGathervLayout layout;
+    layout.displs.resize(counts.size());
+    size_t total = 0;
+    constexpr size_t kMaxInt = static_cast<size_t>(std::numeric_limits<int>::max());
+    for (size_t r = 0; r < counts.size(); ++r)
+    {
+        TLLM_CHECK_WITH_INFO(
+            counts[r] >= 0, "allgatherv count for rank %zu must be non-negative, got %d", r, counts[r]);
+        if (counts[r] == 0)
+        {
+            layout.displs[r] = (total <= kMaxInt) ? static_cast<int>(total) : 0;
+            continue;
+        }
+        TLLM_CHECK_WITH_INFO(
+            total <= kMaxInt, "allgatherv displacement overflows int32 at rank %zu (running total %zu)", r, total);
+        layout.displs[r] = static_cast<int>(total);
+        total += static_cast<size_t>(counts[r]);
+    }
+    layout.totalCount = total;
+    return layout;
+}
+
+[[nodiscard]] inline size_t computeCheckedGathervTotal(std::vector<int> const& counts)
+{
+    size_t total = 0;
+    for (size_t r = 0; r < counts.size(); ++r)
+    {
+        TLLM_CHECK_WITH_INFO(
+            counts[r] >= 0, "allgatherv count for rank %zu must be non-negative, got %d", r, counts[r]);
+        size_t const count = static_cast<size_t>(counts[r]);
+        TLLM_CHECK_WITH_INFO(count <= std::numeric_limits<size_t>::max() - total,
+            "allgatherv total count overflows size_t at rank %zu", r);
+        total += count;
+    }
+    return total;
+}
+
 std::vector<int> getWorldRanks(MpiComm const& comm);
 
 int getNumNodes();

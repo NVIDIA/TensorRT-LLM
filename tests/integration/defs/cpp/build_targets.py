@@ -16,13 +16,16 @@
 """Select native build targets from the collected C++ integration tests."""
 
 _MULTI_GPU_TARGETS = {
-    "test_mpi_utils": "mpiUtilsTest",
-    "test_kv_cache_manager_v2_numa": "kvCacheManagerV2HostMemNumaTest",
-    "test_fused_gemm_allreduce": "gemmAllReduceTest",
-    "test_cache_transceiver": "cacheTransceiverTest",
-    "test_user_buffer": "userBufferTest",
-    "test_nccl_utils": "ncclUtilsTest",
-    "test_prefill_reducescatter": "reduceScatterPrefillTest",
+    "test_mpi_utils": ("mpiUtilsTest",),
+    "test_kv_cache_manager_v2_numa": ("kvCacheManagerV2HostMemNumaTest",),
+    "test_fused_gemm_allreduce": ("gemmAllReduceTest",),
+    "test_cache_transceiver": (
+        "cacheTransceiverTest",
+        "connectionManagerBootstrapTest",
+    ),
+    "test_user_buffer": ("userBufferTest",),
+    "test_nccl_utils": ("ncclUtilsTest",),
+    "test_prefill_reducescatter": ("reduceScatterPrefillTest",),
 }
 
 
@@ -41,7 +44,7 @@ def selected_build_targets(items, cuda_arch):
             targets.add(f"cpp-tests-{directory}")
         else:
             # Future fixture consumers retain full coverage until mapped.
-            targets.add(_MULTI_GPU_TARGETS.get(item.originalname, "google-tests"))
+            targets.update(_MULTI_GPU_TARGETS.get(item.originalname, ("google-tests",)))
     if not targets:
         raise ValueError(f"No collected C++ tests for CUDA architecture {cuda_arch}")
     return sorted(targets)

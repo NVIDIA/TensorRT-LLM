@@ -57,6 +57,7 @@ def test_build_targets_match_collected_tests_for_one_architecture():
     ]
     assert _load("build_targets").selected_build_targets(items, "90") == [
         "cacheTransceiverTest",
+        "connectionManagerBootstrapTest",
         "cpp-tests-batch_manager",
         "cpp-tests-executor-bounce",
     ]

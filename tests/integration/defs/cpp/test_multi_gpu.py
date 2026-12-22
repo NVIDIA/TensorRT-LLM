@@ -112,6 +112,19 @@ def run_cache_transceiver_tests(build_dir: _pl.Path,
                      env=mgpu_env,
                      timeout=timeout)
 
+    if nprocs == 2:
+        bootstrap_test = [
+            "mpirun",
+            "-n",
+            "2",
+            "--allow-run-as-root",
+            "connectionManagerBootstrapTest",
+        ]
+        _cpp.run_command(bootstrap_test,
+                         cwd=tests_dir,
+                         env=mgpu_env,
+                         timeout=timeout)
+
 
 def run_user_buffer_tests(build_dir: _pl.Path, nprocs=2, timeout=300):
     tests_dir = build_dir / "tests" / "unit_tests" / "multi_gpu"

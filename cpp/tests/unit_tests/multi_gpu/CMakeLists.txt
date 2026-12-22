@@ -32,6 +32,29 @@ foreach(wrapper IN ITEMS tensorrt_llm_ucx_wrapper tensorrt_llm_nixl_wrapper
   endif()
 endforeach()
 
+add_tllm_gtest(
+  connectionManagerBootstrapTest
+  OWNER
+  batch-manager
+  SOURCES
+  connectionManagerBootstrapTest.cpp
+  LINK_LIBRARIES
+  tllm::batch_cache_transceiver
+  LABELS
+  "unit;batch-manager;cache-transfer;integration;multi-gpu;gpu")
+if(TARGET tensorrt_llm_ucx_wrapper)
+  target_link_libraries(connectionManagerBootstrapTest
+                        PRIVATE tensorrt_llm_ucx_wrapper)
+  target_compile_definitions(connectionManagerBootstrapTest
+                             PRIVATE TEST_UCX_BACKEND=1)
+endif()
+if(TARGET tensorrt_llm_nixl_wrapper)
+  target_link_libraries(connectionManagerBootstrapTest
+                        PRIVATE tensorrt_llm_nixl_wrapper)
+  target_compile_definitions(connectionManagerBootstrapTest
+                             PRIVATE TEST_NIXL_BACKEND=1)
+endif()
+
 if(NOT WIN32)
   add_tllm_gtest(
     kvCacheManagerV2HostMemNumaTest
@@ -87,6 +110,9 @@ add_tllm_gtest(
   "unit;common;nccl;multi-gpu;gpu")
 if(BUILD_PYT)
   target_compile_definitions(cacheTransceiverTest PRIVATE BUILD_PYT)
+  target_compile_definitions(connectionManagerBootstrapTest PRIVATE BUILD_PYT)
+  target_link_libraries(connectionManagerBootstrapTest
+                        PRIVATE ${TORCH_LIBRARIES})
 endif()
 if(BUILD_PYT)
   target_compile_definitions(ncclUtilsTest PRIVATE BUILD_PYT)
