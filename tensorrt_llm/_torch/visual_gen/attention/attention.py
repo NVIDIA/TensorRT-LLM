@@ -26,8 +26,10 @@ from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig,
 from ...modules.linear import Linear, TensorParallelMode, WeightMode, WeightsLoadingConfig
 from ...utils import Fp4QuantizedTensor
 from ..config import DiffusionModelConfig, create_attention_metadata_state
+from ..modules.residual_norm_quant import ResidualNormMode, residual_norm_quant
 from ..modules.rms_norm import RMSNormTPAware
-from .backends.dense_fp8 import LOG2E, dense_fp8_serves
+from ..quantization.ops import FP8_E4M3_MAX
+from .backends.dense_fp8 import LOG2E, DenseFp8Attention, dense_fp8_serves
 from .backends.interface import AttentionBackend, AttentionTensorLayout
 from .backends.parallel import wrap_parallel_attention
 from .backends.utils import create_attention, is_quant_excluded
@@ -46,6 +48,15 @@ def _needs_cudnn_fp8_fallback(attention_config: Optional["AttentionConfig"]) -> 
         attention_config.quant_attention_config,
         attention_config.sparse_attention_config is not None,
     )
+
+
+# The fused RMSNorm kernel rounds to bf16 twice (the normalized value, then the weighted one);
+# each rounding grows a value by at most 2^-8 relative.
+_RMS_NORM_BF16_ROUNDING_MARGIN = (1.0 + 2.0**-8) ** 2
+# Range of a static Q maximum: the e4m3 scale is its reciprocal, so a smaller maximum, or a zero
+# RMSNorm weight, would give an infinite inverse scale (and NaN from 0 * inf in the row kernel).
+FP8_CROSS_ATTENTION_Q_MIN_AMAX = 1e-30
+FP8_CROSS_ATTENTION_Q_MAX_AMAX = float(torch.finfo(torch.float32).max)
 
 
 class QKVMode(str, Enum):
@@ -159,6 +170,16 @@ class Attention(nn.Module):
         # cuDNN takes no key_padding_mask, so cross-attention routed to cuDNN FP8 keeps a
         # VANILLA backend for calls that pass one.
         masked_fallback_backend = None
+        # Attention2D self-attention on this recipe: the FP8 Q/K/V producer runs on TRTLLM (its
+        # dense FP8 kernels return the LSE for prequantized Q/K/V), and every other call runs on
+        # CUDNN FP8; settled once the producer is known below.
+        attn2d_fp8_self_attention = (
+            cudnn_fp8_fallback
+            and enable_sequence_parallel
+            and vgm is not None
+            and vgm.attn2d_row_size * vgm.attn2d_col_size > 1
+            and self.qkv_mode == QKVMode.FUSE_QKV
+        )
         if is_separate_qkv_cross_attention and cudnn_fp8_fallback:
             backend_name = "CUDNN"
             masked_fallback_backend = "VANILLA"
@@ -183,9 +204,14 @@ class Attention(nn.Module):
                 f"support qkv_mode=SEPARATE_QKV; falling back to {backend_name}.",
                 key=(type(self).__name__, requested, backend_name),
             )
-        elif cudnn_fp8_fallback and cp_size > 1 and enable_sequence_parallel:
-            # Attention2D and Ring merge partial results by LSE, which the trtllm-gen dense
-            # FP8 path does not return; cuDNN FP8 runs the same recipe with LSE.
+        elif (
+            cudnn_fp8_fallback
+            and cp_size > 1
+            and enable_sequence_parallel
+            and not attn2d_fp8_self_attention
+        ):
+            # Ring merges partial results by LSE, which the trtllm-gen dense FP8 path returns
+            # only for pre-quantized Q/K/V; cuDNN FP8 runs the same recipe with LSE.
             backend_name = "CUDNN"
             logger.warning_once(
                 f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs on CUDNN FP8 "
@@ -339,30 +365,8 @@ class Attention(nn.Module):
                     "parallelism; use enable_sequence_parallel=False or Ulysses/Attention2D."
                 )
 
-        self._attn, self._bf16_attn = self._create_attention_backends(
-            config,
-            num_heads=backend_num_heads,
-            num_kv_heads=backend_num_kv_heads,
-            enable_sequence_parallel=enable_sequence_parallel,
-            use_ulysses=use_ulysses,
-            async_ulysses=use_ulysses and async_ulysses,
-        )
-        self._masked_attn = None
-        if masked_fallback_backend is not None:
-            self._masked_attn, _ = self._create_attention_backends(
-                config,
-                backend=masked_fallback_backend,
-                num_heads=backend_num_heads,
-                num_kv_heads=backend_num_kv_heads,
-                enable_sequence_parallel=enable_sequence_parallel,
-                use_ulysses=use_ulysses,
-                async_ulysses=use_ulysses and async_ulysses,
-            )
-
-        # FUSE_QKV self-attention with full-dim QK norm hands e4m3 Q/K/V straight to a backend
-        # that accepts them: one kernel normalizes, rotates and quantizes the packed QKV. Off
-        # for a layer excluded from attention quantization, and in the steps that ignore it.
-        self._fp8_qkv_producer = (
+        # FUSE_QKV self-attention with full-dim QK norm can hand e4m3 Q/K/V to its backend.
+        fp8_qkv_layer = (
             self.qkv_mode == QKVMode.FUSE_QKV
             and self.fuse_qk_norm_rope
             and self.qk_norm
@@ -370,15 +374,77 @@ class Attention(nn.Module):
             and self.tp_size == 1
             and sparse_config is None
             and self.num_attention_heads == self.num_key_value_heads
-            and self._attn.accepts_fp8_qkv()
-            and torch.ops.trtllm.fused_dit_qk_norm_rope_fp8_supported(
+        )
+
+        def fp8_qk_prep_supported() -> bool:
+            return torch.ops.trtllm.fused_dit_qk_norm_rope_fp8_supported(
                 self.num_attention_heads, self.head_dim
             )
+
+        if attn2d_fp8_self_attention:
+            # TRTLLM serves Attention2D through the FP8 Q/K/V producer only. A layer without it
+            # runs on CUDNN FP8, as does one with quantization exclusions, whose BF16 calls need
+            # an LSE as well.
+            dense_fp8 = None
+            if fp8_qkv_layer and not self._quantization_excluded and not recipe.ignore_steps:
+                dense_fp8 = DenseFp8Attention.create(
+                    backend_num_heads,
+                    backend_num_kv_heads,
+                    self.head_dim,
+                    recipe,
+                    has_sparse_attention=False,
+                )
+            if (
+                dense_fp8 is None
+                or not dense_fp8.supports_prequantized()
+                or not fp8_qk_prep_supported()
+            ):
+                backend_name = self.attn_backend = "CUDNN"
+
+        backend_kwargs = dict(
+            num_heads=backend_num_heads,
+            num_kv_heads=backend_num_kv_heads,
+            enable_sequence_parallel=enable_sequence_parallel,
+            use_ulysses=use_ulysses,
+            async_ulysses=use_ulysses and async_ulysses,
         )
+        self._attn, self._bf16_attn = self._create_attention_backends(config, **backend_kwargs)
+        self._masked_attn = None
+        if masked_fallback_backend is not None:
+            self._masked_attn, _ = self._create_attention_backends(
+                config, backend=masked_fallback_backend, **backend_kwargs
+            )
+
+        # The FP8 Q/K/V producer: one kernel normalizes, rotates and quantizes the packed QKV for
+        # a backend that accepts e4m3 Q/K/V. Off for a layer excluded from attention
+        # quantization, and in the steps that ignore it.
+        self._fp8_qkv_producer = (
+            fp8_qkv_layer and self._attn.accepts_fp8_qkv() and fp8_qk_prep_supported()
+        )
+        # Calls the FP8 producer does not take run on CUDNN FP8 when self.attn is the Attention2D
+        # wrapper around TRTLLM, which serves FP8 Q/K/V only.
+        self._lse_attn: Optional[AttentionBackend] = None
+        if attn2d_fp8_self_attention and backend_name == "TRTLLM":
+            self._lse_attn, _ = self._create_attention_backends(
+                config, backend="CUDNN", **backend_kwargs
+            )
+            logger.warning_once(
+                f"{type(self).__name__}: TRTLLM per-tensor FP8 attention runs on CUDNN FP8 "
+                "under Attention2D for calls without the FP8 Q/K/V producer.",
+                key=(type(self).__name__, "dense_fp8_attn2d"),
+            )
         # sqrt(softmax_scale * log2(e)) on Q and K: the FP16-softmax kernels take no softmax scale.
         self._fp8_qk_mul = math.sqrt(LOG2E / math.sqrt(self.head_dim))
         # The FP8 attention output is quantized with to_out's static input scale; BF16 while False.
         self._fp8_output = False
+        # Static-FP8 cross-attention (enable_fp8_cross_attention): fp32 norm_q weight and the static
+        # dequant scale of the e4m3 Q; the output is e4m3 with to_out's input scale while
+        # _fp8_cross_output is set.
+        # Non-persistent buffers: they follow the module across devices and stay out of the
+        # state dict.
+        for name in ("_fp8_q_norm_weight", "_fp8_q_descale", "_fp8_q_inv_scale"):
+            self.register_buffer(name, None, persistent=False)
+        self._fp8_cross_output = False
 
     def _create_attention_backends(
         self,
@@ -751,6 +817,111 @@ class Attention(nn.Module):
         )
         return self._fp8_output
 
+    def defer_fp8_rescale(self, enabled: bool) -> bool:
+        """Let the FP8 self-attention defer its output rescale (lossy: the kernels quantize the
+        softmax probabilities more coarsely) in calls that pass ``allow_deferred_fp8_rescale``.
+        Returns whether it applies: FP8 Q/K/V producer on and a backend with the deferral.
+        ``enabled=False`` always reaches the backend."""
+        if not enabled:
+            self._attn.defer_fp8_rescale(False)
+            return False
+        return self._fp8_qkv_producer and self._attn.defer_fp8_rescale(True)
+
+    def enable_fp8_cross_attention(self, q_amax: Optional[float] = None) -> bool:
+        """Static-FP8 cross-attention: norm_q + e4m3 quantization of Q in one row kernel with a
+        static per-tensor scale, and an e4m3 output for a static-FP8 to_out. Call after weights
+        are loaded; returns whether it applies (a backend with static FP8 I/O, full-dim QK norm,
+        no TP, no step exclusions and a row kernel for this width).
+
+        Without ``q_amax`` the Q scale needs no calibration: RMSNorm bounds every output element
+        by sqrt(width) * max|weight|, since each |x_i| is at most sqrt(width) times the row RMS,
+        and the scale maps that bound (plus the margin of the kernel's two bf16 roundings) to the
+        e4m3 maximum, so Q never saturates. ``q_amax`` is a calibrated maximum of |norm_q(q)|
+        (with its margin) that maps to the e4m3 maximum instead; it is capped at the bound, and
+        values above it saturate to the e4m3 maximum. The scale and the fp32 norm_q weight are
+        taken from the loaded weights: call again after the weights change.
+        """
+        self.disable_fp8_cross_attention()
+        norm_q = getattr(self, "norm_q", None)
+        width = self.local_q_dim
+        if not (
+            self.qkv_mode == QKVMode.SEPARATE_QKV
+            and self.qk_norm
+            and self.qk_norm_mode == "full"
+            and self.tp_size == 1
+            and isinstance(norm_q, RMSNormTPAware)
+            and not norm_q.use_gemma
+            and norm_q.weight is not None
+            and norm_q.weight.dtype == torch.bfloat16
+            and norm_q.weight.numel() == width
+            and self._bf16_attn is None
+            and self._attn.accepts_static_fp8_io()
+            and torch.ops.trtllm.fused_residual_norm_quant_supported(width)
+        ):
+            return False
+        weight = norm_q.weight.detach().float().contiguous()
+        bound = math.sqrt(width) * weight.abs().max() * _RMS_NORM_BF16_ROUNDING_MARGIN
+        if q_amax is not None:
+            if not (
+                math.isfinite(q_amax)
+                and FP8_CROSS_ATTENTION_Q_MIN_AMAX <= q_amax <= FP8_CROSS_ATTENTION_Q_MAX_AMAX
+            ):
+                raise ValueError(
+                    f"{self.module_name}: calibrated Q amax must be a finite number between "
+                    f"{FP8_CROSS_ATTENTION_Q_MIN_AMAX} and {FP8_CROSS_ATTENTION_Q_MAX_AMAX}, "
+                    f"got {q_amax}"
+                )
+            bound = torch.clamp(bound, max=float(q_amax))
+        # An all-zero norm_q weight has a zero bound; its Q is zero for any scale.
+        bound = torch.clamp(bound, min=FP8_CROSS_ATTENTION_Q_MIN_AMAX)
+        self._fp8_q_norm_weight = weight
+        self._fp8_q_descale = (bound / FP8_E4M3_MAX).reshape(1)
+        self._fp8_q_inv_scale = self._fp8_q_descale.reciprocal()
+        to_out = self.to_out[0]
+        self._fp8_cross_output = bool(to_out.quant_method.supports_cublas_epilogues(to_out))
+        return True
+
+    @property
+    def static_fp8_cross_attention(self) -> bool:
+        """Whether enable_fp8_cross_attention() applies (fp8_cross_attention serves the layer)."""
+        return self._fp8_q_descale is not None
+
+    def disable_fp8_cross_attention(self) -> None:
+        """Back to the cross-attention without static FP8 Q or output."""
+        self._fp8_q_norm_weight = None
+        self._fp8_q_descale = None
+        self._fp8_q_inv_scale = None
+        self._fp8_cross_output = False
+
+    def fp8_cross_attention(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        """Cross-attention on the projections from ``get_qkv`` after ``enable_fp8_cross_attention``.
+
+        Returns [B, S, H*D], e4m3 for to_out when it is static FP8, else BF16. Calls with a key
+        padding mask or a K/V cache take the unquantized cross-attention, whose backends serve
+        them.
+        """
+        if kwargs.get("key_padding_mask") is not None or kwargs.get("kv") is not None:
+            q, k = self.apply_qk_norm(q, k)
+            return self._attn_impl(q, k, v, **kwargs)
+        _, q8 = residual_norm_quant(
+            q,
+            ResidualNormMode.RMS_NORM,
+            q.shape[1],
+            weight=self._fp8_q_norm_weight,
+            eps=float(self.norm_q.variance_epsilon),
+            inv_out_scale=self._fp8_q_inv_scale,
+        )
+        return self._attn_impl(
+            q8,
+            self.norm_k(k),
+            v,
+            q_descale=self._fp8_q_descale,
+            out_inv_scale=self.to_out[0].inv_input_scale if self._fp8_cross_output else None,
+            **kwargs,
+        )
+
     def apply_packed_qk_norm_rope_fp8(
         self,
         qkv: torch.Tensor,
@@ -783,9 +954,16 @@ class Attention(nn.Module):
         )
 
     def _fp8_self_attention(
-        self, qkv: torch.Tensor, freqs_cos: torch.Tensor, freqs_sin: torch.Tensor
+        self,
+        qkv: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        allow_deferred_rescale: bool = False,
     ) -> torch.Tensor:
-        """Packed BF16 QKV [B, S, 3*H*D] to the attention output [B, S, H*D] through FP8 Q/K/V."""
+        """Packed BF16 QKV [B, S, 3*H*D] to the attention output [B, S, H*D] through FP8 Q/K/V.
+
+        ``allow_deferred_rescale``: take the deferred output rescale if defer_fp8_rescale()
+        enabled it."""
         batch_size, seq_len, _ = qkv.shape
         num_heads, head_dim = self.num_attention_heads, self.head_dim
         v_amax = self.attn.fp8_v_amax(qkv.view(batch_size * seq_len, -1), num_heads, head_dim)
@@ -801,6 +979,7 @@ class Attention(nn.Module):
             batch_size,
             seq_len,
             out_scale=self.to_out[0].input_scale if self._fp8_output else None,
+            defer_rescale=allow_deferred_rescale,
         )
         return out.reshape(batch_size, seq_len, num_heads * head_dim)
 
@@ -900,11 +1079,10 @@ class Attention(nn.Module):
         end; a padding row written as history would be attended by every later forward
         of the rollout.
         """
-        attn = (
-            self._masked_attn
-            if self._masked_attn is not None and kwargs.get("key_padding_mask") is not None
-            else self.attn
-        )
+        if self._masked_attn is not None and kwargs.get("key_padding_mask") is not None:
+            attn = self._masked_attn
+        else:
+            attn = self._lse_attn if self._lse_attn is not None else self.attn
         backend_layout = getattr(attn, "preferred_layout", AttentionTensorLayout.NHD)
 
         batch_size = q.shape[0]
@@ -958,10 +1136,12 @@ class Attention(nn.Module):
         freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         timestep: Optional[torch.Tensor] = None,
         defer_out_bias: bool = False,
+        allow_deferred_fp8_rescale: bool = False,
         **kwargs: Any,
     ) -> torch.Tensor:
         """With defer_out_bias, returns the output projection without its bias (the caller adds
-        it, for example in a fused residual kernel)."""
+        it, for example in a fused residual kernel). With allow_deferred_fp8_rescale, the FP8
+        self-attention takes the deferred output rescale if defer_fp8_rescale() enabled it."""
         # hidden_states may be [B, S, H] or an Fp4QuantizedTensor from an upstream
         # fused norm+quant kernel; downstream Linear accepts either.
         if not isinstance(hidden_states, Fp4QuantizedTensor):
@@ -984,7 +1164,9 @@ class Attention(nn.Module):
                 and not kwargs
                 and qkv.dtype == torch.bfloat16
             ):
-                out = self._fp8_self_attention(qkv, freqs_cos, freqs_sin)
+                out = self._fp8_self_attention(
+                    qkv, freqs_cos, freqs_sin, allow_deferred_fp8_rescale
+                )
                 return to_out(out)
             self.apply_packed_qk_norm_rope(qkv, freqs_cos, freqs_sin)
             q, k, v = qkv.split([self.local_q_dim, self.local_kv_dim, self.local_kv_dim], dim=-1)

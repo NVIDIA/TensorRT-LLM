@@ -173,10 +173,16 @@ class AttentionBackend(ABC):
     def support_fused_qkv(cls) -> bool:
         return False
 
-    def accepts_fp8_qkv(self, fp8_output: bool = False) -> bool:
+    def accepts_static_fp8_io(self) -> bool:
+        """Whether ``forward`` takes an e4m3 ``q`` with a static ``q_descale`` and writes e4m3
+        output with ``out_inv_scale`` (the inverse dequant scale of the consumer's input)."""
+        return False
+
+    def accepts_fp8_qkv(self, fp8_output: bool = False, return_lse: bool = False) -> bool:
         """Whether ``forward_fp8`` serves per-tensor e4m3 Q/K/V with the softmax scale in Q/K.
 
-        With ``fp8_output``, whether it also returns an e4m3 output when given ``out_scale``.
+        With ``fp8_output``, whether it also returns an e4m3 output when given ``out_scale``;
+        with ``return_lse``, whether it also returns the LSE when asked for it.
         """
         return False
 
@@ -188,6 +194,20 @@ class AttentionBackend(ABC):
         """
         return None
 
+    def defer_fp8_rescale(self, enabled: bool) -> bool:
+        """Let ``forward_fp8`` calls with ``defer_rescale`` defer the output rescale (lossy; a
+        caller opts in); returns whether it is deferred. Wrappers forward this to their inner
+        backend."""
+        return False
+
+    def reduce_fp8_amax(self, amax: torch.Tensor) -> torch.Tensor:
+        """Maximum of a per-rank |V| maximum over the ranks whose V this backend combines.
+
+        Wrappers that gather V across ranks of their own (Attention2D) reduce over them; an outer
+        wrapper (Ulysses) calls this on its inner backend after its own reduction.
+        """
+        return amax
+
     def forward_fp8(
         self,
         q: torch.Tensor,
@@ -197,12 +217,19 @@ class AttentionBackend(ABC):
         batch_size: int,
         seq_len: int,
         out_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        defer_rescale: bool = False,
+        return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Attention on e4m3 Q/K/V [B, S, H, D] quantized with the softmax scale folded into Q/K.
 
         Q and K carry ``x * sqrt(softmax_scale * log2(e))`` and V carries ``x / v_descale``.
         Returns [B, S, H, D] in BF16, or e4m3 quantized with ``out_scale`` (the dequant scale of
-        the consumer's input) when given. Only called when ``accepts_fp8_qkv()`` is True.
+        the consumer's input) when given. With ``defer_rescale``, the output rescale is deferred
+        if ``defer_fp8_rescale(True)`` enabled it. Only called when ``accepts_fp8_qkv()`` is True.
+
+        With ``return_lse`` (only when ``accepts_fp8_qkv(return_lse=True)``), K/V may have a
+        length S_kv of their own, the output is BF16, and the float32 LSE [B, H, S] in natural
+        log (as ``forward_with_lse``) is returned with it.
         """
         raise NotImplementedError(f"{type(self).__name__} does not accept FP8 Q/K/V.")
 

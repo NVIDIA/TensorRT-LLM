@@ -232,3 +232,91 @@ def test_fake_under_compile():
     eager = fn(q8, k8, v8)
     compiled = torch.compile(fn, fullgraph=True)(q8, k8, v8)
     torch.testing.assert_close(compiled, eager, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, E4M3])
+def test_deferred_rescale(out_dtype):
+    """skip_correction_threshold = 1 defers the output rescale: the kernels apply it (the
+    result changes) and the attention stays as close to SDPA as with a rescale per row-max step."""
+    num_heads = 40
+    if get_sm_version() == 107:
+        # SM107 ships the baseline kernel: a missing one is a broken build, not a skip.
+        assert _supported(num_heads, out_dtype, fp16_softmax=True)
+    else:
+        _require(num_heads, out_dtype, fp16_softmax=True)
+    supported = torch.ops.trtllm.fmha_dense_fp8_is_supported(
+        HEAD_DIM, num_heads, out_dtype, True, 1.0
+    )
+    # SM107 ships kernels that take the threshold; elsewhere only the device is missing.
+    assert supported or get_sm_version() != 107
+    if not supported:
+        pytest.skip(f"no dense FP8 kernel with a deferred rescale on SM{get_sm_version()}")
+    batch, seq_len = 1, 4680
+    q, k, v = _inputs(batch, seq_len, num_heads, seed=7)
+    qk_mul = math.sqrt(HEAD_DIM**-0.5 * LOG2E)
+    vs = v.abs().amax() / E4M3_MAX
+    q8, k8, v8 = _quant(q * qk_mul * 2, 1.0), _quant(k * qk_mul * 2, 1.0), _quant(v, vs)
+    out_scale = torch.tensor(4.0, device="cuda") if out_dtype == E4M3 else None
+    scale_out = (vs / out_scale if out_scale is not None else vs).reshape(1).float()
+    cu = _cu_seqlens(batch, seq_len)
+
+    def run(threshold):
+        out = torch.ops.trtllm.fmha_dense_fp8(
+            q8, k8, v8, cu, seq_len, None, scale_out, True, out_dtype, threshold
+        )
+        return out.float() * (out_scale if out_scale is not None else 1.0)
+
+    eager, deferred = run(0.0), run(1.0)
+    assert not torch.equal(eager, deferred)
+    ref = _reference(q8.float() / qk_mul, k8.float() / qk_mul, v8.float() * vs, batch, seq_len)
+    assert _cosine(deferred, ref) > _min_cosine(out_dtype)
+    assert abs(_cosine(deferred, ref) - _cosine(eager, ref)) < 1e-3
+
+
+@pytest.mark.parametrize("threshold", [0.0, 1.0])
+@pytest.mark.parametrize("batch,seq_len,seq_len_kv", [(1, 2800, 2800), (2, 384, 768)])
+def test_softmax_stats_give_lse(threshold, batch, seq_len, seq_len_kv):
+    """The softmax stats {max, sum} give the natural-log LSE (max + ln(sum)) of the FP16-softmax
+    kernels, with K/V lengths of their own and with the deferred rescale."""
+    from tensorrt_llm._torch.visual_gen.attention.backends.dense_fp8 import softmax_stats_to_lse
+
+    num_heads = 10
+    _require(num_heads, torch.bfloat16, fp16_softmax=True)
+    if not torch.ops.trtllm.fmha_dense_fp8_is_supported(
+        HEAD_DIM, num_heads, torch.bfloat16, True, threshold
+    ):
+        pytest.skip("no dense FP8 kernel with correction skipping for this configuration")
+    g = torch.Generator(device="cuda").manual_seed(5)
+    qk_mul = math.sqrt(HEAD_DIM**-0.5 * LOG2E)
+    q = 2 * torch.randn(batch * seq_len, num_heads, HEAD_DIM, device="cuda", generator=g)
+    k, v = (
+        torch.randn(batch * seq_len_kv, num_heads, HEAD_DIM, device="cuda", generator=g)
+        for _ in range(2)
+    )
+    vs = v.abs().amax() / E4M3_MAX
+    q8, k8, v8 = _quant(q * qk_mul, 1.0), _quant(2 * k * qk_mul, 1.0), _quant(v, vs)
+    out, stats = torch.ops.trtllm.fmha_dense_fp8_with_stats(
+        q8,
+        k8,
+        v8,
+        _cu_seqlens(batch, seq_len),
+        seq_len,
+        _cu_seqlens(batch, seq_len_kv),
+        seq_len_kv,
+        None,
+        vs.reshape(1).float(),
+        True,
+        threshold,
+    )
+    assert stats.shape == (batch * seq_len, num_heads, 2)
+
+    def bhsd(x, s):
+        return x.float().view(batch, s, num_heads, HEAD_DIM).transpose(1, 2)
+
+    # Q8 . K8 is the logit in log2 units.
+    logits = bhsd(q8, seq_len) @ bhsd(k8, seq_len_kv).transpose(-1, -2) * math.log(2)
+    ref_lse = torch.logsumexp(logits, dim=-1)
+    ref = torch.softmax(logits, dim=-1) @ bhsd(v8.float() * vs, seq_len_kv)
+    lse = softmax_stats_to_lse(stats).view(batch, seq_len, num_heads).transpose(1, 2)
+    assert (lse - ref_lse).abs().max().item() < 1e-2
+    assert _cosine(bhsd(out, seq_len), ref) > _min_cosine(torch.bfloat16)

@@ -1016,6 +1016,9 @@ def _logic_init_guard_no_lse(rank, world_size):
         def support_lse(cls):
             return False
 
+        def accepts_fp8_qkv(self, fp8_output=False, return_lse=False):
+            return False
+
         @classmethod
         def support_fused_qkv(cls):
             return False

@@ -15,10 +15,23 @@ import tempfile
 import threading
 import wave
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union, cast, get_args
+from typing import (
+    IO,
+    Any,
+    Iterator,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+    get_args,
+)
 
 import torch
 from PIL import Image
@@ -28,6 +41,57 @@ from tensorrt_llm.logger import logger
 # Video encoder availability flags (cached after first check).
 _FFMPEG_PATH: Optional[str] = None
 _VIDEO_ENCODER: Optional["_VideoEncoder"] = None
+
+
+# Page-locked host buffers reused for device-to-host copies of encoded videos. A fresh pageable
+# buffer of a video's size is page-faulted on every request it is not recycled for.
+_HOST_STAGING_MAX_BUFFERS = 2
+_host_staging_buffers: List[torch.Tensor] = []
+_host_staging_lock = threading.Lock()
+
+# tmpfs directory for ffmpeg's raw frame input; reading a file is faster than a pipe.
+_RAW_FRAMES_DIR = "/dev/shm"
+
+
+@contextmanager
+def _host_copy(tensor: torch.Tensor) -> Iterator[torch.Tensor]:
+    """The tensor on the host for the duration of the block.
+
+    A CUDA tensor is copied into a reused page-locked buffer, returned to the pool when the block
+    exits; a host tensor is yielded as is.
+    """
+    if not tensor.is_cuda:
+        yield tensor
+        return
+    nbytes = tensor.numel() * tensor.element_size()
+    buffer = None
+    with _host_staging_lock:
+        for i, candidate in enumerate(_host_staging_buffers):
+            if candidate.numel() >= nbytes:
+                buffer = _host_staging_buffers.pop(i)
+                break
+    if buffer is None:
+        buffer = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+    try:
+        host = buffer[:nbytes].view(tensor.dtype).view(tensor.shape)
+        host.copy_(tensor.contiguous())
+        yield host
+    finally:
+        with _host_staging_lock:
+            _host_staging_buffers.append(buffer)
+            # Keep the largest buffers: they serve every smaller video too.
+            _host_staging_buffers.sort(key=torch.Tensor.numel, reverse=True)
+            del _host_staging_buffers[_HOST_STAGING_MAX_BUFFERS:]
+
+
+def _raw_frames_dir(nbytes: int) -> Optional[str]:
+    """Return a tmpfs directory with room for ``nbytes`` of raw frames, or None to pipe them to ffmpeg."""
+    try:
+        if shutil.disk_usage(_RAW_FRAMES_DIR).free > 2 * nbytes:
+            return _RAW_FRAMES_DIR
+    except OSError:
+        pass  # No tmpfs here; the frames go through the pipe.
+    return None
 
 
 def _check_ffmpeg_available() -> bool:
@@ -392,6 +456,29 @@ class _FfmpegCliEncoder(_VideoEncoder):
             and video.dtype == torch.uint8
             and video.numel() > 0
         )
+        if not feed_in_groups and video.is_cuda and video.layout == torch.strided:
+            # The serial path copies the whole clip to the host first: into a reused
+            # page-locked buffer, which is not page-faulted afresh on every request.
+            with _host_copy(video.contiguous()) as host_video:
+                self._encode_video(
+                    host_video, output_path, frame_rate, audio, audio_sample_rate, False
+                )
+        else:
+            self._encode_video(
+                video, output_path, frame_rate, audio, audio_sample_rate, feed_in_groups
+            )
+        logger.info(f"Saved video{' with audio' if audio is not None else ''} to {output_path}")
+        return output_path
+
+    def _encode_video(
+        self,
+        video: torch.Tensor,
+        output_path: str,
+        frame_rate: float,
+        audio: Optional[torch.Tensor],
+        audio_sample_rate: int,
+        feed_in_groups: bool,
+    ) -> None:
         raw_frames: Optional[memoryview] = None
         if feed_in_groups:
             # The frames stay where they are until ffmpeg runs; see _pipe_frames_chunked.
@@ -407,7 +494,16 @@ class _FfmpegCliEncoder(_VideoEncoder):
         if channels != 3:
             raise ValueError(f"Expected 3-channel RGB video, got {channels} channels")
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        # The serial path hands ffmpeg the frames as a tmpfs file when there is room; reading a
+        # file is faster than a pipe. Chunked mode keeps its pipe.
+        raw_dir = _raw_frames_dir(raw_frames.nbytes) if raw_frames is not None else None
+        with tempfile.TemporaryDirectory(dir=raw_dir) as tmp_dir:
+            raw_frames_path = None
+            if raw_dir is not None:
+                raw_frames_path = os.path.join(tmp_dir, "frames.rgb")
+                with open(raw_frames_path, "wb") as raw_file:
+                    raw_file.write(raw_frames)
+                raw_frames = None
             audio_input_args: list = []
             audio_output_args: list = []
             if audio is not None:
@@ -445,7 +541,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 "-r",
                 str(frame_rate),
                 "-i",
-                "-",
+                raw_frames_path or "-",
                 *audio_input_args,
                 "-c:v",
                 "libx264",
@@ -465,7 +561,7 @@ class _FfmpegCliEncoder(_VideoEncoder):
             try:
                 process = subprocess.Popen(
                     cmd,
-                    stdin=subprocess.PIPE,
+                    stdin=None if raw_frames_path else subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
@@ -487,9 +583,6 @@ class _FfmpegCliEncoder(_VideoEncoder):
                     raise RuntimeError(f"ffmpeg encoding failed: {stderr.decode()}")
             except FileNotFoundError:
                 raise RuntimeError("ffmpeg not found. Install ffmpeg for video encoding.")
-
-        logger.info(f"Saved video{' with audio' if audio is not None else ''} to {output_path}")
-        return output_path
 
     def _write_wav(self, path: str, audio: Any, sample_rate: int) -> None:
         import numpy as np

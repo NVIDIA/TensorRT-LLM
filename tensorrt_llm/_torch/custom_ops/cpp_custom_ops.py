@@ -2321,6 +2321,12 @@ def _register_fake():
                   if mode != 0 else x.new_empty(0, dtype=torch.float8_e4m3fn))
         return x_out, normed
 
+    @torch.library.register_fake("trtllm::dit_ada_modulate")
+    def _(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor,
+          rows_per_batch: int) -> torch.Tensor:
+        """Fake: bf16 output shaped like x."""
+        return torch.empty_like(x)
+
     @torch.library.register_fake("trtllm::fmha_dense_fp8")
     def _(
         q: torch.Tensor,
@@ -2332,8 +2338,26 @@ def _register_fake():
         scale_out: torch.Tensor,
         fp16_softmax: bool,
         out_dtype: torch.dtype,
+        skip_correction_threshold: float = 0.0,
     ):
         return q.new_empty(q.shape, dtype=out_dtype)
+
+    @torch.library.register_fake("trtllm::fmha_dense_fp8_with_stats")
+    def _(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_kv: torch.Tensor,
+        max_seqlen_kv: int,
+        scale_bmm1: Optional[torch.Tensor],
+        scale_out: torch.Tensor,
+        fp16_softmax: bool,
+        skip_correction_threshold: float = 0.0,
+    ):
+        stats = q.new_empty((q.shape[0], q.shape[1], 2), dtype=torch.float32)
+        return q.new_empty(q.shape, dtype=torch.bfloat16), stats
 
     @torch.library.register_fake("trtllm::fmha_paged_context_fp8")
     def _(

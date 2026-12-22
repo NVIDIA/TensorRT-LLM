@@ -16,7 +16,9 @@
  */
 
 // Dense (no mask, no paging) FP8 context attention through the trtllm-gen FMHA runner, for
-// diffusion-transformer self-attention: packed tokens [T, H, D], equal Q and KV lengths, MHA.
+// diffusion-transformer self-attention: packed tokens [T, H, D], MHA. fmha_dense_fp8 attends over the Q
+// sequences; fmha_dense_fp8_with_stats takes K/V sequences of their own and also returns the per-row
+// softmax statistics, for context-parallel callers that merge partial outputs.
 
 #include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/fmha/fmhaRunner.h"
@@ -72,8 +74,9 @@ tk::TllmGenFmhaRunner& runnerFor(tk::Data_type dtypeOut, int device)
 }
 
 // Shape-only parameters; callers fill the pointers and the stream before running.
-tk::TllmGenFmhaRunnerParams makeParams(int64_t batch, int64_t maxSeqLen, int64_t numTokens, int64_t numHeads,
-    int64_t headDim, bool fp16Softmax, int device)
+tk::TllmGenFmhaRunnerParams makeParams(int64_t batch, int64_t maxSeqLen, int64_t numTokens, int64_t maxSeqLenKv,
+    int64_t numTokensKv, int64_t numHeads, int64_t headDim, bool fp16Softmax, double skipCorrectionThreshold,
+    int device)
 {
     tk::TllmGenFmhaRunnerParams p{};
     p.mQkvLayout = tk::QkvLayout::SeparateQkv;
@@ -88,9 +91,9 @@ tk::TllmGenFmhaRunnerParams makeParams(int64_t batch, int64_t maxSeqLen, int64_t
     p.mNumHeadsQPerKv = 1;
     p.mBatchSize = static_cast<int>(batch);
     p.mMaxSeqLenQ = static_cast<int>(maxSeqLen);
-    p.mMaxSeqLenKv = static_cast<int>(maxSeqLen);
+    p.mMaxSeqLenKv = static_cast<int>(maxSeqLenKv);
     p.mSumOfSeqLensQ = static_cast<int>(numTokens);
-    p.mSumOfSeqLensKv = static_cast<int>(numTokens);
+    p.mSumOfSeqLensKv = static_cast<int>(numTokensKv);
     p.mChunkedAttentionSize = INT_MAX;
     p.mLeftSlidingWindow = -1;
     p.mRightSlidingWindow = -1;
@@ -100,6 +103,8 @@ tk::TllmGenFmhaRunnerParams makeParams(int64_t batch, int64_t maxSeqLen, int64_t
     TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, device));
     p.mMultiProcessorCount = smCount;
     p.mFp16Softmax = fp16Softmax;
+    // log2 of the row-max growth the kernels absorb before rescaling the output accumulator.
+    p.mSkipCorrThreshold = static_cast<float>(skipCorrectionThreshold);
     return p;
 }
 
@@ -111,20 +116,51 @@ tk::TllmGenFmhaRunnerParams makeParams(int64_t batch, int64_t maxSeqLen, int64_t
 // scale_out: fp32 [1] on device, v_descale for BF16 output or v_descale / out_scale for FP8 output.
 // With fp16_softmax the softmax scale must be folded into the Q/K quantization scales; the op runs
 // the kernels with a unit scaleSoftmaxLog2 of its own.
-torch::Tensor fmha_dense_fp8(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const& v,
+// skip_correction_threshold: deferred output rescale; the kernels skip the accumulator correction
+// until the row max has grown by more than 2^threshold (0 rescales on every growth). A positive value
+// makes the kernels quantize P with a scale of 1.75 instead of 448, so it is lossy; the runner checks
+// the threshold's range for the selected kernel (see fmha_dense_fp8_is_supported).
+namespace
+{
+
+// Shared body of both ops. cu_seqlens_kv (with max_seqlen_kv) gives the K/V sequences when set; k and v
+// are then [T_kv, H, D]. softmax_stats, when set, receives fp32 [T, H, 2] per-row softmax {max, sum}.
+torch::Tensor runDenseFp8(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const& v,
     torch::Tensor const& cu_seqlens, int64_t max_seqlen, c10::optional<torch::Tensor> const& scale_bmm1,
-    torch::Tensor const& scale_out, bool fp16_softmax, c10::ScalarType out_dtype)
+    torch::Tensor const& scale_out, bool fp16_softmax, c10::ScalarType out_dtype, double skip_correction_threshold,
+    c10::optional<torch::Tensor> const& cu_seqlens_kv, int64_t max_seqlen_kv,
+    c10::optional<torch::Tensor> const& softmax_stats)
 {
     TORCH_CHECK(q.scalar_type() == c10::ScalarType::Float8_e4m3fn && k.scalar_type() == q.scalar_type()
             && v.scalar_type() == q.scalar_type(),
         "fmha_dense_fp8: q, k and v must be float8_e4m3fn");
-    TORCH_CHECK(q.dim() == 3 && k.sizes() == q.sizes() && v.sizes() == q.sizes(),
-        "fmha_dense_fp8: q, k and v must share one [T, H, D] shape");
+    bool const separateKv = cu_seqlens_kv.has_value();
+    TORCH_CHECK(q.dim() == 3 && v.sizes() == k.sizes() && k.dim() == 3 && k.size(1) == q.size(1)
+            && k.size(2) == q.size(2) && (separateKv || k.size(0) == q.size(0)),
+        "fmha_dense_fp8: q [T, H, D] and k, v [T_kv, H, D] must share H and D (T_kv == T without "
+        "cu_seqlens_kv)");
     TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && v.is_contiguous(), "fmha_dense_fp8: q, k, v not contiguous");
     TORCH_CHECK(cu_seqlens.scalar_type() == c10::ScalarType::Int && cu_seqlens.dim() == 1 && cu_seqlens.numel() >= 2,
         "fmha_dense_fp8: cu_seqlens must be int32 [B + 1]");
     TORCH_CHECK(max_seqlen > 0 && max_seqlen <= q.size(0),
         "fmha_dense_fp8: max_seqlen must be in [1, num_tokens]; got ", max_seqlen);
+    if (separateKv)
+    {
+        TORCH_CHECK(cu_seqlens_kv->scalar_type() == c10::ScalarType::Int && cu_seqlens_kv->dim() == 1
+                && cu_seqlens_kv->numel() == cu_seqlens.numel(),
+            "fmha_dense_fp8: cu_seqlens_kv must be int32 [B + 1]");
+        TORCH_CHECK(max_seqlen_kv > 0 && max_seqlen_kv <= k.size(0),
+            "fmha_dense_fp8: max_seqlen_kv must be in [1, num_kv_tokens]; got ", max_seqlen_kv);
+        TORCH_CHECK(cu_seqlens_kv->device() == q.device(), "fmha_dense_fp8: all tensors must be on the device of q");
+    }
+    if (softmax_stats.has_value())
+    {
+        TORCH_CHECK(softmax_stats->scalar_type() == c10::ScalarType::Float && softmax_stats->is_contiguous()
+                && softmax_stats->dim() == 3 && softmax_stats->size(0) == q.size(0)
+                && softmax_stats->size(1) == q.size(1) && softmax_stats->size(2) == 2,
+            "fmha_dense_fp8: softmax_stats must be contiguous float32 [T, H, 2]");
+        TORCH_CHECK(softmax_stats->device() == q.device(), "fmha_dense_fp8: all tensors must be on the device of q");
+    }
     // The FP16-softmax kernels take the softmax scale folded into Q/K, so they always run with 1.0.
     auto const softmaxScale = fp16_softmax ? torch::ones({1}, q.options().dtype(torch::kFloat32)) : torch::Tensor();
     if (!fp16_softmax)
@@ -144,18 +180,21 @@ torch::Tensor fmha_dense_fp8(torch::Tensor const& q, torch::Tensor const& k, tor
     c10::cuda::CUDAGuard const deviceGuard(q.device());
     int const device = q.get_device();
     int64_t const batch = cu_seqlens.numel() - 1;
-    auto const seqLens = (cu_seqlens.slice(0, 1) - cu_seqlens.slice(0, 0, batch)).contiguous();
+    auto const& cuSeqLensKv = separateKv ? *cu_seqlens_kv : cu_seqlens;
+    auto const seqLensKv = (cuSeqLensKv.slice(0, 1) - cuSeqLensKv.slice(0, 0, batch)).contiguous();
     auto out = torch::empty(q.sizes(), q.options().dtype(out_dtype));
 
     auto& runner = runnerFor(toFmhaOutType(out_dtype), device);
-    auto p = makeParams(batch, max_seqlen, q.size(0), q.size(1), q.size(2), fp16_softmax, device);
+    auto p = makeParams(batch, max_seqlen, q.size(0), separateKv ? max_seqlen_kv : max_seqlen, k.size(0), q.size(1),
+        q.size(2), fp16_softmax, skip_correction_threshold, device);
     p.qPtr = q.data_ptr();
     p.kPtr = k.data_ptr();
     p.vPtr = v.data_ptr();
     p.oPtr = out.data_ptr();
     p.cumSeqLensQPtr = cu_seqlens.data_ptr<int>();
-    p.cumSeqLensKvPtr = cu_seqlens.data_ptr<int>();
-    p.seqLensKvPtr = seqLens.data_ptr<int>();
+    p.cumSeqLensKvPtr = cuSeqLensKv.data_ptr<int>();
+    p.seqLensKvPtr = seqLensKv.data_ptr<int>();
+    p.softmaxStatsPtr = softmax_stats.has_value() ? static_cast<float2*>(softmax_stats->data_ptr()) : nullptr;
     // The kernels read both scales from device memory, so the op stays valid under graph replay.
     p.scaleSoftmaxLog2Ptr
         = fp16_softmax ? softmaxScale.data_ptr<float>() : scale_bmm1->data_ptr<float>() + tk::kIdxScaleSoftmaxLog2Ptr;
@@ -168,8 +207,33 @@ torch::Tensor fmha_dense_fp8(torch::Tensor const& q, torch::Tensor const& k, tor
     return out;
 }
 
+} // namespace
+
+torch::Tensor fmha_dense_fp8(torch::Tensor const& q, torch::Tensor const& k, torch::Tensor const& v,
+    torch::Tensor const& cu_seqlens, int64_t max_seqlen, c10::optional<torch::Tensor> const& scale_bmm1,
+    torch::Tensor const& scale_out, bool fp16_softmax, c10::ScalarType out_dtype, double skip_correction_threshold)
+{
+    return runDenseFp8(q, k, v, cu_seqlens, max_seqlen, scale_bmm1, scale_out, fp16_softmax, out_dtype,
+        skip_correction_threshold, c10::nullopt, 0, c10::nullopt);
+}
+
+// fmha_dense_fp8 over K/V sequences of their own (cu_seqlens_kv int32 [B + 1], k and v [T_kv, H, D]) with a
+// BF16 output, also returning fp32 [T, H, 2] per-row softmax {max, sum}. The FP16-softmax kernels keep the
+// max in natural-log units, so the log-sum-exp of a row is max + ln(sum).
+std::tuple<torch::Tensor, torch::Tensor> fmha_dense_fp8_with_stats(torch::Tensor const& q, torch::Tensor const& k,
+    torch::Tensor const& v, torch::Tensor const& cu_seqlens, int64_t max_seqlen, torch::Tensor const& cu_seqlens_kv,
+    int64_t max_seqlen_kv, c10::optional<torch::Tensor> const& scale_bmm1, torch::Tensor const& scale_out,
+    bool fp16_softmax, double skip_correction_threshold)
+{
+    auto stats = torch::empty({q.size(0), q.size(1), 2}, q.options().dtype(torch::kFloat32));
+    auto out = runDenseFp8(q, k, v, cu_seqlens, max_seqlen, scale_bmm1, scale_out, fp16_softmax,
+        c10::ScalarType::BFloat16, skip_correction_threshold, cu_seqlens_kv, max_seqlen_kv, stats);
+    return {out, stats};
+}
+
 // Whether a kernel exists for this head layout on the current device; never throws.
-bool fmha_dense_fp8_is_supported(int64_t head_dim, int64_t num_heads, c10::ScalarType out_dtype, bool fp16_softmax)
+bool fmha_dense_fp8_is_supported(
+    int64_t head_dim, int64_t num_heads, c10::ScalarType out_dtype, bool fp16_softmax, double skip_correction_threshold)
 {
     if (out_dtype != c10::ScalarType::BFloat16 && out_dtype != c10::ScalarType::Float8_e4m3fn)
     {
@@ -179,9 +243,17 @@ bool fmha_dense_fp8_is_supported(int64_t head_dim, int64_t num_heads, c10::Scala
     {
         int const device = c10::cuda::current_device();
         auto& runner = runnerFor(toFmhaOutType(out_dtype), device);
-        constexpr int64_t kProbeSeqLen = 128;
-        auto const p = makeParams(1, kProbeSeqLen, kProbeSeqLen, num_heads, head_dim, fp16_softmax, device);
-        return runner.isSupported(p);
+        // The context kernel variant follows the CTA count, so probe a per-rank shard and a full video.
+        for (int64_t const seqLen : {int64_t{4096}, int64_t{65536}})
+        {
+            auto const p = makeParams(1, seqLen, seqLen, seqLen, seqLen, num_heads, head_dim, fp16_softmax,
+                skip_correction_threshold, device);
+            if (!runner.isSupported(p))
+            {
+                return false;
+            }
+        }
+        return true;
     }
     catch (std::exception const&)
     {
@@ -198,13 +270,20 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def(
         "fmha_dense_fp8(Tensor q, Tensor k, Tensor v, Tensor cu_seqlens, int max_seqlen, Tensor? scale_bmm1, "
-        "Tensor scale_out, bool fp16_softmax, ScalarType out_dtype) -> Tensor");
-    m.def("fmha_dense_fp8_is_supported(int head_dim, int num_heads, ScalarType out_dtype, bool fp16_softmax) -> bool");
+        "Tensor scale_out, bool fp16_softmax, ScalarType out_dtype, float skip_correction_threshold=0.) -> Tensor");
+    m.def(
+        "fmha_dense_fp8_with_stats(Tensor q, Tensor k, Tensor v, Tensor cu_seqlens, int max_seqlen, "
+        "Tensor cu_seqlens_kv, int max_seqlen_kv, Tensor? scale_bmm1, Tensor scale_out, bool fp16_softmax, "
+        "float skip_correction_threshold=0.) -> (Tensor, Tensor)");
+    m.def(
+        "fmha_dense_fp8_is_supported(int head_dim, int num_heads, ScalarType out_dtype, bool fp16_softmax, "
+        "float skip_correction_threshold=0.) -> bool");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
 {
     m.impl("fmha_dense_fp8", &tensorrt_llm::torch_ext::fmha_dense_fp8);
+    m.impl("fmha_dense_fp8_with_stats", &tensorrt_llm::torch_ext::fmha_dense_fp8_with_stats);
 }
 
 // No tensor arguments, so dispatch cannot pick a backend from the inputs.

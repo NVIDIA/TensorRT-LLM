@@ -910,3 +910,72 @@ def test_chunked_pipe_stages_on_the_host_when_the_default_device_is_cuda(
     with torch.device("cuda"):
         process = _FakeFfmpeg().encode(video, tmp_path / "out.mp4")
     assert process.received == video.contiguous().cpu().numpy().tobytes()
+
+
+# ---------------------------------------------------------------------------
+# Serial path: raw frame handoff to ffmpeg and host staging
+# ---------------------------------------------------------------------------
+
+
+def _patterned_video(num_frames: int = 8, height: int = 32, width: int = 48) -> torch.Tensor:
+    g = torch.Generator().manual_seed(0)
+    return torch.randint(0, 256, (num_frames, height, width, 3), dtype=torch.uint8, generator=g)
+
+
+def _encode_serial_with_mock_ffmpeg(monkeypatch, tmp_path, raw_dir):
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
+    monkeypatch.setattr(encoding, "_RAW_FRAMES_DIR", str(raw_dir))
+    process = mock.Mock(returncode=0)
+    process.communicate.return_value = (b"", b"")
+    with (
+        mock.patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"),
+        mock.patch.object(encoding.subprocess, "Popen", return_value=process) as popen,
+    ):
+        encoding._FfmpegCliEncoder().encode_video(
+            _dummy_video(), str(tmp_path / "out.mp4"), frame_rate=16.0
+        )
+    return popen, process
+
+
+def test_serial_encoder_reads_raw_frames_from_tmpfs_when_it_has_room(monkeypatch, tmp_path):
+    popen, process = _encode_serial_with_mock_ffmpeg(monkeypatch, tmp_path, tmp_path)
+    cmd = popen.call_args.args[0]
+    assert cmd[cmd.index("-i") + 1].startswith(str(tmp_path))
+    assert popen.call_args.kwargs["stdin"] is None
+    assert process.communicate.call_args.kwargs["input"] is None
+
+
+def test_serial_encoder_pipes_raw_frames_without_tmpfs(monkeypatch, tmp_path):
+    popen, process = _encode_serial_with_mock_ffmpeg(monkeypatch, tmp_path, tmp_path / "missing")
+    cmd = popen.call_args.args[0]
+    assert cmd[cmd.index("-i") + 1] == "-"
+    assert len(process.communicate.call_args.kwargs["input"]) == _dummy_video().numel()
+
+
+@pytest.mark.skipif(not encoding._check_ffmpeg_available(), reason="ffmpeg is not installed")
+def test_serial_tmpfs_and_pipe_write_the_same_mp4(monkeypatch, tmp_path):
+    video = _patterned_video()
+    monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
+    monkeypatch.setattr(encoding, "_RAW_FRAMES_DIR", str(tmp_path))
+    encoding._FfmpegCliEncoder().encode_video(video, str(tmp_path / "file.mp4"), frame_rate=16.0)
+    monkeypatch.setattr(encoding, "_RAW_FRAMES_DIR", str(tmp_path / "missing"))
+    encoding._FfmpegCliEncoder().encode_video(video, str(tmp_path / "pipe.mp4"), frame_rate=16.0)
+    assert (tmp_path / "file.mp4").read_bytes() == (tmp_path / "pipe.mp4").read_bytes()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_host_copy_reuses_a_pinned_buffer(monkeypatch):
+    monkeypatch.setattr(encoding, "_host_staging_buffers", [])
+    video = _patterned_video().cuda()
+    with encoding._host_copy(video) as first:
+        assert first.is_pinned() and not first.is_cuda
+        assert torch.equal(first, video.cpu())
+        first_ptr = first.data_ptr()
+    smaller = video[:4].contiguous()
+    with encoding._host_copy(smaller) as second:
+        assert second.data_ptr() == first_ptr
+        assert torch.equal(second, smaller.cpu())
+    assert len(encoding._host_staging_buffers) == 1
+    host = _patterned_video()
+    with encoding._host_copy(host) as same:
+        assert same is host

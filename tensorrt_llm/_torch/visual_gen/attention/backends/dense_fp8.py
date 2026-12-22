@@ -16,13 +16,14 @@
 
 The VisualGen TRTLLM backend runs the per-tensor FP8 recipe on Rubin (SM107) through this class:
 BF16 Q/K/V quantized per tensor, or Q/K/V an FP8 producer already quantized with the softmax
-scale folded into Q and K. Cache-free, unmasked, equal Q and KV lengths, MHA.
+scale folded into Q and K. Cache-free, unmasked, MHA, equal Q and KV lengths; the prequantized
+path also returns the softmax LSE, with K/V lengths of their own, for merging partial results.
 """
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
@@ -39,6 +40,14 @@ LOG2E = math.log2(math.e)
 # on the same SMs.
 SUPPORTED_SMS = frozenset({107})
 
+# Deferred output rescale of the prequantized (FP16-softmax) path: the kernels skip the output
+# accumulator correction until the row max has grown by more than 2^1. With any positive
+# threshold the kernels quantize P with a scale of 1.75 instead of 448 (P stays below
+# 1.75 * 2^1 < 448), so small probabilities lose precision: the deferral is lossy and only
+# runs where a caller opts in (``DenseFp8Attention.defer_rescale`` and the ``defer_rescale``
+# argument of ``run_prequantized``).
+PREQUANTIZED_SKIP_CORRECTION_LOG2 = 1.0
+
 
 def is_per_tensor_fp8(cfg: Optional["BaseQuantAttentionConfig"]) -> bool:
     """Whether a config is the per-tensor FP8 recipe (e4m3 Q/K/V, one scale each)."""
@@ -51,11 +60,17 @@ def is_per_tensor_fp8(cfg: Optional["BaseQuantAttentionConfig"]) -> bool:
 
 
 def dense_fp8_supported(
-    head_dim: int, num_heads: int, out_dtype: torch.dtype, fp16_softmax: bool
+    head_dim: int,
+    num_heads: int,
+    out_dtype: torch.dtype,
+    fp16_softmax: bool,
+    skip_correction_threshold: float = 0.0,
 ) -> bool:
     """Whether a trtllm-gen dense FP8 kernel serves this head layout on the current device."""
     return bool(
-        torch.ops.trtllm.fmha_dense_fp8_is_supported(head_dim, num_heads, out_dtype, fp16_softmax)
+        torch.ops.trtllm.fmha_dense_fp8_is_supported(
+            head_dim, num_heads, out_dtype, fp16_softmax, skip_correction_threshold
+        )
     )
 
 
@@ -69,6 +84,11 @@ def dense_fp8_serves(
         and not has_sparse_attention
         and get_sm_version() in SUPPORTED_SMS
     )
+
+
+def softmax_stats_to_lse(stats: torch.Tensor) -> torch.Tensor:
+    """Natural-log LSE [T, H] from the kernels' per-row softmax statistics [T, H, 2] {max, sum}."""
+    return stats[..., 0] + torch.log(stats[..., 1])
 
 
 def _cu_seqlens(batch_size: int, seq_len: int, device: torch.device) -> torch.Tensor:
@@ -89,6 +109,10 @@ class DenseFp8Attention:
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.q_scaling = q_scaling
+        # Whether ``run_prequantized`` calls with ``defer_rescale`` defer their output rescale
+        # (lossy, see PREQUANTIZED_SKIP_CORRECTION_LOG2); a caller sets it after checking
+        # ``supports_prequantized(defer_rescale=True)``.
+        self.defer_rescale = False
 
     @classmethod
     def create(
@@ -142,11 +166,13 @@ class DenseFp8Attention:
             torch.bfloat16,
         )
 
-    def supports_prequantized(self, fp8_output: bool = False) -> bool:
-        """Whether a kernel takes e4m3 Q/K/V with the softmax scale folded into Q and K, and
-        with ``fp8_output`` writes an e4m3 output."""
+    def supports_prequantized(self, fp8_output: bool = False, defer_rescale: bool = False) -> bool:
+        """Whether a kernel takes e4m3 Q/K/V with the softmax scale folded into Q and K, with
+        ``fp8_output`` writes an e4m3 output, and with ``defer_rescale`` defers its output
+        rescale."""
         out_dtype = torch.float8_e4m3fn if fp8_output else torch.bfloat16
-        return dense_fp8_supported(self.head_dim, self.num_heads, out_dtype, True)
+        threshold = PREQUANTIZED_SKIP_CORRECTION_LOG2 if defer_rescale else 0.0
+        return dense_fp8_supported(self.head_dim, self.num_heads, out_dtype, True, threshold)
 
     def run_prequantized(
         self,
@@ -157,10 +183,39 @@ class DenseFp8Attention:
         batch_size: int,
         seq_len: int,
         out_scale: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        defer_rescale: bool = False,
+        return_lse: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Attention on e4m3 [T, H, D] Q/K/V whose Q and K carry ``x * sqrt(softmax_scale *
         log2(e))``, so the FP16-softmax kernels run with a unit softmax scale. BF16 output, or
-        e4m3 quantized with ``out_scale`` (the dequant scale of the consumer's input) when given."""
+        e4m3 quantized with ``out_scale`` (the dequant scale of the consumer's input) when given.
+        ``defer_rescale`` defers the output rescale when ``self.defer_rescale`` allows it.
+
+        With ``return_lse``, K/V [B*S_kv, H, D] may have a length of their own, the output is
+        BF16, and the float32 LSE [B, H, S] in natural log is returned with it.
+        """
+        skip_correction_threshold = (
+            PREQUANTIZED_SKIP_CORRECTION_LOG2 if defer_rescale and self.defer_rescale else 0.0
+        )
+        if return_lse:
+            if out_scale is not None:
+                raise ValueError("The LSE comes with a BF16 output only.")
+            seq_len_kv = k8.shape[0] // batch_size
+            out, stats = torch.ops.trtllm.fmha_dense_fp8_with_stats(
+                q8,
+                k8,
+                v8,
+                _cu_seqlens(batch_size, seq_len, q8.device),
+                seq_len,
+                _cu_seqlens(batch_size, seq_len_kv, q8.device),
+                seq_len_kv,
+                None,
+                v_descale.float().reshape(1),
+                True,
+                skip_correction_threshold,
+            )
+            lse = softmax_stats_to_lse(stats).view(batch_size, seq_len, q8.shape[1])
+            return out, lse.transpose(1, 2).contiguous()
         out_dtype = torch.bfloat16 if out_scale is None else torch.float8_e4m3fn
         scale_out = v_descale.float().reshape(1)
         if out_scale is not None:
@@ -175,4 +230,5 @@ class DenseFp8Attention:
             scale_out,
             True,
             out_dtype,
+            skip_correction_threshold,
         )
