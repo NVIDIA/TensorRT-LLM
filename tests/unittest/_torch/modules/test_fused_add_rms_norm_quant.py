@@ -168,6 +168,67 @@ def test_fused_add_rms_norm_quant_zero_block(dtype):
 
 
 @skip_unsupported
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_add_rms_norm_quant_mixed_zero_and_nonzero_blocks(dtype):
+    """Zero 16-element blocks adjacent to nonzero blocks in the same row must stay zero without disturbing neighbors."""
+    device = torch.device("cuda")
+    m, n = 128, 2048
+    eps = 1e-6
+
+    # Even 16-element blocks (including columns 0:16) are all zero; odd 16-element blocks
+    # (including columns 16:32) sum to alternating +1.0 / -1.0 after residual addition.
+    hidden_states = torch.zeros(m, n, dtype=dtype, device=device)
+    residual = torch.zeros(m, n, dtype=dtype, device=device)
+    block_pattern = torch.tensor([0.5, -0.5] * 8, dtype=dtype, device=device)
+    hidden_states.view(m, n // 16, 16)[:, 1::2, :] = block_pattern
+    residual.view(m, n // 16, 16)[:, 1::2, :] = block_pattern
+    gamma = torch.ones(n, dtype=dtype, device=device)
+    sf_scale = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    normed_ref, residual_ref = rms_norm_ref(hidden_states, residual, gamma, eps)
+
+    normed_fp4, residual_out, sf_out, _ = torch.ops.trtllm.fused_add_rms_norm_quant(
+        hidden_states, residual, gamma, sf_scale, True, eps=eps
+    )
+
+    normed_fp4_bytes = normed_fp4.view(torch.uint8)
+    assert normed_fp4_bytes.shape == (m, n // 2)
+    normed_blocks = normed_fp4_bytes.view(m, n // 16, 8)
+
+    sf_unswizzled = sf_out.view(torch.uint8)[get_swizzled_sf_indices(m, n)].view(m, n // 16)
+
+    # Zero blocks (block 0 at columns 0:16 and all even blocks): exact 0x00 payloads and 0x00 swizzled scales.
+    assert torch.equal(
+        normed_fp4_bytes[:, 0:8], torch.zeros((m, 8), dtype=torch.uint8, device=device)
+    )
+    assert torch.equal(normed_blocks[:, 0::2, :], torch.zeros_like(normed_blocks[:, 0::2, :]))
+    assert torch.equal(sf_unswizzled[:, 0], torch.zeros(m, dtype=torch.uint8, device=device))
+    assert torch.equal(sf_unswizzled[:, 0::2], torch.zeros_like(sf_unswizzled[:, 0::2]))
+
+    # Nonzero blocks (block 1 at columns 16:32 and all odd blocks):
+    # alternating +6.0 (0x7 low nibble) and -6.0 (0xf high nibble) -> 0xf7 per byte.
+    expected_nonzero_bytes = torch.full((m, 8), 0xF7, dtype=torch.uint8, device=device)
+    assert torch.equal(normed_fp4_bytes[:, 8:16], expected_nonzero_bytes)
+    assert torch.equal(
+        normed_blocks[:, 1::2, :],
+        torch.full_like(normed_blocks[:, 1::2, :], 0xF7),
+    )
+
+    # Nonzero block swizzled FP8 E4M3 scales must be finite, nonzero, non-NaN, and match expected E4M3 value.
+    expected_sf = (
+        (normed_ref[0, 16:32].abs().max().float() / 6.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    )
+    nonzero_sf = sf_unswizzled[:, 1::2]
+    assert torch.all(nonzero_sf != 0x00)
+    assert torch.all(nonzero_sf != 0x7F)
+    assert torch.all(nonzero_sf != 0xFF)
+    assert torch.equal(sf_unswizzled[:, 1], expected_sf.expand(m))
+    assert torch.equal(nonzero_sf, expected_sf.expand_as(nonzero_sf))
+
+    assert torch.equal(residual_out, residual_ref)
+
+
+@skip_unsupported
 @pytest.mark.parametrize("m", [1, 16, 64, 128])
 @pytest.mark.parametrize("n", [2048, 4096])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
