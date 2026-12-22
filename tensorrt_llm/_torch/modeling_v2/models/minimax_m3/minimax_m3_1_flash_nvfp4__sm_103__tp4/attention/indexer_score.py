@@ -1,20 +1,27 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): the MiniMax-M3.1 sm_103 DEP ModelCore's attention/indexer_score.py, except that the edited
-# sources are written through a per-process temporary file; a ModelCore cannot import a sibling, and moving the shared
-# file into the family changes that ModelCore too.
+# The MiniMax-M3.1 sm_103 DEP ModelCore's attention/indexer_score.py plus the lean prologue (`_LEAN_PROLOGUE_EDITS`),
+# built under a namespace of its own, and with the edited sources written through a per-process temporary file; a
+# ModelCore cannot import a sibling, and the DEP ModelCore's kernel has no lean prologue.
 """The score kernel of this ModelCore's Q8KV4 decode indexer: the MSA v1 indexer source with edits.
 
-The edits (`_EDITS`, then `_TABLE_PREFETCH_EDITS`) are applied to a private copy of the indexer csrc
-(`indexer/decode/q8kv4/csrc` of MSA v1, `msa_v1_q8kv4`, fetched from MiniMax-AI/MSA), under a namespace of their own,
-and built as a separate extension per (architecture, index heads, MMA width):
+The edits (`_EDITS`, then `_TABLE_PREFETCH_EDITS`, then `_LEAN_PROLOGUE_EDITS`) are applied to a private copy of the
+indexer csrc (`indexer/decode/q8kv4/csrc` of MSA v1, `msa_v1_q8kv4`, fetched from MiniMax-AI/MSA), under a namespace
+of their own, and built as a separate extension per (architecture, index heads, MMA width):
 
 * a runtime `flags` argument: bit 0 issues the historical pages (written by earlier steps) before the
   grid-dependency wait, bit 1 releases the dependent launch once the CTA has issued its last page load;
 * the schedule is read before the dependency wait only with bit 0;
 * at a span boundary the transport warp issues the next span's first pages instead of waiting for the Q reload;
 * the steady-state transport loop takes each page's physical index from a page-table chunk its lanes read 32 pages
-  ahead (the same pages load into the same slots in the same order).
+  ahead (the same pages load into the same slots in the same order);
+* lean prologue: with bit 0, the transport warp's lanes read the share's bounds, its first request and that request's
+  first page in the share from the plan's per-worker fields (written next to the worker boundaries), then the
+  request's page-prefix bounds, its length and the span's first page-table entries: two rounds of reads, in flight
+  while the barriers are set up, where the scheduler walk makes five dependent ones before the first page load. Lane 0
+  stores the walk's state when the fields agree with the page prefix (or the share is empty), else runs the walk, and
+  the lanes use the length and table entries only when they agree; the transport warp also prefetches the two TMA
+  descriptors at entry. Every page still loads into the same slot in the same order.
 
 The scores are those of the unedited kernel. Every anchor must apply exactly once; a family source that moved
 fails the build instead of running the unedited kernel.
@@ -30,6 +37,8 @@ import tempfile
 from pathlib import Path
 
 import torch
+
+from tensorrt_llm.logger import logger
 
 _NAMESPACE_OLD = "minimax::msa_v1::indexer::decode::q8kv4"
 _NAMESPACE_NEW = "mv2_m31_tp4_indexer_score::q8kv4"
@@ -238,6 +247,107 @@ _TABLE_PREFETCH_EDITS = (
     ),
 )
 
+# The lean prologue (see the module docstring), applied after the table prefetch: on an early layer every lane of the
+# transport warp reads its share's bounds, its first request and that request's first page in the share (the plan's
+# per-worker fields), then the request's page-prefix bounds, its length and the page-table entry of the lane's page,
+# all issued before the barrier setup. The non-early layer keeps the walk after its grid-dependency wait.
+_LEAN_PROLOGUE_EDITS = (
+    (
+        "include/sm100/collective/sm100_indexer_gemm_umma.hpp",
+        "    int const lane_idx = thread_idx % 32;\n"
+        "    // Work metadata is independent of barrier setup and TMEM allocation.\n"
+        "    if (thread_idx == kTransportWarp * cutlass::NumThreadsPerWarp) {\n"
+        "      if (params.early) {\n"
+        "        Base::initialize_work(params, storage);\n"
+        "      }\n"
+        "      for (int slot = 0; slot < Traits::kMaxPagesPerCta; ++slot) {\n"
+        "        Base::init_barrier(storage.page_barriers + slot, 1);\n"
+        "      }\n"
+        "    }\n",
+        "    int const lane_idx = thread_idx % 32;\n"
+        "    // The page loads' TMA descriptors are fetched while the first span is set up (CUTLASS's\n"
+        "    // prefetch_tma_descriptor), so the first issue does not wait on them.\n"
+        "    if (thread_idx == kTransportWarp * cutlass::NumThreadsPerWarp) {\n"
+        '      asm volatile("prefetch.tensormap [%0];" ::"l"(reinterpret_cast<uint64_t>(&params.packed_k)) : "memory");\n'  # noqa: E501
+        '      asm volatile("prefetch.tensormap [%0];" ::"l"(reinterpret_cast<uint64_t>(&params.k_scale)) : "memory");\n'  # noqa: E501
+        "    }\n"
+        "    // Lean prologue: on an early layer the transport warp's first-span reads, two rounds before the barrier\n"
+        "    // setup (the plan's per-worker fields, then the request's prefix bounds, length and page-table entries).\n"  # noqa: E501
+        "    int lean_begin = 0;\n"
+        "    int lean_end = 0;\n"
+        "    int lean_batch = -1;\n"
+        "    int lean_page = -1;\n"
+        "    int lean_request_begin = 0;\n"
+        "    int lean_request_end = 0;\n"
+        "    int lean_kv = 0;\n"
+        "    int lean_physical = 0;\n"
+        "    if (params.early && warp_idx == kTransportWarp) {\n"
+        "      int const worker = int(blockIdx.x);\n"
+        "      int32_t const *boundaries = params.scheduler_workspace_ptr + params.batch + 1;\n"
+        "      int32_t const *first = params.scheduler_workspace_ptr + params.batch + params.sm_count + 2;\n"
+        "      lean_begin = boundaries[worker];\n"
+        "      lean_end = boundaries[worker + 1];\n"
+        "      lean_batch = first[worker];\n"
+        "      lean_page = first[params.sm_count + worker];\n"
+        "      if (lean_begin < lean_end && lean_batch >= 0 && lean_batch < params.batch) {\n"
+        "        lean_request_begin = params.scheduler_workspace_ptr[lean_batch];\n"
+        "        lean_request_end = params.scheduler_workspace_ptr[lean_batch + 1];\n"
+        "        lean_kv = __ldg(params.kv_lengths_ptr + lean_batch);\n"
+        "        int const logical = lean_page + lane_idx;\n"
+        "        if (lean_page >= 0 && logical < params.max_pages) {\n"
+        "          lean_physical =\n"
+        "              __ldg(params.page_table_ptr + size_t(lean_batch) * params.max_pages + logical);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    // The walk's state follows from these reads when the first request's prefix bounds hold the share's begin\n"  # noqa: E501
+        "    // and the first page is begin minus that request's prefix (Base::next_work then stops at once). Evaluated\n"  # noqa: E501
+        "    // where it is used, after the barrier setup, so the reads stay in flight meanwhile.\n"
+        "    auto lean_agrees = [&]() {\n"
+        "      return lean_begin < lean_end && lean_batch >= 0 && lean_batch < params.batch &&\n"
+        "             lean_request_begin <= lean_begin && lean_begin < lean_request_end &&\n"
+        "             lean_page == lean_begin - lean_request_begin;\n"
+        "    };\n"
+        "    // Work metadata is independent of barrier setup and TMEM allocation.\n"
+        "    if (thread_idx == kTransportWarp * cutlass::NumThreadsPerWarp) {\n"
+        "      for (int slot = 0; slot < Traits::kMaxPagesPerCta; ++slot) {\n"
+        "        Base::init_barrier(storage.page_barriers + slot, 1);\n"
+        "      }\n"
+        "      if (params.early) {\n"
+        "        if (lean_agrees()) {\n"
+        "          int const span_end = min(lean_end, lean_request_end);\n"
+        "          storage.worker_end = lean_end;\n"
+        "          storage.batch_idx = lean_batch;\n"
+        "          storage.page_begin = lean_page;\n"
+        "          storage.page_count = span_end - lean_begin;\n"
+        "          storage.next_page = span_end;\n"
+        "        } else if (lean_begin >= lean_end) {\n"
+        "          // An empty share: what Base::initialize_work stores (Base::next_work returns at once).\n"
+        "          storage.next_page = lean_begin;\n"
+        "          storage.worker_end = lean_end;\n"
+        "          storage.batch_idx = lean_batch;\n"
+        "          storage.page_count = 0;\n"
+        "        } else {\n"
+        "          Base::initialize_work(params, storage);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n",
+    ),
+    (
+        "include/sm100/collective/sm100_indexer_gemm_umma.hpp",
+        "          int const kv = __ldg(params.kv_lengths_ptr + storage.batch_idx);\n"
+        "          if (logical < (kv - params.query_length) / Traits::kPageTokens) {\n"
+        "            Base::issue_page_load(params, storage, lane_idx, __ldg(table + logical));\n"
+        "          } else {\n",
+        "          bool const lean_ok = lean_agrees();\n"
+        "          int const kv = lean_ok ? lean_kv : __ldg(params.kv_lengths_ptr + storage.batch_idx);\n"
+        "          if (logical < (kv - params.query_length) / Traits::kPageTokens) {\n"
+        "            Base::issue_page_load(params, storage, lane_idx,\n"
+        "                                  lean_ok ? lean_physical : __ldg(table + logical));\n"
+        "          } else {\n",
+    ),
+)
+
 
 def _jit():
     from msa_v1_q8kv4.indexer.decode.q8kv4 import jit
@@ -247,7 +357,7 @@ def _jit():
 
 def _edits_digest() -> str:
     digest = hashlib.sha256(_NAMESPACE_NEW.encode())
-    for path, old, new in _EDITS + _TABLE_PREFETCH_EDITS:
+    for path, old, new in _EDITS + _TABLE_PREFETCH_EDITS + _LEAN_PROLOGUE_EDITS:
         digest.update(path.encode() + b"\0" + old.encode() + b"\0" + new.encode() + b"\0")
     return digest.hexdigest()[:12]
 
@@ -282,7 +392,7 @@ def _sources() -> Path:
         for path in sorted(jit._CSRC.rglob("*"))
         if path.is_file()
     }
-    for rel, old, new in _EDITS + _TABLE_PREFETCH_EDITS:
+    for rel, old, new in _EDITS + _TABLE_PREFETCH_EDITS + _LEAN_PROLOGUE_EDITS:
         text = texts.get(rel)
         if text is None or text.count(old) != 1:
             raise RuntimeError(
@@ -331,7 +441,7 @@ def _extension(arch: str, num_index_heads: int, columns: int):
         f"-DMINIMAX_MSA_INDEX_HEADS={num_index_heads}",
         f"-DMINIMAX_MSA_QUERY_COLUMNS={columns}",
     ]
-    return cpp_extension.load(
+    module = cpp_extension.load(
         name=uri,
         sources=[
             str(csrc / "api" / "indexer_gemm_api.cpp"),
@@ -364,6 +474,11 @@ def _extension(arch: str, num_index_heads: int, columns: int):
         verbose=False,
         with_cuda=True,
     )
+    logger.info(
+        f"[M3.1 sm103 tp4] Q8KV4 indexer score kernel {uri}: lean prologue (early layers' first-span loads from the "
+        "plan's per-worker fields), page table read a chunk ahead, next span's first pages issued at a span's end"
+    )
+    return module
 
 
 def extension(device: torch.device, *, num_index_heads: int, query_length: int):
