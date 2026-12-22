@@ -22,7 +22,7 @@ import os
 import re
 from enum import IntFlag, auto
 from functools import cached_property
-from typing import (TYPE_CHECKING, Dict, Generator, Iterable, List, Optional,
+from typing import (TYPE_CHECKING, Dict, Generator, List, Optional, Sequence,
                     Union)
 
 from pydantic import Field, PrivateAttr
@@ -124,7 +124,7 @@ class SpeculativeDecodingMode(IntFlag):
             assert False, "Unknown speculative_decoding_mode " + args.speculative_decoding_mode
 
 
-def module_name_matches(name: str, patterns: Iterable[str]) -> bool:
+def module_name_matches(name: str, patterns: Sequence[str]) -> bool:
     """Check if a module name matches one of the patterns.
 
     A name matches if the name or any ancestor (split on ``.``) matches a
@@ -141,7 +141,7 @@ def module_name_matches(name: str, patterns: Iterable[str]) -> bool:
 
     Args:
         name (str): The name of the module.
-        patterns (Iterable[str]): The patterns to match against.
+        patterns (Sequence[str]): The patterns to match against.
 
     Returns:
         bool: True if the name matches a pattern, False otherwise.
