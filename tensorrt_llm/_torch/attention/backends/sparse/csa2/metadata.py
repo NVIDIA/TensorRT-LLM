@@ -875,6 +875,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             ratio = layout.compress_ratios[owner]
             max_positions = self.csa2_global_max_positions[owner]
             raw = []
+            split_threshold = self.indexer_q_split_threshold
             for request in range(requests):
                 begin, end = ranges[request]
                 is_prefill = request < contexts
@@ -884,6 +885,27 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
                 step = min(chunk_size, tile_rows(widest))
+                count = end - begin
+                if (
+                    not fixed
+                    and not decoded
+                    and ratio == 2
+                    and len(ranges) == 1
+                    and alignment <= step < count <= chunk_size
+                    and self.mapping is not None
+                    and self.mapping.cp_size == 1
+                ):
+                    # Apply the TP threshold to the request before tiling. The largest
+                    # shard determines how many local logits tiles are needed. Balance
+                    # the global groups so even the tail can use the same TP split.
+                    _, _, sizes = _split_prefill_queries(count, self.mapping, split_threshold)
+                    if sizes is not None:
+                        tiles = ceil_div(max(sizes), step)
+                        balanced = ceil_div(count, tiles)
+                        tail = count - (tiles - 1) * balanced
+                        if tail >= len(sizes):
+                            step = balanced
+                            split_threshold = min(split_threshold, tail)
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -908,7 +930,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     )
                     continue
                 local_start, local_end, sizes = _split_prefill_queries(
-                    last - first, self.mapping, self.indexer_q_split_threshold if is_prefill else -1
+                    last - first, self.mapping, split_threshold if is_prefill else -1
                 )
                 lo, hi = first + local_start, first + local_end
                 offset, keys, width = len(rows), 0, 0

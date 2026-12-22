@@ -1264,6 +1264,86 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     assert wide() == prefill * 9 // 8
 
 
+@pytest.fixture
+def compressed_prefill_metadata(monkeypatch):
+    monkeypatch.setattr(CSA2TrtllmMetadata, "indexer_sm", 100)
+    metadata = object.__new__(CSA2TrtllmMetadata)
+    metadata.is_cuda_graph = False
+    metadata.kv_cache_manager = SimpleNamespace(
+        layout=CSA2Layout((2,), (0,), (0,)), indexer_logits_budget=1 << 29
+    )
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_start_positions = [1_032_192]
+    metadata.csa2_global_max_positions = {0: 524_288}
+    return metadata
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "budget,count,groups",
+    [
+        (1 << 31, 16_304, 1),
+        (1 << 29, 16_303, 2),
+        (1 << 29, 8192, 1),
+        (1 << 28, 8192, 2),
+    ],
+)
+def test_compressed_prefill_tiles_fit_each_tp_rank(
+    compressed_prefill_metadata, budget, count, groups
+):
+    metadata = compressed_prefill_metadata
+    metadata.kv_cache_manager.indexer_logits_budget = budget
+    metadata.csa2_request_query_ranges = [(0, count)]
+    plans = []
+    for rank in range(8):
+        metadata.mapping = Mapping(world_size=8, tp_size=8, rank=rank)
+        metadata._prepare_indexer_plans(lambda _, rows: rows)
+        plans.append(metadata.csa2_indexer_groups[0])
+        assert len(plans[-1]) == groups
+
+    cursor = 0
+    for shards in zip(*plans):
+        first, last = shards[0].first, shards[0].last
+        assert first == cursor
+        sizes = [group.hi - group.lo for group in shards]
+        for group in shards:
+            assert (group.first, group.last, group.sizes) == (first, last, sizes)
+            assert group.lo == cursor < group.hi
+            cursor = group.hi
+            width = (metadata.csa2_request_start_positions[0] + last) // 2
+            assert group.width == group.keys == width
+            assert group.descriptors.tolist() == [[0, width, 0, group.lo, 0]]
+            padded_rows = (group.hi - group.lo + 3) // 4 * 4
+            assert padded_rows * ((width + 255) // 256 * 256) <= budget
+        assert cursor == last
+    assert cursor == count
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "count,threshold,attention_dp,graph",
+    [
+        (8191, 8192, False, False),
+        (8192, -1, False, False),
+        (8192, 8192, True, False),
+        (8192, 8192, False, True),
+    ],
+)
+def test_compressed_prefill_keeps_local_tiles(
+    compressed_prefill_metadata, count, threshold, attention_dp, graph
+):
+    metadata = compressed_prefill_metadata
+    metadata.mapping = Mapping(world_size=8, tp_size=8, rank=3, enable_attention_dp=attention_dp)
+    metadata.is_cuda_graph = graph
+    metadata.indexer_q_split_threshold = threshold
+    metadata.csa2_request_query_ranges = [(0, count)]
+    metadata._prepare_indexer_plans(lambda _, rows: rows)
+    groups = metadata.csa2_indexer_groups[0]
+    assert len(groups) == 8
+    assert all(group.sizes is None for group in groups)
+    assert sum(group.hi - group.lo for group in groups) == count
+
+
 @pytest.mark.cpu_only
 def test_selection_forward_key_names_one_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     """Native staging, its shared bank and PrimTS's MAIN compaction share a group's first-layer
