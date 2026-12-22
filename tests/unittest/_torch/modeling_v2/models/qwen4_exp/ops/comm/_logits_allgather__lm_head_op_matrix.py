@@ -32,37 +32,10 @@ def _shard(rows: int, seed: int, special: bool) -> torch.Tensor:
 
 
 def _nccl(shard: torch.Tensor) -> torch.Tensor:
-    """The stock result: NCCL's all-gather in rank order, concatenated along the vocab, widened."""
-    import torch.distributed as dist
+    """The stock result: MPI-backed NCCL all-gather in rank order, concatenated along vocab, widened."""
+    from tensorrt_llm._torch.distributed import allgather
 
-    parts = [torch.empty_like(shard) for _ in range(WORLD)]
-    dist.all_gather(parts, shard)
-    return torch.cat(parts, dim=-1).float()
-
-
-def _ensure_process_group() -> None:
-    """A process group for the NCCL reference, from the environment or a port rank 0 broadcasts."""
-    import torch.distributed as dist
-
-    if dist.is_initialized():
-        return
-    if not all(os.environ.get(k) for k in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE")):
-        addr = None
-        if RANK == 0:
-            import socket
-
-            with socket.socket() as sock:
-                sock.bind(("", 0))
-                addr = (socket.gethostbyname(socket.gethostname()), sock.getsockname()[1])
-        host, port = MPI_RANK.comm.bcast(addr, root=0)
-        os.environ["MASTER_ADDR"] = host
-        os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(
-        backend="nccl",
-        rank=RANK,
-        world_size=WORLD,
-        device_id=torch.device("cuda", torch.cuda.current_device()),
-    )
+    return allgather(shard, MPI_RANK.mapping, dim=-1).float()
 
 
 def _same(got: torch.Tensor, want: torch.Tensor, what: str) -> None:
@@ -167,18 +140,12 @@ def _run_one_rank() -> int:
     assert len({s["shard_cols"] for s in cells}) == 1, cells
     COLS = cells[0]["shard_cols"]
     ROWS = tuple(s["rows"] for s in cells)
-    # The buffers' handles travel over MPI (the engine's TP communicator); the NCCL reference
-    # needs a torch process group.
     lg = entry.build(MPI_RANK.mapping, COLS, max(16, max(ROWS)))
-    _ensure_process_group()
     code = _lockstep.run_checks(MPI_RANK, list(CHECKS))
     torch.cuda.synchronize()
     sys.stdout.flush()
     sys.stderr.flush()
-    import torch.distributed as dist
-
-    dist.barrier()
-    dist.destroy_process_group()
+    MPI_RANK.barrier()
     MPI_RANK.MPI.Finalize()
     os._exit(code)
 

@@ -307,7 +307,17 @@ def self_check(
         geometry = next(g for g in GEOMETRIES.values() if g.hidden == lam.hidden)
     dist = Distributed.get(mapping)
     dev = torch.device("cuda", torch.cuda.current_device())
-    blocks, sh_gu, sh_gl, sh_dn = check_lamport_blocks(geometry, lam.rank, seed, dev)
+    prep_err, blocks, sh_gu, sh_gl, sh_dn = None, None, None, None, None
+    try:
+        blocks, sh_gu, sh_gl, sh_dn = check_lamport_blocks(geometry, lam.rank, seed, dev)
+        torch.cuda.synchronize(dev)
+    except Exception as exc:  # noqa: BLE001 - coordinate allocation failure before collective launch
+        prep_err = f"{type(exc).__name__}: {exc}"
+    prep_errs = dist.tp_allgather(prep_err)
+    bad_prep = [(r, e) for r, e in enumerate(prep_errs) if e is not None]
+    if bad_prep:
+        del blocks, sh_gu, sh_gl, sh_dn
+        raise RuntimeError(f"moe_tpb_decode lamport self-check prep failed: {bad_prep}")
     vs_stock, vs_reference, ref_points = [], [], []
     probe = {(False, 1), (False, 4), (False, MAX_ROWS), (True, 4), (True, MAX_ROWS)}
     for cycle in range(2):

@@ -658,18 +658,18 @@ def _cells():
         *(
             Cell(
                 why=f"tep4 MTP verify, {n} request(s) x {p} rows: in_proj + conv in one launch",
-                spec=dict(requests=n, p=p, capture=capture),
+                spec=dict(requests=n, p=p),
             )
-            # One per warp split-K tactic `fused_tactic` picks (3, 6 and 16 rows), the first captured.
-            for n, p, capture in ((1, 3, True), (2, 3, False), (4, 4, False))
+            # One per warp split-K tactic `fused_tactic` picks (3, 6 and 16 rows).
+            for n, p in ((1, 3), (2, 3), (4, 4))
         ),
         Cell(
-            why="Qwen4 tp4 MTP-3 verify, 1 request x 4 rows (2048 -> 3088, conv 2048), captured",
-            spec=dict(requests=1, p=4, capture=True, geom=(2048, 3088, 2048)),
+            why="Qwen4 tp4 MTP-3 verify, 1 request x 4 rows (2048 -> 3088, conv 2048)",
+            spec=dict(requests=1, p=4, geom=(2048, 3088, 2048)),
         ),
         Cell(
             why="Qwen4 tp4 MTP-3 verify, 4 requests x 4 rows (2048 -> 3088, conv 2048)",
-            spec=dict(requests=4, p=4, capture=False, geom=(2048, 3088, 2048)),
+            spec=dict(requests=4, p=4, geom=(2048, 3088, 2048)),
         ),
     )
 

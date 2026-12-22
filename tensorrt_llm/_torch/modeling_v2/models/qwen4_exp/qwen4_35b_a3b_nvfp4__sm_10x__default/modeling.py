@@ -80,8 +80,10 @@ request's `max_draft_len + 1` verify rows.
 * IndexShare (`index_share_for_mtp_iteration`): the draft-extend step captures each request's
   selection and the later draft steps rebuild theirs from it (`qsa_mtp_reuse_topk`).
 * Greedy draft passes of up to 8 rows run the exact fused bf16 head (`_MixedFusedDraftHead`).
-  At one rank, larger passes run an MXFP8 copy of `lm_head` with a fused argmax
-  (`_Mxfp8DraftHead`). The verify head is always the bf16 `lm_head`.
+  At one rank on SM 100 / SM 103, `draft_lm_head_dtype="mxfp8"` runs larger passes on an MXFP8
+  copy of `lm_head` with a fused argmax (`_Mxfp8DraftHead`), and `draft_moe_dtype="nvfp4"`
+  quantizes the MTP layer's routed experts to NVFP4 at load. The verify head is always the bf16
+  `lm_head`.
 
 **Images and video.** The shell runs the replicated bf16 vision tower (`vision.VisionTower`)
 over the step's media and `begin_step`'s splice break writes the rows over the token embedding;
@@ -101,7 +103,6 @@ from __future__ import annotations
 
 import contextlib
 import math
-import os
 import weakref
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
@@ -405,8 +406,6 @@ from . import weights as _weights
 _SPEC_FIELDS_AT_DEFAULT = (
     "use_relaxed_acceptance_for_thinking",
     "sa_config",
-    "draft_lm_head_dtype",
-    "draft_moe_dtype",
     "moe_backend",
 )
 
@@ -547,26 +546,12 @@ _MOE_MAX_ROWS_TP = 16384
 #: The expert id a padding row's slots are routed to: outside every rank's window, so the
 #: runner skips the slot (`_routed_experts`).
 _NO_EXPERT = -1
-#: Default 1 (on): at one rank (tp1) the MTP layer's routed experts are quantized at load to
-#: NVFP4 in the trunk's trtllm-gen layout (`_mtp_moe_nvfp4`), and the bf16 copy is freed; other
-#: layouts keep bf16. The switch exists because the draft's acceptance length can move: the
-#: draft only proposes tokens, so the target's outputs do not change. Set it to 0 to keep the
-#: experts in bf16 on `bf16_moe_runner`, for example to check whether a change in acceptance
-#: length comes from the NVFP4 draft experts.
-_MTP_MOE_NVFP4_ENV = "TRTLLM_MODELING_V2_MTP_MOE_NVFP4"
 #: The NVFP4 draft MoE's two activation global scales are static, `448 * 6 / A`, with `A` this
 #: factor times the largest calibrated amax of the trunk's routed experts (their `input_scale`s,
 #: FC1 input and FC2 input). A global scale only keeps the e4m3 block scales in range, so the
 #: margin costs nothing until a block's amax is about 1e-3 of `A`.
 _MTP_MOE_NVFP4_FC1_MARGIN = 8.0
 _MTP_MOE_NVFP4_FC2_MARGIN = 4.0
-#: Default 1 (on): at one rank on SM 100 / SM 103, greedy draft passes of more than the fused
-#: bf16 head's rows run on an MXFP8 copy of `lm_head`, with the argmax fused into the GEMM
-#: (`_Mxfp8DraftHead`; GB300, 248320 x 2048, 104 rows: 88 us against 215). The switch exists
-#: because the draft's acceptance length can move: the verify head stays bf16, so outputs do not
-#: change. Set it to 0 to keep the bf16 GEMM, the fp32 logits and the argmax, for example to
-#: check whether a change in acceptance length comes from the MXFP8 draft head.
-_MTP_HEAD_MXFP8_ENV = "TRTLLM_MODELING_V2_MTP_HEAD_MXFP8"
 #: Rows up to which `_mtp_front` runs its embedding branch on the side stream; from 16 rows the
 #: hidden branch's GEMM (4 streams a row) fills the GPU and the concurrent branch only slows it.
 _MTP_FRONT_FORK_MAX_ROWS = 8
@@ -964,24 +949,27 @@ class _Mxfp8DraftHead:
 
 
 def _draft_mxfp8_head(core, lm_head, worker, model_config):
-    """Build `_Mxfp8DraftHead` at one rank on SM 100 / SM 103 unless `_MTP_HEAD_MXFP8_ENV` is 0,
-    and compile its kernels; else None."""
+    """Build `_Mxfp8DraftHead` at one rank on SM 100 / SM 103 when
+    `spec_config.draft_lm_head_dtype == "mxfp8"`, and compile its kernels; else None."""
     from tensorrt_llm._torch.modules import mxfp8_draft_head
 
     if (
         core.mapping.tp_size != 1
-        or os.environ.get(_MTP_HEAD_MXFP8_ENV, "1") == "0"
+        or getattr(core.spec_config, "draft_lm_head_dtype", "auto") != "mxfp8"
         or not mxfp8_draft_head.is_supported()
     ):
+        return None
+    fused = getattr(worker, "fused_draft_head", None)
+    min_rows = fused.max_rows if fused is not None else 0
+    max_rows = min(core.max_num_tokens, model_config.max_batch_size or core.max_num_tokens)
+    if max_rows <= min_rows:
         return None
     head = mxfp8_draft_head.build_mxfp8_draft_head(
         lm_head, core.mapping, getattr(worker, "key_exchange", None)
     )
     if head is None:
         return None
-    fused = getattr(worker, "fused_draft_head", None)
-    draft = _Mxfp8DraftHead(core, head, fused.max_rows if fused is not None else 0)
-    max_rows = min(core.max_num_tokens, model_config.max_batch_size or core.max_num_tokens)
+    draft = _Mxfp8DraftHead(core, head, min_rows)
     draft.prewarm(max_rows)
     return draft
 
@@ -1194,7 +1182,9 @@ class Qwen435bA3bNvfp4Core(DecoderModel):
         self.mtp_enabled = spec_config is not None
         self.max_num_tokens = model_config.max_num_tokens
         self.moe_max_rows = _moe_max_rows(
-            self.max_num_tokens, mapping.tp_size if mapping.enable_attention_dp else 1
+            self.max_num_tokens,
+            mapping.tp_size if mapping.enable_attention_dp else 1,
+            getattr(model_config, "moe_max_num_tokens", None),
         )
 
         self.num_layers = cfg.num_hidden_layers
@@ -1787,7 +1777,7 @@ class Qwen435bA3bNvfp4Core(DecoderModel):
             if (
                 device.type == "cuda"
                 and self.mapping.tp_size == 1
-                and os.environ.get(_MTP_MOE_NVFP4_ENV, "1") != "0"
+                and getattr(self.spec_config, "draft_moe_dtype", "auto") == "nvfp4"
             ):
                 self._mtp = self._mtp._replace(experts=_mtp_moe_nvfp4(self))
         if self.quant_mode in (QM_FP8_KV_CACHE, QM_NVFP4_KV_CACHE):
@@ -1862,6 +1852,7 @@ class Qwen435bA3bNvfp4Core(DecoderModel):
 
         lam = self.tp_sum_lamport = _tp_sum_lamport(self, stock_sum)
         if lam is None:
+            self.moe_finalize_lamport = None
             return stock_sum
         self.moe_finalize_lamport = _moe_finalize_lamport(self, lam)
 
@@ -2040,6 +2031,9 @@ class Qwen435bA3bNvfp4Core(DecoderModel):
                 )
         if nvfp4_table and req_buf is not None and pos_buf is not None:
             self._warm_nvfp4_context_gqa(kv0, bt, md.tokens_per_block, req_buf.dtype, pos_buf.dtype)
+        self._nvfp4_rowtile_max_scratch = _nvfp4_rowtile_scratch_cap(
+            kv0.k.device if kv0 is not None else None
+        )
         self._bound = bound
 
     def _bind_step_buffers(self, cm, g: _pool.PoolGeometry, pools: _pool.RankPools, md) -> dict:
@@ -2955,13 +2949,19 @@ def _mtp_index_branch(core, M: _MtpWeights, proj, index_scratch, draft: _DraftBo
     return _index_query(core, index_scratch)
 
 
-def _moe_max_rows(max_num_tokens: int, dp_size: int) -> int:
+def _moe_max_rows(max_num_tokens: int, dp_size: int, moe_max_num_tokens: int | None = None) -> int:
     """Return the rows per routed-experts call, never fewer than `_MOE_MAX_ROWS`.
 
-    Attention DP: `_MOE_MAX_ROWS`. Attention TP: the step's rows, capped at `_MOE_MAX_ROWS_TP`."""
+    Attention DP: `_MOE_MAX_ROWS`. Attention TP: the step's rows, capped at `_MOE_MAX_ROWS_TP`
+    and `moe_max_num_tokens` when set."""
     if dp_size > 1:
         return _MOE_MAX_ROWS
-    return min(max(max_num_tokens, _MOE_MAX_ROWS), _MOE_MAX_ROWS_TP)
+    cap = (
+        _MOE_MAX_ROWS_TP
+        if moe_max_num_tokens is None
+        else min(_MOE_MAX_ROWS_TP, moe_max_num_tokens)
+    )
+    return min(max(max_num_tokens, _MOE_MAX_ROWS), max(cap, _MOE_MAX_ROWS))
 
 
 def _runner_tune_rows(core) -> int:
@@ -4378,10 +4378,21 @@ def _rowtile_min_rows(kv, core=None, *, grouped: bool = False) -> int:
     return _ROWTILE_GROUP_MIN_ROWS if grouped else _ROWTILE_MIN_ROWS
 
 
+def _nvfp4_rowtile_scratch_cap(device: torch.device | None) -> int:
+    """Cap the NVFP4 widened-KV scratch at `_NVFP4_ROWTILE_MAX_SCRATCH`, bounded by half of free
+    CUDA memory (including free cached allocator blocks) after the KV pool is bound."""
+    if device is None or device.type != "cuda":
+        return _NVFP4_ROWTILE_MAX_SCRATCH
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    return min(_NVFP4_ROWTILE_MAX_SCRATCH, (free_bytes + cached_free) // 2)
+
+
 def _rowtile_max_scratch(kv, core=None) -> int:
     """Maximum widened bf16 scratch bytes (K and V) for one `_sparse_gqa_rowtile` launch."""
     if kv.k_scale is not None and kv.k.dtype == torch.uint8:
-        return _NVFP4_ROWTILE_MAX_SCRATCH
+        cap = getattr(core, "_nvfp4_rowtile_max_scratch", None)
+        return _NVFP4_ROWTILE_MAX_SCRATCH if cap is None else cap
     return _FP8_ROWTILE_MAX_SCRATCH
 
 
@@ -4605,14 +4616,22 @@ def _sparse_gqa(
                 output_gate,
                 max_rows=reach,
             )
-    gate2d = None if output_gate is None else torch.reshape(output_gate, [q.shape[0], -1])
-    if _nvfp4_verify_serves(kv, q, block_table, selected, request_indices, tpb, gate2d) and (
-        query_positions is None and rows_per_request > 1
+    if (
+        query_positions is None
+        and rows_per_request > 1
+        and kv.k_scale is not None
+        and kv.k.dtype == torch.uint8
     ):
+        gate2d = None if output_gate is None else torch.reshape(output_gate, [q.shape[0], -1])
+        allow_hashed = core.compress_ratio == 4
         # MTP verify rows over the NVFP4 pool, `rows_per_request` consecutive rows a request:
         # each selected K/V token is loaded and dequantized once for a request's rows (the union
         # of their selections), the output gate fused.
-        if _nvfp4_verify_takes_grouped(q, kv.k, block_table, selected, tpb, rows_per_request):
+        if _nvfp4_verify_serves(
+            kv, q, block_table, selected, request_indices, tpb, gate2d
+        ) and _nvfp4_verify_takes_grouped(
+            q, kv.k, block_table, selected, tpb, rows_per_request, allow_hashed=allow_hashed
+        ):
             return qsa_paged_sparse_gqa_nvfp4_verify(
                 q,
                 kv.k,
@@ -4627,6 +4646,7 @@ def _sparse_gqa(
                 core.softmax_scale,
                 rows_per_request,
                 output_gate=gate2d,
+                allow_hashed=allow_hashed,
             )
     out = _sparse_gqa_ungated(
         core,
@@ -5956,9 +5976,9 @@ class PrefillTarget:
         ):
             page_bytes = _widened_page_bytes(kv0)
             if page_bytes is not None:
-                rowtile_groups = _rowtile_scratch_groups(
-                    md, page_bytes, _rowtile_max_scratch(kv0, core)
-                )
+                max_scratch = _rowtile_max_scratch(kv0, core)
+                if fp8_pages * page_bytes > max_scratch:
+                    rowtile_groups = _rowtile_scratch_groups(md, page_bytes, max_scratch)
         qsa_rows = None
         if (
             sparse
@@ -7779,6 +7799,32 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
                     f"speculative_config sets {changed}; the ModelCore runs MTP with those at "
                     "their defaults"
                 )
+            draft_moe_dtype = getattr(spec, "draft_moe_dtype", "auto")
+            if draft_moe_dtype == "nvfp4" and model_config.mapping.tp_size != 1:
+                raise NoTarget(
+                    "speculative_config.draft_moe_dtype='nvfp4' requires tp_size=1 "
+                    f"(got tp_size={model_config.mapping.tp_size})"
+                )
+            if draft_moe_dtype not in ("auto", "nvfp4"):
+                raise NoTarget(
+                    f"speculative_config.draft_moe_dtype={draft_moe_dtype!r} is unsupported"
+                )
+            draft_lm_head_dtype = getattr(spec, "draft_lm_head_dtype", "auto")
+            if draft_lm_head_dtype == "mxfp8":
+                if model_config.mapping.tp_size != 1:
+                    raise NoTarget(
+                        "speculative_config.draft_lm_head_dtype='mxfp8' requires tp_size=1 "
+                        f"(got tp_size={model_config.mapping.tp_size})"
+                    )
+                if compute_capability not in ((10, 0), (10, 3)):
+                    raise NoTarget(
+                        "speculative_config.draft_lm_head_dtype='mxfp8' requires SM 100 / SM 103 "
+                        f"(got SM {compute_capability[0]}{compute_capability[1]})"
+                    )
+            elif draft_lm_head_dtype != "auto":
+                raise NoTarget(
+                    f"speculative_config.draft_lm_head_dtype={draft_lm_head_dtype!r} is unsupported"
+                )
 
     def __init__(self, model_config: ModelConfig):
         cfg = model_config.pretrained_config
@@ -7817,7 +7863,7 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
         self.spec_worker = None
         # Read by the engine (`model_engine._spec_decode_fast_paths`, `runtime_hooks_of`).
         self.spec_decode_fast_paths = False
-        self.runtime_hooks = None
+        self.runtime_hooks = RuntimeHooks(kv_fabric_write=True)
         if self.spec_config is not None:
             self.draft_model = DraftModel(self.model, self.lm_head, self.logits_processor)
             # Must match the resource manager, or the draft step gets no draft layer mapped.
@@ -7939,12 +7985,13 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
         if sharded_sample:
             logits = self.lm_head(rows, gather_output=False)
         elif self.spec_worker.key_exchange is not None:
-            # This rank's vocabulary shard for a greedy or temperature-only batch (the worker draws
-            # the target tokens by argmax or Gumbel-max in the key exchange), else gathered fp32.
-            # The worker's shard gate takes only a stock `LogitsProcessor`; the widening one only
-            # widens and gathers the full logits, so it is handed over for the gathered path alone.
+            # This rank's vocabulary shard for a greedy batch (the worker draws the target tokens
+            # by argmax in the key exchange); stochastic / temperature-only batches stay on
+            # gathered fp32 logits via `_WideningLogitsProcessor`. The worker's shard gate takes
+            # only a stock `LogitsProcessor`; the widening one only widens and gathers the full
+            # logits, so it is handed over for the gathered path alone.
             worker = self.spec_worker
-            shard = worker._selects_target_from_shard(
+            shard = spec_metadata.is_all_greedy_sample and worker._selects_target_from_shard(
                 rows.shape[0], self.lm_head, _STOCK_LOGITS_PROCESSOR, spec_metadata
             )
             logits = worker.target_logits(
@@ -8030,7 +8077,7 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
             self._load_eager_gemm_kernels()
             if self.logits_processor.vocab_gather is None:
                 self.logits_processor.vocab_gather = _logits_gather(self.model, self.lm_head)
-            if self.sharded_fast_sample is None:
+            if self.spec_worker is not None and self.sharded_fast_sample is None:
                 sfs = _sharded_fast_sample(self.model, self.lm_head)
                 self.sharded_fast_sample = sfs
                 if sfs is not None:

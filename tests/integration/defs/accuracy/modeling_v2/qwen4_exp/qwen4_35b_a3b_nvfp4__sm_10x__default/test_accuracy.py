@@ -9,7 +9,8 @@ load per deployment:
 - ``test_tp1_mtp3_gsm8k_mmmu_long_context`` (1 GPU): BF16 KV, MTP3 (BF16 draft experts), host-
   offloaded PLE, chunked prefill, block reuse, GSM8K + AL, MMMU (images), video, 3k-30k pass keys.
 - ``test_tp1_high_throughput_gsm8k`` (1 GPU): NVFP4 KV, per-conversation block reuse, breakable
-  prefill CUDA graph, QSA IndexShare over MTP3, 8 GiB host KV tier, GSM8K + AL, multi-turn reuse.
+  prefill CUDA graph, QSA IndexShare over MTP3 (NVFP4 draft MoE + MXFP8 draft head on sm_103),
+  8 GiB host KV tier, GSM8K + AL, multi-turn reuse.
 - ``test_tp4_low_latency_gsm8k_long_context`` (4 GPUs): TP4, FP8 KV, MTP3, chunked prefill, block
   reuse, GSM8K + AL, 3k-30k pass keys.
 - ``test_disaggregated_tp1`` (2 GPUs): 1P1D (TP1 chunked CTX + TP1 MTP3 GEN over Python NIXL).
@@ -84,8 +85,15 @@ class TestModelingV2Qwen435bA3bNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
 
     def test_tp1_high_throughput_gsm8k(self):
         """High-throughput TP1 engine: NVFP4 KV, IndexShare, breakable prefill graph, host KV tier."""
+        import torch
+
+        spec_overrides = {"draft_moe_dtype": "nvfp4"}
+        if torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
+            spec_overrides["draft_lm_head_dtype"] = "mxfp8"
         engine = curated_engine(
-            "qwen4-35b-a3b-fp8-high-throughput.yaml", kv_cache_config={"host_cache_size": 8 << 30}
+            "qwen4-35b-a3b-fp8-high-throughput.yaml",
+            kv_cache_config={"host_cache_size": 8 << 30},
+            speculative_config=spec_overrides,
         )
         with (
             deferred_checks("nvfp4 tp1 high throughput") as check,

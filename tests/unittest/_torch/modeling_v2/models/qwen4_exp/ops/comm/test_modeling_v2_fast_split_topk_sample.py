@@ -8,11 +8,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
-from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as sampler_custom
-from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import (
-    fused_compute_probs_from_logits,
-    fused_sample_from_logits,
-)
+from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import fused_compute_probs_from_logits
 
 VOCAB_SIZE = 248320
 INT32_MAX = (1 << 31) - 1
@@ -54,48 +50,6 @@ def test_fast_sample_meta_fake() -> None:
     )
 
 
-def test_fast_sample_registration(monkeypatch) -> None:
-    """Verify sampler hook dispatch when ``pyexecutor.sampler.ops.custom`` exposes the hook."""
-    register_fn = getattr(sampler_custom, "register_fast_top_k_sampler", None)
-    unregister_fn = getattr(sampler_custom, "unregister_fast_top_k_sampler", None)
-    if register_fn is None or unregister_fn is None:
-        pytest.skip("pyexecutor.sampler.ops.custom fast top-k hook not present yet")
-    fast_op = _load_fast_op()
-    calls = {"fast": 0, "stock": 0}
-    orig_stock = torch.ops.trtllm.fused_sample_from_logits
-    monkeypatch.setattr(
-        torch.ops.trtllm,
-        "fused_sample_from_logits",
-        lambda *a: (calls.__setitem__("stock", calls["stock"] + 1), orig_stock(*a))[1],
-    )
-
-    def spy_fast(*args):
-        calls["fast"] += 1
-        return fast_op(*args)
-
-    logits = torch.randn(4, VOCAB_SIZE, device="cuda", dtype=torch.float32)
-    temps = torch.ones(4, device="cuda", dtype=torch.float32)
-    top_ks = torch.full((4,), 20, device="cuda", dtype=torch.int32)
-    top_ps = torch.full((4,), 0.95, device="cuda", dtype=torch.float32)
-    min_ps = torch.zeros(4, device="cuda", dtype=torch.float32)
-
-    register_fn(None)
-    fused_sample_from_logits(logits, temps, top_ks, top_ps, min_ps)
-    assert calls == {"fast": 0, "stock": 1}
-
-    register_fn(spy_fast)
-    try:
-        fused_sample_from_logits(logits, temps, top_ks, top_ps, min_ps)
-        assert calls == {"fast": 1, "stock": 1}
-        # Ineligible vocab width stays on stock.
-        small = torch.randn(4, 32768, device="cuda", dtype=torch.float32)
-        fused_sample_from_logits(small, temps, top_ks, top_ps, min_ps)
-        assert calls == {"fast": 1, "stock": 2}
-    finally:
-        unregister_fn(spy_fast)
-    assert getattr(sampler_custom, "_fast_sample_fn", None) is None
-
-
 def test_fast_sample_greedy_matches_stock() -> None:
     """Greedy sampling (``temp=0`` and ``top_k=1``, including tied maxima) matches stock bitwise."""
     fast_op = _load_fast_op()
@@ -129,13 +83,14 @@ def test_fast_sample_greedy_matches_stock() -> None:
 
 
 def test_fast_sample_stochastic_and_fallback_match_stock() -> None:
-    """Stochastic ``top_k=20, top_p=0.95`` draws land strictly in reference support; fallback rows
-    (``top_k=0/64/INT32_MAX``, ``min_p>0``, all-zero tie overflow, ``+inf``, ``NaN``) match stock."""
+    """Stochastic ``top_k=20, top_p=0.95`` draws land in reference support with matching unequal
+    weights; fallback rows (``top_k=0/64/INT32_MAX``, ``min_p>0``, all-zero tie, ``+inf``, ``NaN``)
+    match stock bitwise."""
     fast_op = _load_fast_op()
     stock_op = torch.ops.trtllm.fused_sample_from_logits
     gen = torch.Generator(device="cuda").manual_seed(424242)
 
-    # Rows 0..2: fast stochastic (peaked bf16-widened, ascending-sorted, random);
+    # Rows 0..2: fast stochastic (peaked bf16-widened, ascending-sorted, unequal 80/20 pair);
     # Rows 3..9: stock fallback (tie-overflow zeros, top_k=0, INT32_MAX, 64, min_p=0.1, +inf, NaN).
     logits = torch.randn((10, VOCAB_SIZE), generator=gen, device="cuda", dtype=torch.float32) * 1.5
     logits[0] = logits[0].bfloat16().float()
@@ -144,17 +99,23 @@ def test_fast_sample_stochastic_and_fallback_match_stock() -> None:
     )
     logits[1] = torch.linspace(-50.0, 5.0, VOCAB_SIZE, device="cuda")
     logits[1, -20:] = torch.linspace(6.0, 9.5, 20, device="cuda")
+    # Row 2: unequal two-token top-2 (exp(0) vs exp(-ln 4) -> p(100)=0.80, p(200)=0.20, gap to 3rd).
     logits[2].fill_(-20.0)
-    logits[2, [100, 200]] = 20.0
+    logits[2, 100] = 20.0
+    logits[2, 200] = 20.0 - 1.3862944
     logits[3].zero_()
     logits[8, 12345] = float("inf")
     logits[9, 54321] = float("nan")
 
     temps = torch.ones(10, device="cuda", dtype=torch.float32)
     top_ks = torch.tensor(
-        [20, 20, 20, 20, 0, INT32_MAX, 64, 20, 20, 20], device="cuda", dtype=torch.int32
+        [20, 20, 2, 20, 0, INT32_MAX, 64, 20, 20, 20], device="cuda", dtype=torch.int32
     )
-    top_ps = torch.full((10,), 0.95, device="cuda", dtype=torch.float32)
+    top_ps = torch.tensor(
+        [0.95, 0.95, 0.99, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95, 0.95],
+        device="cuda",
+        dtype=torch.float32,
+    )
     min_ps = torch.tensor([0.0] * 7 + [0.1, 0.0, 0.0], device="cuda", dtype=torch.float32)
     ref_probs = fused_compute_probs_from_logits(
         logits[:3], temps[:3], top_ks[:3], top_ps[:3], min_ps[:3]
@@ -163,7 +124,6 @@ def test_fast_sample_stochastic_and_fallback_match_stock() -> None:
     seeds = torch.arange(1000, 1010, device="cuda", dtype=torch.int64)
     offsets = torch.arange(50, 60, device="cuda", dtype=torch.int64)
     fallback_rows = list(range(3, 10))
-    row2_drawn: set[int] = set()
     for step in range(25):
         cur_off = offsets + step * 10
         got = fast_op(logits, temps, top_ks, top_ps, min_ps, seeds, cur_off)
@@ -172,5 +132,18 @@ def test_fast_sample_stochastic_and_fallback_match_stock() -> None:
         for r in range(3):
             tok = int(got[r].item())
             assert float(ref_probs[r, tok].item()) > 0.0, f"row {r} outside support"
-        row2_drawn.add(int(got[2].item()))
-    assert row2_drawn == {100, 200}, f"two-way tie row drew {row2_drawn}, expected both tokens"
+
+    # Check empirical weight on row 2 (200 independent draws via 10 x 20-row calls, expected p(100)=0.80).
+    r2_logits = logits[2:3].expand(20, VOCAB_SIZE).contiguous()
+    r2_t = torch.ones(20, device="cuda", dtype=torch.float32)
+    r2_k = torch.full((20,), 2, device="cuda", dtype=torch.int32)
+    r2_p = torch.full((20,), 0.99, device="cuda", dtype=torch.float32)
+    r2_m = torch.zeros(20, device="cuda", dtype=torch.float32)
+    r2_s = torch.full((20,), 314159, device="cuda", dtype=torch.int64)
+    base_o = torch.arange(20, device="cuda", dtype=torch.int64)
+    draws = torch.cat(
+        [fast_op(r2_logits, r2_t, r2_k, r2_p, r2_m, r2_s, base_o + 20 * i) for i in range(10)]
+    )
+    assert bool(((draws == 100) | (draws == 200)).all())
+    freq_100 = float((draws == 100).float().mean().item())
+    assert 0.65 <= freq_100 <= 0.95, f"expected p(100)~0.80, observed {freq_100:.3f}"

@@ -234,15 +234,25 @@ def _hashed_layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, sp
     return _Layout(0, 0, ug_max, tmax, u_ug, 0, tab_words, True, u_q, HASH_SCAN_WORDS)
 
 
-def _layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: int):
+def _layout(
+    rpr: int,
+    group: int,
+    width: int,
+    bt_width: int,
+    tpb: int,
+    splits: int,
+    *,
+    allow_hashed: bool = False,
+):
     """The kernel's shared-memory plan for `rpr` rows a group over a `width`-column expanded
     selection and a `bt_width`-page block table, or None where it does not fit: the bitmap
-    union where its scratch fits raw slot 0, else the hashed union (any table width).
+    union where its scratch fits raw slot 0, else the hashed union when `allow_hashed` is True
+    (caller proves 4-token aligned quad expansion, e.g. `compress_ratio == 4`).
     """
     if tpb % 4 or tpb & (tpb - 1) or rpr < 1 or rpr * group > BM:
         return None
     lay = _bitmap_layout(rpr, group, width, bt_width, tpb, splits)
-    if lay is None:
+    if lay is None and allow_hashed:
         lay = _hashed_layout(rpr, group, width, bt_width, tpb, splits)
     return lay
 
@@ -297,8 +307,11 @@ class _VerifyKernel:
         req64,
         gated,
         pdl,
+        allow_hashed=False,
     ):
-        lay = _layout(rpr, group, width, bt_width, tpb, 1 if tail else splits)
+        lay = _layout(
+            rpr, group, width, bt_width, tpb, 1 if tail else splits, allow_hashed=allow_hashed
+        )
         assert lay is not None, "no shared-memory plan for this geometry (see `_layout`)"
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -1846,11 +1859,20 @@ def reachable_plans(max_groups: int, kv_heads: int, width: int, num_sms: int) ->
     return sorted(plans)
 
 
-def _plan(q, k_cache, block_table, selected_tokens, tokens_per_block, rows_per_request):
+def _plan(
+    q,
+    k_cache,
+    block_table,
+    selected_tokens,
+    tokens_per_block,
+    rows_per_request,
+    *,
+    allow_hashed: bool = False,
+):
     """(splits, layout) of the grouped kernel for this call, or None where the per-row kernel
     takes it: fewer than `MIN_GROUPS` groups, one row a request, not SM103/SM107, or no shared-memory
     plan (more than six rows a request, or a block table wider than the union scratch holds:
-    612 pages of 32 tokens at four rows a request).
+    612 pages of 32 tokens at four rows a request, unless `allow_hashed=True` for aligned 4-token quads).
     """
     rows, num_q_heads, head_dim = q.shape
     rpr = int(rows_per_request)
@@ -1862,16 +1884,39 @@ def _plan(q, k_cache, block_table, selected_tokens, tokens_per_block, rows_per_r
     width = selected_tokens.shape[1]
     splits = plan_splits(-(-rows // rpr), kv_heads, width, _num_sms(q.device.index or 0))
     layout = _layout(
-        rpr, num_q_heads // kv_heads, width, block_table.shape[1], tokens_per_block, splits
+        rpr,
+        num_q_heads // kv_heads,
+        width,
+        block_table.shape[1],
+        tokens_per_block,
+        splits,
+        allow_hashed=allow_hashed,
     )
     return None if layout is None else (splits, layout)
 
 
-def takes_grouped(q, k_cache, block_table, selected_tokens, tokens_per_block, rows_per_request):
+def takes_grouped(
+    q,
+    k_cache,
+    block_table,
+    selected_tokens,
+    tokens_per_block,
+    rows_per_request,
+    *,
+    allow_hashed: bool = False,
+):
     """Whether `nvfp4_sparse_gqa_verify` runs this call on the grouped kernel (else on the
     per-row kernel). A host-side decision on shapes only: a per-capture constant.
     """
-    plan = _plan(q, k_cache, block_table, selected_tokens, tokens_per_block, rows_per_request)
+    plan = _plan(
+        q,
+        k_cache,
+        block_table,
+        selected_tokens,
+        tokens_per_block,
+        rows_per_request,
+        allow_hashed=allow_hashed,
+    )
     return plan is not None
 
 
@@ -1916,6 +1961,8 @@ def nvfp4_sparse_gqa_verify_grouped(
     output_gate: Optional[torch.Tensor] = None,
     pdl: bool = True,
     splits: Optional[int] = None,
+    *,
+    allow_hashed: bool = False,
 ) -> torch.Tensor:
     """The grouped kernel (and the merge with more than one split), whatever the row count;
     `splits` overrides the plan. `nvfp4_sparse_gqa_verify` is the routed entry.
@@ -1948,7 +1995,16 @@ def nvfp4_sparse_gqa_verify_grouped(
     n_splits = max(1, min(MAX_SPLITS, int(splits)))
     tail = n_whole is not None
     assert (
-        _layout(rpr, group, width, block_table.shape[1], tpb, 1 if tail else n_splits) is not None
+        _layout(
+            rpr,
+            group,
+            width,
+            block_table.shape[1],
+            tpb,
+            1 if tail else n_splits,
+            allow_hashed=allow_hashed,
+        )
+        is not None
     ), "no shared-memory plan for this geometry: route through nvfp4_sparse_gqa_verify"
     use_pdl = bool(pdl and get_env_enable_pdl())
     gated = output_gate is not None
@@ -2039,6 +2095,7 @@ def nvfp4_sparse_gqa_verify_grouped(
         req64=req64,
         gated=gated,
         pdl=use_pdl,
+        allow_hashed=bool(allow_hashed),
     )
     # A launch plan depends on the call's row count: an eager step (a mixed step's
     # generation rows) meeting a new one would compile mid-serving, for seconds. The first
@@ -2052,7 +2109,13 @@ def nvfp4_sparse_gqa_verify_grouped(
         ):
             if (
                 _layout(
-                    rpr, group, width, block_table.shape[1], tpb, 1 if plan_tail else plan_splits_
+                    rpr,
+                    group,
+                    width,
+                    block_table.shape[1],
+                    tpb,
+                    1 if plan_tail else plan_splits_,
+                    allow_hashed=allow_hashed,
                 )
                 is None
             ):
@@ -2110,13 +2173,23 @@ def nvfp4_sparse_gqa_verify(
     rows_per_request: int,
     output_gate: Optional[torch.Tensor] = None,
     pdl: bool = True,
+    *,
+    allow_hashed: bool = False,
 ) -> torch.Tensor:
     """`nvfp4_sparse_gqa_decode` for rows that come `rows_per_request` consecutive rows a
     request: the grouped kernel where `takes_grouped`, the per-row kernel otherwise. Returns
     `[rows, Hq, D]` bf16 (contiguous); with `output_gate` (`[rows, Hq * D]` bf16, unit column
     stride) `bf16(attn) * sigmoid(gate)` rounded to bf16.
     """
-    plan = _plan(q, k_cache, block_table, selected_tokens, tokens_per_block, rows_per_request)
+    plan = _plan(
+        q,
+        k_cache,
+        block_table,
+        selected_tokens,
+        tokens_per_block,
+        rows_per_request,
+        allow_hashed=allow_hashed,
+    )
     if plan is None:
         return nvfp4_sparse_gqa_decode(
             q,
@@ -2149,6 +2222,7 @@ def nvfp4_sparse_gqa_verify(
         output_gate=output_gate,
         pdl=pdl,
         splits=None,
+        allow_hashed=allow_hashed,
     )
 
 
@@ -2369,6 +2443,8 @@ class QsaPagedSparseGqaNvfp4Verify(OpWrapper):
         softmax_scale: float,
         rows_per_request: int,
         output_gate=None,
+        *,
+        allow_hashed: bool = False,
     ) -> torch.Tensor:
         return nvfp4_sparse_gqa_verify(
             q,
@@ -2384,6 +2460,7 @@ class QsaPagedSparseGqaNvfp4Verify(OpWrapper):
             softmax_scale,
             rows_per_request,
             output_gate=output_gate,
+            allow_hashed=allow_hashed,
         )
 
     def reference(
@@ -2401,10 +2478,13 @@ class QsaPagedSparseGqaNvfp4Verify(OpWrapper):
         softmax_scale: float,
         rows_per_request: int,
         output_gate=None,
+        *,
+        allow_hashed: bool = False,
     ) -> torch.Tensor:
         """`qsa_paged_sparse_gqa_nvfp4_decode`'s reference (`rows_per_request` only groups the
         work, it does not change the result).
         """
+        del allow_hashed
         return qsa_paged_sparse_gqa_nvfp4_decode.reference(
             q,
             k_cache,
@@ -2435,7 +2515,10 @@ class QsaPagedSparseGqaNvfp4Verify(OpWrapper):
         softmax_scale: float,
         rows_per_request: int,
         output_gate=None,
+        *,
+        allow_hashed: bool = False,
     ) -> None:
+        del allow_hashed
         qsa_paged_sparse_gqa_nvfp4_decode.is_valid(
             q,
             k_cache,

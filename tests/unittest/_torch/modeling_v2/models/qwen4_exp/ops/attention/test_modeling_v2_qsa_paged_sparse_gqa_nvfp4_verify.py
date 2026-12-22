@@ -172,7 +172,7 @@ def _args(spec, seed):
     return args
 
 
-def _takes_grouped(args):
+def _takes_grouped(args, *, allow_hashed: bool = True):
     return _verify_module.takes_grouped(
         args["q"],
         args["k_cache"],
@@ -180,6 +180,7 @@ def _takes_grouped(args):
         args["selected_tokens"],
         args["tokens_per_block"],
         args["rows_per_request"],
+        allow_hashed=allow_hashed,
     )
 
 
@@ -215,9 +216,9 @@ def test_certified_cells(cell) -> None:
     args = _args(cell.spec, zlib.crc32(cell.why.encode()) % (2**31))
     if "offset_edges" in cell.spec:
         _assert_straddles(args, cell.spec["offset_edges"])
-    op.is_valid(**args)
-    assert _takes_grouped(args), "every cell runs on the grouped kernel"
-    out = op(**args)
+    op.is_valid(**args, allow_hashed=True)
+    assert _takes_grouped(args, allow_hashed=True), "every cell runs on the grouped kernel"
+    out = op(**args, allow_hashed=True)
     assert out.dtype == torch.bfloat16 and not out.isnan().any()
     el, rms, ok = within_ulp(out, op.reference(**args))
     assert ok, f"vs reference: {el:.2f} ulp element, {rms:.2f} ulp RMS"

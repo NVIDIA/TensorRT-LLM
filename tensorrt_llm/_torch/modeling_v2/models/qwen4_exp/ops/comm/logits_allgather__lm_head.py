@@ -81,6 +81,41 @@ def slot_and_tag(counter: int) -> tuple[int, int]:
     return counter % SLOTS, counter % TAG_PERIOD + 1
 
 
+_MAX_POLL_ITERS = 1 << 24
+
+
+@triton.jit
+def _st_release_sys_b64(ptr, val, mask):
+    """Predicated 64-bit system-scope release store over CUDA IPC peer memory."""
+    tl.inline_asm_elementwise(
+        asm=(
+            "{ .reg .pred p; setp.ne.s32 p, $3, 0; "
+            "@p st.release.sys.global.b64 [$1], $2; mov.u32 $0, 0; }"
+        ),
+        constraints="=r,l,l,r",
+        args=[ptr.to(tl.int64), val.to(tl.int64), mask.to(tl.int32)],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _ld_acquire_sys_b64(ptr, mask):
+    """Predicated 64-bit system-scope acquire load from the local receive slot."""
+    return tl.inline_asm_elementwise(
+        asm=(
+            "{ .reg .pred p; setp.ne.s32 p, $2, 0; mov.s64 $0, 0; "
+            "@p ld.acquire.sys.global.b64 $0, [$1]; }"
+        ),
+        constraints="=l,l,r",
+        args=[ptr.to(tl.int64), mask.to(tl.int32)],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+
+
 @triton.jit
 def _store_widened(dst, f, e, elems, src_rank, shard_cols, row_cols, mk):
     """Shard element `f` (bf16 bits `e`, zero-extended) of rank `src_rank` to its fp32 column."""
@@ -104,6 +139,7 @@ def _logits_allgather_kernel(
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
+    MAX_POLL_ITERS: tl.constexpr = _MAX_POLL_ITERS,
 ):
     """`src`: this rank's shard as int16 (`elems` = rows * shard_cols, row-major); `dst`: the fp32
     `[rows, WORLD * shard_cols]` output as int32; `args`: int64 [8], every rank's packet buffer
@@ -136,7 +172,7 @@ def _logits_allgather_kernel(
         for q in tl.static_range(WORLD):
             if q != rank:
                 peer = tl.load(args + q).to(tl.pointer_type(tl.int64))
-                tl.store(peer + own_base + k, pkt, mask=mk)
+                _st_release_sys_b64(peer + own_base + k, pkt, mk)
         _store_widened(dst, f0, e0, elems, rank, shard_cols, row_cols, mk)
         _store_widened(dst, f0 + 1, e1, elems, rank, shard_cols, row_cols, mk)
         _store_widened(dst, f0 + 2, e2, elems, rank, shard_cols, row_cols, mk)
@@ -145,18 +181,24 @@ def _logits_allgather_kernel(
     if ticket == nprog - 1:
         tl.store(state, (counter + 1) % 131070)
         tl.store(state + 1, 0)
-    # 2. each peer's columns, once its packets carry this call's tag
+    # 2. each peer's columns, once its packets carry this call's tag; receiver clears consumed
+    #    64-bit words after holding them in registers so tag wrap never matches an old tail.
     for q in tl.static_range(WORLD):
         if q != rank:
             q_base = slot_base + q * slot_packets
             for start in range(pid * BLOCK, n_packets, nprog * BLOCK):
                 k = start + offs
                 mk = k < n_packets
-                v = tl.load(local + q_base + k, mask=mk, other=0, volatile=True)
+                slot_ptr = local + q_base + k
+                v = _ld_acquire_sys_b64(slot_ptr, mk)
                 pending = tl.sum(((((v >> 48) & 0xFFFF) != tag) & mk).to(tl.int32), axis=0)
-                while pending > 0:
-                    v = tl.load(local + q_base + k, mask=mk, other=0, volatile=True)
+                polls = 0
+                while (pending > 0) & (polls < MAX_POLL_ITERS):
+                    v = _ld_acquire_sys_b64(slot_ptr, mk)
                     pending = tl.sum(((((v >> 48) & 0xFFFF) != tag) & mk).to(tl.int32), axis=0)
+                    polls += 1
+                tl.device_assert(pending == 0, "logits_allgather peer poll timeout")
+                tl.store(slot_ptr, tl.zeros([BLOCK], dtype=tl.int64), mask=mk)
                 f0 = 3 * k
                 _store_widened(dst, f0, v & 0xFFFF, elems, q, shard_cols, row_cols, mk)
                 _store_widened(dst, f0 + 1, (v >> 16) & 0xFFFF, elems, q, shard_cols, row_cols, mk)
@@ -289,8 +331,10 @@ def self_check(lg: LogitsGather, stock, mapping, seed: int = 9157) -> dict:
     dev = torch.device("cuda", torch.cuda.current_device())
     vs_stock, vs_reference = [], []
     gathered_rows = sorted({1, min(4, lg.max_rows), lg.max_rows})
-    for rows in list(range(1, lg.max_rows + 1)) * 2:
-        x = check_shard(rows, lg.shard_cols, lg.rank, seed + rows + len(vs_stock), dev)
+    # Second sweep reversed so every row count exercises both rotating IPC slots.
+    sweep = list(range(1, lg.max_rows + 1)) + list(range(lg.max_rows, 0, -1))
+    for call_idx, rows in enumerate(sweep):
+        x = check_shard(rows, lg.shard_cols, lg.rank, seed + call_idx, dev)
         got = _launch(x, lg)
         want = stock(x)
         same = got.shape == want.shape and want.dtype == torch.float32
@@ -441,7 +485,8 @@ def self_check_sharded_fast_sample(
     int32_max = (1 << 31) - 1
     diffs: list[int] = []
     for pass_idx in range(2):
-        for rows in range(1, sfs.max_rows + 1):
+        row_seq = range(1, sfs.max_rows + 1) if pass_idx == 0 else range(sfs.max_rows, 0, -1)
+        for rows in row_seq:
             step_seed = seed + pass_idx * 97 + rows
             gen = torch.Generator(device="cpu").manual_seed(step_seed * 7919 + sfs.rank + 1)
             x = (torch.randn(rows, sfs.shard_cols, generator=gen) * 2.5).to(torch.bfloat16).to(dev)

@@ -1998,6 +1998,9 @@ class Qwen435bA3bFp8Core(DecoderModel):
                 self._warm_nvfp4_rowtile(
                     kv0.k.device, bt, md.tokens_per_block, req_buf.dtype, pos_buf.dtype
                 )
+        self._nvfp4_rowtile_max_scratch = _nvfp4_rowtile_scratch_cap(
+            kv0.k.device if kv0 is not None else None
+        )
         self._bound = bound
 
     def _bind_step_buffers(self, cm, g: _pool.PoolGeometry, pools: _pool.RankPools, md) -> dict:
@@ -4330,10 +4333,21 @@ def _rowtile_min_rows(kv, core=None, *, grouped: bool = False) -> int:
     return _ROWTILE_GROUP_MIN_ROWS if grouped else _ROWTILE_MIN_ROWS
 
 
+def _nvfp4_rowtile_scratch_cap(device: torch.device | None) -> int:
+    """Cap the NVFP4 widened-KV scratch at `_NVFP4_ROWTILE_MAX_SCRATCH`, bounded by half of free
+    CUDA memory (including free cached allocator blocks) after the KV pool is bound."""
+    if device is None or device.type != "cuda":
+        return _NVFP4_ROWTILE_MAX_SCRATCH
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    return min(_NVFP4_ROWTILE_MAX_SCRATCH, (free_bytes + cached_free) // 2)
+
+
 def _rowtile_max_scratch(kv, core=None) -> int:
     """Maximum widened bf16 scratch bytes (K and V) for one `_sparse_gqa_rowtile` launch."""
     if kv.k_scale is not None and kv.k.dtype == torch.uint8:
-        return _NVFP4_ROWTILE_MAX_SCRATCH
+        cap = getattr(core, "_nvfp4_rowtile_max_scratch", None)
+        return _NVFP4_ROWTILE_MAX_SCRATCH if cap is None else cap
     return _FP8_ROWTILE_MAX_SCRATCH
 
 
@@ -5851,9 +5865,9 @@ class PrefillTarget:
         ):
             page_bytes = _widened_page_bytes(kv0)
             if page_bytes is not None:
-                rowtile_groups = _rowtile_scratch_groups(
-                    md, page_bytes, _rowtile_max_scratch(kv0, core)
-                )
+                max_scratch = _rowtile_max_scratch(kv0, core)
+                if fp8_pages * page_bytes > max_scratch:
+                    rowtile_groups = _rowtile_scratch_groups(md, page_bytes, max_scratch)
         qsa_rows = None
         if (
             sparse
@@ -7836,7 +7850,7 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
             self._load_eager_gemm_kernels()
             if self.logits_processor.vocab_gather is None:
                 self.logits_processor.vocab_gather = _logits_gather(self.model, self.lm_head)
-            if self.sharded_fast_sample is None:
+            if self.spec_worker is not None and self.sharded_fast_sample is None:
                 sfs = _sharded_fast_sample(self.model, self.lm_head)
                 self.sharded_fast_sample = sfs
                 if sfs is not None:

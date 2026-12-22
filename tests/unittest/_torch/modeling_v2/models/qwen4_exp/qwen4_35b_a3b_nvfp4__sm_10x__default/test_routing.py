@@ -65,6 +65,8 @@ def test_claimed_feature_profiles(ckpt):
                 max_draft_len=3,
                 use_rejection_sampling=True,
                 advanced_sampling_mode="full",
+                draft_moe_dtype="nvfp4",
+                draft_lm_head_dtype="mxfp8",
             )
         ),
         dict(cache_transceiver_config=dict(backend="NIXL")),
@@ -89,10 +91,29 @@ def test_unsupported_deployments_decline(tmp_path, ckpt, monkeypatch):
     declined(ckpt, "dep8: the Qwen4-35B-A3B ModelCores serve", member=Mapping(**DEP8))
     for bad in (
         dict(use_relaxed_acceptance_for_thinking=True),
-        dict(draft_moe_dtype="nvfp4"),
         dict(moe_backend="CUTLASS"),
     ):
         declined(ckpt, "speculative_config sets", options=mtp_options(3, **bad))
+    declined(
+        ckpt,
+        "draft_moe_dtype",
+        member="tp4",
+        options=mtp_options(3, draft_moe_dtype="nvfp4"),
+    )
+    declined(
+        ckpt,
+        "draft_lm_head_dtype",
+        member="tp4",
+        options=mtp_options(3, draft_lm_head_dtype="mxfp8"),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 7))
+    declined(
+        ckpt,
+        "draft_lm_head_dtype",
+        member="tp1",
+        options=mtp_options(3, draft_lm_head_dtype="mxfp8"),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
 
     q38 = write_checkpoint(
         tmp_path / "q38",
