@@ -117,7 +117,7 @@ def _target_is_rubin() -> bool:
     return arch.major == 10 and arch.minor >= 7
 
 
-class FP4PrefillMQALogitsKernel:
+class FP4PrefillRecoveryKernel:
     """Contiguous MXFP4 MQA stages over grid-strided query/KV tiles.
 
     Two math warp groups share Q and process adjacent KV blocks. UMMA consumes
@@ -1941,6 +1941,7 @@ class FP4PrefillMQALogitsKernel:
                                 elif cutlass.const_expr(self.csa2_reduction):
                                     result_t = (s_acc[0] + s_acc[2]) + (s_acc[1] + s_acc[3])
                                 else:
+                                    # Preserve left-to-right accumulation for the default policy.
                                     result_t = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
                             # drop * scale_val (FP4 SF baked into acc).
                             if cutlass.const_expr(self.mode == "filter"):
@@ -2285,6 +2286,7 @@ class FP4PrefillMQALogitsKernel:
                                 elif cutlass.const_expr(self.csa2_reduction):
                                     result_t = (s_acc[0] + s_acc[2]) + (s_acc[1] + s_acc[3])
                                 else:
+                                    # Preserve left-to-right accumulation for the default policy.
                                     result_t = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
                             # drop * scale_val (FP4 SF baked into acc).
                             if cutlass.const_expr(self.mode == "filter"):
@@ -2369,3 +2371,10 @@ from .fused_recovery_emit import prepare_threshold
 from .native_lowp_math import native_pack, native_pack_relu, native_fma, native_add, native_lo, native_hi
 
 from .native_heads import native_weight_pair
+
+
+FP4PrefillRecoveryKernel.kernel.set_name_prefix(
+    FP4PrefillRecoveryKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+# Keep existing imports of the shared kernel API working.
+FP4PrefillMQALogitsKernel = FP4PrefillRecoveryKernel

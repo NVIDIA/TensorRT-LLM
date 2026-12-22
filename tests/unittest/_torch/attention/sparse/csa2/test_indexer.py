@@ -4,6 +4,7 @@
 
 import dataclasses
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.compressor import CSA2Co
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
     _HAS_SPARSE_MQA_LOGITS,
     CSA2Indexer,
+    full_prefill_workspace_bytes,
     prewarm_full_prefill_topk,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
@@ -598,7 +600,7 @@ class _StridedOwner:
 
 
 class _FullPrefillOwner(_StridedOwner):
-    def __init__(self, rows, width):
+    def __init__(self, rows: int, width: int) -> None:
         keys = pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
         super().__init__(CSA2Layout((2,), (0,), (0,)), keys)
         self.max_seq_len = width * 2 + 1
@@ -607,18 +609,22 @@ class _FullPrefillOwner(_StridedOwner):
         self.throwaway_topk = None
         self.table = torch.arange(width // 64, dtype=torch.int32).view(1, -1)
 
-    def get_max_resource_count(self):
+    def get_max_resource_count(self) -> int:
         return self.max_seq_len * self.get_cache_bytes_per_token()
 
-    def get_cache_bytes_per_token(self):
+    def get_cache_bytes_per_token(self) -> int:
         return 178
 
-    def batch_intervals_mapped(self, specs, begin, counts, width, rows):
+    def batch_intervals_mapped(
+        self, specs: Any, begin: Any, counts: Any, width: int, rows: Any
+    ) -> bool:
         assert begin.tolist() == [0] and rows.tolist() == [0]
         return bool((self.table[0, : counts[0]] >= 0).all())
 
 
-def _full_prefill_case(rows, width):
+def _full_prefill_case(
+    rows: int, width: int
+) -> tuple[CSA2Indexer, CSA2ForwardState, _FullPrefillOwner]:
     manager = _FullPrefillOwner(rows, width)
     prefix = width * 2 - rows + 1
     metadata = CSA2TrtllmMetadata(max_num_requests=1, max_num_tokens=rows)
@@ -648,7 +654,7 @@ def _full_prefill_case(rows, width):
 
 @skip_pre_blackwell
 @torch.inference_mode()
-def test_sm103_full_prefill_throwaway(monkeypatch):
+def test_sm103_full_prefill_throwaway(monkeypatch: pytest.MonkeyPatch) -> None:
     """Compare fused, declined and unmapped prefixes against the bounded FP32 path."""
     if get_sm_version() != 103:
         pytest.skip("SM103 only")
@@ -657,11 +663,23 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as planning
     from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.adapter.indexer_config import (
+        resolve_model_config,
+    )
 
+    assert resolve_model_config(32, 128, 512, 2) is None
+    assert resolve_model_config(32, 128, 512, 2, "CSA2") == "CSA2"
     # Use a small tail tile with the production key width and kernel specialization.
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     assert not planning.full_prefill_worthwhile(4096, 32768)
     assert planning.full_prefill_worthwhile(32768, 32768)
+    monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK", raising=False)
+    test_layout = CSA2Layout((2,), (0,), (0,))
+    tp = Mapping(world_size=8, tp_size=8, rank=0)
+    assert full_prefill_workspace_bytes(test_layout, 32768, 65537, mapping=tp) == 0
+    assert full_prefill_workspace_bytes(test_layout, 32768, 65537) > 0
+    # Just below the split threshold a full request can still qualify.
+    assert full_prefill_workspace_bytes(test_layout, 32768, 262145, mapping=tp) > 0
     monkeypatch.setattr(planning, "FULL_PREFILL_MIN_ROWS", 128)
     monkeypatch.setattr(planning, "_FULL_PREFILL_MIN_SCORES", 0)
     torch.manual_seed(3801)
@@ -683,7 +701,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         extra_attrs={},
     )
 
-    def fixed_bytes():
+    def fixed_bytes() -> int:
         return CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
             config,
             Mapping(),
@@ -703,6 +721,14 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     with monkeypatch.context() as context:
         context.setattr(torch.cuda, "mem_get_info", lambda: (0, 1 << 30))
         assert prewarm_full_prefill_topk(manager) is None
+    with monkeypatch.context() as context:
+        context.setattr(config, "modeling_v2_target", object, raising=False)
+        assert full_prefill_workspace_bytes(test_layout, rows, 65537, config) == 0
+    with monkeypatch.context() as context:
+        context.setattr(
+            config, "sparse_attention_config", SimpleNamespace(use_self_sampling_topk=False)
+        )
+        assert full_prefill_workspace_bytes(test_layout, rows, 65537, config) == 0
     reserved = fixed_bytes() - baseline_bytes
     before = torch.cuda.memory_allocated()
     runner = prewarm_full_prefill_topk(manager)
@@ -712,12 +738,19 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     manager.throwaway_topk = runner
     _plan_indexer(metadata)
     (group,) = metadata.csa2_indexer_groups[0]
-    assert group.throwaway_prefix == 2 * width - rows + 1
+    assert group.throwaway_prefix_len == 2 * width - rows + 1
     assert group.fallback_rows == 128
     calls = []
     run_chunk = runner.run_chunk
 
-    def check_stage(q, weights, keys, scales, out, **kwargs):
+    def check_stage(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        keys: torch.Tensor,
+        scales: torch.Tensor,
+        out: torch.Tensor,
+        **kwargs: Any,
+    ) -> bool:
         assert keys.data_ptr() == runner._k_stage.data_ptr()
         assert scales.data_ptr() == runner._k_scale_stage.data_ptr()
         calls.append(kwargs["kv_prefix_len"])
@@ -726,7 +759,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     accepted = []
     try_run = indexer._try_run_throwaway
 
-    def record_selection(*args):
+    def record_selection(*args: Any) -> bool:
         result = try_run(*args)
         accepted.append(result)
         return result
@@ -738,6 +771,16 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     assert calls == [2 * width - rows + 1]
     assert torch.equal(actual, expected)
 
+    # Preserve an explicitly configured selector even with a runner present.
+    with monkeypatch.context() as context:
+        context.setattr(indexer.top_k, "gvr_deterministic", True)
+        assert torch.equal(indexer(state, 0, rows), expected)
+        context.setattr(indexer.top_k, "prefill_implementation", TopKImplementation.CUTE_DSL_RADIX)
+        context.setattr(indexer.top_k, "gvr_deterministic", False)
+        assert torch.equal(indexer(state, 0, rows), expected)
+        assert accepted == [True, False, False]
+        assert len(calls) == 1
+    accepted.clear()
     # A TP shard starts at a local offset, while the gathered K starts at zero.
     with monkeypatch.context() as context:
         context.setattr(metadata, "mapping", Mapping(world_size=2, tp_size=2, rank=1))
@@ -745,9 +788,11 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         _plan_indexer(metadata)
         (shard,) = metadata.csa2_indexer_groups[0]
         assert shard.sizes == [128, 129]
-        assert shard.throwaway_prefix == group.throwaway_prefix + 128
+        assert shard.throwaway_prefix_len == group.throwaway_prefix_len + 128
 
-        def gather_shard(tensors, mapping, dim, sizes):
+        def gather_shard(
+            tensors: list[torch.Tensor], mapping: Mapping, dim: int, sizes: list[int]
+        ) -> list[torch.Tensor]:
             (local,) = tensors
             assert torch.equal(local, expected[128:])
             return [torch.cat((expected[:128], local))]
@@ -756,8 +801,22 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
             "tensorrt_llm._torch.attention.backends.sparse.csa2.indexer.allgather", gather_shard
         )
         assert torch.equal(indexer(state, 0, rows), expected)
-        assert calls == [group.throwaway_prefix, shard.throwaway_prefix]
-        assert accepted == [True, True]
+        assert calls == [group.throwaway_prefix_len, shard.throwaway_prefix_len]
+        assert accepted == [True]
+    _plan_indexer(metadata)
+
+    # Both ranks must reject the whole group if only the larger shard qualifies.
+    with monkeypatch.context() as context:
+        context.setattr(planning, "FULL_PREFILL_MIN_ROWS", 129)
+        context.setattr(metadata, "indexer_q_split_threshold", 1)
+        plans = []
+        for rank in range(2):
+            context.setattr(metadata, "mapping", Mapping(world_size=2, tp_size=2, rank=rank))
+            _plan_indexer(metadata)
+            groups = metadata.csa2_indexer_groups[0]
+            assert all(g.throwaway_prefix_len is None for g in groups)
+            plans.append([(g.first, g.last, g.sizes) for g in groups])
+        assert plans[0] == plans[1]
     _plan_indexer(metadata)
 
     # A rejected first tile must survive the next plan's status reset.
@@ -771,7 +830,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         accepted.clear()
         retried = indexer(tiny, 0, rows)
         assert accepted == [False]
-        assert calls == [group.throwaway_prefix + offset for offset in (0, 128, 256)]
+        assert calls == [group.throwaway_prefix_len + offset for offset in (0, 128, 256)]
         context.setattr(manager, "throwaway_topk", None)
         _plan_indexer(metadata)
         assert torch.equal(retried, indexer(tiny, 0, rows))
@@ -796,6 +855,17 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     selected = indexer(boundary, 0, rows)
     assert accepted == [True]
     assert torch.equal(selected, torch.arange(512, device="cuda").expand_as(selected))
+    # A wider runner compiles the direct-bounds filter and wide-cache selector.
+    with monkeypatch.context() as context:
+        context.setattr(manager, "max_seq_len", 8 * width + 1)
+        wide = prewarm_full_prefill_topk(manager)
+        assert wide is not None and wide.num_keys == 4 * width
+        context.setattr(manager, "throwaway_topk", wide)
+        _plan_indexer(metadata)
+        accepted.clear()
+        assert torch.equal(indexer(boundary, 0, rows), selected)
+        assert accepted == [True]
+    _plan_indexer(metadata)
     # The live endpoint can shrink after planning. A now-invisible winner
     # must not displace the last visible key from the selection.
     with monkeypatch.context() as context:
@@ -813,7 +883,14 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     assert ((tied[:, 511] == 511) | (tied[:, 511] == 512)).all()
     manager.index_pages = original
 
-    def decline(q, weights, keys, scales, out, **kwargs):
+    def decline(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        keys: torch.Tensor,
+        scales: torch.Tensor,
+        out: torch.Tensor,
+        **kwargs: Any,
+    ) -> bool:
         keys.zero_()
         scales.zero_()
         out.fill_(-1)
@@ -826,13 +903,13 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     with monkeypatch.context() as context:
         context.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         _plan_indexer(metadata)
-        assert all(g.throwaway_prefix is None for g in metadata.csa2_indexer_groups[0])
+        assert all(g.throwaway_prefix_len is None for g in metadata.csa2_indexer_groups[0])
 
     # A hole scores zero before masking. All valid keys here have nonpositive scores.
     manager.table[0, 1] = -1
     metadata.csa2_global_page_tables[0].copy_(manager.table)
     _plan_indexer(metadata)
-    assert all(g.throwaway_prefix is None for g in metadata.csa2_indexer_groups[0])
+    assert all(g.throwaway_prefix_len is None for g in metadata.csa2_indexer_groups[0])
     masked = indexer(state, 0, rows)
     manager.throwaway_topk = None
     _plan_indexer(metadata)
@@ -850,7 +927,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         _plan_indexer(metadata)
         (packed,) = metadata.csa2_indexer_groups[0]
         assert packed.keys == 2 * width
-        assert packed.throwaway_prefix is None and packed.fallback_rows is None
+        assert packed.throwaway_prefix_len is None and packed.fallback_rows is None
 
 
 class _TwoOwners:

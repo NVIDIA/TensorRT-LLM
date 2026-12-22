@@ -697,7 +697,8 @@ class ThrowawayTopK:
         # Validated ends fit N; aligned N contains every complete 128-key tile.
         # The sampler estimates a threshold. Both stages that rank keys must use
         # DeepGEMM's FP32 head reduction for the CSA2 interleaved filter.
-        csa2_reduction = (
+        csa2_reduction = policy.get("csa2_reduction", False)
+        if csa2_reduction and not (
             compression_ratio == 2
             and heads == 32
             and top_k == 512
@@ -706,7 +707,8 @@ class ThrowawayTopK:
             and safe
             and n >= 64 * top_k
             and torch.cuda.get_device_capability(q.device) == (10, 3)
-        )
+        ):
+            raise ValueError("CSA2 requires SM103 FP32 MXFP4 prefill with H32/K512 and ratio 2")
         filt = compile_filter(
             self.qkv_dtype,
             top_k,

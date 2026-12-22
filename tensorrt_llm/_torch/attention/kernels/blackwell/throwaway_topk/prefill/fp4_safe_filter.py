@@ -141,7 +141,7 @@ def _target_is_rubin() -> bool:
     return arch.major == 10 and arch.minor >= 7
 
 
-class FP4PrefillMQALogitsKernel:
+class FP4PrefillFilterKernel:
     """Contiguous MXFP4 MQA stages over grid-strided query/KV tiles.
 
     Two math warp groups share Q and process adjacent KV blocks. UMMA consumes
@@ -305,6 +305,8 @@ class FP4PrefillMQALogitsKernel:
             and self.num_groups == 2 and num_epi_subtiles == 1
             and weights_prepared and self.block_q == 4 and mode == "filter"
             and use_relu_trick)
+        if csa2_reduction and not self.interleaved_queries:
+            raise ValueError("CSA2 requires the interleaved FP32 filter")
 
         self.num_math_threads = self.num_groups*256
         self.num_specialized_threads = 128
@@ -2515,3 +2517,10 @@ from .native_lowp_math import native_sum_fp32
 from .native_heads import head_zero, head_sum, native_head_fma4
 
 from .native_heads import native_weight_pair
+
+
+FP4PrefillFilterKernel.kernel.set_name_prefix(
+    FP4PrefillFilterKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+# Keep existing imports of the shared kernel API working.
+FP4PrefillMQALogitsKernel = FP4PrefillFilterKernel

@@ -849,8 +849,8 @@ def _context_only_warmup_requests(context_only: bool) -> Mock:
         return None if context_only and num_gen_requests else ScheduledRequests()
 
     requests.create_warmup_request.side_effect = create_warmup_request
-    requests.release_batch_context.side_effect = lambda request, _resources: (
-        contextlib.nullcontext(request)
+    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
+        request
     )
     return requests
 
@@ -1045,8 +1045,8 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     )
     requests = Mock()
     requests.create_warmup_request.return_value = ScheduledRequests()
-    requests.release_batch_context.side_effect = lambda request, _resources: (
-        contextlib.nullcontext(request)
+    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
+        request
     )
     # The first rank of a two-stage pipeline; the other rank agrees with every
     # warmup decision this rank reports.
@@ -1311,23 +1311,44 @@ def test_mamba_hybrid_warmup_returns_early_without_recurrent_state() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("peer_ready", [False, True])
-def test_csa2_prefill_workspace_requires_tp_agreement(peer_ready: bool, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "role, tokens, modeling_v2, local_ready, peer_ready",
+    [
+        ("context", 4096, False, True, True),
+        ("context", 4096, False, True, False),
+        ("ctx0", 4096, False, False, True),
+        ("generation", 4096, False, False, True),
+        ("gen0", 4096, False, False, True),
+        ("GENERATION", 4096, False, False, True),
+        ("context", 4095, False, False, True),
+        ("context", 4096, True, False, True),
+    ],
+)
+def test_csa2_prefill_workspace_requires_tp_agreement(
+    role: str,
+    tokens: int,
+    modeling_v2: bool,
+    local_ready: bool,
+    peer_ready: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer
     from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import CSA2CacheManager
 
-    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
+    monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK", raising=False)
     owner = _indexer_q_prewarm_owner([], tp_size=2)
     owner.model.model_config = SimpleNamespace(
-        pretrained_config=SimpleNamespace(index_n_heads=32, index_head_dim=128)
+        modeling_v2_target=object if modeling_v2 else None,
+        pretrained_config=SimpleNamespace(index_n_heads=32, index_head_dim=128),
     )
-    owner._config = SimpleNamespace(max_num_tokens=4096)
+    owner._config = SimpleNamespace(max_num_tokens=tokens)
     owner._warmup_timer = SimpleNamespace(purpose="final_executor")
-    owner.dist.tp_allgather.return_value = [True, peer_ready]
+    owner.dist.tp_allgather.return_value = [local_ready, peer_ready]
     manager = Mock(
         spec=CSA2CacheManager, throwaway_topk=None, layout=SimpleNamespace(compress_ratios=[])
     )
-    runner = object()
+    runner = SimpleNamespace(num_keys=32768) if local_ready else None
     with (
         patch.object(indexer, "prewarm_sparse_candidate_kernels", return_value=False),
         patch.object(indexer, "prewarm_prefill_topk", return_value=[]),
@@ -1337,12 +1358,16 @@ def test_csa2_prefill_workspace_requires_tp_agreement(peer_ready: bool, monkeypa
         owner._warmup_timer.purpose = "memory_profiling"
         DecoderWarmup._prewarm_csa2_sparse_indexer(owner, manager)
         prewarm.assert_not_called()
+        owner.dist.tp_allgather.assert_called_once_with(False)
         owner.dist.tp_allgather.reset_mock()
         owner._warmup_timer.purpose = "final_executor"
         DecoderWarmup._prewarm_csa2_sparse_indexer(owner, manager)
-        prewarm.assert_called_once_with(manager)
+        if role in ("context", "ctx0") and tokens >= 4096 and not modeling_v2:
+            prewarm.assert_called_once_with(manager, owner.model.model_config, owner.mapping)
+        else:
+            prewarm.assert_not_called()
 
-    owner.dist.tp_allgather.assert_called_once_with(True)
+    owner.dist.tp_allgather.assert_called_once_with(local_ready)
     assert manager.throwaway_topk is (runner if peer_ready else None)
 
 

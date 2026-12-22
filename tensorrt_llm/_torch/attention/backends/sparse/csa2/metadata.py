@@ -295,7 +295,7 @@ def full_prefill_worthwhile(rows: int, keys: int) -> bool:
 
 @dataclass
 class CSA2IndexerGroup:
-    """One packed indexer MQA call over query rows ``[first, last)``.
+    """One packed indexer group over query rows ``[first, last)``.
 
     This rank scores rows ``[lo, hi)`` (TP-split prefill groups allgather with
     ``sizes``); ``descriptors`` are its int32 ``[pieces, 5]`` prefix-gather
@@ -314,7 +314,7 @@ class CSA2IndexerGroup:
     keys: int
     descriptors: torch.Tensor | None
     # The fused selector needs a dense prefix in original token units.
-    throwaway_prefix: int | None = None
+    throwaway_prefix_len: int | None = None
     fallback_rows: int | None = None
 
 
@@ -849,7 +849,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def indexer_sm(self) -> int:
         return _indexer_sm_version(self.csa2_token_requests.device)
 
-    def _can_fuse_prefix(self, owner: int, request: int, width: int) -> bool:
+    def _prefix_pages_mapped(self, owner: int, request: int, width: int) -> bool:
         """Check the host page map before selection. Zero-filled holes can outrank negative scores."""
         from .cache_manager import CSA2CacheRole
 
@@ -866,13 +866,12 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
-        Full layers and the candidate source group the rows of each KV owner as
-        in the DSA indexer: consecutive requests of a phase share one MQA call
-        up to ``indexer_max_chunk_size`` rows and the logits budget, longer
-        requests are split, decode rows join only when the native paged indexer
-        cannot serve them, and decode or captured rows span the admitted width
-        so replays see newly published keys. Reindex layers gather each context
-        request's prefix. All descriptors ride one upload.
+        Pack adjacent requests within the query and logits limits. Keep eligible
+        full-layer prefixes whole across query tiles. Only single-request groups
+        can use the fused runner. Decode joins these groups only when the native
+        paged indexer cannot serve it. Decode and captured rows span the admitted
+        width so replays see newly published keys. Reindex layers gather each
+        context prefix. All descriptors share one upload.
         """
         from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, _split_prefill_queries
 
@@ -980,8 +979,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     # Only local execution can depend on page residency or workspace capacity.
                     # All TP ranks must use the same group boundaries for the allgather.
                     group.fallback_rows = step
-                    if runner.can_run(width) and self._can_fuse_prefix(owner, pieces[0][3], width):
-                        group.throwaway_prefix = prefix + local_start
+                    if runner.can_run(width) and self._prefix_pages_mapped(
+                        owner, pieces[0][3], width
+                    ):
+                        group.throwaway_prefix_len = prefix + local_start
                 groups.append(group)
                 slices.append((group, offset, len(rows)))
         self.csa2_indexer_decode_planned = not native_decode

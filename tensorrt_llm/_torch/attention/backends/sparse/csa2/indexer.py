@@ -24,8 +24,14 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
 from tensorrt_llm._torch.utils import is_torch_compiling
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, maybe_pin_memory
+from tensorrt_llm._utils import (
+    get_sm_version,
+    is_blackwell_datacenter,
+    maybe_pin_memory,
+    normalize_disagg_role,
+)
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import ceil_div
 
 try:
@@ -79,7 +85,7 @@ from .metadata import (
     csa2_side_stream,
     full_prefill_worthwhile,
 )
-from .params import CSA2ForwardState, CSA2Layout, CSA2Mode, CSA2Params
+from .params import CSA2ForwardState, CSA2Layout, CSA2MetadataParams, CSA2Mode, CSA2Params
 from .quantization import (
     INDEX_DATA_BYTES,
     INDEX_PAGE_ROWS,
@@ -88,23 +94,49 @@ from .quantization import (
 )
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
+
     from .cache_manager import CSA2CacheManager
 
 
-def full_prefill_workspace_bytes(layout: CSA2Layout, rows: int, max_seq_len: int) -> int:
+def full_prefill_enabled(model_config: ModelConfig | None) -> bool:
+    """Only the built-in CSA2 prefill indexer can use this workspace."""
+    sparse = getattr(model_config, "sparse_attention_config", None)
+    return (
+        getattr(model_config, "modeling_v2_target", None) is None
+        and getattr(sparse, "use_self_sampling_topk", True)
+        and normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE")) != "generation"
+        and os.environ.get(THROWAWAY_TOPK_ENV, "1") == "1"
+    )
+
+
+def full_prefill_workspace_bytes(
+    layout: CSA2Layout,
+    rows: int,
+    max_seq_len: int,
+    model_config: ModelConfig | None = None,
+    mapping: Mapping | None = None,
+) -> int:
     """Bound one resident SM103 MXFP4 runner before the executor sizes the KV pool."""
+    if not full_prefill_enabled(model_config):
+        return 0
     keys = min(max_seq_len // 2, 1 << 19)
     keys -= keys % 256
+    rows = min(rows, max_seq_len)
+    sparse = getattr(model_config, "sparse_attention_config", None)
+    threshold = getattr(sparse, "q_split_threshold", CSA2MetadataParams.q_split_threshold)
+    _, _, sizes = _split_prefill_queries(rows, mapping, threshold)
+    if sizes:
+        # Requests below the split threshold can be larger than the smallest TP shard.
+        rows = max(threshold - 1, min(sizes))
     if (
         not IS_CUTLASS_DSL_AVAILABLE
         or (layout.index_heads, layout.index_head_dim, layout.index_topk) != (32, 128, 512)
-        or os.environ.get(THROWAWAY_TOPK_ENV, "1") != "1"
         or not any(
             layout.compress_ratios[i] == 2 and i != layout.candidate_source_layer_id
             for i in layout.kv_source_layer_ids
         )
         or not is_sm103_device()
-        or os.environ.get("TRTLLM_DISAGG_ROLE") == "generation"
         or not full_prefill_worthwhile(rows, keys)
     ):
         return 0
@@ -120,22 +152,25 @@ def full_prefill_workspace_bytes(layout: CSA2Layout, rows: int, max_seq_len: int
     return chunk * per_row + keys * per_key + (1 << 20)
 
 
-def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK | None:
+def prewarm_full_prefill_topk(
+    manager: CSA2CacheManager,
+    model_config: ModelConfig | None = None,
+    mapping: Mapping | None = None,
+) -> ThrowawayPrefillTopK | None:
     """Build one MXFP4 workspace after KV allocation, before collective-bearing forwards."""
     layout = manager.layout
     max_rows = manager.max_num_tokens or manager.max_seq_len
-    if (
-        not full_prefill_workspace_bytes(layout, max_rows, manager.max_seq_len)
-        or torch.cuda.is_current_stream_capturing()
-    ):
+    if not IS_CUTLASS_DSL_AVAILABLE or torch.cuda.is_current_stream_capturing():
         return None
     # GLOBAL records alone give an upper bound on the length that the KV quota admits.
     capacity = manager.get_max_resource_count() // manager.get_cache_bytes_per_token()
     max_keys = min(manager.max_seq_len // 2, capacity // 2, 1 << 19)
     # Keep the wrapper context bound valid for every width accepted by can_run.
     max_keys -= max_keys % 256
-    if not full_prefill_worthwhile(max_rows, max_keys):
+    if not full_prefill_workspace_bytes(layout, max_rows, 2 * max_keys + 1, model_config, mapping):
         return None
+    from cutlass.base_dsl.common import DSLBaseError
+
     try:
         runner = ThrowawayPrefillTopK(
             n_heads=32,
@@ -146,6 +181,7 @@ def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK
             device=torch.device("cuda", torch.cuda.current_device()),
             logits_dtype=torch.float32,
             qkv_dtype="mxfp4",
+            model_config="CSA2",
         )
         if not runner.warmup():
             return None
@@ -156,11 +192,15 @@ def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK
         rows = ceil_div(max_rows, 16) * 16
         elements = min(rows * columns, max(manager.indexer_logits_budget, 16 * columns))
         fallback_bytes = 4 * elements + columns * (INDEX_DATA_BYTES + INDEX_SCALE_BYTES + 1)
-        if torch.cuda.mem_get_info()[0] < fallback_bytes:
-            logger.warning("Skipping CSA2 fused prefill Top-K to preserve fallback memory.")
+        free_bytes = torch.cuda.mem_get_info()[0]
+        if free_bytes < fallback_bytes:
+            logger.warning(
+                f"Skipping CSA2 fused prefill Top-K. Fallback needs {fallback_bytes} bytes "
+                f"but only {free_bytes} bytes are free."
+            )
             return None
         return runner
-    except (ImportError, ValueError, RuntimeError) as error:
+    except (DSLBaseError, ImportError, OSError, ValueError, RuntimeError) as error:
         logger.warning(f"CSA2 fused prefill Top-K prewarm skipped. {error}")
         return None
 
@@ -586,12 +626,13 @@ class CSA2Indexer(Indexer):
         """Gather one dense prefix at offset zero. Never lend staging to a packed batch."""
         runner = cast("CSA2CacheManager", metadata.kv_cache_manager).throwaway_topk
         if (
-            group.throwaway_prefix is None
+            group.throwaway_prefix_len is None
             or runner is None
             or not group.is_prefill
             or group.descriptors.shape[0] != 1
             or self.head_dim != 128
             or q.shape[1] != 32
+            or self.top_k.prefill_implementation != TopKImplementation.CUTE_DSL_GVR
             or self.top_k.gvr_deterministic
             or metadata.is_cuda_graph
             or torch.cuda.is_current_stream_capturing()
@@ -600,7 +641,7 @@ class CSA2Indexer(Indexer):
             or not runner.can_run(group.keys)
         ):
             return False
-        prefix = group.throwaway_prefix
+        prefix = group.throwaway_prefix_len
         keys, scales, valid, bounds = self._gather_prefix(
             metadata,
             kv_source,
@@ -630,9 +671,17 @@ class CSA2Indexer(Indexer):
                 plan_cache={},
                 q_scale=q_scale[tile],
             ):
+                logger.info_once(
+                    "CSA2 prefill runner declined a tile.", key="csa2_prefill_declined"
+                )
                 return False
             invalid.bitwise_or_(runner._wrapper.repair_error)
-        if invalid.item():
+        status = invalid.item()
+        if status:
+            logger.info_once(
+                f"Retrying CSA2 prefill after a bound mismatch or kernel error (status {status}).",
+                key="csa2_prefill_retry",
+            )
             runner._planned_key = None
             return False
         finalize_selection_(
@@ -696,7 +745,7 @@ class CSA2Indexer(Indexer):
         prior: Optional[torch.Tensor],
         prior_start: int,
     ) -> None:
-        """Score a prepared group's queries against their own compressed prefixes in one call.
+        """Score a prepared group against its compressed prefixes, tiling the queries as needed.
 
         As in the DSA indexer, each query row is bounded to its request's keys
         up to its visible length, so DeepGEMM's compressed logits column ``j``
@@ -711,7 +760,7 @@ class CSA2Indexer(Indexer):
             return
         fused = (
             group.keys > 0
-            and group.throwaway_prefix is not None
+            and group.throwaway_prefix_len is not None
             and publish is None
             and self._try_run_throwaway(
                 metadata,
