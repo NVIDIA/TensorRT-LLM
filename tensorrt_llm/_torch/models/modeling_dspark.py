@@ -5394,6 +5394,11 @@ class _DSparkHeadMixin:
             with_markov=with_markov,
             bias=bias is not None,
             block_size=self._dspark_max_draft_len or self.block_size or 0,
+            storage_dtype=(
+                torch.bfloat16
+                if weight.dtype == torch.bfloat16 and (bias is None or bias.dtype == torch.bfloat16)
+                else torch.float32
+            ),
         )
         head_weights = {"proj.weight": weight}
         if bias is not None:
