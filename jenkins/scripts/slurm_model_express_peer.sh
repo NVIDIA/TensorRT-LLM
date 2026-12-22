@@ -34,6 +34,15 @@ source "$installScriptPath"
 slurm_install_setup
 llmSrcNode="$(realpath "$llmSrcNode")"
 
+# The rest of this step runs code of the tested tree, so it waits until the test step has deleted
+# the job's netrc. The job uploads slurm_model_express_services.sh with the same name prefix.
+servicesScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_model_express_peer\.sh/slurm_model_express_services.sh/')"
+source "$servicesScriptPath"
+if ! mx_peer_wait_for_job_netrc; then
+    echo "The job ended before the test step downloaded the package; the agent does not start"
+    exit 0
+fi
+
 source "$llmSrcNode/jenkins/scripts/slurm_env_setup.sh"
 slurm_setup_runtime_env
 

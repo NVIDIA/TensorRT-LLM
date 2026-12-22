@@ -561,7 +561,10 @@ services, and the ModelExpress server listens on a routable address of that
 host. The test step runs on the batch host. The other node runs
 `mx_peer_agent.py` in the test container
 (`jenkins/scripts/slurm_model_express_peer.sh`), with its log in
-`model_express_services/peer.log`. The spool is `mx_peer_spool/` in the job
+`model_express_services/peer.log`. Each node downloads the package with its own
+copy of the Artifactory netrc. The test step starts only after the peer step has
+deleted its copy. The agent starts only after the test step has deleted the
+job's netrc. The spool is `mx_peer_spool/` in the job
 workspace, outside the copied results, because the donor snapshots in it link
 the checkpoint files. Trigger it with:
 

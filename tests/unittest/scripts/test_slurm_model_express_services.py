@@ -38,7 +38,9 @@ SERVICES = REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_services.sh"
 # `<service> <port> <pid>` to FAKE_SERVICE_LOG. Then it listens on the service's port until it
 # is killed, or exits at once when FAKE_FAILING_SERVICE names it. The service that
 # FAKE_SIGTERM_IGNORING_SERVICE names ignores SIGTERM. A command that ends with `peer.sh` is the
-# peer step. It runs until the spool's shutdown file appears, or, with
+# peer step. It logs its netrc to FAKE_PEER_NETRC_LOG and, as its download does, deletes it after
+# FAKE_PEER_DOWNLOAD_SECONDS, unless FAKE_PEER_KEEPS_NETRC is set. Then it exits at once with
+# FAKE_PEER_EXITS, or runs until the spool's shutdown file appears, or, with
 # FAKE_PEER_IGNORES_SHUTDOWN, until it is killed.
 _SRUN_STUB = """#!/usr/bin/env python3
 import json
@@ -63,9 +65,15 @@ if args[0].endswith("peer.sh"):
                 "path": netrc,
                 "content": open(netrc).read() if netrc else None,
                 "mode": os.stat(netrc).st_mode & 0o777 if netrc else None,
+                "job_netrc": os.environ.get("MX_JOB_NETRC"),
             },
             log,
         )
+    if netrc and not os.environ.get("FAKE_PEER_KEEPS_NETRC"):
+        time.sleep(float(os.environ.get("FAKE_PEER_DOWNLOAD_SECONDS", "0")))
+        os.remove(netrc)
+    if os.environ.get("FAKE_PEER_EXITS"):
+        sys.exit(0)
     shutdown = os.path.join(os.environ["MX_E2E_PEER_DIR"], "shutdown")
     while os.environ.get("FAKE_PEER_IGNORES_SHUTDOWN") or not os.path.exists(shutdown):
         time.sleep(0.1)
@@ -316,12 +324,14 @@ def test_an_imported_image_that_cannot_be_cached_fails_the_job(
 
 
 # A two-node launch script: the services, then the peer step, then a stand-in for the test step.
+# The stand-in reports whether the peer step's copy of the netrc is left.
 _TWO_NODE_LAUNCH = """set -xEeuo pipefail
 trap 'rc=$?; echo "Error on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
 source "$SERVICES_SCRIPT"
 mx_services_start
 mx_peer_start --container-name=test-container "$PEER_SCRIPT"
-echo "TEST_STEP $MODEL_EXPRESS_URL"
+if [ -n "$ARTIFACTORY_NETRC" ] && [ -e "$ARTIFACTORY_NETRC.peer" ]; then copy=left; else copy=gone; fi
+echo "TEST_STEP $MODEL_EXPRESS_URL netrc-copy=$copy"
 """
 
 
@@ -424,22 +434,94 @@ def test_peer_start_without_another_node_fails_the_job(launch, tmp_path: Path) -
         assert not _is_running(pid), f"the {name} step outlived the job"
 
 
-def test_peer_step_downloads_with_its_own_copy_of_the_netrc(launch, tmp_path: Path) -> None:
-    """Each step deletes the netrc that it used after its download, so the peer step gets a copy."""
+def _job_netrc(tmp_path: Path) -> Path:
     netrc = tmp_path / "workspace" / "artifactory.netrc"
     netrc.parent.mkdir(parents=True, exist_ok=True)
     netrc.write_text("machine artifactory login user password secret\n", encoding="utf-8")
     netrc.chmod(0o600)
+    return netrc
+
+
+def test_test_step_starts_after_the_peer_step_deletes_its_netrc_copy(
+    launch, tmp_path: Path
+) -> None:
+    """Each step downloads with its own netrc, and no copy is left when the test step starts."""
+    netrc = _job_netrc(tmp_path)
 
     result = launch(
-        _TWO_NODE_LAUNCH, **_two_node_environment(tmp_path, ARTIFACTORY_NETRC=str(netrc))
+        _TWO_NODE_LAUNCH,
+        **_two_node_environment(
+            tmp_path, ARTIFACTORY_NETRC=str(netrc), FAKE_PEER_DOWNLOAD_SECONDS="1"
+        ),
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
     peer_netrc = json.loads((tmp_path / "peer-netrc.json").read_text())
-    assert peer_netrc["path"] != str(netrc)
+    assert peer_netrc["path"] == f"{netrc}.peer"
     assert peer_netrc["content"] == netrc.read_text(encoding="utf-8")
     assert peer_netrc["mode"] == 0o600
-    # The test step keeps the job's netrc, and the peer step's copy ends with the job.
+    # The peer step waits for the test step to delete this one before it starts the agent.
+    assert peer_netrc["job_netrc"] == str(netrc)
+    assert "netrc-copy=gone" in result.stdout
+    # The test step's download deletes the job's netrc itself.
     assert netrc.is_file()
-    assert not Path(peer_netrc["path"]).exists()
+
+
+@pytest.mark.parametrize(
+    "peer_environment",
+    [
+        pytest.param({"MX_PEER_DOWNLOAD_TIMEOUT": "1"}, id="download-timeout"),
+        pytest.param({"FAKE_PEER_EXITS": "1"}, id="peer-step-ended"),
+    ],
+)
+def test_a_netrc_copy_that_the_peer_step_keeps_is_deleted_before_the_test_step(
+    launch, tmp_path: Path, peer_environment: dict[str, str]
+) -> None:
+    netrc = _job_netrc(tmp_path)
+
+    result = launch(
+        _TWO_NODE_LAUNCH,
+        **_two_node_environment(
+            tmp_path,
+            ARTIFACTORY_NETRC=str(netrc),
+            FAKE_PEER_KEEPS_NETRC="1",
+            **peer_environment,
+        ),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "kept its netrc copy; deleting it before the test step" in result.stdout
+    assert "netrc-copy=gone" in result.stdout
+
+
+# Sources the services script in the peer step's place and reports the wait's result.
+_PEER_NETRC_WAIT = """source "$SERVICES_SCRIPT"
+declare -F mx_peer_wait_for_job_netrc > /dev/null || exit 9
+if mx_peer_wait_for_job_netrc; then echo "WAIT done"; else echo "WAIT shutdown"; fi
+"""
+
+
+def test_peer_step_waits_until_the_test_step_deletes_the_job_netrc(launch, tmp_path: Path) -> None:
+    netrc = _job_netrc(tmp_path)
+    spool = tmp_path / "workspace" / "mx_peer_spool"
+    spool.mkdir(parents=True)
+    deleter = subprocess.Popen(["bash", "-c", f"sleep 1; rm -f '{netrc}'"])
+
+    result = launch(_PEER_NETRC_WAIT, MX_JOB_NETRC=str(netrc), MX_E2E_PEER_DIR=str(spool))
+
+    deleter.wait(timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "WAIT done"
+    assert not netrc.exists()
+
+
+def test_peer_step_stops_waiting_for_the_job_netrc_at_the_shutdown(launch, tmp_path: Path) -> None:
+    netrc = _job_netrc(tmp_path)
+    spool = tmp_path / "workspace" / "mx_peer_spool"
+    spool.mkdir(parents=True)
+    (spool / "shutdown").write_text("shutdown\n", encoding="utf-8")
+
+    result = launch(_PEER_NETRC_WAIT, MX_JOB_NETRC=str(netrc), MX_E2E_PEER_DIR=str(spool))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "WAIT shutdown"
