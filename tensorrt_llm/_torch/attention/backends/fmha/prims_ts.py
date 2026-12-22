@@ -17,8 +17,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import cache
 from importlib import import_module
@@ -42,6 +45,7 @@ from tensorrt_llm.quantization.mode import QuantMode
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts_mla_warmup import _MlaContextPlan, _MlaDecodePlan, _scale_profile
+from .registry import fmha_lib
 from .utils import get_kv_page_offset, get_multi_processor_count_for_device
 
 if TYPE_CHECKING:
@@ -61,6 +65,81 @@ if TYPE_CHECKING:
 
 _MIN_CUTLASS_COMPILER_VERSION = "13.3"
 _WORKSPACE_ALIGNMENT = 32
+# MLA context scratch views kept per layer. One chunked-prefill step uses a few
+# (Q, K) shapes: full chunks, the tail chunk and the current chunk.
+_MLA_CONTEXT_VIEW_CACHE_ENTRIES = 8
+# `1` runs every MLA context call with the wrapper's request validation, which
+# rejects a request that breaks the zero-offset causal promise. It synchronizes
+# with the host on every call, so it is meant for tests.
+_VALIDATE_MLA_CONTEXT_ENV = "TLLM_PRIMS_TS_VALIDATE_MLA_CONTEXT"
+
+
+def _rebind_decode_plan(wrapper: BatchDecodePagedTSWrapper, root_bytes: torch.Tensor) -> bool:
+    """Bind a standard decode plan's scratch views to the tail its batch reserves in ``root_bytes``.
+
+    Workaround until PrimTS exposes a public rebind of a plan's workspace: the plan state keeps
+    its static workspace layout and compiled kernels, so only the views change. This allocates
+    nothing and launches no kernel. No scratch needs initializing: run_generation zeroes the
+    split-KV counter before every launch that reads it, fixed-length queries use the plan's own
+    offsets, and attention sinks are compiled out. Returns False, leaving the plan unchanged, when
+    the scratch does not fit.
+    """
+    from tensorrt_llm._torch.attention.backends.prims_ts.common.workspace import (
+        validate_workspace_buffer,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.launch import (
+        bind_decode_workspace,
+    )
+
+    state = wrapper.plan_state
+    scratch_bytes = state.workspace_buffer.numel() * state.workspace_buffer.element_size()
+    # The tail prepare_workspace reserves for this batch's scratch (_get_decode_workspace).
+    offset = (root_bytes.numel() - scratch_bytes) // _WORKSPACE_ALIGNMENT * _WORKSPACE_ALIGNMENT
+    if offset < 0:
+        return False
+    buffer = root_bytes[offset : offset + scratch_bytes]
+    try:
+        validate_workspace_buffer(
+            buffer, device=state.device, required_bytes=state.workspace_layout.total_bytes
+        )
+    except ValueError:
+        return False
+    wrapper.plan_state = dataclasses.replace(
+        state,
+        workspace_buffer=buffer,
+        workspace=bind_decode_workspace(buffer, state.workspace_layout),
+    )
+    return True
+
+
+def _rebind_mla_decode_plan(
+    wrapper: BatchMLADecodePagedTSWrapper, root_bytes: torch.Tensor
+) -> bool:
+    """Bind an MLA decode plan's scratch views to ``root_bytes``, like _rebind_decode_plan.
+
+    MLA planning initializes no scratch either. Returns False, leaving the plan unchanged, when
+    the scratch does not fit.
+    """
+    from tensorrt_llm._torch.attention.backends.prims_ts.common.workspace import (
+        validate_workspace_buffer,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode.launch import (
+        bind_mla_workspace,
+    )
+
+    state = wrapper.plan_state
+    try:
+        validate_workspace_buffer(
+            root_bytes, device=state.device, required_bytes=state.workspace_layout.total_bytes
+        )
+    except ValueError:
+        return False
+    wrapper.plan_state = dataclasses.replace(
+        state,
+        workspace_buffer=root_bytes,
+        workspace_views=bind_mla_workspace(root_bytes, state.workspace_layout),
+    )
+    return True
 
 
 @cache
@@ -110,6 +189,22 @@ def _has_uniform_generation_query_lengths(
     # Original prompt lengths do not describe this step's verification rows.
     query_lens = query_lens[metadata.num_contexts : metadata.num_contexts + num_generations]
     return bool((query_lens == num_gen_tokens // num_generations).all())
+
+
+def _mla_context_has_q_offset(meta: "TrtllmAttentionMetadata", batch_size: int) -> bool:
+    """Return False only when the host lengths show Sq == Sk for each of the first
+    ``batch_size`` requests of an MLA context call.
+
+    The host copies must equal the device lengths the kernel reads
+    (``seq_lens_cuda`` behind ``mla_prepare_ctx_cu_seqlens``, and
+    ``kv_lens_cuda_runtime``). Runs are validated only under
+    ``TLLM_PRIMS_TS_VALIDATE_MLA_CONTEXT=1``. Missing or device-resident lengths
+    keep the offset schedule.
+    """
+    q_lens, kv_lens = meta.seq_lens, meta.kv_lens_runtime
+    if q_lens is None or kv_lens is None or q_lens.is_cuda or kv_lens.is_cuda:
+        return True
+    return bool((q_lens[:batch_size] != kv_lens[:batch_size]).any())
 
 
 def _mla_context_capacities(
@@ -241,6 +336,7 @@ def get_attention_feature_unsupported_reason(
     return None
 
 
+@fmha_lib("prims_ts")
 class PrimsTSFmha(PhasedFmha):
     """Task-scheduled standard/MLA context and decode FMHA library.
 
@@ -281,16 +377,26 @@ class PrimsTSFmha(PhasedFmha):
         self._mla_decode_wrappers: dict[tuple[int, int], "BatchMLADecodePagedTSWrapper"] = {}
         self._mla_decode_plan_capacity: int | None = None
         self._mla_context_wrappers: dict[
-            tuple[int, int, int, str, bool], "BatchPrefillTSWrapper"
+            tuple[int, int, int, str, bool, bool], "BatchPrefillTSWrapper"
         ] = {}
         self._mla_context_plan_profiles: set[_MlaContextPlan] = set()
+        # Leading zero of a single-request MLA context KV indptr, per device.
+        self._kv_indptr_zero: dict[torch.device, torch.Tensor] = {}
+        # MLA context scratch views of the current workspace (`_mla_context_buffer_base`),
+        # keyed by (Q shape, K shape, batch size, quant mode), least recently used first.
+        self._mla_context_buffer_views: OrderedDict[
+            tuple[tuple[int, ...], tuple[int, ...], int, int], dict[str, torch.Tensor]
+        ] = OrderedDict()
+        self._mla_context_buffer_base: tuple[int, int] | None = None
         self._mla_decode_plan_profiles: set[_MlaDecodePlan] = set()
         # Dense MLA's quantization scales are fixed for this layer/model. PrimTS
         # takes host scalars, so read them once during eager warmup, not capture.
         self._mla_fp8_scales: tuple[float, float] | None = None
-        # Decode plans retain views into the shared workspace and are invalidated
-        # whenever its underlying allocation changes.
+        # Decode plans retain views into the shared workspace, which
+        # _update_workspace_allocation keeps on its current allocation: the
+        # allocation they are bound to and the tensor it belongs to.
         self._workspace_allocation: Optional[tuple[object, ...]] = None
+        self._workspace_ref: Optional[weakref.ref[torch.Tensor]] = None
         # Byte range reserved for PrimTS decode scratch within the caller-owned
         # shared FMHA workspace.
         self._decode_workspace_offset_bytes: Optional[int] = None
@@ -818,8 +924,8 @@ class PrimsTSFmha(PhasedFmha):
                 "query device, with at least one element per query element."
             )
         for name, scale in (
-            ("mla_bmm1_scale", fwd.mla_bmm1_scale),
-            ("mla_bmm2_scale", fwd.mla_bmm2_scale),
+            ("bmm1_scale", fwd.bmm1_scale),
+            ("bmm2_scale", fwd.bmm2_scale),
         ):
             if (
                 scale is None
@@ -846,8 +952,8 @@ class PrimsTSFmha(PhasedFmha):
                 )
             # The producer stores the regular BMM1 scale at index 0, and its
             # log2 version at index 1. PrimTS expects the regular scale.
-            bmm1_scale = float(fwd.mla_bmm1_scale.view(-1)[0].item())
-            bmm2_scale = float(fwd.mla_bmm2_scale.view(-1)[0].item())
+            bmm1_scale = float(fwd.bmm1_scale.view(-1)[0].item())
+            bmm2_scale = float(fwd.bmm2_scale.view(-1)[0].item())
             if not all(math.isfinite(scale) and scale > 0 for scale in (bmm1_scale, bmm2_scale)):
                 raise RuntimeError("PrimTS FP8 MLA scales must be finite and positive.")
             self._mla_fp8_scales = (bmm1_scale, bmm2_scale)
@@ -914,7 +1020,16 @@ class PrimsTSFmha(PhasedFmha):
         return sequence_lengths[:batch_size]
 
     def _update_workspace_allocation(self, workspace: torch.Tensor) -> None:
-        """Invalidate plans that retain views into a reallocated workspace."""
+        """Keep the decode plans, which retain views into the workspace, on its current allocation.
+
+        When the workspace grew in place (a shape's preparation resized the same tensor, maybe in
+        another layer), each cached plan's views are bound again on the new allocation without
+        planning: a standard decode plan on the tail its batch reserves, an MLA plan on the whole
+        workspace. Binding allocates nothing and launches no kernel, so it is also safe inside a
+        CUDA graph capture, and every shape planned so far stays planned for capture. A plan whose
+        scratch does not fit is dropped, as are all the plans of another workspace; the next
+        forward of a dropped shape plans it again.
+        """
 
         storage = workspace.untyped_storage()
         allocation = (
@@ -927,9 +1042,21 @@ class PrimsTSFmha(PhasedFmha):
         )
         if allocation == self._workspace_allocation:
             return
+        if self._workspace_ref is None or self._workspace_ref() is not workspace:
+            self._decode_wrappers.clear()
+            self._mla_decode_wrappers.clear()
+        else:
+            root_bytes = workspace.reshape(-1).view(torch.uint8)
+            for batch_size, wrapper in list(self._decode_wrappers.items()):
+                if not _rebind_decode_plan(wrapper, root_bytes):
+                    del self._decode_wrappers[batch_size]
+            for key, wrapper in list(self._mla_decode_wrappers.items()):
+                if not _rebind_mla_decode_plan(wrapper, root_bytes):
+                    del self._mla_decode_wrappers[key]
         self._workspace_allocation = allocation
-        self._decode_wrappers.clear()
-        self._mla_decode_wrappers.clear()
+        self._workspace_ref = weakref.ref(workspace)
+        self._mla_context_buffer_views.clear()
+        self._mla_context_buffer_base = None
 
     def _get_or_plan_context_wrapper(
         self,
@@ -1457,6 +1584,36 @@ class PrimsTSFmha(PhasedFmha):
             offset = pad_up(offset + size, _WORKSPACE_ALIGNMENT)
         return layout, offset
 
+    def _mla_context_buffers(
+        self, workspace: torch.Tensor, q: torch.Tensor, k: torch.Tensor, batch_size: int
+    ) -> dict[str, torch.Tensor]:
+        """Views of the context scratch, reused while the workspace and shapes are unchanged.
+
+        Up to `_MLA_CONTEXT_VIEW_CACHE_ENTRIES` shapes keep their views; a replaced
+        workspace drops them all.
+        """
+        base = (workspace.data_ptr(), workspace.numel() * workspace.element_size())
+        views = self._mla_context_buffer_views
+        if base != self._mla_context_buffer_base:
+            # Views of a replaced workspace would keep its memory alive.
+            views.clear()
+            self._mla_context_buffer_base = base
+        key = (tuple(q.shape), tuple(k.shape), batch_size, int(self.attn.quant_mode))
+        buffers = views.get(key)
+        if buffers is not None:
+            views.move_to_end(key)
+            return buffers
+        layout, _ = self._mla_context_workspace_layout(q, k, batch_size)
+        flat = workspace.view(torch.uint8).view(-1)
+        buffers = {
+            name: flat.narrow(0, offset, size).view(dtype).view(shape)
+            for name, (offset, size, dtype, shape) in layout.items()
+        }
+        views[key] = buffers
+        if len(views) > _MLA_CONTEXT_VIEW_CACHE_ENTRIES:
+            views.popitem(last=False)
+        return buffers
+
     def run_mla_context(self, params: FmhaParams) -> None:
         """Run expanded MLA, including cached-prefix and chunk-merge calls."""
         attn, meta, fwd = params.attn, params.meta, params.fwd
@@ -1466,22 +1623,29 @@ class PrimsTSFmha(PhasedFmha):
         q, k, v = params.query_input, params.key_input, params.value_input
         assert q is not None and k is not None and v is not None
         assert params.output is not None
-        layout, _ = self._mla_context_workspace_layout(q, k, params.batch_size)
-        workspace = params.workspace.view(torch.uint8).view(-1)
-        buffers = {
-            name: workspace.narrow(0, offset, size).view(dtype).view(shape)
-            for name, (offset, size, dtype, shape) in layout.items()
-        }
+        buffers = self._mla_context_buffers(params.workspace, q, k, params.batch_size)
         qo_indptr = meta.mla_prepare_ctx_cu_seqlens()
         assert qo_indptr is not None
         kv_indptr = buffers["kv_indptr"]
-        kv_indptr[0].zero_()
         # KV lengths change for each cached-prefill chunk, unlike the Q offsets.
-        torch.cumsum(
-            params.sequence_lengths[: params.batch_size], 0, dtype=torch.int32, out=kv_indptr[1:]
-        )
+        if params.batch_size == 1 and params.sequence_lengths.dtype == torch.int32:
+            # One request: [0, kv_len] in a single copy kernel instead of a fill and a scan.
+            zero = self._kv_indptr_zero.get(q.device)
+            if zero is None:
+                zero = torch.zeros(1, dtype=torch.int32, device=q.device)
+                self._kv_indptr_zero[q.device] = zero
+            torch.cat((zero, params.sequence_lengths[:1]), out=kv_indptr)
+        else:
+            kv_indptr[0].zero_()
+            torch.cumsum(
+                params.sequence_lengths[: params.batch_size],
+                0,
+                dtype=torch.int32,
+                out=kv_indptr[1:],
+            )
         attn._ensure_rope_table_size(meta.max_seq_len)
-        fp8 = QuantMode(attn.quant_mode).has_fp8_kv_cache()
+        # The scratch layout holds FP8 Q/K/V exactly when the KV cache is FP8.
+        fp8 = "q" in buffers
         q_processed, k_processed = (buffers["q"], buffers["k"]) if fp8 else (q, k)
         v_processed = buffers["v"] if fp8 else v
         sm_scale = self._get_bmm1_scale(attn)
@@ -1532,7 +1696,10 @@ class PrimsTSFmha(PhasedFmha):
             mask_type=mask,
             window_left=-1,
         )
-        key = (params.batch_size, q_capacity, kv_capacity, mask, stats is not None)
+        # Fresh and current-chunk causal calls have Sq == Sk for every request,
+        # which admits the zero-offset causal schedule.
+        has_q_offset = mask == "causal" and _mla_context_has_q_offset(meta, params.batch_size)
+        key = (params.batch_size, q_capacity, kv_capacity, mask, stats is not None, has_q_offset)
         wrapper = self._mla_context_wrappers.get(key)
         if wrapper is None:
             if torch.cuda.is_current_stream_capturing():
@@ -1558,6 +1725,7 @@ class PrimsTSFmha(PhasedFmha):
                 packed_query=True,
                 mask_type=mask,
                 lse_mode="base2" if stats is not None else "none",
+                has_q_offset=has_q_offset,
             )
             # Planning needs only the scale operand kinds. Do not retain views
             # of the profiling workspace; every run supplies its current scales.
@@ -1588,7 +1756,8 @@ class PrimsTSFmha(PhasedFmha):
             lse=lse,
             softmax_scale=softmax_scale,
             output_scale=output_scale,
-            validate=False,
+            validate=os.environ.get(_VALIDATE_MLA_CONTEXT_ENV) == "1"
+            and not torch.cuda.is_current_stream_capturing(),
         )
 
     def run_context(self, params: FmhaParams) -> None:
@@ -1895,7 +2064,7 @@ class PrimsTSFmha(PhasedFmha):
             softmax_scale=softmax_scale,
             output_scale=output_scale,
         )
-        plan_state = wrapper._plan_state
+        plan_state = wrapper.plan_state
         if plan_state is None:
             raise RuntimeError("PrimTS decode wrapper has no compiled plan.")
         # Only the fused global-memory reducer consumes the split-KV counter.

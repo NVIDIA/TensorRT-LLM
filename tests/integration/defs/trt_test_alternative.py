@@ -149,12 +149,14 @@ def altered_env(**kwargs):
 if is_linux():
     Popen = subprocess.Popen
 
-    def list_process_sid(sid: int):
+    def list_process_sid(sid: int) -> list[int]:
         current_uid = os.getuid()
 
         pids = []
         for proc in psutil.process_iter(['pid', 'uids']):
-            if current_uid in proc.info['uids']:
+            # psutil returns None when it cannot read a process's UIDs.
+            uids = proc.info['uids']
+            if uids is not None and current_uid in uids:
                 try:
                     if os.getsid(proc.pid) == sid:
                         pids.append(proc.pid)
@@ -426,7 +428,7 @@ def check_output(*popenargs, timeout=None, start_new_session=True, **kwargs):
                                                process.args,
                                                output=stdout,
                                                stderr=stderr)
-    return stdout.decode()
+    return stdout.decode() if isinstance(stdout, bytes) else stdout
 
 
 def make_clean_dirs(path):

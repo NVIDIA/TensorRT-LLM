@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Steady one-model MTP decode prepare: the staging kernel writes what the full prepare pass writes, the
-recorded batch / block-table key invalidate on any change, and consecutive steady prepare_inputs steps hand
-the model what forced full passes hand it."""
+"""Check MTP staging against full input preparation for stable and changing batches.
+
+The tests cover graph padding, admissions, sampler waits and record invalidation.
+"""
 
 import types
 from contextlib import nullcontext
@@ -21,13 +22,20 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.kernels.spec_step_copies.op import slot_scatter_supported
 from tensorrt_llm._torch.pyexecutor import steady_spec_prepare
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
-from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import DecoderInputBuffers
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
+    DecoderInputBuffers,
+    DecoderInputPreparer,
+)
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import SteadyMtpPrepare, stage_steady_inputs
+from tensorrt_llm._torch.speculative.interface import (
+    FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpecMetadata,
+)
 from tensorrt_llm._torch.speculative.spec_sampler_base import (
     SampleStateTensorsSpec,
     SpecSampler,
@@ -139,9 +147,16 @@ def test_staging_kernel_matches_full_pass(mrope, b, t, block, host_slab, loads_f
         assert torch.equal(static_pos[..., :n], pos_ref)
 
 
-@pytest.mark.parametrize("host_slab", [False, True])
-@pytest.mark.parametrize("b,t", [(1, 2), (5, 7)])
-@pytest.mark.parametrize("mode", ["legacy", "loads_first", "padded", "output_rows", "admit"])
+@pytest.mark.parametrize(
+    "mode,b,t,host_slab",
+    [
+        (mode, b, t, host_slab)
+        for mode in ("legacy", "loads_first", "padded", "output_rows", "admit")
+        for b, t in ((1, 2), (5, 7))
+        for host_slab in (False, True)
+    ]
+    + [("mixed", 2, 4, True)],
+)
 def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
     """With an RNG slab the kernel writes SpecMetadata's Philox buffers exactly as
     _populate_request_rng_state uploads them: request_* per request, and row j of request r as
@@ -165,7 +180,8 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
     )
     rng_slab = torch.tensor(seeds + offsets, dtype=torch.int64).pin_memory()
     from_host = mode == "admit"
-    host_tokens = list(range(b * t)) if from_host else []
+    num_new = 1 if mode == "mixed" else None
+    host_tokens = list(range((b if from_host else num_new or 0) * t))
     slab = torch.tensor(slots + positions + host_tokens, dtype=torch.int32).pin_memory()
     rows = _with_output_rows(dev, slots).rows if mode == "output_rows" else None
     stage_steady_inputs(
@@ -182,6 +198,7 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
         loads_first=mode != "legacy",
         num_rows=num_rows,
         from_host=from_host,
+        num_new=num_new,
         rows=rows,
         rng_slab=rng_slab if host_slab else rng_slab.cuda(),
         rng_buffers=rng_buffers,
@@ -200,9 +217,12 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
 
 def _rng_meta():
     """Just enough of SpecMetadata to run _populate_request_rng_state."""
-    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm._torch.pyexecutor.sampler.seed_manager import (
+        DEFAULT_SAMPLING_SEED,
+        _SeedManager,
+    )
 
-    meta = types.SimpleNamespace(
+    return types.SimpleNamespace(
         is_all_greedy_sample=False,
         max_num_requests=BATCH,
         request_seeds=None,
@@ -211,12 +231,9 @@ def _rng_meta():
         offsets=None,
         temperatures=None,
         pack_rng_uploads=False,
-        _rng_window_counter={},
-        _rng_slot_owner={},
+        _rng_state=_SeedManager(global_seed=DEFAULT_SAMPLING_SEED),
         rng_accept_slot=3,
     )
-    meta._take_rng_window_offsets = lambda *args: SpecMetadata._take_rng_window_offsets(meta, *args)
-    return meta
 
 
 @pytest.mark.parametrize("uniform", [True, False], ids=["deferred", "uploaded"])
@@ -298,7 +315,7 @@ def test_populate_before_stage_matches_the_upload(uniform):
             ("offsets", sum(rows)),
         ):
             assert torch.equal(getattr(staged, name)[:n], getattr(uploaded, name)[:n]), (step, name)
-        assert staged._rng_window_counter == uploaded._rng_window_counter
+        assert staged._rng_state.snapshot_state() == uploaded._rng_state.snapshot_state()
 
 
 def _manager(pools=2, rows=4, max_blocks=16):
@@ -364,7 +381,8 @@ def _request(rid, slot, **overrides):
     return types.SimpleNamespace(**fields)
 
 
-def test_recorded_batch_matches_only_itself():
+@pytest.fixture
+def recorded_batch() -> tuple[SteadyMtpPrepare, list, types.SimpleNamespace, object, int]:
     t = 4
     state = SteadyMtpPrepare(
         max_batch_size=BATCH,
@@ -374,7 +392,9 @@ def test_recorded_batch_matches_only_itself():
         has_static_inputs=False,
     )
     attn = types.SimpleNamespace(
-        is_cuda_graph=True, seq_lens_kv=torch.full((BATCH,), t, dtype=torch.int32)
+        is_cuda_graph=True,
+        padded_num_tokens=None,
+        seq_lens_kv=torch.full((BATCH,), t, dtype=torch.int32),
     )
     spec = object()
     requests = [_request(5, 2), _request(6, 0)]
@@ -390,9 +410,12 @@ def test_recorded_batch_matches_only_itself():
         spec_metadata=spec,
         static_tensors=None,
     )
-    dev = SampleStateTensorsSpec(
-        new_tokens=None, next_draft_tokens=object(), new_tokens_lens=object()
-    )
+    return state, requests, attn, spec, t
+
+
+def test_recorded_batch_matches_only_itself(recorded_batch: tuple) -> None:
+    state, requests, attn, spec, t = recorded_batch
+    dev = _previous_step_tensors(torch.Generator(device="cuda"), t)
 
     def matches(reqs=requests, attn_metadata=attn, draft=t - 1):
         return state.matches(reqs, attn_metadata, spec, dev, draft)
@@ -405,6 +428,69 @@ def test_recorded_batch_matches_only_itself():
     assert not matches(draft=t - 2)
     state.invalidate()
     assert not matches()
+
+
+def test_dynamic_batch_eligibility(recorded_batch: tuple) -> None:
+    state, requests, attn, spec, t = recorded_batch
+    for request in requests:
+        request.is_cuda_graph_dummy = False
+    stored = _previous_step_tensors(torch.Generator(device="cuda"), t)
+    state.zero_copy = True
+    assert state.matches_dynamic(requests[::-1], attn, spec, stored, t - 1) is None
+    state.steady_decode_prepare = True
+    for obj, attr, value in (
+        (state, "zero_copy", False),
+        (state, "use_mrope", True),
+        (attn, "padded_num_tokens", 8),
+    ):
+        with patch.object(obj, attr, value):
+            assert state.matches_dynamic(requests[::-1], attn, spec, stored, t - 1) is None
+    # This test only checks eligibility and never launches the staging kernel.
+    assert state.matches_dynamic(requests[::-1], attn, spec, stored, t - 1) == (2, 0)
+    assert state.matches_dynamic(requests, attn, object(), stored, t - 1) is None
+    assert state.matches_dynamic(requests, attn, spec, stored, t - 2) is None
+    requests[0].py_batch_idx = None
+    requests[0].py_draft_tokens = [17] * (t - 1)
+    assert state.matches_dynamic(requests[::-1], attn, spec, stored, t - 1) is None
+    assert state.matches_dynamic(requests, attn, spec, stored, t - 1) == (2, 1)
+    for slot in (-1, SLOTS):
+        with patch.object(requests[0], "py_seq_slot", slot):
+            assert state.matches_dynamic(requests, attn, spec, stored, t - 1) is None
+    requests[0].py_draft_tokens.pop()
+    assert state.matches_dynamic(requests, attn, spec, stored, t - 1) is None
+
+
+def test_dynamic_padding_eligibility(recorded_batch: tuple) -> None:
+    state, requests, attn, spec, t = recorded_batch
+    state.steady_decode_prepare = state.zero_copy = True
+    stored = _previous_step_tensors(torch.Generator(device="cuda"), t)
+    pad = _request(
+        7,
+        1,
+        is_dummy=True,
+        is_cuda_graph_dummy=True,
+        is_attention_dp_dummy=False,
+        py_draft_tokens=[0] * (t - 1),
+        max_beam_num_tokens=9,
+        py_num_compressed_tokens=0,
+    )
+    batch = [requests[0], pad]
+    assert state.matches_dynamic(batch, attn, spec, stored, t - 1) == (1, 0)
+    for flag in ("is_attention_dp_dummy", "py_needs_onehot_draft_probs"):
+        with patch.object(pad, flag, True):
+            assert state.matches_dynamic(batch, attn, spec, stored, t - 1) is None
+    for request in batch:
+        request.py_prompt_len = 1
+    state.update_dynamic(batch, steady_spec_prepare.DynamicBatch(1, 0))
+    assert state._padding_matches(batch)
+    pad.py_num_compressed_tokens += 1
+    assert not state._padding_matches(batch)
+    # The same padding object now has one fewer cached token, with no change in row count.
+    change = state.matches_dynamic(batch, attn, spec, stored, t - 1)
+    assert change is not None
+    state.update_dynamic(batch, change)
+    assert state.record.padding_num_cached == [7]
+    assert state.record.padding_kv_lens.tolist() == [7 + t]
 
 
 @pytest.mark.parametrize("use_mrope", [False, True])
@@ -492,6 +578,8 @@ def _step_state(preparer, inputs, attn_metadata, spec_metadata, b, t):
         "seq_lens",
         "request_ids",
         "draft_tokens",
+        "real_draft_rows",
+        "draft_prob_lens",
         "gather_ids",
     ):
         state[f"spec.{name}"] = getattr(spec_metadata, name)
@@ -565,17 +653,41 @@ def _sample_stores(sampler, stored, requests):
     return state.device
 
 
-@pytest.mark.parametrize("mode", ["plain", "tp", "attention_dp_padded"])
-def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
+@pytest.mark.parametrize(
+    "mode,draft_len",
+    [
+        ("plain", 3),
+        ("tp", 3),
+        ("attention_dp_padded", 3),
+        ("dynamic", 1),
+        ("dynamic", 8),
+        ("pageable", 3),
+    ],
+)
+def test_prepare_inputs_steady_steps_match_forced_full_passes(
+    mode: str, draft_len: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Steady decode steps of DecoderInputPreparer on real TrtllmAttentionMetadata hand the model
     what forced full passes hand it; with steady_decode_prepare also with attention DP padding and
     at new requests' first steps."""
-    draft_len, tokens_per_block = 3, 16
+    tokens_per_block = 16
     t = draft_len + 1
+    pinned = mode != "pageable" and steady_spec_prepare.prefer_pinned()
+    if mode == "dynamic" and not pinned:
+        pytest.skip("Mixed staging requires pinned slabs")
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
+    rejection = mode == "tp" or attention_dp or mode == "dynamic"
+    # Exercise both one-hot writes and forced acceptance on mixed batches.
+    force_accept = opted_in and draft_len > 1
+    first_mask = [False, True, False] if force_accept else None
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
+
+    class SteadyMetadata(SpecMetadata):
+        supports_steady_prepare = not attention_dp
+
     config = decoder_config(
-        spec_config=MTPDecodingConfig(max_draft_len=draft_len),
+        spec_config=MTPDecodingConfig(max_draft_len=draft_len, use_rejection_sampling=rejection),
         spec_decode_fast_paths=not attention_dp,
         enable_attention_dp=attention_dp,
         steady_decode_prepare=opted_in,
@@ -653,27 +765,34 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 fusible_engram_hook=None,
                 take_agreed_replay_key=lambda _: None,
             )
-            preparer.attach_cuda_graph_runners(enabled_graph_runner, None)
+            with patch.object(steady_spec_prepare, "prefer_pinned", return_value=pinned):
+                preparer.attach_cuda_graph_runners(enabled_graph_runner, None)
             assert preparer._steady_mtp is not None
             metadata = DecoderMetadata(
                 config=config,
                 mapping=Mapping(),
                 model=model,
                 buffers=preparer._buffers,
-                attention_runtime_features=AttentionRuntimeFeatures(),
+                attention_runtime_features=AttentionRuntimeFeatures(
+                    has_speculative_draft_tokens=True
+                ),
             )
             metadata.keep_steady_growth_blocks = preparer.steady_decode_prepare_enabled
             attn_metadata = metadata.setup_attention(manager).create_cuda_graph_metadata(
                 len(rows), False, draft_len
             )
             assert type(attn_metadata) is TrtllmAttentionMetadata
-            spec_metadata = Mock(
-                _force_non_greedy_for_capture=False,
-                context_prompt_lookahead_tokens=None,
-                supports_steady_prepare=not attention_dp,
+            spec_metadata = SteadyMetadata(
+                max_num_requests=len(rows),
+                num_seq_slots=SLOTS,
+                max_draft_len=draft_len,
+                max_total_draft_tokens=draft_len,
                 runtime_draft_len=draft_len,
+                use_rejection_sampling=rejection,
+                vocab_size=16 if mode == "dynamic" else 0,
             )
-            spec_metadata.dp_num_tokens = lambda spec=spec_metadata: spec.num_tokens
+            if spec_metadata.vocab_size:
+                spec_metadata.prepare_rejection_sampling_buffers()
             arms[arm] = (preparer, attn_metadata, spec_metadata)
         # Both arms start from the same metadata buffer contents.
         steady_fields, full_fields = (vars(arms[arm][1]) for arm in ("steady", "full"))
@@ -683,6 +802,22 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 if value.data_ptr() != twin.data_ptr():
                     value.zero_()
                     twin.zero_()
+
+        if mode in ("dynamic", "pageable") or attention_dp:
+            _compare_dynamic_steps(
+                arms,
+                rows,
+                manager,
+                resource_manager,
+                t,
+                exchanges if attention_dp else None,
+                pinned=pinned,
+            )
+            if mode == "dynamic":
+                return
+            exchanges.clear()
+            for preparer, _, _ in arms.values():
+                preparer._steady_mtp.invalidate()
 
         # Accepted tokens per request and step. None: request 1 re-pages its last block (which holds
         # draft slots only) and no request advances, so that is the batch's only block-table change.
@@ -745,6 +880,10 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 if joining:
                     for request in requests:
                         request.py_batch_idx = None
+                if first_mask and (step == 0 or joining):
+                    # Both arms share requests. Restore the first step's mask for each arm.
+                    for request, real in zip(requests, first_mask, strict=True):
+                        request.py_real_draft_len = draft_len if real else 0
                 if use_stores:
                     previous = _sample_stores(sampler, stored, requests)
                 wait_patch = (
@@ -788,6 +927,21 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                         prepared.kwargs, enable_spec_decode=True, runtime_draft_len=draft_len
                     )
                 torch.cuda.synchronize()
+                if first_mask:
+                    expected = first_mask if step == 0 or joining else [True] * len(requests)
+                    if rejection:
+                        # The first steady step verifies local proposals for every admitted row.
+                        assert spec_metadata.draft_prob_lens is not None
+                        assert spec_metadata.draft_prob_lens.tolist() == [
+                            draft_len if real else 0 for real in expected
+                        ] + [0] * (len(rows) - len(requests)), (arm, step)
+                    assert spec_metadata.real_draft_rows is not None
+                    # Every alias of the graph padding request must use the same count.
+                    expected = expected + [True] * (len(rows) - len(requests))
+                    assert spec_metadata.real_draft_rows[: len(rows)].tolist() == expected, (
+                        arm,
+                        step,
+                    )
                 assert steady.called == (arm == "steady" and step in steady_steps), (arm, step)
                 if steady.called:
                     copied.append(copy.called)
@@ -796,6 +950,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
                 states[arm] = _step_state(
                     preparer, inputs, attn_metadata, spec_metadata, len(rows), t
                 )
+                if opted_in:
+                    assert preparer.has_previous_device_draft == (not idle)
                 if use_stores:
                     wait_event.assert_any_call(torch.cuda.current_stream(), previous.stores_ready)
                     expected_ids = stored.new_tokens[:t, previous_slots, 0].T.reshape(-1)
@@ -829,5 +985,237 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(mode):
             opted_in and step not in joins and not (sampler is not None and step == 2)
             for step in steady_steps
         ], by_row
+        if mode == "tp":
+            _check_record_lifecycle(
+                arms["steady"],
+                batch,
+                manager,
+                resource_manager,
+                _previous_step_tensors(gen, t),
+                draft_len,
+            )
     finally:
         manager.shutdown()
+
+
+def _check_record_lifecycle(
+    arm: tuple[DecoderInputPreparer, TrtllmAttentionMetadata, SpecMetadata],
+    batch: ScheduledRequests,
+    manager: KVCacheManagerV2,
+    resources: ResourceManager,
+    stored: SampleStateTensorsSpec,
+    draft_len: int,
+) -> None:
+    """A non-speculative pass can overwrite the shared buffers of a recorded batch."""
+    preparer, attn, spec = arm
+    state = preparer._steady_mtp
+    assert state is not None and state.record is not None
+    requests = batch.generation_requests
+    drafts = [request.py_draft_tokens for request in requests]
+    for request in requests:
+        request.py_draft_tokens = []
+    preparer.prepare_inputs(
+        batch,
+        manager,
+        attn,
+        resource_manager=resources,
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        is_dummy=False,
+    )
+    assert state.record is None
+
+    for request, tokens in zip(requests, drafts):
+        request.py_draft_tokens = tokens
+        request.py_batch_idx = request.py_seq_slot
+    with (
+        patch.object(preparer, "_apply_steady_mtp_fast_prepare") as fast,
+        patch.object(preparer, "_record_steady_mtp", wraps=preparer._record_steady_mtp) as record,
+    ):
+        preparer.prepare_inputs(
+            batch,
+            manager,
+            attn,
+            spec,
+            stored,
+            resource_manager=resources,
+            enable_spec_decode=True,
+            runtime_draft_len=draft_len,
+            is_dummy=False,
+        )
+    fast.assert_not_called()
+    assert state.record is not None
+
+    # Recheck the same eligible pass with each incompatible layout in isolation.
+    args = record.call_args.args
+    host = args[1]
+    assert not host.locality_domain_reorder and attn.num_contexts == batch.num_context_requests == 0
+    state.invalidate()
+    host.locality_domain_reorder = True
+    preparer._record_steady_mtp(*args)
+    assert state.record is None
+    host.locality_domain_reorder = False
+    # Some backends count extend requests as chunked context rows.
+    attn.num_contexts = len(requests)
+    preparer._record_steady_mtp(*args)
+    assert state.record is None
+
+
+def _compare_dynamic_steps(
+    arms: dict,
+    rows: list,
+    manager: KVCacheManagerV2,
+    resources: ResourceManager,
+    t: int,
+    exchanges: list | None,
+    *,
+    pinned: bool,
+) -> None:
+    """Compare every step with a full prepare, including the first steady step after a join."""
+    a, b, c = rows[:3]
+    if len(rows) > 3:
+        pad = rows[-1]
+    else:
+        (pad,) = manager.add_dummy_requests(
+            [9], token_nums=[1], is_gen=True, max_num_draft_tokens=t - 1
+        )
+        pad.is_cuda_graph_dummy = True
+    batch = ScheduledRequests()
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    producer = torch.cuda.Stream()
+    previous_slots = [5, 2, 7]
+    a.py_draft_tokens = list(range(41, 41 + t - 1))
+    c.py_draft_tokens = list(range(81, 81 + t - 1))
+    # Shrink, admit one request, verify, then admit two requests in front of a survivor.
+    schedule = [
+        ([a, b, c], 0),
+        ([c, b], 0),
+        ([a, c, b], 1),
+        ([a, c, b], 0),
+        ([b], 0),
+        ([c, a, b], 2),
+        ([a, b, c], 0),
+    ]
+    # A record, a shrink and one mixed arrival exercise dispatch with pageable slabs.
+    if not pinned:
+        schedule = schedule[:3]
+    history = {name: {r.py_seq_slot: t - 1 for r in (a, b, c)} for name in arms}
+    for step, (live, num_new) in enumerate(schedule):
+        batch.generation_requests = live + [pad] * (len(rows) - len(live))
+        stored = _previous_step_tensors(gen, t)
+        previous = _with_output_rows(stored, previous_slots)
+        previous.stores_ready = torch.cuda.Event()
+        # Publish slot stores on a separate stream. The output rows remain on the main stream.
+        producer.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(producer):
+            previous.new_tokens = stored.new_tokens.clone()
+            previous.next_draft_tokens = stored.next_draft_tokens.clone()
+            previous.new_tokens_lens = stored.new_tokens_lens.clone()
+            previous.stores_ready.record()
+        states = {}
+        for name, (preparer, attn, spec) in arms.items():
+            if name == "full":
+                preparer._steady_mtp.invalidate()
+            # The two arms share request objects, but must carry their own history across reorders.
+            for index, request in enumerate(live):
+                request.py_real_draft_len = (
+                    0 if index < num_new else history[name][request.py_seq_slot]
+                )
+            expected_probs = None
+            if not preparer._mark_real_drafts or spec.draft_probs is not None:
+                # Distinct proposals expose a stale joining slot or a clobbered verifier.
+                probs = spec.draft_probs
+                proposals = torch.eye(spec.vocab_size, device=probs.device)
+                probs.copy_(proposals[1 : len(probs) + 1, None, :])
+                expected_probs = probs.clone()
+                if not preparer._mark_real_drafts:
+                    for request in live[:num_new]:
+                        expected_probs[request.py_seq_slot] = proposals[0]
+            for request in live[:num_new]:
+                request.py_batch_idx = None
+                request.py_needs_onehot_draft_probs = True
+            with (
+                patch.object(
+                    preparer,
+                    "_apply_steady_mtp_fast_prepare",
+                    wraps=preparer._apply_steady_mtp_fast_prepare,
+                ) as fast,
+                patch.object(
+                    torch.cuda.Stream,
+                    "wait_event",
+                    autospec=True,
+                    side_effect=torch.cuda.Stream.wait_event,
+                ) as wait,
+                patch.object(
+                    steady_spec_prepare, "stage_steady_inputs", wraps=stage_steady_inputs
+                ) as stage,
+            ):
+                order = Mock()
+                order.attach_mock(wait, "wait")
+                order.attach_mock(stage, "stage")
+                prepared = preparer.prepare_inputs(
+                    batch,
+                    manager,
+                    attn,
+                    spec,
+                    previous,
+                    resource_manager=resources,
+                    enable_spec_decode=True,
+                    runtime_draft_len=t - 1,
+                    is_dummy=False,
+                )
+            # Without pinned memory every changed batch falls back. A full mixed step
+            # cannot seed the next steady step, either.
+            assert fast.called == (name == "steady" and step > 0 and pinned)
+            wait.assert_any_call(torch.cuda.current_stream(), previous.stores_ready)
+            if fast.called:
+                events = [
+                    method
+                    for method, args, _ in order.mock_calls
+                    if method == "stage" or (method == "wait" and args[1] is previous.stores_ready)
+                ]
+                # A row reader can stage before the producer finishes. A store reader cannot.
+                assert events == (["stage", "wait"] if step == 3 else ["wait", "stage"])
+                dynamic = fast.call_args.kwargs["dynamic"]
+                if step == 3:
+                    assert dynamic is None
+                else:
+                    assert dynamic == (len(live), num_new)
+            for request in live:
+                assert request.py_batch_idx == request.py_seq_slot
+                assert not request.py_needs_onehot_draft_probs
+            if expected_probs is not None:
+                assert torch.equal(spec.draft_probs, expected_probs), (name, step)
+            if preparer._mark_real_drafts:
+                history[name] = {r.py_seq_slot: r.py_real_draft_len for r in live}
+                assert spec.real_draft_rows.tolist() == [False] * num_new + [True] * (
+                    len(rows) - num_new
+                )
+                if spec.use_rejection_sampling:
+                    assert spec.draft_prob_lens.tolist() == (
+                        [0] * num_new
+                        + [t - 1] * (len(live) - num_new)
+                        + [0] * (len(rows) - len(live))
+                    )
+                if fast.called:
+                    assert preparer._steady_mtp.record.has_placeholder_drafts == bool(num_new)
+            inputs = preparer.preprocess_inputs(
+                prepared.kwargs, enable_spec_decode=True, runtime_draft_len=t - 1
+            )
+            states[name] = _step_state(preparer, inputs, attn, spec, len(rows), t)
+            # Full mixed passes clear the skip key. A steady pass must key the actual page table.
+            keys = states[name].pop("attn._steady_block_table_keys")
+            if not fast.called and num_new:
+                assert keys == (None, None)
+            else:
+                assert keys == (manager.batch_block_table_key(attn.request_ids), None)
+            states[name]["previous_ids"] = preparer.previous_request_ids
+        if exchanges is not None:
+            assert len(exchanges) == 2 * (step + 1), (step, exchanges)
+        mismatches = [
+            key for key in states["full"] if not _same(states["full"][key], states["steady"][key])
+        ]
+        assert not mismatches, (step, mismatches)
+        previous_slots = [request.py_seq_slot for request in live]
+    if len(rows) == 3:
+        manager.free_resources(pad)

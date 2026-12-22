@@ -135,9 +135,6 @@ linuxPkgName = ( env.targetArch == AARCH64_TRIPLE ? "tensorrt-llm-sbsa-release-s
 // [base_image_name]-[arch]-[os](-[python_version])-[trt_version]-[torch_install_type]-[stage]-[date]-[mr_id]
 LLM_DOCKER_IMAGE = env.dockerImage
 X86_64_DOCKER_IMAGE = LLM_DOCKER_IMAGE.replace("aarch64", "x86_64").replace("sbsa", "x86_64")
-LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE = env.wheelDockerImagePy310
-LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE = env.wheelDockerImagePy312
-LLM_WHEEL_DOCKER_IMAGE = env.wheelDockerImage
 
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
 ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
@@ -148,17 +145,24 @@ ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
 // credential, the one the pipelines publish build artifacts and test results with and that
 // trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
 LLM_ARTIFACTS_CREDENTIALS_ID = LLM_ARTIFACTS_LOCATIONS.aws.credential
+// Credential with which pip signs in to the index of internal packages, such as trt-test-db, on
+// artifactory.nvidia.com, through trtllm_utils.installFromTensorrtPypi and
+// downloadFromTensorrtPypi. The pull credential above cannot read that index.
+TENSORRT_PYPI_CREDENTIALS_ID = LLM_ARTIFACTS_CREDENTIALS_ID
+
+// Proxy for nvcr.io on artifactory.nvidia.com. Its "docker" repository does not proxy nvcr.io.
+NVCR_PROXY_PREFIX = "${ARTIFACTORY_DOCKER_HOST}/nvcr-remote/"
 
 // DLFW torch image
-DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.11-py3"
+DLFW_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/pytorch:26.11-py3"
 
 MODEL_EXPRESS_VERSION = "0.5.1"
-MODEL_EXPRESS_SERVER_IMAGE = "urm.nvidia.com/docker/nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
+MODEL_EXPRESS_SERVER_IMAGE = "${NVCR_PROXY_PREFIX}nvidia/ai-dynamo/modelexpress-server:${MODEL_EXPRESS_VERSION}"
 MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-alpine"
 
 //Ubuntu base image
-UBUNTU_22_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:22.04"
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
+UBUNTU_26_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:26.04"
 
 POD_TIMEOUT_SECONDS_TEST = env.podTimeoutSeconds ? env.podTimeoutSeconds : "21600"
 POD_TIMEOUT_SECONDS_BUILD = env.podTimeoutSeconds ? env.podTimeoutSeconds : "43200"
@@ -219,10 +223,13 @@ SLURM_MEMORY_LIMIT = "12Gi"
 
 TESTER_CORES = "12"
 TESTER_MEMORY = "96Gi"
+FLASHINFER_CCACHE_DEFAULT = '${TRTLLM_FLASHINFER_CCACHE:-1}'
 
 // Whole-core budget shared by pod CPU limits and CPU-only pytest thread limits.
-TESTER_CPU_ONLY_CORES = "2"
-TESTER_CPU_ONLY_MEMORY = "12Gi"
+TESTER_CPU_ONLY_CORES = "8"
+// CPU the scheduler reserves for a CPU-only pod; the pod uses idle node CPU up to its limit.
+TESTER_CPU_ONLY_CORES_REQUEST = "4"
+TESTER_CPU_ONLY_MEMORY = "64Gi"
 
 CCACHE_DIR = env.targetArch == AARCH64_TRIPLE ?
     "/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache_aarch64" :
@@ -363,13 +370,19 @@ def getShortenedJenkinsInstanceName() {
     return trtllm_utils.getShortenedInstanceName(env.JENKINS_URL ?: Jenkins.instance.rootUrl)
 }
 
+// A ModelExpress stage runs the donor/receiver tests with Redis and a ModelExpress server: as
+// pod sidecars on Kubernetes, and as job steps on Slurm, which only the sbatch runner starts.
+def isModelExpressStage(String stageName) {
+    return stageName.contains("-ModelExpress-")
+}
+
 def isCbtsStage(String stageName) {
     // The pipeline-level kill switch is propagated by L0_MergeRequest.groovy.
     if (!(testFilter[(CBTS_COVERAGE)] ?: false)) {
         return false
     }
-    // PerfSanity stages skip coverage to avoid skewing measurements.
-    if (stageName.contains("Perf")) {
+    // Skip performance measurements and keep functional-only disaggregated tests eligible.
+    if (stageName.contains("Perf") && !stageName.contains("-Disagg-PerfSanity-FUNCTIONAL-ONLY-")) {
         return false
     }
     if (stageName.contains("-Ray-")) {
@@ -377,10 +390,6 @@ def isCbtsStage(String stageName) {
     }
     // Skip stages with no product Python coverage: TensorRT (legacy) and CPP (gtest).
     if (stageName.contains("TensorRT") || stageName.contains("CPP")) {
-        return false
-    }
-    // The context channel is limited to a single node.
-    if (stageName.contains("_Nodes")) {
         return false
     }
     return !CBTS_EXCLUDE_STAGES.contains(stageName)
@@ -410,6 +419,31 @@ def scpFromRemoteCmd(Map remote, String remotePath, String localPath) {
         return "scp -i ${remote.privateKeyPath} ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
     }
     return "sshpass -p '${remote.passwd}' scp ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
+}
+
+// Return-status failures need an explicit retry loop; only publish validated archives.
+def pullCbtsCoverageArchive(pipeline, Map remote, String remoteArchive, String localArchive, String stageName) {
+    def gotArchive = false
+    for (int attempt = 1; attempt <= 3 && !gotArchive; attempt++) {
+        def partial = "${localArchive}.partial"
+        sh "rm -f '${partial}'"
+        def transferStatus = Utils.exec(
+            pipeline,
+            script: scpFromRemoteCmd(remote, remoteArchive, partial),
+            returnStatus: true,
+            numRetries: 1,
+        )
+        gotArchive = transferStatus == 0 && sh(
+            returnStatus: true,
+            script: "tar tzf '${partial}' >/dev/null && " +
+                "mv '${partial}' '${localArchive}'",
+        ) == 0
+        if (!gotArchive && attempt < 3) {
+            echo "CBTS: coverage transfer attempt ${attempt} failed for ${stageName}; retrying."
+            sleep(time: 5 * attempt, unit: 'SECONDS')
+        }
+    }
+    return gotArchive
 }
 
 // Print the last `lines` lines of the remote Slurm job log file to the console when the Slurm job fails.
@@ -593,6 +627,39 @@ def collectSlurmTimeoutEvidence(def pipeline, Map remote, String remoteLogPath, 
     }
 }
 
+// A successful SLURM verdict stands only on the results its final copy brought back: a
+// results.xml left by a progress snapshot may be partial. Empty CBTS shards emit
+// results-cbts-empty.xml instead of results.xml.
+def requireFinalSlurmResults(String stageName, String finalXmlMarker) {
+    def hasResults = (fileExists("${stageName}/results.xml") && readFile("${stageName}/results.xml").trim()) ||
+        (fileExists("${stageName}/results-cbts-empty.xml") && readFile("${stageName}/results-cbts-empty.xml").trim())
+    if (!fileExists(finalXmlMarker) || !hasResults) {
+        throw new InfraFailure("The final test results of ${stageName} were not copied back; refusing to report success.",
+            null, InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-final-results-missing>")
+    }
+}
+
+def uploadPhaseTimeline(String llmSrc, String timelineFile, String stageName, String executionMode, String postTag = "", List extraEnv = []) {
+    if (!llmSrc || !timelineFile) {
+        return
+    }
+    try {
+        withEnv(extraEnv + [
+            "PHASE_TIMELINE_SCRIPT=${llmSrc}/jenkins/scripts/phase_timeline.py",
+            "PHASE_TIMELINE_FILE=${timelineFile}",
+            "PHASE_TIMELINE_STAGE_NAME=${stageName ?: ''}",
+            "PHASE_TIMELINE_EXECUTION_MODE=${executionMode ?: ''}",
+            "PHASE_TIMELINE_ATTEMPT_TAG=${postTag ?: ''}",
+        ]) {
+            sh(label: "Upload phase timeline", script: '[ -f "$PHASE_TIMELINE_FILE" ] && [ -f "$PHASE_TIMELINE_SCRIPT" ] && timeout 60 python3 "$PHASE_TIMELINE_SCRIPT" upload || true')
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "[PhaseTimeline] ${stageName}: upload skipped (${e.message})"
+    }
+}
+
 // `postTag` uniquifies the uploaded tar filename, the Artifactory guard key and
 // the locally-staged result XMLs when the same stageName is uploaded more than
 // once in a build (e.g. SLURM infra-failure retries). First attempt passes "".
@@ -642,12 +709,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             if (archiveStatus != 0) {
                                 echo "CBTS: no coverage archive created for ${stageName} (remote status ${archiveStatus})."
                             } else {
-                                def gotArchive = Utils.exec(
-                                    pipeline,
-                                    script: scpFromRemoteCmd(remote, "${remoteWs}/${cbtsArchive}", "${cbtsLocalDir}/"),
-                                    returnStatus: true,
-                                    numRetries: 3,
-                                ) == 0
+                                def gotArchive = pullCbtsCoverageArchive(
+                                    pipeline, remote, "${remoteWs}/${cbtsArchive}",
+                                    "${cbtsLocalDir}/${cbtsArchive}", stageName)
                                 if (gotArchive) {
                                     // Aggregation flattens directories; tag retry filenames too.
                                     def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|'" : ""
@@ -706,7 +770,7 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
     // junit() uses local XML files already downloaded by the final progress snapshot.
     def hasLocalResults = sh(script: "ls ${stageName}/results*.xml 2>/dev/null | wc -l", returnStdout: true).trim().toInteger() > 0
     if (hasLocalResults && !suppressTestReporting) {
-        junit(allowEmptyResults: true, testResults: "${stageName}/results*.xml")
+        junit(allowEmptyResults: true, testResults: "${stageName}/results*.xml", keepProperties: true)
     } else if (suppressTestReporting) {
         echo "[INFRA-RETRY] ${stageName}${postTag}: suppressing junit() because a retry is still planned"
     }
@@ -758,8 +822,18 @@ def computeFatSqshPath(String fatSqshDir, String llmTarArtifactPath, String fatB
     return [name: name, path: "${fatSqshDir}/${name}.sqsh"]
 }
 
+def escapeShellDoubleQuoted(def value) {
+    return (value?.toString() ?: '')
+        .replace('\\', '\\\\')    // Backslash
+        .replace('"', '\\"')      // Double quote
+        .replace('$', '\\$')      // Dollar sign (prevent variable expansion)
+        .replace('`', '\\`')      // Backtick (prevent command substitution)
+}
+
 // Shared by the SLURM agent and sbatch flows.
 def generateFatBuildSbatchScript(Map args) {
+    def pipIndexUrl = escapeShellDoubleQuoted(args.pipIndexUrl)
+    def pipIndexExport = pipIndexUrl ? "export PIP_INDEX_URL=\"${pipIndexUrl}\"\n" : ""
     return """\
 #!/bin/bash
 #SBATCH --output=${args.fatBuildLogPath}
@@ -773,7 +847,7 @@ export FAT_TAR_NAME="${args.tarName}"
 export FAT_FETCH_HELPER_PATH="${args.fetchHelperPathNode}"
 export ARTIFACTORY_NETRC="${args.artifactoryNetrcPathNode}"
 export ARTIFACTORY_CREDENTIAL_ID="${LLM_ARTIFACTS_CREDENTIALS_ID}"
-bash "${args.fatBuildBodyPathNode}"
+${pipIndexExport}bash "${args.fatBuildBodyPathNode}"
 """.stripIndent()
 }
 
@@ -801,6 +875,113 @@ def deliverFatBuilderNetrc(pipeline, def remote, String netrcPathNode) {
     } finally {
         sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPathLocal}'")
     }
+}
+
+// Copies files into a Slurm job workspace on the frontend in one ssh round trip. Each entry is
+//   [local: <path on this node>, remote: <path inside the workspace>, mode: "755" | "644" | "600",
+//    atomic: <true to replace the file through a .tmp copy and a rename>,
+//    label: <title under which the file is printed to the log>].
+// The files are staged with their final modes under umask 077 and unpacked with tar -p, so a
+// secret never exists on the frontend with a wider mode. The remote command has only words,
+// single quotes and &&, which every login shell parses the same way.
+def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
+    def stageDir = "${pipeline.pwd(tmp: true)}/slurm-upload-${UUID.randomUUID().toString()}"
+    def scripts = slurmUploadScripts(stageDir, workspace, files)
+    try {
+        pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
+        Utils.exec(
+            pipeline,
+            script: "cat '${stageDir}.tar' | " + Utils.sshUserCmd(remote, "\"${scripts.unpack}\""),
+            numRetries: 3
+        )
+    } finally {
+        pipeline.sh(label: "Remove staged files", script: "rm -rf '${stageDir}' '${stageDir}.tar'")
+    }
+}
+
+// The local staging script and the remote unpack command of uploadToSlurmWorkspace.
+@NonCPS
+def slurmUploadScripts(String stageDir, String workspace, List files) {
+    def safePath = ~/[A-Za-z0-9._\/+-]+/
+    if (!workspace.startsWith("/") || !(workspace ==~ safePath)) {
+        throw new Exception("Unsafe Slurm job workspace: ${workspace}")
+    }
+    def lines = ["set -eu", "umask 077", "mkdir -p '${stageDir}'"]
+    def members = [] as LinkedHashSet
+    def renames = []
+    files.each { file ->
+        String local = file.local
+        String remotePath = file.remote
+        String mode = file.mode
+        String label = file.label
+        if (!(mode in ["755", "644", "600"])) {
+            throw new Exception("Unsupported mode ${mode} for ${remotePath}")
+        }
+        if (!local || local.contains("'")) {
+            throw new Exception("Unsafe local path for ${remotePath}: ${local}")
+        }
+        if (!remotePath?.startsWith("${workspace}/")) {
+            throw new Exception("${remotePath} is outside ${workspace}")
+        }
+        String relative = remotePath.substring(workspace.length() + 1)
+        if (!(relative ==~ safePath) || relative.split("/").any { it in ["", ".", ".."] }) {
+            throw new Exception("Unsafe path in the Slurm job workspace: ${remotePath}")
+        }
+        String staged = file.atomic ? "${relative}.tmp" : relative
+        lines << "install -D -m ${mode} '${local}' '${stageDir}/${staged}'"
+        if (label) {
+            if (mode == "600" || label.contains("'")) {
+                throw new Exception("Refusing to print ${remotePath} under label ${label}")
+            }
+            lines << "echo '${label}:'"
+            lines << "cat '${local}'"
+        }
+        members << staged.tokenize("/")[0]
+        if (file.atomic) {
+            renames << "mv -f '${workspace}/${relative}.tmp' '${workspace}/${relative}'"
+        }
+    }
+    lines << "tar -C '${stageDir}' -cf '${stageDir}.tar' ${members.collect { "'${it}'" }.join(' ')}"
+    lines << "tar -tvf '${stageDir}.tar'"
+    def unpack = (["mkdir -p '${workspace}'", "tar -xpmf - -C '${workspace}'"] + renames).join(" && ")
+    return [stage: lines.join("\n"), unpack: unpack]
+}
+
+// Starts the fat sqsh builder as soon as its files are on the frontend, so that the build overlaps
+// the rest of Initialize Test and Prepare Container only waits for it. Returns the result that
+// prepare_container.sh prints in submit-only mode (FAT_EARLY_SUBMIT_RESULT), or null when it did
+// not run: the package's prepare_container.sh has no submit-only mode, or the step failed. Either
+// way Prepare Container then submits the builder itself when it finds none.
+def submitFatBuilderEarly(pipeline, def remote, String preparePathNode, String prepareBodyLocalPath) {
+    if (!pipeline.readFile(prepareBodyLocalPath).contains("FAT_BUILD_SUBMIT_ONLY")) {
+        echo "[Fat sqsh early submit] Skipped: this package's prepare_container.sh has no submit-only mode."
+        return null
+    }
+    try {
+        def output = Utils.exec(
+            pipeline,
+            script: "timeout 120 " + Utils.sshUserCmd(remote, "\"env FAT_BUILD_SUBMIT_ONLY=1 ${preparePathNode}\""),
+            returnStdout: true,
+            numRetries: 2
+        )
+        echo output
+        return fatEarlySubmitResult(output)
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        // A dead frontend must reach the enclosing withSlurmFrontendFailover.
+        if (CloudManager.isSlurmFrontendConnectionFailure(pipeline, e)) {
+            throw e
+        }
+        echo "[Fat sqsh early submit] Failed: ${e.toString()}. Prepare Container submits the builder instead."
+        return null
+    }
+}
+
+@NonCPS
+def fatEarlySubmitResult(String output) {
+    def match = (output ?: "") =~ /FAT_EARLY_SUBMIT_RESULT=(\w+)/
+    return match.find() ? match.group(1) : null
 }
 
 def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID){
@@ -838,6 +1019,27 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
 
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job termination; sleep 30")
 
+        // A fat sqsh builder that this stage submitted must not start after the stage ends: it
+        // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
+        // so its Command identifies it. A running builder is left to finish, since other stages
+        // may be waiting for it. With --ctld the controller applies --state=PENDING when it handles
+        // the request, so it skips a builder that has started since squeue listed it.
+        def cancelQueuedFatBuilder = """\
+            for id in \$(squeue -h -u "\$(id -un)" -t PENDING -o '%i %j' 2>/dev/null | awk '\$2 ~ /^fat_build_/ {print \$1}'); do
+                command=\$(scontrol show job "\$id" 2>/dev/null | grep -oP '(?<=Command=)\\S+' || true)
+                if [ "\$command" = '${jobWorkspace}/${jobUID}-fat_build_sbatch.sh' ]; then
+                    echo "Cancelling fat sqsh builder \$id of ${jobUID} unless it has started"
+                    scancel --ctld --state=PENDING "\$id" || true
+                fi
+            done
+        """.stripIndent()
+        Utils.exec(
+            pipeline,
+            script: Utils.sshUserCmd(remote, "\"echo ${cancelQueuedFatBuilder.bytes.encodeBase64().toString()} | base64 -d | bash\""),
+            returnStatus: true,
+            numRetries: 3,
+        )
+
         def cleanupCommands = [
             // .sqsh is shared across jobs (named by image digest), so age-prune
             // instead of deleting per job; reused images keep a refreshed mtime.
@@ -853,7 +1055,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             // in sync. Drop the S3 spool and anything holding credentials right away: the launch
             // script embeds HF/GitHub tokens and OpenSearch credentials, and the
             // netrc files hold the Artifactory credentials.
-            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
+            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
         ].join(" ; ")
         Utils.exec(
             pipeline,
@@ -1195,7 +1397,8 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode
+                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
+                        pipIndexUrl: env.PIP_INDEX_URL
                     )
                     pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
                     Utils.exec(pipeline, script: "echo 'Fat builder sbatch script:' && cat ${scriptFatBuildSbatchPathLocal}")
@@ -1626,7 +1829,12 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
             return classifyFailure(pipeline, err, InfraFailure.SLURM, retryContext)
         }
         try {
-            withEnv(["TRTLLM_CI_RUNTIME_IMAGE=${LLM_DOCKER_IMAGE}"]) {
+            withEnv([
+                "TRTLLM_CI_RUNTIME_IMAGE=${LLM_DOCKER_IMAGE}",
+                "PHASE_TIMELINE_CLUSTER=${partition.clusterName ?: ''}",
+                "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",
+                "PHASE_TIMELINE_SLURM_JOB_ID=${slurmJobID ?: ''}",
+            ]) {
                 executeLLMTestOnSlurm(pipeline, platform, testList, config, stageName, splitId, splits, skipInstallWheel, slurmRunner, postTag, useClusterDurations, retryContext, classifySlurmFailure)
             }
         } catch (InterruptedException e) {
@@ -1722,6 +1930,7 @@ def executeLLMTestOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, s
             // Copy CPP test result
             sh "cp ${llmSrc}/cpp/build_backup/*.xml ${stageName} || true"
             sh "ls -al ${stageName}/"
+            uploadPhaseTimeline(llmSrc, "${stageName}/phase_timeline.jsonl", stageName, "agent", postTag)
         }, false, postTag, true, retryContext, true)
     }
 }
@@ -1758,12 +1967,16 @@ def getPytestBaseCommandLine(
     def extraInternalEnv = ""
     def pytestTestTimeout = "3600"
     def cbtsMode = isCbtsStage(stageName)
+    def cbtsMpiLauncher = cbtsMode && pytestUtil.endsWith("/trtllm-llmapi-launch")
 
     // TRT uses half of the host logic cores for engine building which is bad for multi-GPU machines.
     extraInternalEnv = "__LUNOWUD=\"-thread_pool_size=${TESTER_CORES}\""
     if (stageName.startsWith("CPU-")) {
         extraInternalEnv += " OMP_NUM_THREADS=${TESTER_CPU_ONLY_CORES}"
         extraInternalEnv += " MKL_NUM_THREADS=${TESTER_CPU_ONLY_CORES}"
+    } else if (!stageName.contains("Perf") && !stageName.startsWith("NGC-Release-Image-")) {
+        // Keep performance measurements and release image smoke tests on the user defaults.
+        extraInternalEnv += " TRTLLM_FLASHINFER_CCACHE=$FLASHINFER_CCACHE_DEFAULT"
     }
     // CPP test execution is timing out easily, so we always override its internal timeout to the same value as pytest
     extraInternalEnv += " CPP_TEST_TIMEOUT_OVERRIDDEN=${pytestTestTimeout}"
@@ -1793,7 +2006,9 @@ def getPytestBaseCommandLine(
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
         extraInternalEnv += " CBTS_STAGE=${stageName}"
-        extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        if (!cbtsMpiLauncher) {
+            extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        }
     }
 
     // Container port allocation environment variables for avoiding port conflicts
@@ -1816,7 +2031,7 @@ def getPytestBaseCommandLine(
         extraInternalEnv,
         portEnvVars,
         pytestUtil,
-        "pytest",
+        cbtsMpiLauncher ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
         "-vv",
         testFilter[(DETAILED_LOG)] ? "-s" : "",
         "--timeout-method=thread",
@@ -1851,6 +2066,9 @@ def getPytestBaseCommandLine(
     // basic cases, so the normal cpu_only / not-cpu_only split does not apply.
     def unittestMarkExpr = (stageName.startsWith("CPU-")) ? "cpu_only" :
         (stageName =~ /PackageSanityCheck|-Sanity-Test/) ? "" : "not cpu_only"
+    if (!isPostMergeStage(stageName)) {
+        unittestMarkExpr = unittestMarkExpr ? "(${unittestMarkExpr}) and not post_merge" : "not post_merge"
+    }
     testCmdLine += ["--unittest-markexpr='${unittestMarkExpr}'"]
     if (extraArgs) {
         testCmdLine += extraArgs
@@ -1926,14 +2144,16 @@ def readHelperPath(pipeline)
 // "properties" writes the properties JSON to dest and returns the helper's exit status instead of
 // failing: 0 when found, otherwise one of the exit codes the helper names, such as FETCH_ABSENT
 // when the location has no properties for it.
+//
+// "list" returns the files directly in artifactPath, one name per line.
 def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode = "download")
 {
-    if (!(mode in ["download", "download-status", "exists", "properties"])) {
+    if (!(mode in ["download", "download-status", "exists", "properties", "list"])) {
         pipeline.error("fetchBuildArtifact: unknown mode '${mode}'")
     }
     def helper = readHelperPath(pipeline)
-    def helperOption = mode in ["exists", "properties"] ? " --${mode}" : ""
-    def command = "bash '${helper}'${helperOption} '${artifactPath}'" + (mode == "exists" ? "" : " '${dest}'")
+    def helperOption = mode in ["exists", "properties", "list"] ? " --${mode}" : ""
+    def command = "bash '${helper}'${helperOption} '${artifactPath}'" + (mode in ["exists", "list"] ? "" : " '${dest}'")
     def netrcPath = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
     def statusPath = "${pipeline.pwd(tmp: true)}/fetch-status-${UUID.randomUUID().toString()}"
     try {
@@ -1963,11 +2183,14 @@ def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode =
                 return pipeline.readFile(statusPath).trim().toInteger()
             }
             def stdout = trtllm_utils.llmExecStepWithRetry(pipeline, label: "Fetch ${artifactPath}", script: script,
-                returnStdout: mode == "exists")
+                returnStdout: mode in ["exists", "list"])
             def status = pipeline.readFile(statusPath).trim()
             if (status != "0") {
                 pipeline.error("fetch_build_artifact.sh could not read ${artifactPath} (exit status ${status}); " +
                     "its message above says why.")
+            }
+            if (mode == "list") {
+                return stdout
             }
             if (mode == "download") {
                 return null
@@ -1988,7 +2211,9 @@ def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode =
 // prefetchBuildArtifact, as a map from an artifact path to [status: the read helper's exit status,
 // file: the local copy when the status is 0]. With a map, nothing is read and no credential is
 // bound here: dest is copied from the map's file, and a path that the map lacks counts as
-// FETCH_ABSENT.
+// FETCH_ABSENT. A step may keep other earlier reads in the map under keys that are no artifact
+// path, as "Run LLMAPI Test" keeps the directory of its trt-test-db download under the pinned
+// requirement, for renderTestDB; nothing here looks those up.
 def fetchOrUsePrefetched(pipeline, Map prefetched, String artifactPath, String dest, String mode = "download")
 {
     if (prefetched == null) {
@@ -2063,14 +2288,22 @@ def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String 
 
 // Makes the reads that runLLMTestlistOnPlatformImpl makes for stageName's tests besides the
 // package, so that a step can make them before code from a wheel runs on the node: the merged
-// waives, the CBTS test-db archive when CBTS narrowed the run, and the archives of the stage's
-// earlier attempts when postTag names a retry. Returns them for fetchOrUsePrefetched.
+// waives and initial TOT snapshot, the CBTS test-db archive when CBTS narrowed the run, and the
+// archives of the stage's earlier attempts when postTag names a retry. Returns them for
+// fetchOrUsePrefetched. The tests' trt-test-db is not among them: renderTestDB fails when it is
+// given this map without that package, which the step downloads with
+// trtllm_utils.downloadFromTensorrtPypi and records in the map under trtTestDbRequirement's
+// requirement, as "Run LLMAPI Test" does.
 def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
 {
     def prefetched = [:]
     pipeline.sh "mkdir -p '${dir}'"
     prefetchBuildArtifact(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", dir)
-    def cbts = testFilter[(CBTS_RESULT)]
+    if (env.gitlabCommit) {
+        prefetchBuildArtifact(pipeline, prefetched,
+            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", dir)
+    }
+    def cbts = isExtraStage(stageName, testFilter) ? null : testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         prefetchBuildArtifact(pipeline, prefetched, "${cbts.cbts_test_db_artifact_path}", dir, 10)
     }
@@ -2164,6 +2397,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     def disaggMultiNodeMode = stageName.contains("Disagg-PerfSanity")
     def aggMultiNodeMode = !disaggMultiNodeMode && nodeCount > 1 && stageName.contains("PerfSanity")
     def singleNvlinkDomainMode = stageName.contains("SingleNvlinkDomain")
+    // ModelExpress stages run Redis and the ModelExpress server as job steps beside the tests.
+    def modelExpress = isModelExpressStage(stageName)
+    if (modelExpress && (nodeCount > 1 || disaggMultiNodeMode || aggMultiNodeMode)) {
+        error "ModelExpress stages support single-node Slurm jobs only: ${stageName}"
+    }
     def infraDryRun = isInfraDryRun()
     if (infraDryRun) {
         testList = INFRA_DRY_RUN_TEST_CONTEXT
@@ -2172,6 +2410,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     }
 
     clearTimeoutEvidence(stageName)
+    sh "rm -f '${WORKSPACE}/${stageName}/phase_timeline.jsonl'"
 
     Utils.exec(pipeline, script: "env | sort && pwd && ls -alh")
 
@@ -2180,6 +2419,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
     def caughtStageError = null
     Throwable primaryError = null
+    // Rendered test list, kept only when the job runs it unsplit: the TOT waive
+    // refresh needs it to prove that every test ran.
+    String unsplitTestListLocal = null
+    String llmSrcLocal = ""
+    // What submitFatBuilderEarly reported. It outlives a frontend failover, which reruns the
+    // closure below, so that the rerun does not send a netrc to a builder that already has one.
+    def fatEarlySubmit = [result: null]
 
     try {
         // Run ssh command to start node in desired cluster via SLURM
@@ -2194,7 +2440,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def resourcePathNode = "/tmp"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
-            def llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
+            llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
             def scriptRunLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_run.sh"
             def scriptRunPathNode = "${jobWorkspace}/${jobUID}-slurm_run.sh"
             def scriptInstallLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_install.sh"
@@ -2209,6 +2455,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def scriptFetchHelperPathNode = "${jobWorkspace}/${jobUID}-fetch_build_artifact.sh"
             def scriptProfilerEnvLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_profiler_env.sh"
             def scriptProfilerEnvPathNode = "${jobWorkspace}/${jobUID}-slurm_profiler_env.sh"
+            def scriptMxServicesLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_model_express_services.sh"
+            def scriptMxServicesPathNode = "${jobWorkspace}/${jobUID}-slurm_model_express_services.sh"
+            // Registry credentials for the ModelExpress service images, kept apart from
+            // enrootConfigDirNode, which the srun prologue deletes for a fat sqsh.
+            def mxEnrootConfigDirNode = "${jobWorkspace}/mx-enroot-config"
             def testListPathNode = "${jobWorkspace}/${testList}.txt"
             def waivesListPathNode = "${jobWorkspace}/waives.txt"
             def waivesListPathLocal = infraDryRun
@@ -2251,8 +2502,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
             stage("Initialize Test") {
                 println("Selected Cluster: ${cluster.name}")
-                // Create Job Workspace folder in Frontend Node
-                Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${jobWorkspace}\""), numRetries: 3)
+                // Record this attempt's job before anything reaches its workspace, so that the
+                // off-pod cleanup removes the workspace even if this pod dies before the job is
+                // submitted. The registration after submission adds the job ID to the same
+                // entry; an earlier attempt's entry stays for its own cleanup.
+                registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID, usedSbatch: true])
 
                 // Download and Unzip Tar File. The node downloads it again itself, with the read
                 // helper. The URL that --exists resolves is for the older slurm_install.sh inside a
@@ -2270,53 +2524,29 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
                 }
 
-                Utils.exec(pipeline, script: "echo \"Script for Slurm profiler environment: \" && cat ${scriptProfilerEnvLocalPath}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptProfilerEnvLocalPath,
-                    scriptProfilerEnvPathNode,
-                    true
-                )
-
-                Utils.exec(pipeline, script: "echo \"Script for Slurm srun job to submit: \" && cat ${scriptRunLocalPath}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptRunLocalPath,
-                    scriptRunPathNode,
-                    true
-                )
-
-                Utils.exec(pipeline, script: "echo \"Script to install TensorRT LLM dependencies: \" && cat ${scriptInstallLocalPath}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptInstallLocalPath,
-                    scriptInstallPathNode,
-                    true
-                )
                 // Image for both the fat sqsh builder and the job launch script below.
                 def container = LLM_DOCKER_IMAGE
                 if (cluster.containerRuntime.toString() == "ENROOT") {
                     container = LLM_DOCKER_IMAGE
                         .replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
                 }
+                // The read helper from the run's commit, which slurm_install.sh and the fat sqsh
+                // builder run to download the packaged build.
+                def scriptFetchHelperLocalPath = readHelperPath(pipeline)
+                def fetchHelperFile = [local: scriptFetchHelperLocalPath, remote: scriptFetchHelperPathNode, mode: "755"]
+                // Every other file goes up in one batch at the end of this stage.
+                def jobFiles = [
+                    [local: scriptProfilerEnvLocalPath, remote: scriptProfilerEnvPathNode, mode: "755", label: "Script for Slurm profiler environment"],
+                    [local: scriptRunLocalPath, remote: scriptRunPathNode, mode: "755", label: "Script for Slurm srun job to submit"],
+                    [local: scriptInstallLocalPath, remote: scriptInstallPathNode, mode: "755", label: "Script to install TensorRT LLM dependencies"],
+                    [local: scriptBashUtilsLocalPath, remote: scriptBashUtilsPathNode, mode: "755", label: "Script for Bash utilities"],
+                ]
+                if (modelExpress) {
+                    jobFiles += [[local: scriptMxServicesLocalPath, remote: scriptMxServicesPathNode, mode: "755", label: "Script for the ModelExpress services"]]
+                }
                 if (cluster.fatBuilderArgs != null) {
-                    Utils.exec(pipeline, script: "echo \"Script to build fat sqsh inline: \" && cat ${scriptFatBuildLocalPath}")
-                    Utils.copyFileToRemoteHost(
-                        pipeline,
-                        remote,
-                        scriptFatBuildLocalPath,
-                        scriptFatBuildPathNode,
-                        true
-                    )
                     def containerDir = "${cluster.scratchPath}/users/svc_tensorrt/containers"
                     def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
-
-                    Utils.copyFileToRemoteHost(pipeline, remote, scriptFatBuildBodyLocalPath, scriptFatBuildBodyPathNode, true)
-                    Utils.copyFileToRemoteHost(pipeline, remote, scriptPrepareBodyLocalPath, scriptPrepareBodyPathNode, true)
-
                     def scriptFatBuildSbatchContent = generateFatBuildSbatchScript(
                         fatBuildLogPath: fatBuildLogPath,
                         fatBuilderArgs: cluster.fatBuilderArgs,
@@ -2328,36 +2558,49 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         tarName: tarName,
                         fetchHelperPathNode: scriptFetchHelperPathNode,
                         artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode
+                        fatBuildBodyPathNode: scriptFatBuildBodyPathNode,
+                        pipIndexUrl: env.PIP_INDEX_URL
                     )
                     pipeline.writeFile(file: scriptFatBuildSbatchPathLocal, text: scriptFatBuildSbatchContent)
-                    Utils.exec(pipeline, script: "echo \"Fat builder sbatch script: \" && cat ${scriptFatBuildSbatchPathLocal}")
-                    Utils.copyFileToRemoteHost(
-                        pipeline,
-                        remote,
-                        scriptFatBuildSbatchPathLocal,
-                        scriptFatBuildSbatchPathNode,
-                        true
+                    // Prepare Container script: submits the CPU fat-sqsh builder job (if needed)
+                    // and polls until it completes. Run Pytest starts only after that stage
+                    // returns, so the fat sqsh is already on disk when the GPU job starts and the
+                    // srunPrologue can reuse it (SKIP_INSTALL=1).
+                    def scriptPrepareContent = generateFatPrepareScript(
+                        fatSqshPath: fatSqshPath,
+                        fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
+                        fatBuildLogPath: fatBuildLogPath,
+                        artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
+                        prepareBodyPathNode: scriptPrepareBodyPathNode
                     )
+                    pipeline.writeFile(file: scriptPreparePathLocal, text: scriptPrepareContent)
+                    // The builder's files go up first, so that the builder runs while the rest of
+                    // this stage does.
+                    def fatBuilderFiles = [
+                        fetchHelperFile,
+                        [local: scriptFatBuildLocalPath, remote: scriptFatBuildPathNode, mode: "755", label: "Script to build fat sqsh inline"],
+                        [local: scriptFatBuildBodyLocalPath, remote: scriptFatBuildBodyPathNode, mode: "755"],
+                        [local: scriptPrepareBodyLocalPath, remote: scriptPrepareBodyPathNode, mode: "755"],
+                        [local: scriptFatBuildSbatchPathLocal, remote: scriptFatBuildSbatchPathNode, mode: "755", label: "Fat builder sbatch script"],
+                        [local: scriptPreparePathLocal, remote: scriptPreparePathNode, mode: "755", label: "Prepare Container script"],
+                    ]
+                    // The builder's own netrc; see deliverFatBuilderNetrc. A builder that an
+                    // earlier run of this closure submitted reads the copy that run sent.
+                    def fatNetrcPathLocal = "${pipeline.pwd(tmp: true)}/fat-artifactory-netrc-${UUID.randomUUID().toString()}"
+                    try {
+                        if (!(fatEarlySubmit.result in ["submitted", "own"])) {
+                            trtllm_utils.writeArtifactoryNetrc(fatNetrcPathLocal)
+                            fatBuilderFiles += [[local: fatNetrcPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600"]]
+                        }
+                        uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)
+                    } finally {
+                        sh(label: "Remove Artifactory netrc", script: "rm -f '${fatNetrcPathLocal}'")
+                    }
+                    fatEarlySubmit.result = submitFatBuilderEarly(pipeline, remote, scriptPreparePathNode, scriptPrepareBodyLocalPath)
+                    echo "[Fat sqsh early submit] Result: ${fatEarlySubmit.result ?: 'none; Prepare Container submits the builder'}"
+                } else {
+                    jobFiles += [fetchHelperFile]
                 }
-                Utils.exec(pipeline, script: "echo \"Script for Bash utilities: \" && cat ${scriptBashUtilsLocalPath}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptBashUtilsLocalPath,
-                    scriptBashUtilsPathNode,
-                    true
-                )
-                // The read helper from the run's commit, which slurm_install.sh runs to download
-                // the packaged build.
-                def scriptFetchHelperLocalPath = readHelperPath(pipeline)
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptFetchHelperLocalPath,
-                    scriptFetchHelperPathNode,
-                    true
-                )
 
                 // Generate Test List and Upload to Frontend Node
                 def makoArgs = getMakoArgsFromStageName(stageName, true)
@@ -2367,28 +2610,17 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
                 String clusterNameForDurations = useClusterDurations ? partition.clusterName.replaceAll('[^a-zA-Z0-9]', '_') : null
                 def testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson, clusterNameForDurations)
+                if (splits.toString() == "1") {
+                    unsplitTestListLocal = testListPathLocal
+                }
                 def cppTestTarArtifactPath = cppTestArtifactPath(config, stageName)
-                // Copy the test list atomically. A retry that reuses a still-active job
-                // re-copies over ${testListPathNode} while that job may be reading it via
-                // --test-list; scp truncates-then-streams, so a concurrent read could see a
-                // partial list and silently run a subset. Stage to a temp path and mv into
-                // place (same-dir rename is atomic) so a reader sees the whole old or new file.
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    testListPathLocal,
-                    "${testListPathNode}.tmp"
-                )
-                Utils.exec(
-                    pipeline,
-                    script: Utils.sshUserCmd(remote, "\"mv -f ${testListPathNode}.tmp ${testListPathNode}\"")
-                )
-
+                // Replace the test lists atomically. A retry that reuses a still-active job
+                // uploads them again while that job may be reading them via --test-list; an
+                // overwrite in place could let it see a partial list and silently run a subset.
+                // A rename in the same directory lets a reader see the whole old or new file.
+                jobFiles += [[local: testListPathLocal, remote: testListPathNode, mode: "644", atomic: true]]
                 if (fileExists("${testListPathLocal}.cbts")) {
-                    Utils.copyFileToRemoteHost(pipeline, remote,
-                        "${testListPathLocal}.cbts", "${testListPathNode}.cbts.tmp")
-                    Utils.exec(pipeline, script: Utils.sshUserCmd(remote,
-                        "\"mv -f ${testListPathNode}.cbts.tmp ${testListPathNode}.cbts\""))
+                    jobFiles += [[local: "${testListPathLocal}.cbts", remote: "${testListPathNode}.cbts", mode: "644", atomic: true]]
                 }
 
                 if (infraDryRun) {
@@ -2403,83 +2635,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     }
                 }
 
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    waivesListPathLocal,
-                    waivesListPathNode
-                )
-
-                if (ENABLE_UPLOAD_TEST_RESULTS) {
-                    pipeline.writeFile(file: s3SecretKeyPathLocal, text: S3_SECRET_KEY)
-                    // Preserve the secret file mode through scp -p instead of issuing
-                    // an extra remote chmod, which adds another flaky SSH round trip.
-                    Utils.exec(pipeline, script: "chmod 600 ${s3SecretKeyPathLocal}")
-                    Utils.copyFileToRemoteHost(
-                        pipeline,
-                        remote,
-                        s3SecretKeyPathLocal,
-                        s3SecretKeyPathNode
-                    )
-                }
-
-                if (cluster.containerRuntime.toString() == "ENROOT") {
-                    withCredentials([usernamePassword(
-                        credentialsId: ARTIFACTORY_CREDENTIALS_ID,
-                        usernameVariable: 'ARTIFACTORY_USER',
-                        passwordVariable: 'ARTIFACTORY_PASSWORD'
-                    )]) {
-                        // Unique per stage so parallel stages do not share one @tmp path.
-                        def credsLocal = Utils.createTempLocation(pipeline, "./enroot_credentials-${stageName}")
-                        withEnv([
-                            "ENROOT_CREDS_PATH=${credsLocal}",
-                            "ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}",
-                        ]) {
-                            Utils.exec(pipeline, script: '''
-                                set +x
-                                umask 077
-                                cat > "$ENROOT_CREDS_PATH" <<EOF
-                                machine ${ARTIFACTORY_DOCKER_HOST} login ${ARTIFACTORY_USER} password ${ARTIFACTORY_PASSWORD}
-                                EOF
-                            '''.replaceAll("\\n\\s*", "\n"))
-                        }
-                        Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${enrootConfigDirNode}\""), numRetries: 3)
-                        Utils.copyFileToRemoteHost(
-                            pipeline,
-                            remote,
-                            credsLocal,
-                            "${enrootConfigDirNode}/.credentials"
-                        )
-                    }
-                }
-
-                // Record this attempt's job before the token reaches its workspace, so that
-                // the off-pod cleanup removes the workspace even if this pod dies before the
-                // job is submitted. The registration after submission adds the job ID to the
-                // same entry; an earlier attempt's entry stays for its own cleanup.
-                registerSlurmResource(stageName, [clusterName: partition.clusterName, jobUID: jobUID, usedSbatch: true])
-                // Every job gets the helper's netrc: the read helper on the node reads the
-                // package from artifactory.nvidia.com.
-                // A frontend failover reruns this closure, which copies it again; when the submit
-                // script then reuses a job that has already downloaded, that copy stays until
-                // cleanUpSlurmResources. A job that the submit script resubmits, or that Slurm
-                // requeues, after the first run deleted it has no netrc, and its download fails.
-                def artifactoryNetrcPathLocal = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
-                try {
-                    trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
-                    // scp -p keeps the netrc's 600 mode on the node.
-                    Utils.copyFileToRemoteHost(
-                        pipeline,
-                        remote,
-                        artifactoryNetrcPathLocal,
-                        artifactoryNetrcPathNode
-                    )
-                } finally {
-                    sh(label: "Remove Artifactory netrc", script: "rm -f '${artifactoryNetrcPathLocal}'")
-                }
-                if (cluster.fatBuilderArgs != null) {
-                    deliverFatBuilderNetrc(pipeline, remote, fatArtifactoryNetrcPathNode)
-                }
+                jobFiles += [[local: waivesListPathLocal, remote: waivesListPathNode, mode: "644"]]
 
                 // Generate .coveragerc: CBTS stages render coveragerc.template; all other stages get an empty rcfile (no coverage).
                 if (isCbtsStage(stageName)) {
@@ -2495,13 +2651,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 } else {
                     sh "touch ./.coveragerc"
                 }
-
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    "./.coveragerc",
-                    coverageConfigFile
-                )
+                jobFiles += [[local: "${llmPath}/.coveragerc", remote: coverageConfigFile, mode: "644"]]
 
                 String pytestUtil = ""
                 if (nodeCount > 1) {
@@ -2681,6 +2831,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
 
                 // Define environment variables to export
                 def envVarNames = [
+                    'PIP_INDEX_URL',
                     'OPEN_SEARCH_DB_BASE_URL',
                     'OPEN_SEARCH_DB_CREDENTIALS_USR',
                     'OPEN_SEARCH_DB_CREDENTIALS_PSW',
@@ -2692,6 +2843,18 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     'TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY',
                     'TRTLLM_CI_RUNTIME_IMAGE'
                 ]
+                def containerEnv = 'BASH_ENV'
+                if (pytestCommand.contains(FLASHINFER_CCACHE_DEFAULT)) {
+                    // The batch shell exports pytestCommand in double quotes. Defer the
+                    // default to the test container so its image can opt out of ccache.
+                    pytestCommand = pytestCommand.replace(FLASHINFER_CCACHE_DEFAULT,
+                                                          escapeShellDoubleQuoted(FLASHINFER_CCACHE_DEFAULT))
+                    if (env.TRTLLM_FLASHINFER_CCACHE in ['0', '1']) {
+                        envVarNames << 'TRTLLM_FLASHINFER_CCACHE'
+                    }
+                    // Only an explicit job setting takes precedence over the image.
+                    containerEnv += '${TRTLLM_FLASHINFER_CCACHE:+,TRTLLM_FLASHINFER_CCACHE}'
+                }
                 def srunArgs = [
                     "--container-name=multi_node_test-\${SLURM_JOB_ID}",
                     "--container-image=$containerImageArg",
@@ -2702,7 +2865,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // BASH_ENV must override the CI image's /etc/bash.bashrc default.
                     // Put any image overrides in one comma-separated --container-env option;
                     // Repeating --container-env forwards only the last value.
-                    "--container-env=BASH_ENV"
+                    "--container-env=$containerEnv"
                 ]
 
                 def exemptionComment = ""
@@ -2718,13 +2881,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def envExportStatements = envVarNames.collect { varName ->
                     // Original OCI/base reference; derived .sqsh identity is not captured.
                     def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? LLM_DOCKER_IMAGE : env."${varName}"
-                    def escapedValue = value?.toString() ?: ''
-                    escapedValue = escapedValue
-                        .replace('\\', '\\\\')    // Backslash
-                        .replace('"', '\\"')      // Double quote
-                        .replace('$', '\\$')      // Dollar sign (prevent variable expansion)
-                        .replace('`', '\\`')      // Backtick (prevent command substitution)
-                    "export ${varName}=\"${escapedValue}\""
+                    "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
 
                 def scriptLaunchPrefix = """#!/bin/bash
@@ -2755,6 +2912,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     export llmSrcNode=$llmSrcNode
                     export stageName=$stageName
                     ${infraDryRun ? "export infraDryRun=true" : ""}
+                    ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
                     export resourcePathNode=$resourcePathNode
                     export pytestCommand="$pytestCommand"
                     export coverageConfigFile="$coverageConfigFile"
@@ -2823,21 +2981,35 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         srunArgs.add("--mpi=pmix")
                     }
 
+                    // Redis and the ModelExpress server start as srun steps beside the test step.
+                    def mxServicesLaunch = ""
+                    if (modelExpress) {
+                        // The two service steps run with --overlap, so they do not count against the
+                        // job's allocation and the test step still gets all of its CPUs, GPUs and
+                        // memory. The test step stays a normal step: before Slurm 26.05.3, an
+                        // overlapping step can be given one GPU fewer than the job.
+                        def mxEnroot = cluster.containerRuntime.toString() == "ENROOT"
+                        // enroot addresses an image as host#path.
+                        def mxImage = { String image -> mxEnroot ? image.replaceFirst("/", "#") : image }
+                        mxServicesLaunch = """
+                            export MX_REDIS_IMAGE="${mxImage(MODEL_EXPRESS_REDIS_IMAGE.toString())}"
+                            export MX_SERVER_IMAGE="${mxImage(MODEL_EXPRESS_SERVER_IMAGE.toString())}"
+                            export MX_SERVICES_ENROOT=${mxEnroot ? 1 : 0}
+                            export MX_CONTAINER_DIR="${cluster.scratchPath}/users/svc_tensorrt/containers"
+                            export MX_ENROOT_CONFIG_PATH="${mxEnrootConfigDirNode}"
+                            source ${scriptMxServicesPathNode}
+                            mx_services_start
+                        """
+                    }
                     def scriptContent = """
                         ${scriptLaunchPrefix}
+                        ${mxServicesLaunch}
                         srun --kill-on-bad-exit=1 ${srunArgs.join(" ")} ${scriptRunPathNode}
                     """.replaceAll("(?m)^\\s*", "")
                     pipeline.writeFile(file: scriptLaunchPathLocal, text: scriptContent)
                 }
 
-                Utils.exec(pipeline, script: "echo \"Script for Slurm sbatch job to submit: \" && cat ${scriptLaunchPathLocal}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptLaunchPathLocal,
-                    scriptLaunchPathNode,
-                    true
-                )
+                jobFiles += [[local: scriptLaunchPathLocal, remote: scriptLaunchPathNode, mode: "755", label: "Script for Slurm sbatch job to submit"]]
 
                 def filesToKeepWhenRetry = [
                     scriptRunPathNode,
@@ -2849,6 +3021,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     scriptBashUtilsPathNode,
                     scriptFetchHelperPathNode,
                     scriptProfilerEnvPathNode,
+                    scriptMxServicesPathNode,
                     artifactoryNetrcPathNode,
                     fatArtifactoryNetrcPathNode,
                     scriptLaunchPathNode,
@@ -2869,35 +3042,21 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 }
                 if (cluster.containerRuntime.toString() == "ENROOT") {
                     filesToKeepWhenRetry += [
-                        enrootConfigDirNode
+                        enrootConfigDirNode,
+                        mxEnrootConfigDirNode
                     ]
                 }
                 def findKeepWhenRetryArgs = filesToKeepWhenRetry.collect { " ! -name \"\$(basename \"${it}\")\"" }.join("")
 
-                // Generate Prepare Container script: submits the CPU fat-sqsh builder job
-                // (if needed) and polls until it completes. Run Pytest starts only after
-                // this stage returns, so the fat sqsh is already on disk when the GPU job
-                // starts and the srunPrologue can reuse it (SKIP_INSTALL=1).
-                def scriptPrepareContent = "#!/bin/bash\nset -euo pipefail\necho 'No fat sqsh builder configured; skipping Prepare Container.'\n"
-                if (cluster.fatBuilderArgs != null) {
-                    def fatBuildLogPath = SlurmConfig.getOutputFilePath("${cluster.homeDir}/slurm-logs", "${jobUID}-fat_build")
-                    scriptPrepareContent = generateFatPrepareScript(
-                        fatSqshPath: fatSqshPath,
-                        fatBuildSbatchPathNode: scriptFatBuildSbatchPathNode,
-                        fatBuildLogPath: fatBuildLogPath,
-                        artifactoryNetrcPathNode: fatArtifactoryNetrcPathNode,
-                        prepareBodyPathNode: scriptPrepareBodyPathNode
+                // A cluster with a fat sqsh builder got its Prepare Container script with the
+                // builder's files above.
+                if (cluster.fatBuilderArgs == null) {
+                    pipeline.writeFile(
+                        file: scriptPreparePathLocal,
+                        text: "#!/bin/bash\nset -euo pipefail\necho 'No fat sqsh builder configured; skipping Prepare Container.'\n"
                     )
+                    jobFiles += [[local: scriptPreparePathLocal, remote: scriptPreparePathNode, mode: "755", label: "Prepare Container script"]]
                 }
-                pipeline.writeFile(file: scriptPreparePathLocal, text: scriptPrepareContent)
-                Utils.exec(pipeline, script: "echo 'Prepare Container script:' && cat ${scriptPreparePathLocal}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptPreparePathLocal,
-                    scriptPreparePathNode,
-                    true
-                )
 
                 def scriptSubmit = """#!/bin/bash
                     set -xEeuo pipefail
@@ -2998,14 +3157,70 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 """.replaceAll("(?m)^\\s*", "").trim()
 
                 pipeline.writeFile(file: scriptSubmitPathLocal, text: scriptSubmit)
-                Utils.exec(pipeline, script: "echo \"Script to submit the final Slurm job: \" && cat ${scriptSubmitPathLocal}")
-                Utils.copyFileToRemoteHost(
-                    pipeline,
-                    remote,
-                    scriptSubmitPathLocal,
-                    scriptSubmitPathNode,
-                    true
-                )
+                jobFiles += [[local: scriptSubmitPathLocal, remote: scriptSubmitPathNode, mode: "755", label: "Script to submit the final Slurm job"]]
+
+                // The secrets exist on this node only for the upload.
+                def artifactoryNetrcPathLocal = "${pipeline.pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
+                def fatNetrcResendPathLocal = "${pipeline.pwd(tmp: true)}/fat-artifactory-netrc-${UUID.randomUUID().toString()}"
+                // Unique per stage so parallel stages do not share one @tmp path.
+                def credsLocal = Utils.createTempLocation(pipeline, "./enroot_credentials-${stageName}")
+                try {
+                    // Every job gets the helper's netrc: the read helper on the node reads the
+                    // package from artifactory.nvidia.com.
+                    // A frontend failover reruns this closure, which uploads it again; when the
+                    // submit script then reuses a job that has already downloaded, that copy stays
+                    // until cleanUpSlurmResources. A job that the submit script resubmits, or that
+                    // Slurm requeues, after the first run deleted it has no netrc, and its
+                    // download fails.
+                    trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
+                    jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]
+                    // The early submit deleted the builder's netrc when it found another stage's
+                    // builder or could not submit one. Prepare Container may still have to submit
+                    // this stage's builder, which needs the netrc.
+                    if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {
+                        trtllm_utils.writeArtifactoryNetrc(fatNetrcResendPathLocal)
+                        jobFiles += [[local: fatNetrcResendPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600"]]
+                    }
+                    if (ENABLE_UPLOAD_TEST_RESULTS) {
+                        pipeline.writeFile(file: s3SecretKeyPathLocal, text: S3_SECRET_KEY)
+                        jobFiles += [[local: s3SecretKeyPathLocal, remote: s3SecretKeyPathNode, mode: "600"]]
+                    }
+                    if (cluster.containerRuntime.toString() == "ENROOT") {
+                        withCredentials([usernamePassword(
+                            credentialsId: ARTIFACTORY_CREDENTIALS_ID,
+                            usernameVariable: 'ARTIFACTORY_USER',
+                            passwordVariable: 'ARTIFACTORY_PASSWORD'
+                        )]) {
+                            withEnv([
+                                "ENROOT_CREDS_PATH=${credsLocal}",
+                                "ARTIFACTORY_DOCKER_HOST=${ARTIFACTORY_DOCKER_HOST}",
+                            ]) {
+                                Utils.exec(pipeline, script: '''
+                                    set +x
+                                    umask 077
+                                    cat > "$ENROOT_CREDS_PATH" <<EOF
+                                    machine ${ARTIFACTORY_DOCKER_HOST} login ${ARTIFACTORY_USER} password ${ARTIFACTORY_PASSWORD}
+                                    EOF
+                                '''.replaceAll("\\n\\s*", "\n"))
+                            }
+                        }
+                        jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600"]]
+                        // The credential is valid on ARTIFACTORY_DOCKER_HOST only, and a registry that
+                        // rejects the credentials it is sent fails the pull, even one that allows
+                        // anonymous pulls. So the ModelExpress service images get it only when one of
+                        // them is on that host; enroot pulls the others anonymously.
+                        def mxImageHosts = [MODEL_EXPRESS_SERVER_IMAGE, MODEL_EXPRESS_REDIS_IMAGE].collect { it.toString().tokenize("/")[0] }
+                        if (modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts) {
+                            jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600"]]
+                        }
+                    }
+                    uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)
+                } finally {
+                    sh(
+                        label: "Remove local secrets",
+                        script: "rm -f '${artifactoryNetrcPathLocal}' '${fatNetrcResendPathLocal}' '${s3SecretKeyPathLocal}' '${credsLocal}'"
+                    )
+                }
             }
 
             // Submit the CPU fat-sqsh builder job (if configured) and poll until it
@@ -3028,7 +3243,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 }
             }
 
-            stage("[${stageName}] Run Pytest") {
+            runPytestStage(stageName) {
                 // Submit the Slurm job. Submit/metadata/track all run on the one
                 // frontend the enclosing withSlurmFrontendFailover pinned, so they
                 // share the job workspace (slurm_job_id.txt, scripts) on that login
@@ -3238,13 +3453,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def slurmAccountMatch = (partition.additionalArgs =~ /(?:^|\s)-A\s+(\S+)/)
                 def srunAccountArg = slurmAccountMatch.find() ? "-A ${slurmAccountMatch.group(1)} " : ""
                 def sshStatCmd = Utils.sshUserCmd(remote, "\"srun --overlap ${srunAccountArg}--quiet --jobid='${slurmJobId}' --ntasks=1 stat -c %Y '${remoteWorkspaceTrk}/results.xml' || echo 0\"")
-                def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/results*.xml", "${stageName}/")
+                def scpXmlCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/*results*.xml", "${stageName}/")
+                // Written only when the final copy of the result XMLs succeeds.
+                def finalXmlMarker = "${stageName}/.final-xml-copied"
                 def scpUnfinishedCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/unfinished_test.txt", "${stageName}/")
                 // run_tests.py's merged rerun report; results*.xml above does not match it.
                 def scpRerunReportCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/rerun_results.xml", "${stageName}/")
+                def scpPhaseTimelineCmd = scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/phase_timeline.jsonl", "${stageName}/")
                 def scpCollectionCmd = useRunTests ? scpFromRemoteCmd(remote, "${remoteWorkspaceTrk}/collection", "${stageName}/") : ":"
                 def sshRefreshCacheCmd = Utils.sshUserCmd(remote, "\"ls '${remoteWorkspaceTrk}/' > /dev/null 2>&1; ls -la '${remoteWorkspaceTrk}/results.xml' > /dev/null 2>&1 || true\"")
-                def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' \\) -print 2>/dev/null || true\"")
+                def sshListPerfCmd = Utils.sshUserCmd(remote, "\"find '${remoteWorkspaceTrk}' -maxdepth 1 -type d \\( -name 'aggr*' -o -name 'disagg*' -o -name 'model_express*' \\) -print 2>/dev/null || true\"")
                 def scpPerfTemplate = scpFromRemoteCmd(remote, "PERF_FOLDER_PLACEHOLDER", "${stageName}/")
                 def timeoutLogCmd = Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(
                     "grep -aF -e 'TRTLLM_PYTEST_TIMEOUT ' -e 'TRTLLM_PYTEST_ATTEMPT ' -- '${slurmJobLogPath}' || true"))
@@ -3311,9 +3529,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             rm -f '${WORKSPACE}/${stageName}'/results_isolated_*.xml
                             ${scpCollectionCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no collection logs to fetch"
                             ${scpRerunReportCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no rerun report to fetch"
+                            ${scpPhaseTimelineCmd} || echo "[PROGRESS-UPLOAD] ${stageName}: no phase_timeline.jsonl to fetch"
                             ${sshRefreshCacheCmd}
+                            rm -f '${finalXmlMarker}'
                             for _attempt in 1 2 3; do
-                                ${scpXmlCmd} && break
+                                ${scpXmlCmd} && { touch '${finalXmlMarker}'; break; }
                                 [ \$_attempt -lt 3 ] && echo "[PROGRESS-UPLOAD] ${stageName}: scp xml failed, retry \$_attempt/3" && sleep 10
                             done || true
                             _unfinished_ok=0
@@ -3362,6 +3582,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // ... and re-confirm success, so a transient read blip on a job
                     // that actually passed doesn't fail the stage.
                     if (jobState == null && slurmState == "COMPLETED") {
+                        requireFinalSlurmResults(stageName, finalXmlMarker)
                         echo "[INFRA-RETRY] ${stageName}: verdict unreadable but sacct reports COMPLETED for ${slurmJobId}; treating as success."
                         return
                     }
@@ -3413,9 +3634,42 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             classified.message
                         throw classified
                     }
+                    // Require the actual selected lists to detect unexecuted tests, plus
+                    // single-task/no-perf-failure evidence from slurm_run.sh.
+                    // Direct pytest jobs use the unsplit rendered list.
+                    def testFailureExits = useRunTests ? ["1", "4"] : ["1"]
+                    if (slurmState == "FAILED" && jobExit in testFailureExits && !infraDryRun && unsplitTestListLocal) {
+                        def eligiblePath = "${WORKSPACE}/${stageName}/tot_waive_eligible.txt"
+                        int copied = Utils.exec(pipeline,
+                            script: scpFromRemoteCmd(remote, "${jobWorkspace}/tot_waive_eligible.txt", eligiblePath),
+                            returnStatus: true, retryOnFail: false)
+                        def expectedTestLists = [unsplitTestListLocal]
+                        if (copied == 0 && useRunTests) {
+                            expectedTestLists = ["regular", "isolate"].collect { kind ->
+                                def localList = "${WORKSPACE}/${stageName}/waive_${kind}.txt"
+                                copied += Utils.exec(pipeline,
+                                    script: scpFromRemoteCmd(remote, "${jobWorkspace}/${testList}_${kind}.txt", localList),
+                                    returnStatus: true, retryOnFail: false)
+                                return localList
+                            }
+                        }
+                        if (copied == 0) {
+                            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                                throw jobFailure
+                            }
+                            generateTimeoutTestResultXml(pipeline, stageName)
+                            if (refreshFailedTestWaives(llmSrcLocal, stageName, [
+                                smVersionFile: eligiblePath,
+                                expectedTestLists: expectedTestLists,
+                            ])) {
+                                return
+                            }
+                        }
+                    }
                     echo "[INFRA-RETRY] ${stageName}: SLURM job ${slurmJobId} state=${slurmState ?: 'unknown'}, exit=${jobExit ?: 'unknown'}; deferring to classifier."
                     throw jobFailure
                 }
+                requireFinalSlurmResults(stageName, finalXmlMarker)
             }
             echo "Finished test stage execution."
             }  // end CloudManager.withSlurmFrontendFailover
@@ -3438,6 +3692,11 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // failure classifies as UserFailure -> not suppressed -> reported.
             boolean suppressTestReporting = (caughtStageError != null && retryContext != null) &&
                 retryContextAllowsRetry(pipeline, retryContext, caughtStageError, false)
+            uploadPhaseTimeline(llmSrcLocal, "${WORKSPACE}/${stageName}/phase_timeline.jsonl", stageName, "sbatch", postTag, [
+                "PHASE_TIMELINE_CLUSTER=${partition.clusterName ?: ''}",
+                "PHASE_TIMELINE_LOGIN_HOST=${cluster?.host ?: ''}",
+                "PHASE_TIMELINE_SLURM_JOB_ID=${placementContext?.slurmJobId ?: ''}",
+            ])
             uploadResults(pipeline, cluster, partition.clusterName, jobUID, stageName, postTag, suppressTestReporting)
         } finally {
             try {
@@ -3471,7 +3730,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     }
 }
 
-// Explicit stage selection retains the original pytest-split assignment.
+// Preserve the original split when explicit shards can run alongside CBTS siblings.
 def preserveCbtsShardScope() {
     return testFilter[(TEST_STAGE_LIST)] != null || testFilter[(EXTRA_STAGE_LIST)] != null
 }
@@ -3489,7 +3748,7 @@ def cbtsResizeSplits(configs) {
     }
     def kByStage = cbts.affected_stage_split_counts ?: [:]
     return configs.collectEntries { key, values ->
-        if (!kByStage.containsKey(key)) {
+        if (!kByStage.containsKey(key) || isExtraStage(key, testFilter)) {
             return [(key): values]
         }
         def stageName = key + CBTS_STAGE_SUFFIX
@@ -3505,8 +3764,7 @@ def sortCbtsStageNames(List names, Map configs) {
     return names.sort { configs[it][2] as int }
 }
 
-// CBTS can only narrow the stages selected by the command. A null decision
-// leaves that same scope intact, including on selector failure.
+// CBTS narrows the command-selected scope except for stages added by --extra-stage.
 def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     def cbts = testFilter[(CBTS_RESULT)]
     if (cbts == null) {
@@ -3520,8 +3778,8 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     } as Set
     def autoTriggerTags = cbts.scope == "coverage" ? (testFilter[(AUTO_TRIGGER_TAG_LIST)] ?: []) : []
     def filtered = parallelJobsFiltered.findAll { key, _ ->
-        return autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
-               (cbts.sanity_required && key =~ /PackageSanityCheck/) ||
+        return isExtraStage(key, testFilter) || autoTriggerTags.any { key.contains(it) } || affectedSet.contains(key) ||
+               (cbts.sanity_required && key =~ /PackageSanityCheck|CPU-WheelRelease/) ||
                (cbts.enable_multi_gpu && key =~ /\d+_GPUs/)
     }
 
@@ -3565,6 +3823,10 @@ boolean isDispatcherPodFailure(Throwable e) {
 def runLLMTestlistOnSlurm(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, gpuCount=1, nodeCount=1, runWithSbatch=false, skipInstallWheel=false, String outerAttemptTag="", boolean useClusterDurations=false, Integer infraRetryMax=null)
 {
   echo "Run Slurm job with native sbatch: $runWithSbatch"
+  if (isModelExpressStage(stageName) && !runWithSbatch) {
+    // Only the sbatch runner starts the ModelExpress services; without them every row would skip.
+    error "ModelExpress Slurm stages must run with sbatch (runWithSbatch=true): ${stageName}"
+  }
 
   // Capture the outer node before entering a nested SLURM compute agent.
   String dispatcherNodeName = env.NODE_NAME
@@ -3696,7 +3958,7 @@ def trimForStageList(stageNameList)
     if (stageNameList == null) {
         return null
     }
-    trimedList = []
+    def trimedList = []
     stageNameList.each { stageName ->
         trimedList.add(stageName.trim().replaceAll('\\\\', ''))
     }
@@ -3720,6 +3982,15 @@ def stageMatchesAnyPattern(String key, List patterns) {
     def originalKey = key.endsWith(CBTS_STAGE_SUFFIX) ? key - CBTS_STAGE_SUFFIX : key
     return patterns.any { pattern ->
         stageMatchesPattern(key, pattern) || stageMatchesPattern(originalKey, pattern)
+    }
+}
+
+def isExtraStage(String stageName, Map filters) {
+    def originalName = stageName.endsWith(CBTS_STAGE_SUFFIX)
+        ? stageName.substring(0, stageName.length() - CBTS_STAGE_SUFFIX.length())
+        : stageName
+    return (filters[(EXTRA_STAGE_LIST)] ?: []).any { pattern ->
+        stageMatchesPattern(originalName, pattern)
     }
 }
 
@@ -3899,19 +4170,19 @@ def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
 def BOLT_CONSUME_BUILD = "bolt_consume_build"
 @Field
+def BOLT_CONSUME_TRIPLES = "bolt_consume_triples"
+@Field
 def BOLT_PROFILE_REF = "bolt_profile_ref"
 @Field
 def BOLT_PUBLISH_VARIANT = "bolt_publish_variant"
 @Field
 def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
-// Hoisted out of globalVars into BINDING variables in launchTestJobs. globalVars
-// is not a parameter of runLLMTestlistWithSbatch or runLLMTestlistOnPlatformImpl,
-// so reading it inside them throws MissingPropertyException; Build.groovy handles
-// BOLT_CONSUME_ENABLED the same way.
+// BOLT settings resolved from globalVars before dispatching test branches.
 BOLT_PINNED_REF = ""
 BOLT_TEST_BOLTED_TARBALL = false
 // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
 TRTLLM_RELEASE_REPO = null
+@Field
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -3921,6 +4192,7 @@ def globalVars = [
     (RUN_MODE): null,
     (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
     (BOLT_CONSUME_BUILD): false,
+    (BOLT_CONSUME_TRIPLES): "",
     // Pre-declared so updateMapWithJson() populates it from the parent: that
     // helper only updates keys already present here, so an absent key is
     // silently dropped -- which for this one would mean running unpinned
@@ -4077,7 +4349,9 @@ def classifyRunTestsFailure(def pipeline, Throwable error, String stageName, Str
     return FailureClassifier.classify(error, scope, evidence)
 }
 
-def preservePrimaryFailure(Throwable primaryError, Closure actions)
+// agentLossWins: terminal verdicts may replace primaryError, so propagate a secondary
+// agent loss unless primaryError is itself an interruption.
+def preservePrimaryFailure(Throwable primaryError, boolean agentLossWins=false, Closure actions)
 {
     try {
         actions()
@@ -4085,6 +4359,7 @@ def preservePrimaryFailure(Throwable primaryError, Closure actions)
         // Post-processing failures must not replace the failure that triggered them.
         // K8s node removal is secondary; control and unknown interruptions still win.
         if (primaryError == null || FailureClassifier.classify(e, InfraFailure.K8S) instanceof PipelineInterruption) throw e
+        if (agentLossWins && !FailureClassifier.hasInterruption(primaryError) && FailureClassifier.hasInterruption(e)) throw e
         // Keep agent loss on the primary so outer handlers do not retry on a dead dispatcher.
         FailureClassifier.attachAgentLoss(primaryError, e)
         echo "[INFRA-RETRY] Secondary failure while handling ${primaryError}:\n${Utils.getStackTrace(e)}"
@@ -4391,9 +4666,8 @@ def cacheErrorAndUploadResult(pipeline, stageName, taskRunner, finallyRunner, no
             if (stageIsFailed && !suppressTestReporting) {
                 if (stageIsInterrupted) {
                     echo "Stage is interrupted, skip to generate terminated unexpectedly test result."
-                } else if (collectTimeoutResult) {
-                    // Regenerate authoritatively after all regular, rerun, and
-                    // isolated test work; an earlier snapshot may be stale.
+                } else if (collectTimeoutResult && !fileExists("${stageName}/waive_refresh/report.json")) {
+                    // A completed waive review already used the final timeout XML.
                     generateTimeoutTestResultXml(pipeline, stageName)
                 }
                 // Generate stage fail test result xml if the stage failed and there is no result*.xml
@@ -4440,7 +4714,11 @@ def cacheErrorAndUploadResult(pipeline, stageName, taskRunner, finallyRunner, no
                 deleteProgressArtifact(pipeline, stageName, postTag, "jnlp")
             }
             if (!suppressTestReporting) {
-                junit(testResults: "${stageName}/results*.xml")
+                if (fileExists("${stageName}/waive_refresh")) {
+                    junit(testResults: "${stageName}/results*.xml", keepProperties: true)
+                } else {
+                    junit(testResults: "${stageName}/results*.xml")
+                }
             }
             }
         }
@@ -4536,6 +4814,24 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     imagePullPolicy: Always"""
         nodeLabelPrefix = "cpu"
         break
+    case "package":
+        containerConfig = """
+                  - name: trt-llm
+                    image: ${image}
+                    command: ['cat']
+                    tty: true
+                    resources:
+                      requests:
+                        cpu: '2'
+                        memory: 10Gi
+                        ephemeral-storage: 25Gi
+                      limits:
+                        cpu: '2'
+                        memory: 10Gi
+                        ephemeral-storage: 25Gi
+                    imagePullPolicy: Always"""
+        nodeLabelPrefix = "cpu"
+        break
     case "cpu":
         containerConfig = """
                   - name: trt-llm
@@ -4544,7 +4840,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64", gpuCount = 1, modelEx
                     tty: true
                     resources:
                       requests:
-                        cpu: ${TESTER_CPU_ONLY_CORES}
+                        cpu: ${TESTER_CPU_ONLY_CORES_REQUEST}
                         memory: ${TESTER_CPU_ONLY_MEMORY}
                         ephemeral-storage: 300Gi
                       limits:
@@ -4869,11 +5165,13 @@ def runLLMDocBuild(pipeline, config, versionOverride="")
             script: """
                 cd ${LLM_ROOT}/docs && \
                 pip3 install -r requirements.txt && \
-                pip3 install git+https://github.com/sphinx-doc/sphinx.git@v7.4.7 && \
                 doxygen Doxygen && \
                 export TRTLLM_DOCS_REQUIRE_IMPORT=1 && \
                 export LD_LIBRARY_PATH=\$(python3 ../scripts/cuda_driver_stub.py) && \
                 make html && \
+                grep -Fq 'id="cmdoption-trtllm-bench-model"' build/html/commands/trtllm-bench.html && \
+                grep -Fq 'id="cmdoption-trtllm-eval-model"' build/html/commands/trtllm-eval.html && \
+                grep -Fq 'id="cmdoption-trtllm-serve-serve-port"' build/html/commands/trtllm-serve/trtllm-serve.html && \
                 cd build/html && \
                 touch .nojekyll
             """
@@ -4921,17 +5219,17 @@ def runLLMAgentFlowTest(pipeline, stageName)
     // headless CI. This is a known agent-flow bug slated for an upstream fix;
     // remove the --deselect once that lands. The outer `timeout` guards against
     // the same probe stalling the whole stage in-process.
-    def deselect = "--deselect tests/test_examples.py::test_workflow_entrypoint_modules_run_without_import_warnings"
+    def deselect = [
+        "tests/test_examples.py::test_workflow_entrypoint_modules_run_without_import_warnings",
+    ].collect { "--deselect ${it}" }.join(" ")
+    // pytest writes the stage name into results.xml, also for a run that fails.
+    // Do not rename the suite in a later step: that step does not run after a failure.
     sh """
         cd ${agentFlowRoot} && \
         timeout 1200 python3 -m pytest tests -v ${deselect} \
+            -o junit_suite_name="${stageName}" \
             --junitxml=${WORKSPACE}/${stageName}/results.xml
     """
-
-    // Rename the JUnit testsuite from pytest's default "pytest" to the stage
-    // name so CI reporting attributes these cases to this stage (mirrors the
-    // unittest path in runLLMTestlistOnPlatformImpl).
-    sh "cd ${WORKSPACE}/${stageName} && sed -i 's/testsuite name=\"pytest\"/testsuite name=\"${stageName}\"/g' results.xml || true"
 }
 
 def generateTimeoutTestResultXml(pipeline, stageName) {
@@ -5062,10 +5360,12 @@ def parseTaskConfigFromStageName(String stageName) {
     return taskConfig
 }
 
+boolean isPostMergeStage(String stageName) {
+    return stageName.contains("Post-Merge")
+}
+
 def getMakoArgsFromStageName(stageName, parseSysinfo=false) {
-    def makoArgs = []
-    def isPostMerge = stageName.contains("Post-Merge")
-    makoArgs += [isPostMerge ? "stage=post_merge" : "stage=pre_merge"]
+    def makoArgs = [isPostMergeStage(stageName) ? "stage=post_merge" : "stage=pre_merge"]
     // Determine the backend type based on keywords in stageName
     if (stageName.contains("-PyTorch-")) {
         // If stageName contains "-PyTorch-", add "backend=pytorch" to makoArgs
@@ -5093,8 +5393,6 @@ def getMakoArgsFromStageName(stageName, parseSysinfo=false) {
     }
     if (stageName.contains("-DeepSeek-")) {
         makoArgs += ["auto_trigger=deepseek"]
-    } else if (stageName.contains("-GptOss-")) {
-        makoArgs += ["auto_trigger=gpt_oss"]
     } else {
         makoArgs += ["auto_trigger=others"]
     }
@@ -5145,6 +5443,23 @@ CBTS_SUPPORT_PY
     """) == 0
 }
 
+// The trt-test-db that the tests of a build take, as the pinned requirement that pip is given:
+// the version in the build's jenkins/ci_versions.properties, at ciVersionsPath. Artifacts built
+// before ci_versions.properties existed (e.g. via reuse_build) lack the file; fall back to the
+// version those artifacts were pinned to. The log says which of the two the version came from.
+def trtTestDbRequirement(String ciVersionsPath)
+{
+    def found = fileExists(ciVersionsPath)
+    def ciVersions = found
+        ? readProperties(file: ciVersionsPath)
+        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
+    // A String, so that it can be a key of a step's prefetched reads.
+    def requirement = "trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}".toString()
+    echo "trtTestDbRequirement: ${requirement}, " +
+         (found ? "from ${ciVersionsPath}" : "the fallback: there is no ${ciVersionsPath}")
+    return requirement
+}
+
 def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=null, String clusterName=null, Map prefetched=null) {
     def makoOpts = preDefinedMakoOpts
 
@@ -5182,13 +5497,24 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
              "Test-db blocks conditioned on those properties (e.g. linux_distribution_name: ubuntu*) " +
              "will NOT be selected."
     }
-    // Artifacts built before ci_versions.properties existed (e.g. via reuse_build)
-    // lack the file; fall back to the version those artifacts were pinned to.
-    def ciVersionsPath = "${llmSrc}/jenkins/ci_versions.properties"
-    def ciVersions = fileExists(ciVersionsPath)
-        ? readProperties(file: ciVersionsPath)
-        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
-    sh "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
+    def testDbRequirement = trtTestDbRequirement("${llmSrc}/jenkins/ci_versions.properties")
+    if (prefetched == null) {
+        // trt-test-db is an internal package: the helper signs in to its index and retries the
+        // install.
+        trtllm_utils.installFromTensorrtPypi(testDbRequirement, TENSORRT_PYPI_CREDENTIALS_ID, true)
+    } else {
+        // The caller made its reads before code from a wheel ran on this node, so nothing signs
+        // in here. pip installs the wheel of trt-test-db that the caller downloaded, by its path
+        // in the directory that the caller recorded under the requirement, so no index can
+        // supply the package. The wheel's dependencies come from the index that the pipeline
+        // sets (PIP_INDEX_URL).
+        def testDb = prefetched[testDbRequirement]
+        if (testDb == null) {
+            error("renderTestDB: ${testDbRequirement} was not downloaded earlier in this step.")
+        }
+        trtllm_utils.llmExecStepWithRetry(pipeline, label: "Install ${testDbRequirement}",
+            script: "pip3 install --no-input --ignore-installed '${testDb.file}/'*.whl")
+    }
     // CBTS Layer 3: read the pre-built cbts_test_db/ tarball that the
     // orchestrator published (see getCbtsResult in L0_MergeRequest.groovy)
     // through the read helper, or take it from the reads that the caller made
@@ -5198,7 +5524,7 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
     // directory will be absent below, the overrideYaml check will fail, and
     // renderTestDB falls back to the source test-db. An abort propagates, and
     // so does the expiry of a timeout that encloses the read.
-    def cbts = testFilter[(CBTS_RESULT)]
+    def cbts = isExtraStage(stageName, testFilter) ? null : testFilter[(CBTS_RESULT)]
     if (cbts != null && cbts.test_db_dir_override && cbts.cbts_test_db_artifact_path) {
         // Always re-fetch: a reused workspace may hold a stale cbts_test_db/ shadowing this build's YAMLs.
         def cbtsArchive = "${pipeline.pwd(tmp: true)}/cbts_test_db-${UUID.randomUUID().toString()}.tar.gz"
@@ -5393,6 +5719,48 @@ def mergeWaivesTxt(pipeline, llmSrc, stageName, Map prefetched=null) {
     } catch (Exception e) {
         echo "Failed to download merged waives.txt, use the default waives.txt. Error: ${e.message}"
     }
+}
+
+// Python handles waive rules and report formatting; Jenkins owns stage marking and interruptions.
+boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [:], Map prefetched = null) {
+    if (isInfraDryRun() || !env.gitlabCommit) {
+        return false
+    }
+    def status = null
+    try {
+        def auditDir = "${WORKSPACE}/${stageName}/waive_refresh"
+        def initialWaives = "${auditDir}/initial_tot_waives.txt"
+        sh "mkdir -p ${auditDir}"
+        fetchOrUsePrefetched(this, prefetched,
+            "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", initialWaives)
+        withEnv([
+            "WAIVE_REFRESH_SCRIPT=${llmSrc}/jenkins/scripts/refresh_test_waives.py",
+            "WAIVE_REFRESH_STAGE=${stageName}",
+            "WAIVE_REFRESH_OPTIONS=${JsonOutput.toJson(options)}",
+        ]) {
+            status = sh(label: 'Check failed tests against latest TOT waives', returnStatus: true,
+                script: 'python3 "$WAIVE_REFRESH_SCRIPT" --jenkins')
+        }
+        if (!(status in [0, 1])) {
+            echo "TOT waive refresh unavailable for ${stageName} (exit ${status}); keeping the original failure."
+            return false
+        }
+        def report = readJSON(file: "${auditDir}/report.json", returnPojo: true).jenkins
+        stage("[${stageName}] TOT Waive Result: ${report.summary}") {
+            report.messages.each { message -> echo message }
+            if (status == 1) {
+                catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                    error "Some test failures remain after the TOT waive check; keeping the original failure."
+                }
+            }
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "TOT waive refresh details unavailable for ${stageName}: ${e.message}"
+    }
+    // Exit 0 means the XML reports were already rewritten, even if displaying details failed.
+    return status == 0
 }
 
 /**
@@ -5797,6 +6165,20 @@ def priorAttemptTags(String postTag) {
     return priors
 }
 
+// Preserve the final exception for the outer classifier and retry boundary.
+def runPytestStage(String stageName, Closure body) {
+    stage("[${stageName}] Run Pytest") {
+        try {
+            body()
+        } catch (Throwable e) {
+            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                throw e
+            }
+            throw e
+        }
+    }
+}
+
 def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CONFIG, stageName="Undefined", splitId=1, splits=1, skipInstallWheel=false, String postTag="", boolean useClusterDurations=false, Map retryContext=null, String prefetchedPackage="", Map prefetchedReads=null)
 {
     // Step 1: create LLM_ROOT dir and clean up the workspace
@@ -5834,7 +6216,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         // setup HF_HOME to cache model and datasets
         // init the huggingface cache from nfs, since the nfs is read-only, and HF_HOME needs to be writable, otherwise it will fail at creating file lock
         sh "mkdir -p ${HF_HOME} && ls -alh ${HF_HOME}"
-        trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        // The package sanity tests load their models from LLM_MODELS_ROOT and read nothing
+        // from the Hugging Face cache, which holds datasets.
+        if (!stageName.contains("PackageSanityCheck")) {
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "rsync -r ${MODEL_CACHE_DIR}/hugging-face-cache/ ${HF_HOME}/ && ls -lh ${HF_HOME}")
+        }
         sh "df -h"
 
         // install package
@@ -5843,16 +6229,18 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         sh "python3 --version"
 
         sh "rm -rf results-${stageName}.tar.gz ${stageName}/*"
-        // Inside a fat sqsh (SLURM agent) TRT-LLM is pre-extracted at /tmp/TensorRT-LLM;
-        // symlink it to skip the ~2-min download.  In all other contexts (K8s pods,
-        // non-fat-sqsh SLURM) the directory does not exist, so fall back to download + tar.
+        // Inside a fat sqsh (SLURM agent) TRT-LLM is pre-extracted at /opt/trtllm-fat/TensorRT-LLM
+        // (or legacy /tmp/TensorRT-LLM); symlink it to skip the ~2-min download.
         def tarName = BUILD_CONFIGS[config][TARNAME]
-        // /tmp/trtllm_installed.txt is written only by fat_build_inline.sh, distinguishing
-        // a pre-baked fat sqsh from a base image that merely has /tmp/TensorRT-LLM after
-        // a prior normal install on the same node.
-        def isFatSqsh = sh(script: "test -f /tmp/trtllm_installed.txt && test -d /tmp/TensorRT-LLM && echo yes || echo no", returnStdout: true).trim() == "yes"
+        // trtllm_installed.txt is written only by fat_build_inline.sh, distinguishing
+        // a pre-baked fat sqsh from a base image that merely has a leftover tree.
+        def fatRoot = sh(
+            script: "if [ -f /opt/trtllm-fat/trtllm_installed.txt ] && [ -d /opt/trtllm-fat/TensorRT-LLM ]; then echo /opt/trtllm-fat; elif [ -f /tmp/trtllm_installed.txt ] && [ -d /tmp/TensorRT-LLM ]; then echo /tmp; fi",
+            returnStdout: true
+        ).trim()
+        def isFatSqsh = !fatRoot.isEmpty()
         if (isFatSqsh) {
-            sh "ln -sfn /tmp/TensorRT-LLM ${llmPath}/TensorRT-LLM"
+            sh "ln -sfn ${fatRoot}/TensorRT-LLM ${llmPath}/TensorRT-LLM"
             // Resolve to real path so pytest --rootdir doesn't produce ../../../ node IDs.
             llmSrc = sh(script: "realpath ${llmPath}/TensorRT-LLM/src", returnStdout: true).trim()
         } else if (prefetchedPackage) {
@@ -5881,12 +6269,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             }
             if (stageName.contains("-Ray-")) {
                 trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install ray[default]==2.55.1")
-                trtllm_utils.llmExecStepWithRetry(pipeline, script: "bash ${llmSrc}/jenkins/scripts/install_mamba.sh")
             }
             if (!isFatSqsh && !skipInstallWheel) {
                 trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${llmPath} && pip3 install --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl")
             }
-            if (stageName.contains("-ModelExpress-")) {
+            if (isModelExpressStage(stageName)) {
                 // The wheel goes in with --no-deps above, so its `mx` extra never
                 // applies. nixl comes from the image (install_nixl.sh).
                 trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install modelexpress==${MODEL_EXPRESS_VERSION}")
@@ -5967,10 +6354,11 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
     }
 
-    stage ("[${stageName}] Run Pytest")
+    runPytestStage(stageName)
     {
         def runTestsExitCode = 0
         def runTestsError = null
+        boolean agentLossWins = true
         def infraDryRun = isInfraDryRun()
         if (infraDryRun) {
             testList = INFRA_DRY_RUN_TEST_CONTEXT
@@ -6128,18 +6516,23 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                         """
                     }
                 } catch (InterruptedException e) {
+                    runTestsError = e
                     throw e
                 } catch (Exception e) {
+                    runTestsError = e
                     runTestsExitCode = shStepExitCode(e)
+                    agentLossWins = !(runTestsExitCode in [
+                        RUN_TESTS_EXIT_TESTS_FAILED, RUN_TESTS_EXIT_TESTS_NOT_RERUN])
                     if (runTestsExitCode == null) {
                         throw e
                     }
-                    runTestsError = e
                     // Timeout records of every pytest session run_tests.py ran, for the
                     // timeout XML generated below.
                     collectOriginatingStepTimeoutEvidence(pipeline, e, stageName)
                 } finally {
-                    removeCheckpointNetrc(pipeline, watcher.netrcDir)
+                    preservePrimaryFailure(runTestsError, agentLossWins) {
+                        removeCheckpointNetrc(pipeline, watcher.netrcDir)
+                    }
                 }
                 if (runTestsExitCode != 0) {
                     // Turn "[${stageName}] Run Pytest" red now; the terminal error is
@@ -6168,13 +6561,15 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         }
 
         // Upload the rerun report that run_tests.py generated
-        if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
-            trtllm_utils.uploadArtifacts(
-                "${WORKSPACE}/${stageName}/rerun_results.html",
-                "${testResultsDirTarget('rerun_reports')}${stageName}_rerun_results.html",
-                "aws"
-            )
-            echo "Test rerun report: ${trtllm_utils.llmArtifactsBrowseUrl('aws', "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html")}"
+        preservePrimaryFailure(runTestsError, agentLossWins) {
+            if (fileExists("${WORKSPACE}/${stageName}/rerun_results.html")) {
+                trtllm_utils.uploadArtifacts(
+                    "${WORKSPACE}/${stageName}/rerun_results.html",
+                    "${testResultsDirTarget('rerun_reports')}${stageName}_rerun_results.html",
+                    "aws"
+                )
+                echo "Test rerun report: ${trtllm_utils.llmArtifactsBrowseUrl('aws', "${UPLOAD_PATH}/rerun_reports/${stageName}_rerun_results.html")}"
+            }
         }
 
         // Unguarded error() on purpose -- catchError here would swallow the
@@ -6192,27 +6587,35 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
                 runTestsInfraFailure = classified
             }
         }
+        if (runTestsInfraFailure != null) {
+            throw runTestsInfraFailure
+        }
+
+        def unfinishedTests = false
+        preservePrimaryFailure(runTestsError, agentLossWins) {
+            unfinishedTests = generateTimeoutTestResultXml(pipeline, stageName)
+        }
+        if (runTestsExitCode in [RUN_TESTS_EXIT_TESTS_FAILED, RUN_TESTS_EXIT_TESTS_NOT_RERUN] &&
+                refreshFailedTestWaives(llmSrc, stageName, [testDbList: testDBList], prefetchedReads)) {
+            return
+        }
+
         if (runTestsExitCode == RUN_TESTS_EXIT_TESTS_FAILED) {
-            if (runTestsInfraFailure != null) {
-                throw runTestsInfraFailure
-            }
             error "Some tests still failed after rerun attempts, please check the test report."
         }
 
-        if (generateTimeoutTestResultXml(pipeline, stageName) || fileExists("${stageName}/results-timeout.xml")) {
+        if (unfinishedTests || fileExists("${stageName}/results-timeout.xml")) {
             error "Some tests terminated unexpectedly, please check the test report."
         }
 
         if (runTestsExitCode == RUN_TESTS_EXIT_TESTS_NOT_RERUN) {
-            if (runTestsInfraFailure != null) {
-                throw runTestsInfraFailure
-            }
             error "Some tests failed and were not eligible for rerun under this stage's rerun policy (the rerun list log says why), please check the test report."
         }
 
-        // Render/collection and internal errors stay retryable.
+        // Classify only the deciding failure evidence, not the step's echoed signature list.
         if (runTestsExitCode != 0) {
-            error "run_tests.py failed before the tests completed (exit code ${runTestsExitCode}), please check the stage log."
+            throw classifyRunTestsFailure(
+                pipeline, runTestsError, stageName, retryContext?.scope ?: InfraFailure.K8S)
         }
     }
 
@@ -6279,6 +6682,9 @@ def runLLMTestlistOnPlatform(pipeline, platform, testList, config=VANILLA_CONFIG
         // Copy CPP test result
         sh "cp ${llmSrc}/cpp/build_backup/*.xml ${stageName} || true"
         sh "ls -al ${stageName}/"
+        if (platform?.toString()?.toLowerCase() != "cpu" && !stageName?.startsWith("CPU-")) {
+            uploadPhaseTimeline(llmSrc, "${stageName}/phase_timeline.jsonl", stageName, "k8s", postTag)
+        }
     }, false, postTag, isFinalAttempt, retryContext)
 }
 
@@ -6294,32 +6700,61 @@ def checkPipInstall(pipeline, String wheelFile)
 }
 
 
-def pythonVersionFromCpver(cpver)
+// The Python tag of the wheel that the package sanity stage with this key builds. The key's
+// first part names the Python version, as in "PY312-UB2404" and "PY312-DLFW".
+def cpverFromSanityCheckKey(String key)
 {
-    if (cpver == "cp310") {
-        return "3.10"
+    def cpvers = [
+        "PY312": "cp312",
+        "PY314": "cp314",
+    ]
+    def pythonPart = key.tokenize('-')[0]
+    if (!cpvers.containsKey(pythonPart)) {
+        error "Unknown Python version '${pythonPart}' in package sanity stage key '${key}'"
     }
-    if (cpver == "cp312") {
-        return "3.12"
-    }
-    error "Unsupported Python ABI for Kitmaker dry run: ${cpver}"
+    return cpvers[pythonPart]
 }
 
 
-// Hands Kitmaker the wheel's direct address on artifactory.nvidia.com. The address carries no
-// credential, query token, or signature: Kitmaker fetches the public-version wheel itself, with
-// its own identity.
-def runKitmakerWheelDryRun(pipeline, wheel_path, python_bin, publish_to)
+// The name of the CUDA package repository for the Ubuntu release that the package sanity stage
+// with this key installs the wheel on. The key's second part names the release, as in
+// "PY312-UB2404"; a key without an Ubuntu release, such as "PY312-DLFW", has no repository.
+def cudaRepoFromSanityCheckKey(String key)
 {
-    def wheelUrl = trtllm_utils.llmArtifactsUrl("aws", "${UPLOAD_PATH}/${wheel_path}")
-    def releaseScriptsDir = "release-scripts"
+    def cudaRepos = [
+        "UB2404": "ubuntu2404",
+        "UB2604": "ubuntu2604",
+    ]
+    def ubuntuPart = key.tokenize('-')[1]
+    if (!cudaRepos.containsKey(ubuntuPart)) {
+        error "Unknown Ubuntu release '${ubuntuPart}' in package sanity stage key '${key}'"
+    }
+    return cudaRepos[ubuntuPart]
+}
 
-    echo "Running Kitmaker wheel dry run for ${wheelUrl} with publish target ${publish_to}"
-    def kitmakerDryRunMetadata = null
+
+// Kitmaker reads each public-version wheel at its resolved artifact URL using its own identity.
+def runKitmakerWheelDryRuns(pipeline, List<String> wheelUrls, publish_to)
+{
+    if (!wheelUrls) {
+        return
+    }
+    def releaseScriptsDir = "release-scripts"
+    def venv = ".venv-kitmaker"
+    def python_bin = "${venv}/bin/python3"
+    def dryRuns = []
+
     stage("Kitmaker Publish Dry Run") {
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
             if (!TRTLLM_RELEASE_REPO?.url || !TRTLLM_RELEASE_REPO?.commit) {
                 error "TRTLLM_RELEASE_REPO is missing from globalVars; it is resolved by L0_MergeRequest"
+            }
+            if (!fileExists(python_bin)) {
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: """
+                    set -e
+                    python3 -m pip install 'virtualenv>=20.29.1,<22.0'
+                    python3 -m virtualenv --system-site-packages '${venv}'
+                """)
             }
             sh "rm -rf ${releaseScriptsDir}"
             trtllm_utils.checkoutSource(TRTLLM_RELEASE_REPO.url, TRTLLM_RELEASE_REPO.commit, releaseScriptsDir, false, true)
@@ -6327,180 +6762,337 @@ def runKitmakerWheelDryRun(pipeline, wheel_path, python_bin, publish_to)
                 pipeline,
                 script: "${python_bin} -m pip install -r ${releaseScriptsDir}/requirements.txt")
             withCredentials([string(credentialsId: KITMAKER_CREDENTIALS_ID, variable: 'KITMAKER_API_TOKEN')]) {
-                retry(3) {
-                    echo "Publishing Kitmaker wheel dry run for ${wheelUrl}"
-                    def resultData = sh(script: """${python_bin} ${releaseScriptsDir}/kitmaker_wheel.py publish \
-                    --pic-email ${KITMAKER_DRY_RUN_PIC_EMAIL} \
-                    --publish-to ${publish_to} \
-                    --size large \
-                    --wheel-urls ${wheelUrl} \
-                    --no-upload
-                """, returnStdout: true).trim()
-                    echo "${resultData}"
-                    def resultJson = readJSON text: resultData
-                    kitmakerDryRunMetadata = [
-                        releaseUuid: resultJson["release_uuid"],
-                        releaseScriptsDir: releaseScriptsDir,
-                        pythonBin: python_bin,
-                    ]
+                for (wheelUrl in wheelUrls) {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                        retry(3) {
+                            echo "Publishing Kitmaker wheel dry run for ${wheelUrl} with publish target ${publish_to}"
+                            def resultData = sh(script: """${python_bin} ${releaseScriptsDir}/kitmaker_wheel.py publish \
+                            --pic-email ${KITMAKER_DRY_RUN_PIC_EMAIL} \
+                            --publish-to ${publish_to} \
+                            --size large \
+                            --wheel-urls ${wheelUrl} \
+                            --no-upload
+                        """, returnStdout: true).trim()
+                            echo "${resultData}"
+                            def resultJson = readJSON text: resultData
+                            if (resultJson["release_uuid"]) {
+                                dryRuns << [wheelUrl: wheelUrl, releaseUuid: resultJson["release_uuid"]]
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    return kitmakerDryRunMetadata
-}
 
-
-def checkKitmakerWheelDryRun(pipeline, kitmakerDryRunMetadata)
-{
-    if (!kitmakerDryRunMetadata?.releaseUuid) {
+    if (!dryRuns) {
         echo "Skipping Kitmaker wheel dry run check because publish did not return a release UUID"
         return
     }
     stage("Kitmaker Check Dry Run") {
-        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
-            retry(3) {
-                echo "Checking Kitmaker wheel dry run ${kitmakerDryRunMetadata.releaseUuid}"
-                withCredentials([string(credentialsId: KITMAKER_CREDENTIALS_ID, variable: 'KITMAKER_API_TOKEN')]) {
-                    sh """${kitmakerDryRunMetadata.pythonBin} ${kitmakerDryRunMetadata.releaseScriptsDir}/kitmaker_wheel.py check \
-                        ${kitmakerDryRunMetadata.releaseUuid} \
-                        --wait \
-                        --ignore-missing-logs-error
-                    """
-                }
-            }
-        }
-    }
-}
-
-
-// Apply the branch's latest promoted BOLT profile bundle to a freshly built
-// wheel, in place. Mirrors Build.groovy's premerge applyLatestBolt (same
-// llvm-bolt staging, same apply_latest.sh, same exit-code contract), but for a
-// standalone .whl rather than a packed tarball.
-//
-// Every failure is fatal, including a missing bundle. The caller only reaches
-// here when the pipeline asked for BOLT, and this wheel is what the release job
-// publishes, so "BOLT is on" has to mean the wheel IS optimized -- degrading to
-// an un-BOLTed wheel with a log line is how an unoptimized artifact reaches PyPI
-// unnoticed. That is stricter than Build.groovy's applyLatestBolt, which treats
-// a missing bundle as a skip; it has to, because the same switch covers x86_64,
-// where nothing is promoted yet. This path is aarch64-only and the switch is
-// main-only, so there is always a bundle to find.
-def applyLatestBoltToWheel(pipeline, String wheel, String cpu_arch, String boltProfileRef = "",
-                           String boltProfileBranch = "")
-{
-    def llvmArch = (cpu_arch == AARCH64_TRIPLE) ? "ARM64" : "X64"
-    // apply_latest.sh resolves exactly one branch, so try the build's own branch
-    // and fall back to main. Profiles are function-name-keyed and applied with
-    // -infer-stale-profile, so a nearby branch's bundle is valid -- the same
-    // candidate-branch fallback BuildDockerImage.groovy's overlay uses.
-    def branches = [env.gitlabTargetBranch, env.branch_name, "main"]
-        .collect { it?.toString()?.trim() }
-        .findAll { it }
-        .unique()
-    // A pin now supplies its own branch, so nothing is left to guess: the ref
-    // names one object under that branch's promote directory. Walking candidates
-    // would only add ways to fetch something other than what was pinned.
-    if (boltProfileRef && boltProfileBranch) {
-        branches = [boltProfileBranch]
-        echo "[bolt-wheel] pinned to BOLT bundle ${boltProfileRef} on ${boltProfileBranch}"
-    }
-
-    stage("BOLT release wheel") {
-        sh """
-            set -e
-            export PATH="\$PWD/.bolt-llvm/bin:\$PATH"
-            if ! command -v llvm-bolt >/dev/null 2>&1; then
-                . tensorrt_llm/scripts/bolt/internal/llvm_bolt_version.sh
-                echo "[bolt-wheel] staging llvm-bolt \${LLVM_BOLT_VERSION}"
-                tb=LLVM-\${LLVM_BOLT_VERSION}-Linux-${llvmArch}.tar.xz
-                mkdir -p .bolt-llvm
-                curl -fSL --retry 10 --retry-all-errors --retry-delay 15 --connect-timeout 60 \
-                     -o /tmp/\$tb "https://github.com/llvm/llvm-project/releases/download/llvmorg-\${LLVM_BOLT_VERSION}/\$tb"
-                tar -xJf /tmp/\$tb -C .bolt-llvm --strip-components=1
-                rm -f /tmp/\$tb
-            fi
-        """
-        // Exit codes (apply_latest.sh): 3 = no promoted bundle for branch/triple,
-        // 4 = the profile store could not be read, 2 = apply error, 0 = applied.
-        // Only 3 is worth trying the next branch for. An unreadable store says
-        // nothing about what is promoted, and an apply error means the bundle IS
-        // there and did not take, which retrying against a different branch would
-        // only paper over.
-        def rc = 3
-        def appliedFrom = null
-        // apply_latest.sh reads the bundle through the read helper, which takes the
-        // credential from the environment. The script removes the
-        // netrc once it has a bundle and before it applies it
-        // (ARTIFACTORY_NETRC_REMOVE_AFTER_READ), so only the reads run while the
-        // credential is on the node; a branch without a bundle leaves the netrc for
-        // the next one. The unpacked LLVM release is not on PATH for the reads: the
-        // script adds it after the netrc is gone. The removal below is for every
-        // other end.
-        def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
-        try {
-            trtllm_utils.writeArtifactoryNetrc(netrcPath)
-            withEnv([
-                "ARTIFACTORY_NETRC=${netrcPath}",
-                "ARTIFACTORY_NETRC_REMOVE_AFTER_READ=1",
-                "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_CREDENTIALS_ID}",
-            ]) {
-                for (b in branches) {
-                    rc = sh(returnStatus: true, script: """
-                        export BOLT_PROFILE_REF='${boltProfileRef}'
-                        # Quoted: the branch comes from job env and the wheel name from a
-                        # directory listing, so an unquoted expansion would let a shell
-                        # metacharacter in either run before apply_latest.sh starts.
-                        bash tensorrt_llm/scripts/bolt/internal/apply_latest.sh \
-                             '${b}' '${cpu_arch}' '${wheel}' '${wheel}.bolted'
-                    """)
-                    if (rc != 3) {
-                        appliedFrom = b
-                        break
+        catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+            withCredentials([string(credentialsId: KITMAKER_CREDENTIALS_ID, variable: 'KITMAKER_API_TOKEN')]) {
+                for (dryRun in dryRuns) {
+                    catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                        retry(3) {
+                            echo "Checking Kitmaker wheel dry run ${dryRun.releaseUuid} (${dryRun.wheelUrl})"
+                            sh """${python_bin} ${releaseScriptsDir}/kitmaker_wheel.py check \
+                                ${dryRun.releaseUuid} \
+                                --wait \
+                                --ignore-missing-logs-error
+                            """
+                        }
                     }
-                    echo "[bolt-wheel] no promoted bundle for ${b}/${cpu_arch}; trying next candidate branch"
                 }
             }
-        } finally {
-            sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
         }
-        if (rc == 4) {
-            error("[bolt-wheel] the BOLT profile store could not be read for ${appliedFrom}/${cpu_arch} " +
-                  "(apply_latest.sh's message above says why); refusing to upload an unoptimized release wheel")
-        }
-        if (rc == 3 && boltProfileRef) {
-            error("[bolt-wheel] pinned BOLT bundle ${boltProfileRef} (${cpu_arch}) not found under any of " +
-                  "${branches.join(', ')}. This pipeline pinned a bundle the release wheel cannot fetch; " +
-                  "refusing to publish a wheel optimized with anything else.")
-        }
-        if (rc == 3) {
-            error("[bolt-wheel] no promoted BOLT bundle for any of ${branches.join(', ')} (${cpu_arch}); " +
-                  "refusing to upload an unoptimized release wheel (promote a bundle via BoltProfileGen, " +
-                  "or turn BOLT consume off for this run)")
-        }
-        if (rc != 0) {
-            error("[bolt-wheel] apply_latest.sh failed (rc=${rc}) for ${appliedFrom}/${cpu_arch}")
-        }
-        sh "mv -f ${wheel}.bolted ${wheel}"
-        echo "[bolt-wheel] ${wheel} is now BOLTed (profiles from ${appliedFrom}/${cpu_arch}" +
-             (boltProfileRef ? ", bundle ${boltProfileRef})" : ")")
     }
 }
 
-def runLLMBuild(
-    pipeline,
-    cpu_arch,
-    reinstall_dependencies=false,
-    wheel_path="",
-    version_override="",
-    cpver="cp312",
-    plat_name="",
-    is_dlfw=false,
-    boltConsume=false,
-    boltProfileRef="",
-    boltProfileBranch="",
-    kitmakerDryRun=false)
+
+def publishedWheelName(pipeline, String directory, String suffix, String expectedVersion)
+{
+    def listing = fetchBuildArtifact(pipeline, directory, "", "list")
+    def names = [] as Set
+    for (line in listing.readLines()) {
+        def name = line.trim()
+        if (!(name ==~ /tensorrt_llm-[A-Za-z0-9_.+!\-]+\.whl/) || !name.endsWith(suffix)) {
+            continue
+        }
+        def version = name.tokenize('-')[1]
+        if (expectedVersion ? version == expectedVersion : !version.contains('+')) {
+            names.add(name)
+        }
+    }
+    if (names.size() != 1) {
+        error("Expected one matching wheel in ${directory}, found ${names.toList()}.")
+    }
+    return names.iterator().next()
+}
+
+
+def checkPublishedWheelBolt(pipeline, String artifact, boolean boltConsume)
+{
+    if (!boltConsume) {
+        return
+    }
+    def propertiesFile = "${pipeline.pwd(tmp: true)}/wheel-properties-${UUID.randomUUID()}.json"
+    def status = fetchBuildArtifact(pipeline, artifact, propertiesFile, "properties")
+    if (status != 0) {
+        error("Fetching BOLT properties for ${artifact} failed with status ${status}.")
+    }
+    def props = readJSON(file: propertiesFile, returnPojo: true).properties
+    if (!props?.get('bolt.applied')?.contains('true') ||
+            (BOLT_PINNED_REF && !props.get('bolt.ref')?.contains(BOLT_PINNED_REF))) {
+        error("Wheel ${artifact} does not carry the required BOLT metadata (bundle '${BOLT_PINNED_REF}').")
+    }
+}
+
+
+def toStageName(gpuType, key)
+{
+    return "${gpuType}-PackageSanityCheck-${key}".toString()
+}
+
+
+def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean boltConsume)
+{
+    def cpu_arch = values[1]
+    def gpu_type = values[0].toLowerCase()
+    if (values[0] == "B200_PCIe") {
+        gpu_type = "b100-ts2"
+    }
+    if (values[0] == "RTX5090") {
+        gpu_type = "rtx-5090"
+    }
+
+    def k8s_arch = "amd64"
+    if (cpu_arch == AARCH64_TRIPLE) {
+        k8s_arch = "arm64"
+    }
+
+    def isDlfw = values[2]
+    def cpver = cpverFromSanityCheckKey(key)
+    def expectedVersion = (versionOverride ?: "").trim()
+
+    stage("[${toStageName(values[0], key)}] Run LLMAPI Test") {
+        def pipInstallSanitySpec = createKubernetesPodConfig(values[3], gpu_type, k8s_arch)
+        runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[0], key), { attemptTag, isFinalAttempt, retryContext = null ->
+            echo "###### Prerequisites Start ######"
+            echoNodeAndGpuInfo(pipeline, toStageName(values[0], key))
+            // Clean up the pip constraint file from the base NGC PyTorch image.
+            if (values[3] == DLFW_IMAGE) {
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "[ -f /etc/pip/constraint.txt ] && : > /etc/pip/constraint.txt || true")
+                // Remove the python3-pygments pip package because the dlfw image already includes a Debian pygments package, which conflicts with the pip-installed version.
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get remove -y python3-pygments")
+                // Remove stale nvidia-cutlass-dsl from the base image to prevent namespace
+                // directory corruption when pip upgrades to the version required by tensorrt_llm.
+                trtllm_utils.llmExecStepWithRetry(
+                    pipeline,
+                    script: "pip3 uninstall -y nvidia-cutlass-dsl nvidia-cutlass-dsl-libs-base " +
+                        "nvidia-cutlass-dsl-libs-core nvidia-cutlass-dsl-libs-cu12 " +
+                        "nvidia-cutlass-dsl-libs-cu13 || true")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: 'rm -rf $(python3 -c "import site; print(site.getsitepackages()[0])")/nvidia_cutlass_dsl*')
+            }
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip python3-dev git rsync curl wget")
+            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install 'requests>=2.32.4,<3'")
+            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 uninstall -y tensorrt")
+            if (values[3] != DLFW_IMAGE) {
+                def ubuntu_version = cudaRepoFromSanityCheckKey(key)
+                def platform = cpu_arch == X86_64_TRIPLE ? "x86_64" : "sbsa"
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "wget https://developer.download.nvidia.com/compute/cuda/repos/${ubuntu_version}/${platform}/cuda-keyring_1.1-1_all.deb -O cuda-keyring_1.1-1_all.deb")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "dpkg -i cuda-keyring_1.1-1_all.deb")
+                // Match the CUDA the DLFW base image builds the wheel with.
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y cuda-toolkit-13-5")
+            }
+            // Install the public CUDA 13 PyTorch build in bare-metal environments
+            if (values[4]) {
+                echo "###### Extra CUDA 13 PyTorch install Start ######"
+                // Must match what requirements.txt resolves to from the public index: the
+                // wheel under test is linked against that libtorch, and a mismatch fails
+                // the import with an undefined c10 symbol instead of a version error.
+                // The internal mirror proxies https://download.pytorch.org/whl/cu132.
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
+            }
+
+            // Read the wheel, the packaged build, and whatever else the sanity tests
+            // read by name through the read helper before the wheel is installed, and
+            // download trt-test-db, signed in to its index. Each helper removes
+            // its netrc after each read, the tests take these files instead of
+            // reading again, and their checkpoint watcher gets no netrc
+            // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
+            // container once code from the wheel runs. The node's temporary directory
+            // is outside the checkout and outside the workspace that the sanity tests
+            // clear.
+            def config = VANILLA_CONFIG
+            if (cpu_arch == AARCH64_TRIPLE) {
+                config = LINUX_AARCH64_CONFIG
+            }
+            def publicWheelDirectory = isDlfw ? "${cpu_arch}/dlfw" : cpu_arch
+            def wheelDir = "${ARTIFACT_PATH}/${publicWheelDirectory}"
+            def suffix = "-${cpver}-${cpver}-${values[5]}.whl"
+            def wheelName = publishedWheelName(pipeline, wheelDir, suffix, expectedVersion)
+            def wheelArtifact = "${wheelDir}/${wheelName}"
+            checkPublishedWheelBolt(pipeline, wheelArtifact, boltConsume)
+
+            def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
+            sh "mkdir -p '${readDir}/wheel' '${readDir}/package' '${readDir}/pip'"
+            def wheelFile = "${readDir}/wheel/${wheelName}"
+            // A wheel of about 2 GiB takes about 11 minutes at 3 MB/s.
+            timeout(time: 40, unit: 'MINUTES') {
+                fetchBuildArtifact(pipeline, wheelArtifact, wheelFile)
+            }
+            def packageName = BUILD_CONFIGS[config][TARNAME]
+            def packageFile = "${readDir}/package/${packageName}"
+            def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
+            timeout(time: 30, unit: 'MINUTES') {
+                fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
+            }
+            def sanityPostTag = "-SubJob-RunTest" + attemptTag
+            def sanityReads = prefetchTestlistReads(pipeline, toStageName(values[0], key), sanityPostTag, "${readDir}/reads")
+            // The sanity tests take the trt-test-db that the packaged build names, so
+            // the version is read from the package. tar fails for a package that lacks
+            // ci_versions.properties, and for one that it cannot read, which the
+            // extraction of the package fails on later. Either leaves the version to
+            // the fallback of trtTestDbRequirement, whose log line says so. pip
+            // downloads the package alone and installs nothing, so the image is still
+            // as stock when checkPipInstall installs the wheel; renderTestDB installs
+            // this copy later, without a sign-in.
+            def packagedCiVersions = "${readDir}/ci_versions.properties"
+            sh "tar --occurrence=1 -xzOf '${packageFile}' TensorRT-LLM/src/jenkins/ci_versions.properties > '${packagedCiVersions}' || rm -f '${packagedCiVersions}'"
+            def testDbRequirement = trtTestDbRequirement(packagedCiVersions)
+            def testDbDir = "${readDir}/pip"
+            trtllm_utils.downloadFromTensorrtPypi(testDbRequirement, TENSORRT_PYPI_CREDENTIALS_ID, testDbDir)
+            sanityReads[testDbRequirement] = [status: 0, file: testDbDir]
+
+            // A stock image, so nothing here went through Dockerfile.multi or
+            // install_base.sh: what a singleton MPI_Comm_spawn needs has to be
+            // redone by hand, or checkPipInstall's quickstart hangs in
+            // MpiPoolSession until the timeout. PRRTE will not fork its DVM as
+            // root without these (Open MPI 4 only checked that in mpirun), and
+            // PMIX_HOSTNAME is the hostname-too-long-for-MPI one -- see
+            // runLLMTestlistOnPlatform.
+            def libEnv = [
+                "OMPI_ALLOW_RUN_AS_ROOT=1",
+                "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1",
+                "PRTE_ALLOW_RUN_AS_ROOT=1",
+                "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1",
+                "PMIX_HOSTNAME=mpi-node0",
+            ]
+            echo "###### Check pip install Start ######"
+            withEnv(libEnv) {
+                // Retry 2 times if timeout occurs.
+                sh "env | sort"
+                trtllm_utils.llmRetry(1, "checkPipInstall", {
+                    timeout(time: 30, unit: 'MINUTES') {
+                        checkPipInstall(pipeline, wheelFile)
+                    }
+                })
+            }
+            echo "###### Run LLMAPI tests Start ######"
+
+            // Resolve the real tensorrt_llm install location after pip install,
+            // and expose UCX shared libraries shipped inside the wheel
+            // (tensorrt_llm/libs/ucx/*.so and libtensorrt_llm_ucx_wrapper.so)
+            // so dlopen can find them at test runtime.
+            // Use `pip3 show` (metadata only) instead of `import tensorrt_llm`,
+            // because importing executes tensorrt_llm/__init__.py which prints a
+            // version banner to stdout and would pollute the captured path.
+            def trtllmLibsDir = sh(
+                script: "pip3 show tensorrt_llm | grep \"Location\" | awk -F\":\" '{ gsub(/ /, \"\", \$2); print \$2\"/tensorrt_llm/libs\"}'",
+                returnStdout: true,
+            ).replaceAll("\\s","")
+            libEnv += ["LD_LIBRARY_PATH+trtllm_ucx=${trtllmLibsDir}/ucx"]
+            libEnv += ["LD_LIBRARY_PATH+trtllm_libs=${trtllmLibsDir}"]
+
+            // The sanity tests run code from the wheel, so their checkpoint watcher
+            // uploads nothing. Their final archive goes through the Jenkins
+            // Artifactory plugin, which keeps its credential in the agent process.
+            CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)
+            withEnv(libEnv) {
+                sh "env | sort"
+                runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, toStageName(values[0], key), 1, 1, true, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
+            }
+        })
+    }
+}
+
+
+def runWheelRelease(pipeline, Map sanityCheckConfigs, String versionOverride, boolean kitmakerDryRun, boolean boltConsume)
+{
+    def expectedVersion = (versionOverride ?: "").trim()
+    def kitmakerWheelUrls = []
+    def failures = []
+
+    for (key in sanityCheckConfigs.keySet().toList()) {
+        def values = sanityCheckConfigs[key]
+        def cpu_arch = values[1]
+        def isDlfw = values[2]
+        def needRepack = isDlfw && !expectedVersion.contains('+')
+        def needKitmaker = kitmakerDryRun && !expectedVersion.contains('+')
+        if (!needRepack && !needKitmaker) {
+            continue
+        }
+        try {
+            def cpver = cpverFromSanityCheckKey(key)
+            def publicWheelDirectory = isDlfw ? "${cpu_arch}/dlfw" : cpu_arch
+            def wheelDir = "${ARTIFACT_PATH}/${publicWheelDirectory}"
+            def suffix = "-${cpver}-${cpver}-${values[5]}.whl"
+            def wheelName = publishedWheelName(pipeline, wheelDir, suffix, expectedVersion)
+            def wheelArtifact = "${wheelDir}/${wheelName}"
+            checkPublishedWheelBolt(pipeline, wheelArtifact, boltConsume)
+
+            if (needRepack) {
+                def workDir = "${pwd(tmp: true)}/dlfw-repack-${UUID.randomUUID().toString()}"
+                def downloadedWheel = "${workDir}/${wheelName}"
+                def localWheelDir = "local-version"
+                sh "mkdir -p '${workDir}' && rm -rf '${localWheelDir}'"
+                try {
+                    timeout(time: 40, unit: 'MINUTES') {
+                        fetchBuildArtifact(pipeline, wheelArtifact, downloadedWheel)
+                    }
+                    trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/scripts/repack_wheel.py", "repack-scripts")
+                    def ngcVersion = sh(returnStdout: true, script: 'echo "$NVIDIA_PYTORCH_VERSION"').trim()
+                    if (!(ngcVersion ==~ /\d+\.\d+/)) {
+                        error("Invalid NVIDIA_PYTORCH_VERSION in the DLFW build image: '${ngcVersion}'")
+                    }
+                    def localVersion = "ngcpytorch${ngcVersion.replace('.', '')}"
+                    def localWheelPath = sh(returnStdout: true, script:
+                        "python3 'repack-scripts/repack_wheel.py' '${downloadedWheel}' '${localVersion}' " +
+                        "--output-dir '${localWheelDir}'").readLines().last().trim()
+                    def localWheelName = localWheelPath.tokenize('/').last()
+                    trtllm_utils.uploadArtifacts(
+                        "${localWheelDir}/${localWheelName}",
+                        trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/"),
+                        "aws")
+                } finally {
+                    sh "rm -rf '${workDir}' '${localWheelDir}'"
+                }
+            }
+
+            if (needKitmaker) {
+                kitmakerWheelUrls << trtllm_utils.llmArtifactsUrl("aws", wheelArtifact)
+            }
+        } catch (InterruptedException e) {
+            throw e
+        } catch (Exception e) {
+            echo "[wheel-release] ${key} failed: ${e}"
+            failures << "${key}: ${e.getMessage() ?: e}"
+        }
+    }
+
+    if (kitmakerWheelUrls) {
+        runKitmakerWheelDryRuns(pipeline, kitmakerWheelUrls, KITMAKER_PUBLISH_TO)
+    }
+    if (failures) {
+        error("Wheel release failed: ${failures.join('; ')}")
+    }
+}
+
+
+def runImageBuildCheck(pipeline, cpu_arch)
 {
     sh "pwd && ls -alh"
     sh "env | sort"
@@ -6513,11 +7105,6 @@ def runLLMBuild(
     sh "nproc && free -g && hostname"
     sh "cat ${CCACHE_DIR}/ccache.conf"
     sh "bash -c 'pip3 show tensorrt || true'"
-    if (reinstall_dependencies == true) {
-        sh "#!/bin/bash \n" + "pip3 uninstall -y torch"
-        sh "#!/bin/bash \n" + "yum remove -y libcudnn*"
-    }
-
     trtllm_utils.llmExecStepWithRetry(pipeline, script: "#!/bin/bash \n" + "cd tensorrt_llm/ && pip3 install -r requirements-dev.txt")
     trtllm_utils.llmExecStepWithRetry(pipeline, script: "#!/bin/bash \n" + "cd tensorrt_llm/ && pip3 install -r requirements-grpc-smg.txt")
     def buildArgs = "--clean --nixl_root /opt/nvidia/nvda_nixl"
@@ -6526,101 +7113,21 @@ def runLLMBuild(
     } else {
         buildArgs += " -a '80;86;89;90;100;103;107;120'"
     }
-    def platNameArg = plat_name ? " --plat-name ${plat_name}" : ""
 
     withEnv([
         "TRTLLM_BUILD_SOURCE_COMMIT=${env.gitlabCommit}",
-        "TRTLLM_VERSION_OVERRIDE=${version_override}",
+        "TRTLLM_VERSION_OVERRIDE=",
     ]) {
-        if (version_override) {
-            sh "cd tensorrt_llm/ && python3 scripts/bump_version.py \"\${TRTLLM_VERSION_OVERRIDE}\""
-        }
-        trtllm_utils.llmExecStepWithRetry(pipeline, script: "#!/bin/bash \n" + "cd tensorrt_llm/ && python3 scripts/build_wheel.py --use_ccache -G Ninja -j ${BUILD_JOBS} -D 'WARNING_IS_ERROR=ON' --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON ${buildArgs}${platNameArg}")
+        trtllm_utils.llmExecStepWithRetry(pipeline, script: "#!/bin/bash \n" + "cd tensorrt_llm/ && python3 scripts/build_wheel.py --use_ccache -G Ninja -j ${BUILD_JOBS} -D 'WARNING_IS_ERROR=ON' --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON ${buildArgs}")
     }
 
     def wheelName = sh(returnStdout: true, script: 'cd tensorrt_llm/build && ls -1 *.whl').trim()
 
-    // ENABLE_BOLT_COMPATIBLE=ON above only makes the binaries BOLT-able; it does
-    // not optimize them. The tarball gets the actual optimization elsewhere
-    // (Build.groovy premerge, BoltProfileGen postmerge), but this wheel is built
-    // and uploaded on its own, so without this step the released SBSA wheel ships
-    // unoptimized. Must run BEFORE the upload below, and before the local
-    // pip install / DLFW repack, so every consumer sees the same bytes.
-    //
-    // Gated on the pipeline's BOLT switch, not on the run mode: the wheel the
-    // release job publishes is the same artifact whether the run is nightly,
-    // weekly or GA, so the trigger has to be "is BOLT on", not "is this a
-    // nightly". aarch64 only -- x86_64 has no promoted bundle.
-    //
-    // Scoped to the wheel published at the root of <arch>/, which is the one the
-    // release job picks up. An imageTest/ build is a throwaway wheel compiled
-    // inside an already-released image to prove that image can still build from
-    // source; optimizing it would prove nothing and only add a failure mode.
-    if (boltConsume && cpu_arch == AARCH64_TRIPLE && !wheel_path) {
-        applyLatestBoltToWheel(pipeline, "tensorrt_llm/build/${wheelName}", cpu_arch,
-                               boltProfileRef, boltProfileBranch)
-    }
-
-    def rootWheelUploadPath = "${cpu_arch}/${wheel_path}"
-    // DLFW publishes the built public-version wheel under its subdirectory. Other
-    // builds continue to publish the built wheel at the original path.
-    def builtWheelUploadPath =
-        is_dlfw ? "${rootWheelUploadPath}dlfw/" : rootWheelUploadPath
-    echo "uploading ${wheelName} to ${builtWheelUploadPath}"
+    def wheelPath = "${cpu_arch}/imageTest/${wheelName}"
     trtllm_utils.uploadArtifacts(
         "tensorrt_llm/build/${wheelName}",
-        trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${builtWheelUploadPath}"),
+        trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/imageTest/"),
         "aws")
-
-    def uploadedWheelPath = "${builtWheelUploadPath}${wheelName}"
-    def wheelPath = uploadedWheelPath
-    if (is_dlfw) {
-        // NVIDIA_PYTORCH_VERSION ships with the NGC PyTorch image itself, which
-        // makes it the ground truth for the NGC release version. Example value: 26.08
-        def ngcReleaseVersion = sh(
-            returnStdout: true,
-            script: 'echo $NVIDIA_PYTORCH_VERSION'
-        ).trim()
-        def matcher = ngcReleaseVersion =~ /^(\d+)\.(\d+)$/
-        if (!matcher.find()) {
-            error "Failed to extract NGC Release version from NVIDIA_PYTORCH_VERSION: '${ngcReleaseVersion}'"
-        }
-        echo "NGC Release version: ${ngcReleaseVersion}"
-        def dlfwLocalVersion =
-            "ngcpytorch${matcher.group(1)}${matcher.group(2)}"
-        def localWheelPath = sh(
-            returnStdout: true,
-            script: "python3 tensorrt_llm/jenkins/scripts/repack_wheel.py " +
-                "tensorrt_llm/build/${wheelName} ${dlfwLocalVersion} " +
-                "--output-dir tensorrt_llm/build/local-version"
-        ).trim()
-        def localWheelName = localWheelPath.tokenize('/').last()
-        echo "uploading ${localWheelName} to ${rootWheelUploadPath}"
-        trtllm_utils.uploadArtifacts(
-            localWheelPath,
-            trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${rootWheelUploadPath}"),
-            "aws")
-        wheelPath = "${rootWheelUploadPath}${localWheelName}"
-    }
-
-    def kitmakerDryRunMetadata = null
-    if (version_override?.contains("+")) {
-        echo "Skipping Kitmaker wheel dry run for local version '${version_override}'"
-    } else if (!kitmakerDryRun) {
-        echo "Skipping Kitmaker wheel dry run outside post-merge"
-    } else {
-        def kitmakerPython = "tensorrt_llm/.venv-${pythonVersionFromCpver(cpver)}/bin/python3"
-        kitmakerDryRunMetadata = runKitmakerWheelDryRun(pipeline, uploadedWheelPath, kitmakerPython, KITMAKER_PUBLISH_TO)
-    }
-
-    if (reinstall_dependencies) {
-        // Test installation in the new environment
-        // Preserve CUDA 13 torch and torchvision packages
-        def pip_keep = "^pip==|^torch==|^torchvision=="
-        sh "bash -c 'pip3 list --format=freeze | grep -Ev \"${pip_keep}\" | xargs -r pip3 uninstall -y'"
-        sh "bash -c 'yum remove -y libcudnn* libnccl* libcublas* && rm -rf /usr/local/tensorrt'"
-    }
-
     // Test preview installation
     trtllm_utils.llmExecStepWithRetry(pipeline, script: "#!/bin/bash \n" + "cd tensorrt_llm/ && pip3 install pytest build/tensorrt_llm-*.whl")
 
@@ -6630,16 +7137,14 @@ def runLLMBuild(
     for (f in ["missing_files.json", "import_payload.json", "file_mappings.json"]) {
         if (fileExists("${attrDir}/${f}")) {
             trtllm_utils.uploadArtifacts("${attrDir}/${f}",
-                trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/attribution/${wheel_path}${wheelBase}/"), "aws")
+                trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/${cpu_arch}/attribution/imageTest/${wheelBase}/"), "aws")
         }
     }
-    checkKitmakerWheelDryRun(pipeline, kitmakerDryRunMetadata)
-
     return wheelPath
 }
 
 
-def runPackageSanityCheck(pipeline, wheel_path, reinstall_dependencies=false)
+def runPackageSanityCheck(pipeline, wheelArtifact, reinstall_dependencies=false)
 {
     // Random sleep to avoid resource contention
     sleep(10 * Math.random())
@@ -6650,7 +7155,7 @@ def runPackageSanityCheck(pipeline, wheel_path, reinstall_dependencies=false)
     sh "nvidia-smi && nvidia-smi -q && nvidia-smi topo -m"
 
     sh "pwd && ls -alh"
-    fetchBuildArtifact(pipeline, "${UPLOAD_PATH}/${wheel_path}", wheel_path.tokenize('/').last())
+    fetchBuildArtifact(pipeline, wheelArtifact, wheelArtifact.tokenize('/').last())
 
     if (reinstall_dependencies) {
         // Test installation in the new environment
@@ -6694,7 +7199,7 @@ def checkStageNameSet(stageNames, jobKeys, paramName) {
 }
 
 def checkStageName(stageNames) {
-    invalidStageName = stageNames.findAll { !(it ==~ /[-\+\w\[\]]+/) }
+    def invalidStageName = stageNames.findAll { !(it ==~ /[-\+\w\[\]]+/) }
     if (invalidStageName) {
         throw new Exception("Invalid stage name: [${invalidStageName}], we only support chars '-+_[]0-9a-zA-Z' .")
     }
@@ -7065,8 +7570,7 @@ def infraDeferPredicate(def pipeline, Map stageScopes) {
 def buildMultiNodeSBSAConfigs() {
     def multiNodesSBSAConfigs = [
         // Each GB200 testcase below uses 8 GPUs and 2 nodes.
-        "GB200-8_GPUs-2_Nodes-PyTorch-1": ["auto:gb200-flex", "l0_gb200_multi_nodes", 1, 2, 8, 2],
-        "GB200-8_GPUs-2_Nodes-PyTorch-2": ["auto:gb200-flex", "l0_gb200_multi_nodes", 2, 2, 8, 2],
+        "GB200-8_GPUs-2_Nodes-PyTorch-1": ["auto:gb200-flex", "l0_gb200_multi_nodes", 1, 1, 8, 2],
         "GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-1": ["auto:gb200-flex", "l0_gb200_multi_nodes", 1, 3, 8, 2],
         "GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-2": ["auto:gb200-flex", "l0_gb200_multi_nodes", 2, 3, 8, 2],
         "GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-3": ["auto:gb200-flex", "l0_gb200_multi_nodes", 3, 3, 8, 2],
@@ -7078,8 +7582,7 @@ def buildMultiNodeSBSAConfigs() {
         "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-2": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 2, 3, 16, 4],
         "GB300-16_GPUs-4_Nodes-PyTorch-SingleNvlinkDomain-Post-Merge-3": ["auto:gb300-flex", "l0_gb300_multi_nodes_node4_gpu16", 3, 3, 16, 4],
     ]
-    // PerfSanity post-merge stages: -k_of_N build slots as for the GB300 single-node stages above. A
-    // DeepSeek-V4-Pro e2e stage runs on the builds of the gen_only_no_context stage of its config.
+    // PerfSanity post-merge stages: -k_of_N build slots as for the GB300 single-node stages above.
     // PerfSanity post-merge aggregated
     // 4 Nodes: Kimi K3 MXFP4 modeling_v2, TP16 attention on 16 GPUs in one NVLink domain
     multiNodesSBSAConfigs += buildStageConfigs(
@@ -7091,29 +7594,19 @@ def buildMultiNodeSBSAConfigs() {
         4
     )
     // GB300 PerfSanity post-merge disaggregated
-    // MiniMax-M3 150k1k con1 and con64: ctx1 (1 node, 2 GPUs) + gen1 tp4 (1 node, 4 GPUs) = 8 GPUs
-    multiNodesSBSAConfigs += buildStageConfigs(
-        "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN1-NODE1-GPU4-Post-Merge-{split}_of_2",
-        "auto:gb300-flex",
-        "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node1_gpu4",
-        2,
-        8,
-        2
-    )
-    // MiniMax-M3 150k1k con128 (gen dep8) and con1 (gen tp8): ctx1 (1 node, 2 GPUs) + gen1 (2 nodes, 8 GPUs) = 12 GPUs
-    multiNodesSBSAConfigs += buildStageConfigs(
-        "GB300-12_GPUs-3_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN1-NODE2-GPU8-Post-Merge-{split}_of_2",
-        "auto:gb300-flex",
-        "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node2_gpu8",
-        2,
-        12,
-        3
-    )
     multiNodesSBSAConfigs += [
+        // MiniMax-M3 150k1k con1 (gen modeling_v2 tp4): ctx1 (1 node, 2 GPUs) + gen1 tp4 (1 node, 4 GPUs) = 8 GPUs
+        "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN1-NODE1-GPU4-KeyModels-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node1_gpu4_key_models", 1, 1, 8, 2],
+        // MiniMax-M3 150k1k con64 (gen modeling_v2 off): ctx1 (1 node, 2 GPUs) + gen1 tp4 (1 node, 4 GPUs) = 8 GPUs
+        "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN1-NODE1-GPU4-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node1_gpu4", 1, 1, 8, 2],
+        // MiniMax-M3 150k1k con1 (gen modeling_v2 tp8): ctx1 (1 node, 2 GPUs) + gen1 tp8 (2 nodes, 8 GPUs) = 12 GPUs
+        "GB300-12_GPUs-3_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN1-NODE2-GPU8-KeyModels-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node2_gpu8_key_models", 1, 1, 12, 3],
+        // MiniMax-M3 150k1k con128 (gen dep8): ctx1 (1 node, 2 GPUs) + gen1 dep8 (2 nodes, 8 GPUs) = 12 GPUs
+        "GB300-12_GPUs-3_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN1-NODE2-GPU8-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen1_node2_gpu8", 1, 1, 12, 3],
         // Kimi-K3 160k1k con16: ctx16 (16 single-GPU DWDP ctx servers, 4 nodes) + gen1 helix8 (2 nodes, 8 GPUs) = 24 GPUs
-        "GB300-24_GPUs-6_Nodes-PyTorch-Disagg-PerfSanity-CTX16-NODE4-GPU16-GEN1-NODE2-GPU8-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx16_node4_gpu16_gen1_node2_gpu8", 1, 1, 24, 6],
+        "GB300-24_GPUs-6_Nodes-PyTorch-Disagg-PerfSanity-CTX16-NODE4-GPU16-GEN1-NODE2-GPU8-Post-Merge-2_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx16_node4_gpu16_gen1_node2_gpu8", 1, 1, 24, 6],
         // Kimi-K3 160k1k con32: ctx16 (16 single-GPU DWDP ctx servers, 4 nodes) + gen1 helix16 (4 nodes, 16 GPUs) = 32 GPUs
-        "GB300-32_GPUs-8_Nodes-PyTorch-Disagg-PerfSanity-CTX16-NODE4-GPU16-GEN1-NODE4-GPU16-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx16_node4_gpu16_gen1_node4_gpu16", 1, 1, 32, 8],
+        "GB300-32_GPUs-8_Nodes-PyTorch-Disagg-PerfSanity-CTX16-NODE4-GPU16-GEN1-NODE4-GPU16-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx16_node4_gpu16_gen1_node4_gpu16", 1, 1, 32, 8],
         // 9 Nodes: ctx1 (1 node, 4 GPUs) + gen4 (2 nodes, 8 GPUs each) = 36 GPUs
         "GB300-36_GPUs-9_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU4-GEN4-NODE2-GPU8-Post-Merge-2_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen4_node2_gpu8", 1, 1, 36, 9],
         // 10 Nodes: ctx6 (1 node, 4 GPUs each) + gen1 (4 nodes, 16 GPUs) = 40 GPUs
@@ -7123,59 +7616,103 @@ def buildMultiNodeSBSAConfigs() {
         // 14 Nodes: ctx12 (1 node, 4 GPUs each) + gen1 (2 nodes, 8 GPUs) = 56 GPUs
         "GB300-56_GPUs-14_Nodes-PyTorch-Disagg-PerfSanity-CTX12-NODE1-GPU4-GEN1-NODE2-GPU8-Post-Merge-1_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx12_node1_gpu4_gen1_node2_gpu8", 1, 1, 56, 14],
     ]
-    // gen_only_no_context: gen1 (2 nodes, 8 GPUs), no ctx fleet = 8 GPUs; the key-model cases in their own list.
-    // Splits 1 and 3 run on odd builds and split 2 on even ones; see the "-k_of_N" scheduling rules above the
-    // GB300 single-node PerfSanity stages.
-    multiNodesSBSAConfigs += buildStageConfigs(
-        "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-GEN1-NODE2-GPU8-KeyModels-Post-Merge-{split}_of_2",
-        "auto:gb300-flex",
-        "l0_gb300_multi_nodes_perf_sanity_gen1_node2_gpu8_key_models",
-        3,
-        8,
-        2
-    )
+    // gen_only_no_context: gen1 (2 nodes, 8 GPUs), no ctx fleet = 8 GPUs.
     multiNodesSBSAConfigs += buildStageConfigs(
         "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-GEN1-NODE2-GPU8-Post-Merge-{split}_of_4",
         "auto:gb300-flex",
         "l0_gb300_multi_nodes_perf_sanity_gen1_node2_gpu8",
+        4,
+        8,
+        2
+    )
+    // gen_only_no_context: gen1 (4 nodes, 16 GPUs), no ctx fleet = 16 GPUs.
+    multiNodesSBSAConfigs += buildStageConfigs(
+        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-GEN1-NODE4-GPU16-Post-Merge-{split}_of_4",
+        "auto:gb300-flex",
+        "l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16",
+        2,
+        16,
+        4
+    )
+    multiNodesSBSAConfigs += [
+        // gen_only_no_context: gen1 (2 nodes, 8 GPUs), no ctx fleet = 8 GPUs; key-model modeling_v2 case
+        "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-GEN1-NODE2-GPU8-KeyModels-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node2_gpu8_key_models", 1, 1, 8, 2],
+        // gen_only_no_context: gen1 (4 nodes, 16 GPUs), no ctx fleet = 16 GPUs; key-model modeling_v2 case
+        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-GEN1-NODE4-GPU16-KeyModels-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16_key_models", 1, 1, 16, 4],
+        // Kimi-K3 160k1k ctx_only: the DWDP16 ctx side as one 16-GPU attention-DP server on 4 nodes
+        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_node4_gpu16", 1, 1, 16, 4],
+        // gen_only_no_context: gen1 (8 nodes, 32 GPUs), no ctx fleet = 32 GPUs
+        "GB300-32_GPUs-8_Nodes-PyTorch-PerfSanity-GEN1-NODE8-GPU32-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node8_gpu32", 1, 1, 32, 8],
+    ]
+    // Nemotron-Ultra-V3 8k64k con1 and GLM-5.3-Flash FP8 8k1k con16:
+    // ctx1 (1 node, 4 GPUs) + gen1 (1 node, 4 GPUs) = 8 GPUs, one test per split.
+    multiNodesSBSAConfigs += buildStageConfigs(
+        "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU4-GEN1-NODE1-GPU4-Post-Merge-{split}_of_4",
+        "auto:gb300-flex",
+        "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen1_node1_gpu4",
         2,
         8,
         2
     )
-    multiNodesSBSAConfigs += [
-        // gen_only_no_context: gen1 (4 nodes, 16 GPUs), no ctx fleet = 16 GPUs; the key-model cases in their own list
-        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-GEN1-NODE4-GPU16-KeyModels-Post-Merge-2_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16_key_models", 1, 1, 16, 4],
-        // gen_only_no_context: gen1 (4 nodes, 16 GPUs), no ctx fleet = 16 GPUs
-        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-GEN1-NODE4-GPU16-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node4_gpu16", 1, 1, 16, 4],
-        // Kimi-K3 160k1k ctx_only: the DWDP16 ctx side as one 16-GPU attention-DP server on 4 nodes
-        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-Post-Merge-1_of_2": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_node4_gpu16", 1, 1, 16, 4],
-        // gen_only_no_context: gen1 (8 nodes, 32 GPUs), no ctx fleet = 32 GPUs
-        "GB300-32_GPUs-8_Nodes-PyTorch-PerfSanity-GEN1-NODE8-GPU32-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_gen1_node8_gpu32", 1, 1, 32, 8],
-        // Nemotron-Ultra-V3 8k64k con1: ctx1 (1 node, 4 GPUs) + gen1 tep4 (1 node, 4 GPUs) = 8 GPUs
-        "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU4-GEN1-NODE1-GPU4-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen1_node1_gpu4", 1, 1, 8, 2],
-    ]
-    // GLM-5.3-Flash FP8 8k1k con16 and Mistral Large 4 NVFP4 8k1k con64/1024:
+    // Mistral Large 4 NVFP4 8k1k con64/1024:
     // ctx1 (1 node, 4 GPUs) + gen1 (1 node, 4 GPUs) = 8 GPUs, one test per split.
     multiNodesSBSAConfigs += buildStageConfigs(
         "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU4-GEN1-NODE1-GPU4-KeyModels-Post-Merge-{split}_of_2",
         "auto:gb300-flex",
         "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen1_node1_gpu4_key_models",
-        3,
+        2,
         8,
         2
     )
-    // Nemotron-Ultra-V3 50k2k con12: ctx1 (1 node, 4 GPUs) + gen6 (6 nodes, 4 GPUs each) = 28 GPUs
+    // Mistral Large 4 NVFP4 modeling_v2 AgentX Pareto points (low/medium/high concurrency),
+    // one per post-merge build slot (1, 4 and 3 of 4), so at most one runs per build.
+    multiNodesSBSAConfigs += [
+        // Low concurrency (con1): aggregated TP8 (2 nodes, 8 GPUs)
+        "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-AgentX-MistralLarge4-Post-Merge-1_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_node2_gpu8_mistral_large4_agentx", 1, 1, 8, 2],
+        // Medium concurrency (con64): 1P2D DEP4 ctx (1 node, 4 GPUs) + 2x TP4 gen (2 nodes, 8 GPUs) = 12 GPUs
+        "GB300-12_GPUs-3_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU4-GEN2-NODE1-GPU4-AgentX-MistralLarge4-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen2_node1_gpu4_mistral_large4_agentx", 1, 1, 12, 3],
+        // High concurrency (con360): 2P1D DEP4 ctx (2 nodes, 8 GPUs) + 1x DEP8 gen (2 nodes, 8 GPUs) = 16 GPUs
+        "GB300-16_GPUs-4_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE1-GPU4-GEN1-NODE2-GPU8-AgentX-MistralLarge4-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx2_node1_gpu4_gen1_node2_gpu8_mistral_large4_agentx", 1, 1, 16, 4],
+    ]
+    // GB300 Kimi K3.1 Pro MXFP4 PerfSanity post-merge: aggregated (2-node TEP8, 4-node DEP16)
+    // and disaggregated (standard 8k1k + AgentX Pareto points).
     multiNodesSBSAConfigs += buildStageConfigs(
-        "GB300-28_GPUs-7_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU4-GEN6-NODE1-GPU4-Post-Merge-{split}_of_4",
+        "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-{split}_of_4",
         "auto:gb300-flex",
-        "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen6_node1_gpu4",
-        2,
-        28,
-        7
+        "l0_gb300_multi_nodes_perf_sanity_node2_gpu8",
+        1,
+        8,
+        2
     )
-    // Nemotron-Ultra-V3 con9832 (8k64k) and con1197 (50k2k) are ctx_only-only:
-    // their full 68-/72-GPU e2e+gen_only disagg topologies are intentionally not
-    // created; the ctx_only ids run in the 4-GPU multi_gpus post-merge stage.
+    multiNodesSBSAConfigs += buildStageConfigs(
+        "GB300-16_GPUs-4_Nodes-PyTorch-PerfSanity-Node4-GPU16-KimiK31-Post-Merge-{split}_of_4",
+        "auto:gb300-flex",
+        "l0_gb300_multi_nodes_perf_sanity_node4_gpu16_kimi_k31",
+        2,
+        16,
+        4
+    )
+    multiNodesSBSAConfigs += [
+        // Kimi-K3.1 MXFP4 8k1k con128: ctx2 TEP8 (4 nodes, 16 GPUs) + gen1 DEP16 (4 nodes, 16 GPUs) = 32 GPUs
+        "GB300-32_GPUs-8_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE2-GPU8-GEN1-NODE4-GPU16-Post-Merge-1_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx2_node2_gpu8_gen1_node4_gpu16", 1, 1, 32, 8],
+        // Kimi-K3.1 MXFP4 AgentX con56: ctx1 TEP8 (2 nodes, 8 GPUs) + gen3 TEP8 (6 nodes, 24 GPUs) = 32 GPUs
+        "GB300-32_GPUs-8_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE2-GPU8-GEN3-NODE2-GPU8-Post-Merge-2_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node2_gpu8_gen3_node2_gpu8", 1, 1, 32, 8],
+        // Kimi-K3.1 MXFP4 AgentX con1: ctx1 TEP8 (2 nodes, 8 GPUs) + gen1 TEP32 (8 nodes, 32 GPUs) = 40 GPUs
+        "GB300-40_GPUs-10_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE2-GPU8-GEN1-NODE8-GPU32-Post-Merge-3_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node2_gpu8_gen1_node8_gpu32", 1, 1, 40, 10],
+        // Kimi-K3.1 MXFP4 AgentX con540: ctx2 DEP16 (8 nodes, 32 GPUs) + gen1 DEP16 (4 nodes, 16 GPUs) = 48 GPUs
+        "GB300-48_GPUs-12_Nodes-PyTorch-Disagg-PerfSanity-CTX2-NODE4-GPU16-GEN1-NODE4-GPU16-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx2_node4_gpu16_gen1_node4_gpu16", 1, 1, 48, 12],
+    ]
+    // DeepSeek-V4.1-Flash NVFP4 AgentX Pareto points (low latency/middle/high throughput), gen on
+    // modeling_v2, one per post-merge build slot (1, 2 and 4 of 4), so at most one runs per build.
+    // Each DEP2 ctx server takes a whole node.
+    multiNodesSBSAConfigs += [
+        // Low latency (con84): 1x DEP2 ctx (1 node) + 4x TEP8 gen (2 nodes each) = 9 nodes, 36 GPUs
+        "GB300-36_GPUs-9_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU2-GEN4-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge-1_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen4_node2_gpu8_deepseek_v41_flash_agentx", 1, 1, 36, 9],
+        // Middle (con7600): 7x DEP2 ctx (1 node each) + 1x DEP32 gen (8 nodes) = 15 nodes, 60 GPUs
+        "GB300-60_GPUs-15_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge-2_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx7_node1_gpu2_gen1_node8_gpu32_deepseek_v41_flash_agentx", 1, 1, 60, 15],
+        // High throughput (con7000): 5x DEP2 ctx (1 node each) + 1x DEP8 gen (2 nodes) = 7 nodes, 28 GPUs
+        "GB300-28_GPUs-7_Nodes-PyTorch-Disagg-PerfSanity-CTX5-NODE1-GPU2-GEN1-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge-4_of_4": ["auto:gb300-flex", "l0_gb300_multi_nodes_perf_sanity_ctx5_node1_gpu2_gen1_node2_gpu8_deepseek_v41_flash_agentx", 1, 1, 28, 7],
+    ]
     return multiNodesSBSAConfigs
 }
 
@@ -7183,8 +7720,12 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 {
     cbtsStageConfigs.clear()
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
+    def boltTriples = (globalVars[BOLT_CONSUME_TRIPLES] ?: "").toString()
+        .split(",").collect { it.trim() }.findAll { it }
+    def consumeSbsaBolt = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true" &&
+        (!boltTriples || AARCH64_TRIPLE in boltTriples)
     BOLT_PINNED_REF = globalVars[BOLT_PROFILE_REF]?.toString() ?: ""
-    BOLT_TEST_BOLTED_TARBALL = globalVars[BOLT_PUBLISH_VARIANT] ?: false
+    BOLT_TEST_BOLTED_TARBALL = consumeSbsaBolt && globalVars[BOLT_PUBLISH_VARIANT]?.toString() == "true"
     TRTLLM_RELEASE_REPO = globalVars["TRTLLM_RELEASE_REPO"]
     // IMPORTANT: Stage Configuration Syntax Requirement
     //
@@ -7209,22 +7750,18 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "CPU-Generic-x86-3": ["cpu", "l0_cpu", 3, 4],
         "CPU-Generic-x86-4": ["cpu", "l0_cpu", 4, 4],
         "DGX_H100-4_GPUs-CPP-1": ["dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
-        "A10-PyTorch-1": ["a10", "l0_a10", 1, 3],
-        "A10-PyTorch-2": ["a10", "l0_a10", 2, 3],
-        "A10-PyTorch-3": ["a10", "l0_a10", 3, 3],
-        "A30-PyTorch-1": ["a30", "l0_a30", 1, 2],
-        "A30-PyTorch-2": ["a30", "l0_a30", 2, 2],
-        "A30-CPP-1": ["a30", "l0_a30", 1, 1],
-        "A100X-PyTorch-1": ["a100x", "l0_a100", 1, 1],
         "L40S-PyTorch-1": ["l40s", "l0_l40s", 1, 2],
         "L40S-PyTorch-2": ["l40s", "l0_l40s", 2, 2],
         // platform, test DB, split, splits, GPU count, ModelExpress sidecars
         // In this Kubernetes map only, an optional 6th element `true` attaches the Redis +
         // ModelExpress server sidecars and the CI ModelExpress env to the pod
         // (`createKubernetesPodConfig(..., values[5])`). The Slurm maps read slot 6 as the
-        // node count and slot 7 as `runWithSbatch` instead.
+        // node count and slot 7 as `runWithSbatch` instead. The Blackwell ModelExpress stage is in
+        // the Slurm map below, where the services run as job steps.
         "DGX_H100-2_GPUs-PyTorch-ModelExpress-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
         "DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 4, true],
+        // The TP=4 rows: a TP=4 donor and a TP=4 receiver need eight GPUs, so they run on 8xH200.
+        "DGX_H200-8_GPUs-PyTorch-ModelExpress-OnDemand-1": ["dgx-h200-x8", "l0_model_express", 1, 1, 8, true],
         // Post-merge only: the `stage: post_merge` rows of l0_model_express, i.e. the TP=1 smoke
         // rows of the non-representative families and the accuracy canaries.
         "DGX_H100-2_GPUs-PyTorch-ModelExpress-Post-Merge-1": ["dgx-h100-x4", "l0_model_express", 1, 1, 2, true],
@@ -7233,16 +7770,6 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "RTX5080-PyTorch-2": ["rtx-5080", "l0_gb203", 2, 2],
         // Currently post-merge test stages only run tests with "stage: post_merge" mako
         // in the test-db. This behavior may change in the future.
-        "A10-PyTorch-Post-Merge-1": ["a10", "l0_a10", 1, 4],
-        "A10-PyTorch-Post-Merge-2": ["a10", "l0_a10", 2, 4],
-        "A10-PyTorch-Post-Merge-3": ["a10", "l0_a10", 3, 4],
-        "A10-PyTorch-Post-Merge-4": ["a10", "l0_a10", 4, 4],
-        "A10-FMHA-Post-Merge-1": ["a10", "l0_a10", 1, 1],
-        "A30-CPP-Post-Merge-1": ["a30", "l0_a30", 1, 2],
-        "A30-CPP-Post-Merge-2": ["a30", "l0_a30", 2, 2],
-        // "A30-Triton-Post-Merge-1": ["a30", "l0_a30", 1, 2],
-        // "A30-Triton-Post-Merge-2": ["a30", "l0_a30", 2, 2],
-        "A100X-PyTorch-Post-Merge-1": ["a100x", "l0_a100", 1, 1],
         "L40S-PyTorch-Post-Merge-1": ["l40s", "l0_l40s", 1, 1],
         "L40S-FMHA-Post-Merge-1": ["l40s", "l0_l40s", 1, 1],
         "DGX_H200-8_GPUs-PyTorch-Post-Merge-1": ["dgx-h200-x8", "l0_dgx_h200", 1, 1, 8],
@@ -7284,16 +7811,27 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_H100-PyTorch-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 2],
         "DGX_H100-PyTorch-Post-Merge-2": ["auto:dgx-h100-x1", "l0_h100", 2, 2],
         "DGX_H100-FMHA-Post-Merge-1": ["auto:dgx-h100-x1", "l0_h100", 1, 1],
-        "DGX_A100-FMHA-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1],
+        "DGX_A100-CPP-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1, 1, 1, true],
+        "DGX_A100-PyTorch-1": ["auto:dgx-a100-x1", "l0_a100", 1, 6, 1, 1, true],
+        "DGX_A100-PyTorch-2": ["auto:dgx-a100-x1", "l0_a100", 2, 6, 1, 1, true],
+        "DGX_A100-PyTorch-3": ["auto:dgx-a100-x1", "l0_a100", 3, 6, 1, 1, true],
+        "DGX_A100-PyTorch-4": ["auto:dgx-a100-x1", "l0_a100", 4, 6, 1, 1, true],
+        "DGX_A100-PyTorch-5": ["auto:dgx-a100-x1", "l0_a100", 5, 6, 1, 1, true],
+        "DGX_A100-PyTorch-6": ["auto:dgx-a100-x1", "l0_a100", 6, 6, 1, 1, true],
+        "DGX_A100-PyTorch-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 2, 1, 1, true],
+        "DGX_A100-PyTorch-Post-Merge-2": ["auto:dgx-a100-x1", "l0_a100", 2, 2, 1, 1, true],
+        "DGX_A100-CPP-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1, 1, 1, true],
+        "DGX_A100-FMHA-Post-Merge-1": ["auto:dgx-a100-x1", "l0_a100", 1, 1, 1, 1, true],
         "DGX_H100-2_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 2, 2],
         "DGX_H100-2_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x2", "l0_dgx_h100", 2, 2, 2],
-        "DGX_H100-2_GPUs-PyTorch-GptOss-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
         "DGX_H100-2_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
-        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
+        "DGX_H100-4_GPUs-PyTorch-DeepSeek-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "DGX_H100-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-Ray-Post-Merge-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
         "DGX_B200-CPP-1": ["auto:dgx-b200-flex", "l0_b200", 1, 1, 1, 1, true],
         "DGX_B200-PyTorch-1": ["auto:dgx-b200-flex", "l0_b200", 1, 9, 1, 1, true],
         "DGX_B200-PyTorch-2": ["auto:dgx-b200-flex", "l0_b200", 2, 9, 1, 1, true],
@@ -7304,9 +7842,15 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_B200-PyTorch-7": ["auto:dgx-b200-flex", "l0_b200", 7, 9, 1, 1, true],
         "DGX_B200-PyTorch-8": ["auto:dgx-b200-flex", "l0_b200", 8, 9, 1, 1, true],
         "DGX_B200-PyTorch-9": ["auto:dgx-b200-flex", "l0_b200", 9, 9, 1, 1, true],
-        "DGX_B200-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_b200", 1, 2, 1, 1, true],
-        "DGX_B200-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_b200", 2, 2, 1, 1, true],
-        "DGX_B200-2_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 2, 1, true],
+        "DGX_B200-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_b200", 1, 4, 1, 1, true],
+        "DGX_B200-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_b200", 2, 4, 1, 1, true],
+        "DGX_B200-PyTorch-Post-Merge-3": ["auto:dgx-b200-flex", "l0_b200", 3, 4, 1, 1, true],
+        "DGX_B200-PyTorch-Post-Merge-4": ["auto:dgx-b200-flex", "l0_b200", 4, 4, 1, 1, true],
+        "DGX_B200-2_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 2, 2, 1, true],
+        "DGX_B200-2_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 2, 2, 1, true],
+        // ModelExpress on Blackwell: Redis and the ModelExpress server run as extra steps of the
+        // Slurm job (see jenkins/scripts/slurm_model_express_services.sh); no Kubernetes sidecars.
+        "DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1": ["auto:dgx-b200-flex", "l0_model_express", 1, 1, 2, 1, true],
         "DGX_B200-4_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],
@@ -7316,22 +7860,23 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_B200-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-Post-Merge-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 4, 1, true],
         "DGX_B200-4_GPUs-PyTorch-Post-Merge-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 4, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-3": ["auto:dgx-b200-flex", "l0_dgx_b200", 3, 4, 8, 1, true],
-        "DGX_B200-8_GPUs-PyTorch-4": ["auto:dgx-b200-flex", "l0_dgx_b200", 4, 4, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 2, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-2": ["auto:dgx-b200-flex", "l0_dgx_b200", 2, 2, 8, 1, true],
+        "DGX_B200-8_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200", 1, 1, 8, 1, true],
         // M3 CTX TP2/EP2 -> GEN TP4/EP1 C++ NIXL bounce accuracy (6 GPUs).
         "DGX_B200-6_GPUs-PyTorch-M3-Post-Merge-1": ["auto:dgx-b200-flex", "l0_dgx_b200_m3_6gpu", 1, 1, 6, 1, true],
         "DGX_B300-PyTorch-1": ["auto:dgx-b300-flex", "l0_b300", 1, 4, 1, 1, true],
         "DGX_B300-PyTorch-2": ["auto:dgx-b300-flex", "l0_b300", 2, 4, 1, 1, true],
         "DGX_B300-PyTorch-3": ["auto:dgx-b300-flex", "l0_b300", 3, 4, 1, 1, true],
         "DGX_B300-PyTorch-4": ["auto:dgx-b300-flex", "l0_b300", 4, 4, 1, 1, true],
-        "DGX_B300-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_b300", 1, 1, 1, 1, true],
+        "DGX_B300-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_b300", 1, 2, 1, 1, true],
+        "DGX_B300-PyTorch-Post-Merge-2": ["auto:dgx-b300-flex", "l0_b300", 2, 2, 1, 1, true],
         "DGX_B300-4_GPUs-PyTorch-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 1, 4, 1, true],
         // Keep this functional stage on AWS-PDX for EFA coverage.
         "DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1": ["b300-flex-aws-pdx", "l0_dgx_b300_efa_multi_nodes", 1, 1, 2, 2, true],
         "DGX_B300-4_GPUs-PyTorch-Post-Merge-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 2, 4, 1, true],
         "DGX_B300-4_GPUs-PyTorch-Post-Merge-2": ["auto:dgx-b300-flex", "l0_dgx_b300", 2, 2, 4, 1, true],
+        "DGX_B300-8_GPUs-CPP-Post-Merge-1": ["auto:dgx-b300-flex", "l0_dgx_b300", 1, 1, 8, 1, true],
         // VisualGen PerfSanity post-merge test.
         // See the "-k_of_N" scheduling rules above the GB300 PerfSanity stage definitions.
         "DGX_B200-8_GPUs-PyTorch-VisualGen-PerfSanity-Post-Merge-4_of_4": ["auto:dgx-b200-flex", "l0_b200_visual_gen_perf_sanity", 1, 1, 8, 1, true],
@@ -7390,17 +7935,21 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         // [platform, testList, splitId, splits, gpuCount, nodeCount?, runWithSbatch?, useClusterDurations?]
         // useClusterDurations=true: record actual test times so each cluster builds its own
         // .test_durations_<clusterName> baseline for load-balanced sharding.
-        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-6": ["auto:gb200-x4", "l0_gb200_multi_gpus", 6, 6, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 2, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 2, 4, 1, false, true],
         "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
-        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 3, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 3, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-5": ["auto:gb300-x4", "l0_gb300", 5, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-6": ["auto:gb300-x4", "l0_gb300", 6, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
@@ -7408,15 +7957,17 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "GB300-4_GPUs-PyTorch-Post-Merge-5": ["auto:gb300-x4", "l0_gb300_multi_gpus", 5, 5, 4, 1, true, false],
     ]
     // PerfSanity post-merge stages end in -k_of_N and run on the official post-merge builds whose
-    // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Kimi-K3, MiniMax-M3, GLM-5.3-Flash,
-    // Mistral Large 4) every 2 builds, the other cases every 4. buildStageConfigs gives split k slot k, so
-    // a list whose split count is not a multiple of N runs more splits on some builds. A stage with a
-    // single split names its slot, chosen to offset this and keep each GPU pool's load per build about even.
+    // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Mistral Large 4, and the
+    // modeling_v2 cases of Kimi-K3, MiniMax-M3, and GLM-5.3-Flash) every 2 builds, the other cases (including the
+    // modeling V1 cases of MiniMax-M3, Kimi-K3, and GLM-5.3-Flash) every 4. buildStageConfigs gives
+    // split k slot k, so a list whose split count is not a multiple of N runs more splits on some
+    // builds. A stage with a single split names its slot, chosen to offset this and keep each GPU
+    // pool's load per build about even.
     SBSASlurmTestConfigs += buildStageConfigs(
         "GB300-4_GPUs-PyTorch-PerfSanity-KeyModels-Post-Merge-{split}_of_2",
         "auto:gb300-x4",
         "l0_gb300_multi_gpus_perf_sanity_key_models",
-        3,
+        2,
         4,
         1, true
     )
@@ -7435,6 +7986,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "auto:gb300-x4",
         "l0_gb300_multi_gpus_perf_sanity_warmup",
         4,
+        4,
+        1, true
+    )
+    // GLM-5.3-Flash NVFP4 modeling_v2 AgentX Pareto points (con1/con16/con32): one case per split,
+    // each case every 4 post-merge builds.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-AgentX-GLM53-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_glm53_agentx",
+        3,
         4,
         1, true
     )
@@ -7493,7 +8054,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
             sh "rm -rf **/*.xml *.tar.gz"
-            runLLMDocBuild(pipeline, config=VANILLA_CONFIG, versionOverride)
+            runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
         }],
     ]
 
@@ -7546,35 +8107,29 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }]]}
 
     // Python version and OS for sanity check
-    // Slots: [buildImage, gpuType, cpuArch, reinstallDependencies, isDlfw, pipInstallImage, extraPytorchInstall, platName]
+    // Slots: [gpuType, cpuArch, isDlfw, pipInstallImage, extraPytorchInstall, platName]
     x86SanityCheckConfigs = [
         "PY312-DLFW": [
-            LLM_DOCKER_IMAGE,
             "B200_PCIe",
             X86_64_TRIPLE,
-            false,
             true,
             DLFW_IMAGE,
             false,
             'manylinux_2_39_x86_64',
         ],
-        // "PY310-UB2204": [
-        //     LLM_ROCKYLINUX8_PY310_DOCKER_IMAGE,
-        //     "A10",
-        //     X86_64_TRIPLE,
-        //     true,
-        //     false,
-        //     UBUNTU_22_04_IMAGE,
-        //     true, // Install the public PyTorch CUDA 13 build used by TensorRT LLM wheels.
-        //     'manylinux_2_28_x86_64',
-        // ],
         "PY312-UB2404": [
-            LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE,
             "A100X",
             X86_64_TRIPLE,
-            true,
             false,
             UBUNTU_24_04_IMAGE,
+            true, // Extra PyTorch CUDA 13 install
+            'manylinux_2_28_x86_64',
+        ],
+        "PY314-UB2604": [
+            "A10",
+            X86_64_TRIPLE,
+            false,
+            UBUNTU_26_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_28_x86_64',
         ],
@@ -7582,20 +8137,24 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
     aarch64SanityCheckConfigs = [
         "PY312-UB2404": [
-            LLM_WHEEL_DOCKER_IMAGE,
             "GH200",
             AARCH64_TRIPLE,
-            false,
             false,
             UBUNTU_24_04_IMAGE,
             true, // Extra PyTorch CUDA 13 install
             'manylinux_2_39_aarch64',
         ],
-        "PY312-DLFW": [
-            LLM_DOCKER_IMAGE,
+        "PY314-UB2604": [
             "GH200",
             AARCH64_TRIPLE,
             false,
+            UBUNTU_26_04_IMAGE,
+            true, // Extra PyTorch CUDA 13 install
+            'manylinux_2_43_aarch64',
+        ],
+        "PY312-DLFW": [
+            "GH200",
+            AARCH64_TRIPLE,
             true,
             DLFW_IMAGE,
             false,
@@ -7603,200 +8162,38 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         ],
     ]
 
-    def toStageName = { gpuType, key -> "${gpuType}-PackageSanityCheck-${key}".toString() }
-    fullSet += x86SanityCheckConfigs.collectEntries{ key, values -> [toStageName(values[1], key), null] }.keySet()
-    fullSet += aarch64SanityCheckConfigs.collectEntries{ key, values -> [toStageName(values[1], key), null] }.keySet()
+    def wheelReleaseStageName = env.targetArch == AARCH64_TRIPLE ?
+        "CPU-WheelRelease-arm" : "CPU-WheelRelease-x86"
+    fullSet += x86SanityCheckConfigs.collectEntries{ key, values -> [toStageName(values[0], key), null] }.keySet()
+    fullSet += aarch64SanityCheckConfigs.collectEntries{ key, values -> [toStageName(values[0], key), null] }.keySet()
+    fullSet += ["CPU-WheelRelease-x86", "CPU-WheelRelease-arm"]
 
     sanityCheckConfigs = x86SanityCheckConfigs
     if (env.targetArch == AARCH64_TRIPLE) {
         sanityCheckConfigs = aarch64SanityCheckConfigs
     }
 
-    sanityCheckJobs = sanityCheckConfigs.collectEntries {key, values -> [toStageName(values[1], key), {
-        cacheErrorAndUploadResult(pipeline, toStageName(values[1], key), {
-            def cpu_arch = values[2]
-            def gpu_type = values[1].toLowerCase()
-            if (values[1] == "B200_PCIe") {
-                gpu_type = "b100-ts2"
-            }
-            if (values[1] == "RTX5090") {
-                gpu_type = "rtx-5090"
-            }
-
-            def k8s_arch = "amd64"
-            if (cpu_arch == AARCH64_TRIPLE) {
-                k8s_arch = "arm64"
-            }
-
-            def buildSpec = createKubernetesPodConfig(values[0], "build", k8s_arch)
-            def buildRunner = runInKubernetes(pipeline, buildSpec, "trt-llm")
-            def sanityRunner = null
-
-
-            def sanitySpec = createKubernetesPodConfig(values[0], gpu_type, k8s_arch)
-            sanityRunner = runInKubernetes(pipeline, sanitySpec, "trt-llm")
-
-            def isDlfw = values[4]
-            def wheelPath = ""
-            def cpver = "cp312"
-            if (key.contains("PY310")) {
-                cpver = "cp310"
-            }
-
-            // Same switch the build helpers use for the tarball, so the released
-            // wheel and the released tarball are never optimized differently.
-            def boltConsume = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true"
-            // The bundle this pipeline pinned, so the released wheel is optimized
-            // with the same profiles the tested build was. Empty means unpinned:
-            // apply_latest.sh then takes whatever `latest` is, i.e. today's
-            // behaviour.
-            def boltProfileRef = globalVars[BOLT_PROFILE_REF]?.toString() ?: ""
-            def boltProfileBranch = globalVars[BOLT_PROFILE_BRANCH]?.toString() ?: ""
-            def kitmakerDryRun = testFilter[(IS_POST_MERGE)] ?: false
-
-            buildRunner("[${toStageName(values[1], key)}] Build") {
-                wheelPath = runLLMBuild(
-                    pipeline, cpu_arch, values[3], "", versionOverride, cpver,
-                    values[7], isDlfw, boltConsume, boltProfileRef, boltProfileBranch,
-                    kitmakerDryRun)
-            }
-
-            // TODO: Re-enable the sanity check after updating GPU testers' driver version.
-            // sanityRunner("Sanity check") {
-            //     runPackageSanityCheck(pipeline, wheelPath, values[3])
-            // }
-
-            def checkPipStage = false
-            if (cpu_arch == X86_64_TRIPLE) {
-                checkPipStage = true
-            } else if (cpu_arch == AARCH64_TRIPLE) {
-                checkPipStage = true
-            }
-
-            if (checkPipStage) {
-                stage("[${toStageName(values[1], key)}] Run LLMAPI Test") {
-                    def pipInstallSanitySpec = createKubernetesPodConfig(values[5], gpu_type, k8s_arch)
-                    runKubernetesPodWithInfraRetry(pipeline, pipInstallSanitySpec, "trt-llm", toStageName(values[1], key), { attemptTag, isFinalAttempt, retryContext = null ->
-                        echo "###### Prerequisites Start ######"
-                        echoNodeAndGpuInfo(pipeline, toStageName(values[1], key))
-                        // Clean up the pip constraint file from the base NGC PyTorch image.
-                        if (values[5] == DLFW_IMAGE) {
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "[ -f /etc/pip/constraint.txt ] && : > /etc/pip/constraint.txt || true")
-                            // Remove the python3-pygments pip package because the dlfw image already includes a Debian pygments package, which conflicts with the pip-installed version.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get remove -y python3-pygments")
-                            // Remove stale nvidia-cutlass-dsl from the base image to prevent namespace
-                            // directory corruption when pip upgrades to the version required by tensorrt_llm.
-                            trtllm_utils.llmExecStepWithRetry(
-                                pipeline,
-                                script: "pip3 uninstall -y nvidia-cutlass-dsl nvidia-cutlass-dsl-libs-base " +
-                                    "nvidia-cutlass-dsl-libs-core nvidia-cutlass-dsl-libs-cu12 " +
-                                    "nvidia-cutlass-dsl-libs-cu13 || true")
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: 'rm -rf $(python3 -c "import site; print(site.getsitepackages()[0])")/nvidia_cutlass_dsl*')
-                        }
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y python3-pip git rsync curl wget")
-                        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 config set global.break-system-packages true")
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install 'requests>=2.32.4,<3'")
-                        trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 uninstall -y tensorrt")
-                        if (values[5] != DLFW_IMAGE) {
-                            def ubuntu_version = key.contains("UB2404") ? "ubuntu2404" : "ubuntu2204"
-                            def platform = cpu_arch == X86_64_TRIPLE ? "x86_64" : "sbsa"
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "wget https://developer.download.nvidia.com/compute/cuda/repos/${ubuntu_version}/${platform}/cuda-keyring_1.1-1_all.deb -O cuda-keyring_1.1-1_all.deb")
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "dpkg -i cuda-keyring_1.1-1_all.deb")
-                            // Match the CUDA the DLFW base image builds the wheel with.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "apt-get update && apt-get install -y cuda-toolkit-13-5")
-                        }
-                        // Install the public CUDA 13 PyTorch build in bare-metal environments
-                        if (values[6]) {
-                            echo "###### Extra CUDA 13 PyTorch install Start ######"
-                            // Must match what requirements.txt resolves to from the public index: the
-                            // wheel under test is linked against that libtorch, and a mismatch fails
-                            // the import with an undefined c10 symbol instead of a version error.
-                            // The internal mirror proxies https://download.pytorch.org/whl/cu132.
-                            trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
-                        }
-
-                        // Read the wheel, the packaged build, and whatever else the sanity tests
-                        // read by name through the read helper before the wheel is installed. The
-                        // helper removes its netrc after each read, the tests take these files
-                        // instead of reading again, and their checkpoint watcher gets no netrc
-                        // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
-                        // container once code from the wheel runs. The node's temporary directory
-                        // is outside the checkout and outside the workspace that the sanity tests
-                        // clear.
-                        def config = VANILLA_CONFIG
-                        if (cpu_arch == AARCH64_TRIPLE) {
-                            config = LINUX_AARCH64_CONFIG
-                        }
-                        def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
-                        sh "mkdir -p '${readDir}/wheel' '${readDir}/package'"
-                        def wheelFile = "${readDir}/wheel/${wheelPath.tokenize('/').last()}"
-                        // A wheel of about 2 GiB takes about 11 minutes at 3 MB/s.
-                        timeout(time: 40, unit: 'MINUTES') {
-                            fetchBuildArtifact(pipeline, "${UPLOAD_PATH}/${wheelPath}", wheelFile)
-                        }
-                        def packageName = BUILD_CONFIGS[config][TARNAME]
-                        def packageFile = "${readDir}/package/${packageName}"
-                        def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
-                        timeout(time: 30, unit: 'MINUTES') {
-                            fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
-                        }
-                        def sanityPostTag = "-SubJob-RunTest" + attemptTag
-                        def sanityReads = prefetchTestlistReads(pipeline, toStageName(values[1], key), sanityPostTag, "${readDir}/reads")
-
-                        // A stock image, so nothing here went through Dockerfile.multi or
-                        // install_base.sh: what a singleton MPI_Comm_spawn needs has to be
-                        // redone by hand, or checkPipInstall's quickstart hangs in
-                        // MpiPoolSession until the timeout. PRRTE will not fork its DVM as
-                        // root without these (Open MPI 4 only checked that in mpirun), and
-                        // PMIX_HOSTNAME is the hostname-too-long-for-MPI one -- see
-                        // runLLMTestlistOnPlatform.
-                        def libEnv = [
-                            "OMPI_ALLOW_RUN_AS_ROOT=1",
-                            "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1",
-                            "PRTE_ALLOW_RUN_AS_ROOT=1",
-                            "PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1",
-                            "PMIX_HOSTNAME=mpi-node0",
-                        ]
-                        echo "###### Check pip install Start ######"
-                        withEnv(libEnv) {
-                            // Retry 2 times if timeout occurs.
-                            sh "env | sort"
-                            trtllm_utils.llmRetry(1, "checkPipInstall", {
-                                timeout(time: 30, unit: 'MINUTES') {
-                                    checkPipInstall(pipeline, wheelFile)
-                                }
-                            })
-                        }
-                        echo "###### Run LLMAPI tests Start ######"
-
-                        // Resolve the real tensorrt_llm install location after pip install,
-                        // and expose UCX shared libraries shipped inside the wheel
-                        // (tensorrt_llm/libs/ucx/*.so and libtensorrt_llm_ucx_wrapper.so)
-                        // so dlopen can find them at test runtime.
-                        // Use `pip3 show` (metadata only) instead of `import tensorrt_llm`,
-                        // because importing executes tensorrt_llm/__init__.py which prints a
-                        // version banner to stdout and would pollute the captured path.
-                        def trtllmLibsDir = sh(
-                            script: "pip3 show tensorrt_llm | grep \"Location\" | awk -F\":\" '{ gsub(/ /, \"\", \$2); print \$2\"/tensorrt_llm/libs\"}'",
-                            returnStdout: true,
-                        ).replaceAll("\\s","")
-                        libEnv += ["LD_LIBRARY_PATH+trtllm_ucx=${trtllmLibsDir}/ucx"]
-                        libEnv += ["LD_LIBRARY_PATH+trtllm_libs=${trtllmLibsDir}"]
-
-                        // The sanity tests run code from the wheel, so their checkpoint watcher
-                        // uploads nothing. Their final archive goes through the Jenkins
-                        // Artifactory plugin, which keeps its credential in the agent process.
-                        CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)
-                        withEnv(libEnv) {
-                            sh "env | sort"
-                            runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check", config, toStageName(values[1], key), 1, 1, true, sanityPostTag, isFinalAttempt, retryContext, false, packageFile, sanityReads)
-                        }
-                    })
-                }
-            }
+    sanityCheckJobs = sanityCheckConfigs.collectEntries {key, values -> [toStageName(values[0], key), {
+        def boltConsume = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true" &&
+            (boltTriples ? values[1] in boltTriples : values[1] == AARCH64_TRIPLE)
+        cacheErrorAndUploadResult(pipeline, toStageName(values[0], key), {
+            runPackageSanityTest(pipeline, key, values, versionOverride, boltConsume)
         }, {}, true)
     }]}
+
+    def wheelReleaseArch = env.targetArch == AARCH64_TRIPLE ? "arm64" : "amd64"
+    def wheelReleaseBoltConsume = globalVars[BOLT_CONSUME_BUILD]?.toString() == "true" &&
+        (boltTriples ? env.targetArch in boltTriples : env.targetArch == AARCH64_TRIPLE)
+    def wheelReleaseSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "package", wheelReleaseArch)
+    def wheelReleaseJobs = [
+        (wheelReleaseStageName): [wheelReleaseSpec, { attemptTag, isFinalAttempt, retryContext = null ->
+            stage("[${wheelReleaseStageName}] Run") {
+                cacheErrorAndUploadResult(pipeline, wheelReleaseStageName, {
+                    runWheelRelease(pipeline, sanityCheckConfigs, versionOverride, testFilter[(IS_POST_MERGE)] ?: false, wheelReleaseBoltConsume)
+                }, {}, true, attemptTag, isFinalAttempt, retryContext)
+            }
+        }],
+    ]
 
     // OnDemand stages are available through --stage-list/--extra-stage only.
     multiGpuJobs = parallelJobs.findAll{(it.key =~ /\d+_GPUs/) && !it.key.contains("Post-Merge") && !it.key.contains("-OnDemand-")}
@@ -7805,6 +8202,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
 
     parallelJobs += docBuildJobs
     parallelJobs += sanityCheckJobs
+    parallelJobs += wheelReleaseJobs
     parallelJobs += agentFlowTestJobs
 
     onDemandJobs = parallelJobs.findAll {it.key.contains("-OnDemand-")}
@@ -7841,7 +8239,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Check --skip-test, only run doc build and sanity check stages.
     if (testFilter[(ENABLE_SKIP_TEST)]) {
         echo "All test stages are skipped."
-        parallelJobsFiltered = docBuildJobs + sanityCheckJobs
+        parallelJobsFiltered = docBuildJobs + sanityCheckJobs + wheelReleaseJobs
     }
 
     // Check --add-multi-gpu-test, if true, add multi-GPU test stages back.
@@ -7928,7 +8326,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     // Check --extra-stage, add the stages in extra-stage. Supports wildcard '*'.
     if (testFilter[EXTRA_STAGE_LIST] != null) {
         echo "Use EXTRA_STAGE_LIST for filtering. Stages: ${testFilter[(EXTRA_STAGE_LIST)]}."
-        parallelJobsFiltered += parallelJobs.findAll { stageMatchesAnyPattern(it.key, testFilter[(EXTRA_STAGE_LIST)]) }
+        parallelJobsFiltered += parallelJobs.findAll { isExtraStage(it.key, testFilter) }
         println parallelJobsFiltered.keySet()
     }
 
@@ -7950,9 +8348,9 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         echo "WARNING: Invalid post-merge build number '${postMergeBuildNumber}'; ignoring stage cadence."
         postMergeBuildNumber = null
     }
-    def explicitStages = (testFilter[TEST_STAGE_LIST] ?: []) + (testFilter[EXTRA_STAGE_LIST] ?: [])
+    def requestedStages = testFilter[TEST_STAGE_LIST] ?: []
     parallelJobsFiltered = parallelJobsFiltered.findAll { key, _ ->
-        if (stageMatchesAnyPattern(key, explicitStages)) {
+        if (isExtraStage(key, testFilter) || stageMatchesAnyPattern(key, requestedStages)) {
             return true
         }
         if (testFilter[SKIP_POST_MERGE_PERF_SANITY] && key.contains("PerfSanity") && key.contains("Post-Merge")) {
@@ -7965,7 +8363,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     }
 
     if (globalVars[RUN_MODE] == "nightly_release") {
-        parallelJobsFiltered = docBuildJobs + sanityCheckJobs
+        parallelJobsFiltered = docBuildJobs + sanityCheckJobs + wheelReleaseJobs
     }
 
     echo "Check the passed GitLab bot testFilter parameters."
@@ -8105,7 +8503,7 @@ def launchTestJobsForImagesSanityCheck(pipeline, globalVars) {
                 launchKubernetesStagePod(pipeline, imageSanitySpec, "trt-llm", values.name, {
                     sh "env | sort"
                     def cpuArch = values.k8sArch == "amd64" ? X86_64_TRIPLE : AARCH64_TRIPLE
-                    runLLMBuild(pipeline, cpuArch, false, "imageTest/")
+                    runImageBuildCheck(pipeline, cpuArch)
                 })
             }
         }
@@ -8131,8 +8529,8 @@ pipeline {
         //Workspace normally is: /home/jenkins/agent/workspace/LLM/L0_MergeRequest@tmp/
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
-        GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
-        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
+        PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1
         CMAKE_POLICY_VERSION_MINIMUM="3.5"

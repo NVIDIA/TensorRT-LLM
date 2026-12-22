@@ -542,6 +542,7 @@ def _allgather(
                 if val is not None
             ])
     # Inputs are reshaped in this way to pass necessary shape information to the allgather op
+    valid = None
     if isinstance(input, torch.Tensor):
         if mpi_disabled():
             torch_op = torch.ops.trtllm.allgather_pg_by_name
@@ -811,6 +812,7 @@ def reducescatter(
             x = torch.cat([x.reshape(-1, x_info['numel_base']) for x in x_list])
         return x
 
+    valid = None
     if isinstance(input, torch.Tensor):
         if mpi_disabled():
             torch_op = torch.ops.trtllm.reducescatter_pg_by_name
@@ -1637,25 +1639,6 @@ class AllReduce(nn.Module):
 
         if all_reduce_params is None:
             all_reduce_params = AllReduceParams()
-
-        use_torch_distributed_allreduce = self._disable_mpi and (
-            getattr(self.mapping, "_use_torch_distributed_allreduce", False)
-            or getattr(self.mapping, "_tp_group_pg", None) is not None)
-
-        if use_torch_distributed_allreduce:
-            if all_reduce_params.fusion_op != AllReduceFusionOp.NONE or any(
-                    value is not None for value in (
-                        all_reduce_params.residual,
-                        all_reduce_params.norm_weight,
-                        all_reduce_params.scale,
-                        all_reduce_params.bias,
-                    )):
-                raise NotImplementedError(
-                    "Torch distributed all-reduce fallback supports only "
-                    "plain all-reduce.")
-            output = input.clone()
-            torch.distributed.all_reduce(output, group=self.mapping.tp_group_pg)
-            return output
 
         # Try Symmetric Memory AllReduce first if available
         # Note: Currently only supports NONE fusion op (plain allreduce)

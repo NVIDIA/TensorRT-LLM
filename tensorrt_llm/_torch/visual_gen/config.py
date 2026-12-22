@@ -94,6 +94,15 @@ def create_attention_metadata_state() -> Dict[str, Any]:
     return {"metadata_cache": {}}
 
 
+def clear_attention_metadata_state(state: Dict[str, Any]) -> None:
+    """Clear all backend cache containers (dicts and sets) in an attention metadata state."""
+    for key, val in state.items():
+        if key == "bf16_attention_metadata_state" and isinstance(val, dict):
+            clear_attention_metadata_state(val)
+        elif isinstance(val, (dict, set)):
+            val.clear()
+
+
 def _model_config_value(value: Any, *, deep_copy: bool = True) -> Any:
     """Return a value for a per-component DiffusionModelConfig."""
     if value is None:
@@ -657,7 +666,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         runtime_lora_cfg = args.runtime_lora_config if args else None
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
-        from .pipeline_registry import PIPELINE_REGISTRY, PipelineComponent
+        from .pipeline_registry import PipelineComponent
 
         component = PipelineComponent.TRANSFORMER
         checkpoint_path = Path(checkpoint_dir)
@@ -850,9 +859,8 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             vae_conv_dynamic_weight_quant = None
             vae_conv_dynamic_activation_quant = None
 
-        entry = PIPELINE_REGISTRY.get(family)
-        h3_v2 = family == "MiniMaxH3ModularPipeline" and entry is not None and entry.opt_in_enabled
-        if not h3_v2:
+        # MiniMax-H3 selects its own quantization kernels.
+        if family != "MiniMaxH3ModularPipeline":
             if QuantAlgo.NVFP4 in transformer_quant_algos:
                 from tensorrt_llm._torch.modules.linear import NVFP4LinearMethod
 

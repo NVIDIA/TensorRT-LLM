@@ -51,10 +51,13 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `nvidia/Cosmos3-Super-Image2Video-4Step` | Image-to-Video (DMD2-distilled, fixed 4-step schedule) |
 | `nvidia/Cosmos3-Edge` | Text-to-Image, Text-to-Video, Image-to-Video (Nemotron-dense backbone, 480p-native) |
 | `nvidia/Cosmos3-Edge-FP8` | Text-to-Image, Text-to-Video, Image-to-Video (static ModelOpt FP8, W8A8/W8A16 step policy) |
+| `nvidia/Cosmos3-Nano-Sim-Bimanual` | Action-conditioned video (forward dynamics from a first frame and an action trajectory, generated chunk by chunk over a K/V cache) |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v` | Text-to-Video |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v` | Text-to-Video |
-| `MiniMaxAI/MiniMax-H3` | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
+| `MiniMaxAI/MiniMax-H3`\* | Text-to-Video, First/Last-Frame-to-Video, Reference-to-Video (all with Audio) |
 | `zai-org/GLM-Image` | Text-to-Image |
+
+\* The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) restricts use by territory. Obtain legal approval before downloading or running the weights.
 
 
 Models are auto-detected from the checkpoint directory. Diffusers-format models are detected via `model_index.json` (or `modular_model_index.json` for modular pipelines); LTX-2 monolithic safetensors checkpoints are detected via embedded metadata. The `AutoPipeline` registry selects the appropriate pipeline class automatically.
@@ -73,12 +76,12 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **FastWan 2.2** | Yes | Yes | No | No | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **LTX-2** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes |
 | **LTX-2.3** | Yes | Yes | No | No | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
-| **MiniMax-H3** | Yes | Yes | No | No | No | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
-| **FastH3** | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
+| **MiniMax-H3**† | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
+| **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | No | No | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No | No |
-| **Cosmos3** | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
+| **Cosmos3**\*\*\*\* | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
 | **HunyuanVideo 1.5** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 | **GlmImage** | Yes | Yes | No | No | No | No | No | No | No | No | No | Yes | No | No | No | No | No |
 
@@ -87,6 +90,12 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
 
 \*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+
+\*\*\*\* `nvidia/Cosmos3-Nano-Sim-Bimanual` generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the `CUDNN` or `TRTLLM` attention backend. For this checkpoint, Ulysses parallelism, CUDA Graph and `trtllm-serve` are supported. Tensor parallelism, CFG parallelism and static FP8 checkpoints are refused at load. SeaCache and torch.compile do not apply: SeaCache rejects few-step checkpoints, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.
+
+† MiniMax-H3 Ulysses supports `VANILLA`, `FA4`, unquantized `FLASHINFER`, `TRTLLM` without a quantized recipe or `skip_softmax`, and `CUTEDSL` with DeCo-Attention (`algorithm: deco_attention`); other recipes fail at load. On `TRTLLM` sparse routes, a per-tensor FP8 recipe runs routed calls unquantized; use a block-scaled Sage recipe to quantize Q/K/V. `TRTLLM` attention on MiniMax-H3 is restricted to SM100 and SM103.
+
+‡ FastH3 runs text-to-video only on one GPU with VSA (`TRTLLM` by default, or `CUTEDSL` on Blackwell up to 4096 tiles) using the checkpoint's `fastvideo_inference.json` schedule.
 
 SOL-Attn is a runtime sparse-attention feature of the `TRTLLM` and `CUTEDSL` backends (bfloat16 self-attention with `head_dim=128` on SM100/SM103); it needs no dedicated checkpoint. Video Sparse Attention (VSA) requires a VSA-fine-tuned checkpoint and is therefore listed as its own model, `Wan 2.1 VSA`. See [VisualGen Sparse Attention](../features/visualgen-sparse-attention.md) for both.
 
@@ -125,6 +134,36 @@ When served via `trtllm-serve`, the following OpenAI-compatible endpoints are av
 The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queued` → `generating` (model inference) → `postprocessing` (encode the media and/or write the output file) → `completed`. The `generating` → `postprocessing` transition marks the end of inference; the video is downloadable via `/content` once `completed`.
 
 `response_format="path"` returns the generated file's server-side path (under `TRTLLM_MEDIA_STORAGE_PATH`) for co-located clients, enabled by default. Set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is the other direction, the server reading a file: it is read only when the server is started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>` and the file is a regular file inside that directory, the same policy `/v1/chat/completions` applies to local media URLs. See the [serve examples](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for the full `response_format` reference.
+
+MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; check that your runtime has one. The server encodes MP4s with the libx264 preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` (default `medium`) and constant rate factor 23. A video request can set either for its own MP4 with `x264_preset` and `x264_crf` (0 to 51). The server rejects a request that sets them for an output that is not an MP4 with HTTP 400. An AVI that ffmpeg encodes uses the preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` and CRF 23. Without ffmpeg, the server writes AVI as Motion JPEG. `VisualGenOutput.save` refuses an invalid `x264_preset` or `x264_crf` on a save that encodes a video (MP4 or AVI), and applies valid values only to the MP4 files that it writes. Image and tensor saves ignore them. An invalid `TRTLLM_VIDEO_ENCODING_X264_PRESET` stops `trtllm-serve` before the model loads. Slower presets can increase the encode time. Lower CRF values can increase the file size. On a server that clients can reach directly, limit these fields at your gateway.
+
+### VisualGen work records
+
+The server writes each work record at INFO level as a tag followed by a JSON object on one line.
+Each object includes the integer `schema_version`. Version 1 uses the fields below. Readers should ignore additional fields.
+The records omit prompts and model paths.
+The server writes non-finite numbers as the JSON strings `"Infinity"`, `"-Infinity"` and `"NaN"` to distinguish them from `null`.
+
+| Tag | When the server writes the record | Fields |
+| --- | --- | --- |
+| `visual_gen_args` | Once at startup, after the server resolves its settings and removes free-form text from the record | Every `VisualGenArgs` field except `model`, `revision` and `runtime_lora_config`, plus `runtime_lora_enabled` |
+| `visual_gen_engine` | On rank 0 when the pipeline is ready | `pipeline`, `world_size`, `ulysses_size`, `tp_size`, `cfg_size`, `dit_dtypes`, `attention_backend`, `quant_algo`, `quant_algos`, `quant_attention`, `sparse_attention`, `step_cache`, `lora`, `cpu_offload`, `torch_compile`, `cuda_graphs` |
+| `visual_gen_request` | After the server submits a `/v1/videos` or `/v1/videos/sync` request to the engine | `job_id`, `request_id` |
+| `visual_gen_denoise` | On rank 0 after a pipeline call, including failures, once per request in the batch. `StreamingVisualGen` requests write none | `request_id`, `seed`, `width`, `height`, `num_frames`, `fps`, `from_output`, `num_inference_steps`, `completed`, `total`, `loops` |
+
+Use `request_id` to match a job to its denoise record. A `request_id` is unique only within one VisualGen engine lifetime, so join records within one server's log, between two `visual_gen_args` startup records. This example links job `video_abc` to request 7.
+
+```text
+visual_gen_request: {"job_id": "video_abc", "request_id": 7, "schema_version": 1}
+```
+
+The attention fields of `visual_gen_engine` give the pipeline's attention settings. Some layers, such as cross-attention layers, can run on another backend or without sparse attention.
+When `from_output` is true, the dimensions, frame count and frame rate describe the output.
+If the output carries no frame rate, `fps` is the requested value, which the server also uses to save the video.
+Otherwise, the record uses the request values after the server applies defaults.
+`num_inference_steps` is the requested step count. `completed` and `total` count completed and scheduled steps across all denoise loops.
+`total` is `null` if a loop with an unknown step count stops early.
+If the server cannot write a `visual_gen_engine` or `visual_gen_denoise` record, it logs a warning and continues the load or the request.
 
 ### Reference Inputs
 
@@ -176,52 +215,6 @@ FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on `image_r
 
 The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for request examples.
 
-## MiniMax-H3 Notes
-
-Base H3 and FastH3 use V1 by default during rollout. Set `TLLM_VISUALGEN_MODELING2_H3=1` before starting VisualGen to use V2.
-
-MiniMax-H3 parallel VAE uses independent spatial tiles via
-`parallel_config.parallel_vae_size`, with size from 1 through the world size (`tp_size * ulysses_size`).
-Tile geometry and blending follow the loaded Diffusers VAE.
-
-Tensor parallelism shards the DiT attention and gated MLP weights via
-`parallel_config.tp_size`. The text encoder, AdaLN modulation, and media
-input/output projections remain replicated. TP can be combined with Ulysses;
-Ulysses supports VANILLA, FA4, TRTLLM, FLASHINFER, and CUTEDSL with DeCo-Attention (`algorithm: deco_attention`). CFG, ring, and Attention2D parallelism
-are not supported. See the
-[2-GPU TP config](../../../examples/visual_gen/configs/minimax-h3-bf16-tp2.yaml).
-
-- Text-to-video (T2VA), first/last-frame-to-video (FL2VA), and reference-to-video
-  with audio (Ref2VA) are supported on one GPU. Enable Ref2VA with
-  `pipeline_config: {workflow: ref2va}`; it requires `transformer_ref/` weights.
-  Pass image, video, and audio inputs through the existing reference slots with
-  role `reference`. Audio requires an image or video reference. See the
-  [Ref2VA example](../../../examples/visual_gen/README.md#minimax-h3-reference-to-video-and-audio)
-  for input limits, ordering, and media dependencies.
-- MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103. This is a
-  model-specific restriction, not a general VisualGen backend requirement.
-- DeCo-Attention (`algorithm: deco_attention`) runs on the V1 pipeline only during the
-  rollout; V2 rejects it when the attention is built.
-- For H3 TRTLLM attention with sparse routes, choose a block-scaled Sage recipe to quantize Q/K/V. The block-sparse runner uses the input dtype on routed calls with a per-tensor FP8 recipe. See [VisualGen quantized attention](../features/visualgen-quantized-attention.md).
-- The published [MiniMax-H3 checkpoint license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)
-  restricts use by territory. Obtain legal approval before downloading or running the weights.
-
-- FastH3 uses the MiniMax-H3 transformer architecture with a
-  distilled 8-step V2 checkpoint. Model-specific VSA is the supported inference path
-  for this checkpoint and is selected by default with the TRTLLM backend and the
-  checkpoint's sparsity (80% for V2). Explicit incompatible backends
-  or sparse attention algorithms are rejected. Dense attention omits the trained
-  compression gate and is not equivalent to this checkpoint's VSA inference.
-  The example reads nine sigma-grid points (eight transformer forwards) from
-  `fastvideo_inference.json` and uses its trained DMD ladder with video/audio
-  scheduler shifts of 10/3. Changing only the step count is not equivalent.
-  For single-GPU text-to-video with audio, see
-  `fasth3-bf16-trtllm-vsa-1gpu.yaml`. To use CUTEDSL instead, set
-  `attention_config.backend: CUTEDSL` in that config.
-  Both backends preserve the trained compression gate and dense text/audio routes.
-  CUTEDSL VSA requires supported Blackwell hardware and at most 4096 tiles;
-  unsupported shapes fail explicitly rather than silently running dense attention.
-
 ## FLUX 3 Notes
 
 - FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
@@ -230,6 +223,13 @@ are not supported. See the
   Loading by Hugging Face ID downloads both variants. To download one, fetch
   `modular_model_index.json`, `transformer/config.json`, `text_encoder/*`, `vae/*` and
   `variants/<variant>/*`, then pass the local directory.
+- `nvfp4` and `fp8r` checkpoints, and load-time `FP8_PER_CHANNEL_PER_TOKEN`, run fused GEMM
+  kernels on SM100/SM103/SM107 (these need `TRTLLM_ENABLE_PDL=1`, the default) and, for `nvfp4`,
+  on SM120/SM121 at `tp_size` 1. `TRTLLM_DISABLE_FLUX3_FUSED_KERNELS=1` turns them and the
+  fused AdaLN off.
+- `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` autotunes the fused `fp8r` GEMMs during warmup and caches the
+  tactics in `TRTLLM_FLUX3_PRIMS_TS_CACHE_DIR` (default `~/.cache/tensorrt_llm/flux3_prims_ts`),
+  which every rank must be able to read.
 - SOL-Attn is recommended with `tau: 1.0` and `disabled_until_timestep: 0.96`. It requires
   `parallel_config.ulysses_size: 1`.
 - For VC-Attention, set `algorithm: vc_attention` with `repair_budget: 0.005` to run faster
@@ -413,6 +413,24 @@ pipeline_config:
   enable_fp8_block_fusions: true
 ```
 
+### Fused GEMM + All-Reduce (SM90)
+
+With tensor parallelism, `TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED=1` runs eligible row-parallel projections as one GEMM kernel that also all-reduces the output. The kernel needs SM90 GPUs with NVLink SHARP (NVLS) multicast support. The variable defaults to `0`. Set the same value on every rank.
+
+A projection is eligible when all of these conditions are true:
+
+- The output dtype is BF16 or FP16. The weights are unquantized, `FP8_BLOCK_SCALES` (BF16 output only) or `FP8_PER_CHANNEL_PER_TOKEN`.
+- The TP size is 2 to 8. Token-sharded TP (`tp_layout: token_sharded`) and layers with a custom shard layout do not use the fusion.
+- The output width is a multiple of 64. The input width of each rank is a multiple of 128, or of 16 for `FP8_PER_CHANNEL_PER_TOKEN`.
+
+The pipeline binds each eligible projection to NVLS buffers when it loads the model. Projections with the same output width, output dtype and weight format share a binding. Each GPU holds a maximum of 16 bindings. Each binding reserves an output buffer of `TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE` bytes. The default and minimum size is 128 MiB. At a TP size of 2, each binding also reserves a staging buffer of about the same size.
+
+Projections that are not eligible run the regular GEMM and then an all-reduce. This fallback also applies in these cases:
+
+- At load, no binding is free, the memory is not sufficient or NVLS is not supported.
+- The output of a call is larger than the output buffer.
+- An `FP8_PER_CHANNEL_PER_TOKEN` call has fewer than 128 rows (tokens).
+
 ### Quantized Attention
 
 In addition to linear-layer quantization, VisualGen exposes multiple backend-specific **quantized-attention** recipes that operate inside the attention kernel. They are configured through `AttentionConfig.quant_attention_config` and can be enabled independently with any linear layer configuration.  See [VisualGen Quantized Attention](../features/visualgen-quantized-attention.md) for the full recipe table, the V scale-granularity trade-off, and the block-scaled MXFP8 / NVFP4 recipes.
@@ -509,7 +527,9 @@ cache_config:
 | `max_warmup_steps` | int | `12` | Leading denoising steps that always run the full stack; the first step always does. Skipping early, high-noise steps can change the scene's composition. |
 | `max_continuous_cached_steps` | int | `2` | Maximum number of consecutive cached steps before a full step is forced; `-1` removes the limit and `0` disables caching. |
 
-SeaCache is currently available for Cosmos3 base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached. The cached steps are logged after each denoising loop.
+For Cosmos3, SeaCache supports base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached.
+
+MiniMax-H3 supports SeaCache for text-to-video with audio on one GPU. It requires resident weights and fixed Linear precision. VC-Attention V grouping (`repair_budget: 0`) is incompatible with caching. Requests with keyframes, references, or sparse attention bypass the cache. The shared defaults can skip too many steps for MiniMax-H3 and affect both video and audio quality. A lower threshold and a limit of one consecutive cached step reduce this risk.
 
 ### Sparse Attention
 
@@ -531,7 +551,13 @@ Configured under `VisualGenArgs.parallel_config`. Modes can be combined:
 
 - **CFG Parallelism** (`cfg_size: 2`): Splits positive/negative guidance prompts across GPUs. FLUX.1 and FLUX.2 use embedded guidance without a separate negative prompt path; CFG parallelism is not applicable to them, to the distilled FLUX 3 Klein or to the distilled FastWan 2.2 model. FLUX 3 Klein Base uses it when `guidance_scale` is not 1.
 - **Ulysses Parallelism** (`ulysses_size: N`): Splits the sequence dimension across GPUs for longer sequences.
-    - **Async Ulysses A2A pipeline** (`async_ulysses: true` in `parallel_config`): Overlaps per-rank V/Q/K projection compute with the cross-rank all-to-all on a dedicated side stream. Requires `ulysses_size > 1` and an NVLink-connected GPU domain (uses PyTorch `_SymmetricMemory` with CUDA IPC for peer pushes; not currently supported across nodes without MNNVL). Currently wired for WAN, LTX-2 and MiniMax-H3 self-attention. MiniMax-H3 async is validated in BF16 only; FP8/NVFP4 combinations remain unvalidated.
+    - **Head grouping** (`ulysses_head_plan`): Setting a non-null plan requires `ulysses_size > 1`. With `async_ulysses: false`, the default `null` keeps the model's sync Ulysses path (NCCL, or MiniMax-H3 peer-write where eligible). Set `auto` to select copy-engine head groups from the input shape and GPU SM count, with fallback to the NCCL all-to-all when copy engines are ineligible. `whole`, `per_head`, and an explicit split request copy engines on supported attention paths and report an error if an eligible copy-engine call cannot run. With seven local heads, `whole` runs one group of seven, `per_head` runs seven groups of one, and `"2,3,2"` runs groups of two, three, and two. Explicit widths must cover all local heads and may include one `rest` alongside positive widths, as in `"1,rest"`. These examples describe plan syntax; valid splits also depend on the backend. For BF16 Vanilla attention, each split group must have at least four local heads: narrower groups changed PyTorch SDPA reduction and rounding on measured B300 H3 shapes. `auto` skips those splits and uses the NCCL all-to-all if it selects one whole group; an explicit narrow split fails when the layer is built. `whole` remains available with fewer than four local heads. Supported dense attention paths on single-node SM100/SM103 groups use copy engines in eager execution. V1 paths also support VisualGen-managed CUDA graphs after warmup; MiniMax-H3 V2 currently rejects full-generation CUDA graphs. With the default `torch_compile_config.enable_fullgraph: false`, the exchange runs outside the compiled graph while the surrounding block stays compiled. Full-graph compilation (`enable_fullgraph: true`) and Ulysses groups smaller than the distributed world make copy engines ineligible. `auto` falls back to the NCCL all-to-all with one INFO log when CE is ineligible. On a CE-capable layer, an ineligible call with an explicit plan errors before the exchange. A backend without a copy-engine adapter uses the NCCL all-to-all with one WARNING for an explicit plan.
+      With V1 CUDA graphs, warm up enough CE scratch for the largest request you intend to serve: captured pool addresses cannot grow. A later request needing more CE scratch falls back to the NCCL all-to-all for `auto` and errors with an explicit CE plan.
+    - **Async Ulysses A2A pipeline** (`async_ulysses: true` in `parallel_config`): Overlaps per-rank V/Q/K projection compute with the cross-rank all-to-all on a dedicated side stream. Requires `ulysses_size > 1`, `ulysses_head_plan: null`, and an NVLink-connected GPU domain (uses PyTorch `_SymmetricMemory` with CUDA IPC for peer pushes; not currently supported across nodes without MNNVL). Currently wired for WAN, LTX-2 and MiniMax-H3 self-attention. MiniMax-H3 async is validated in BF16 only; FP8/NVFP4 combinations remain unvalidated.
+    - **MiniMax-H3 peer-write exchange** (sync Ulysses with `ulysses_head_plan: null`, selected by rule; `pipeline_config: {ulysses_peer_write: false}` keeps the all-to-all for every layer): an `FA4` layer whose Ulysses group is the whole world of 2, 4 or 8 ranks, all on GPUs of one architecture (SM100, SM103 or SM107), placed either on one node or on several nodes of one multi-node NVLink domain in which every rank can export and import fabric memory, writes Q/K/V and the attention output straight into its peers' receive buffers instead of running the all-to-all. Every other layer, group or call keeps the all-to-all. Across nodes, the receive buffers are reserved once at load for a fixed packed-row budget, set by the maximum output canvas and duration with room for keyframes and context, and do not grow; a longer sequence keeps the all-to-all. A rank that cannot export or import fabric memory is found before the memory is shared, and every rank then keeps the all-to-all. A driver error on one rank inside the sharing itself, while exporting or mapping memory, cannot be agreed: the other ranks wait until the process group's timeout (`init_process_group`; 10 minutes by default for NCCL) and the worker processes have to be restarted. A rank that fails alone during an exchange also requires a restart. A deployment that cannot accept these failure modes sets `pipeline_config: {ulysses_peer_write: false}`. The key belongs to the MiniMax-H3 pipelines, defaults to `true` and takes `true` or `false` only; other models reject it at load as an unknown `pipeline_config` key.
+
+      With the MiniMax-H3 BF16 configuration, the cross-host receive buffers reserve about 3.12 GiB per rank at Ulysses size 2, 1.56 GiB at size 4, and 0.78 GiB at size 8.
+
 - **Parallel VAE** (`parallel_vae_size: N`): Parallelizes the final VAE decode (constraint: `parallel_vae_size ≤ world_size`). WAN/Cosmos3 shard along a spatial axis; LTX-2, LTX-2.3, and MiniMax-H3 distribute independent tiles.
 - **Context Parallel (CP)** — Partitions the sequence into shards so that each rank computes partial attention. Requires an LSE-capable attention backend (`FA4`, `CUTEDSL` without DeCo-Attention, `CUDNN` or `FLASHINFER`); with the `TRTLLM` per-tensor FP8 recipe on SM107, CP layers run on `CUDNN` FP8. CP can be composed with Ulysses, giving a total sequence-parallel (SP) degree = `cp_size · ulysses_size`. The CP degree depends on the implementation below:
     - **Attention2D** (`attn2d_size: [N, M]`): Shards the sequence axis across an `N × M` device mesh (CP degree = `N · M`; total SP degree = `N · M · ulysses_size`).
@@ -589,18 +615,17 @@ request queues and must not access model tensors directly during transitions.
 Warmup and inference allocations are outside the captured pool; live outputs and
 the CUDA context remain on the GPU, so sleep does not reduce GPU usage to zero.
 
-Sleep/wake requires `world_size=1`. H3 already rejects CUDA graphs, CPU stage
-offload, and cache acceleration; sleep additionally rejects runtime LoRA because
-that combination has not been validated. Other pipelines retain their ordinary
-loading behavior and reject explicit sleep requests unless they implement the
-internal loading hook and generation coordination.
+Sleep/wake requires `world_size=1`. H3 sleep cannot be combined with CUDA graphs,
+CPU stage offloading, cache acceleration, or runtime LoRA. Other pipelines retain
+their ordinary loading behavior and reject explicit sleep requests unless they
+implement the internal loading hook and generation coordination.
 
 Validation covers lifecycle and allocator regressions, unchanged default loading
 for tiny Wan/FLUX checkpoints, and checkpoint-backed H3 restoration of video,
 audio, and parameter addresses. Full-model sleep coverage is FP8 text-to-video/audio
 with pinned backing; keyframe-conditioned, Ref2VA, and non-FP8 sleep configurations remain
 unvalidated. The checkpoint-backed regression is
-`tests/integration/defs/visual_gen/test_minimax_h3_sleep.py`.
+`tests/integration/defs/visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_minimax_h3_sleep.py`.
 
 ## Developer Guide
 
@@ -621,7 +646,7 @@ Key components:
 | `BasePipeline` | `visual_gen/pipeline.py` | Base class: denoising loop, CFG handling, step caching (TeaCache / Cache-DiT / SeaCache), CUDA graph |
 | `AutoPipeline` | `visual_gen/pipeline_registry.py` | Factory: auto-detects model type, selects pipeline class |
 | `PipelineLoader` | `visual_gen/pipeline_loader.py` | Resolves checkpoint, loads config/weights, creates pipeline |
-| `TeaCacheAccelerator` / `CacheDiTAccelerator` / `SeaCacheAccelerator` | `visual_gen/cache/` | Runtime caching backends (TeaCache, Cache-DiT, SeaCache) wrapping the transformer forward or its block stack |
+| Step cache controllers and accelerators | `visual_gen/cache/` | Runtime caching for TeaCache, Cache-DiT, and SeaCache |
 | `WeightLoader` | `visual_gen/checkpoints/` | Loads transformer weights from safetensors/bin |
 
 VisualGen is a parallel inference subsystem within TensorRT-LLM. It shares low-level primitives (`Mapping`, `QuantConfig`, `Linear`, `RMSNorm`, `ZeroMqQueue`, `TrtllmAttention`) but has its own executor, scheduler (diffusers-based), request types, and pipeline architecture separate from the LLM autoregressive decode path.

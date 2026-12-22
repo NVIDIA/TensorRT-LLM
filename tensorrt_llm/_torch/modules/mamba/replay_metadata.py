@@ -12,15 +12,26 @@ GDN layers' metadata (``modules/fla/gdn_metadata.py``) holds a replay state of
 its own built from the same primitives.
 """
 
+from enum import Enum
+
 import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer, expect_landed
 from tensorrt_llm._utils import prefer_pinned
 
 from .mamba2_metadata import Mamba2Metadata
+
+
+class Mamba2VerifyMode(str, Enum):
+    """Speculative verification variant selected for a Mamba2 cache manager."""
+
+    INTERMEDIATE = "intermediate"
+    REPLAY = "replay"
+
 
 REPLAY_WORK_POSITION_IN_DECODE_BATCH = 0
 REPLAY_WORK_CACHE_SLOT = 1
@@ -284,8 +295,7 @@ def snapshot_gdn_mtp_replay_work_items(
 class ReplaySlotIndices:
     """A static device buffer of the batch's replay slots.
 
-    A cache manager whose replay buffers have slots of their own
-    (``replay_layer_group_id``) hands them out through
+    A cache manager with separate replay slots hands them out through
     ``get_replay_state_indices``; they are copied into one buffer, so CUDA
     graphs keep reading the same address. Otherwise the replay buffers share
     the recurrent-state slots.
@@ -294,13 +304,19 @@ class ReplaySlotIndices:
     def __init__(self, max_batch_size: int) -> None:
         self.indices = torch.zeros(max_batch_size, dtype=torch.int32, device="cuda")
         self._host = torch.zeros(max_batch_size, dtype=torch.int32, pin_memory=prefer_pinned())
-        self._upload = DeviceCopyBuffer(self.indices, pin_memory=prefer_pinned())
+        self._upload = DeviceCopyBuffer(
+            self.indices, site=CopySite.RECURRENT_REPLAY_INDICES, pin_memory=prefer_pinned()
+        )
 
     def resolve(
         self, kv_cache_manager, batch_request_ids, state_indices: torch.Tensor
     ) -> torch.Tensor:
         """The batch's replay slots: the static buffer, filled, or ``state_indices``."""
-        if getattr(kv_cache_manager, "replay_layer_group_id", None) is None:
+        # Live 2FP4 histories have independent rows without a V2 layer group.
+        uses_replay_slots = getattr(kv_cache_manager, "uses_replay_slots", None)
+        if uses_replay_slots is None:
+            uses_replay_slots = getattr(kv_cache_manager, "replay_layer_group_id", None) is not None
+        if not uses_replay_slots:
             return state_indices
         batch_size = len(batch_request_ids)
         indices = kv_cache_manager.get_replay_state_indices(batch_request_ids)
@@ -308,7 +324,7 @@ class ReplaySlotIndices:
             f"get_replay_state_indices() returned {len(indices)} entries for "
             f"a batch of {batch_size} requests."
         )
-        self._host[:batch_size].copy_(torch.as_tensor(indices, dtype=self._host.dtype))
+        self._host.numpy()[:batch_size] = indices
         self._upload.update(self._host[:batch_size])
         return self.indices
 
@@ -363,11 +379,18 @@ class ReplayMamba2Metadata(Mamba2Metadata):
     def _prepare_replay_work_items(
         self, kv_cache_manager, batch_size: int, num_contexts: int
     ) -> None:
-        get_replay_metadata = getattr(kv_cache_manager, "get_replay_state_update_metadata", None)
-        replay_metadata = get_replay_metadata() if get_replay_metadata is not None else None
+        if (
+            getattr(kv_cache_manager, "mamba2_verify_mode", Mamba2VerifyMode.INTERMEDIATE)
+            is not Mamba2VerifyMode.REPLAY
+        ):
+            return
+        replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
         num_decodes = batch_size - num_contexts
         if replay_metadata is None or num_decodes == 0:
             return
+        if device_copy.CHECK_MODE:
+            expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+            expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
         build_replay_work_items(
             replay_metadata,
             self.state_indices[num_contexts:batch_size],
@@ -378,6 +401,7 @@ class ReplayMamba2Metadata(Mamba2Metadata):
 
 
 __all__ = [
+    "Mamba2VerifyMode",
     "REPLAY_WORK_CACHE_BUF_IDX",
     "REPLAY_WORK_CACHE_SLOT",
     "REPLAY_WORK_ITEM_WIDTH",

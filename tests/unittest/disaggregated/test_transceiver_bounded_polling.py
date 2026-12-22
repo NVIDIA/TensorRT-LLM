@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Optional
 from unittest.mock import Mock
 
@@ -71,6 +71,9 @@ class _FakeTransferWorker:
 
     def sweep_stale_req_infos(self) -> None:
         self.sweep_count += 1
+
+    def drain_rank_info_replies(self) -> None:
+        pass
 
 
 class _FakeSession:
@@ -258,6 +261,7 @@ def test_context_transfer_status_bounded_poll_keeps_not_ready_session_queued(
     assert not session.closed
     assert 11 in transceiver._send_sessions
     assert 11 in transceiver._send_reqs
+    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
     assert transceiver._transfer_worker.sweep_count == 1
 
 
@@ -349,6 +353,7 @@ def test_timeout_description_selects_local_session_without_polling(context: bool
                 setup_session=Mock(),
                 clear_session=Mock(),
             ),
+            prompt_embeds_digest=None,
         )
     )
     progress = f"progress_at_observation={'tx' if context else 'rx'}"
@@ -486,6 +491,7 @@ def test_context_transfer_status_skips_consensus_when_never_sent() -> None:
     assert completed == []
     assert failed == []
     transceiver._ctx_consensus.assert_not_called()
+    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
     assert transceiver._transfer_worker.sweep_count == 1
 
 
@@ -503,6 +509,7 @@ def test_context_transfer_status_never_sent_no_sync_is_a_noop() -> None:
 
     assert transceiver.check_context_transfer_status(at_least_request_num=0) == ([], [])
     transceiver._ctx_consensus.assert_not_called()
+    assert isinstance(transceiver._transfer_worker, _FakeTransferWorker)
     assert transceiver._transfer_worker.sweep_count == 0  # matches the original early-out exactly
 
 
@@ -926,6 +933,7 @@ def test_tx_session_first_send_anchors_deadline_once(monkeypatch) -> None:
         prompt_len=8,
         timeout_s=0.25,
         overall_timeout_s=2.0,
+        prompt_embeds_digest=None,
     )
 
     assert session._deadline_monotonic_s is None
@@ -951,6 +959,9 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         kv_transfer_sender_future_timeout_ms=1_000,
         kv_cache_bounce_size_mb=0,
         agent_bounce_params=None,
+        nixl_progress_thread_delay_us=2000,
+        nixl_num_workers=None,
+        enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
     )
     fields.update(overrides)
@@ -1063,6 +1074,7 @@ def test_recovery_falls_back_when_rank_lacks_executor_mpi(monkeypatch, unqualifi
         monkeypatch, _make_cache_config(), world_size=2, allgather=allgather
     )
     if unqualified_rank is None:
+        assert isinstance(config.recovery_fatal_callback, MethodType)
         assert config.recovery_fatal_callback.__self__._retirement_mpi_comm is communicator
     else:
         assert config.recovery_fatal_callback is None
@@ -1100,6 +1112,7 @@ def test_transceiver_activates_fail_stop_only_for_ownership_bridge(
     assert config.enforce_physical_ownership is ownership_enabled
     callback = config.quiescence_fatal_callback
     if ownership_enabled:
+        assert isinstance(callback, MethodType)
         assert callback.__func__ is KvCacheTransceiverV2._fail_unproven_transfer
         assert isinstance(callback.__self__, KvCacheTransceiverV2)
         assert callback.__self__._kv_cache_manager is config.kv_cache_manager
@@ -1147,6 +1160,62 @@ def test_transceiver_routes_bounce_capacity_to_agent_buffer(
     )
     assert worker_config.agent_buffer_size_mb == bounce_size_mb
     assert worker_config.agent_bounce_params == params
+
+
+@pytest.mark.parametrize(
+    ("delay_us", "num_workers", "enable_numa"),
+    [
+        (None, None, False),
+        (1500, 4, True),
+    ],
+)
+def test_transceiver_routes_nixl_tuning_to_worker_config(
+    monkeypatch, delay_us: Optional[int], num_workers: Optional[int], enable_numa: bool
+) -> None:
+    default_worker_cfg = TransferWorkerConfig(
+        kv_cache_manager=make_host_cache_manager(),
+        device_id=0,
+        instance_name="ctx",
+    )
+    assert default_worker_cfg.agent_progress_thread_delay_us is None
+    assert default_worker_cfg.agent_num_workers is None
+    assert default_worker_cfg.agent_enable_numa_affinity is False
+
+    worker_config = _construct_worker_config(
+        monkeypatch,
+        _make_cache_config(
+            nixl_progress_thread_delay_us=delay_us,
+            nixl_num_workers=num_workers,
+            enable_nixl_numa_affinity=enable_numa,
+        ),
+    )
+    assert worker_config.agent_progress_thread_delay_us == delay_us
+    assert worker_config.agent_num_workers == num_workers
+    assert worker_config.agent_enable_numa_affinity is enable_numa
+
+
+def test_transceiver_warns_when_pure_python_agent_ignores_explicit_nixl_tuning(
+    monkeypatch,
+) -> None:
+    import tensorrt_llm._torch.disaggregation.nixl.agent as nixl_agent_mod
+
+    class _FakePurePyAgent:
+        pass
+
+    warnings: list[str] = []
+    monkeypatch.setattr(nixl_agent_mod, "NixlTransferAgent", _FakePurePyAgent)
+    monkeypatch.setattr(
+        transceiver_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(msg)
+    )
+
+    cfg = _make_cache_config(nixl_progress_thread_delay_us=0, enable_nixl_numa_affinity=False)
+    cfg.model_fields_set = {"nixl_progress_thread_delay_us", "enable_nixl_numa_affinity"}
+    _construct_worker_config(monkeypatch, cfg)
+
+    assert any(
+        "enable_nixl_numa_affinity" in msg and "nixl_progress_thread_delay_us" in msg
+        for msg in warnings
+    ), warnings
 
 
 def test_transceiver_rejects_unset_transfer_timeout() -> None:
@@ -1204,6 +1273,7 @@ def test_transfer_worker_passes_overall_timeout_to_tx_session(monkeypatch) -> No
         prompt_len=128,
         overall_timeout_s=60.0,
         retirement_watchdog=None,
+        prompt_embeds_digest=None,
     )
 
 
@@ -1777,6 +1847,7 @@ def test_sync_receive_timeout_keeps_destination_until_silent_writer_reports(
         params=DisaggregatedParams(disagg_request_id=rid),
         receiver=receiver,
         timeout_s=0.01,
+        prompt_embeds_digest=None,
     )
 
     def publish(task: KVRecvTask) -> None:

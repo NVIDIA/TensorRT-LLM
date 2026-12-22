@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Attention Developer Guide
 
 ## Scope
@@ -217,13 +220,18 @@ registration alone.
 
 | Algorithm | Sparse backend | Metadata | Cache manager |
 |---|---|---|---|
-| `csa2` | `CSA2TrtllmAttention`, with hardware-selected Flash helpers | `CSA2TrtllmMetadata` | `CSA2CacheManager` (V2) |
+| `csa2` | `CSA2TrtllmAttention`, with hardware-selected PrimTS/Flash helpers | `CSA2TrtllmMetadata` | `CSA2CacheManager` (V2) |
 
 CSA2 implements DeepSeek-V4.1 compressed sparse MLA. Its module adapter owns
 compression and shared KV/index sources; per-phase query tiles feed selected
-rows to attention. See the [CSA2 implementation guide](backends/sparse/csa2/README.md)
+rows to attention. SM100, SM103 and SM107 default to PrimTS sparse MLA reading
+the persistent FP8 SWA / NVFP4 MAIN records directly;
+`TRTLLM_CSA2_COMPUTE_BACKEND=trtllm` selects native compute for A/B testing or
+rollback without changing the public backend configuration. PrimTS plans and
+their serialized scratch arenas belong to CSA2 metadata and must be warmed before
+CUDA Graph capture. See the [CSA2 implementation guide](backends/sparse/csa2/README.md)
 for SM90, SM100-family and SM120/121 routing (candidate-consumer layers need
-SM100-family GPUs), persistent cache formats, and replay.
+SM100-family GPUs), provider overrides, persistent cache formats, and replay.
 
 Block-sparse FMHA is a kernel-library contract rather than a sparse algorithm.
 Algorithms lower their live routing state to an algorithm-neutral
@@ -345,7 +353,13 @@ required operator or sparse path already exists.
 **Workspace memory-accounting contract.** The KV-cache estimator profiles peak
 memory against an empty cache and hands the rest to the KV pool, so a workspace
 sized by a runtime quantity the profiling forward never drives to its serving
-maximum is under-reserved and can OOM mid-forward. If a backend stages such a
+maximum is under-reserved and can OOM mid-forward. The estimator resolves the
+backend class through `resolve_attention_backend_cls(model_config)` before it
+falls back to `get_attention_backend(model_config.attn_backend)`. It checks
+`modeling_v2_target.get_attention_backend_cls` first, then the registered model
+class. Models whose layers instantiate a specialized backend without
+`model_config.sparse_attention_config` override `get_attention_backend_cls`, and
+VLM wrappers forward it to their text decoder. If a backend stages such a
 buffer, declare its per-token cost via
 `runtime_workspace_bytes_per_token(model_config, mapping)` (default `0`): the
 estimator reserves it from the KV budget and the scheduler caps the driving sum.
@@ -418,7 +432,13 @@ persistent decode plans remain metadata-local.
 block information, TRTLLM runtime state, chunked-prefill/speculative-decode/Helix
 state, and MLA-specific state. If a source attention needs paged KV, chunked
 prefill, FlashMLA, speculative decoding, or Helix-aware execution, the fit
-question is mostly a `TrtllmAttentionMetadata` fit question.
+question is mostly a `TrtllmAttentionMetadata` fit question. Note that on
+metadata initialized as CUDA-graph metadata, `workspace` and
+`locality_domain_workspaces` are eager-only and set to `None` (CSA2 query tiles
+are an exception: they alias `workspace` to `cuda_graph_workspace` before
+capture and retain both while `is_cuda_graph` is true); kernels and diagnostics
+should read `effective_workspace` (and `locality_domain_cuda_graph_workspaces`
+when `is_cuda_graph` is true).
 
 **`VanillaAttentionMetadata`** is lighter — base metadata plus simple
 cache-index information. Use it when the `Attention` module boundary fits but
@@ -493,7 +513,7 @@ reuse is enabled (Encoder SWA is `PRIVATE` when reuse is disabled):
 | Storage | Ownership and format | Reuse policy |
 |---|---|---|
 | GLOBAL main/index | KV-source layers; 288-byte main and 68-byte index records sharing physical pages | `REQUIRED` |
-| Encoder SWA | Per layer; 528-byte E4M3 rows | `REQUIRED`, or `OPTIONAL` with Encoder replay |
+| Encoder SWA | Per layer; 512-byte unit-scale E4M3 for explicit `fp8`, otherwise legacy 528-byte MXFP8 (`fp8_ds_mla`, `auto`, `bfloat16`) | `REQUIRED`, or `OPTIONAL` with Encoder replay |
 | Decoder SWA | Per layer; same row format | `PRIVATE` for eligible bounded replay; ordinary lifecycle for full prefill |
 | Embedded DSpark draft KV | One BF16 key buffer per draft stage in the target manager | `PRIVATE` with decoder bounded replay, `REQUIRED` otherwise |
 | Ratio-two compressor state | Source owners; FP32 partial-group values/scores | Managed with the owner's page lifecycle |
@@ -502,6 +522,15 @@ reuse is enabled (Encoder SWA is `PRIVATE` when reuse is disabled):
 visibility and SWA read/write slots. Live accepted-length updates refresh
 captured buffers in place. Graph clones share reserved index arenas and query
 tiles; eager shape eviction must preserve every graph-owned allocation.
+
+With block reuse off and `max_num_tokens <= 4096`, CSA2 eager and graph
+metadata can use the manager's SWA tables as `kv_cache_block_offsets` of
+shape `[local_layers, sequences, 1, blocks]` if all layers and rows fit.
+The largest configured decode graph bounds shared page tables, up to the
+request limit. Without a graph limit, the request limit applies.
+Shared token buffers, staging pools and scratch use this bound times the
+verification width, capped by the token budget. Larger shapes use separate storage.
+Serialize access to the manager and prepare each bucket immediately before its own replay.
 
 Context workers seed the draft pages from captured target hidden states, and
 generation uses the draft page table. Native transfer carries these pages
@@ -528,16 +557,51 @@ The main differences across backends:
 
 #### 3.2.2 `TRTLLM` internal FMHA libraries
 
-Each `TrtllmAttention` owns a per-instance `FmhaManager`. The manager builds
-the ordered list of internal FMHA libraries from the registry, performs
-phase-aware selection, and caches request-dependent selections. These are not
-separate attention backends. Check `fmha/registry.py` for the current libraries,
-defaults, and canonical order.
+Each `TrtllmAttention` owns a `FmhaManager` that constructs the layer's FMHA
+libraries, performs phase-aware selection, and caches request-dependent
+selections. Existing callers can omit `fmha_libs` to keep using the ordered
+`DEFAULT_FMHA_LIBS` in `fmha/registry.py`.
 
-`update_quant_config()` replaces the manager, rebuilding the library list and
-starting with an empty selection cache. `TrtllmAttention` prepares the complete
-per-forward state, passes itself to the manager for selection, and then executes
-the selected library.
+For a shared library that callers can opt into, decorate the class with
+`@fmha_lib("name")` and import its module in `fmha/__init__.py`. This makes the
+name available to `fmha_libs` and `TLLM_FMHA_LIBS`. Choose a unique name
+in the process-wide registry. Registration alone leaves the default
+candidates unchanged. Add the name to `DEFAULT_FMHA_LIBS` only
+when layers using the defaults should consider the library automatically.
+Validate its availability, request support, and position in the default
+order as part of that change.
+
+For a Modeling V2 target that customizes TRTLLM attention, keep a model-only
+implementation in its family or target and pass the unregistered `Fmha`
+subclass directly in `fmha_libs`. List every candidate the model intends to
+use in order, including any shared libraries needed as fallbacks after
+preferred libraries. Maintain that list in the model so that changes to
+`DEFAULT_FMHA_LIBS` do not carry over to explicit lists. If a model-owned
+library needs selection by name through `TLLM_FMHA_LIBS`, register it
+without adding it to the defaults and import its module before the
+environment variable is parsed. The name is visible process-wide after
+import. Keep its availability and support checks aligned with the model's
+requirements.
+
+Use `fmha_libs` for new Modeling V2 targets that customize FMHA selection.
+`prepended_fmha_lib_classes` remains available to existing targets during
+migration. The legacy hook will be removed after those targets move to
+`fmha_libs`.
+
+Pass `fmha_libs` to `create_attention()` or `TrtllmAttention` to supply the
+layer's complete ordered base list. Its entries are names registered with
+`@fmha_lib("name")` or FMHA classes that accept the owning attention in their
+constructor. `None` selects the defaults, while `[]` selects an empty base
+list. The resolver places legacy `prepended_fmha_lib_classes` before the
+resolved base candidates and keeps the first occurrence of each class.
+For dense FP4 MLA, an explicit list must include a library that can serve the
+FP8 context path. The temporary FP8 attention view uses the same list and
+checks availability for its own KV cache type.
+
+`update_quant_config()` replaces the manager with the same layer configuration,
+constructing fresh library instances and starting with an empty selection cache.
+`TrtllmAttention` prepares the per-forward state and executes the library that
+the manager selects.
 
 Libraries with a shared JIT module can implement `Fmha.can_prewarm()` and
 `Fmha.prewarm()`. The first checks static layer, dtype and page-size eligibility
@@ -594,36 +658,56 @@ accepts separate Q/K/V only for cross attention or SageAttention, and `MLA`
 declines custom masks. Both then call `TrtllmAttention::checkFeatureParams()`,
 which declines raw FP8 E4M3 query input and runs the static `checkParams()`
 every `AttentionFeature` declares: `CustomMaskFeature` declines custom masks,
-`PagedKVCacheFeature` requires self-attention to update the KV cache and declines
-a paged prefill on a page size the KV manager lists in
-`trtllm_gen_extra_tokens_per_block`, `SpecDecodingFeature` declines a helix
-verify group whose KV straddles CP ranks, and `SparseMlaFeature` declines DSA
+`PagedKVCacheFeature` requires self-attention to update the KV cache unless
+a Q-only call reads existing K/V. `SpecDecodingFeature` declines a helix
+verify group whose KV straddles CP ranks. `SparseMlaFeature` declines DSA
 and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
+
+A Q-only MHA call supplies a two-dimensional Q tensor of width
+`num_heads * head_dim` and a complete paged cache. It supplies no K/V
+inputs and disables fused QKV and cache updates.
+`FallbackFmha` requires a context-only batch with paged-context FMHA.
+The `trtllm_gen` library also supports Q-only generation and mixed batches
+for layers that share cached K/V. The remaining feature and kernel checks still apply.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
-`TLLM_FMHA_LIBS` controls the ordered selection. Dense PrimTS is opt-in because
-it may add host overhead, except for MLA generation on SM107. On SM100 and
-SM103, MLA generation is opt-in too: its decode kernels compile at startup for
-each new configuration, which takes minutes on a cold cache. Use
-`TLLM_FMHA_LIBS=+prims_ts` to add it to the defaults or
-`TLLM_FMHA_LIBS=fallback` (the group of the native
-libraries) to force the native path. Generic
-block-sparse PrimTS remains enabled by default because a dense fallback cannot
-preserve its routing semantics. The PrimTS sparse MLA library
-(`prims_ts_sparse_mla`) is also enabled by default: it serves only DeepSeek-V4
-generation on SM100 and sits ahead of the TRTLLM-Gen libraries, so DeepSeek-V4
-decode on B200/GB200 runs on it unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`
-removes it. With sparse KV cache offload, it reads the compress-ratio-4
-layers' compressed rows from the sparse cache arena (§3.2.5). Delta entries update the
-default membership and follow canonical registry order, while an exact list
-preserves the user-specified order.
+`TLLM_FMHA_LIBS` accepts an exact list of registered names in selection order
+or a list of `+name` and `-name` entries. An exact list replaces the base
+candidates, including any anonymous classes supplied through `fmha_libs`.
+In a signed list, `+name` moves or adds the class to the front of the base
+candidates in the order written, and `-name` removes it from those candidates.
+The last operation for a name determines whether it is included.
+These overrides apply only to the base candidates. Legacy
+`prepended_fmha_lib_classes` remain first in either mode.
+Set `use_fmha_libs_env=False` to skip the candidate-list overrides for a layer.
+Managers register the classes they instantiate in a process-wide set that
+retains entries across manager rebuilds. Shared planning and statistics use
+this set, including classes
+selected through an explicit layer list. The `fallback` alias expands to
+the six native libraries in their default relative order in both
+`fmha_libs` and `TLLM_FMHA_LIBS`. Each operation on the alias applies to all
+six members.
+
+The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
+default performance policy considers only supported MLA generation on SM107.
+On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
+because compiling decode kernels for a new configuration can take minutes on a
+cold cache. Use `TLLM_FMHA_LIBS=+prims_ts` to prioritize it and consider other
+supported requests, or `TLLM_FMHA_LIBS=-prims_ts` to remove it.
+Generic block-sparse PrimTS remains enabled
+by default because a dense fallback cannot preserve its routing semantics.
+The PrimTS sparse MLA library (`prims_ts_sparse_mla`) is also enabled by default.
+It serves DeepSeek-V4 generation on SM100, ahead of the TRTLLM-Gen libraries,
+unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla` removes it. With sparse KV cache
+offload, it reads the compress-ratio-4 layers' compressed rows from the sparse
+cache arena (§3.2.5).
 
 ##### 3.2.2.2 Library contract
 
-Each FMHA library exposes `is_available()` for module/static environment checks
-and `is_supported()` for per-forward request checks.
-`AttentionForwardArgs.sparse_runtime_params` is the sole
+Each FMHA library exposes `is_available()`
+for module/static environment checks and `is_supported()` for per-forward
+request checks. `AttentionForwardArgs.sparse_runtime_params` is the sole
 per-call lowered sparse runtime carrier and defaults to an empty
 `SparseRuntimeParams()`. The core forward installs the predicted carrier in a new arguments object,
 leaving the caller's `sparse_runtime_params` unchanged. The carrier holds both flat `AttentionOp` parameters and optional
@@ -645,16 +729,17 @@ a full BF16 `output`; callers that set them must read the result accordingly:
   input scale into `output_fp8` and leave `output` unwritten. The caller then
   feeds `output_fp8` to o_proj; `output` holds stale data.
 - `context_last_rows_only` (a `TrtllmAttention` field the model sets, e.g. the
-  Qwen3.5 MTP layer): in a context-only step `FlashInferTrtllmGenFmha` computes
-  only each request's last output row, against the full KV, and writes zeros to
-  the other rows; every row's K / V is still appended. Mixed steps run the full
-  call.
+  Qwen3.5 MTP layer): in a context-only step with paged context FMHA, the native
+  context attention computes only each request's last output row, against the
+  full KV, and writes zeros to the other rows; every row's K / V is still
+  appended. Mixed steps run the full call.
 
-`trtllm::fmha_paged_context_fp8` (the stage-KV context path of
-`FlashInferTrtllmGenFmha`, `context_fmha_head_dim_per_stage_kv > 0`) runs only
-a precompiled kernel: when the config the runner selects for the call has no
-cubin, the op returns `False` without launching and the library runs
-FlashInfer's kernel, so no step compiles with NVRTC.
+`context_fmha_head_dim_per_stage_kv > 0` selects the staged trtllm-gen kernel
+for the layer's FP8 paged causal context attention with a BF16 output, and only
+when that kernel is precompiled: otherwise the native context runs the kernel it
+selects without the stage, so no step compiles with NVRTC.
+`trtllm::fmha_paged_context_fp8` runs the same staged kernels standalone and
+returns `False` without launching when the selected config has no cubin.
 
 `Fmha` owns both entry points. Libraries declare shared capabilities through
 class attributes, such as `supports_skip_correction`, `supports_block_sparse_inputs`,
@@ -714,13 +799,14 @@ A library whose support depends on host work done once per step overrides the
 class hooks of `Fmha` instead of adding calls to the backend or the executor:
 
 - `plan_step(metadata)` runs from `TrtllmAttentionMetadata.prepare()` for every
-  enabled library that overrides it (`registry.step_planning_fmha_lib_classes`),
+  class initialized by a manager in the process that overrides it, including
+  anonymous classes supplied through `fmha_libs`. Planning runs
   ahead of every forward of the step, so under CUDA graphs it precedes both
   capture and replay. Device tables it refreshes keep fixed addresses. Plan state
   that lives across steps belongs in `metadata.fmha_plan_caches`; per-step device
   tensors that several layers of one forward share (page tables) belong in
   `metadata.fmha_step_caches`, which `prepare()` empties. An enabled planning
-  library disables `prepare_steady_decode_step`.
+  library disables `prepare_steady_decode_step` and `prepare_steady_gen_step`.
 - `selection_cache_key(metadata)` returns the plan state `is_supported` reads;
   the manager adds it to the selection cache key of the layers that have the
   library.
@@ -744,10 +830,10 @@ every tensor reference so cached parameters never pin a layer's activations.
 Streams are not part of the key so CUDA graph capture reuses runners
 initialized during warmup.
 
-`FallbackFmha._is_supported()` accepts separate Q/K/V only for MLA, cross
-attention, or SageAttention; self-attention requires KV-cache updates. It rejects
-raw FP8 E4M3 query input and custom masks. Keep this admission contract aligned
-with the native `AttentionOp` input requirements.
+`FallbackFmha._is_supported()` follows the native input checks described above,
+including read-only Q-only MHA context calls over an existing paged cache.
+Separate Q/K/V remain limited to MLA, cross attention, or SageAttention.
+Raw FP8 E4M3 query input and custom masks are rejected.
 
 ##### 3.2.2.6 Package layout
 
@@ -770,7 +856,7 @@ The FMHA package is split by role:
   `TrtllmAttention` can pair it with a later causal-generation provider through
   `CombinedFmha`.
 - `fmha/cute_dsl_mla.py` implements the CuTe DSL MLA decode FMHA library.
-  With an FP8 KV cache it passes `mla_bmm1_scale` / `mla_bmm2_scale` to the
+  With an FP8 KV cache it passes `bmm1_scale` / `bmm2_scale` to the
   kernel as device tensors (element 0 of each), so the scales need no host
   read and stay valid under CUDA graph replay. The kernel is compiled with a
   16-byte `assumed_align` for the page table and the KV lengths; slices of
@@ -780,11 +866,11 @@ The FMHA package is split by role:
   mixed context/generation batches, and skips its batch-size performance
   gate, only on the FP4 MLA 128-token KV pages when no other MLA
   generation library reads them (`_page_size_exclusive_to_cute_dsl`): the
-  fallback thop op has TRTLLM-Gen MLA generation kernels for 32-token pages
-  only, FlashInfer TRTLLM-Gen reads 128-token pages only when the KV cache
-  manager lists them in `trtllm_gen_extra_tokens_per_block`, and the opt-in
-  PrimTS library reads them on SM100/SM103 from an FP8 or BF16 KV cache
-  manager. Every other page size keeps the default routing.
+  `trtllm_gen` ships TRTLLM-Gen MLA generation cubins for 32-token pages only
+  and serves 128-token pages only when the KV cache manager lists them in
+  `trtllm_gen_extra_tokens_per_block`. Earlier candidates, including PrimTS,
+  have already declined the request when default selection reaches CuTe DSL
+  MLA. Every other page size keeps the default routing.
 - `fmha/prims_ts_sparse_mla.py` runs DeepSeek-V4 generation on the vendored
   PrimTS two-source sparse MLA kernel (SM100 only; SM103 stays on TRTLLM-Gen);
   it is in the default library set and `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`
@@ -803,7 +889,9 @@ The FMHA package is split by role:
   The cache manager settles the layout of an NVFP4 DSA cache and publishes it
   as `mla_kv_cache_layout`. `TRTLLM_NVFP4_MLA_KV_CACHE_LAYOUT` defaults to
   `auto`: `DSACacheManagerV2` stores `fp8rope` records where generation reads
-  them in place. It keeps the `residual` layout, as `DSACacheManager` always
+  them in place. For aggregated serving, `auto` selects `residual` for the
+  target model's cache if the target declares `prefers_nvfp4_mla_residual_layout = True`.
+  It keeps the `residual` layout, as `DSACacheManager` always
   does, when the cache cannot hold records (a latent other than 512 + 64, a
   mixed-precision KV cache, or KV-cache offload, whose arena reads NVFP4
   latents with a block-scale pool) and when
@@ -831,22 +919,33 @@ The FMHA package is split by role:
 - `fmha/flashinfer_sparse_mla.py` implements the FlashInfer SM120/SM121 sparse
   MLA FMHA library.
 - `fmha/gqa_decode.py` serves the layers built with a `GqaDecodeSetup`:
-  `gqa_decode` is trtllm-gen that also consumes the module's FP8 KV append and
-  deferred prologue, and `gqa_kv_replica_fused`, `gqa_kv_replica`,
+  `gqa_decode` is native trtllm-gen that also consumes the module's FP8 KV
+  append and deferred prologue, and `gqa_kv_replica_fused`, `gqa_kv_replica`,
   `gqa_split_kv` and `gqa_segmented` take the generation calls their
   `_is_supported` declares with dedicated kernels (`fmha/gqa_*.py`). Their
   size conditions are evaluated at the upper bound of the selection-cache
-  cell (`generation_selection_cell`). The segment attention of
-  `gqa_kv_replica` and `gqa_segmented` requests the LSE, for which FlashInfer
-  takes softmax stats off the front of the FMHA workspace: these calls run on
-  the trtllm-gen slice extended in place, and `GqaDecodeFmha.prepare_workspace`
-  sizes the attention workspace for the layer's largest such call.
-- `fmha/flashinfer_trtllm_gen.py` implements the FlashInfer trtllm-gen FMHA
-  library.
+  cell (`generation_selection_cell`).
+- `fmha/trtllm_gen_prepared_decode.py` exposes GQA and MLA generation for
+  queries with RoPE applied and K/V already cached. Set `is_prepared_query`
+  and pass `query_input` as `[tokens, heads, head_dim]`. Native trtllm-gen
+  skips preprocessing and reads the head count, including folded draft tokens,
+  from the query. For FP8 queries, pass the activation dtype separately when
+  the output is quantized. The page table in `meta.kv_cache_block_offsets`
+  can be a phase-local 3D table or the usual 4D table indexed by pool.
+  For compact base-2 LSE, set `fwd.softmax_stats_is_lse` and supply a contiguous
+  CUDA float32 `fwd.softmax_stats_tensor` of shape `[tokens, heads]`.
+  Segmented and KV-replica decodes reserve native workspace and counters
+  for up to `max_num_segment_rows` rows before preprocessing.
 - The native op's libraries live one per module (`fmha/trtllm_gen.py`,
   `flash_mla.py`, `xqa.py`, `fmha_v2.py`, `mmha.py`, `unfused.py`);
   `NativeFmha` in `fmha/native.py` holds the checks they share, and
   `fmha/fallback.py` holds the wrapper over them.
+  The main trtllm-gen cubin table carries dense paged-KV kernels for 32-token
+  pages (and the stage-KV cubin table carries 64-token staged context kernels).
+  For any other page size or missing dense variant, the trtllm-gen runner
+  generates the context and generation kernels with NVRTC
+  (`TllmGenFmhaKernel::shouldUseNvrtc()`), including over an NVFP4 KV cache
+  (which keeps its precompiled 32-token-page cubins where present).
 - `fmha/registry.py` owns `TLLM_FMHA_LIBS` parsing and library ordering.
 
 ##### 3.2.2.7 FP4 MLA
@@ -952,6 +1051,22 @@ MLA fit cannot be judged from attention math alone. The module and backend must
 agree on the shared-KV representation, paged-KV read/write paths, auxiliary
 pools, and cached/chunked-context behavior. Read `mla.py` and the relevant
 backend code for the current implementation details.
+
+`TRTLLM_MLA_ROPE_HADAMARD=1` stores the rotated RoPE part of the MLA keys and
+queries in a mixed basis (`mla_rope_hadamard.py`). The MLA RoPE kernels in
+`cpp/tensorrt_llm/kernels/mlaKernels.cu` that rotate both Q and K of a 512 + 64
+latent apply the mixing, and the other MLA RoPE kernels there reject the switch.
+`MLA` rejects it when a backend of the layer does not answer
+`supports_mla_rope_mixing()` (only `TrtllmAttention` does, for that latent), for
+the `fp8_ds_mla` cache and for dense FP4 MLA. The switch is read once per
+process, in C++; Python asks for that value (`mla_rope_hadamard_enabled()`). A
+new path of the built-in implementations that applies the MLA RoPE with its own
+kernels must apply the same mixing or call `reject_mla_rope_hadamard()`. A
+Modeling V2 ModelCore decides for itself whether it follows the switch, and has
+to keep one basis across the prefill, decode and fallback kernels that share its
+KV cache: the route of a ModelCore whose own RoPE kernels do not mix raises
+`NoTarget` while the switch is on (as in
+`tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/routing.py`).
 
 fp8 context-MLA also stages a K/V dequant workspace sized by summed attended KV
 length; it is declared through the workspace memory-accounting contract (§2.3).
@@ -1200,6 +1315,33 @@ Working rules:
 - Test fresh context, cached context, chunked context, and generation
   separately.
 - Any dispatch change touching `forward_context()` needs chunked-context tests.
+
+JIT kernels (PrimTS and other CuTe DSL kernels, FlashInfer, Triton) compile cold
+in every CI run, so a kernel test's cost is the number of distinct kernels it
+builds, not its problem size. One PrimTS specialization takes from a few seconds
+to over a minute to compile; running it takes milliseconds.
+
+- Count compiles, not cases. A new head count, head dim, page size, dtype, query
+  layout, or a plan that selects a different tile or split policy is a new
+  compile. Changing only tensor values, scales, or lengths under the same plan
+  is nearly free.
+- Parametrize over configurations that dispatch can reach, such as the gate in
+  `supports_dsv4_epilogue_fusion`, and reuse geometries across tests in a file
+  so they share compiled kernels.
+- In a test of one kernel or backend, compare against the Vanilla golden or a
+  PyTorch reference. Adding another JIT backend as a second comparison also
+  builds that backend's kernels; cross-backend consistency is checked in
+  `test_attention_backends.py`.
+- Test planning, caching, and dispatch logic with fakes rather than real
+  compiles.
+- Measure the cold and warm cost before adding a test: starting from an empty
+  `<dir>`, run
+  `TRTLLM_CACHE_DIR=<dir> TRTLLM_CUTE_DSL_CACHE_DIR=<dir>/cute_dsl_kernels pytest --durations=0 <file>`
+  twice. The first run is cold, the second warm. `TRTLLM_CACHE_DIR` does not
+  set `TRTLLM_CUTE_DSL_CACHE_DIR`, and it only fills in cache variables that are
+  unset, so unset `FLASHINFER_WORKSPACE_BASE`, `TRITON_CACHE_DIR` and
+  `CUTE_DSL_CACHE_DIR` first; see
+  [Unified Cache for Compiled Artifacts](../../../docs/source/llm-api/index.md#unified-cache-for-compiled-artifacts).
 
 Keep reusable sparse computation in the root `test_sparse_mla_forward.py`,
 `test_sparse_mqa_gqa.py`, and `test_sparse_mha.py` modules. Shared framework

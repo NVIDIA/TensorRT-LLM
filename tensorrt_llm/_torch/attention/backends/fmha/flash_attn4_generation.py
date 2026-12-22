@@ -74,6 +74,7 @@ from .flash_attn4_kernels import (
 )
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
+from .registry import fmha_lib
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -115,23 +116,100 @@ def _draft_enabled() -> bool:
 
 
 _split_workspaces: "weakref.WeakKeyDictionary[object, dict]" = weakref.WeakKeyDictionary()
-"""Split-KV workspaces of each KV cache manager by call shape: the layers of an executor (and of its
-draft model, which has its own manager) share them, concurrent executors in one process never do."""
+"""Split-KV workspaces of each KV cache manager by ``(device, dtype, num_heads, head_dim)``.
+Eager calls share one high-water backing and slice views for each ``(rows, splits, q_len)``.
+CUDA graph capture allocates dedicated graph-pool tensors and does not cache them."""
+
+
+def _split_workspace_counts(
+    rows: int, splits: int, q_len: int, num_heads: int, head_dim: int
+) -> tuple[int, int, int, int, int]:
+    n = rows * splits
+    return (
+        n,
+        n * q_len * num_heads * head_dim,
+        n * num_heads * q_len,
+        rows * q_len * num_heads * head_dim,
+        rows * num_heads * q_len,
+    )
+
+
+def _slice_split_workspace(
+    backing: tuple, rows: int, splits: int, q_len: int, num_heads: int, head_dim: int
+) -> tuple:
+    q_rep, split_out, split_lse, last_out, last_lse = backing
+    n, n_elems, n_lse, r_elems, r_lse = _split_workspace_counts(
+        rows, splits, q_len, num_heads, head_dim
+    )
+    return (
+        q_rep[:n_elems].view(n, q_len, num_heads, head_dim),
+        split_out[:n_elems].view(n, q_len, num_heads, head_dim),
+        split_lse[:n_lse].view(n, num_heads, q_len),
+        last_out[:r_elems].view(rows, q_len, num_heads, head_dim),
+        last_lse[:r_lse].view(rows, num_heads, q_len),
+    )
 
 
 def _split_workspace(
     kv_cache_manager, rows: int, splits: int, q_len: int, num_heads: int, head_dim: int, q
 ) -> tuple:
-    workspaces = _split_workspaces.setdefault(kv_cache_manager, {})
-    key = (q.device, q.dtype, rows, splits, q_len, num_heads, head_dim)
-    workspace = workspaces.get(key)
-    if workspace is None:
-        workspace = workspaces[key] = allocate_split_workspace(
-            rows, splits, q_len, num_heads, head_dim, q.dtype, q.device
-        )
-    return workspace
+    """Return split-KV partial-state tensors for one forward call.
+
+    NB: During CUDA stream capture, allocates fresh tensors in the capturing
+    graph's memory pool without caching them in ``_split_workspaces``.
+    Outside capture, grows one high-water backing per manager and returns
+    exact-shape views.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return allocate_split_workspace(rows, splits, q_len, num_heads, head_dim, q.dtype, q.device)
+
+    from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+    workspaces = _split_workspaces.get(kv_cache_manager)
+    if workspaces is None:
+        with release_guard():
+            workspaces = _split_workspaces.setdefault(kv_cache_manager, {})
+    backing_key = (q.device, q.dtype, num_heads, head_dim)
+    shape_key = (rows, splits, q_len)
+    entry = workspaces.get(backing_key)
+    if entry is not None and entry[1] == shape_key:
+        return entry[2]
+    _, need_n_elems, need_n_lse, need_r_elems, need_r_lse = _split_workspace_counts(
+        rows, splits, q_len, num_heads, head_dim
+    )
+    if entry is None or (
+        entry[0][0].numel() < need_n_elems
+        or entry[0][2].numel() < need_n_lse
+        or entry[0][3].numel() < need_r_elems
+        or entry[0][4].numel() < need_r_lse
+    ):
+        prev = entry[0] if entry is not None else None
+        alloc_n_elems = max(need_n_elems, prev[0].numel() if prev is not None else 0)
+        alloc_n_lse = max(need_n_lse, prev[2].numel() if prev is not None else 0)
+        alloc_r_elems = max(need_r_elems, prev[3].numel() if prev is not None else 0)
+        alloc_r_lse = max(need_r_lse, prev[4].numel() if prev is not None else 0)
+        with release_guard():
+            workspaces.pop(backing_key, None)
+            del prev, entry
+        with torch.inference_mode(False):
+            backing = (
+                torch.empty(alloc_n_elems, dtype=q.dtype, device=q.device),
+                torch.empty(alloc_n_elems, dtype=q.dtype, device=q.device),
+                torch.empty(alloc_n_lse, dtype=torch.float32, device=q.device),
+                torch.empty(alloc_r_elems, dtype=q.dtype, device=q.device),
+                torch.empty(alloc_r_lse, dtype=torch.float32, device=q.device),
+            )
+        view = _slice_split_workspace(backing, rows, splits, q_len, num_heads, head_dim)
+        workspaces[backing_key] = (backing, shape_key, view)
+        return view
+
+    backing = entry[0]
+    view = _slice_split_workspace(backing, rows, splits, q_len, num_heads, head_dim)
+    workspaces[backing_key] = (backing, shape_key, view)
+    return view
 
 
+@fmha_lib(LIB_NAME)
 class FlashAttn4GenerationFmha(PhasedFmha):
     """Generation-phase library on FlashAttention-4; see the module docstring."""
 
@@ -149,6 +227,7 @@ class FlashAttn4GenerationFmha(PhasedFmha):
                 raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
         self._pool_views: dict[int, torch.Tensor] = {}
         self._pool_manager: Optional[object] = None
+        self._pool_generation: int = -1
         self._logged = False
 
     @classmethod
@@ -265,10 +344,12 @@ class FlashAttn4GenerationFmha(PhasedFmha):
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         manager = metadata.kv_cache_manager
-        if self._pool_manager is not manager:
-            # The executor replaces the manager after memory estimation.
+        generation = getattr(manager, "pool_generation", 0)
+        if self._pool_manager is not manager or self._pool_generation != generation:
+            # The executor replaces or expands the manager in place after memory estimation.
             self._pool_views.clear()
             self._pool_manager = manager
+            self._pool_generation = generation
         layer_idx = self.attn.layer_idx
         pool = self._pool_views.get(layer_idx)
         if pool is None:

@@ -18,6 +18,7 @@ import contextlib
 import gc
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -43,6 +44,8 @@ from torch.cuda import device_count
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._torch.mmap_utils import \
+    RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
 from tensorrt_llm._utils import set_prometheus_multiproc_dir
@@ -52,13 +55,16 @@ from tensorrt_llm.commands._config_overrides import (ConfigOverride,
                                                      apply_config_overrides,
                                                      parse_config_overrides)
 from tensorrt_llm.commands._serve_stability import stability_option
-from tensorrt_llm.commands.mooncake import mooncake_master, mooncake_pool_report
+from tensorrt_llm.commands.mooncake import (mooncake_donor, mooncake_master,
+                                            mooncake_pool_report)
 from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
                                                   _diagnose_port_in_use,
                                                   _listener_address_family,
                                                   _publish_bound_address)
 from tensorrt_llm.commands.utils import (collect_explicit_cli_keys,
                                          get_is_diffusion_only_model)
+from tensorrt_llm.executor.mpi_session import find_free_ipc_addr
+from tensorrt_llm.executor.startup_checks import no_visible_gpu_error
 from tensorrt_llm.executor.utils import MAX_NUM_FRONTENDS, LlmLauncherEnvs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.llmapi.disagg_utils import (
@@ -66,20 +72,21 @@ from tensorrt_llm.llmapi.disagg_utils import (
     MetadataServerConfig, ServerRole, extract_disagg_cluster_config,
     parse_disagg_config_file, parse_metadata_server_config_file,
     validate_config_bool, validate_internal_request_auth_key)
+from tensorrt_llm.llmapi.engine_client._endpoint_config import (
+    read_engine_endpoint, validate_engine_env_overrides)
 from tensorrt_llm.llmapi.llm_args import (SERVE_CLI_CONFIG_FIELDS,
                                           BaseCudaGraphConfig,
-                                          CacheTransceiverConfig,
+                                          CacheTransceiverConfig, KvCacheConfig,
                                           KvCacheConnectorConfig, SleepConfig,
                                           TorchLlmArgs, build_cli_config)
 from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
-from tensorrt_llm.llmapi.mpi_session import find_free_ipc_addr
-from tensorrt_llm.llmapi.reasoning_parser import (
-    DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
-    ReasoningParserFactory, detect_auto_reasoning_parser)
-from tensorrt_llm.llmapi.startup_checks import no_visible_gpu_error
+from tensorrt_llm.llmapi.reasoning import (ReasoningParserFactory,
+                                           detect_auto_reasoning_parser)
+from tensorrt_llm.llmapi.reasoning.registry import REASONING_PARSERS
+from tensorrt_llm.llmapi.reasoning.resolvers import DEEPSEEK_R1_ONLY_MODEL_TYPES
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
-from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer
+from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
     _signal_frontend_ready, _spawn_attached_frontends,
@@ -89,10 +96,8 @@ from tensorrt_llm.serve.middleware.user_middleware import \
 from tensorrt_llm.serve.multi_frontend import (LAUNCHER_UDS_ENV,
                                                LAUNCHER_UDS_NAME,
                                                MultiFrontendServing)
-from tensorrt_llm.serve.tool_parser import ToolParserFactory
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
-    MODEL_TYPE_TO_TOOL_PARSER, resolve_auto_tool_parser)
-from tensorrt_llm.serve.visual_gen_utils import check_path_response_policy
+from tensorrt_llm.serve.parsers.tool.registry import (TOOL_PARSERS,
+                                                      resolve_auto_tool_parser)
 from tensorrt_llm.tools.importlib_utils import import_custom_module_from_dir
 from tensorrt_llm.usage import TerminalOutcome, apply_usage_session_config
 from tensorrt_llm.usage import config as _telemetry_config
@@ -102,6 +107,8 @@ from tensorrt_llm.usage import (get_observed_signal,
 from tensorrt_llm.usage.usage_lib import _mark_visual_gen
 
 if TYPE_CHECKING:
+    from mpi4py import MPI
+
     # Type-only: the visual_gen tree is imported lazily inside the VisualGen
     # code paths so plain LLM serving never pays its import cost.
     from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -220,7 +227,7 @@ def is_non_default_or_required(param_name, value, explicit_cli_keys):
     if callable(default):
         default = default()
     elif field_info.default_factory is not None:
-        default = field_info.default_factory()
+        default = field_info.get_default(call_default_factory=True)
 
     return value != default
 
@@ -503,7 +510,7 @@ def _share_prometheus_multiproc_dir(llm, ipc_dir: str) -> None:
     Not via set_prometheus_multiproc_dir(): it keeps only its latest
     TemporaryDirectory alive, so OpenAIServer's later call would delete this one.
     """
-    if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+    if envs.PROMETHEUS_MULTIPROC_DIR:
         return
     if llm.args.return_perf_metrics or llm.args.perf_metrics_output_dir:
         path = tempfile.mkdtemp(prefix="prometheus_", dir=ipc_dir)
@@ -512,10 +519,15 @@ def _share_prometheus_multiproc_dir(llm, ipc_dir: str) -> None:
             f"Shared PROMETHEUS_MULTIPROC_DIR for all frontends: {path}")
 
 
-def _resolve_default_num_serve_frontends(llm_args: dict, *, requested: bool,
-                                         port: int, grpc: bool,
-                                         report_addr: Optional[str],
-                                         enable_sleep_mode: bool) -> dict:
+def _resolve_default_num_serve_frontends(
+        llm_args: dict,
+        *,
+        requested: bool,
+        port: int,
+        grpc: bool,
+        report_addr: Optional[str],
+        enable_sleep_mode: bool,
+        enable_checkpoint_mode: bool = False) -> dict:
     """Fall back to one frontend where the default count cannot run.
 
     An explicit count (CLI, --config YAML or --set) is left alone, so the
@@ -538,6 +550,8 @@ def _resolve_default_num_serve_frontends(llm_args: dict, *, requested: bool,
         reason = "enable_resource_governor"
     elif enable_sleep_mode:
         reason = "--enable_sleep_mode"
+    elif enable_checkpoint_mode:
+        reason = "--enable_checkpoint_mode"
     else:
         return llm_args
     logger.info(
@@ -556,6 +570,17 @@ def _bool_setting(value: object) -> bool:
         return pydantic.TypeAdapter(bool).validate_python(value)
     except pydantic.ValidationError:
         return False
+
+
+def _kv_events_enabled(cache: KvCacheConfig | dict | None) -> bool:
+    """Nested --set overrides can turn a validated config back into a dict."""
+    if cache is None:
+        return False
+    events = (cache.get("kv_events_config")
+              if isinstance(cache, dict) else cache.kv_events_config)
+    if isinstance(events, dict):
+        return _bool_setting(events.get("enable_kv_cache_events"))
+    return events is not None and events.enable_kv_cache_events
 
 
 def _dense_dwdp_setting(dwdp_config: object) -> bool:
@@ -577,6 +602,37 @@ _DENSE_DWDP_FOR_CONTEXT_ONLY = (
     "dwdp_config.enable_dense is for context servers only: dense DWDP gathers "
     "the dense weights of every covered layer in every forward, decode steps "
     "included.")
+
+
+def _effective_remote_disagg_env(
+        server_role: str | None,
+        llm_args: dict[str, object]) -> tuple[str | None, str | None, bool]:
+    """Return ``(role, role_source, benchmark_gen_only)`` for a remote frontend.
+
+    Matches the precedence of ``--server_role``, YAML ``env_overrides``, and
+    ``envs`` before ``LLM.__init__`` applies ``env_overrides``.
+    """
+    env_overrides = llm_args.get("env_overrides")
+    overrides = env_overrides if isinstance(env_overrides, dict) else {}
+    if server_role is not None:
+        role = _serving_role(server_role.strip())
+        role_source: str | None = "--server_role"
+    elif ("TRTLLM_DISAGG_ROLE" in overrides
+          and overrides["TRTLLM_DISAGG_ROLE"] is not None):
+        role = _serving_role(str(overrides["TRTLLM_DISAGG_ROLE"]).strip())
+        role_source = "env_overrides.TRTLLM_DISAGG_ROLE"
+    else:
+        raw_env = envs.TRTLLM_DISAGG_ROLE
+        role = _serving_role(None if raw_env is None else raw_env.strip())
+        role_source = "TRTLLM_DISAGG_ROLE"
+
+    if ("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY" in overrides
+            and overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"] is not None):
+        benchmark_gen_only = (str(
+            overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"]) == "1")
+    else:
+        benchmark_gen_only = bool(envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY)
+    return role, role_source, benchmark_gen_only
 
 
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
@@ -602,7 +658,7 @@ def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     """
     if not _dense_dwdp_setting(llm_args.get("dwdp_config")):
         return
-    role = _serving_role(os.environ.get(DisaggLauncherEnvs.TLLM_DISAGG_ROLE))
+    role = _serving_role(envs.TRTLLM_DISAGG_ROLE)
     if role == "generation":
         raise click.BadParameter(
             f"{_DENSE_DWDP_FOR_CONTEXT_ONLY} Remove it from this server's "
@@ -652,6 +708,45 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
     llm_args["cache_transceiver_config"] = config
 
 
+def _apply_default_checkpoint_page_cache_release(llm_args: dict,
+                                                 default_value: str = "auto"
+                                                 ) -> None:
+    """Propagate effective TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE via env_overrides.
+
+    Precedence is explicit ``llm_args["env_overrides"]`` (server YAML), then
+    the current process ``os.environ``, then ``default_value``. Forwarding the
+    effective value through ``env_overrides`` ensures existing MPI workers
+    observe the same setting as rank 0.
+    """
+    overrides = llm_args.get("env_overrides")
+    if overrides and _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in overrides:
+        return
+    env_value = envs.TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE
+    effective_value = default_value if env_value is None else env_value
+    llm_args["env_overrides"] = {
+        **(overrides or {}),
+        _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: effective_value,
+    }
+
+
+def _has_colocated_disagg_instances(world_comm: "MPI.Intracomm",
+                                    sub_comm: "MPI.Intracomm",
+                                    instance_idx: int) -> bool:
+    """Return whether any host running ``sub_comm`` also hosts another instance.
+
+    Collective over ``world_comm`` and ``sub_comm``: every rank must call this
+    before branching on leader vs. worker roles.
+    """
+    from mpi4py import MPI
+
+    host_comm = world_comm.Split_type(MPI.COMM_TYPE_SHARED)
+    try:
+        local_colocated = len(set(host_comm.allgather(instance_idx))) > 1
+    finally:
+        host_comm.Free()
+    return any(sub_comm.allgather(local_colocated))
+
+
 def launch_server(
         host: str,
         port: int,
@@ -671,7 +766,9 @@ def launch_server(
         internal_disagg_auth_key: Optional[str] = None,
         report_addr: Optional[str] = None,
         enable_runtime_control_endpoints: bool = False,
-        runtime_control_api_key: Optional[str] = None) -> None:
+        runtime_control_api_key: Optional[str] = None,
+        enable_checkpoint_mode: bool = False,
+        enable_prompt_embeds: bool = False) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -711,13 +808,13 @@ def launch_server(
     # launcher is its parent.
     multi_frontend_serving = None
     if multi_frontend.is_attached_frontend:
-        attached_launcher_uds = os.environ.pop(LAUNCHER_UDS_ENV, None)
+        attached_launcher_uds = envs.consume(LAUNCHER_UDS_ENV)
         if attached_launcher_uds is not None:
             multi_frontend_serving = MultiFrontendServing(
                 launcher_uds=attached_launcher_uds,
                 is_launcher=False,
                 launcher_pid=os.getppid(),
-                frontend_id=int(os.environ["TLLM_EXECUTOR_FRONTEND_ID"]),
+                frontend_id=envs.TLLM_EXECUTOR_FRONTEND_ID,
                 num_frontends=multi_frontend.num_frontends)
     if enable_runtime_control_endpoints and multi_frontend.num_frontends > 1:
         raise click.BadParameter(
@@ -738,7 +835,7 @@ def launch_server(
         # frontends behind one SO_REUSEPORT port, a follow-up request may
         # land on a sibling that has no record of the previous response.
         # Disable storage group-wide (OpenAIServer.enable_store).
-        if not os.getenv("TRTLLM_RESPONSES_API_DISABLE_STORE"):
+        if not envs.TRTLLM_RESPONSES_API_DISABLE_STORE:
             logger.warning(
                 "num_serve_frontends > 1: stateful Responses API storage "
                 "(store/previous_response_id) is disabled; the per-frontend "
@@ -777,10 +874,18 @@ def launch_server(
                 _diagnose_port_in_use) as
               (affinity_socket, attached_affinity_sockets),
               _provision_kv_cache_pool(
-                  llm_args, owns_engine=not multi_frontend.is_attached_frontend)
-              as llm_args):
+                  llm_args,
+                  owns_engine=not multi_frontend.is_attached_frontend
+                  and envs.TLLM_ENGINE_ENDPOINT is None) as llm_args):
             if backend == 'pytorch':
+                llm_args = dict(llm_args)
                 llm_args.pop("build_config", None)
+                default_page_cache = ("0" if (
+                    envs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT == "1"
+                    and envs.TLLM_DISAGG_COLOCATED_INSTANCES == "1") else
+                                      "auto")
+                _apply_default_checkpoint_page_cache_release(
+                    llm_args, default_value=default_page_cache)
                 llm = PyTorchLLM(**llm_args)
             else:
                 raise click.BadParameter(
@@ -788,9 +893,9 @@ def launch_server(
                     param_hint="backend")
 
             # The finally below is the cleanup boundary for the attached
-            # frontends: it must cover everything from their spawn through
-            # server construction, middleware registration, and runtime, or a
-            # failure in between leaks the child processes.
+            # frontends and for llm (whose shutdown() is idempotent if
+            # uvicorn lifespan already closed it, and otherwise closes it
+            # when server setup or uvloop.run fails before lifespan).
             frontend_children = []
             stop_watching_frontends = None
             sockets = [s]
@@ -833,25 +938,62 @@ def launch_server(
                     enable_runtime_control_endpoints=
                     enable_runtime_control_endpoints,
                     runtime_control_api_key=runtime_control_api_key,
+                    enable_checkpoint_mode=enable_checkpoint_mode,
                     multi_frontend_serving=multi_frontend_serving,
                     graceful_shutdown_timeout=llm.args.
-                    serve_graceful_shutdown_timeout_s)
+                    serve_graceful_shutdown_timeout_s,
+                    enable_prompt_embeds=enable_prompt_embeds)
                 _apply_fastapi_middlewares(server.app, middleware)
 
                 # Optionally disable GC (default: not disabled)
-                if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
+                if envs.TRTLLM_SERVER_DISABLE_GC:
                     gc.disable()
+
+                executor = getattr(llm, "_executor", None)
+                set_on_engine_lost = getattr(executor, "set_on_engine_lost",
+                                             None)
+                if callable(set_on_engine_lost):
+
+                    def _stop_on_engine_lost(proxy: object) -> None:
+                        if getattr(proxy, "doing_shutdown", False):
+                            return
+                        endpoint = getattr(proxy, "endpoint", "<engine>")
+                        reason = (
+                            f"External trtllm.engine.v1 engine {endpoint} was lost; "
+                            "initiating frontend shutdown")
+                        signal_once = getattr(server, "_signal_shutdown_once",
+                                              None)
+                        if callable(signal_once):
+                            signal_once(reason)
+                        else:
+                            logger.error(reason)
+                            signal.raise_signal(signal.SIGINT)
+
+                    set_on_engine_lost(_stop_on_engine_lost)
 
                 _signal_frontend_ready(multi_frontend)
                 uvloop.run(server(host, port, sockets=sockets))
             finally:
-                if stop_watching_frontends is not None:
-                    stop_watching_frontends.set()
-                if frontend_children:
-                    _terminate_attached_frontends(frontend_children)
-                if launcher_uds_sock is not None:
-                    # Its file goes with the ipc dir (see _listen_on_launcher_uds).
-                    launcher_uds_sock.close()
+                try:
+                    if stop_watching_frontends is not None:
+                        stop_watching_frontends.set()
+                    if frontend_children:
+                        _terminate_attached_frontends(frontend_children)
+                    if launcher_uds_sock is not None:
+                        # Its file goes with the ipc dir (see _listen_on_launcher_uds).
+                        launcher_uds_sock.close()
+                finally:
+                    shutdown = getattr(llm, "shutdown", None)
+                    if callable(shutdown):
+                        if sys.exc_info()[0] is not None:
+                            try:
+                                shutdown()
+                            except Exception as shutdown_exc:
+                                logger.error(
+                                    f"Failed to shut down LLM during launch_server cleanup: {shutdown_exc}"
+                                )
+                        else:
+                            shutdown()
 
 
 def launch_mm_encoder_server(
@@ -924,18 +1066,14 @@ def _is_pplx_decider_checkpoint(model: str,
         )
         return False
 
-    if not isinstance(decision_config, dict):
+    from tensorrt_llm.serve.render.pplx_decision import \
+        validate_pplx_checkpoint_contract
+    try:
+        validate_pplx_checkpoint_contract(decision_config,
+                                          require_calibration=False)
+    except ValueError:
         return False
-    from tensorrt_llm._torch.models.modeling_pplx_decider import \
-        PPLX_DECIDER_NUM_LABELS
-    codes = decision_config.get("codes")
-    token_ids = decision_config.get("token_ids")
-    return (decision_config.get("attention_mode") == "noncausal_full_attention"
-            and decision_config.get("pooling") == "last"
-            and isinstance(codes, list)
-            and len(codes) == PPLX_DECIDER_NUM_LABELS
-            and isinstance(token_ids, list)
-            and len(token_ids) == PPLX_DECIDER_NUM_LABELS)
+    return True
 
 
 def _resolve_embedding_architecture_override(
@@ -965,7 +1103,9 @@ def _resolve_embedding_architecture_override(
     architecture = architectures[0]
     if architecture == "Qwen3_5Model" and _is_pplx_decider_checkpoint(
             model, revision):
-        target = "PplxDeciderForDecision"
+        from tensorrt_llm.serve.render.pplx_decision import \
+            PPLX_DECIDER_ARCHITECTURE
+        target = PPLX_DECIDER_ARCHITECTURE
     else:
         target = _EMBEDDING_ARCH_MAP.get(architecture)
     if target is None:
@@ -1170,14 +1310,21 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
-    # Refuse a misconfigured path-response switch before the model loads.
+    from tensorrt_llm import _visual_gen_work_log as work_log
+    from tensorrt_llm.media.encoding import _x264_preset
+    from tensorrt_llm.serve.api.visual_gen.utils import \
+        check_path_response_policy
+
+    # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
+    _x264_preset()
 
     # Only global rank 0 serves HTTP; in external multi-rank launch ranks > 0
     # must become workers before binding, else every rank on a multi-GPU node
     # races the same port and all but one die EADDRINUSE. VisualGen() on a
     # worker rank never returns (sys.exit in __init__).
-    from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
+    from tensorrt_llm._torch.visual_gen.executor import (
+        _detect_external_launch, visual_gen_args_log_record)
     from tensorrt_llm.visual_gen import VisualGen
     ext = _detect_external_launch()
     if ext is not None and ext[0] != 0:
@@ -1201,6 +1348,10 @@ def launch_visual_gen_server(
             visual_gen_model = VisualGen(model=model, args=visual_gen_args)
 
             n_workers = visual_gen_model.args.parallel_config.n_workers
+            logger.info(
+                work_log.format_work_record(
+                    work_log.ARGS_TAG,
+                    visual_gen_args_log_record(visual_gen_model.args)))
             logger.info(f"World size: {n_workers}")
             logger.info(
                 f"CFG size: {visual_gen_model.args.parallel_config.cfg_size}")
@@ -1225,6 +1376,30 @@ def launch_visual_gen_server(
                 signal.SIG_DFL if previous_sigterm_handler is None else
                 previous_sigterm_handler,
             )
+
+
+class _DeferredParserChoice(click.Choice):
+    """Choice type whose validation runs after ``--custom_module_dirs`` loads plugins."""
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return None
+        return str(value)
+
+
+def _validate_parser_choice(value: str, choices: list[str],
+                            param_name: str) -> str:
+    ctx = click.get_current_context(silent=True)
+    param = (next((p for p in ctx.command.params
+                   if p.name == param_name), None) if ctx is not None else None)
+    try:
+        return click.Choice(choices).convert(value, param, ctx)
+    except click.BadParameter as exc:
+        if exc.param is None and exc.param_hint is None:
+            raise click.BadParameter(exc.message,
+                                     ctx=ctx,
+                                     param_hint=f"'--{param_name}'") from exc
+        raise
 
 
 @click.command("serve")
@@ -1252,7 +1427,7 @@ def launch_visual_gen_server(
     "detokenization and before the per-endpoint response formatter (e.g. "
     "'my_pkg.guardrail.MyPostProcessorHook'). The class must be importable "
     "and picklable, take no constructor arguments, and be callable as "
-    "'__call__(chunk) -> verdict' (see tensorrt_llm.executor.postprocessor_hook). "
+    "'__call__(chunk) -> verdict' (see tensorrt_llm.llmapi.engine_client.postprocessor_hook). "
     "It runs once per output, per streaming chunk, and may rewrite, "
     "suppress, or terminate the output; it owns its own per-request state.",
     status="prototype")
@@ -1436,16 +1611,15 @@ def launch_visual_gen_server(
     "applied after --config and dedicated CLI flags. Not supported for "
     "startup, telemetry, environment, server-only, or VisualGen settings.",
     status="prototype")
-@stability_option("--reasoning_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ReasoningParserFactory.keys())),
-                  default=None,
-                  help="Specify the parser for reasoning models. "
-                  "Use 'auto' to automatically select based on the model.",
-                  status="prototype")
+@stability_option(
+    "--reasoning_parser",
+    type=_DeferredParserChoice(["auto"] + list(ReasoningParserFactory.keys())),
+    default=None,
+    help="Specify the parser for reasoning models. "
+    "Use 'auto' to automatically select based on the model.",
+    status="prototype")
 @stability_option("--tool_parser",
-                  type=click.Choice(["auto"] +
-                                    list(ToolParserFactory.parsers.keys())),
+                  type=_DeferredParserChoice(["auto"] + TOOL_PARSERS.names()),
                   default=None,
                   help="Specify the parser for tool models. "
                   "Use 'auto' to automatically select based on the model.",
@@ -1505,7 +1679,21 @@ def launch_visual_gen_server(
     "the corresponding loader. The keys format and device are unsupported. "
     "Example: '{\"video\": {\"extract_audio\": true, "
     "\"num_frames\": 16}}' to enable audio extraction from "
-    "video files.",
+    "video files. Video key enable_fast_seek (default false): jump to the "
+    "keyframe before each sampled frame instead of decoding every frame. "
+    "Faster when a long video is sampled sparsely. Enable only for trusted "
+    "inputs: a crafted file can make each jump decode most of the file "
+    "again. A seek does not see a parameter-set change in a sample that is "
+    "not a keyframe, so such a stream can return other pixels than an "
+    "in-order decode. Requests cannot set it. A server keys the KV cache "
+    "and encoder outputs it computes from frames decoded through fast seek "
+    "apart from those of an in-order decode. A generation-first "
+    "disaggregated deployment stores context KV under the generation "
+    "server's key, so its context and generation servers must decode "
+    "videos alike: the same enable_fast_seek and "
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS and one OpenCV build. To change the "
+    "setting, restart the context servers first and the generation "
+    "servers last.",
     status="prototype")
 @stability_option("--video_pruning_rate",
                   type=float,
@@ -1526,6 +1714,15 @@ def launch_visual_gen_server(
     default=False,
     help="Allow clients to supply per-request chat_template values. "
     "Only enable this for trusted clients.",
+    status="prototype")
+@stability_option(
+    "--enable_prompt_embeds",
+    is_flag=True,
+    default=False,
+    help="Accept precomputed input embeddings (prompt_embeds) on "
+    "/v1/completions and as chat content parts. Payloads are torch.save "
+    "files of one tensor, decoded without unpickling; only enable this for "
+    "trusted clients.",
     status="prototype")
 @stability_option(
     "--middleware",
@@ -1611,6 +1808,13 @@ def launch_visual_gen_server(
     "front.",
     status="prototype")
 @stability_option(
+    "--enable_checkpoint_mode",
+    is_flag=True,
+    default=False,
+    help=
+    "Enable experimental resident checkpoint lifecycle and authenticated control endpoints.",
+    status="prototype")
+@stability_option(
     "--enable_sleep_mode",
     is_flag=True,
     default=False,
@@ -1663,6 +1867,7 @@ def serve(
     custom_module_dirs: list[Path],
     chat_template: Optional[str],
     allow_request_chat_template: bool,
+    enable_prompt_embeds: bool,
     middleware: tuple[str, ...],
     grpc: bool,
     grpc_protocol: str,
@@ -1675,6 +1880,7 @@ def serve(
     report_addr: Optional[str],
     enable_locality_domains: bool,
     enable_sleep_mode: bool,
+    enable_checkpoint_mode: bool,
 ) -> None:
     """Running an OpenAI API compatible server
 
@@ -1685,6 +1891,51 @@ def serve(
         # VisualGen reports no startup error category or startup state.
         _mark_visual_gen()
     logger.set_level(log_level)
+    try:
+        engine_endpoint = read_engine_endpoint()
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if engine_endpoint is not None:
+        conflicting = {
+            "--grpc (--grpc-protocol smg)": grpc
+            and grpc_protocol != "openengine",
+            "--openengine-enable-load-metrics": openengine_enable_load_metrics,
+            "--enable_sleep_mode": enable_sleep_mode,
+            "--enable_checkpoint_mode": enable_checkpoint_mode,
+            "--visual_gen_args": visual_gen_args,
+            "--enable_visual_gen": enable_visual_gen,
+            "--media_io_kwargs": media_io_kwargs is not None,
+            "--video_pruning_rate": video_pruning_rate is not None,
+            "--post_processor_hook": post_processor_hook,
+            "--enable_prompt_embeds": enable_prompt_embeds,
+        }
+        used = [name for name, value in conflicting.items() if value]
+        if used:
+            raise click.UsageError(
+                f"TLLM_ENGINE_ENDPOINT cannot be combined with {', '.join(used)}"
+            )
+        if server_role is not None and server_role.strip().upper() not in (
+                "CONTEXT", "GENERATION"):
+            raise click.UsageError(
+                "TLLM_ENGINE_ENDPOINT only supports --server_role CONTEXT or "
+                f"GENERATION, got {server_role!r}")
+
+        if gpus_per_node is None:
+            # No executor runs here, so the node needs no GPU.
+            gpus_per_node = 1
+    if enable_checkpoint_mode and enable_sleep_mode:
+        raise click.UsageError(
+            "--enable_checkpoint_mode and --enable_sleep_mode cannot be combined. "
+            "Resident checkpoint mode does not release memory.")
+    if enable_checkpoint_mode and grpc:
+        raise click.UsageError(
+            "--enable_checkpoint_mode requires the PyTorch HTTP server.")
+    if enable_checkpoint_mode and any(
+            value is not None for value in (server_role, disagg_cluster_uri,
+                                            metadata_server_config_file)):
+        raise click.UsageError(
+            "Checkpoint mode does not support --server_role, "
+            "--disagg_cluster_uri or --metadata_server_config_file.")
     if enable_sleep_mode and backend != "pytorch":
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the PyTorch backend.")
@@ -1692,11 +1943,11 @@ def serve(
         raise click.UsageError(
             "--enable_sleep_mode is only supported by the HTTP server.")
     runtime_control_api_key = None
-    if enable_sleep_mode:
-        runtime_control_api_key = os.getenv("TRTLLM_RUNTIME_CONTROL_API_KEY")
+    if enable_sleep_mode or enable_checkpoint_mode:
+        runtime_control_api_key = envs.TRTLLM_RUNTIME_CONTROL_API_KEY
         if not runtime_control_api_key:
             raise click.UsageError(
-                "--enable_sleep_mode requires TRTLLM_RUNTIME_CONTROL_API_KEY.")
+                "Runtime controls require TRTLLM_RUNTIME_CONTROL_API_KEY.")
 
     if not grpc and grpc_protocol != "smg":
         raise click.UsageError("--grpc-protocol requires --grpc")
@@ -1725,16 +1976,32 @@ def serve(
             "no longer supported. This option will be removed in a future release."
         )
 
+    for custom_module_dir in custom_module_dirs:
+        try:
+            import_custom_module_from_dir(custom_module_dir)
+        except Exception as e:
+            logger.error(
+                f"Failed to import custom module from {custom_module_dir}: {e}")
+            raise e
+
+    if tool_parser is not None:
+        tool_parser = _validate_parser_choice(tool_parser,
+                                              ["auto"] + TOOL_PARSERS.names(),
+                                              "tool_parser")
+    if reasoning_parser is not None:
+        reasoning_parser = _validate_parser_choice(
+            reasoning_parser, ["auto"] + list(ReasoningParserFactory.keys()),
+            "reasoning_parser")
+
     if tool_parser == "auto":
         resolved = resolve_auto_tool_parser(model)
         if resolved is None:
-            supported_model_types = ", ".join(
-                sorted(MODEL_TYPE_TO_TOOL_PARSER.keys()))
+            supported_model_types = ", ".join(TOOL_PARSERS.model_types())
             raise click.BadParameter(
                 f"Cannot auto-detect tool parser for model '{model}'. "
                 f"Supported model types for auto-detection: {supported_model_types}. "
                 f"Please specify a parser explicitly: "
-                f"{list(ToolParserFactory.parsers.keys())}",
+                f"{TOOL_PARSERS.names()}",
                 param_hint="--tool_parser")
         logger.info(f"Auto-detected tool parser: {resolved}")
         tool_parser = resolved
@@ -1750,7 +2017,7 @@ def serve(
             supported_model_types = ", ".join(
                 f"{model_type} (R1 only)" if model_type in
                 DEEPSEEK_R1_ONLY_MODEL_TYPES else model_type
-                for model_type in sorted(MODEL_TYPE_TO_REASONING_PARSER))
+                for model_type in REASONING_PARSERS.model_types())
             raise click.BadParameter(
                 f"Cannot auto-detect reasoning parser for model '{model}'. "
                 f"Supported model types for auto-detection: "
@@ -1761,14 +2028,6 @@ def serve(
         reasoning_parser = detected.parser
     if "--revision" in sys.argv:
         logger.warning("--revision is deprecated, use --hf_revision instead.")
-
-    for custom_module_dir in custom_module_dirs:
-        try:
-            import_custom_module_from_dir(custom_module_dir)
-        except Exception as e:
-            logger.error(
-                f"Failed to import custom module from {custom_module_dir}: {e}")
-            raise e
 
     explicit_cli_keys = collect_explicit_cli_keys(
         exclude=("extra_llm_api_options", "config", "config_overrides"))
@@ -1798,9 +2057,13 @@ def serve(
             param_hint="--set")
     parsed_config_overrides = _parse_config_overrides(config_overrides)
 
-    if enable_sleep_mode and is_visual_gen:
+    if enable_prompt_embeds and is_visual_gen:
         raise click.UsageError(
-            "--enable_sleep_mode is only supported by the HTTP "
+            "--enable_prompt_embeds is not supported by VisualGen.")
+
+    if (enable_sleep_mode or enable_checkpoint_mode) and is_visual_gen:
+        raise click.UsageError(
+            "Runtime controls are only supported by the HTTP "
             "text-generation server.")
 
     try:
@@ -1816,12 +2079,34 @@ def serve(
                                  param_hint="--media_io_kwargs") from error
 
     def _serve_llm():
-        try:
-            from tensorrt_llm.usage.usage_lib import _mark_llm_startup
-            _mark_llm_startup()
-        except Exception:
-            pass
+        # Remote frontends construct an LLM client but start no local
+        # inference engine to count in startup telemetry.
+        if engine_endpoint is None:
+            try:
+                from tensorrt_llm.usage.usage_lib import _mark_llm_startup
+                _mark_llm_startup()
+            except Exception:
+                pass
         nonlocal server_role, allow_request_chat_template
+        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
+        extra_allow_request_chat_template = _pop_bool_config_option(
+            llm_args_extra_dict, "allow_request_chat_template")
+        allow_request_chat_template = (allow_request_chat_template
+                                       or extra_allow_request_chat_template)
+        internal_disagg_auth_key = validate_internal_request_auth_key(
+            llm_args_extra_dict.pop("internal_request_auth_key", None))
+        # Apply to the raw mapping first so a higher-precedence override can
+        # replace an invalid YAML value before nested config construction.
+        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
+                                                      parsed_config_overrides)
+        env_overrides = llm_args_extra_dict.get("env_overrides")
+        if isinstance(env_overrides, dict):
+            try:
+                validate_engine_env_overrides(env_overrides,
+                                              process_endpoint=engine_endpoint)
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
+
         llm_args, _ = get_llm_args(
             model=model,
             tokenizer=tokenizer,
@@ -1856,17 +2141,6 @@ def serve(
             agent_types=agent_types,
             explicit_cli_keys=explicit_cli_keys)
 
-        llm_args_extra_dict = dict(raw_llm_args_extra_dict)
-        extra_allow_request_chat_template = _pop_bool_config_option(
-            llm_args_extra_dict, "allow_request_chat_template")
-        allow_request_chat_template = (allow_request_chat_template
-                                       or extra_allow_request_chat_template)
-        internal_disagg_auth_key = validate_internal_request_auth_key(
-            llm_args_extra_dict.pop("internal_request_auth_key", None))
-        # Apply to the raw mapping first so a higher-precedence override can
-        # replace an invalid YAML value before nested config construction.
-        llm_args_extra_dict = _apply_config_overrides(llm_args_extra_dict,
-                                                      parsed_config_overrides)
         set_top_level_fields = {
             override.path[0]
             for override in parsed_config_overrides if len(override.path) == 1
@@ -1879,26 +2153,176 @@ def serve(
         # Reapply to the effective mapping so --set remains the final source
         # even when an explicit convenience flag targets the same nested field.
         llm_args = _apply_config_overrides(llm_args, parsed_config_overrides)
+        if "internal_request_auth_key" in llm_args:
+            try:
+                internal_disagg_auth_key = validate_internal_request_auth_key(
+                    llm_args.pop("internal_request_auth_key"))
+            except ValueError as exc:
+                raise click.UsageError(str(exc)) from exc
         if enable_sleep_mode and llm_args.get("sleep_config") is None:
             llm_args = {**llm_args, "sleep_config": SleepConfig()}
+        if enable_checkpoint_mode:
+            from tensorrt_llm.executor.checkpoint import (
+                CHECKPOINT_ENABLE_ENV, CHECKPOINT_REQUIRED_ENV)
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "Checkpoint mode does not support KV connectors.")
+            explicit_frontends = (
+                "num_serve_frontends" in explicit_cli_keys
+                or "num_serve_frontends" in llm_args_extra_dict
+                or "num_serve_frontends" in set_top_level_fields)
+            if explicit_frontends and llm_args.get("num_serve_frontends",
+                                                   1) != 1:
+                raise click.UsageError(
+                    "Checkpoint mode requires num_serve_frontends=1.")
+            overrides = dict(llm_args.get("env_overrides") or {})
+            overrides[CHECKPOINT_ENABLE_ENV] = "1"
+            for key, value in CHECKPOINT_REQUIRED_ENV.items():
+                previous = (overrides[key] if key in overrides else
+                            envs.environment_variables[key].read())
+                if previous is not None and previous != value:
+                    logger.warning(
+                        f"Checkpoint mode overrides {key}: {previous} -> {value}."
+                    )
+                overrides[key] = value
+            llm_args["env_overrides"] = overrides
+        else:
+            from tensorrt_llm.executor.checkpoint import checkpoint_enabled
+            if checkpoint_enabled(llm_args.get("env_overrides")):
+                raise click.UsageError(
+                    "Native checkpoint controls require --enable_checkpoint_mode."
+                )
 
-        llm_args = _resolve_default_num_serve_frontends(
-            llm_args,
-            requested=("num_serve_frontends" in explicit_cli_keys
-                       or "num_serve_frontends" in llm_args_extra_dict),
-            port=port,
-            grpc=grpc,
-            report_addr=report_addr,
-            enable_sleep_mode=enable_sleep_mode)
+        explicit_frontends_requested = (
+            "num_serve_frontends" in explicit_cli_keys
+            or "num_serve_frontends" in llm_args_extra_dict
+            or "num_serve_frontends" in set_top_level_fields)
+        if engine_endpoint is not None:
+
+            def _coerce_external_engine_int(name: str, value: object, *,
+                                            default: int) -> int:
+                if value is None:
+                    return default
+                if isinstance(value, bool):
+                    raise click.UsageError(
+                        f"TLLM_ENGINE_ENDPOINT requires integer {name}, got {value!r}"
+                    )
+                if isinstance(value, int):
+                    return value
+                if isinstance(value, str):
+                    stripped = value.strip()
+                    if re.fullmatch(r"[+-]?[0-9]+", stripped):
+                        return int(stripped)
+                raise click.UsageError(
+                    f"TLLM_ENGINE_ENDPOINT requires integer {name}, got {value!r}"
+                )
+
+            if llm_args.get("post_processor_hook"):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT cannot be combined with post_processor_hook"
+                )
+            if llm_args.get("generation_config") == "auto":
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support generation_config='auto'; "
+                    "use 'trtllm' instead")
+            if llm_args.get("multimodal_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support multimodal_config")
+            if llm_args.get("cache_transceiver_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support cache_transceiver_config"
+                )
+            if llm_args.get("kv_connector_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support kv_connector_config")
+            if _kv_events_enabled(llm_args.get("kv_cache_config")):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support "
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events")
+            effective_role, role_source, benchmark_gen_only = (
+                _effective_remote_disagg_env(server_role, llm_args))
+            if (not grpc and effective_role == "generation"
+                    and internal_disagg_auth_key is None
+                    and not benchmark_gen_only):
+                raise click.UsageError(
+                    f"TLLM_ENGINE_ENDPOINT with {role_source} GENERATION "
+                    "requires internal_request_auth_key")
+            if ((metadata_server_config_file is not None or disagg_cluster_uri
+                 is not None or llm_args.get("disagg_cluster") is not None)
+                    and server_role is None):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires --server_role (CONTEXT or "
+                    "GENERATION) when disagg_cluster or "
+                    "metadata_server_config_file is provided")
+            if llm_args.get("sleep_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support sleep_config")
+            if llm_args.get("enable_lora") or llm_args.get(
+                    "lora_config") is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support LoRA (enable_lora / lora_config)"
+                )
+            if llm_args.get("skip_tokenizer_init"):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires tokenizer; do not set "
+                    "skip_tokenizer_init")
+            if explicit_frontends_requested:
+                coerced_frontends = _coerce_external_engine_int(
+                    "num_serve_frontends",
+                    llm_args.get("num_serve_frontends"),
+                    default=1)
+                if coerced_frontends != 1:
+                    raise click.UsageError(
+                        "TLLM_ENGINE_ENDPOINT currently supports only num_serve_frontends=1"
+                    )
+            updated_llm_args = {**llm_args, "num_serve_frontends": 1}
+            postprocess_workers = _coerce_external_engine_int(
+                "num_postprocess_workers",
+                llm_args.get("num_postprocess_workers"),
+                default=0)
+            if postprocess_workers > 0:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT runs inline detokenization and does not "
+                    "support num_postprocess_workers > 0")
+            if postprocess_workers < 0:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires non-negative "
+                    f"num_postprocess_workers, got {postprocess_workers}")
+            if "num_postprocess_workers" in updated_llm_args:
+                updated_llm_args[
+                    "num_postprocess_workers"] = postprocess_workers
+            beam_width = _coerce_external_engine_int(
+                "max_beam_width", llm_args.get("max_beam_width"), default=1)
+            if beam_width > 1:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT does not support max_beam_width > 1")
+            if beam_width < 1:
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires max_beam_width=1, "
+                    f"got {beam_width}")
+            if "max_beam_width" in updated_llm_args:
+                updated_llm_args["max_beam_width"] = beam_width
+            llm_args = updated_llm_args
+        else:
+            llm_args = _resolve_default_num_serve_frontends(
+                llm_args,
+                requested=explicit_frontends_requested,
+                port=port,
+                grpc=grpc,
+                report_addr=report_addr,
+                enable_sleep_mode=enable_sleep_mode,
+                enable_checkpoint_mode=enable_checkpoint_mode)
 
         llm_args = _apply_effective_telemetry_config(llm_args,
                                                      telemetry=telemetry)
         # Preserve requested settings for failures before entering the LLM constructor.
-        try:
-            from tensorrt_llm.usage.usage_lib import _capture_startup_context
-            _capture_startup_context(requested=llm_args)
-        except Exception:
-            pass
+        if engine_endpoint is None:
+            try:
+                from tensorrt_llm.usage.usage_lib import \
+                    _capture_startup_context
+                _capture_startup_context(requested=llm_args)
+            except Exception:
+                pass
 
         metadata_server_cfg = parse_metadata_server_config_file(
             metadata_server_config_file)
@@ -1924,6 +2348,8 @@ def serve(
             except KeyError:
                 raise ValueError(f"Invalid server role: {server_role}. " \
                                 f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+        _apply_default_checkpoint_page_cache_release(llm_args,
+                                                     default_value="auto")
         if grpc:
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)
@@ -1944,6 +2370,8 @@ def serve(
                 "allow_request_chat_template":
                 allow_request_chat_template
                 if allow_request_chat_template else None,
+                "enable_prompt_embeds":
+                enable_prompt_embeds if enable_prompt_embeds else None,
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
@@ -1992,7 +2420,7 @@ def serve(
                 with _provision_kv_cache_pool(
                         llm_args,
                         owns_engine=not grpc_multi_frontend.is_attached_frontend
-                ) as llm_args:
+                        and engine_endpoint is None) as llm_args:
                     launch_grpc_server(
                         host=host,
                         port=port,
@@ -2005,6 +2433,17 @@ def serve(
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key)
         else:
+            if engine_endpoint is not None:
+                try:
+                    import tensorrt_llm.llmapi.engine_client.grpc_proxy  # noqa: F401
+                except ImportError as error:
+                    raise click.ClickException(
+                        f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
+                        "Restore its runtime with `python -m pip install "
+                        "\"grpcio>=1.73.1,<2\" "
+                        "\"grpcio-health-checking>=1.73.1,<1.82\" "
+                        "\"protobuf>=6.33.6,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                    ) from error
             # Default: launch OpenAI HTTP server
             launch_server(
                 host=host,
@@ -2023,7 +2462,9 @@ def serve(
                 num_media_load_workers=num_media_load_workers,
                 internal_disagg_auth_key=internal_disagg_auth_key,
                 report_addr=report_addr,
+                enable_prompt_embeds=enable_prompt_embeds,
                 enable_runtime_control_endpoints=enable_sleep_mode,
+                enable_checkpoint_mode=enable_checkpoint_mode,
                 runtime_control_api_key=runtime_control_api_key)
 
     def _serve_visual_gen():
@@ -2053,6 +2494,9 @@ def serve(
         if grpc:
             raise click.UsageError(
                 "--grpc is not supported by the VisualGen server")
+        if engine_endpoint is not None:
+            raise click.UsageError(
+                "TLLM_ENGINE_ENDPOINT is not supported by the VisualGen server")
         _serve_visual_gen()
     else:
         _serve_llm()
@@ -2679,7 +3123,7 @@ def disaggregated(
         #   increment, and observed that `count0` (obtained by `gc.get_count()`)
         #   increases by fewer than 1,000 after every 200,000 requests, while the
         #   maximum value of `count0` exceeded 3,000,000 during the test.
-        if os.getenv("TRTLLM_DISAGG_SERVER_DISABLE_GC", "1") == "1":
+        if envs.TRTLLM_DISAGG_SERVER_DISABLE_GC:
             gc.disable()
 
         set_lifecycle_phase("serving")
@@ -2843,14 +3287,13 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
     from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 
     public_host, public_port = disagg_cfg.hostname, disagg_cfg.port
-    coord_port = int(
-        os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_PORT,
-                       public_port - 1))
+    coord_port = envs.TRTLLM_DISAGG_COORDINATOR_PORT
+    if coord_port is None:
+        coord_port = public_port - 1
     # The fleet is co-located with the implicit coordinator, so route its hot
     # /select,/finish over a Unix domain socket (avoids the TCP loopback stack
     # that dominated per-request latency). Opt-out via the UDS env = "0".
-    use_uds = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_UDS,
-                             "1") == "1"
+    use_uds = envs.TRTLLM_DISAGG_COORDINATOR_UDS
     # Set before the try so that its finally also cleans up after a failed
     # startup.
     coord_socket = None
@@ -2914,12 +3357,14 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
 
         async def _serve_and_monitor():
             server_task = asyncio.create_task(
-                CoordinatorServer(coordinator)(
-                    public_host,
-                    coord_port,
-                    uds=coord_uds,
-                    keep_alive_timeout=disagg_cfg.server_keep_alive_timeout,
-                    sockets=[coord_socket]))
+                CoordinatorServer(
+                    coordinator,
+                    request_auth_key=disagg_cfg.internal_request_auth_key)(
+                        public_host,
+                        coord_port,
+                        uds=coord_uds,
+                        keep_alive_timeout=disagg_cfg.server_keep_alive_timeout,
+                        sockets=[coord_socket]))
 
             async def _monitor_fleet():
                 while True:
@@ -2966,13 +3411,13 @@ def _init_fleet_worker_process():
     # A worker is a plain HTTP process, never an MPI rank; drop WEB_CONCURRENCY so
     # it is never itself re-forked into multiple uvicorn workers.
     os.environ.pop("WEB_CONCURRENCY", None)
-    if os.getenv("TRTLLM_DISAGG_SERVER_DISABLE_GC", "1") == "1":
+    if envs.TRTLLM_DISAGG_SERVER_DISABLE_GC:
         gc.disable()
 
     # This is a fresh Python process, so the TRT-LLM logger defaults to WARNING
     # and would drop the workers' INFO logs (per-request [ttft_split] /
     # [coord_api]). Restore the parent's level.
-    _worker_log_level = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_LOG_LEVEL)
+    _worker_log_level = envs.TRTLLM_DISAGG_LOG_LEVEL
     if _worker_log_level:
         logger.set_level(_worker_log_level)
 
@@ -2990,24 +3435,21 @@ def _init_fleet_worker_process():
 def _build_disagg_server_from_env() -> "OpenAIDisaggServer":
     """Build one delegating disagg server from the env the launcher exported.
 
-    Fully stateless -- reads config + coordinator URL from ``DisaggWorkerEnvs``;
+    Fully stateless -- reads config + coordinator URL via ``tensorrt_llm.serve.envs``
+    (exported by the launcher via ``DisaggWorkerEnvs``);
     the server holds a remote ``CoordinatorClient`` so routing/readiness are
     delegated to the coordinator. The worker's process index (for the snowflake
     disagg-id) is read from ``TLLM_DISAGG_WORKER_PROCESS_ID``, which the launcher
     set explicitly per worker (see ``worker_local_process_id``).
     """
-    config_file = os.environ[DisaggWorkerEnvs.TLLM_DISAGG_CONFIG_FILE]
-    coordinator_url = os.environ[DisaggWorkerEnvs.TLLM_DISAGG_COORDINATOR_URL]
-    metadata_config_file = os.environ.get(
-        DisaggWorkerEnvs.TLLM_DISAGG_METADATA_CONFIG_FILE)
-    request_timeout = int(
-        os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_REQUEST_TIMEOUT, "180"))
-    server_start_timeout = int(
-        os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_SERVER_START_TIMEOUT,
-                       "180"))
+    config_file = envs.TRTLLM_DISAGG_CONFIG_FILE
+    coordinator_url = envs.TRTLLM_DISAGG_COORDINATOR_URL
+    metadata_config_file = envs.TRTLLM_DISAGG_METADATA_CONFIG_FILE
+    request_timeout = envs.TRTLLM_DISAGG_REQUEST_TIMEOUT
+    server_start_timeout = envs.TRTLLM_DISAGG_SERVER_START_TIMEOUT
 
     disagg_cfg = parse_disagg_config_file(config_file)
-    schedule_style = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_SCHEDULE_STYLE)
+    schedule_style = envs.TRTLLM_DISAGG_SCHEDULE_STYLE
     if schedule_style:
         disagg_cfg.schedule_style = schedule_style
     metadata_server_cfg = parse_metadata_server_config_file(
@@ -3060,7 +3502,7 @@ def _run_fleet_worker_impl():
     except OSError as e:
         raise RuntimeError(
             f"Fleet worker failed to SO_REUSEPORT-bind {host}:{port}: {e}")
-    pidx = os.environ.get(DisaggWorkerEnvs.TLLM_DISAGG_WORKER_PROCESS_ID, "0")
+    pidx = envs.TRTLLM_DISAGG_WORKER_PROCESS_ID
     logger.info(f"Fleet worker process_id={pidx} bound {host}:{port} "
                 f"(SO_REUSEPORT)")
     set_lifecycle_phase("serving")
@@ -3068,10 +3510,10 @@ def _run_fleet_worker_impl():
 
 
 def set_cuda_device():
-    if (os.getenv("OMPI_COMM_WORLD_RANK")):
-        env_global_rank = int(os.environ["OMPI_COMM_WORLD_RANK"])
-    elif (os.getenv("SLURM_PROCID")):
-        env_global_rank = int(os.environ["SLURM_PROCID"])
+    if (envs.OMPI_COMM_WORLD_RANK):
+        env_global_rank = int(envs.OMPI_COMM_WORLD_RANK)
+    elif (envs.SLURM_PROCID):
+        env_global_rank = int(envs.SLURM_PROCID)
     else:
         raise RuntimeError("Could not determine rank from environment")
     device_id = env_global_rank % device_count()
@@ -3236,8 +3678,7 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     _refuse_dense_dwdp_on_generation_servers(disagg_cfg)
 
     from tensorrt_llm._utils import mpi_rank
-    if os.environ.get(DisaggLauncherEnvs.
-                      TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT) != "1":
+    if envs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT != "1":
         set_cuda_device()
     # Importing mpi4py after setting CUDA device. This is needed to work around an issue with mpi4py and CUDA
     from mpi4py.futures import MPICommExecutor
@@ -3246,11 +3687,10 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     from tensorrt_llm.llmapi.disagg_utils import split_world_comm
 
     blocker = _shared_draft_kv_blocker(disagg_cfg.server_configs)
-    if blocker is not None and os.environ.get(
-            "TRTLLM_DISAGG_SHARED_DRAFT_KV") == "1":
+    if blocker is not None and envs.TRTLLM_DISAGG_SHARED_DRAFT_KV == "1":
         raise click.UsageError(
             f"TRTLLM_DISAGG_SHARED_DRAFT_KV=1 requires {blocker}.")
-    shared_draft_kv = os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV")
+    shared_draft_kv = envs.TRTLLM_DISAGG_SHARED_DRAFT_KV
     # Left unset, each worker decides: a manager hosting draft layers shares
     # (its gate compares global KV heads and the peers reshard its views), and
     # other managers keep a separate draft KV cache. That holds when the sides
@@ -3292,10 +3732,8 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
             "separate draft KV cache.")
 
     # Run a server with the underlying LLM invokes a RemoteMPISessionClient
-    if os.environ.get(DisaggLauncherEnvs.
-                      TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT) == "1":
-        instance_idx = os.environ.get(
-            DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX)
+    if envs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT == "1":
+        instance_idx = envs.TLLM_DISAGG_INSTANCE_IDX
         server_cfg = disagg_cfg.server_configs[int(instance_idx)]
 
         llm_args = _build_llm_args_from_disagg_server_cfg(server_cfg.other_args)
@@ -3305,8 +3743,12 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         _launch_disaggregated_server(config_file, llm_args)
         return
 
+    from mpi4py import MPI
+
     is_leader, instance_idx, sub_comm = split_world_comm(
         disagg_cfg.server_configs)
+    colocated_instances = _has_colocated_disagg_instances(
+        MPI.COMM_WORLD, sub_comm, instance_idx)
 
     logger.set_level(log_level)
     set_mpi_comm(sub_comm)
@@ -3319,6 +3761,8 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     if is_leader:
         os.environ[DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX] = str(
             instance_idx)
+        os.environ[DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES] = (
+            "1" if colocated_instances else "0")
         server_cfg = disagg_cfg.server_configs[instance_idx]
 
         # NOTE: the resulting llm_args is currently unused; _launch_disaggregated_leader
@@ -3342,6 +3786,7 @@ class DisaggLauncherEnvs(StrEnum):
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT = "TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT"
     TLLM_DISAGG_DEPLOYMENT_ID = "TRTLLM_DISAGG_DEPLOYMENT_ID"
     TLLM_DISAGG_ROLE = "TRTLLM_DISAGG_ROLE"
+    TLLM_DISAGG_COLOCATED_INSTANCES = "TLLM_DISAGG_COLOCATED_INSTANCES"
 
 
 class DisaggWorkerEnvs(StrEnum):
@@ -3369,7 +3814,7 @@ class DisaggWorkerEnvs(StrEnum):
 
 def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
     # Launching the server
-    instance_idx = os.environ.get(DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX)
+    instance_idx = envs.TLLM_DISAGG_INSTANCE_IDX
     assert instance_idx is not None, f"{DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX} should be set by the launcher"
     disagg_config = parse_disagg_config_file(disagg_config_file)
     server_cfg = disagg_config.server_configs[int(instance_idx)]
@@ -3403,9 +3848,9 @@ def _launch_disaggregated_leader(sub_comm, instance_idx: int, config_file: str,
     global _child_p_global  # Declare usage of global variable
     # Assuming logger and mpi_rank are available from module imports or passed in
     from tensorrt_llm._utils import mpi_rank
+    from tensorrt_llm.executor.mpi_session import split_mpi_env
     from tensorrt_llm.llmapi.mgmn_leader_node import \
         launch_server_main as launch_remote_mpi_session_server
-    from tensorrt_llm.llmapi.mpi_session import split_mpi_env
 
     # This mimics the behavior of trtllm-llmapi-launch
     # TODO: Make the port allocation atomic
@@ -3419,9 +3864,7 @@ def _launch_disaggregated_leader(sub_comm, instance_idx: int, config_file: str,
                value] = "1"
     os.environ[DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX] = str(instance_idx)
 
-    logger.debug(
-        f"proxy controller address: {os.environ[LlmLauncherEnvs.TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR]}"
-    )
+    logger.debug(f"proxy controller address: {free_ipc_addr}")
 
     # The MPI-related environment variables will invoke duplicate MPI_Init in
     # the forked process, so we need to remove them before launching the server
@@ -3563,7 +4006,9 @@ main = DefaultGroup(
         "mm_embedding_serve": serve_encoder,
         "embeddings": serve_embedding,
         # The part of a Mooncake pool that outlives and is shared by every
-        # server, and the report of what they collectively contributed to it.
+        # server, a donor lending a node's memory to it, and the report of
+        # what they collectively contributed to it.
+        "mooncake_donor": mooncake_donor,
         "mooncake_master": mooncake_master,
         "mooncake_pool_report": mooncake_pool_report,
         "rerank": serve_rerank,

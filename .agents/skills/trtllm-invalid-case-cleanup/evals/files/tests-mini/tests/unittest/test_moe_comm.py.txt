@@ -1,0 +1,27 @@
+# tests/unittest/_torch/moe/test_moe_comm.py (trimmed)
+import pytest
+from defs.conftest import parametrize_with_ids
+from utils.util import assert_accuracy, capture_moe_execution
+
+
+@pytest.mark.skip_less_device(4)
+@parametrize_with_ids(
+    "parallelism,low_precision_combine",
+    [("tp4", False), ("tp4", True), ("ep4", False), ("ep4", True)],
+)
+def test_nvfp4_low_precision_combine(parallelism, low_precision_combine):
+    """NVFP4 MoE accuracy on 4 GPUs, with and without low_precision_combine."""
+    moe_tp, moe_ep = (4, 1) if parallelism == "tp4" else (1, 4)
+    llm = LLM(
+        MODEL,
+        tensor_parallel_size=4,
+        moe_tensor_parallel_size=moe_tp,
+        moe_expert_parallel_size=moe_ep,
+        moe_config=MoeConfig(low_precision_combine=low_precision_combine),
+    )
+    with capture_moe_execution(llm) as execution:
+        assert_accuracy(llm, "gsm8k", threshold=GSM8K_THRESHOLD)
+    expected_strategy = "AllGatherReduceScatter" if parallelism == "tp4" else "NVLinkOneSided"
+    assert execution.comm_strategy.name == expected_strategy
+    if parallelism == "ep4" or not low_precision_combine:
+        assert execution.comm_strategy.low_precision_combine == low_precision_combine

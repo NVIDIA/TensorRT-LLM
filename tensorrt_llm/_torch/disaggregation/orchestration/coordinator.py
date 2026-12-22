@@ -1413,8 +1413,10 @@ class DisaggTransferCoordinator:
         request; ``AsyncTransferManager`` counts them. A request that is still
         active gets its response created here (the transfer completed before
         the response pass could run) and staged for the rank-synchronized
-        flush. An active failed request stays on the synchronized error path;
-        a departed request is reclaimed when its final owner releases it.
+        flush. Staging the response retires the logical request while any
+        remaining transfer claims keep its resources alive. An active failed
+        request stays on the synchronized error path; a departed request is
+        reclaimed when its final owner releases it.
         """
         if request.py_request_id in self._context_cancellation_drains:
             # The logical response is owned by the executor, or was already
@@ -1434,7 +1436,7 @@ class DisaggTransferCoordinator:
             # (required by C++ createResult).
             response = prepare_response(request, publish_metadata=True)
             released = self._transfers.end_transfer(request)
-            if released:
+            if response or released:
                 self._registry.remove(request)
             if response:
                 self._effects.stage_transfer_response(
@@ -1583,6 +1585,11 @@ class DisaggTransferCoordinator:
             # PENDING waits for agreement; FAILED keeps the normal error path.
             # Neither permits cancellation to replace the request's outcome.
             return outcome
+        # The committed outcome is the same on every rank this pass, so the
+        # GUARANTEED_NO_EVICT ledger can drop the bound here in step.
+        release_bound = getattr(self._kv_cache_manager, "release_cancelled_completion_bound", None)
+        if release_bound is not None:
+            release_bound(request)
         if not self.request_cancellation(request):
             self._retiring_gen_receives[request.py_request_id] = request
         return outcome

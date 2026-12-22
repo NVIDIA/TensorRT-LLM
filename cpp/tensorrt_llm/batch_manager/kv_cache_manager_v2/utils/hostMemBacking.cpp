@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <cuda.h>
 #include <fstream>
@@ -35,6 +36,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
@@ -145,9 +147,26 @@ bool hostHasMultipleNumaNodes()
 //! container falls back to first touch.
 void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNode, bool allowRemoteFallback)
 {
-    if (numa_available() < 0)
+    bool const available = numa_available() >= 0;
+    int const maxNode = available ? numa_max_node() : -1;
+    int const gpuNode
+        = (available && maxNode >= 1) ? runtime::TopologyDetector::getInstance().getCurrentGpuNumaId() : -1;
+    detail::bindRangeToNumaNode(addr, size, numaNode, allowRemoteFallback, gpuNode,
+        available ? false : hostHasMultipleNumaNodes(), available, maxNode);
+}
+
+} // namespace
+
+namespace detail
+{
+
+NumaPolicyOutcome bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNode,
+    bool allowRemoteFallback, int gpuNode, bool hasMultipleNumaNodes, bool libnumaAvailable, int maxNode,
+    MbindFn mbindFn)
+{
+    if (!libnumaAvailable)
     {
-        if (!allowRemoteFallback && hostHasMultipleNumaNodes())
+        if (!allowRemoteFallback && hasMultipleNumaNodes)
         {
             throw LogicError(
                 "KVCM2 host tier: a strict NUMA binding needs the NUMA system calls, which libnuma reports "
@@ -155,13 +174,12 @@ void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNo
                 "(allow_remote_numa_fallback=true, kv_cache_config.host_cache_bind_to_gpu_numa_node=false) to accept "
                 "first-touch placement.");
         }
-        return;
+        return NumaPolicyOutcome::kSkipped;
     }
-    if (numa_max_node() < 1)
+    if (maxNode < 1)
     {
-        return;
+        return NumaPolicyOutcome::kSkipped;
     }
-    int const gpuNode = runtime::TopologyDetector::getInstance().getCurrentGpuNumaId();
     int const node = numaNode.value_or(gpuNode);
     if (node < 0)
     {
@@ -172,23 +190,57 @@ void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNo
                 "(numa_node) or allow a remote fallback (allow_remote_numa_fallback=true).");
         }
         TLLM_LOG_WARNING("KVCM2 host tier: GPU reports no NUMA node; leaving page placement to first touch");
-
-        return;
+        return NumaPolicyOutcome::kSkipped;
     }
-
-    std::unique_ptr<bitmask, decltype(&numa_free_nodemask)> mask{numa_allocate_nodemask(), &numa_free_nodemask};
-    if (mask == nullptr)
-    {
-        return;
-    }
-    numa_bitmask_setbit(mask.get(), static_cast<unsigned>(node));
 
     // MPOL_BIND fails an allocation the node cannot satisfy; MPOL_PREFERRED
     // takes a remote page instead, trading bandwidth for capacity.
     int const mode = allowRemoteFallback ? MPOL_PREFERRED : MPOL_BIND;
-    if (::mbind(reinterpret_cast<void*>(addr), size, mode, mask->maskp, mask->size + 1, 0) != 0)
+    long mbindResult = 0;
+    int error = 0;
+    if (node > maxNode)
     {
-        int const error = errno;
+        mbindResult = -1;
+        error = EINVAL;
+    }
+    else if (mbindFn != nullptr)
+    {
+        constexpr size_t kBitsPerWord = sizeof(unsigned long) * 8;
+        size_t const maxBit = static_cast<size_t>(maxNode);
+        std::vector<unsigned long> rawMask((maxBit / kBitsPerWord) + 1, 0UL);
+        rawMask[static_cast<size_t>(node) / kBitsPerWord] |= 1UL << (static_cast<size_t>(node) % kBitsPerWord);
+        errno = 0;
+        mbindResult
+            = mbindFn(reinterpret_cast<void*>(addr), size, mode, rawMask.data(), rawMask.size() * kBitsPerWord + 1, 0);
+        error = errno;
+    }
+    else
+    {
+        std::unique_ptr<bitmask, decltype(&numa_free_nodemask)> mask{numa_allocate_nodemask(), &numa_free_nodemask};
+        if (mask == nullptr)
+        {
+            if (!allowRemoteFallback)
+            {
+                throw LogicError("KVCM2 host tier: failed to allocate libnuma nodemask for strict binding to NUMA node "
+                    + std::to_string(node) + ".");
+            }
+            return NumaPolicyOutcome::kSkipped;
+        }
+        if (static_cast<unsigned long>(node) >= mask->size)
+        {
+            mbindResult = -1;
+            error = EINVAL;
+        }
+        else
+        {
+            numa_bitmask_setbit(mask.get(), static_cast<unsigned>(node));
+            mbindResult = ::mbind(reinterpret_cast<void*>(addr), size, mode, mask->maskp, mask->size + 1, 0);
+            error = errno;
+        }
+    }
+
+    if (mbindResult != 0)
+    {
         if (!allowRemoteFallback)
         {
             // First touch prefers the local node but takes a remote page rather
@@ -200,29 +252,36 @@ void bindRangeToNumaNode(MemAddress addr, size_t size, std::optional<int> numaNo
                   "fallback (allow_remote_numa_fallback=true, kv_cache_config.host_cache_bind_to_gpu_numa_node="
                   "false) to accept first-touch placement.");
         }
+        char const* const hint
+            = (error == EPERM || error == ENOSYS) ? " (in a container this usually means CAP_SYS_NICE is absent)" : "";
         if (node == gpuNode)
         {
             TLLM_LOG_WARNING(
                 "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; falling back to first-touch placement "
-                "by the fill worker, which is bound to that node (in a container this usually means CAP_SYS_NICE is "
-                "absent). Placement is preserved; no behaviour is lost here.",
-                node, error);
+                "by the fill worker, which is bound to that node%s. Placement is preserved; no behaviour is lost here.",
+                node, error, hint);
+        }
+        else if (gpuNode >= 0)
+        {
+            TLLM_LOG_WARNING(
+                "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; pages fall to first-touch placement by "
+                "the fill worker, which is bound to the GPU's NUMA node %d instead%s.",
+                node, error, gpuNode, hint);
         }
         else
         {
             TLLM_LOG_WARNING(
-                "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; pages fall to first-touch placement by "
-                "the fill worker, which is bound to the GPU's NUMA node %d instead (in a container this usually "
-                "means CAP_SYS_NICE is absent).",
-                node, error, gpuNode);
+                "KVCM2 host tier: mbind to NUMA node %d failed with errno %d; pages fall to first-touch placement%s.",
+                node, error, hint);
         }
-        return;
+        return NumaPolicyOutcome::kFallbackFirstTouch;
     }
     TLLM_LOG_INFO("KVCM2 host tier: pages bound to NUMA node %d (%s)", node,
         allowRemoteFallback ? "remote fallback allowed" : "strict");
+    return NumaPolicyOutcome::kBound;
 }
 
-} // namespace
+} // namespace detail
 
 HostMemBacking::HostMemBacking(size_t vmSize, HostMemBackingOptions const& options)
     : mUnit(hostMemSizeGranularity())

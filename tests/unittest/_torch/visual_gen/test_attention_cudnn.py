@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -20,6 +22,7 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.utils import unswizzle_sf
 from tensorrt_llm._torch.visual_gen.attention.backends import create_attention
+from tensorrt_llm._torch.visual_gen.attention.backends import cudnn as cudnn_backend
 from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import (
     CuDNNAttention,
     _quantize_mxfp8_qk,
@@ -57,6 +60,11 @@ def _require_cudnn(quant_dtype: str | None) -> None:
         pytest.skip("cuDNN attention backend requires CUDA.")
     if quant_dtype is not None and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("cuDNN FP8/MXFP8 SDPA requires a Blackwell-class GPU (sm100+).")
+    if quant_dtype is not None and torch.cuda.get_device_capability()[0] == 12:
+        if torch.cuda.get_device_capability()[1] != 0:
+            pytest.skip("cuDNN quantized SDPA is not supported on SM12x other than SM120.")
+        if quant_dtype == "mxfp8":
+            pytest.skip("cuDNN MXFP8 SDPA is not validated on SM120; only per-tensor FP8 is.")
 
 
 def _make_qkv(batch, num_heads, num_kv_heads, seq_q, seq_kv, head_dim, device):
@@ -206,6 +214,70 @@ def test_cudnn_backend_wires_validated_quant_dtype():
     assert attention.support_lse() and not attention.support_fused_qkv()
 
 
+FROST_ENV = "CUDNN_FRONTEND_ENABLE_FROST_ENGINES"
+
+
+def test_cudnn_sm120_rejects_mxfp8(monkeypatch):
+    """Only per-tensor FP8 is supported on SM120; MXFP8 is rejected up front (no GPU needed)."""
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    with pytest.raises(RuntimeError, match="only supports fp8"):
+        CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "mxfp8")
+
+
+@pytest.mark.parametrize("value", ["0", "false", "", "off"])
+def test_cudnn_sm120_fp8_rejects_disabled_frost(monkeypatch, value):
+    """An explicit disable of the FROST engines names the cause instead of failing at build."""
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    monkeypatch.setenv(FROST_ENV, value)
+    with pytest.raises(RuntimeError, match=FROST_ENV):
+        CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "fp8")
+    assert os.environ[FROST_ENV] == value
+
+
+@pytest.mark.parametrize("value", ["1", "true", "ON"])
+def test_cudnn_sm120_fp8_accepts_enabled_frost(monkeypatch, value):
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    monkeypatch.setenv(FROST_ENV, value)
+    CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "fp8")
+    assert os.environ[FROST_ENV] == value
+
+
+def test_cudnn_sm120_check_does_not_set_frost_env(monkeypatch):
+    """The compatibility check must not leave the opt-in set for the rest of the process."""
+    monkeypatch.setattr(cudnn_backend, "get_sm_version", lambda: 120)
+    # Record the original state first so teardown restores it even if it was absent.
+    monkeypatch.setenv(FROST_ENV, "1")
+    monkeypatch.delenv(FROST_ENV)
+    CuDNNAttention.check_hardware_compatibility(torch.device("cpu"), "fp8")
+    assert FROST_ENV not in os.environ
+
+
+@pytest.mark.parametrize(
+    "preset,inside,after",
+    [(None, "1", None), ("0", "0", "0"), ("1", "1", "1")],
+    ids=["unset", "explicit_0", "explicit_1"],
+)
+def test_cudnn_frost_engines_offered_is_scoped(monkeypatch, preset, inside, after):
+    """The FROST opt-in is set only while the graph builds; a user value is never changed."""
+    monkeypatch.setenv(FROST_ENV, "0")  # records the original state for teardown
+    if preset is None:
+        monkeypatch.delenv(FROST_ENV)
+    else:
+        monkeypatch.setenv(FROST_ENV, preset)
+    with cudnn_backend._frost_engines_offered():
+        assert os.environ.get(FROST_ENV) == inside
+    assert os.environ.get(FROST_ENV) == after
+
+
+def test_cudnn_frost_engines_restored_when_build_fails(monkeypatch):
+    monkeypatch.setenv(FROST_ENV, "0")
+    monkeypatch.delenv(FROST_ENV)
+    with pytest.raises(ValueError):
+        with cudnn_backend._frost_engines_offered():
+            raise ValueError("graph build failed")
+    assert FROST_ENV not in os.environ
+
+
 @pytest.mark.parametrize("num_kv_heads", [8, 2], ids=["mha", "gqa"])
 def test_cudnn_fp8_attention_with_fused_qkv(num_kv_heads):
     """Packed Q/K/V are quantized through the shared-scale path; separate ones are not.
@@ -252,3 +324,78 @@ def test_cudnn_fp8_attention_with_fused_qkv(num_kv_heads):
     ):
         cosine = F.cosine_similarity(a.flatten(), b.flatten(), dim=0).item()
         assert cosine > MIN_COSINE["fp8"], f"{what}: cosine similarity {cosine} too low"
+
+
+@pytest.mark.cpu_only
+def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Shape:
+        tag: str
+        num_pages: int = 0
+
+    CuDNNAttention.clear_graph_cache()
+    monkeypatch.setattr(CuDNNAttention, "_MAX_GRAPH_CACHE_ENTRIES", 2)
+    monkeypatch.setattr(
+        CuDNNAttention, "check_hardware_compatibility", classmethod(lambda cls, *a: None)
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
+    built: list[str] = []
+
+    def _fake_build(
+        quant_dtype: str | None,
+        shape: _Shape,
+        is_causal: bool,
+        sm_scale: float,
+        out_dtype: torch.dtype,
+        with_lse: bool,
+    ) -> str:
+        built.append(shape.tag)
+        return f"bundle:{shape.tag}"
+
+    monkeypatch.setattr(CuDNNAttention, "_build_graph", staticmethod(_fake_build))
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+    try:
+        dev = torch.device("cuda", 0)
+        s1, s2, s3, s4, s5, s6 = (
+            _Shape("s1"),
+            _Shape("s2"),
+            _Shape("s3"),
+            _Shape("s4"),
+            _Shape("s5"),
+            _Shape("s6"),
+        )
+        b1 = CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
+        b2 = CuDNNAttention._get_or_build_graph(None, s2, False, 1.0, torch.bfloat16, False, dev)
+        # Verify eager LRU refresh independently of capture protection:
+        # touch s1 eagerly so s2 becomes LRU, then insert s3 and confirm s2 is evicted.
+        assert (
+            CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
+            is b1
+        )
+        b3 = CuDNNAttention._get_or_build_graph(None, s3, False, 1.0, torch.bfloat16, False, dev)
+        assert b2 == "bundle:s2" and b3 == "bundle:s3"
+        assert len(CuDNNAttention._graph_cache) == 2
+        assert {k[2].tag for k in CuDNNAttention._graph_cache} == {"s1", "s3"}
+        # Pin s1 (cache hit) and s4 (cache miss); cap applies only to unpinned entries
+        # (2 pinned + at most 2 unpinned = 4 total).
+        capturing[0] = True
+        assert (
+            CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
+            is b1
+        )
+        b4 = CuDNNAttention._get_or_build_graph(None, s4, False, 1.0, torch.bfloat16, False, dev)
+        capturing[0] = False
+        assert b4 == "bundle:s4"
+        # Insert unpinned s5 and s6: oldest unpinned s3 is evicted while pinned s1, s4 remain.
+        CuDNNAttention._get_or_build_graph(None, s5, False, 1.0, torch.bfloat16, False, dev)
+        CuDNNAttention._get_or_build_graph(None, s6, False, 1.0, torch.bfloat16, False, dev)
+        assert len(CuDNNAttention._graph_cache) == 4
+        assert {k[2].tag for k in CuDNNAttention._graph_cache} == {"s1", "s4", "s5", "s6"}
+        assert built == ["s1", "s2", "s3", "s4", "s5", "s6"]
+    finally:
+        CuDNNAttention.clear_graph_cache()

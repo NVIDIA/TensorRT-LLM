@@ -66,6 +66,7 @@ def _llm(model_dir, checkpoint_format, generation_config="auto"):
             generation_config=generation_config,
         ),
         _hf_model_dir=None,
+        _is_remote_engine_frontend=False,
     )
 
 

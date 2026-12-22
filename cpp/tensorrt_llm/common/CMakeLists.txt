@@ -34,8 +34,8 @@ add_library(tllm::common_headers ALIAS tllm_common_headers)
 target_include_directories(tllm_common_headers INTERFACE ${API_INCLUDE_DIR}
                                                          ${PROJECT_SOURCE_DIR})
 
-add_library(tllm_common_error STATIC assert.cpp stringUtils.cpp
-                                     tllmException.cpp)
+add_library(tllm_common_error STATIC assert.cpp packageLocation.cpp
+                                     stringUtils.cpp tllmException.cpp)
 add_library(tllm::common_error ALIAS tllm_common_error)
 target_link_libraries(
   tllm_common_error

@@ -1562,6 +1562,19 @@ def main(*,
     binding_lib_file_name = binding_lib_dir.name
     install_file(binding_lib_dir, pkg_dir)
 
+    engine_v1_generated_src = (build_dir / "tensorrt_llm" / "nanobind" /
+                               "engine_wire" / "generated_py")
+    if not (engine_v1_generated_src / "common_pb2.py").is_file():
+        raise FileNotFoundError(
+            f"Generated trtllm.engine.v1 Python bindings missing at "
+            f"{engine_v1_generated_src}; CMake target engine_wire_proto "
+            "did not populate them.")
+    # Copy regular files (even in --linking_install_binary mode) so editable
+    # installs keep `_generated` decoupled from subsequent build_dir churn.
+    sync_tree(engine_v1_generated_src,
+              pkg_dir / "contracts" / "engine" / "v1" / "_generated",
+              hard_link=False)
+
     with (build_dir / "tensorrt_llm" / "deep_ep" /
           "cuda_architectures.txt").open() as f:
         deep_ep_cuda_architectures = f.read().strip().strip(";")
@@ -1673,6 +1686,45 @@ def main(*,
                 install_file(package_src / relative, package_dst / relative)
         for notice in ("LICENSE", "NOTICE"):
             install_file(msa_vllm_src.parents[1] / notice, package_dst / notice)
+
+    # Stage the MiniMax-M3.1 MSA v1 package of the FetchContent-patched msa_v1
+    # tree: the Q8KV4 sparse decode attention and decode indexer (the files they
+    # need from inference/msa_v1).
+    msa_v1_root = build_dir / "_deps" / "msa_v1-src"
+    msa_v1_src = msa_v1_root / "inference" / "msa_v1"
+    if not (msa_v1_src / "__init__.py").is_file():
+        raise FileNotFoundError(
+            f"MSA v1 package missing at {msa_v1_src}; CMake FetchContent for "
+            "msa_v1 did not populate the expected sources.")
+    msa_v1_dst = wheel_project_dir / "3rdparty" / "msa_v1_q8kv4"
+    if msa_v1_dst.is_symlink():
+        msa_v1_dst.unlink()
+    elif msa_v1_dst.exists():
+        rmtree(msa_v1_dst)
+    for relative in (
+            "__init__.py",
+            "_build_utils.py",
+            "_cache_layout.py",
+            "attention/__init__.py",
+            "attention/decode/__init__.py",
+            "attention/decode/q8kv4/__init__.py",
+            "attention/decode/q8kv4/interface.py",
+            "attention/decode/q8kv4/jit.py",
+            "indexer/__init__.py",
+            "indexer/decode/__init__.py",
+            "indexer/decode/plan.py",
+            "indexer/decode/plan_kernel.py",
+            "indexer/decode/q8kv4/__init__.py",
+            "indexer/decode/q8kv4/interface.py",
+            "indexer/decode/q8kv4/jit.py",
+    ):
+        (msa_v1_dst / relative).parent.mkdir(parents=True, exist_ok=True)
+        install_file(msa_v1_src / relative, msa_v1_dst / relative)
+    for relative in ("attention/decode/q8kv4/csrc",
+                     "indexer/decode/q8kv4/csrc"):
+        install_tree(msa_v1_src / relative, msa_v1_dst / relative)
+    for notice in ("LICENSE", "NOTICE"):
+        install_file(msa_v1_root / notice, msa_v1_dst / notice)
 
     if not skip_stubs:
         with working_directory(pkg_dir):

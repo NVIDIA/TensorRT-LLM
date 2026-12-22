@@ -2825,6 +2825,7 @@ def _worker_mnnvl_checkpoint_graph_replay(config: CommTestConfig) -> bool:
 
 def _mnnvl_workspace_is_mapped(communication) -> bool:
     if isinstance(communication, NVLinkOneSided):
+        assert isinstance(communication.mnnvl_mem, MnnvlMemory)
         return communication.mnnvl_mem.mapped
     workspaces = (MnnvlMoe.moe_workspace, MnnvlMoe.moe_prepare_workspace)
     assert any(workspace is not None for workspace in workspaces)
@@ -2863,6 +2864,8 @@ def _worker_mnnvl_engine_checkpoint_coordination(config: CommTestConfig) -> bool
     executor = object.__new__(PyExecutor)
     executor._sleep_wakeup_comm = sleep_wakeup_comm
     executor._sleep_wakeup_lock = threading.Lock()
+    executor._control_action_lock = threading.Lock()
+    executor.checkpoint = None
     executor._sleep_wakeup_listener_thread = None
     executor.control_request_barrier = threading.Event()
     executor.control_action_done = threading.Event()
@@ -2879,8 +2882,26 @@ def _worker_mnnvl_engine_checkpoint_coordination(config: CommTestConfig) -> bool
     executor._pp_rebalance_drain_iters = None
 
     class _ControlRequestQueue:
-        def enqueue_control_request(self, *, drain, control_id):
+        def checkpoint_admission_closed(self) -> bool:
+            """Keep ordinary memory sleep/wake independent of checkpoint mode."""
+            return False
+
+        def enqueue_control_request(
+            self,
+            *,
+            drain: bool = True,
+            control_id: str | None = None,
+            checkpoint_session: str | None = None,
+        ) -> None:
+            """Deliver a drained control sentinel to the emulated executor loop.
+
+            Args:
+                drain: Whether the control requires request retirement.
+                control_id: Identity broadcast to the peer schedulers.
+                checkpoint_session: Must be absent for ordinary memory sleep/wake.
+            """
             assert drain
+            assert checkpoint_session is None
             control_comm.bcast(control_id, root=0)
             executor._active_control_id = control_id
             executor.control_action_done.clear()
@@ -2931,6 +2952,8 @@ def _worker_mnnvl_engine_checkpoint_coordination(config: CommTestConfig) -> bool
                 action_error = None
                 try:
                     worker._multi_rank_sleep_wakeup(action, [ExecutorMemoryType.MODEL_ENGINE_MAIN])
+                    assert not executor._control_action_lock.locked()
+                    assert not executor.control_request_barrier.is_set()
                 except Exception as error:
                     action_error = error
                 control_comm.bcast(action_error is None, root=0)
@@ -3134,7 +3157,8 @@ class TestMoEComm:
         from nccl.ep import ExpertIdKind, LayoutInfo
 
         layout_info = LayoutInfo(recv_topk_idx_kind=ExpertIdKind.GLOBAL)
-        assert int(layout_info._lowpp.recv_topk_idx_kind) == int(ExpertIdKind.GLOBAL)
+        native_layout = layout_info._lowpp  # pyrefly: ignore [missing-attribute]
+        assert int(native_layout.recv_topk_idx_kind) == int(ExpertIdKind.GLOBAL)
         _run_full_test_group(mpi_pool_executor, group)
 
     @pytest.mark.threadleak(enabled=False)

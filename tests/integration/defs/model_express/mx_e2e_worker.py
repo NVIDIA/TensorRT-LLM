@@ -45,7 +45,6 @@ _PROMPT_TOKEN_IDS = (
 _MAX_NEW_TOKENS = 32
 # Engine limits fit each prompt plus generated tokens in `_MAX_SEQ_LEN`
 # and bound each iteration's token budget with `_MAX_NUM_TOKENS`.
-# Request arrival can still split the probe across executor batches.
 _MAX_SEQ_LEN = 128
 _MAX_NUM_TOKENS = 256
 # The image probe asks each question about each `--image`, so vision-language
@@ -57,7 +56,7 @@ _IMAGE_PROBE_QUESTIONS = (
     "Where could this picture have been taken?",
 )
 # Image prompts are a few hundred tokens each. Every role uses these same
-# limits, but request arrival still determines the executor batches.
+# limits; with `--exact-token-comparison` every role also runs one prompt at a time.
 _IMAGE_MAX_SEQ_LEN = 1024
 _IMAGE_MAX_NUM_TOKENS = 4096
 _PROBES = ("text", "image")
@@ -80,7 +79,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--exact-token-comparison",
         action="store_true",
-        help="Use deterministic attention for exact token comparisons",
+        help="Use deterministic attention and single-request batches for exact token comparisons",
     )
     parser.add_argument(
         "--probe",
@@ -100,6 +99,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     moe_group.add_argument("--moe-ep-size", type=int, default=1)
     moe_group.add_argument("--moe-disable-finalize-fusion", action="store_true")
+    parser.add_argument(
+        "--model-kwargs",
+        type=json.loads,
+        help="JSON object of checkpoint config overrides that every role of a row shares",
+    )
     eval_group = parser.add_argument_group(
         "eval", "Run an accuracy evaluator on the loaded model instead of the token probe"
     )
@@ -178,6 +182,8 @@ def _llm_kwargs(args: argparse.Namespace) -> dict[str, object]:
                 "kv_cache_config": KvCacheConfig(free_gpu_memory_fraction=args.eval_kv_fraction),
             }
         )
+    if args.model_kwargs:
+        kwargs["model_kwargs"] = args.model_kwargs
     if args.moe_ep_size != 1:
         kwargs["moe_expert_parallel_size"] = args.moe_ep_size
     # Collect every `MoeConfig` field first and build the config once, so one
@@ -365,7 +371,17 @@ def main() -> None:
         )
         prompts = _probe_prompts(llm, args)
         generate_started = time.perf_counter()
-        results = list(llm.generate(prompts, sampling_params=sampling_params))
+        if args.exact_token_comparison:
+            # One request at a time gives every role the same batch shapes, which exact
+            # token comparison needs. One call for all prompts leaves the batches to
+            # request arrival, which can differ between roles.
+            results = [
+                result
+                for prompt in prompts
+                for result in llm.generate([prompt], sampling_params=sampling_params)
+            ]
+        else:
+            results = list(llm.generate(prompts, sampling_params=sampling_params))
         generate_seconds = time.perf_counter() - generate_started
         payload: dict[str, object] = {
             "role": args.role,
