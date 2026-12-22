@@ -2162,8 +2162,13 @@ def test_warm_compiles_what_ungated_calls_of_its_geometry_launch(monkeypatch) ->
     monkeypatch.setattr(_sgg_mod, "_COMPILED", {})
     monkeypatch.setattr(_sgg_mod, "_PLANNED", set())
     first = _sgg_mod._num_sms(0) + 8
+    last = 60000
     spec = _sgg_mod._grouped(
-        dict(_sgg_mod._TEP2, slots=first), first, step=300, **_sgg_mod._TEP2_ROW
+        dict(_sgg_mod._TEP2, slots=first),
+        first,
+        last=last,
+        step=last // (first + 1),
+        **_sgg_mod._TEP2_ROW,
     )
     rpr, seed = spec["rows_per_request"], 6200
     args = _sgc_build(spec, seed)
