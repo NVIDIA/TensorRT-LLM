@@ -911,10 +911,6 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
                 continue
             ids = array("i", fresh[part])
             size = sys.getsizeof(part) + sys.getsizeof(ids)
-            # Evicting payloads does not release the allocated index and history.
-            if size + self._total_bytes - self._payload_bytes > budget:
-                continue
-
             # Hashes affect admission only. A hit on the oldest segment signals an
             # active rotation. Defer a displaced segment until it fits or returns
             # without another such hit, when it can displace idle history.
@@ -928,9 +924,19 @@ class BoundaryPrefixTokenCache(PrefixTokenCache):
                 del self._evicted[key]
 
             self._segments[part] = ids
-            self._total_chars += len(part)
-            self._payload_bytes += size
+            # Insertion can grow the index. Check its new size before evicting older entries.
+            if len(self._segments) > 1 and size + self._total_bytes - self._payload_bytes > budget:
+                self._segments.popitem()
+                if self._total_bytes > budget:
+                    # Removing a rejected entry can leave a larger index allocated.
+                    self._segments = self._segments.copy()
+            else:
+                self._total_chars += len(part)
+                self._payload_bytes += size
             while self._total_chars > limit or self._total_bytes > budget:
+                if len(self._segments) == 1 and self._evicted:
+                    self._evicted.clear()
+                    continue
                 text, old = self._segments.popitem(last=False)
                 self._total_chars -= len(text)
                 old_size = sys.getsizeof(text) + sys.getsizeof(old)

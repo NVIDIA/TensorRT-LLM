@@ -993,17 +993,31 @@ def test_media_cache_eviction() -> None:
     assert (tiny.hits, tiny.misses) == (0, 2)
 
 
-def test_media_cache_near_budget() -> None:
+@pytest.mark.parametrize(("turns", "tokens"), [(400, 22_500), (85, 24_302)])
+def test_media_cache_near_budget(turns: int, tokens: int) -> None:
     tokenizer = _media_tokenizer()
     cache = _media_cache(100_000)
-    history = "".join(f"turn {i}[INST]" for i in range(400))
-    # The 90,000 characters and 22,500 IDs fit alone but exceed the budget with the index.
-    large = "[xy]" * 22_500
+    history = "".join(f"turn {i}[INST]" for i in range(turns))
+    # The segment exceeds the budget with the index. Inserting entry 86 grows the index.
+    large = "[xy]" * tokens
     for text in (history, large, history):
         assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
         assert cache._total_bytes <= 200_000
     assert (cache.hits, cache.misses) == (1, 2)
-    assert "400/801 segments reused" in cache.summary()
+    assert f"{turns}/{2 * turns + 1} segments reused" in cache.summary()
+
+
+def test_media_cache_last_segment() -> None:
+    # A new history record must not displace the last segment that fits.
+    tokenizer = _media_tokenizer()
+    cache = _media_cache(100_000)
+    large = "[xy]" * 24_920
+    # Repeated rejected inserts can grow the index even with one resident entry.
+    rejected = "[xy]" * 24_931
+    for text in ("A" * 1000, large, large, *([rejected] * 5), large):
+        assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
+        assert cache._total_bytes <= 200_000
+    assert (cache.hits, cache.misses) == (2, 7)
 
 
 @pytest.mark.parametrize(("sessions", "min_hits"), [("XY", 2), ("ABCDE", 3), ("ABCDEF" * 2, 8)])
