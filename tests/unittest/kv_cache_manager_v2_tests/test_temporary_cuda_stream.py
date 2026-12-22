@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 _UTILS_PATH = Path(__file__).resolve().parent / "cuda_test_utils.py"
 
 
@@ -114,6 +116,7 @@ class _FakePool(cuda_test_utils.SimplePool):
         return super().get()
 
 
+@pytest.mark.cpu_only
 class TestStreamPoolExceptionSafety(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_stream_pool = cuda_test_utils.CachedCudaStream._pool
@@ -139,15 +142,17 @@ class TestStreamPoolExceptionSafety(unittest.TestCase):
         pool = _FakePool()
         cuda_test_utils.CachedCudaEvent._pool = pool
 
+        obj = cuda_test_utils.CachedCudaEvent.__new__(cuda_test_utils.CachedCudaEvent)
         with patch.object(
             cuda_test_utils.CachedCudaEvent, "_record", side_effect=RuntimeError("record failed")
         ):
-            with self.assertRaisesRegex(RuntimeError, "record failed") as ctx:
-                cuda_test_utils.CachedCudaEvent(cuda_test_utils.CudaStream(1))
-            # Check while the exception traceback may still hold references to `self`.
-            self.assertEqual(pool.outstanding_count, 0)
-            self.assertEqual(pool.cached_count, 1)
-            self.assertIsNotNone(ctx.exception)
+            with self.assertRaisesRegex(RuntimeError, "record failed"):
+                obj.__init__(cuda_test_utils.CudaStream(1))
+
+        # Verify explicit cleanup occurred in __init__, before obj.__del__ can run.
+        self.assertTrue(obj.is_closed())
+        self.assertEqual(pool.outstanding_count, 0)
+        self.assertEqual(pool.cached_count, 1)
 
     def test_temp_stream_init_pool_get_failure_allows_clean_del(self) -> None:
         pool = _FakePool(fail_get=True)
@@ -165,17 +170,19 @@ class TestStreamPoolExceptionSafety(unittest.TestCase):
         pool = _FakePool()
         cuda_test_utils.CachedCudaStream._pool = pool
 
+        obj = cuda_test_utils.TemporaryCudaStream.__new__(cuda_test_utils.TemporaryCudaStream)
         with patch.object(
             cuda_test_utils.TemporaryCudaStream,
             "wait_events",
             side_effect=RuntimeError("wait failed"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "wait failed") as ctx:
-                cuda_test_utils.TemporaryCudaStream([])
-            # Check while the exception traceback may still hold references to `self`.
-            self.assertEqual(pool.outstanding_count, 0)
-            self.assertEqual(pool.cached_count, 1)
-            self.assertIsNotNone(ctx.exception)
+            with self.assertRaisesRegex(RuntimeError, "wait failed"):
+                obj.__init__([])
+
+        # Verify explicit cleanup occurred in __init__, before obj.__del__ can run.
+        self.assertTrue(obj.is_closed())
+        self.assertEqual(pool.outstanding_count, 0)
+        self.assertEqual(pool.cached_count, 1)
 
     def test_temp_stream_exit_returns_stream_and_keeps_finish_event(self) -> None:
         stream_pool = _FakePool()
@@ -183,8 +190,9 @@ class TestStreamPoolExceptionSafety(unittest.TestCase):
         cuda_test_utils.CachedCudaStream._pool = stream_pool
         cuda_test_utils.CachedCudaEvent._pool = event_pool
 
-        with cuda_test_utils.TemporaryCudaStream([]) as s:
-            self.assertEqual(stream_pool.outstanding_count, 1)
+        with patch.object(cuda_test_utils.CachedCudaEvent, "_record"):
+            with cuda_test_utils.TemporaryCudaStream([]) as s:
+                self.assertEqual(stream_pool.outstanding_count, 1)
 
         self.assertTrue(s.is_closed())
         self.assertEqual(stream_pool.outstanding_count, 0)
