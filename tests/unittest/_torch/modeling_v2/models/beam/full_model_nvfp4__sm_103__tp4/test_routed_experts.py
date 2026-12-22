@@ -30,7 +30,9 @@ test_routed_experts.py
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -257,40 +259,68 @@ def test_grouped_dispatch_requires_compatible_scales(changes, expected):
 
 
 @cpu_only
-def test_reloading_independent_scales_keeps_the_checkpoint_values(monkeypatch):
+def test_reloading_independent_scales_keeps_the_checkpoint_values(monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+
+    from tensorrt_llm._torch.modeling_v2.models.beam._tp4 import component_bf16 as bf16
+    from tensorrt_llm._torch.modeling_v2.models.beam._tp4 import loader_bf16 as loader
+
     specs = {}
-    values = {}
+    tensors = {}
     for kind in ("up", "gate", "down"):
         for index in range(2):
             name = f"model.layers.3.mlp.experts.{index}.{kind}_proj"
             specs[name] = nvfp4.QuantSpec(name, (128, 128), 3, index, f"{kind}_proj", 0)
-            values[name + ".weight_scale_2"] = 1.0
-            values[name + ".input_scale"] = 1.0
+            tensors[name + ".weight_scale_2"] = torch.tensor(1.0)
+            tensors[name + ".input_scale"] = torch.tensor(1.0)
+            tensors[name + ".weight"] = torch.zeros(1, dtype=torch.uint8)
 
     banks = {}
 
     def bank(name, field):
         return banks.setdefault((name, field), torch.empty(2))
 
-    state = SimpleNamespace(
-        config={"num_experts": 2},
-        specs=specs,
-        bank=bank,
-        _shared_fc1={},
-        _grouped_layers=set(),
-        require_grouped_experts=False,
+    cls = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4
+    state = cls.__new__(cls)
+    torch.nn.Module.__init__(state)
+    state.config = {"num_experts": 2}
+    state.mapping = SimpleNamespace(rank=0, world_size=1)
+    state.rank, state.layers = 0, (3,)
+    state.schedule = SimpleNamespace(is_sparse=lambda layer: True)
+    state.specs, state.bank = specs, bank
+    state._check_diagnostics_agree = lambda: None
+    # Use real scalar reads but stand in for the full model schema and packed weight copies.
+    state._validate_catalog = lambda *_: {}
+    state._load_tensor = Mock(return_value={})
+    monkeypatch.setattr(bf16, "TileReader", lambda: loader.TileReader(tile_bytes=64, pin=False))
+    (tmp_path / "config.json").write_text(json.dumps(state.config))
+    shard = "weights.safetensors"
+    (tmp_path / loader.INDEX_FILE).write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, shard)})
     )
-    monkeypatch.setattr(nvfp4, "read_scalars", lambda *_: values)
-    load = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4._load_scalars
-    assert load(state, None, None, 3)["grouped_dispatch"]
-    values["model.layers.3.mlp.experts.1.up_proj.input_scale"] = 0.5
-    assert not load(state, None, None, 3)["grouped_dispatch"]
+    save_file(tensors, str(tmp_path / shard))
+
+    state.require_grouped_experts = True
+    previous = state.load(str(tmp_path))
+    assert previous["scalars"][3]["grouped_dispatch"]
+    assert previous["bytes_read"] == len(specs) * 2 * 4
+    state._load_tensor.reset_mock()
+    tensors["model.layers.3.mlp.experts.1.up_proj.input_scale"].fill_(0.5)
+    save_file(tensors, str(tmp_path / shard))
+    with pytest.raises(nvfp4.LoadError, match="layer 3.*disable decode CUDA graphs") as exc:
+        state.load(str(tmp_path))
+    assert isinstance(exc.value.__cause__, nvfp4.CheckpointFormatError)
+    state._load_tensor.assert_not_called()
+    assert state.usable and state.load_record is previous and state._grouped_layers == {3}
+    assert bank("layers.3.experts.up", "g").tolist() == [1.0, 1.0]
+
+    state.require_grouped_experts = False
+    record = state.load(str(tmp_path))
+    assert not record["scalars"][3]["grouped_dispatch"]
+    assert state._load_tensor.call_count == len(specs)
     assert state._grouped_layers == set()
     assert state._shared_fc1[3] == [True, False]
     assert bank("layers.3.experts.up", "g").tolist() == [1.0, 2.0]
-    state.require_grouped_experts = True
-    with pytest.raises(nvfp4.CheckpointFormatError, match="disable decode CUDA graphs"):
-        load(state, None, None, 3)
 
 
 def _swizzled(linear: torch.Tensor) -> torch.Tensor:

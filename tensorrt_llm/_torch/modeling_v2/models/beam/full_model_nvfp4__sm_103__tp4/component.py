@@ -27,15 +27,14 @@ the checkpoint's BF16/FP32 tensors copied byte for byte. The experts stay packed
 
 Loading streams bounded tiles straight into that storage and is a transaction: metadata
 (config.json, hf_quant_config.json, every index/header entry) is validated against the whole
-model before any storage changes, and the component is usable only after every rank loaded
-every selected tensor. Packed codes, block scales and derived scalars are all registered
-parameters.
+model and expert scales are checked for dispatch compatibility before any storage changes.
+The component is usable only after every rank loaded every selected tensor. Packed codes,
+block scales and derived scalars are all registered parameters.
 """
 
 from __future__ import annotations
 
 import hashlib
-import struct
 from typing import Mapping, Optional
 
 import torch
@@ -71,10 +70,6 @@ BANK_FIELDS = ("weight", "weight_scale", "input_scale", "weight_scale_2", "g", "
 _KINDS = tuple(p.removesuffix("_proj") for p in PROJECTIONS)
 
 FC1_KINDS = ("up", "gate")
-
-
-def _f32_bits(value: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", value))[0]
 
 
 def _supports_grouped_scales(scales: Mapping[str, Mapping[str, torch.Tensor]]) -> bool:
@@ -296,7 +291,9 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
             "source_sha256": digest.hexdigest() if digest is not None else None,
         }
 
-    def _load_scalars(self, catalog, reader, layer: int) -> dict:
+    def _read_layer_scales(
+        self, catalog: SafetensorsCatalog, reader: TileReader, layer: int
+    ) -> tuple[dict, bool]:
         experts = [s for s in self.specs.values() if isinstance(s, QuantSpec) and s.layer == layer]
         names = [s.name + suffix for s in experts for suffix in (".input_scale", ".weight_scale_2")]
         values = read_scalars(catalog, reader, names)
@@ -304,44 +301,44 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         if bad:
             raise CheckpointFormatError(f"non-finite or non-positive scalars: {bad[:4]}")
         n_experts = self.config["num_experts"]
-        shared = [False] * n_experts
         stored = {}
         for kind in _KINDS:
-            s = torch.empty(n_experts, dtype=torch.float32)
-            w2 = torch.empty(n_experts, dtype=torch.float32)
-            for e in range(n_experts):
-                p = f"model.layers.{layer}.mlp.experts.{e}.{kind}_proj"
-                s[e], w2[e] = values[p + ".input_scale"], values[p + ".weight_scale_2"]
-            stored[kind] = {"input_scale": s, "weight_scale_2": w2}
-            g = torch.ones(n_experts, dtype=torch.float32) / s
-            alpha = s * w2
-            bank = f"layers.{layer}.experts.{kind}"
-            for field, value in (
-                ("input_scale", s),
-                ("weight_scale_2", w2),
-                ("g", g),
-                ("alpha", alpha),
-            ):
-                self.bank(bank, field).copy_(value)
-        for e in range(n_experts):
-            p = f"model.layers.{layer}.mlp.experts.{e}."
-            shared[e] = _f32_bits(values[p + "gate_proj.input_scale"]) == _f32_bits(
-                values[p + "up_proj.input_scale"]
-            )
-        if _supports_grouped_scales(stored):
-            self._grouped_layers.add(layer)
-        elif self.require_grouped_experts:
+            prefix = [f"model.layers.{layer}.mlp.experts.{e}.{kind}_proj" for e in range(n_experts)]
+            stored[kind] = {
+                field: torch.tensor(
+                    [values[f"{p}.{field}"] for p in prefix], dtype=torch.float32, device="cpu"
+                )
+                for field in ("input_scale", "weight_scale_2")
+            }
+        # MV2-EXCEPTION(routing): only the checkpoint tensors reveal whether the grouped
+        # kernel can share scales. Reject incompatible graphs before loading bulk weights.
+        grouped = _supports_grouped_scales(stored)
+        if self.require_grouped_experts and not grouped:
             raise CheckpointFormatError(
                 f"Beam layer {layer} needs per-expert scales; disable decode CUDA graphs "
                 "to run this checkpoint with eager expert dispatch"
             )
-        else:
-            self._grouped_layers.discard(layer)
+        return stored, grouped
+
+    def _load_scalars(self, layer: int, stored: dict, grouped: bool) -> dict:
+        for kind, fields in stored.items():
+            s, w2 = fields["input_scale"], fields["weight_scale_2"]
+            bank = f"layers.{layer}.experts.{kind}"
+            for field, value in (
+                ("input_scale", s),
+                ("weight_scale_2", w2),
+                ("g", torch.ones_like(s) / s),
+                ("alpha", s * w2),
+            ):
+                self.bank(bank, field).copy_(value)
+        shared = (stored["gate"]["input_scale"] == stored["up"]["input_scale"]).tolist()
         self._shared_fc1[layer] = shared
+        if grouped:
+            self._grouped_layers.add(layer)
         return {
-            "scalars": len(values),
+            "scalars": sum(t.numel() for fields in stored.values() for t in fields.values()),
             "gate_up_input_scales_shared": sum(shared),
-            "grouped_dispatch": layer in self._grouped_layers,
+            "grouped_dispatch": grouped,
         }
 
     def _validate_catalog(
@@ -381,13 +378,17 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
         record.pop("slot")
         return record
 
-    def _load_extra(self, catalog: SafetensorsCatalog, reader: TileReader) -> dict:
-        scalars = {
-            layer: self._load_scalars(catalog, reader, layer)
+    def _read_expert_scales(self, catalog: SafetensorsCatalog, reader: TileReader) -> dict:
+        return {
+            layer: self._read_layer_scales(catalog, reader, layer)
             for layer in self.layers
             if self.schedule.is_sparse(layer)
         }
-        return {"scalars": scalars}
+
+    def _load_extra(self, scales: dict) -> dict:
+        return {
+            "scalars": {layer: self._load_scalars(layer, *data) for layer, data in scales.items()}
+        }
 
     # ------------------------------------------------------------------ computations
 
