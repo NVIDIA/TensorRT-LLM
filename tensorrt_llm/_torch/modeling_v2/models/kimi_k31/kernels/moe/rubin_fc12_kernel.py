@@ -809,7 +809,7 @@ by scheduler metadata rather than mapping values.
 """
 
 
-class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
+class Sm107KimiK31FusedFc12Kernel:
     """Rubin (SM107) fused FC1+FC2 persistent MoE kernel.
 
     The initial executable skeleton retains the proven 128dp FC1 data path.
@@ -4734,8 +4734,8 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         )
 
 
-Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.kernel.set_name_prefix(
-    Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.__name__,
+Sm107KimiK31FusedFc12Kernel.kernel.set_name_prefix(
+    Sm107KimiK31FusedFc12Kernel.__name__,
     remove_cutlass_symbol=True,
     keep_mangled_name=False,
 )
@@ -4754,3 +4754,5 @@ def fc12_counter_layout(num_tiles: int, die_sched: bool = False) -> Tuple[int, i
     fc1_at = (num_tiles + ints_per_line - 1) // ints_per_line * ints_per_line
     fc2_at = fc1_at + lines_per_phase * ints_per_line
     return fc1_at, fc2_at, fc2_at + lines_per_phase * ints_per_line
+
+Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel = Sm107KimiK31FusedFc12Kernel
