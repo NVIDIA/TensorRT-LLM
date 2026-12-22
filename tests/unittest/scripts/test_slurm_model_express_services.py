@@ -535,23 +535,25 @@ def _peer_install_environment(tmp_path: Path) -> tuple[Path, Path, Path, dict[st
     return job_netrc, copy, spool, environment
 
 
+# The test step's download ends while the peer step waits for it. The first pause of the wait
+# reports whether the peer step's copy is already gone, and deletes the job's netrc.
+_TEST_STEP_DOWNLOAD_DURING_THE_WAIT = """sleep() {
+    if [ -e "$ARTIFACTORY_NETRC" ]; then echo "WAIT copy=left"; else echo "WAIT copy=gone"; fi
+    rm -f "$MX_JOB_NETRC"
+}
+"""
+
+
 def test_peer_step_installs_only_after_the_test_step_deletes_the_job_netrc(
     launch, tmp_path: Path
 ) -> None:
     """The peer step deletes its copy at once, and then waits for the test step's download."""
-    job_netrc, copy, _spool, environment = _peer_install_environment(tmp_path)
-    marker = tmp_path / "copy-gone-first"
-    # The test step's download: it deletes the job's netrc a second after the peer step's.
-    deleter = subprocess.Popen(
-        ["bash", "-c", f"sleep 1; [ -e '{copy}' ] || touch '{marker}'; rm -f '{job_netrc}'"]
-    )
+    _job_netrc_path, _copy, _spool, environment = _peer_install_environment(tmp_path)
 
-    result = launch(_PEER_INSTALL, **environment)
+    result = launch(_TEST_STEP_DOWNLOAD_DURING_THE_WAIT + _PEER_INSTALL, **environment)
 
-    deleter.wait(timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert marker.exists()
-    assert result.stdout.strip() == "INSTALL job-netrc=gone"
+    assert result.stdout.splitlines() == ["WAIT copy=gone", "INSTALL job-netrc=gone"]
 
 
 def test_peer_step_stops_before_the_install_when_the_job_ends_first(launch, tmp_path: Path) -> None:

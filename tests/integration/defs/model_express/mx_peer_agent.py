@@ -21,8 +21,8 @@ was given at startup with the arguments of the request, and it reports the
 exit status of the worker through files. A request cannot change the program,
 and it can set only the environment variables that `ENVIRONMENT_KEY_PATTERN`
 admits. The agent runs one worker at a time: a request waits until the running
-worker has ended, so a worker that a failed row leaves behind cannot share the
-GPUs or ports of the next row's worker.
+worker and every process of its session have ended, so a worker that a failed
+row leaves behind cannot share the GPUs or ports of the next row's worker.
 
 Spool layout:
 
@@ -32,7 +32,8 @@ Spool layout:
   The log path must be in the spool.
 - `status/<id>.started`: the pid of the worker.
 - `status/<id>.exit`: `{"returncode": <int>, "error": <str or null>}`, written when the worker
-  ends or the agent rejects or cancels the request.
+  ends or the agent rejects or cancels the request. The error also names the processes of the
+  worker's session that survive SIGKILL; the agent then stops.
 - `status/<id>.kill`: written by pytest to stop the worker and every process of its session, or
   to cancel the request before the worker starts.
 - `shutdown`: written by the job to stop every worker and the agent.
@@ -74,6 +75,9 @@ POLL_INTERVAL_S = 0.5
 TERMINATE_GRACE_S = 30.0
 # Time before the agent kills the processes that a finished worker left in its session.
 LEFTOVER_GRACE_S = 5.0
+# Time that those processes get to end after SIGKILL. A GPU process can need some seconds to
+# release its memory.
+LEFTOVER_KILL_TIMEOUT_S = 60.0
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -114,11 +118,22 @@ def visible_gpu_ids() -> list[str]:
     return [line.strip() for line in listing.splitlines() if line.strip()]
 
 
+def _is_zombie(pid: int) -> bool:
+    """Whether the process has ended and waits only for its parent to reap it."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    # The state follows the command name, which is in parentheses and can hold spaces.
+    return stat[stat.rindex(")") + 2 :].startswith(("Z", "X"))
+
+
 def session_pids(session_id: int) -> list[int]:
-    """Return the pids of this user's processes in the session `session_id`.
+    """Return the pids of this user's live processes in the session `session_id`.
 
     A worker runs in its own session, so its MPI ranks and helpers stay in that
-    session even when they make their own process groups.
+    session even when they make their own process groups. A zombie holds no GPU
+    memory or port, and only its parent can remove it, so it does not count.
     """
     pids = []
     uid = os.getuid()
@@ -127,7 +142,7 @@ def session_pids(session_id: int) -> list[int]:
             continue
         pid = int(entry.name)
         try:
-            if entry.stat().st_uid == uid and os.getsid(pid) == session_id:
+            if entry.stat().st_uid == uid and os.getsid(pid) == session_id and not _is_zombie(pid):
                 pids.append(pid)
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
@@ -172,6 +187,8 @@ class PeerAgent:
         self.heartbeat_count = 0
         self.next_heartbeat = 0.0
         self.stop_requested = False
+        # Set when a worker's session survives SIGKILL; the agent then stops and exits with 1.
+        self.failed = False
 
     def run(self) -> int:
         self.requests.mkdir(parents=True, exist_ok=True)
@@ -204,7 +221,7 @@ class PeerAgent:
             self.stop_all_workers()
             write_atomic(self.spool / "agent.exit", "stopped\n")
             print("mx_peer_agent: stopped", flush=True)
-        return 0
+        return 1 if self.failed else 0
 
     def beat(self) -> None:
         now = time.monotonic()
@@ -292,12 +309,29 @@ class PeerAgent:
                 signal_session(worker.process.pid, signal.SIGKILL)
 
     def reap(self, worker: RunningWorker, returncode: int) -> None:
-        """Kill what the worker left in its session, then report its exit status."""
-        if session_pids(worker.process.pid):
+        """Kill what the worker left in its session, wait until it is gone, then report the exit.
+
+        The next request starts only after this, because a process of the session can still
+        hold GPU memory or a port. When processes survive LEFTOVER_KILL_TIMEOUT_S after
+        SIGKILL, the agent reports an error for the request and stops, so no later worker
+        shares their GPUs.
+        """
+        session = worker.process.pid
+        error = None
+        if session_pids(session):
             time.sleep(LEFTOVER_GRACE_S)
-            signal_session(worker.process.pid, signal.SIGKILL)
+            signal_session(session, signal.SIGKILL)
+            deadline = time.monotonic() + LEFTOVER_KILL_TIMEOUT_S
+            while (survivors := session_pids(session)) and time.monotonic() < deadline:
+                self.beat()
+                time.sleep(POLL_INTERVAL_S)
+            if survivors:
+                error = f"processes {survivors} of the worker's session survived SIGKILL"
+                print(f"mx_peer_agent: {worker.request_id}: {error}; stopping", flush=True)
+                self.failed = True
+                self.stop_requested = True
         del self.running[worker.request_id]
-        self.finish(worker.request_id, returncode, None)
+        self.finish(worker.request_id, returncode, error)
         print(f"mx_peer_agent: {worker.request_id} exited with {returncode}", flush=True)
 
     def finish(self, request_id: str, returncode: int, error: str | None) -> None:

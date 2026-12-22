@@ -969,8 +969,8 @@ class RemoteWorker:
         status = json.loads(exit_path.read_text(encoding="utf-8"))
         if status["error"] is not None:
             pytest.fail(
-                f"The mx_peer_agent.py on {self.agent.host} did not run {self.request_id}: "
-                f"{status['error']}"
+                f"The mx_peer_agent.py on {self.agent.host} reported an error for "
+                f"{self.request_id}: {status['error']}"
             )
         self.returncode = int(status["returncode"])
         return self.returncode

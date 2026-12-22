@@ -20,14 +20,16 @@ and check the spool protocol from the harness side: a worker's exit status
 and log, a stop request, the requests that the agent rejects, the end of the
 agent, a lost heartbeat, and the remote donor's ready/stop sequence. They also
 check that the agent runs one worker at a time and meanwhile cancels a queued
-request, and that a donor gets its stop and kill requests even when its agent
-stops reporting.
+request, that it reports a worker's end only after its whole session has ended,
+and that a donor gets its stop and kill requests even when its agent stops
+reporting.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -335,3 +337,79 @@ def test_donor_time_limit_counts_from_the_donor_start(tmp_path: Path) -> None:
     wait_for_donor(
         _RunningDonor(), ready_file, tmp_path / "donor.log", timeout_s=5, started_at=started - 10
     )
+
+
+class _EndedWorker:
+    """The process of a worker that has ended. Its pid names its session."""
+
+    pid = 4242
+
+    def poll(self) -> int:
+        return 0
+
+
+@pytest.mark.parametrize(
+    "leftover_survives", [False, True], ids=["leftover-ends", "leftover-survives"]
+)
+def test_agent_reports_a_worker_end_only_after_its_session_has_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leftover_survives: bool
+) -> None:
+    """A leftover process of the session gets SIGKILL, and the agent waits until it has gone.
+
+    A leftover that survives SIGKILL fails the request and stops the agent, so that no
+    later worker shares its GPUs.
+    """
+    agent = mx_peer_agent.PeerAgent(tmp_path / "spool", tmp_path / "worker.py")
+    agent.status.mkdir(parents=True)
+    worker = mx_peer_agent.RunningWorker("donor-0123abcd", _EndedWorker())
+    agent.running[worker.request_id] = worker
+    signals: list[tuple[int, int]] = []
+    looks_after_kill: list[int] = []
+
+    def session_pids(session: int) -> list[int]:
+        if not signals:
+            return [4243]
+        looks_after_kill.append(session)
+        # The kernel takes a moment to end a killed process.
+        return [4243] if leftover_survives or len(looks_after_kill) < 3 else []
+
+    monkeypatch.setattr(mx_peer_agent, "LEFTOVER_GRACE_S", 0)
+    monkeypatch.setattr(mx_peer_agent, "LEFTOVER_KILL_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(mx_peer_agent, "POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(mx_peer_agent, "session_pids", session_pids)
+    monkeypatch.setattr(
+        mx_peer_agent, "signal_session", lambda session, number: signals.append((session, number))
+    )
+
+    agent.reap(worker, 0)
+
+    assert signals == [(4242, signal.SIGKILL)]
+    assert worker.request_id not in agent.running
+    status = json.loads((agent.status / f"{worker.request_id}.exit").read_text())
+    if leftover_survives:
+        assert "processes [4243] of the worker's session survived SIGKILL" in status["error"]
+        assert agent.failed and agent.stop_requested
+    else:
+        assert status == {"returncode": 0, "error": None}
+        assert len(looks_after_kill) == 3
+        assert not agent.failed and not agent.stop_requested
+
+
+def test_session_pids_lists_live_processes_only() -> None:
+    """A zombie holds no GPU memory or port, so it does not keep the next worker waiting."""
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True
+    )
+    ended = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    try:
+        assert mx_peer_agent.session_pids(sleeper.pid) == [sleeper.pid]
+        deadline = time.monotonic() + 30
+        while not mx_peer_agent._is_zombie(ended.pid):
+            assert time.monotonic() < deadline, "the process did not end"
+            time.sleep(0.05)
+        # The ended process stays a zombie until this test reaps it.
+        assert mx_peer_agent.session_pids(ended.pid) == []
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+        ended.wait()
