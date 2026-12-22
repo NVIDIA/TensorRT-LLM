@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from typing import Protocol, TypeVar
 
 import torch
+from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm
 from tensorrt_llm._torch.attention.backends.interface import KVCacheParams
@@ -36,7 +37,7 @@ from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_ten
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._utils import str_dtype_to_binding, torch_dtype_to_str
-from tensorrt_llm.executor.mpi_session import MpiPoolSession
+from tensorrt_llm.executor.mpi_session import MpiPoolSession, _process_start_time
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
@@ -178,13 +179,10 @@ class _WaitableMPIPoolExecutor:
         # does not expose pending-future cancellation separately.
         del cancel_futures
         self._session.shutdown(wait=wait)
-
-
-def _create_mpi_pool(
-    world_size: int,
-    process_state: _PoolProcessState,
-) -> _WaitableMPIPoolExecutor:
-    return _WaitableMPIPoolExecutor(world_size, process_state)
+        # The session logs a warning if its exit deadline expires.
+        for pid, start in self._session._worker_identities:
+            if start is not None and _process_start_time(pid) == start:
+                raise TimeoutError(f"Helix MPI worker {pid} is still alive after shutdown.")
 
 
 class _MPIPoolGroup:
@@ -192,21 +190,25 @@ class _MPIPoolGroup:
 
     def __init__(
         self,
-        executor_factory: Callable[[int, _PoolProcessState], _Executor] = _create_mpi_pool,
+        executor_factory: Callable[[int, _PoolProcessState], _Executor] = _WaitableMPIPoolExecutor,
         process_state_factory: Callable[[], _PoolProcessState] = _capture_pool_process_state,
     ) -> None:
         self._executor_factory = executor_factory
         self._process_state_factory = process_state_factory
         self._executor: tuple[int, _PoolProcessSignature, _Executor] | None = None
         self._in_use_world_size: int | None = None
+        self._shutdown_pending = False
 
     def _shutdown_cached(self, *, suppress_errors: bool) -> None:
         entry = self._executor
         if entry is None:
             return
-        self._executor = None
+        # Keep a failed shutdown available for another exit check, never for reuse.
+        self._shutdown_pending = True
         try:
             entry[2].shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+            self._shutdown_pending = False
         except Exception as error:
             if not suppress_errors:
                 raise
@@ -220,7 +222,9 @@ class _MPIPoolGroup:
         process_state = self._process_state_factory()
         signature = _pool_process_signature(process_state)
         entry = self._executor
-        if entry is not None and (entry[0] != world_size or entry[1] != signature):
+        if entry is not None and (
+            self._shutdown_pending or entry[0] != world_size or entry[1] != signature
+        ):
             self._shutdown_cached(suppress_errors=False)
             entry = None
         if entry is None:
@@ -288,25 +292,17 @@ def shutdown_reusable_mpi_pools() -> None:
 @contextmanager
 def mpi_pool_executor(world_size: int) -> Iterator[_Executor]:
     """Yield a reusable 2/4-rank executor, or an isolated executor for other sizes."""
-    if os.environ.get("PYTEST_XDIST_WORKER") is not None:
-        raise RuntimeError(
-            "Helix MPI pool tests must run in pytest's no_xdist serial phase, "
-            "not inside an xdist worker."
-        )
-
-    if _active_mpi_pool_group is not None and world_size in _REUSABLE_WORLD_SIZES:
-        with _active_mpi_pool_group.executor(world_size) as executor:
+    if _active_mpi_pool_group is None or world_size not in _REUSABLE_WORLD_SIZES:
+        shutdown_reusable_mpi_pools()
+        with MPIPoolExecutor(max_workers=world_size, path=sys.path) as executor:
             yield executor
         return
 
-    if _active_mpi_pool_group is not None:
-        _active_mpi_pool_group.shutdown()
+    if os.environ.get("PYTEST_XDIST_WORKER") is not None:
+        raise RuntimeError("Reusable Helix MPI pools require pytest's no_xdist serial phase.")
 
-    executor = _create_mpi_pool(world_size, _capture_pool_process_state())
-    try:
+    with _active_mpi_pool_group.executor(world_size) as executor:
         yield executor
-    finally:
-        executor.shutdown(wait=True, cancel_futures=True)
 
 
 @contextmanager

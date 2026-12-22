@@ -712,4 +712,4 @@ def test_helix_alltoall_after_v_up_gemm_in_cuda_graph(world_size: int):
             *zip(*[(_alltoall_after_v_up_gemm, world_size, 20)] * world_size),
         )
         num_bad = list(results)
-    assert num_bad == [0] * world_size, f"wrong (token, source) rows per rank: {num_bad}"
+        assert num_bad == [0] * world_size, f"wrong (token, source) rows per rank: {num_bad}"

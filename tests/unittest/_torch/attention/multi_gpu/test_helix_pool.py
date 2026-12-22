@@ -19,6 +19,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TypeVar
+from unittest.mock import patch
 
 import _torch.attention.multi_gpu.helix_test_utils as helix_test_utils
 import pytest
@@ -29,6 +30,8 @@ from _torch.attention.multi_gpu.helix_test_utils import (
     _PoolProcessState,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 _ResultT = TypeVar("_ResultT")
 _PROCESS_STATE = _PoolProcessState(
     python_path=("test-path",),
@@ -38,16 +41,28 @@ _PROCESS_STATE = _PoolProcessState(
 )
 
 
+@pytest.fixture
+def _preserve_process_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Restore process state independently of the worker helper under test."""
+    monkeypatch.chdir(os.getcwd())
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    with patch.dict(os.environ):
+        yield
+
+
 class _FakeExecutor:
     def __init__(
         self,
         world_size: int,
         process_state: _PoolProcessState,
         failure_mode: str | None,
+        events: list[tuple[str, int]],
     ) -> None:
         self.world_size = world_size
         self.process_state = process_state
         self.failure_mode = failure_mode
+        self.events = events
         self.map_calls = 0
         self.shutdown_calls: list[tuple[bool, bool]] = []
 
@@ -70,11 +85,13 @@ class _FakeExecutor:
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         self.shutdown_calls.append((wait, cancel_futures))
+        self.events.append(("shutdown", self.world_size))
 
 
 class _FakeExecutorFactory:
     def __init__(self, failure_modes: tuple[str | None, ...] = ()) -> None:
         self._failure_modes = iter(failure_modes)
+        self.events: list[tuple[str, int]] = []
         self.executors: list[_FakeExecutor] = []
 
     def __call__(
@@ -86,7 +103,9 @@ class _FakeExecutorFactory:
             world_size,
             process_state,
             next(self._failure_modes, None),
+            self.events,
         )
+        self.events.append(("create", world_size))
         self.executors.append(executor)
         return executor
 
@@ -101,14 +120,19 @@ def test_mpi_pool_group_keeps_only_latest_world_size() -> None:
         assert second is first
     with group.executor(4) as third:
         assert third is not first
-        assert first.shutdown_calls == [(True, True)]
     with group.executor(2) as fourth:
         assert fourth is not first
         assert fourth is not third
-        assert third.shutdown_calls == [(True, True)]
 
-    assert [executor.world_size for executor in factory.executors] == [2, 4, 2]
     group.shutdown()
+    assert factory.events == [
+        ("create", 2),
+        ("shutdown", 2),
+        ("create", 4),
+        ("shutdown", 4),
+        ("create", 2),
+        ("shutdown", 2),
+    ]
     assert [executor.shutdown_calls for executor in factory.executors] == [
         [(True, True)],
         [(True, True)],
@@ -147,6 +171,7 @@ def test_mpi_pool_group_rebuilds_after_delayed_worker_failure() -> None:
     assert factory.executors[1].shutdown_calls == [(True, True)]
 
 
+@pytest.mark.usefixtures("_preserve_process_state")
 def test_mpi_pool_group_rebuilds_after_parent_state_changes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -211,6 +236,7 @@ def test_case_scoped_environment_does_not_rebuild_pool(
     group.shutdown()
 
 
+@pytest.mark.usefixtures("_preserve_process_state")
 def test_mpi_worker_initializer_replaces_process_state(tmp_path: Path) -> None:
     worker_directory = tmp_path / "worker"
     worker_directory.mkdir()
@@ -234,6 +260,7 @@ def test_mpi_worker_initializer_replaces_process_state(tmp_path: Path) -> None:
         assert tempfile.tempdir == worker_temp
 
 
+@pytest.mark.usefixtures("_preserve_process_state")
 def test_mpi_worker_initializer_preserves_process_local_runtime_state(tmp_path: Path) -> None:
     worker_directory = tmp_path / "worker"
     worker_directory.mkdir()
@@ -271,7 +298,7 @@ def test_mpi_worker_initializer_preserves_process_local_runtime_state(tmp_path: 
         assert "STALE_PARENT_VALUE" not in os.environ
 
 
-def test_create_mpi_pool_waits_for_worker_process_exit(
+def test_mpi_pool_group_waits_for_worker_process_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions = []
@@ -284,7 +311,8 @@ def test_create_mpi_pool_waits_for_worker_process_exit(
         ) -> None:
             self.n_workers = n_workers
             self.wait_shutdown = wait_shutdown
-            self.mpi_pool = _FakeExecutor(n_workers, _PROCESS_STATE, None)
+            self._worker_identities = ((101, b"first"), (102, b"second"))
+            self.mpi_pool = _FakeExecutor(n_workers, _PROCESS_STATE, None, [])
             self.initializer_calls: list[tuple[Callable[..., object], tuple[object, ...]]] = []
             self.shutdown_calls: list[bool] = []
             sessions.append(self)
@@ -302,7 +330,11 @@ def test_create_mpi_pool_waits_for_worker_process_exit(
             self.mpi_pool = None
 
     monkeypatch.setattr(helix_test_utils, "MpiPoolSession", _FakeMpiPoolSession)
-    executor = helix_test_utils._create_mpi_pool(2, _PROCESS_STATE)
+    starts = {102: b"second"}
+    monkeypatch.setattr(helix_test_utils, "_process_start_time", starts.get)
+    group = _MPIPoolGroup(process_state_factory=lambda: _PROCESS_STATE)
+    with group.executor(2) as executor:
+        assert list(executor.map(lambda value: value + 1, [1])) == [2]
     session = sessions[0]
 
     assert session.wait_shutdown is True
@@ -317,10 +349,21 @@ def test_create_mpi_pool_waits_for_worker_process_exit(
             ),
         )
     ]
-    assert list(executor.map(lambda value: value + 1, [1])) == [2]
 
-    executor.shutdown(wait=True, cancel_futures=True)
-    assert session.shutdown_calls == [True]
+    # A retry at the original size must not reuse the disconnected pool.
+    for size in (4, 2):
+        with pytest.raises(TimeoutError, match="worker 102"):
+            with group.executor(size):
+                pytest.fail("A worker still owns its GPU.")
+        assert len(sessions) == 1
+
+    starts[102] = b"recycled"
+    with group.executor(4) as replacement:
+        assert replacement is not executor
+    assert len(sessions) == 2
+    assert session.shutdown_calls and all(session.shutdown_calls)
+    group.shutdown()
+    assert sessions[1].shutdown_calls == [True]
 
 
 def test_isolated_executor_closes_cached_pool(
@@ -331,19 +374,19 @@ def test_isolated_executor_closes_cached_pool(
     with group.executor(2):
         pass
 
-    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
     monkeypatch.setattr(helix_test_utils, "_active_mpi_pool_group", group)
-    monkeypatch.setattr(helix_test_utils, "_create_mpi_pool", factory)
-    with helix_test_utils.mpi_pool_executor(1) as isolated:
-        assert factory.executors[0].shutdown_calls == [(True, True)]
-        assert isolated.world_size == 1
-
-    assert factory.executors[1].shutdown_calls == [(True, True)]
+    with patch.object(helix_test_utils, "MPIPoolExecutor") as pool:
+        with helix_test_utils.mpi_pool_executor(1) as isolated:
+            assert factory.executors[0].shutdown_calls == [(True, True)]
+            assert isolated is pool.return_value.__enter__.return_value
+        pool.assert_called_once_with(max_workers=1, path=sys.path)
+        pool.return_value.__exit__.assert_called_once()
 
 
 def test_mpi_pool_rejects_xdist_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     factory = _FakeExecutorFactory()
-    monkeypatch.setattr(helix_test_utils, "_create_mpi_pool", factory)
+    monkeypatch.setattr(helix_test_utils, "_active_mpi_pool_group", _MPIPoolGroup(factory))
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
 
     with pytest.raises(RuntimeError, match="no_xdist serial phase"):
@@ -353,6 +396,7 @@ def test_mpi_pool_rejects_xdist_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     assert factory.executors == []
 
 
+@pytest.mark.usefixtures("_preserve_process_state")
 def test_worker_process_state_is_restored_without_cuda(tmp_path: Path) -> None:
     environment_key = "TLLM_HELIX_POOL_STATE_TEST"
     original_environment = os.environ.get(environment_key)
