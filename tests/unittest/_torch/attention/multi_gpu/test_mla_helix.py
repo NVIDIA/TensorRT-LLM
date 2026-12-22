@@ -52,7 +52,6 @@ from tensorrt_llm._torch.distributed.ops import cp_allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import model_extra_attrs
-from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.mapping import CpType, Mapping
 
@@ -713,4 +712,4 @@ def test_helix_alltoall_after_v_up_gemm_in_cuda_graph(world_size: int):
             *zip(*[(_alltoall_after_v_up_gemm, world_size, 20)] * world_size),
         )
         num_bad = list(results)
-    assert num_bad == [0] * world_size, f"wrong (token, source) rows per rank: {num_bad}"
+        assert num_bad == [0] * world_size, f"wrong (token, source) rows per rank: {num_bad}"
