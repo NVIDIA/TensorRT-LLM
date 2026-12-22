@@ -2704,6 +2704,8 @@ class _TrackableBuffer(bytearray):
         ("ineligible_already_captured_breakable", False, False),
         ("ineligible_already_captured_decode", False, True),
         ("ineligible_locality_domain", False, True),
+        ("ineligible_env_disabled", False, False),
+        ("ineligible_runner_disabled", False, False),
     ],
 )
 def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
@@ -2713,7 +2715,10 @@ def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
     expect_serving_reclaimer: bool,
 ) -> None:
     """Free split eager-scratch storage before empty_cache() only when safe and uncaptured."""
-    monkeypatch.setenv("TRTLLM_RECLAIM_WORKSPACE", "1")
+    monkeypatch.setenv(
+        "TRTLLM_RECLAIM_WORKSPACE",
+        "0" if mode == "ineligible_env_disabled" else "1",
+    )
     config = decoder_config()
     model = DummyModel(torch.half)
     backend = Mock(
@@ -2728,7 +2733,7 @@ def test_warmup_releases_split_segment_only_for_eligible_eager_workspace(
     elif mode == "ineligible_already_captured_breakable":
         graphs.breakable_cuda_graph_runner = SimpleNamespace(captured_num_tokens=[128])
     engine = decoder_warmup(config, model=model, graphs=graphs)
-    engine._eager_workspace_reclaimable = True
+    engine._eager_workspace_reclaimable = mode != "ineligible_runner_disabled"
 
     with patch.object(TrtllmAttentionMetadata, "_post_init_with_buffers", lambda self, _b: None):
         metadata = TrtllmAttentionMetadata(
