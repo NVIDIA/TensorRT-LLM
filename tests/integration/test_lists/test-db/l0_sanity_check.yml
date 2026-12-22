@@ -31,8 +31,8 @@ l0_sanity_check:
     # Only the cases that depend on the installed package (bundled UCX/NIXL libraries). Each cache
     # transceiver wrapper library loads and unloads, and the Python transceiver transfers KV cache
     # through NIXL.
-    # Every list selects this file by -k: CBTS cannot match space-joined node IDs, and a node-ID entry
-    # in one list would hide the -k entries of the other lists when a waive changes.
+    # Every list selects test_kv_cache_transceiver.py by -k. CBTS cannot match space-joined node IDs. A
+    # node-ID entry in one list would hide the -k entries of other lists when a waive changes.
     - unittest/others/test_kv_cache_transceiver.py -k "test_cache_transceiver_wrapper_load_and_exit"
     - unittest/disaggregated/test_cache_transceiver_single_process.py -k "test_cache_transceiver[spec_off-v2-no_window-tp1_pp1]"
     - unittest/_torch/pyexecutor/test_model_loader_mx.py

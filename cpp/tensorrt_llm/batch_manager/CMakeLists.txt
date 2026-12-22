@@ -97,10 +97,7 @@ add_library(
   tllm_batch_scheduler STATIC agentTree.cpp capacityScheduler.cpp
                               microBatchScheduler.cpp noOpPeftCacheManager.cpp)
 add_library(tllm::batch_scheduler ALIAS tllm_batch_scheduler)
-target_link_libraries(
-  tllm_batch_scheduler
-  PUBLIC tllm::kv_cache_legacy
-  PRIVATE tllm::batch_context_progress)
+target_link_libraries(tllm_batch_scheduler PUBLIC tllm::kv_cache_legacy)
 target_include_directories(tllm_batch_scheduler
                            PRIVATE ${maybe_nvtx_includedir})
 
