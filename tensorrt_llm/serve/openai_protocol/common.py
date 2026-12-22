@@ -37,6 +37,18 @@ EarlyStopping: TypeAlias = Union[bool, Literal["never"]]
 
 def ensure_request_chat_template_allowed(request: Any,
                                          allow_request_chat_template: bool):
+    """Enforce permission for request-level template selection.
+
+    Args:
+        request: Request with optional ``chat_template`` and
+            ``chat_template_kwargs`` attributes. Direct values and mapping entries
+            named ``chat_template`` require permission unless they are ``None``.
+            Non-mapping kwargs are ignored.
+        allow_request_chat_template: Whether request-level templates are permitted.
+
+    Raises:
+        ValueError: The request supplies a template without permission.
+    """
     chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
     if (not allow_request_chat_template
             and (getattr(request, "chat_template", None) is not None or
