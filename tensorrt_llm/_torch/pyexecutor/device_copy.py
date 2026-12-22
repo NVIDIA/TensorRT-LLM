@@ -114,6 +114,10 @@ class CopySite(CopySiteEnum):
     # CUDAGraphRunner.replay: the step's input ids / position ids into the graph's static inputs.
     GRAPH_INPUT_IDS = ("graph.input_ids", Direction.D2D)
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
+    # Encoder positions can come from the host or the multi-item position kernel.
+    ENCODER_INPUT_IDS = ("encoder.input_ids", Direction.H2D)
+    ENCODER_POSITION_IDS = ("encoder.position_ids", Direction.H2D)
+    ENCODER_POSITION_IDS_D2D = ("encoder.position_ids_d2d", Direction.D2D)
     # Decoder inputs: host position ids.
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
     # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds

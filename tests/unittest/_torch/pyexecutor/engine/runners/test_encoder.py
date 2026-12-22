@@ -27,7 +27,9 @@ from tensorrt_llm._torch.modules.linear import (
     W4A8NVFP4FP8LinearMethod,
     W8A16FP8LinearMethod,
 )
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import EncoderCUDAGraphRunner
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.pyexecutor.engine.runners import encoder as encoder_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder import (
     EncoderConfig,
@@ -421,6 +423,38 @@ def test_encoder_runner_forwards_model_inputs_to_eager_preparation() -> None:
         model_inputs={"token_type_ids": token_type_ids},
         allow_cuda_graph=False,
     )
+
+
+def test_encoder_stages_tokens_before_host_or_device_positions() -> None:
+    class DevicePositions(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    runner = object.__new__(EncoderRunner)
+    runner._buffers = SimpleNamespace(
+        input_ids_cuda=torch.empty(3, dtype=torch.int),
+        position_ids_cuda=torch.empty(3, dtype=torch.int),
+    )
+    copier = Mock(wraps=device_copy.DeviceCopier(device_copy.CopyPlan(), torch.device("cpu")))
+    with (
+        device_copy.active(copier),
+        patch.object(encoder_module, "prefer_pinned", return_value=False),
+    ):
+        first = runner._stage_encoder_tokens([11, 12], [2], None, position_ids=[0, 1])
+        assert first["input_ids"].tolist() == [11, 12]
+        assert first["position_ids"].tolist() == [[0, 1]]
+        positions = torch.tensor([2, 3]).as_subclass(DevicePositions)
+        second = runner._stage_encoder_tokens([13, 14], [2], None, position_ids=positions)
+        assert second["input_ids"].tolist() == [13, 14]
+        assert second["position_ids"].tolist() == [[2, 3]]
+
+    assert [call.args[0] for call in copier.copy.call_args_list] == [
+        CopySite.ENCODER_INPUT_IDS,
+        CopySite.ENCODER_POSITION_IDS,
+        CopySite.ENCODER_INPUT_IDS,
+        CopySite.ENCODER_POSITION_IDS_D2D,
+    ]
 
 
 class _PaddingSafeScorer(torch.nn.Module):
