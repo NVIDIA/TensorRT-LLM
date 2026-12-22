@@ -2854,7 +2854,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             or self.kv_cache_manager.kv_connector_manager is not None
             or (
                 self.kv_cache_manager.enable_block_reuse
-                and self.kv_cache_manager.has_context_recovery is True
+                and (
+                    self.kv_cache_manager.has_context_recovery is True
+                    or (
+                        self.kv_cache_manager.mixed_precision_reuse != "strict"
+                        and req.context_remaining_length > self.max_num_tokens
+                    )
+                )
             )
             or self.draft_kv_cache_manager is not None
             or req.state_value != self._context_init_state_value

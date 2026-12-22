@@ -565,6 +565,7 @@ def make_kv_cache_manager(
         encoder_replay_tokens(req) if isinstance(req.py_ced_replay, EncoderReplay) else None
     )
     mgr.has_context_recovery = False
+    mgr.mixed_precision_reuse = "strict"
     mgr.can_evict = can_evict
     mgr._has_cp_helix = False
     mgr.inforward_snapshot_rows = 0
@@ -8030,12 +8031,24 @@ class TestSmallTokenBudgetChunking:
         assert req.context_chunk_size == 64
         assert sched.take_lost_kv_requests() == []
 
-    @pytest.mark.parametrize("has_context_recovery", [False, True])
+    @pytest.mark.parametrize(
+        "enable_block_reuse,has_context_recovery,mixed_precision_reuse",
+        [
+            pytest.param(False, False, "strict", id="no_reuse"),
+            pytest.param(False, True, "strict", id="recovery_without_reuse"),
+            pytest.param(True, False, "default", id="mixed_precision_default_fits_full_budget"),
+            pytest.param(True, False, "recompute", id="mixed_precision_recompute_fits_full_budget"),
+        ],
+    )
     def test_small_budget_waiting_first_chunk_skips_prepare_context(
-        self, has_context_recovery: bool
+        self,
+        enable_block_reuse: bool,
+        has_context_recovery: bool,
+        mixed_precision_reuse: str,
     ):
-        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=False)
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=enable_block_reuse)
         mgr.has_context_recovery = has_context_recovery
+        mgr.mixed_precision_reuse = mixed_precision_reuse
         sched = make_scheduler(mgr, max_num_tokens=128, ctx_chunk_config=(None, 256))
         gens = [make_gen_request(idx) for idx in range(32)]
         waiting = [make_ctx_request(100 + idx, context_remaining_length=100) for idx in range(8)]
@@ -8257,6 +8270,32 @@ class TestSmallTokenBudgetChunking:
         assert len(rejected) == 1
         assert rejected[0][0] is req
         assert "32 replay tokens" in rejected[0][1]
+
+    def test_mixed_precision_rematch_exceeding_small_budget_rejects_with_decodes(self):
+        mgr = make_kv_cache_manager(tokens_per_block=16, enable_block_reuse=True)
+        mgr.mixed_precision_reuse = "recompute"
+        # Probe reports 48 reusable tokens (48 uncached <= max_num_tokens=64), while
+        # prepare_context re-matches at 16 (80 uncached > 64) and must reject immediately.
+        mgr.probe_context_reuse.side_effect = lambda req: 48
+
+        def prepare(req, reuse_limit=None):
+            del reuse_limit
+            req.context_current_position = 16
+            req.context_remaining_length = 80
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 256))
+        req = make_ctx_request(0, context_remaining_length=96, prompt_len=96)
+        gens = [make_gen_request(10 + idx) for idx in range(20)]
+
+        out = sched.schedule_request([*gens, req], set())
+        rejected = sched.take_lost_kv_requests()
+
+        assert out.context_requests == []
+        assert len(rejected) == 1
+        assert rejected[0][0] is req
+        assert "requires 80 uncached tokens" in rejected[0][1]
 
     @pytest.mark.parametrize("max_num_tokens", [64, 65])
     def test_force_chunk_midchunk_snapshot_defers_on_leftover_budget(self, max_num_tokens: int):
