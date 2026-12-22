@@ -53,6 +53,8 @@ RETRY_BACKOFF_SECONDS = 5
 # Builds whose stage runs one test_info query selects when a cluster's tests are joined
 # to its stage runs; keeps the bool query well under OpenSearch's clause limit.
 CLUSTER_JOIN_BUILDS_PER_QUERY = 100
+# Padding below the cluster-mode test_info time bound, in milliseconds (one day).
+CLUSTER_TS_PADDING_MS = 86_400_000
 
 # A per-cluster file with fewer tests than this (after filtering) gives sharding
 # about as little timing data as no file at all, so it is not written.
@@ -296,7 +298,10 @@ def query_opensearch_durations(days, cluster=None, test_names=None):
                 for (job, build), stages in chunk
             ]
             _query_test_durations(
-                [{"bool": {"should": one_run, "minimum_should_match": 1}}],
+                [
+                    {"range": {"ts_created": {"gte": since_ms - CLUSTER_TS_PADDING_MS}}},
+                    {"bool": {"should": one_run, "minimum_should_match": 1}},
+                ],
                 f"tests of builds {i + 1}-{i + len(chunk)} of {len(builds)}",
                 totals,
                 test_names,
