@@ -1214,10 +1214,14 @@ when `TLLM_MOONCAKE_STORE_EGM=1` is set. The donor lends each share as whole 1 G
 `MC_*` variables EGM needs for the whole process before its first client. A late share that does not
 fit in one piece is lent as smaller segments, also on the node's other NUMA nodes, and what is
 still short is retried in the background. A segment the job's memory cgroup does not account for
-stops further lending on that rank, and so does a failed setup whose memory the cgroup did not see
-or could not measure. The server keeps the capacity it already lent. The node's other ranks pick up
-the stop after startup and around a synchronous late registration (`late_delay_seconds: 0`); a
-delayed late registration and background retries see only their own rank's stop.
+stops further lending on that rank. So does a failed setup whose node lost far more memory than the
+cgroup was charged, or any setup whose readings cannot be compared: no node reading, or a binding
+cgroup that appeared or changed during the setup. A usage reading that fails under a cgroup memory limit only
+ends the lend in progress; its shortfall is retried later. Without a cgroup memory limit, the donor reads what a failed
+setup kept from the node's obtainable memory. The server keeps the capacity it already lent. Only an
+uncharged segment or failed setup also stops the node's other ranks, which pick it up after startup and around a
+synchronous late registration (`late_delay_seconds: 0`); a delayed late registration and background
+retries see only their own rank's stop.
 
 `store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
 binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned

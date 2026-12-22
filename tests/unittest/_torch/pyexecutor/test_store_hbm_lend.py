@@ -179,6 +179,26 @@ def test_a_binding_that_cannot_mount_caller_memory_is_refused_at_start(monkeypat
     lend_mod.hbm_lend_binding_check(LendStore)
 
 
+def test_a_lend_that_leaves_the_device_below_its_reserve_is_given_back():
+    journal = []
+    frees = iter([30 * GIB, 7 * GIB])
+    lend = lend_mod.StoreHbmLend(
+        size=16 * GIB,
+        master=MASTER,
+        protocol="rdma",
+        device_name="mlx5_0",
+        metadata_server="P2PHANDSHAKE",
+        rank=3,
+        store_factory=functools.partial(LendStore, journal=journal),
+        allocate=lambda s, d, p: Buffer(s, d, p, journal),
+        free_memory=lambda device: next(frees),
+        device=lambda: 1,
+    )
+    with pytest.raises(RuntimeError, match="released"):
+        lend.mount("10.0.0.2")
+    assert journal[-3:] == [("unmount_segment", ["seg-a"], 0), ("free", POINTER), ("close",)]
+
+
 def test_a_buffer_that_cannot_be_freed_fails_retirement():
     journal = []
     lend = make_lend(journal)

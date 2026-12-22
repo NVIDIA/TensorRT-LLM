@@ -1447,7 +1447,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
     def _close_store_after_failed_start(self) -> None:
-        """Close the store of a worker whose start failed, which is never shut down."""
+        """Close the store of a worker whose start failed, which is never shut down.
+
+        Mooncake's ``close()`` clears the native client even when it reports a
+        failure, so a kept handle holds nothing usable; it is kept only so that
+        nothing else closes it again.
+        """
         if self._store is None:
             return
         try:

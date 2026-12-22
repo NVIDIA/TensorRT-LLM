@@ -323,9 +323,13 @@ class StoreHbmLend:
         }
         logger.info(f"{LOG_TAG}_MOUNTED {json.dumps(self.record, sort_keys=True)}")
         if free_after < self._reserve:
-            logger.warning(
-                f"{LOG_TAG}: device {device} has {free_after} bytes free after "
-                f"the lend, below the {self._reserve}-byte reserve"
+            # Something else took the memory meanwhile: give the lend back
+            # rather than leave the device below its reserve.
+            released = self.close()
+            raise RuntimeError(
+                f"{LOG_TAG}: device {device} has {free_after} bytes free after the lend, "
+                f"below the {self._reserve}-byte reserve; the lend was "
+                + ("released" if released else "not fully released (cleanup incomplete)")
             )
 
     def _release(self) -> Tuple[bool, str]:

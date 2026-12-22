@@ -2329,7 +2329,8 @@ def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:
 
     Ranks on one node lend from one memory budget, so a segment the job
     cgroup missed on any of them makes the accounting of all of them unsafe.
-    A collective: every rank calls it, and it is a no-op off EGM.
+    Only that uncharged stop is shared; other stops stay on their rank. A
+    collective: every rank calls it, and it is a no-op off EGM.
     """
     if not getattr(donor, "egm", False):
         return
