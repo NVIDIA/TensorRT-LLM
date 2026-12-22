@@ -972,9 +972,17 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             // Epilogue of this query: wait for its last PV and the softmax row statistics.
             int const gLast = g - 1;
             mbarWait(&sm.statsFull[item & 1], (item >> 1) & 1);
-            mbarWait(&sm.pvDone[gLast & 1][0], (gLast >> 1) & 1);
-            mbarWait(&sm.pvDone[gLast & 1][1], (gLast >> 1) & 1);
-            tcFenceAfter();
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+            constexpr bool kWaitPerHalf = kFp8Out && !kBf16Q;
+#else
+            constexpr bool kWaitPerHalf = false;
+#endif
+            if constexpr (!kWaitPerHalf)
+            {
+                mbarWait(&sm.pvDone[gLast & 1][0], (gLast >> 1) & 1);
+                mbarWait(&sm.pvDone[gLast & 1][1], (gLast >> 1) & 1);
+                tcFenceAfter();
+            }
             float const l = sm.rowSum[item & 1][head] + sm.rowSum[item & 1][head + 64];
             float const m = sm.rowMaxFinal[item & 1][head];
             mbarArrive(&sm.statsEmpty[item & 1]);
@@ -984,6 +992,13 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
 #pragma unroll
             for (int half = 0; half < 2; ++half)
             {
+                // PV commits each half separately. Read the first half while the second is still in flight.
+                // Both phases are observed before oEmpty lets the next query overwrite O.
+                if constexpr (kWaitPerHalf)
+                {
+                    mbarWait(&sm.pvDone[gLast & 1][half], (gLast >> 1) & 1);
+                    tcFenceAfter();
+                }
                 float o[128];
 #pragma unroll
                 for (int c = 0; c < 4; ++c)
