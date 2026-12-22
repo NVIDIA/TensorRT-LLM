@@ -569,17 +569,16 @@ def clear_retired_main_arenas(arenas: dict) -> None:
     """
     from tensorrt_llm._torch.memory_buffer_utils import release_guard
 
-    retired_devices: set[torch.device] = set()
-    for key, value in list(arenas.items()):
-        if (
-            isinstance(key, tuple)
-            and len(key) >= 2
-            and key[0] in (_RETIRED_RECORDS_CACHE_KEY, _RETIRED_OWNERS_CACHE_KEY)
-            and value
-        ):
-            device = key[1]
-            if isinstance(device, torch.device) and device.type == "cuda":
-                retired_devices.add(device)
+    retired_devices: set[torch.device] = {
+        key[1]
+        for key in list(arenas.keys())
+        if isinstance(key, tuple)
+        and len(key) >= 2
+        and key[0] in (_RETIRED_RECORDS_CACHE_KEY, _RETIRED_OWNERS_CACHE_KEY)
+        and isinstance(key[1], torch.device)
+        and key[1].type == "cuda"
+        and arenas.get(key)
+    }
 
     for device in retired_devices:
         torch.cuda.synchronize(device)
