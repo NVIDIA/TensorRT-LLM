@@ -1962,6 +1962,12 @@ def test_prims_ts_main_record_owners_outlive_growth_for_captured_graphs() -> Non
         read = bank[bank_rows.view(-1).long()]
         torch.testing.assert_close(read[valid], plain[valid], atol=0, rtol=0)
     del spoiler
+    graph.reset()
+    prims_bank.clear_retired_main_arenas(arenas)
+    assert (prims_bank._RETIRED_OWNERS_CACHE_KEY, device) not in arenas
+    # Subsequent eager-only owner growth must not re-populate retired owners.
+    prims_bank.main_record_owners(arenas, device, 6000)
+    assert (prims_bank._RETIRED_OWNERS_CACHE_KEY, device) not in arenas
 
 
 @pytest.mark.parametrize("mapped", [False, True], ids=["physical", "paged"])
@@ -2092,14 +2098,16 @@ def test_prims_ts_compaction_claims_dedup_owners(
 
 
 @torch.inference_mode()
-def test_prims_ts_selection_bank_storage_capacity() -> None:
+def test_prims_ts_selection_bank_storage_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
     """The selection bank is sized once for its largest planned tile and never moves under it.
 
-    A request for more rows than the retained storage holds replaces it and keeps the old
-    allocation alive for the CUDA Graphs that captured it; the reservation covers the bank of
-    the largest generation tile.
+    An eager-only replacement drops the old storage instead of pinning it; a storage
+    referenced during CUDA Graph capture is retired on growth and freed by
+    ``clear_retired_main_arenas`` once graphs are cleared.
     """
     from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_bank import (
+        _RETIRED_RECORDS_CACHE_KEY,
+        clear_retired_main_arenas,
         main_bank_reserved_rows,
         main_record_owners_reserved_rows,
         main_records_rows_limit,
@@ -2116,19 +2124,25 @@ def test_prims_ts_selection_bank_storage_capacity() -> None:
     # Never smaller than the reserved context bank rows, whatever the requested capacity.
     retained = main_records_storage(arenas, device, 1).untyped_storage()
     assert retained.nbytes() == main_bank_reserved_rows() * 512
-    # A larger tile: one allocation at the planned capacity, retaining the old storage.
-    rows, capacity = 768 * 512, 2048 * 512
+    # Eager-only growth drops the uncaptured old allocation rather than retiring it.
+    rows, capacity = 768 * 512, 1024 * 512
     large = main_records_storage(arenas, device, rows, capacity=capacity)
     assert large.shape == (rows, 512) and large.data_ptr() != small.data_ptr()
     assert large.untyped_storage().nbytes() == capacity * 512
-    assert any(
-        old.data_ptr() == small.data_ptr()
-        for value in arenas.values()
-        if isinstance(value, list)
-        for old in value
-    )
-    # Smaller tiles then reuse the large storage in place.
+    assert (_RETIRED_RECORDS_CACHE_KEY, device) not in arenas
+    # Simulate CUDA Graph capture touching `large`, then grow past it: `large` must be retired.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     assert main_records_storage(arenas, device, 192 * 512).data_ptr() == large.data_ptr()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    larger_rows = 1536 * 512
+    larger = main_records_storage(arenas, device, larger_rows, capacity=2048 * 512)
+    assert larger.data_ptr() != large.data_ptr()
+    retired = arenas.get((_RETIRED_RECORDS_CACHE_KEY, device), [])
+    assert any(old.data_ptr() == large.data_ptr() for old in retired)
+    clear_retired_main_arenas(arenas)
+    assert (_RETIRED_RECORDS_CACHE_KEY, device) not in arenas
+    # Smaller tiles then reuse the largest storage in place.
+    assert main_records_storage(arenas, device, 192 * 512).data_ptr() == larger.data_ptr()
     with pytest.raises(ValueError, match="selection bank"):
         main_records_storage(arenas, device, main_records_rows_limit() + 1)
     base = workspace_reservation_bytes(device, 64, 640, 768)

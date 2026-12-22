@@ -4458,6 +4458,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             visit(value)
         return total
 
+    def release_graph_arenas(self) -> None:
+        """Release retired PrimTS arenas kept alive only for captured CUDA graphs."""
+        arenas = getattr(self, "_csa2_prims_ts_arenas", None)
+        if not isinstance(arenas, dict) or not arenas:
+            return
+        from ._prims_ts_bank import clear_retired_main_arenas
+
+        clear_retired_main_arenas(arenas)
+
     def get_workspace_bytes(self) -> int:
         """Report retained GPU workspace once per storage, excluding KV pools."""
         values = [

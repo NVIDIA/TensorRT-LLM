@@ -1438,6 +1438,35 @@ class CSA2FlashMLA(CSA2ComputeCapabilities):
 class CSA2FlashInfer(CSA2ComputeCapabilities):
     """Module-owned FlashInfer plans and selected-row attention execution."""
 
+    # Layers execute sequentially on a device and disable split-KV, so every
+    # CSA2FlashInfer instance on a device shares one 8 MiB scratch workspace.
+    _shared_workspaces: dict[torch.device, torch.Tensor] = {}
+
+    @classmethod
+    def _get_workspace(cls, device: torch.device) -> torch.Tensor:
+        workspace = cls._shared_workspaces.get(device)
+        if workspace is None:
+            # Plans use fixed query geometry and disable split-KV.
+            workspace = torch.empty(8 * 1024 * 1024, dtype=torch.uint8, device=device)
+            cls._shared_workspaces[device] = workspace
+        return workspace
+
+    @classmethod
+    def release_shared_workspaces(cls, device_index: int | None = None) -> None:
+        """Release shared per-device FlashInfer scratch workspaces."""
+        from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+        with release_guard():
+            if device_index is None:
+                cls._shared_workspaces.clear()
+                return
+            for dev in [
+                d
+                for d in list(cls._shared_workspaces)
+                if d.type == "cuda" and (d.index == device_index or d.index is None)
+            ]:
+                cls._shared_workspaces.pop(dev, None)
+
     @dataclass
     class _Plan:
         wrapper: BatchPrefillWithRaggedKVCacheWrapper | BatchPrefillWithPagedKVCacheWrapper
@@ -1456,7 +1485,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
     def __init__(self, attention=None) -> None:
         self.attention = attention
         self._plans: dict[tuple[int, int, int, torch.device, float], CSA2FlashInfer._Plan] = {}
-        self._workspaces: dict[torch.device, torch.Tensor] = {}
+        self._workspaces = self._shared_workspaces
         self._paged_plans: dict[tuple, CSA2FlashInfer._Plan] = {}
 
     def __call__(
@@ -1488,11 +1517,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
                 capturing = torch.cuda.is_current_stream_capturing()
             if capturing:
                 raise RuntimeError("Warm up the CSA2 FlashInfer shape before CUDA Graph capture")
-            if q.device not in self._workspaces:
-                # Plans use fixed query geometry and disable split-KV.
-                self._workspaces[q.device] = torch.empty(
-                    8 * 1024 * 1024, dtype=torch.uint8, device=q.device
-                )
+            workspace = self._get_workspace(q.device)
             qo_host = torch.arange(count + 1, dtype=torch.int32, device="cpu")
             kv_host = qo_host * width
             # Geometry is fixed per cached plan. FA2's graph-mode scheduler
@@ -1500,7 +1525,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
             # in FlashInfer 0.6.18. Use the fixed (non-padded) scheduler; run()
             # remains capturable because these plans and buffers never resize.
             wrapper = BatchPrefillWithRaggedKVCacheWrapper(
-                self._workspaces[q.device],
+                workspace,
                 kv_layout="NHD",
                 backend="fa2",
                 use_cuda_graph=False,
@@ -1552,14 +1577,11 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         if plan is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm up CSA2 FlashInfer shared rows before graph capture")
-            if q.device not in self._workspaces:
-                self._workspaces[q.device] = torch.empty(
-                    8 * 1024 * 1024, dtype=torch.uint8, device=q.device
-                )
+            workspace = self._get_workspace(q.device)
             qo_host = torch.arange(count + 1, dtype=torch.int32, device="cpu")
             page_indices = indices.clamp_min(0).flatten().contiguous()
             wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                self._workspaces[q.device], kv_layout="NHD", backend="fa2", use_cuda_graph=False
+                workspace, kv_layout="NHD", backend="fa2", use_cuda_graph=False
             )
             wrapper.plan(
                 qo_host,
@@ -1609,10 +1631,11 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         query, values, selection, _, scale = inputs
         width = selection.shape[1] if shared else values.shape[1]
         key = (query.shape[0], query.shape[1], width, q.device, scale)
-        real_context = metadata.num_contexts > 0
-        if real_context:
-            # Whole eager phases have variable Q. Preserve plans that CUDA graphs
-            # warm up or capture, but do not retain every historical eager shape.
+        with torch.cuda.device(q.device):
+            capturing = torch.cuda.is_current_stream_capturing()
+        if not capturing and not metadata._csa2_graph_reserved:
+            # Eager context and generation phases have variable Q. Preserve plans that
+            # CUDA graphs warm up or capture, but do not retain every historical eager shape.
             for cache in (self._plans, self._paged_plans):
                 for previous, plan in tuple(cache.items()):
                     if previous != key and previous[1:] == key[1:] and not plan.protected:

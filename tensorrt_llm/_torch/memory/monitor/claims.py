@@ -397,6 +397,12 @@ def _collect_process_backend_workspaces(
     if isinstance(mp_claims, dict):
         _collect_nested_tensors(mp_claims, found, ATTENTION_WORKSPACE, device_index)
 
+    csa2_backend_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.sparse.csa2.backend")
+    csa2_fi_cls = getattr(csa2_backend_mod, "CSA2FlashInfer", None) if csa2_backend_mod else None
+    csa2_fi_ws = getattr(csa2_fi_cls, "_shared_workspaces", None) if csa2_fi_cls else None
+    if isinstance(csa2_fi_ws, dict):
+        _collect_nested_tensors(csa2_fi_ws, found, ATTENTION_WORKSPACE, device_index)
+
 
 def _prune_dead_owners_locked() -> None:
     """Drop dead weak references from ``_claimed_owners`` and reset the prune watermark."""

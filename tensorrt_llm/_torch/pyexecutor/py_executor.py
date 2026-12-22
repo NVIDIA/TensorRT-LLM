@@ -4319,6 +4319,12 @@ class PyExecutor:
                 "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
             if shared_expert is not None:
                 shared_expert.release_shared_activation_buffers()
+            csa2_backend = sys.modules.get(
+                "tensorrt_llm._torch.attention.backends.sparse.csa2.backend")
+            csa2_fi = getattr(csa2_backend, "CSA2FlashInfer",
+                              None) if csa2_backend else None
+            if csa2_fi is not None:
+                csa2_fi.release_shared_workspaces(device_index=device_index)
 
     def can_enqueue_requests(self) -> bool:
         """

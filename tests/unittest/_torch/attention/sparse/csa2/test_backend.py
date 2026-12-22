@@ -3009,10 +3009,14 @@ def test_fixed_plan_ignores_dirty_workspace_padding(monkeypatch):
         return tensor
 
     monkeypatch.setattr(torch, "empty", dirty_workspace)
-    attn = CSA2FlashInfer()
-    result = attn(q, kv, valid, sink, 512**-0.5)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(result, torch.zeros_like(q), atol=0, rtol=0)
+    CSA2FlashInfer.release_shared_workspaces()
+    try:
+        attn = CSA2FlashInfer()
+        result = attn(q, kv, valid, sink, 512**-0.5)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(result, torch.zeros_like(q), atol=0, rtol=0)
+    finally:
+        CSA2FlashInfer.release_shared_workspaces()
 
 
 @skip_pre_blackwell
@@ -4160,20 +4164,40 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
         return helper.forward_generation(query, metadata, args)
 
     key = lambda n: (n, heads, width, torch.device("cpu"), 512**-0.5)  # noqa: E731
-    phase(3, contexts=1)
-    capturing[0] = True
-    phase(3, contexts=1, graph_reserved=True)  # captured: must survive later eviction
-    capturing[0] = False
-    captured = helper._paged_plans[key(3)]
-    phase(1, contexts=0, graph_reserved=True)  # graph generation plan is protected as well
-    generation = helper._paged_plans[key(1)]
-    phase(6, contexts=0)  # eager generation (e.g. a mixed step) is not protected
-    for n in (2, 4, 5):
-        phase(n, contexts=1)
-        assert set(helper._paged_plans) == {key(3), key(1), key(n)}
-    assert helper._paged_plans[key(3)] is captured
-    assert helper._paged_plans[key(1)] is generation
-    assert plans == [3, 1, 6, 2, 4, 5]
+    CSA2FlashInfer.release_shared_workspaces()
+    try:
+        phase(3, contexts=1)
+        capturing[0] = True
+        phase(3, contexts=1, graph_reserved=True)  # captured: must survive later eviction
+        capturing[0] = False
+        captured = helper._paged_plans[key(3)]
+        phase(1, contexts=0, graph_reserved=True)  # graph generation plan is protected as well
+        generation = helper._paged_plans[key(1)]
+        # Pure eager generation steps must also evict previous unprotected plans.
+        for n in (6, 7):
+            phase(n, contexts=0)
+            assert set(helper._paged_plans) == {key(3), key(1), key(n)}
+        for n in (2, 4, 5):
+            phase(n, contexts=1)
+            assert set(helper._paged_plans) == {key(3), key(1), key(n)}
+        assert helper._paged_plans[key(3)] is captured
+        assert helper._paged_plans[key(1)] is generation
+        assert plans == [3, 1, 6, 7, 2, 4, 5]
+
+        # Multiple CSA2FlashInfer layer instances share one per-device workspace.
+        second_helper = CSA2FlashInfer()
+        second_helper.attention = helper.attention
+        selection[0] = torch.arange(2 * width, dtype=torch.int32).reshape(2, width) % 7
+        second_helper.forward_generation(
+            torch.zeros(2, heads * 512, dtype=torch.bfloat16),
+            SimpleNamespace(num_contexts=0, shared_plan=True, _csa2_graph_reserved=False),
+            AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only),
+        )
+        assert second_helper._workspaces is helper._workspaces
+        assert len(CSA2FlashInfer._shared_workspaces) == 1
+    finally:
+        CSA2FlashInfer.release_shared_workspaces()
+        assert len(CSA2FlashInfer._shared_workspaces) == 0
 
 
 @skip_pre_blackwell
