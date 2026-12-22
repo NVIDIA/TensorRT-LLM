@@ -106,6 +106,49 @@ def dflash_merge_future_block_attention(
     return merged.to(out_causal.dtype)
 
 
+def _ergo_decode_table(ops, query, pools, table, lengths):
+    """Expand this step's shared table once when all five native GQA layers use one layout."""
+    from ..attention.backends.fmha.trtllm_gen_prepared_decode import (
+        _expand_shared_gqa_block_table,
+        _gqa_pool_layout,
+        trtllm_gen_batch_decode_with_kv_cache,
+    )
+    from ..attention.backends.fmha.utils import pdl_wait_barrier
+
+    if (
+        ops.batch_decode_with_kv_cache is not trtllm_gen_batch_decode_with_kv_cache
+        or query.shape != (8, 4, 128)
+        or query.dtype != torch.bfloat16
+        or not isinstance(pools, (list, tuple))
+        or len(pools) != 5
+        or table.ndim != 2
+        or table.shape[0] != 1
+        or not table.shape[1]
+        or lengths.shape != (1,)
+        or any(
+            t.device != query.device or t.dtype != torch.int32 or not t.is_contiguous()
+            for t in (table, lengths)
+        )
+    ):
+        return table
+    # Pool views may have different page counts and base pointers. The subpage strides must match.
+    layout = None
+    for pool in pools:
+        if pool.shape[1:] != (2, 1, 32, 128) or not pool.is_contiguous():
+            return table
+        try:
+            current = _gqa_pool_layout(query, pool)[1:]
+        except ValueError:
+            return table
+        if layout is not None and current != layout:
+            return table
+        layout = current
+    assert layout is not None
+    expanded = _expand_shared_gqa_block_table(table, layout[-2], layout[-1])
+    pdl_wait_barrier(expanded)
+    return expanded
+
+
 def dflash_trtllm_windowed_block_attention(
     trtllm_gen_ops,
     query: torch.Tensor,
@@ -165,7 +208,7 @@ def dflash_trtllm_windowed_block_attention(
         max_q_len=None,
         cum_seq_lens_q=None,
         kv_cache_sf=None,
-        uses_shared_paged_kv_idx=True,
+        uses_shared_paged_kv_idx=block_tables.ndim == 2,
         bmm1_scale_log2=None,
         return_lse=merge_future,
         multi_ctas_kv_counter_buffer=counters,
@@ -690,6 +733,10 @@ class DFlashForCausalLM(nn.Module):
     _dflash_fused_indices = None
     _dflash_fused_qk_norm_rope = None
     _dflash_fused_qk_norm_rope_append = None
+    # The Ergo GQA drafter can project the stacked context K/V and append strided block rows.
+    _ergo_projections = False
+    _ergo_ctx_kv_linear = None
+    _ergo_block_store = None
     # Launch the TRTLLM-backend block attention with programmatic dependent launch.
     _dflash_attn_pdl = False
     # Fused AR + norm (see DFlashWorker.enable_fused_ar_norm): each row-parallel o_proj / down_proj skips its own
@@ -1696,7 +1743,8 @@ class DFlashForCausalLM(nn.Module):
         elif projected_hidden.dtype != weight_dtype:
             projected_hidden = projected_hidden.to(weight_dtype)
 
-        kv_flat = F.linear(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
+        project = self._ergo_ctx_kv_linear or F.linear
+        kv_flat = project(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
         # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...] keeps K and V contiguous
         # after the select() splits — no extra copy required.
         kv = kv_flat.view(N, L, 2, nkv, hd)
@@ -2229,9 +2277,9 @@ class DFlashForCausalLM(nn.Module):
         # Precompute RoPE cos/sin for the pure-PyTorch fallback path only.
         # The fused flashinfer path reads self._get_cos_sin_cache() inline.
         rope_dtype = hidden_states.dtype
-        q_rope = (
-            None if use_fused_rope else self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
-        )
+        q_rope = None
+        if not use_fused_rope and not (self._ergo_projections and use_fused_qk_norm_rope):
+            q_rope = self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
         # cache_seqlens BEFORE the block's K/V are stored.
@@ -2321,6 +2369,7 @@ class DFlashForCausalLM(nn.Module):
                 (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets).reshape(-1).long()
             )
 
+        decode_table = None
         residual = None
         has_block_conv = self.has_block_conv
         fuse_ar_norm = self._dflash_fused_ar_norm and not has_block_conv
@@ -2485,25 +2534,41 @@ class DFlashForCausalLM(nn.Module):
                 )
                 layer_cache = ctx_kv_cache[layer_idx]
                 if not kv_appended:
+                    k_rows = k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
-                    trtllm_gen_ops.append_paged_kv_cache(
-                        append_key=k_noise_bshd.reshape(
-                            -1, num_kv_heads_per_rank, head_dim
-                        ).contiguous(),
-                        append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
-                        batch_indices=append_batch_indices,
-                        positions=append_positions,
-                        paged_kv_cache=layer_cache,
-                        kv_indices=kv_indices,
-                        kv_indptr=kv_indptr,
-                        kv_last_page_len=kv_last_page_len,
-                        kv_layout="HND",
-                    )
+                    if self._ergo_block_store is None or not self._ergo_block_store(
+                        k_rows,
+                        v_rows,
+                        append_batch_indices,
+                        append_positions,
+                        kv_indices,
+                        kv_indptr,
+                        layer_cache,
+                        page_size,
+                    ):
+                        trtllm_gen_ops.append_paged_kv_cache(
+                            append_key=k_rows.contiguous(),
+                            append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
+                            batch_indices=append_batch_indices,
+                            positions=append_positions,
+                            paged_kv_cache=layer_cache,
+                            kv_indices=kv_indices,
+                            kv_indptr=kv_indptr,
+                            kv_last_page_len=kv_last_page_len,
+                            kv_layout="HND",
+                        )
                 out = torch.empty_like(Q_bshd)
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
                 if causal or window_left >= 0:
+                    if self._ergo_projections and causal and window_left >= 0:
+                        if decode_table is None:
+                            # Keep the original shared indices for block appends on this stream.
+                            decode_table = _ergo_decode_table(
+                                trtllm_gen_ops, q_flat, ctx_kv_cache, block_tables, seq_lens_after
+                            )
+                        block_tables = decode_table
                     dflash_trtllm_windowed_block_attention(
                         trtllm_gen_ops,
                         q_flat.view_as(Q_bshd),
