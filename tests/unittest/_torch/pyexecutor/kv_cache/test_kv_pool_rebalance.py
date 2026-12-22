@@ -1398,8 +1398,11 @@ class TestPpLoopDrainWiring:
         assert sampled["logits"].data_ptr() != logits.data_ptr()
         assert sampled[FULL_CONTEXT_LOGITS_KEY].data_ptr() != full_context_logits.data_ptr()
         torch.testing.assert_close(sampled["logits"], logits)
+        torch.testing.assert_close(sampled[FULL_CONTEXT_LOGITS_KEY], full_context_logits)
         logits.zero_()
+        full_context_logits.zero_()
         torch.testing.assert_close(sampled["logits"], torch.arange(6).reshape(2, 3))
+        torch.testing.assert_close(sampled[FULL_CONTEXT_LOGITS_KEY], torch.arange(12).reshape(4, 3))
         exe.sample_stream.wait_stream.assert_called_once_with(torch.cuda.current_stream())
         record_stream_mock.assert_called_once_with(sampled, exe.sample_stream)
         assert sampling_calls.mock_calls == [
