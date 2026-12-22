@@ -49,7 +49,17 @@ def test_fc1_default_off_invariant(monkeypatch):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "val, expected_max_m",
-    [("1", 32), ("true", 32), ("on", 32), ("4", 4), ("8", 8), ("12", 12), ("16", 16), ("24", 24), ("32", 32)],
+    [
+        ("1", 32),
+        ("true", 32),
+        ("on", 32),
+        ("4", 4),
+        ("8", 8),
+        ("12", 12),
+        ("16", 16),
+        ("24", 24),
+        ("32", 32),
+    ],
 )
 def test_fc1_switch_parsing(monkeypatch, val, expected_max_m):
     monkeypatch.setenv(T7.TINY_M_MOE_FC1_ENV, val)

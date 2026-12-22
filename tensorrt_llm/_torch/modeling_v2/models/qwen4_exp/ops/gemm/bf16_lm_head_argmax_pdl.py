@@ -1028,16 +1028,23 @@ class _Bf16LmHeadArgmaxKernel:
         best_o = _warp_max_u64_stride4(best_o)
         if r == 0:
             if (2 * q) < M:
-                _st_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + warp * M + 2 * q) * 8), best_e)
+                _st_shared_u64(
+                    sred_base + Int32((Int32(_WARP_RED_OFF) + warp * M + 2 * q) * 8), best_e
+                )
             if (2 * q + 1) < M:
-                _st_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + warp * M + 2 * q + 1) * 8), best_o)
+                _st_shared_u64(
+                    sred_base + Int32((Int32(_WARP_RED_OFF) + warp * M + 2 * q + 1) * 8), best_o
+                )
         cute.arch.sync_threads()
 
         if tidx < M:
             cta_b = _ld_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + tidx) * 8))
             for w_i in cutlass.range_constexpr(W - 1):
                 cta_b = _max_u64(
-                    cta_b, _ld_shared_u64(sred_base + Int32((Int32(_WARP_RED_OFF) + (w_i + 1) * M + tidx) * 8))
+                    cta_b,
+                    _ld_shared_u64(
+                        sred_base + Int32((Int32(_WARP_RED_OFF) + (w_i + 1) * M + tidx) * 8)
+                    ),
                 )
             _st_shared_u64(sred_base + Int32(tidx * 8), cta_b)
         cute.arch.sync_threads()
@@ -1100,7 +1107,9 @@ class _Bf16LmHeadArgmaxKernel:
             Int32, cute.make_layout(((M * SROW_BYTES) // 4,)), byte_alignment=128
         )
         sin_base = _smem_addr(s_in.iterator)
-        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + _WARP_RED_OFF + 4,)), byte_alignment=16)
+        s_red = smem.allocate_tensor(
+            Int64, cute.make_layout((W * M + _WARP_RED_OFF + 4,)), byte_alignment=16
+        )
         sred_base = _smem_addr(s_red.iterator)
         s_flag = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
         sflag_base = _smem_addr(s_flag.iterator)
@@ -1220,7 +1229,9 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
             Int32, cute.make_layout(((M * SROW_BYTES) // 4,)), byte_alignment=128
         )
         sin_base = _smem_addr(s_in.iterator)
-        s_red = smem.allocate_tensor(Int64, cute.make_layout((W * M + _WARP_RED_OFF + 4,)), byte_alignment=16)
+        s_red = smem.allocate_tensor(
+            Int64, cute.make_layout((W * M + _WARP_RED_OFF + 4,)), byte_alignment=16
+        )
         sred_base = _smem_addr(s_red.iterator)
         s_flag = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
         sflag_base = _smem_addr(s_flag.iterator)
@@ -1300,7 +1311,9 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
                     while rr < nranks:
                         gk = _max_u64(
                             gk,
-                            _ld_shared_u64(sred_base + Int32((Int32(_EXCH_OFF) + tidx * nranks + rr) * 8)),
+                            _ld_shared_u64(
+                                sred_base + Int32((Int32(_EXCH_OFF) + tidx * nranks + rr) * 8)
+                            ),
                         )
                         rr = rr + Int32(1)
                     _st_global_u32(out_id_ptr + Int64(tidx * 4), _key_to_token(gk))
