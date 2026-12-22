@@ -274,10 +274,12 @@ class World(m.GitHub):
                             }
                         }
                     }
+                assert "baseRefName" in query
                 return {
                     "data": {
                         "node": {
                             "headRefOid": pr["head"]["sha"],
+                            "baseRefName": pr["base"]["ref"],
                             "mergeStateStatus": self.state,
                             "isMergeQueueEnabled": any(
                                 rule["type"] == "merge_queue"
@@ -404,7 +406,7 @@ class World(m.GitHub):
                 merged=False,
                 user={"login": "maintainer"},
                 head={"sha": head},
-                base={"ref": "main"},
+                base={"ref": payload["base"]},
                 updated_at="2020-01-01T00:00:00Z",
                 html_url="https://github.com/NVIDIA/TensorRT-LLM/pull/99",
                 body=payload["body"],
@@ -2199,7 +2201,7 @@ def test_ci_comment_search_paginates_and_checks_author(world: World, same_actor:
     assert any("comments?per_page=100&page=2" in route for _, route, _ in world.calls)
 
 
-@pytest.mark.parametrize("change", ["closed", "head"])
+@pytest.mark.parametrize("change", ["closed", "head", "base"])
 def test_ci_request_rejects_changed_pr(world: World, change: str) -> None:
     world.fail_comment_before = True
     args = world.args(publish=True)
@@ -2209,13 +2211,26 @@ def test_ci_request_rejects_changed_pr(world: World, change: str) -> None:
     verified = copy.deepcopy(world.prs[99])
     if change == "closed":
         world.prs[99]["state"] = "closed"
-    else:
+    elif change == "head":
         world.prs[99]["head"]["sha"] = "b" * 40
+    else:
+        world.prs[99]["base"]["ref"] = "release/other"
     world.calls.clear()
     with pytest.raises(ValueError, match="closed or changed"):
         m._ensure_ci_skip(world, plan, verified)
     assert all(method == "GET" for method, _, _ in world.calls)
     assert not world.comments
+
+
+def test_auto_merge_rejects_retarget_after_ci_skip(world: World) -> None:
+    args = world.args(publish=True)
+    plan = m._make_plan(args, world)
+    pr = m._publish(args, world, plan)
+    world.prs[pr["number"]]["base"]["ref"] = "release/other"
+    checkpoint = len(world.calls)
+    with pytest.raises(ValueError, match="base changed"):
+        m._arm_auto_merge(world, plan, pr, "")
+    assert not world.writes_since(checkpoint)
 
 
 def test_generated_body_passes_repository_checklist(world: World) -> None:

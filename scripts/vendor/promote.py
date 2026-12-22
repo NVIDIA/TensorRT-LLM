@@ -941,6 +941,8 @@ def _verify_remote_commit(gh: GitHub, plan: Promotion, repo: str, sha: str) -> s
 
 
 def _verify_followup(gh: GitHub, plan: Promotion, pr: dict) -> str:
+    if pr["base"]["ref"] != plan.base_branch:
+        raise ValueError("Follow-up PR base changed; inspect the promotion before resuming.")
     if not pr.get("merged"):
         return _verify_remote_commit(gh, plan, gh.consumer_repo, pr["head"]["sha"])
     landed = _sha(pr["merge_commit_sha"])
@@ -1193,7 +1195,7 @@ def _report_merged(pr: dict) -> None:
 def _merge_status(gh: GitHub, pr: dict) -> dict:
     status_query = {
         "query": (
-            "query($id:ID!){node(id:$id){... on PullRequest{headRefOid mergeStateStatus "
+            "query($id:ID!){node(id:$id){... on PullRequest{headRefOid baseRefName mergeStateStatus "
             "isMergeQueueEnabled isInMergeQueue autoMergeRequest{enabledAt} merged closed}}}"
         ),
         "variables": {"id": pr["node_id"]},
@@ -1262,10 +1264,12 @@ def _disarm_on_rejection(gh: GitHub, pr: dict | None) -> Iterator[None]:
         raise
 
 
-def _checked_merge_status(gh: GitHub, pr: dict) -> dict:
+def _checked_merge_status(gh: GitHub, plan: Promotion, pr: dict) -> dict:
     node = _merge_status(gh, pr)
     if node["headRefOid"] != pr["head"]["sha"]:
         raise ValueError("Follow-up PR head changed; revalidate before enabling auto-merge.")
+    if node["baseRefName"] != plan.base_branch:
+        raise ValueError("Follow-up PR base changed; revalidate before enabling auto-merge.")
     return node
 
 
@@ -1278,7 +1282,7 @@ def _request_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> 
     queued_base = _check_auto_merge(gh)
     _check_current(gh, plan)
     number, head = pr["number"], pr["head"]["sha"]
-    node = _checked_merge_status(gh, pr)
+    node = _checked_merge_status(gh, plan, pr)
     if node["merged"]:
         _verify_followup(gh, plan, gh.get(f"repos/{gh.consumer_repo}/pulls/{number}"))
         return
@@ -1298,7 +1302,7 @@ def _request_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> 
                 "variables": {"input": {"pullRequestId": pr["node_id"], "expectedHeadOid": head}},
             },
         )
-        latest = _checked_merge_status(gh, pr)
+        latest = _checked_merge_status(gh, plan, pr)
         if latest["merged"]:
             _verify_followup(gh, plan, gh.get(f"repos/{gh.consumer_repo}/pulls/{number}"))
         elif not (latest["isInMergeQueue"] or latest["autoMergeRequest"]):
@@ -1350,11 +1354,12 @@ def _request_auto_merge(gh: GitHub, plan: Promotion, pr: dict, message: str) -> 
         saved = updated.get("auto_merge") or {}
         if (
             updated["head"]["sha"] != head
+            or updated["base"]["ref"] != plan.base_branch
             or saved.get("merge_method") != "squash"
             or saved.get("commit_title") != title
             or saved.get("commit_message", "").strip() != body.strip()
         ):
-            raise ValueError("Auto-merge message/head verification failed.")
+            raise ValueError("Auto-merge message/head/base verification failed.")
         print(f"Squash auto-merge enabled and message verified: {updated['html_url']}")
 
 
@@ -1405,7 +1410,11 @@ def _ensure_ci_skip(gh: GitHub, plan: Promotion, pr: dict) -> dict:
         _verify_followup(gh, plan, current)
         _report_merged(current)
         return current
-    if current["state"] != "open" or current["head"]["sha"] != pr["head"]["sha"]:
+    if (
+        current["state"] != "open"
+        or current["head"]["sha"] != pr["head"]["sha"]
+        or current["base"]["ref"] != plan.base_branch
+    ):
         raise ValueError("Follow-up PR closed or changed before the CI request; inspect it.")
     _check_current(gh, plan)
     _verify_remote_commit(gh, plan, gh.consumer_repo, current["head"]["sha"])
@@ -1536,6 +1545,7 @@ def _publish(
                 if (
                     current["state"] == "closed"
                     or current["head"]["sha"] != existing["head"]["sha"]
+                    or current["base"]["ref"] != plan.base_branch
                 ):
                     raise ValueError(
                         "Follow-up PR closed or changed while waiting; inspect before proceeding."
