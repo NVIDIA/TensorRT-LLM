@@ -33,12 +33,20 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05.mma import CollectorOp
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import (
     epilogue_smem_copy_and_partition,
     transform_partitioned_tensor_layout,
 )
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_gather_pipeline,
+    make_operand_pipeline,
+    release_accumulator_warp,
+    release_gather_warp,
+)
 from tensorrt_llm.quantization.utils.fp4_utils import float_to_ue5m3, ue5m3_to_float
 
 from ....kernels.rubin.ue5m3_utils import f32_to_ue5m3, ue5m3_to_f32
@@ -1469,7 +1477,9 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             len(self.sfa_transform_warp_id) * self.threads_per_warp * cta_v_size,
         )
         sfa_transform_pipeline_consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
-        sfa_transform_pipeline = pipeline.PipelineAsyncUmma.create(
+        sfa_transform_pipeline = make_operand_pipeline(
+            pipeline.PipelineAsyncUmma,
+            tmem=True,
             barrier_storage=storage.sfa_transform_mbar_ptr.data_ptr(),
             num_stages=self.num_sfa_tmem_stage,
             producer_group=sfa_transform_pipeline_producer_group,
@@ -1485,16 +1495,16 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         if cutlass.const_expr(self.a_path == "cpasync"):
             # cpasync-A: A producer = 128 threads (4 gather_a warps) issuing
             # cp.async.cg.16B; each thread arrives once per stage. Consumer =
-            # MMA (UMMA), 1 thread.
+            # local gather relay and MMA, one arrival each.
             a_pipeline_producer_group = pipeline.CooperativeGroup(
                 pipeline.Agent.Thread,
                 self.threads_per_warp * len(self.gather_a_warp_id),
             )
-            a_pipeline = PipelineCpAsyncUmma.create(
+            a_pipeline = make_gather_pipeline(
+                PipelineCpAsyncUmma,
                 barrier_storage=storage.a_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 producer_group=a_pipeline_producer_group,
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
                 cta_layout_vmnk=cluster_layout_vmnk,
                 defer_sync=True,
             )
@@ -1507,7 +1517,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                     pipeline.Agent.Thread,
                     self.threads_per_warp * cta_v_size,
                 )
-                a_sync_transform_pipeline = pipeline.PipelineAsyncUmma.create(
+                a_sync_transform_pipeline = make_operand_pipeline(
+                    pipeline.PipelineAsyncUmma,
                     barrier_storage=storage.a_sync_transform_mbar_ptr.data_ptr(),
                     num_stages=self.num_ab_stage,
                     producer_group=a_sync_transform_pipeline_producer_group,
@@ -1525,7 +1536,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             b_pipeline_consumer_group = pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, num_tma_producer
             )
-            b_pipeline = pipeline.PipelineTmaUmma.create(
+            b_pipeline = make_operand_pipeline(
                 barrier_storage=storage.b_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 producer_group=b_pipeline_producer_group,
@@ -1547,7 +1558,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             ab_pipeline_consumer_group = pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, num_tma_producer
             )
-            ab_pipeline = pipeline.PipelineTmaUmma.create(
+            ab_pipeline = make_operand_pipeline(
                 barrier_storage=storage.ab_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 producer_group=ab_pipeline_producer_group,
@@ -1563,7 +1574,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -2004,6 +2015,9 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                     tile_info_consumer_state.advance()
 
                 a_pipeline.producer_tail(a_producer_state)
+                # Retire outstanding copies once, after the last stage is returned.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
             # tma-A: 4 warps × elect-one issuing TMA gather4. Each warp owns
             # 1/4 of the M rows and issues n_gather_per_warp gather4 calls
@@ -2343,6 +2357,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                         # frees it after consuming). Done after LDS so the
                         # SMEM→RMEM stage isn't blocked on TMEM availability.
                         sfa_transform_pipeline.producer_acquire(sfa_transform_producer_state)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # STTM via inline PTX. tCtSFA_layout cols (sf_vec_size 16;
                         # sf_vec_size 32 has 2 K-groups and halves of 8 cols):
@@ -2375,6 +2390,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                         # Make TMEM stores visible to UMMA, then commit the
                         # transform pipeline producer slot.
                         cute.arch.fence_view_async_tmem_store()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         sfa_transform_pipeline.producer_commit(sfa_transform_producer_state)
                         sfa_transform_producer_state.advance()
 
@@ -2431,10 +2447,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                     a_sync_transform_producer_state.reset_count()
 
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        # Wait per-CTA A full → commit cluster-wide A sync-transform
-                        # full. We do NOT release a_pipeline here; MMA owns its
-                        # consumer_release so each CTA's producer sees the empty arrive.
+                        # Publish each local gather to the MMA leader through the relay.
                         a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        release_gather_warp(a_pipeline, a_consumer_state)
                         a_sync_transform_pipeline.producer_commit(a_sync_transform_producer_state)
                         a_sync_transform_producer_state.advance()
                         a_consumer_state.advance()
@@ -2782,6 +2798,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                                 )
                             else:
                                 a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
+                                cute.arch.fence_proxy("async.shared", space="cta")
+                                release_gather_warp(a_pipeline, a_consumer_state)
                             b_pipeline.consumer_wait(b_consumer_state, peek_b_full_status)
                             a_stage_idx = a_consumer_state.index
                             b_stage_idx = b_consumer_state.index
@@ -2796,6 +2814,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                         sfa_transform_pipeline.consumer_wait(
                             sfa_transform_consumer_state, peek_sfa_full_status
                         )
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # Rebuild tCtSFA pointing at the current SFA TMEM
                         # stage (transform warps rotate through stages;
@@ -3189,9 +3208,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                                 # release; the next MMA cannot overwrite the
                                 # remaining, nonshared half.
                                 if out_n_idx == 0:
-                                    cute.arch.fence_view_async_tmem_load()
-                                    with cute.arch.elect_one():
-                                        acc_pipeline.consumer_release(acc_consumer_state)
+                                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                                     acc_consumer_state.advance()
                             cute.copy(tiled_copy_t2r, tTR_tAcc_mn_second, tTR_rPackedSecond)
                         else:
@@ -3207,9 +3224,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                             self.use_overlap_accum and not self.use_first_second_release
                         ):
                             if out_n_idx == 0:
-                                cute.arch.fence_view_async_tmem_load()
-                                with cute.arch.elect_one():
-                                    acc_pipeline.consumer_release(acc_consumer_state)
+                                release_accumulator_warp(acc_pipeline, acc_consumer_state)
                                 acc_consumer_state.advance()
 
                         # The two load buffers become the logical up/gate
@@ -3435,8 +3450,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
                 # released early inside the subtile loop; skip the final one.
                 #
                 if cutlass.const_expr(not self.use_overlap_accum):
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                 #
@@ -4418,6 +4432,13 @@ class Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel:
             epilogue_op=epilogue_op,
             c_sf_n_tile_offset=c_sf_n_tile_offset,
         )
+
+
+Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel.kernel.set_name_prefix(
+    Sm107BlockScaledContiguousGatherGroupedGemmActFusionKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

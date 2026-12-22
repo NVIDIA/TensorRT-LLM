@@ -45,6 +45,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05.mma import CollectorOp
 from cutlass.cute.testing import assert_ as runtime_assert
 from . import manual_mma_128dp  # packaging: bare `import manual_mma_128dp` -> relative for trtllm package (kernel logic unchanged)
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline, release_accumulator
 from ..cutedsl_megamoe.helpers.cluster_pipeline import (
     consumer_release_cluster,
     consumer_wait_cluster,
@@ -3033,7 +3034,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -5290,7 +5291,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 #
                 # Async arrive accumulator buffer empty.
                 #
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 #
@@ -5380,8 +5381,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             )
                         cute.arch.fence_proxy("async.shared", space="cta")
 
-                cute.arch.fence_view_async_tmem_load()
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 for m_iter_idx in cutlass.range(m_iter_cnt):
@@ -6126,3 +6126,10 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc1_c_major,
             fc2_c_major,
         )
+
+
+Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.kernel.set_name_prefix(
+    Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

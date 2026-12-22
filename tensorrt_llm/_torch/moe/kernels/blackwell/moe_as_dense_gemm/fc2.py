@@ -30,6 +30,11 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     vectorized_atomic_add_fp16x8,
     vectorized_atomic_add_fp32x2,
 )
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_operand_pipeline,
+    release_accumulator_warp,
+)
 
 """
 This example provides an experimental implementation of the SM100 batched dense blockscaled
@@ -788,7 +793,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        ab_pipeline = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = make_operand_pipeline(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=ab_pipeline_producer_group,
@@ -803,7 +808,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1698,8 +1703,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             )
 
                         # Async arrive accumulator buffer empty
-                        with cute.arch.elect_one():
-                            acc_pipeline.consumer_release(acc_consumer_state)
+                        release_accumulator_warp(acc_pipeline, acc_consumer_state)
                         acc_consumer_state.advance()
 
                         peek_acc_full_status = cutlass.Boolean(1)
@@ -1797,8 +1801,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             )
 
                         # Async arrive accumulator buffer empty
-                        with cute.arch.elect_one():
-                            acc_pipeline.consumer_release(acc_consumer_state)
+                        release_accumulator_warp(acc_pipeline, acc_consumer_state)
                         acc_consumer_state.advance()
 
                         peek_acc_full_status = cutlass.Boolean(1)
@@ -2752,6 +2755,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             can_implement = False
 
         return can_implement
+
+
+Sm100BlockScaledPersistentDenseGemmKernel.kernel.set_name_prefix(
+    Sm100BlockScaledPersistentDenseGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

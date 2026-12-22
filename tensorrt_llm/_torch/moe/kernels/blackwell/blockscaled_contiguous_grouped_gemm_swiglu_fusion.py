@@ -47,6 +47,7 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     is_power_of_2,
     silu_f32,
 )
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline, release_accumulator
 
 """
 High-performance persistent blockscaled contiguous grouped dense GEMM (C = alpha * (SFA * A) * (SFB * B)) example for
@@ -884,7 +885,7 @@ class Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1753,8 +1754,7 @@ class Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel:
                     if cutlass.const_expr(self.overlapping_accum):
                         if subtile_idx // 2 == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_pipeline.consumer_release(acc_consumer_state)
+                            release_accumulator(acc_pipeline, acc_consumer_state)
                             acc_consumer_state.advance()
 
                     acc_vec_up = tTR_rAcc_up.load()
@@ -1994,7 +1994,7 @@ class Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel:
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                 #
@@ -2713,6 +2713,13 @@ class Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel:
             stream=stream,
             epilogue_op=epilogue_op,
         )
+
+
+Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel.kernel.set_name_prefix(
+    Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

@@ -79,6 +79,14 @@ from cutlass.pipeline import (
 from cutlass.pipeline.sm90 import MbarrierArray
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_gather_pipeline,
+    make_operand_pipeline,
+    release_accumulator,
+    release_gather_warp,
+)
+
 # Packaged as an intra-package module in TensorRT-LLM.
 from . import fused_fc12_mxfp8_blackwell_compat as sm100_compat
 
@@ -2752,13 +2760,13 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         # single CpAsyncUmma pipeline.
         if cutlass.const_expr(self.a_path == "tma"):
             # One elect-one arrive (with expected_tx) per gather warp per stage.
-            fc1_a_pipeline = PipelineTmaGatherUmma.create(
+            fc1_a_pipeline = make_gather_pipeline(
+                PipelineTmaGatherUmma,
                 barrier_storage=storage.fc1_a_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 producer_group=pipeline.CooperativeGroup(
                     pipeline.Agent.Thread, len(self.gather_a_warp_id)
                 ),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
                 cta_layout_vmnk=cluster_layout_vmnk,
                 defer_sync=True,
             )
@@ -2767,11 +2775,11 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 pipeline.Agent.Thread,
                 self.threads_per_warp * len(self.gather_a_warp_id),
             )
-            fc1_a_pipeline = PipelineCpAsyncUmma.create(
+            fc1_a_pipeline = make_gather_pipeline(
+                PipelineCpAsyncUmma,
                 barrier_storage=storage.fc1_a_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 producer_group=fc1_a_pipeline_producer_group,
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
                 cta_layout_vmnk=cluster_layout_vmnk,
                 defer_sync=True,
             )
@@ -2781,7 +2789,8 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 pipeline.Agent.Thread,
                 self.threads_per_warp * cta_v_size,
             )
-            fc1_a_sync_transform_pipeline = pipeline.PipelineAsyncUmma.create(
+            fc1_a_sync_transform_pipeline = make_operand_pipeline(
+                pipeline.PipelineAsyncUmma,
                 barrier_storage=storage.fc1_a_sync_transform_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 producer_group=fc1_a_sync_transform_pipeline_producer_group,
@@ -2795,7 +2804,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         fc1_b_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        fc1_b_pipeline = pipeline.PipelineTmaUmma.create(
+        fc1_b_pipeline = make_operand_pipeline(
             barrier_storage=storage.fc1_b_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=fc1_b_pipeline_producer_group,
@@ -2806,7 +2815,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             defer_sync=True,
         )
 
-        fc2_a_pipeline = pipeline.PipelineTmaUmma.create(
+        fc2_a_pipeline = make_operand_pipeline(
             barrier_storage=storage.fc2_a_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -2816,7 +2825,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             mcast_mode_mn=(1, 0),
             defer_sync=True,
         )
-        fc2_b_pipeline = pipeline.PipelineTmaUmma.create(
+        fc2_b_pipeline = make_operand_pipeline(
             barrier_storage=storage.fc2_b_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -2835,7 +2844,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -2843,7 +2852,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
-        fc2_acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        fc2_acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.fc2_acc_mbar_ptr.data_ptr(),
             num_stages=self.fc2_num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -3815,6 +3824,9 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     tile_info_consumer_state.advance()
 
                 fc1_a_pipeline.producer_tail(fc1_a_producer_state)
+                # Retire outstanding copies once, after the last stage is returned.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
             fc2_a_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.num_ab_stage
@@ -3938,10 +3950,10 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                         )
                     a_sync_transform_producer_state.reset_count()
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        # Wait per-CTA A full → commit cluster-wide A sync-transform
-                        # full. We do NOT release fc1_a_pipeline here; MMA owns its
-                        # consumer_release so each CTA's producer sees the empty arrive.
+                        # Publish each local gather to the MMA leader through the relay.
                         fc1_a_pipeline.consumer_wait(fc1_a_consumer_state, peek_fc1_a_full_status)
+                        if cutlass.const_expr(self.a_path != "tma"):
+                            cute.arch.fence_proxy("async.shared", space="cta")
                         # SM100: transpose this CTA's gathered SFA chunk into
                         # the standard packed layout before the leader's MMA
                         # warp issues the cta_group::2 UTCCP that reads both
@@ -3951,6 +3963,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                         if cutlass.const_expr(self.fc1_sfa_k_tiles_per_chunk > 1):
                             if k_tile % self.fc1_sfa_k_tiles_per_chunk == 0:
                                 self._pack_fc1_sfa_blackwell(sFC1SFA, fc1_a_consumer_state.index)
+                        release_gather_warp(fc1_a_pipeline, fc1_a_consumer_state)
                         fc1_a_sync_transform_pipeline.producer_commit(
                             a_sync_transform_producer_state
                         )
@@ -4441,6 +4454,8 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             fc1_a_pipeline.consumer_wait(
                                 fc1_a_consumer_state, peek_fc1_a_full_status
                             )
+                            if cutlass.const_expr(self.a_path != "tma"):
+                                cute.arch.fence_proxy("async.shared", space="cta")
                         fc1_b_pipeline.consumer_wait(fc1_b_consumer_state, peek_fc1_b_full_status)
                         a_stage_idx = fc1_a_consumer_state.index
                         b_stage_idx = fc1_b_consumer_state.index
@@ -4489,6 +4504,8 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                 sfa_s2t_bundle.sSF_compact[sfa_s2t_stage_coord],
                                 sfa_s2t_bundle.tSF_compact,
                             )
+                        if cutlass.const_expr(not self.use_2cta_instrs):
+                            release_gather_warp(fc1_a_pipeline, fc1_a_consumer_state)
                         self._mainloop_s2t_copies(b_stage_idx, sfb_s2t_bundle)
 
                         num_kblocks = cute.size(tCrA, mode=[2])
@@ -5158,7 +5175,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 #
                 # Async arrive accumulator buffer empty.
                 #
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 #
@@ -5260,8 +5277,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                     )
                                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                    cute.arch.fence_view_async_tmem_load()
-                    fc2_acc_pipeline.consumer_release(fc2_acc_consumer_state)
+                    release_accumulator(fc2_acc_pipeline, fc2_acc_consumer_state)
                     fc2_acc_consumer_state.advance()
 
                     if cutlass.const_expr(self.fc2_finalize == "bulk"):
@@ -5986,3 +6002,10 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc1_c_major,
             fc2_c_major,
         )
+
+
+Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel.kernel.set_name_prefix(
+    Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

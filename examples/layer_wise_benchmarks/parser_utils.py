@@ -55,9 +55,10 @@ parser_keywords = [
     ("cutlassGroupGemm", "cutlass::device_kernel<cutlass::gemm::kernel::GemmUniversal"),
     ("cutlassGemm", "GemmUniversal"),
     ("CuteDSLMoePermute", "cute_dsl::moePermuteKernel"),
-    # A CuTe DSL kernel name embeds the repr of its kernel object, which carries
-    # the defining module path with the dots removed. Match the kernel-family
-    # module name alone, not the package it lives in or the kernel method name.
+    ("CuteDSLGemm", "Sm100BlockScaledPersistentDenseGemmKernel"),
+    ("CuteDSLGroupedGemmSwiglu", "Sm100BlockScaledContiguousGroupedGemmSwigluFusionKernel"),
+    ("CuteDSLGroupedGemmFinalize", "Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel"),
+    # Older profiles identify the kernel by its defining module.
     ("CuteDSLGemm", "blockscaled_gemm_persistent"),
     ("CuteDSLGroupedGemmSwiglu", "blockscaled_contiguous_grouped_gemm_swiglu_fusion"),
     ("CuteDSLGroupedGemmFinalize", "blockscaled_contiguous_grouped_gemm_finalize_fusion"),

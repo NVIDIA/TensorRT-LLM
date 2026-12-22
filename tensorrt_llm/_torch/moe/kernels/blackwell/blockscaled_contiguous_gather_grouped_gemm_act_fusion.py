@@ -51,6 +51,13 @@ from tensorrt_llm._torch.kernels.blackwell.utils import (
     silu_f32,
     st_global_zero_v4,
 )
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_gather_pipeline,
+    make_operand_pipeline,
+    release_accumulator,
+    release_gather_warp,
+)
 
 from ....utils import ActivationType, is_gated_activation
 
@@ -1289,11 +1296,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             self.threads_per_warp * 4,
         )
 
-        a_pipeline = PipelineCpAsyncUmma.create(
+        a_pipeline = make_gather_pipeline(
+            PipelineCpAsyncUmma,
             barrier_storage=storage.a_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=a_pipeline_producer_group,
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
@@ -1306,7 +1313,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 pipeline.Agent.Thread,
                 32 * cute.size(cluster_layout_vmnk, mode=[0]),
             )
-            a_sync_transform_pipeline = pipeline.PipelineAsyncUmma.create(
+            a_sync_transform_pipeline = make_operand_pipeline(
+                pipeline.PipelineAsyncUmma,
                 barrier_storage=storage.a_sync_transform_mbar_ptr.data_ptr(),
                 num_stages=self.num_ab_stage,
                 producer_group=a_sync_transform_pipeline_producer_group,
@@ -1324,7 +1332,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         b_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        b_pipeline = pipeline.PipelineTmaUmma.create(
+        b_pipeline = make_operand_pipeline(
             barrier_storage=storage.b_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=b_pipeline_producer_group,
@@ -1341,7 +1349,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1966,6 +1974,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             # Wait A pipeline buffer empty
             #
             a_pipeline.producer_tail(a_producer_state)
+            # Retire outstanding copies once, after the last stage is returned.
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
 
         #
         # Specialized A/SFA Sync Transform Warp (warp 11) when use_2cta_instrs is True
@@ -2016,6 +2027,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         # Conditionally wait for A buffer full
                         a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        release_gather_warp(a_pipeline, a_consumer_state)
 
                         a_sync_transform_pipeline.producer_commit(a_sync_transform_producer_state)
                         a_sync_transform_producer_state.advance()
@@ -2352,6 +2365,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             )
                         else:
                             a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
+                            cute.arch.fence_proxy("async.shared", space="cta")
+                            release_gather_warp(a_pipeline, a_consumer_state)
                         b_pipeline.consumer_wait(b_consumer_state, peek_b_full_status)
 
                         #  Copy SFA/SFB from smem to tmem
@@ -2698,8 +2713,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                             release_idx = subtile_idx // 2 if self.is_gated else subtile_idx
                         if release_idx == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_pipeline.consumer_release(acc_consumer_state)
+                            release_accumulator(acc_pipeline, acc_consumer_state)
                             acc_consumer_state.advance()
 
                     acc_vec_up = tTR_rAcc_up.load()
@@ -2878,7 +2892,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                 #
