@@ -548,6 +548,9 @@ public:
     // Return the existing key at a complete committed block boundary.
     std::optional<BlockKey> committedPrefixKey(int numTokens) const;
 
+    // Include the last partial block when comparing completed conversation turns.
+    BlockKey retainedPrefixKey(int numTokens) const;
+
     ReuseScope const& reuseScope() const noexcept
     {
         return mReuseScope;

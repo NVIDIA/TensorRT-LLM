@@ -2436,6 +2436,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "manager", [](kv::KvCache& self) -> kv::KvCacheManager& { return self.manager(); },
             nb::rv_policy::reference_internal)
         .def_prop_ro("committed_tokens", &committedTokensList)
+        .def("_retained_prefix_key",
+            [](kv::KvCache const& self, int numTokens)
+            {
+                auto const key = self.retainedPrefixKey(numTokens);
+                return nb::bytes(reinterpret_cast<char const*>(key.data()), key.size());
+            })
         .def("_get_committed_prefix_key",
             [](kv::KvCache const& self, int numTokens) -> nb::object
             {

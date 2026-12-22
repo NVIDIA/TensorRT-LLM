@@ -963,15 +963,18 @@ class ConversationManager:
         """Drop the retained turns the new turn extends and describe the new turn."""
         num_committed_tokens = kv_cache.num_committed_tokens
         reuse_scope = kv_cache.reuse_scope
-        words = _token_words(kv_cache.committed_tokens)
         candidates = [
             turn
             for turn in state.retained_turns
             if turn.reuse_scope == reuse_scope and turn.num_committed_tokens <= num_committed_tokens
         ]
-        digests = _prefix_digests(
-            words, [turn.num_committed_tokens for turn in candidates] + [num_committed_tokens]
-        )
+        lengths = {turn.num_committed_tokens for turn in candidates}
+        lengths.add(num_committed_tokens)
+        if isinstance(kv_cache, _KVCache):
+            # Use the committed cache tokens, including media and embedding digests.
+            digests = {length: kv_cache._retained_prefix_key(length) for length in lengths}
+        else:
+            digests = _prefix_digests(_token_words(kv_cache.committed_tokens), lengths)
         extended = {
             id(turn)
             for turn in candidates

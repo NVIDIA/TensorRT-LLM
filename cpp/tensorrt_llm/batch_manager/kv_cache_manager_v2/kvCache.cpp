@@ -3424,6 +3424,35 @@ std::optional<BlockKey> KvCache::committedPrefixKey(int numTokens) const
                                                                                  : std::nullopt;
 }
 
+BlockKey KvCache::retainedPrefixKey(int numTokens) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = mManager->lockShared();
+    if (mStatus == Status::CLOSED || numTokens <= 0 || numTokens > numCommittedTokens())
+        throw LogicError("Expected a nonempty prefix of an open committed cache");
+
+    // The last complete block already covers every preceding token. Rebuild
+    // from the committed sequence if the cache no longer holds that node.
+    int const full = numTokens / mTokensPerBlock;
+    if (full > 0)
+    {
+        auto const& block = mBlocks[BlockOrdinal{full - 1}].treeBlock;
+        if (block && block->tokens.size() == static_cast<size_t>(mTokensPerBlock))
+        {
+            int const end = full * mTokensPerBlock;
+            return end == numTokens ? block->key
+                                    : Block::makeKey(block->key, mCommittedTokens.data() + end, numTokens - end);
+        }
+    }
+    auto next = sequenceToBlockchainKeys(mTokensPerBlock, mReuseScope, mCommittedTokens.data(), numTokens);
+    auto key = next()->key;
+    while (auto const step = next())
+    {
+        key = step->key;
+    }
+    return key;
+}
+
 std::unique_ptr<PlannedDropHandle> KvCache::planCommittedBlockDrop()
 {
     KVCM2_REJECT_IF_POISONED();
