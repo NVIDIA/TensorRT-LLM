@@ -300,15 +300,17 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn('[[ "$stageName" == *-ModelExpress-* ]]', SLURM_RUN)
         self.assertIn("for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do", peer)
         self.assertIn("slurm_install_setup", peer)
-        # No test code runs beside a copy of the Artifactory netrc. mx_peer_start returns only
-        # after the peer step's download has deleted its copy. The peer step runs code of the
-        # tested tree only after the test step's download has deleted the job's netrc.
+        # No code of the package runs beside a copy of the Artifactory netrc. mx_peer_start
+        # returns only after the peer step's download has deleted its copy. The peer step
+        # installs the package only after the test step's download has deleted the job's netrc.
         peer_start = services[services.index("mx_peer_start() {") :]
         peer_start = peer_start[: peer_start.index("\n}\n")]
         self.assertTrue(peer_start.rstrip().endswith("mx_peer_wait_for_download"))
         peer_order = [
+            peer.index('source "$installScriptPath"'),
+            peer.index('source "$servicesScriptPath"'),
+            peer.index("mx_peer_hold_install_for_job_netrc\n"),
             peer.index("slurm_install_setup\n"),
-            peer.index("if ! mx_peer_wait_for_job_netrc; then"),
             peer.index('source "$llmSrcNode/jenkins/scripts/slurm_env_setup.sh"'),
             peer.index('exec python3 "$modelExpressDefs/mx_peer_agent.py"'),
         ]

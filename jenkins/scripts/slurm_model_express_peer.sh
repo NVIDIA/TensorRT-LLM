@@ -28,20 +28,17 @@ trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAN
 cd "$resourcePathNode"
 llmSrcNode=$resourcePathNode/TensorRT-LLM/src
 
-# The job uploads the scripts with one name prefix, so slurm_install.sh is beside this script.
+# The job uploads the scripts with one name prefix, so slurm_install.sh and
+# slurm_model_express_services.sh are beside this script.
 installScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_model_express_peer\.sh/slurm_install.sh/')"
+servicesScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_model_express_peer\.sh/slurm_model_express_services.sh/')"
 source "$installScriptPath"
+source "$servicesScriptPath"
+# No code of the package may run while a copy of the Artifactory netrc is left. So after its
+# download, this step waits until the test step has deleted the job's netrc, and then installs.
+mx_peer_hold_install_for_job_netrc
 slurm_install_setup
 llmSrcNode="$(realpath "$llmSrcNode")"
-
-# The rest of this step runs code of the tested tree, so it waits until the test step has deleted
-# the job's netrc. The job uploads slurm_model_express_services.sh with the same name prefix.
-servicesScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_model_express_peer\.sh/slurm_model_express_services.sh/')"
-source "$servicesScriptPath"
-if ! mx_peer_wait_for_job_netrc; then
-    echo "The job ended before the test step downloaded the package; the agent does not start"
-    exit 0
-fi
 
 source "$llmSrcNode/jenkins/scripts/slurm_env_setup.sh"
 slurm_setup_runtime_env

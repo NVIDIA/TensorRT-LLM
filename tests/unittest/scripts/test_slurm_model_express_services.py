@@ -510,34 +510,58 @@ def test_a_netrc_copy_that_the_peer_step_keeps_is_deleted_before_the_test_step(
     assert "netrc-copy=gone" in result.stdout
 
 
-# Sources the services script in the peer step's place and reports the wait's result.
-_PEER_NETRC_WAIT = """source "$SERVICES_SCRIPT"
-declare -F mx_peer_wait_for_job_netrc > /dev/null || exit 9
-if mx_peer_wait_for_job_netrc; then echo "WAIT done"; else echo "WAIT shutdown"; fi
+# The peer step's install in short. A stand-in for the netrc deletion of slurm_install.sh gets the
+# hold, and the download calls it. Then the install starts.
+_PEER_INSTALL = """remove_artifactory_netrc() { rm -f "$ARTIFACTORY_NETRC"; }
+source "$SERVICES_SCRIPT"
+declare -F mx_peer_hold_install_for_job_netrc > /dev/null || exit 9
+mx_peer_hold_install_for_job_netrc
+remove_artifactory_netrc
+if [ -e "$MX_JOB_NETRC" ]; then echo "INSTALL job-netrc=left"; else echo "INSTALL job-netrc=gone"; fi
 """
 
 
-def test_peer_step_waits_until_the_test_step_deletes_the_job_netrc(launch, tmp_path: Path) -> None:
-    netrc = _job_netrc(tmp_path)
+def _peer_install_environment(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, str]]:
+    job_netrc = _job_netrc(tmp_path)
+    copy = Path(f"{job_netrc}.peer")
+    copy.write_text(job_netrc.read_text(encoding="utf-8"), encoding="utf-8")
     spool = tmp_path / "workspace" / "mx_peer_spool"
     spool.mkdir(parents=True)
-    deleter = subprocess.Popen(["bash", "-c", f"sleep 1; rm -f '{netrc}'"])
+    environment = {
+        "ARTIFACTORY_NETRC": str(copy),
+        "MX_JOB_NETRC": str(job_netrc),
+        "MX_E2E_PEER_DIR": str(spool),
+    }
+    return job_netrc, copy, spool, environment
 
-    result = launch(_PEER_NETRC_WAIT, MX_JOB_NETRC=str(netrc), MX_E2E_PEER_DIR=str(spool))
+
+def test_peer_step_installs_only_after_the_test_step_deletes_the_job_netrc(
+    launch, tmp_path: Path
+) -> None:
+    """The peer step deletes its copy at once, and then waits for the test step's download."""
+    job_netrc, copy, _spool, environment = _peer_install_environment(tmp_path)
+    marker = tmp_path / "copy-gone-first"
+    # The test step's download: it deletes the job's netrc a second after the peer step's.
+    deleter = subprocess.Popen(
+        ["bash", "-c", f"sleep 1; [ -e '{copy}' ] || touch '{marker}'; rm -f '{job_netrc}'"]
+    )
+
+    result = launch(_PEER_INSTALL, **environment)
 
     deleter.wait(timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.strip() == "WAIT done"
-    assert not netrc.exists()
+    assert marker.exists()
+    assert result.stdout.strip() == "INSTALL job-netrc=gone"
 
 
-def test_peer_step_stops_waiting_for_the_job_netrc_at_the_shutdown(launch, tmp_path: Path) -> None:
-    netrc = _job_netrc(tmp_path)
-    spool = tmp_path / "workspace" / "mx_peer_spool"
-    spool.mkdir(parents=True)
+def test_peer_step_stops_before_the_install_when_the_job_ends_first(launch, tmp_path: Path) -> None:
+    job_netrc, copy, spool, environment = _peer_install_environment(tmp_path)
     (spool / "shutdown").write_text("shutdown\n", encoding="utf-8")
 
-    result = launch(_PEER_NETRC_WAIT, MX_JOB_NETRC=str(netrc), MX_E2E_PEER_DIR=str(spool))
+    result = launch(_PEER_INSTALL, **environment)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.strip() == "WAIT shutdown"
+    assert "the peer step stops" in result.stdout
+    assert "INSTALL" not in result.stdout
+    assert not copy.exists()
+    assert job_netrc.exists()

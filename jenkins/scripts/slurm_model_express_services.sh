@@ -367,10 +367,11 @@ mx_services_start() {
 #
 # The peer step and the test step both download the package. slurm_install.sh deletes the netrc
 # of a one-node step after its download. So the peer step gets its own copy of the netrc, which
-# this function makes before the test step starts. No test may run while a copy of the
-# credential is left in the job workspace. This function therefore returns only after the peer
-# step has deleted its copy (mx_peer_wait_for_download). The peer step starts the agent only after
-# the test step has deleted the job's netrc (mx_peer_wait_for_job_netrc).
+# this function makes before the test step starts. No code of the package may run while a copy
+# of the credential is left in the job workspace. So both downloads end, and both copies are
+# deleted, before either step installs the package. This function returns only after the peer
+# step has deleted its copy (mx_peer_wait_for_download). The peer step installs the package only
+# after the test step has deleted the job's netrc (mx_peer_hold_install_for_job_netrc).
 mx_peer_start() {
     local logDir="$jobWorkspace/model_express_services"
     local peerNode
@@ -427,9 +428,8 @@ mx_peer_wait_for_download() {
 }
 
 # Runs in the peer step: waits until the test step has deleted the job's netrc (MX_JOB_NETRC) after
-# its own download. The agent and the donors that it starts are code of the tested tree. They must
-# not start while the credential is left in the job workspace. Returns 1 when the spool's
-# shutdown file appears first, as it does when the job ends before the test step's download.
+# its own download. Returns 1 when the spool's shutdown file appears first, as it does when the job
+# ends before the test step's download.
 mx_peer_wait_for_job_netrc() {
     : "${MX_E2E_PEER_DIR:?MX_E2E_PEER_DIR is required}"
     while [ -n "${MX_JOB_NETRC:-}" ] && [ -e "$MX_JOB_NETRC" ]; do
@@ -438,6 +438,22 @@ mx_peer_wait_for_job_netrc() {
         fi
         sleep 1
     done
+}
+
+# Runs in the peer step, after it sources slurm_install.sh. slurm_install.sh deletes the step's
+# netrc right after the download, and then installs the requirements of the package. This
+# function makes that deletion wait until the test step's download has deleted the job's netrc
+# too. No code of the package then runs while either netrc is left. When the job ends first, the
+# step exits without the install.
+mx_peer_hold_install_for_job_netrc() {
+    eval "_mx_remove_peer_netrc() $(declare -f remove_artifactory_netrc | tail -n +2)"
+    remove_artifactory_netrc() {
+        _mx_remove_peer_netrc
+        if ! mx_peer_wait_for_job_netrc; then
+            echo "The job ended before the test step downloaded the package; the peer step stops"
+            exit 0
+        fi
+    }
 }
 
 # Stops the peer step: the agent stops its workers and exits once the spool's shutdown file
