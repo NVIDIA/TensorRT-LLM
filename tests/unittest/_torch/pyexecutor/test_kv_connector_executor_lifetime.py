@@ -995,11 +995,21 @@ def test_an_uncharged_request_that_parked_passes(monkeypatch) -> None:
 
 
 def test_admission_query_finds_the_v2_scheduler_through_a_wrapper() -> None:
-    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm._torch.pyexecutor.scheduler import KVCacheV2Scheduler, MultimodalScheduler
 
     inner = object.__new__(KVCacheV2Scheduler)
     inner.chunking_enabled = False
-    executor = _admission_executor(SimpleNamespace(scheduler=inner))
+    wrapper = MultimodalScheduler(
+        inner,
+        max_batch_size=1,
+        max_num_tokens=8,
+        encoder_cache=Mock(),
+        get_item_cache_keys=Mock(),
+        bytes_per_encoder_embedding=4,
+        retain_cache_entries=False,
+    )
+    executor = _admission_executor(wrapper)
+    assert executor._find_kv_cache_v2_scheduler() is inner
     executor._check_admission_query_config()
     # Off unless configured, including on an executor built without __init__:
     # nothing is checked, so a scheduler without the V2 one passes.

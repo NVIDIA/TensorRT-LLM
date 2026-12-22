@@ -8202,14 +8202,9 @@ class PyExecutor:
                 f"{config.max_uncharged_parks} uncharged parks per iteration.")
 
     def _find_kv_cache_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:
-        """The KVCacheV2Scheduler itself or under wrappers that keep it as `.scheduler`."""
-        scheduler = getattr(self, "scheduler", None)
-        # Wrappers nest one or two deep; the bound only stops a cycle.
-        for _ in range(8):
-            if scheduler is None or isinstance(scheduler, KVCacheV2Scheduler):
-                return scheduler
-            scheduler = getattr(scheduler, "scheduler", None)
-        return None
+        """Return the underlying KV cache V2 scheduler, if present."""
+        scheduler = get_llm_scheduler(getattr(self, "scheduler", None))
+        return scheduler if isinstance(scheduler, KVCacheV2Scheduler) else None
 
     def _check_uncharged_parks_left_batch(
             self, scheduled_batch: ScheduledRequests) -> None:
