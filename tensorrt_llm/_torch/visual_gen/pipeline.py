@@ -354,6 +354,13 @@ if TYPE_CHECKING:
     from .ulysses_ce_context import HeadChunkedUlysses
 
 
+def request_ce_use_count(pipeline: "BasePipeline") -> int:
+    """Return the number of CE submissions used for request failure agreement."""
+    return getattr(pipeline, "ulysses_ce_use_count", 0) + getattr(
+        pipeline, "token_sharded_ce_use_count", 0
+    )
+
+
 class _PipelineUlyssesCEContext:
     """Own the CE exchanges used by one pipeline's attention layers."""
 
@@ -504,6 +511,19 @@ class BasePipeline(nn.Module):
         context = getattr(self, "_ulysses_ce_context", None)
         return context.ce_use_count if isinstance(context, _PipelineUlyssesCEContext) else 0
 
+    @property
+    def token_sharded_ce_use_count(self) -> int:
+        """Count submissions across the shared TP workspaces and quant variants."""
+        parallel = getattr(getattr(self, "pipeline_config", None), "parallel", None)
+        if not getattr(parallel, "token_sharded_tp", False):
+            return 0
+        workspaces = {
+            workspace
+            for _, model in self.transformer_quant_models()
+            for workspace in getattr(getattr(model, "sharder", None), "ce_workspaces", ())
+        }
+        return sum(workspace.ce_use_count for workspace in workspaces)
+
     def run_session_call(
         self, hook: Callable[..., Any], *args: Any, keep: Any = None, capture: bool
     ) -> Any:
@@ -522,7 +542,7 @@ class BasePipeline(nn.Module):
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
         held = []
-        ce_uses_before = getattr(self, "ulysses_ce_use_count", 0)
+        ce_uses_before = request_ce_use_count(self)
         if not capture:
             for runner in getattr(self, "_cuda_graph_runners", {}).values():
                 held.append((runner, runner.allow_capture))
@@ -539,12 +559,12 @@ class BasePipeline(nn.Module):
                         scope.escape(keep)
                     return result
         except Exception as exc:
-            if getattr(self, "ulysses_ce_use_count", 0) != ce_uses_before:
+            if request_ce_use_count(self) != ce_uses_before:
                 from .parallel.ce_transport import CeTransportUnrecoverableError
 
                 if not isinstance(exc, CeTransportUnrecoverableError):
                     raise CeTransportUnrecoverableError(
-                        "A pipeline call failed after Ulysses CE began; restart the process group."
+                        "A pipeline call failed after copy-engine communication began; restart the process group."
                     ) from exc
             raise
         finally:

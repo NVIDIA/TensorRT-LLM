@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     from ..config import DiffusionModelConfig
     from .token_sharded_ce_gather import CeGatherState
     from .token_sharded_ce_reduce_scatter import CeReduceScatterState
+    from .token_sharded_ce_workspace import CeWorkspace
     from .token_sharded_shared_input import SharedTokenShardedInput
 
 __all__ = [
@@ -1424,6 +1425,15 @@ class TokenShardedSequenceSharder(SequenceSharder):
         graphs: the copy-engine gather's and reduce-scatter's symmetric pools are sized by the
         forwards, grow-only, and cannot move once a graph holds their buffers."""
         return self._tp.copy_engine_requested
+
+    @property
+    def ce_workspaces(self) -> tuple["CeWorkspace", ...]:
+        """Return the live gather and reduce-scatter workspaces."""
+        return tuple(
+            state.transport
+            for state in (self._tp._ce_state, self._tp._rs_state)
+            if state is not None and state.transport is not None
+        )
 
     def close(self) -> None:
         """Release the TP helper's copy-engine states (:meth:`TokenShardedTP.close`)."""

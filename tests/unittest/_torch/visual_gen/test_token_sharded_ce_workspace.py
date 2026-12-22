@@ -117,6 +117,7 @@ def test_workspace_completion_precedes_slot_reuse():
     workspace.done(0)
     workspace.open(1, [(1, 1)])
     workspace.done(1)
+    assert workspace.ce_use_count == 2
     assert ce.events == [
         ("open", ((1, 0),)),
         "completion fence",
@@ -226,6 +227,27 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     return tp, state
 
 
+def test_pipeline_counts_shared_token_sharded_transports_once(monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedSequenceSharder
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+
+    workspace, _ = _workspace()
+    tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
+    models = [
+        (name, SimpleNamespace(sharder=TokenShardedSequenceSharder(tp)))
+        for name in ("transformer_quantized", "transformer_bf16")
+    ]
+    pipeline = SimpleNamespace(
+        pipeline_config=SimpleNamespace(parallel=SimpleNamespace(token_sharded_tp=True)),
+        transformer_quant_models=lambda: iter(models),
+    )
+    count = BasePipeline.token_sharded_ce_use_count.fget
+    assert count(pipeline) == 0
+    with workspace.boundary(0):
+        workspace.open(0, [])
+    assert count(pipeline) == 1
+
+
 @pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
 def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch, protocol: str):
     workspace, ce = _workspace()
@@ -236,7 +258,7 @@ def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch,
     # prepare() drains before the fused op's fallback handlers run.
     with pytest.raises(ws.CeRestartRequiredError, match="restart the process group") as caught:
         state.prepare(SimpleNamespace(local_rows=4))
-    assert not isinstance(caught.value, Exception)
+    assert isinstance(caught.value, ws.CeTransportUnrecoverableError)
     assert ce.events.count("recover") == 1
 
     def unexpected(*args: object, **kwargs: object) -> None:
@@ -497,6 +519,7 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
     forward(torch.ones(4))
     submitted = workspace._replays
     assert submitted == rs_workspace._replays == ce.events.count("replay") > 0
+    assert workspace.ce_use_count == rs_workspace.ce_use_count == submitted
     assert not workspace._needs_recovery  # replay does not execute the captured Python body
     failing = True
     if failure_at == "copy":

@@ -53,6 +53,7 @@ from tensorrt_llm._torch.visual_gen.batching import (
 from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+from tensorrt_llm._torch.visual_gen.pipeline import request_ce_use_count
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
 from tensorrt_llm.bindings.internal import start_coordinator_watchdog
@@ -62,6 +63,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
 if TYPE_CHECKING:
+    from tensorrt_llm.visual_gen.args import ParallelConfig
     from tensorrt_llm.visual_gen.params import VisualGenParams
 
 
@@ -87,6 +89,12 @@ _get_process_id = os.getpid
 _start_coordinator_watchdog = start_coordinator_watchdog
 
 
+def _token_sharded_ce_requested(parallel_config: "ParallelConfig | None") -> bool:
+    return getattr(parallel_config, "tp_gather_mode", "nccl") in ("auto", "copy_engine") or getattr(
+        parallel_config, "tp_reduce_scatter_mode", "nccl"
+    ) in ("auto", "copy_engine")
+
+
 @contextmanager
 def _request_completion_rendezvous(
     executor: "DiffusionExecutor", ce_uses_before: int
@@ -94,11 +102,13 @@ def _request_completion_rendezvous(
     """Agree on CE request completion before rank 0 publishes an output handle."""
     world_size = getattr(executor, "world_size", 1)
     context = getattr(executor.pipeline, "_ulysses_ce_context", None)
-    if (
-        not isinstance(world_size, int)
-        or world_size < 2
-        or not getattr(context, "has_live_transport", False)
-    ):
+    parallel = getattr(getattr(executor, "visual_gen_args", None), "parallel_config", None)
+    # TP workspaces can first open during this request. The configured modes
+    # give every rank the same decision, including ranks in different TP groups.
+    use_agreement = getattr(context, "has_live_transport", False) or _token_sharded_ce_requested(
+        parallel
+    )
+    if not isinstance(world_size, int) or world_size < 2 or not use_agreement:
         yield
         return
 
@@ -109,13 +119,13 @@ def _request_completion_rendezvous(
             executor._request_status_group = group
         except Exception as e:
             raise CeTransportUnrecoverableError(
-                "Could not create the Ulysses CE request status group; restart the process group."
+                "Could not create the CE request status group; restart the process group."
             ) from e
 
     def agree(failed: bool, *, fatal: bool = False) -> None:
         # A prepared auto plan can still take NCCL for this request. A peer
         # failure retires the group only if CE began or a rank is already fatal.
-        ce_used = getattr(executor.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before
+        ce_used = request_ce_use_count(executor.pipeline) != ce_uses_before
         status = torch.tensor([int(failed), int(ce_used or fatal)], dtype=torch.int32)
         try:
             if failed:
@@ -127,16 +137,16 @@ def _request_completion_rendezvous(
                     dist.set_timeout(default_pg_timeout, group)
         except Exception as e:
             raise CeTransportUnrecoverableError(
-                "Ulysses CE request completion agreement failed; restart the process group."
+                "CE request completion agreement failed; restart the process group."
             ) from e
         failed_ranks, retire = status.tolist()
         if failed_ranks:
-            if retire:
+            if retire and not fatal:
                 raise CeTransportUnrecoverableError(
-                    "Ulysses CE request failed on this or another rank; restart the process group."
+                    "CE request failed on this or another rank; restart the process group."
                 )
             if not failed:
-                raise RuntimeError("Ulysses request failed on another rank")
+                raise RuntimeError("Request failed on another rank")
 
     try:
         yield
@@ -1073,7 +1083,7 @@ class DiffusionExecutor:
         """Run one pipeline call and respond to every original request."""
         request_ids = req.batch_info.request_ids if req.batch_info else (req.request_id,)
         pending_request_ids = deque(request_ids)
-        ce_uses_before = getattr(self.pipeline, "ulysses_ce_use_count", 0)
+        ce_uses_before = request_ce_use_count(self.pipeline)
         log_cuda_memory = _cuda_memory_logging_enabled()
         outputs: List[PipelineOutput] = []
         response_media: Dict[int, Dict[str, Any]] = {}
@@ -1136,7 +1146,7 @@ class DiffusionExecutor:
                             request_output.to_handle(local=self.in_client_process)
                         except Exception as e:
                             request_output.release_handles()
-                            if getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before:
+                            if request_ce_use_count(self.pipeline) != ce_uses_before:
                                 raise
                             logger.error(f"Worker {self.device_id}: Output handoff failed: {e}")
                             response = DiffusionResponse(
@@ -1173,10 +1183,10 @@ class DiffusionExecutor:
             original_error = e
             if (
                 not isinstance(e, CeTransportUnrecoverableError)
-                and getattr(self.pipeline, "ulysses_ce_use_count", 0) != ce_uses_before
+                and request_ce_use_count(self.pipeline) != ce_uses_before
             ):
                 e = CeTransportUnrecoverableError(
-                    f"Request failed after Ulysses CE began: {e}; restart the process group."
+                    f"Request failed after copy-engine communication began: {e}; restart the process group."
                 )
             if log_cuda_memory:
                 self._log_cuda_peak_memory(req.request_id)
@@ -1435,9 +1445,10 @@ class DiffusionRemoteClient:
         ext = _detect_external_launch()
         # External rank 0 shares its process with the coordinator, so it does
         # not pass CUDA IPC handles across a worker lifetime boundary.
-        self._ce_single_flight = (
-            ext is None and getattr(args.parallel_config, "ulysses_head_plan", None) is not None
-        )
+        ce_configured = getattr(
+            args.parallel_config, "ulysses_head_plan", None
+        ) is not None or _token_sharded_ce_requested(args.parallel_config)
+        self._ce_single_flight = ext is None and ce_configured
         # One worker request can publish several original request responses.
         self._ce_pending_response_ids: Set[int] = set()
         self._ce_batch_collector = (
@@ -1626,9 +1637,7 @@ class DiffusionRemoteClient:
                         "in_client_process": True,
                         "executor_factory": self._executor_factory(),
                         "sender_failure_callback": (
-                            self._report_sender_failure
-                            if self.args.parallel_config.ulysses_head_plan is None
-                            else None
+                            None if ce_configured else self._report_sender_failure
                         ),
                     },
                     daemon=True,

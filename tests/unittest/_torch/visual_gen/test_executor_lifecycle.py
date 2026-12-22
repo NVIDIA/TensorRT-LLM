@@ -35,6 +35,9 @@ from utils.spawn_process import SpawnProcessContext, spawn_process
 
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.executor import DiffusionRemoteClient, run_diffusion_worker
+from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_workspace import (
+    CeRestartRequiredError,
+)
 from tensorrt_llm.visual_gen.args import CompilationConfig, ParallelConfig, VisualGenArgs
 from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
@@ -528,6 +531,8 @@ def test_worker_failure_propagates_to_external_launcher() -> None:
     [
         (0, True, executor_module.CeTransportUnrecoverableError, "serve", True),
         (0, True, executor_module.CeTransportUnrecoverableError, "setup", True),
+        (0, True, CeRestartRequiredError, "serve", True),
+        (0, True, CeRestartRequiredError, "setup", True),
         (0, False, executor_module.CeTransportUnrecoverableError, "serve", False),
         (1, False, executor_module.CeTransportUnrecoverableError, "serve", False),
         (0, True, RuntimeError, "serve", False),
@@ -1141,7 +1146,13 @@ def test_background_thread_start_failure_releases_rendezvous_port(
             client.shutdown()
 
 
-def test_cleanup_is_registered_before_waiting_for_ready() -> None:
+@pytest.mark.parametrize(
+    ("gather_mode", "reduce_scatter_mode", "single_flight"),
+    [("nccl", "nccl", False), ("auto", "nccl", True), ("nccl", "copy_engine", True)],
+)
+def test_cleanup_is_registered_before_waiting_for_ready(
+    gather_mode: str, reduce_scatter_mode: str, single_flight: bool
+) -> None:
     events = []
     process = MagicMock()
     context = MagicMock()
@@ -1150,6 +1161,9 @@ def test_cleanup_is_registered_before_waiting_for_ready() -> None:
     args = MagicMock()
     args.parallel_config.n_workers = 1
     args.parallel_config.ulysses_head_plan = None
+    args.parallel_config.tp_gather_mode = gather_mode
+    args.parallel_config.tp_reduce_scatter_mode = reduce_scatter_mode
+    args.batching_config.max_batch_size = 1
 
     with (
         patch.object(executor_module, "_detect_external_launch", return_value=None),
@@ -1172,8 +1186,9 @@ def test_cleanup_is_registered_before_waiting_for_ready() -> None:
         register.side_effect = lambda *args: events.append("register")
         wait_ready.side_effect = lambda: events.append("wait_ready")
 
-        DiffusionRemoteClient(args=args)
+        client = DiffusionRemoteClient(args=args)
 
+    assert client._ce_single_flight is single_flight
     assert events == ["register", "spawn", "wait_ready"]
     spawner_class.assert_called_once_with([process])
     spawner.wait_for_spawn.assert_called_once_with()

@@ -25,7 +25,7 @@ import torch.distributed as dist
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
-from .ce_transport import CeTransport
+from .ce_transport import CeTransport, CeTransportUnrecoverableError
 from .symm_mem_pool import DEFAULT_TIMEOUT_MS, PoolLayout, SymmMemPool
 
 _View = TypeVar("_View", torch.Tensor, tuple[torch.Tensor, torch.Tensor])
@@ -39,12 +39,8 @@ class CeUnavailableError(RuntimeError):
     """CE is unavailable before a boundary opens; recovery failures require worker exit."""
 
 
-class CeRestartRequiredError(SystemExit):
-    """Fatal CE failure: exit the worker instead of accepting another request on this group.
-
-    This must bypass request handlers catching Exception: pending CUDA work may make even
-    NCCL fallback unsafe. The worker supervisor must restart the entire process group.
-    """
+class CeRestartRequiredError(CeTransportUnrecoverableError):
+    """Token-sharded CE failure that requires a process-group restart."""
 
 
 class _WorkspaceState(NamedTuple):
@@ -93,6 +89,7 @@ class CeWorkspace:
         self._closed = False
         self._restart_reason: str | None = None
         self._replays = 0
+        self.ce_use_count = 0
         self._replay_pending = False
         self._boundary: AbstractContextManager[None] | None = None
         self._owns_control_group = dist.get_backend(self.pool.group) != "gloo"
@@ -204,6 +201,7 @@ class CeWorkspace:
     def open(self, slot: int, expected: Iterable[tuple[int, int]]) -> None:
         self._check_slot(slot)
         self.drain()
+        self.ce_use_count += 1
         boundary = self.ce.boundary(expected)
         boundary.__enter__()
         self._boundary = boundary
@@ -288,6 +286,8 @@ class CeWorkspace:
         if self._replay_pending:
             self._fail_group("CE graph replay submission is already pending")
         self._replay_pending = True
+        if self._captured:
+            self.ce_use_count += 1
         try:
             yield
             self._replays += 1
@@ -301,7 +301,7 @@ class CeWorkspace:
         raise CeRestartRequiredError(f"{reason}; restart the process group.")
 
     def require_usable(self) -> None:
-        """Refuse further work after fatal recovery, even if a caller caught SystemExit."""
+        """Refuse further work after an unrecoverable CE failure."""
         if self._restart_reason is not None:
             self._fail_group(self._restart_reason)
         if self._closed:
