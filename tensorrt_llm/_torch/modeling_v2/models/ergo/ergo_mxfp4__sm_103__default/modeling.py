@@ -639,9 +639,9 @@ class _Target:
         mapping = core.model_config.mapping
         self._fuse_local_rope = (
             not core.attention_dp
-            and mapping.world_size == 8
+            and (mapping.world_size, d.heads_q) in ((8, 8), (16, 4))
             and mapping.gpus_per_node == 4
-            and (d.heads_q, d.heads_kv, cfg.head_dim, core.theta) == (8, 1, 128, 1_000_000.0)
+            and (d.heads_kv, cfg.head_dim, core.theta) == (1, 128, 1_000_000.0)
             and d.dtype == torch.bfloat16
         )
         self._decode_expert_plan = None

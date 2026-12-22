@@ -116,14 +116,15 @@ def test_guard(case) -> None:
         op.is_valid(*args)
 
 
-def test_local_rope_matches_native_at_long_positions_on_graph_replay():
-    spec = dict(tokens=36, heads_q=8, heads_k=1, heads_v=1, head_dim=128)
+@pytest.mark.parametrize("queries", [4, 8])
+def test_local_rope_matches_native_at_long_positions_on_graph_replay(queries):
+    spec = dict(tokens=36, heads_q=queries, heads_k=1, heads_v=1, head_dim=128)
     x, weight = _inputs(spec, 825)
     work = x.clone()
     storage = torch.zeros(2 * len(x), device=x.device, dtype=torch.int32)
     pos = storage[::2]
     eps = 1e-12
-    args = (weight, eps, 8, 1, 128)
+    args = (weight, eps, queries, 1, 128)
     op(work, *args, position_ids=pos)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -135,7 +136,7 @@ def test_local_rope_matches_native_at_long_positions_on_graph_replay():
     unused = torch.zeros(128, device=x.device, dtype=BF16)
     fused_qk_norm_rope(
         ref,
-        num_heads_q=8,
+        num_heads_q=queries,
         num_heads_k=1,
         num_heads_v=1,
         head_dim=128,
