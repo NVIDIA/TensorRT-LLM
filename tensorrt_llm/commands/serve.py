@@ -1306,7 +1306,8 @@ def launch_visual_gen_server(
         port: Server port.
         model: Model path or HuggingFace Hub model ID.
         visual_gen_args: Optional validated VisualGenArgs for model configuration.
-        metadata_server_cfg: Optional metadata server configuration.
+        metadata_server_cfg: Unsupported for standalone VisualGen serving;
+            passing a non-``None`` value raises ``ValueError``.
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
@@ -1314,6 +1315,11 @@ def launch_visual_gen_server(
     from tensorrt_llm.media.encoding import _x264_preset
     from tensorrt_llm.serve.api.visual_gen.utils import \
         check_path_response_policy
+
+    if metadata_server_cfg is not None:
+        raise ValueError(
+            "--metadata_server_config_file is not supported for VisualGen serving."
+        )
 
     # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
@@ -1358,13 +1364,14 @@ def launch_visual_gen_server(
             logger.info("Ulysses size: "
                         f"{visual_gen_model.args.parallel_config.ulysses_size}")
 
-            server = OpenAIServer(generator=visual_gen_model,
-                                  model=model,
-                                  server_role=ServerRole.VISUAL_GEN,
-                                  metadata_server_cfg=metadata_server_cfg,
-                                  tool_parser=None,
-                                  media_load_workers=media_load_workers)
-            _apply_fastapi_middlewares(server.app, middleware)
+            from tensorrt_llm.serve.api.visual_gen.server import (
+                VisualGenServer, apply_user_middlewares)
+
+            server = VisualGenServer(generator=visual_gen_model,
+                                     model=model,
+                                     metadata_server_cfg=metadata_server_cfg,
+                                     media_load_workers=media_load_workers)
+            apply_user_middlewares(server.app, middleware)
             uvloop.run(server(host, port, sockets=[s]))
         except _VisualGenStartupTermination as e:
             if visual_gen_model is not None:
@@ -1635,7 +1642,7 @@ def _validate_parser_choice(value: str, choices: list[str],
     default=None,
     help="Server role for disaggregated serving. "
     "CONTEXT=prefill (prompt processing), GENERATION=decode (token generation), "
-    "MM_ENCODER=multimodal encoder, VISUAL_GEN=visual generation. "
+    "MM_ENCODER=multimodal encoder. "
     "Required when using service registry.",
     status="prototype")
 @stability_option("--otlp_traces_endpoint",
@@ -2343,11 +2350,20 @@ def serve(
                 server_role is not None
             ), "server_role is required when metadata_server_cfg or disagg_cluster_config is provided"
         if server_role is not None:
+            valid_roles = [
+                role.name for role in ServerRole
+                if role is not ServerRole.VISUAL_GEN
+            ]
             try:
                 server_role = ServerRole[server_role.upper()]
             except KeyError:
-                raise ValueError(f"Invalid server role: {server_role}. " \
-                                f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+                raise ValueError(f"Invalid server role: {server_role}. "
+                                 f"Must be one of: {', '.join(valid_roles)}")
+            if server_role is ServerRole.VISUAL_GEN:
+                raise ValueError(
+                    "ServerRole.VISUAL_GEN is served by VisualGenServer; omit "
+                    "--server_role VISUAL_GEN when serving an LLM or launch a "
+                    "VisualGen model.")
         _apply_default_checkpoint_page_cache_release(llm_args,
                                                      default_value="auto")
         if grpc:
@@ -2473,14 +2489,10 @@ def serve(
         parsed_visual_gen_args = (VisualGenArgs.from_yaml(visual_gen_args)
                                   if visual_gen_args is not None else None)
 
-        metadata_server_cfg = parse_metadata_server_config_file(
-            metadata_server_config_file)
-
         launch_visual_gen_server(host=host,
                                  port=port,
                                  model=model,
                                  visual_gen_args=parsed_visual_gen_args,
-                                 metadata_server_cfg=metadata_server_cfg,
                                  middleware=middleware,
                                  media_load_workers=num_media_load_workers)
 
@@ -2497,6 +2509,10 @@ def serve(
         if engine_endpoint is not None:
             raise click.UsageError(
                 "TLLM_ENGINE_ENDPOINT is not supported by the VisualGen server")
+        if metadata_server_config_file is not None:
+            raise click.UsageError(
+                "--metadata_server_config_file is not supported by the "
+                "VisualGen server")
         _serve_visual_gen()
     else:
         _serve_llm()

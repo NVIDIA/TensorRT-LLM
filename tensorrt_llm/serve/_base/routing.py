@@ -32,7 +32,6 @@ class RoleGroup(enum.Enum):
     MM_ENCODER = "mm_encoder"
     EMBEDDING = "embedding"
     RERANK = "rerank"
-    VISUAL_GEN = "visual_gen"
 
 
 ALL_ROLE_GROUPS: frozenset[RoleGroup] = frozenset(RoleGroup)
@@ -47,7 +46,7 @@ def role_group_of(role: Optional[ServerRole]) -> RoleGroup:
     if role is ServerRole.RERANK:
         return RoleGroup.RERANK
     if role is ServerRole.VISUAL_GEN:
-        return RoleGroup.VISUAL_GEN
+        raise ValueError("ServerRole.VISUAL_GEN is served by VisualGenServer, not OpenAIServer.")
     return RoleGroup.LLM
 
 
@@ -91,10 +90,6 @@ ROUTERS: tuple[RouterSpec, ...] = (
         "tensorrt_llm.serve.api.anthropic.api_router",
         roles=frozenset({RoleGroup.LLM}),
         when=_anthropic_routes_enabled,
-    ),
-    RouterSpec(
-        "tensorrt_llm.serve.api.visual_gen.api_router",
-        roles=frozenset({RoleGroup.VISUAL_GEN}),
     ),
 )
 

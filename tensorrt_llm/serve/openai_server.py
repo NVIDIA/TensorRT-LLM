@@ -8,14 +8,12 @@ import base64
 import copy
 import dataclasses
 import functools
-import importlib
 import json
 import os
 import re
 import signal
 import socket
 import stat as stat_module
-import sys
 import threading
 import time
 import traceback
@@ -27,8 +25,8 @@ from contextvars import copy_context
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import (TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable,
-                    Dict, List, Optional, TypeVar, Union, cast)
+from typing import (Annotated, Any, AsyncIterator, Callable, Dict, List,
+                    Optional, TypeVar, Union)
 
 import torch
 import uvicorn
@@ -38,7 +36,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.routing import Mount
 from transformers import AutoProcessor
-from typing_extensions import TypeIs
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -120,7 +117,7 @@ from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
 from tensorrt_llm.serve.exception_handling.register import (
-    OPENAI, VISUAL_GEN, default_error_renderers, install_exception_handlers)
+    OPENAI, default_error_renderers, install_exception_handlers)
 from tensorrt_llm.serve.metadata_server import create_metadata_server
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.multi_frontend import (FORWARDED_ROUTES,
@@ -199,9 +196,6 @@ from .._utils import (AdjustedSteadyClock,
                       set_prometheus_multiproc_dir)
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
-if TYPE_CHECKING:
-    from tensorrt_llm.visual_gen import VisualGen
-
 
 def _log_request_error(e: Exception) -> None:
     """Log a failed request once, from inside its ``except`` block.
@@ -234,22 +228,6 @@ def _prompt_token_count(promise: Any) -> int:
         if isinstance(num, int):
             return num
     return len(promise.prompt_token_ids)
-
-
-def _is_visual_gen_instance(obj: object) -> TypeIs["VisualGen"]:
-    """isinstance(obj, VisualGen) without importing the visual_gen tree.
-
-    Probes the module that defines the class, not the (lazily loaded)
-    package: a process that only imported config leaves like
-    tensorrt_llm.visual_gen.args has the package in sys.modules, but
-    reading VisualGen off it would import the whole runtime tree via
-    __getattr__. If the defining module was never imported, obj cannot
-    be a VisualGen instance, so the LLM serving path never pays the
-    visual_gen import cost.
-    """
-    visual_gen = sys.modules.get("tensorrt_llm.visual_gen.visual_gen")
-    return visual_gen is not None and isinstance(obj, visual_gen.VisualGen)
-
 # yapf: enable
 
 TIMEOUT_KEEP_ALIVE = 5  # seconds.
@@ -822,7 +800,7 @@ class OpenAIServer:
 
     def __init__(
             self,
-            generator: Union[LLM, MultimodalEncoder, "VisualGen"],
+            generator: Union[LLM, MultimodalEncoder],
             model: str,
             tool_parser: Optional[str],
             server_role: Optional[ServerRole],
@@ -844,6 +822,10 @@ class OpenAIServer:
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
             enable_prompt_embeds: bool = False) -> None:
+        if server_role is ServerRole.VISUAL_GEN:
+            raise ValueError(
+                "ServerRole.VISUAL_GEN is served by VisualGenServer, "
+                "not OpenAIServer.")
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -902,7 +884,6 @@ class OpenAIServer:
         # the first request that consults it.
         load_builtin_extensions()
         self.generator = generator
-        self._is_visual_gen = _is_visual_gen_instance(generator)
         # Keep the established embedding_* constructor keywords for API
         # compatibility; the underlying batcher is shared by encode-only roles.
         self._encode_max_queue_delay = embedding_max_queue_delay
@@ -932,10 +913,6 @@ class OpenAIServer:
                 for modality, kw in (cfg.media_io_kwargs or {}).items():
                     merged.setdefault(modality, {}).update(kw)
                 cfg.media_io_kwargs = merged
-        if server_role is ServerRole.VISUAL_GEN and self._is_visual_gen:
-            from tensorrt_llm.serve.api.visual_gen.utils import \
-                check_path_response_policy
-            check_path_response_policy()
 
         self.allow_request_chat_template = allow_request_chat_template
         # Clients may send tensor payloads (prompt_embeds) only when enabled.
@@ -1081,12 +1058,7 @@ class OpenAIServer:
         self._registration_task: Optional[asyncio.Task] = None
         self.resource_governor = None
 
-        # Skip loading AutoProcessor and model_config for VISUAL_GEN models
-        # These are LLM-specific and can cause unnecessary memory usage
-        if self._is_visual_gen:
-            self._init_visual_gen()
-        else:
-            self._init_llm(chat_template)
+        self._init_llm(chat_template)
         self._postproc = select_postproc_strategy(self.postproc_worker_enabled)
 
         @asynccontextmanager
@@ -1094,54 +1066,51 @@ class OpenAIServer:
             await self._perf_metrics_writer.start()
             self._register_server()
 
-            # VisualGen has no args
-            if not self._is_visual_gen:
-                # Start energy monitoring if enabled
-                if getattr(self.generator.args, "enable_energy_metrics", False):
-                    try:
-                        world_size = self.generator.args.parallel_config.world_size
-                        self.energy_monitor = EnergyMonitor(world_size)
-                        logger.info("Initialized GPU energy monitoring")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to initialize GPU energy monitoring: {e}")
-                        self.energy_monitor = None
+            # Start energy monitoring if enabled
+            if getattr(self.generator.args, "enable_energy_metrics", False):
+                try:
+                    world_size = self.generator.args.parallel_config.world_size
+                    self.energy_monitor = EnergyMonitor(world_size)
+                    logger.info("Initialized GPU energy monitoring")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to initialize GPU energy monitoring: {e}")
+                    self.energy_monitor = None
 
-                # Start background iteration stats collector if metrics are enabled
-                # The PyTorch backend args include `enable_iter_perf_stats`.
-                # Attached frontends leave the engine queue to the launcher.
-                if self._launcher_watchdog is not None:
-                    self._launcher_watchdog_task = asyncio.create_task(
-                        self._launcher_watchdog.run())
-                    self._clock_offset_task = asyncio.create_task(
-                        follow_clock_offset(self._shared_clock_offset,
-                                            self._apply_shared_clock_offset))
-                    logger.info(
-                        "Attached frontend: forwarding launcher-owned routes "
-                        f"to {self._multi_frontend.launcher_uds}")
-                elif self.metrics_collector and getattr(
-                        self.generator.args, "enable_iter_perf_stats", True):
-                    # The background loop becomes the sole consumer of the
-                    # engine stats queue; /metrics reads from a tee buffer
-                    # bounded by iter_stats_max_iterations to avoid racing
-                    # the loop for the queue (nvbug 6102381).
-                    # One shared buffer is sufficient while this collector task
-                    # is the only consumer of the engine iteration-stats queue.
-                    # Other consumers can read it through get_iteration_stats(),
-                    # which clears the buffer. Adding another queue consumer
-                    # requires revisiting the buffering and clearing ownership.
-                    max_buf = self._iteration_stats_buffer_maxlen(
-                        getattr(self.generator.args,
-                                "iter_stats_max_iterations", 1000))
-                    self._iteration_stats_buffer = deque(maxlen=max_buf)
-                    self._iteration_stats_collector_task = asyncio.create_task(
-                        self._iteration_stats_collector_loop())
-                    # Wake up the collector immediately so it processes the
-                    # initial stats emitted by the executor at startup (e.g.
-                    # cache_config_info).
-                    self._iteration_stats_wakeup_event.set()
-                    logger.info(
-                        "Started background iteration stats collector task")
+            # Start background iteration stats collector if metrics are enabled
+            # The PyTorch backend args include `enable_iter_perf_stats`.
+            # Attached frontends leave the engine queue to the launcher.
+            if self._launcher_watchdog is not None:
+                self._launcher_watchdog_task = asyncio.create_task(
+                    self._launcher_watchdog.run())
+                self._clock_offset_task = asyncio.create_task(
+                    follow_clock_offset(self._shared_clock_offset,
+                                        self._apply_shared_clock_offset))
+                logger.info(
+                    "Attached frontend: forwarding launcher-owned routes "
+                    f"to {self._multi_frontend.launcher_uds}")
+            elif self.metrics_collector and getattr(
+                    self.generator.args, "enable_iter_perf_stats", True):
+                # The background loop becomes the sole consumer of the
+                # engine stats queue; /metrics reads from a tee buffer
+                # bounded by iter_stats_max_iterations to avoid racing
+                # the loop for the queue (nvbug 6102381).
+                # One shared buffer is sufficient while this collector task
+                # is the only consumer of the engine iteration-stats queue.
+                # Other consumers can read it through get_iteration_stats(),
+                # which clears the buffer. Adding another queue consumer
+                # requires revisiting the buffering and clearing ownership.
+                max_buf = self._iteration_stats_buffer_maxlen(
+                    getattr(self.generator.args, "iter_stats_max_iterations",
+                            1000))
+                self._iteration_stats_buffer = deque(maxlen=max_buf)
+                self._iteration_stats_collector_task = asyncio.create_task(
+                    self._iteration_stats_collector_loop())
+                # Wake up the collector immediately so it processes the
+                # initial stats emitted by the executor at startup (e.g.
+                # cache_config_info).
+                self._iteration_stats_wakeup_event.set()
+                logger.info("Started background iteration stats collector task")
 
             # The encode batcher must start inside the running event loop,
             # hence here rather than __init__.
@@ -1183,9 +1152,6 @@ class OpenAIServer:
             await self._deregister_server()
             if self.resource_governor is not None:
                 self.resource_governor.close()
-            if self.server_role is ServerRole.VISUAL_GEN:
-                images = app.state.visual_gen_serving_images
-                await images._shutdown_image_edit_tasks()
             self.generator.shutdown()
             # A stats read still in flight fails fast now that the executor is
             # down; the /metrics handler already treats that as no stats.
@@ -1204,15 +1170,11 @@ class OpenAIServer:
             ],
             middleware=self._install_middleware)
 
-        if self.server_role is ServerRole.VISUAL_GEN and not self.app.state.error_renderers.has(
-                VISUAL_GEN, RequestValidationError):
-            raise RuntimeError(
-                "VisualGen role started without its validation-error renderer")
-
     def _observe_validation_error(self, request: Request,
                                   exc: RequestValidationError,
                                   dialect: str) -> None:
-        if dialect != VISUAL_GEN and self.metrics_collector:
+        del request, exc, dialect
+        if self.metrics_collector:
             self.metrics_collector.log_request_error(http_code=400)
 
     def _install_error_handlers(self, app: FastAPI) -> None:
@@ -1221,8 +1183,7 @@ class OpenAIServer:
             app,
             renderers=default_error_renderers(
                 openai_validation_detail_limit=4096),
-            default_dialect=VISUAL_GEN
-            if self.server_role is ServerRole.VISUAL_GEN else OPENAI,
+            default_dialect=OPENAI,
             on_validation_error=self._observe_validation_error)
 
         @app.exception_handler(NotImplementedError)
@@ -1274,22 +1235,9 @@ class OpenAIServer:
                     render_resources=lambda: RenderResources.from_server(self))
                 app.state.anthropic_serving_batches = AnthropicBatchesServing(
                     runner=messages.run_batched_message)
-        if self.server_role is ServerRole.VISUAL_GEN:
-            assert self._is_visual_gen, \
-                "generator must be a VisualGen for VISUAL_GEN server"
-            self._init_visual_gen_serving()
-            app.state.error_renderers.register(
-                VISUAL_GEN, RequestValidationError, lambda request, exc: self.
-                _visual_gen_api.render_visual_gen_validation_error(
-                    exc, self.create_error_response))
         attach_routers(app, caps)
 
-        if self.server_role is ServerRole.VISUAL_GEN:
-            self.app.add_api_route("/metrics",
-                                   self.get_iteration_stats,
-                                   methods=["GET"])
-            self._register_memory_report_route()
-        elif self.server_role is ServerRole.MM_ENCODER:
+        if self.server_role is ServerRole.MM_ENCODER:
             assert isinstance(
                 self.generator, MultimodalEncoder
             ), "generator must be a MultimodalEncoder for multimodal encoder"
@@ -1327,22 +1275,6 @@ class OpenAIServer:
     @property
     def _media_processor(self) -> Any:
         return getattr(self.generator, "input_processor", None)
-
-    def _init_visual_gen(self):
-        self.processor = None
-        self.model_config = None
-
-    def _init_visual_gen_serving(self) -> None:
-        """Create the serving state required by the VisualGen router."""
-        self._visual_gen_api = importlib.import_module(
-            "tensorrt_llm.serve.api.visual_gen.api_router")
-        self.media_storage_path = self._visual_gen_api.init_serving_state(
-            self.app.state,
-            generator=self.generator,
-            model=self.model,
-            adjusted_clock=self._adjusted_steady_clock,
-            media_load_executor=self._media_load_executor)
-        logger.info(f"VisualGen media storage path: {self.media_storage_path}")
 
     def _init_llm(self, chat_template: Optional[str] = None):
         self.tokenizer = self.generator.tokenizer
@@ -1576,18 +1508,8 @@ class OpenAIServer:
                 f"{raw_request.client} is disconnected, abort {promise.request_id}"
             )
 
-    @functools.cached_property
-    def _is_visual_gen(self) -> bool:
-        # __init__ pre-caches this (so a probe patched during construction
-        # sticks); computing on demand keeps instances built without
-        # __init__ (unit tests use OpenAIServer.__new__) working.
-        return _is_visual_gen_instance(self.generator)
-
     @property
     def postproc_worker_enabled(self) -> bool:
-        if self._is_visual_gen:
-            return False
-
         return True if self.generator.args.num_postprocess_workers > 0 else False
 
     @functools.cached_property
@@ -1692,12 +1614,7 @@ class OpenAIServer:
         batcher = self.encode_batcher
         if batcher is not None and not batcher.is_alive():
             return False
-        if self._is_visual_gen:
-            # VisualGen has no check_health(), so its /health always
-            # answers 200.
-            return True
-        return cast(Union[LLM, MultimodalEncoder],
-                    self.generator).check_health()
+        return self.generator.check_health()
 
     def register_routes(self):
         self.app.add_api_route("/health_generate",
@@ -1888,9 +1805,8 @@ class OpenAIServer:
         stack mode, source paths, and each request makes every rank build a
         report next to its executor loop. The route therefore takes the
         runtime-control request signing, like ``/memory_status``, and exists
-        only when full mode is requested (for LLM, via
-        ``memory_monitor_config``, which folds ``TLLM_MEM_MONITOR`` into it;
-        for VisualGen, via ``TLLM_MEM_MONITOR``) and a runtime-control key is
+        only when full mode is requested (via ``memory_monitor_config``, which
+        folds ``TLLM_MEM_MONITOR`` into it) and a runtime-control key is
         set. Sleep mode is not needed. The key is the server's
         ``runtime_control_api_key`` or, failing that,
         ``TRTLLM_RUNTIME_CONTROL_API_KEY``. With several frontends the route
@@ -1898,25 +1814,18 @@ class OpenAIServer:
         frontend is rank 0 and serves every rank's report, so
         ``TLLM_MEM_MONITOR_RANKS`` does not decide whether it exists.
         """
-        from tensorrt_llm._torch.memory.monitor.settings import (
-            full_mode_in, full_mode_requested)
+        from tensorrt_llm._torch.memory.monitor.settings import full_mode_in
 
         args = getattr(self.generator, "args", None)
-        is_visual_gen = getattr(self, "_is_visual_gen", False)
-        if is_visual_gen:
-            if not full_mode_requested():
-                return
-        elif not full_mode_in(getattr(args, "memory_monitor_config", None)):
+        if not full_mode_in(getattr(args, "memory_monitor_config", None)):
             return
         api_key = (self._runtime_control_api_key
                    or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         if not api_key:
-            api_name = ("VisualGen.get_memory_report()"
-                        if is_visual_gen else "LLM.get_memory_report()")
             logger.info(
                 "GET /memory_report is not served: set "
                 "TRTLLM_RUNTIME_CONTROL_API_KEY to serve it with signed "
-                f"requests. {api_name} returns the same reports.")
+                "requests. LLM.get_memory_report() returns the same reports.")
             return
         if getattr(args, "num_serve_frontends", 1) > 1:
             logger.info(
@@ -2143,12 +2052,7 @@ class OpenAIServer:
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
 
             try:
-                for token_ids in token_ids_list:
-                    self.encode_batcher.validate_input(token_ids)
-                outputs = await asyncio.gather(*[
-                    self.encode_batcher.submit(token_ids)
-                    for token_ids in token_ids_list
-                ])
+                outputs = await self.encode_batcher.submit_many(token_ids_list)
             except InputTooLongError as e:
                 return self.create_error_response(
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
@@ -2324,10 +2228,8 @@ class OpenAIServer:
             # its graceful shutdown sequence.  _signal_shutdown_once ensures we
             # only send SIGINT once across repeated health probes and concurrent
             # engine/launcher-loss callbacks.
-            generator = None if self._is_visual_gen else cast(
-                Union[LLM, MultimodalEncoder], self.generator)
-            fatal_error = (None if generator is None else generator.fatal_error)
-            if fatal_error is not None and generator is not None and not generator.shutdown_started:
+            fatal_error = self.generator.fatal_error
+            if fatal_error is not None and not self.generator.shutdown_started:
                 self._signal_shutdown_once(
                     "Health check detected fatal engine error, initiating "
                     f"server shutdown: {fatal_error}")
@@ -2383,19 +2285,6 @@ class OpenAIServer:
                             content=f"Generation health check failed: {str(e)}")
 
     async def get_iteration_stats(self) -> JSONResponse:
-        # Visual-gen deployments use a separate iteration-stats producer
-        # (see ``DiffusionRemoteClient._iter_stats``).  The LLM PyExecutor
-        # stats queue is empty in visual-gen mode, so route /metrics to the
-        # visual-gen-shaped producer instead. Each snapshot mirrors LLM
-        # field names where it makes sense (numActiveRequests,
-        # numQueuedRequests) so downstream consumers that already parse the
-        # LLM /metrics shape work for visual-gen with minimal changes.
-        if self._is_visual_gen:
-            stats = []
-            async for stat in self.generator.get_stats_async(timeout=None):
-                stats.append(stat)
-            return JSONResponse(content=stats)
-
         # Without iteration stats the engine produces none, so there is
         # nothing to wait for.
         if not getattr(self.generator.args, "enable_iter_perf_stats", True):
@@ -2751,7 +2640,6 @@ class OpenAIServer:
             DialectNeutralError: The request was rejected.
             EngineFatalError: The engine failed; SIGINT has been sent.
         """
-        assert not _is_visual_gen_instance(self.generator)
 
         def get_role() -> str:
             if request.add_generation_prompt:
@@ -4081,6 +3969,8 @@ class OpenAIServer:
 
         input_started = _start_input_processing()
         try:
+            ensure_request_chat_template_allowed(
+                request, self.allow_request_chat_template)
             if request.background:
                 logger.warning(
                     "Request.background is not supported yet, will fallback to foreground processing."

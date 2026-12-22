@@ -39,7 +39,7 @@ pytestmark = pytest.mark.cpu_only
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TESTS_ROOT = REPO_ROOT / "tests"
 
-SERVER_CLASSES = ("OpenAIServer", "OpenAIDisaggServer", "CoordinatorServer")
+SERVER_CLASSES = ("OpenAIServer", "OpenAIDisaggServer", "CoordinatorServer", "VisualGenServer")
 
 # Per-file sites that existed when this ratchet landed, as
 # "<enclosing function or class> <server class>" (see find_new_sites), repeated

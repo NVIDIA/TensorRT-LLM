@@ -361,3 +361,74 @@ def test_guard_refuses_a_misshapen_staged_input(perturb, message) -> None:
     torch.cuda.synchronize()
     for got, want, what in zip(step.snapshot(), before, ("n-gram", "conv", "position")):
         _equal(got, want, f"{what} pool after a refused call")
+
+
+def test_is_valid_accepts_compact_none_positions_and_rejects_legacy_bad_position() -> None:
+    """Compact rollback validation allows `position=None` and `position_old=None` (explicit
+    `compact=True` or float8 `index_old`), while legacy bf16 validation rejects bad positions."""
+    n, p, ctx, channels, state_len, planes = 2, 4, 2, 16, 3, 2
+    accepted = torch.ones(n, dtype=torch.int32)
+    slots = torch.arange(n, dtype=torch.int32)
+    ngram_pool = torch.zeros(4, ctx, dtype=torch.int64)
+    stream = torch.zeros(n, ctx + p, dtype=torch.int64)
+    conv_pool = torch.zeros(4, channels, state_len, dtype=torch.bfloat16)
+    conv_prev = torch.zeros(n, channels, state_len, dtype=torch.bfloat16)
+    conv_x = torch.zeros(n, p, channels, dtype=torch.bfloat16)
+    pages = torch.zeros(n * p, dtype=torch.int64)
+    within = torch.zeros(n * p, dtype=torch.int64)
+    plane_ptrs = torch.zeros(planes, dtype=torch.int64)
+    plane_strides = torch.zeros(planes, dtype=torch.int64)
+
+    # Explicit compact=True with position=None / position_old=None
+    spec_rollback_commit.is_valid(
+        accepted,
+        slots,
+        ngram_pool,
+        stream,
+        conv_pool,
+        conv_prev,
+        conv_x,
+        None,
+        None,
+        pages,
+        within,
+        plane_ptrs,
+        plane_strides,
+        torch.zeros(planes, n * p, ROW, dtype=torch.bfloat16),
+        compact=True,
+    )
+    # Inferred compact via float8_e4m3fn index_old with position=None / position_old=None
+    spec_rollback_commit.is_valid(
+        accepted,
+        slots,
+        ngram_pool,
+        stream,
+        conv_pool,
+        conv_prev,
+        conv_x,
+        None,
+        None,
+        pages,
+        within,
+        plane_ptrs,
+        plane_strides,
+        torch.zeros(planes, n * p, ROW, dtype=torch.float8_e4m3fn),
+    )
+    # Legacy bf16 mode still enforces position shape
+    with pytest.raises(AssertionError, match="position must be"):
+        spec_rollback_commit.is_valid(
+            accepted,
+            slots,
+            ngram_pool,
+            stream,
+            conv_pool,
+            conv_prev,
+            conv_x,
+            torch.zeros(4, 32, 2, dtype=torch.int32),
+            torch.zeros(n * p, 3, dtype=torch.int32),
+            pages,
+            within,
+            plane_ptrs,
+            plane_strides,
+            torch.zeros(planes, n * p, ROW, dtype=torch.bfloat16),
+        )

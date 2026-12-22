@@ -23,10 +23,11 @@
 #
 # Sets ENGINE_WIRE_SOURCES and ENGINE_WIRE_INCLUDE_DIRS in the parent scope; the
 # consumer must depend on the engine_wire_proto target and link libprotobuf.
-# When TRTLLM_ENABLE_ENGINE_GRPC is ON, also defines trtllm_engine_grpc.
+# When TRTLLM_ENABLE_ENGINE_GRPC is ON, also defines trtllm_engine_grpc and sets
+# DIRECT_GRPC_SOURCES in the parent scope.
 
 option(TRTLLM_ENABLE_ENGINE_GRPC
-       "Enable building static insecure gRPC (trtllm_engine_grpc target)" OFF)
+       "Enable building static insecure gRPC (trtllm_engine_grpc target)" ON)
 
 function(engine_wire_fetch_protobuf)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -78,8 +79,6 @@ function(engine_service_fetch_grpc)
   set(CARES_INSTALL OFF)
   set(CARES_STATIC_PIC ON)
   set(gRPC_ZLIB_PROVIDER module)
-  set(RENAME_ZCONF OFF)
-  set(ZLIB_BUILD_EXAMPLES OFF)
   set(ZLIB_BUILD_TESTING OFF)
   set(ZLIB_BUILD_SHARED OFF)
   set(ZLIB_INSTALL OFF)
@@ -94,6 +93,10 @@ if(TRTLLM_ENABLE_ENGINE_GRPC)
     engine_service_fetch_grpc()
   endif()
   if(NOT TARGET trtllm_engine_grpc)
+    # Leaf-consumer-only INTERFACE target: its LINKER:--exclude-libs,ALL option
+    # hides all static archive symbols inside the final Python extension module
+    # (such as bindings.so or standalone test modules). Never link this target
+    # into shared C++ runtime libraries such as libtensorrt_llm.so.
     add_library(trtllm_engine_grpc INTERFACE)
     target_link_libraries(trtllm_engine_grpc INTERFACE grpc++_unsecure)
     if(UNIX AND NOT APPLE)
@@ -175,3 +178,14 @@ set(ENGINE_WIRE_SOURCES
 set(ENGINE_WIRE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR} ${ENGINE_WIRE_GENERATED_DIR}
     PARENT_SCOPE)
+if(TRTLLM_ENABLE_ENGINE_GRPC)
+  set(DIRECT_GRPC_SOURCES
+      ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/protocolValidator.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/frameCoalescer.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/grpcServer.cpp
+      PARENT_SCOPE)
+else()
+  set(DIRECT_GRPC_SOURCES
+      ""
+      PARENT_SCOPE)
+endif()

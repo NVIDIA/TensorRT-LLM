@@ -2803,7 +2803,7 @@ class MoeConfig(StrictBaseModel):
         description=
         "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "
         "the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "
-        "attention DP with moe_tensor_parallel_size 1, for a model with one shared expert; "
+        "attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "
         "ignored otherwise.",
         status="prototype",
     )
@@ -2811,7 +2811,8 @@ class MoeConfig(StrictBaseModel):
     use_low_precision_moe_combine: bool = Field(
         default=False,
         description=
-        "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance."
+        "Use lossy combine for NVFP4 expert outputs on supported backends. MegaMoE CuTeDSL targets "
+        "use FP4 (16e2m1xbf16) where supported. MegaMoE drafts keep BF16. Measure accuracy and throughput."
     )
 
     @field_validator("load_balancer", mode="before")
@@ -2987,7 +2988,8 @@ class AttentionDpConfig(StrictBaseModel):
         "passed over in 64 admitting rounds is admitted next. Useful on "
         "disaggregated generation workers. Has no effect with "
         "kv_cache_routing_conversation_affinity, or with "
-        "enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
+        "enable_kv_cache_aware_routing when KV cache block reuse is enabled. "
+        "You cannot combine it with enable_work_aware_routing.",
         status="prototype")
     enable_cuda_graph_bucket_routing: bool = Field(
         default=False,
@@ -3000,7 +3002,8 @@ class AttentionDpConfig(StrictBaseModel):
         "multi-return (child) requests, with "
         "kv_cache_routing_conversation_affinity, or when "
         "enable_kv_cache_aware_routing uses the KV cache-aware router (KV "
-        "cache block reuse on, no helix context parallelism).",
+        "cache block reuse on, no helix context parallelism). It also has no "
+        "effect when enable_work_aware_routing builds the work-aware router.",
         status="prototype")
     enable_kv_cache_aware_routing: bool = Field(
         default=False,
@@ -3133,6 +3136,29 @@ class AttentionDpConfig(StrictBaseModel):
         "another rank; 0 waits without limit. Only used when "
         "kv_cache_routing_strict_conversation_affinity is True.",
         status="prototype")
+    enable_work_aware_routing: bool = Field(
+        default=False,
+        description=
+        "Route attention-DP requests by estimated uncached prefill instead of "
+        "prompt length. A request's estimate is its prompt length minus the "
+        "longest of its conversation's last 8 prompt lengths that does not "
+        "exceed it. A request without conversation_params.conversation_id, or "
+        "without such a length, counts its whole prompt. A rank's load is the "
+        "prefill that its context requests have left, including requests that "
+        "wait for an asynchronous connector load. Before the connector answers "
+        "for a request's allocation, the request counts the smaller of its "
+        "estimate and its remaining context. Afterwards, it counts its "
+        "remaining context. New requests go, largest first, to the "
+        "least-loaded rank with room below max_num_active_requests for each of "
+        "their sequences. An n>1 request adds its estimate for each sequence. "
+        "Use it on context servers whose KV cache connector saves the prompts "
+        "they compute to a pool that every attention-DP rank loads from. For "
+        "mooncake-store, that is role 'both' without host_tier_chain, on a "
+        "disaggregated server. Without such a connector, the server logs a "
+        "warning and routes by load. You cannot combine it with "
+        "enable_kv_cache_aware_routing, kv_cache_routing_conversation_affinity "
+        "or enable_kv_balanced_admission.",
+        status="prototype")
 
     @model_validator(mode='after')
     def validate_attention_dp_config(self) -> 'AttentionDpConfig':
@@ -3168,6 +3194,15 @@ class AttentionDpConfig(StrictBaseModel):
                 "attention_dp_config.kv_cache_routing_home_wait_rounds and "
                 "kv_cache_routing_strict_conversation_affinity cannot be combined"
             )
+        if self.enable_work_aware_routing and (
+                self.enable_kv_cache_aware_routing
+                or self.kv_cache_routing_conversation_affinity
+                or self.enable_kv_balanced_admission):
+            raise ValueError(
+                "attention_dp_config.enable_work_aware_routing cannot be "
+                "combined with enable_kv_cache_aware_routing, "
+                "kv_cache_routing_conversation_affinity or "
+                "enable_kv_balanced_admission")
         return self
 
 
@@ -3920,6 +3955,32 @@ class MooncakeStoreConfig(StrictBaseModel):
         return value
 
 
+class KvCacheConnectorAdmissionConfig(StrictBaseModel):
+    """Admission-time connector queries for the KVCacheManagerV2 scheduler.
+
+    The scheduler asks a connector that declares
+    `KvCacheConnectorScheduler.supports_admission_query` for a first context
+    chunk's prefix during admission. It asks after it sizes the chunk and
+    allocates its pages, and then books the pages that a shifting offer needs.
+    Under enable_swa_scratch_reuse, or when a layer group has a sliding window,
+    prepare_resources grows those pages instead. When the KV cache cannot give
+    those pages, the scheduler still admits the chunk in that iteration. If
+    prepare_resources cannot grow them either, it serves only the whole blocks
+    that the chunk's pages hold.
+    """
+    max_uncharged_parks: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description="The maximum number of first context chunks per scheduling "
+        "iteration that the scheduler admits without a charge to "
+        "max_num_tokens. Each such chunk has at least two KV blocks, and the "
+        "connector loads its prefix asynchronously. These chunks still take a "
+        "batch slot and keep their pages. The cap limits the batch slots, KV "
+        "pages and store reads that they use in each iteration. It has an "
+        "effect only with a connector that loads asynchronously, for example "
+        "mooncake-store with async_load: true. 0 charges every chunk.")
+
+
 class KvCacheConnectorConfig(StrictBaseModel):
     """Configuration for the KV Cache Connector.
 
@@ -3981,6 +4042,24 @@ class KvCacheConnectorConfig(StrictBaseModel):
         "connector tracks never shrink. Admission rejects, with a per-request error, any "
         "request that needs decode; context-only requests and beam-width-one "
         "requests with max_tokens=1 are accepted.")
+
+    admission_query: Optional[KvCacheConnectorAdmissionConfig] = Field(
+        default=None,
+        status="prototype",
+        description="Ask the connector for a first context chunk's prefix while "
+        "the scheduler admits it, instead of after the batch is final. None "
+        "keeps final-batch queries. {} enables admission queries and page "
+        "booking, with no booking under enable_swa_scratch_reuse or with a "
+        "sliding-window layer group. max_uncharged_parks > 0 also admits "
+        "chunks that park for an asynchronous load without a token charge. "
+        "Requires KVCacheManagerV2 and disable_overlap_scheduler=True, which "
+        "the server checks at startup. It also needs context chunking: "
+        "enable_chunked_prefill=True, or the chunking that "
+        "kv_cache_config.block_reuse_config.enable_branch_snapshot forces on a "
+        "model with SWA layers. Without chunking it has no effect. The "
+        "executor ignores it and logs a warning under attention DP, for a "
+        "capacity-only role, for prefix-reservation connectors, and for "
+        "connectors without supports_admission_query.")
 
     @model_validator(mode="after")
     def _resolve_preset(self) -> "KvCacheConnectorConfig":
@@ -7289,6 +7368,26 @@ class RemoteDonorConfig(StrictBaseModel):
         "(a remainder below one chunk is not donated; the rank logs the size "
         "it donates).")
 
+    ranks: Optional[List[_StrictNonNegativeInt]] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "Per-server MPI ranks (`mapping.rank`) that donate host memory to "
+        "remote cache levels (default None: all ranks donate). Ranks outside "
+        "this list skip donation, and automatic host-tier sizing subtracts "
+        "only donating co-located ranks. When using "
+        "`remote_cache_config.level.expected.num_donors`, set it to the count "
+        "of donating ranks across all servers.")
+
+    @field_validator("ranks", mode="after")
+    @classmethod
+    def _check_ranks(cls, value):
+        if value is not None and (not value or len(set(value)) != len(value)):
+            raise ValueError(
+                "remote_cache_config.donor.ranks must be a nonempty list "
+                f"without duplicates, got {value}")
+        return value
+
 
 class RemoteExpectedDonorsConfig(StrictBaseModel):
     """The job's donors and claims, which only the launcher can count."""
@@ -7776,6 +7875,22 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "or in the same iteration when the server goes idle. Requires KV cache manager v2 and the overlap scheduler "
         "without pipeline parallelism.")
 
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    disagg_gen_prealloc_tokens: _StrictNonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Extra KV cache tokens preallocated on disaggregated generation "
+        "admission (default 0 disables preallocation). Consumed as credit "
+        "across early decode steps, returning speculative rewind tokens to "
+        "credit instead of shrinking preallocated blocks; falls back to the "
+        "base target and reclaims unused preallocated blocks on demand under "
+        "tight GPU memory. Only used by KV cache manager v2 (non-draft, "
+        "without block reuse, pipeline parallelism, helix CP, sparse KV "
+        "offload, SWA scratch reuse, history-managing KV compression, or a "
+        "custom gen-init admission gate); ignored with a warning on "
+        "unsupported generation worker configurations.")
+
     enable_kv_pool_rebalance: bool = Field(
         default=False,
         status="prototype",
@@ -8153,6 +8268,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             if self.enable_kv_pool_rebalance:
                 raise ValueError(
                     "KDA 2FP4 replay requires enable_kv_pool_rebalance=False.")
+        return self
+
+    @model_validator(mode='after')
+    def validate_v2_host_scheduling_options(self) -> 'KvCacheConfig':
+        if (self.use_kv_cache_manager_v2 is False
+                and self.disagg_gen_prealloc_tokens > 0):
+            raise ValueError(
+                "kv_cache_config.disagg_gen_prealloc_tokens requires "
+                "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
     @model_validator(mode='after')
@@ -9965,6 +10089,17 @@ class TorchLlmArgs(BaseLlmArgs):
         default=False,
         description=
         "Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. The output is identical to tokenizing the whole prompt.",
+        status="prototype")
+
+    enable_tokenization_cache_split_encode: bool = Field(
+        default=False,
+        description=
+        "With enable_tokenization_cache, the cache cuts the text that it tokenizes before occurrences of the "
+        "tokenizer's BOS token. The fast tokenizer encodes the pieces in parallel in one call. This helps only "
+        "when a prompt contains the BOS token many times. Each piece but the last holds at least one eighth of "
+        "the text. At startup, the cache checks a probe string against the tokenizer's own call. It checks the "
+        "first prompt the same way. If either check fails, the cache tokenizes whole texts. Only the LLM's input "
+        "processor applies this option; the disaggregated router and trtllm-render do not.",
         status="prototype")
 
     prompt_token_cache_config: Optional[PromptTokenCacheConfig] = Field(
