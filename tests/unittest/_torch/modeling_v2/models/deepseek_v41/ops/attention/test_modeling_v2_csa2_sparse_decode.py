@@ -27,20 +27,15 @@ Also on the same packed pools:
 
 import pytest
 import torch
-from _v41_util import DEV, IS_SM103, gen_for
+from _v41_util import DEV
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep.ops.attention.csa2_gen_fmha import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_gen_fmha import (  # noqa: E501
     csa2_gen_fmha_decode,
     csa2_gen_fmha_supported,
     csa2_gen_fmha_tile,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.ops.attention.csa2_staged_context import (  # noqa: E501
-    csa2_main_mapping,
-    csa2_main_rows,
-    csa2_staged_context,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (  # noqa: E501
     csa2_pack_rows,
@@ -55,6 +50,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_spar
     csa2_direct_decode_supported,
     csa2_sparse_decode,
     csa2_sparse_decode_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context import (  # noqa: E501
+    csa2_main_mapping,
+    csa2_main_rows,
+    csa2_staged_context,
+    csa2_staged_generation,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_slots import (  # noqa: E501
     csa2_swa_slots,
@@ -77,7 +78,6 @@ STAGED = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(),  # 8 heads: stock's native FP8 context path
     reason="stock's native FP8 path (SM100f)",
 )
-SLOTS = pytest.mark.skipif(not IS_SM103, reason="the slot kernel runs on SM103 only")
 
 
 def _build(reqs, ratio, topk, gen, heads=H):
@@ -461,7 +461,9 @@ def test_bf16_query_of_an_eager_step():
 
 
 @GEN_FMHA
-def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output():
+@pytest.mark.parametrize("force_cute", [False, True])
+def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output(monkeypatch, force_cute):
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
     from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
         csa2_rope_table,
@@ -470,6 +472,8 @@ def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output():
         csa2_stock_rope_table,
     )
 
+    if force_cute:
+        monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _device: False)
     s = csa2_gen_fmha_decode.CELLS[0].spec
     c = _fmha_case(s, 1)
     n = c["q"].shape[0]
@@ -477,10 +481,15 @@ def test_mxfp8_output_is_inverse_rope_mxfp8_of_the_bf16_output():
     tile = csa2_gen_fmha_tile(DEV, n, n, FMHA_TOPK)
     cos_sin = csa2_stock_rope_table(csa2_rope_table(64, 8192, 0, 10000.0, 1.0, 32, 1, DEV))
     args, kw = _fmha_args(c, tile, q8.clone(), 2, group="mx")
+    # BF16 attention does not touch the counter. Only bank staging can clear it.
+    tile.prepared_counter.fill_(37)
     bf16 = csa2_gen_fmha_decode(*args, **kw)
+    assert tile.prepared_counter.item() == 0
+    tile.prepared_counter.fill_(37)
     args, kw = _fmha_args(c, tile, q8.clone(), 2, group="mx", mxfp8_out=(c["pos"], cos_sin))
     with validating(csa2_gen_fmha_decode):
         data, scales = csa2_gen_fmha_decode(*args, **kw)
+    assert tile.prepared_counter.item() == 0
     want_data, want_scales = inverse_rope_mxfp8(bf16.reshape(n, -1), c["pos"], cos_sin, 8)
     assert torch.equal(data.view(torch.uint8), want_data.view(torch.uint8).view(data.shape))
     assert torch.equal(scales.view(torch.uint8), want_scales.view(torch.uint8).reshape(-1))
@@ -582,6 +591,23 @@ def test_staged_context_cells(cell, certifying):  # noqa: F811
 
 
 @STAGED
+def test_staged_context_keeps_the_native_backend_under_a_provider_override(monkeypatch):
+    """`TRTLLM_CSA2_COMPUTE_BACKEND=prims_ts` does not reach the operator's stock backend, which it
+    builds, from an empty cache, as the native FP8 provider: the cell still matches its reference."""
+    import importlib
+
+    staged = importlib.import_module(
+        "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_staged_context"
+    )
+    monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "prims_ts")
+    monkeypatch.setattr(staged, "_BACKENDS", {})
+    _, args = _staged_case(csa2_staged_context.CELLS[0].spec)
+    assert _rel(csa2_staged_context(*args), csa2_staged_context.reference(*args)) < 6e-2
+    (attn,) = staged._BACKENDS.values()
+    assert attn.compute_backend == "trtllm" and attn.native_fp8
+
+
+@STAGED
 def test_main_rows_walk_the_page_table():
     c, args = _staged_case(dict(heads=8, lengths=(37, 90), topk=512, hist=(300, 1500)))
     logical = args[5]
@@ -598,62 +624,75 @@ def test_main_rows_walk_the_page_table():
     assert torch.equal(rows, expect)
 
 
-# ---- csa2_swa_slots ----
-
-
-def _slot_inputs(spec, gen):
-    layers, swa_layers, nreq, rows, window = (
-        spec[k] for k in ("layers", "swa_layers", "nreq", "rows", "window")
+def _staged_gen_case(spec):
+    hist = spec.get("hist", (0,) * len(spec["rows"]))
+    ratio = 2 if spec["topk"] else 0
+    c = _build(list(zip(hist, spec["rows"])), ratio, spec["topk"], gen=True, heads=spec["heads"])
+    nreq = len(spec["rows"])
+    desc = csa2_swa_table_descriptors(c["swa_table"].unsqueeze(0))
+    reads, _, _ = csa2_swa_slots(
+        c["pos"],
+        c["rid"],
+        c["swa_table"].unsqueeze(0),
+        desc,
+        torch.zeros(1, dtype=torch.int32, device=DEV),
+        torch.zeros(nreq, dtype=torch.int64, device=DEV),
+        WIN,
+        WIN,
     )
-    start = spec["start"]
-    if start == "random":
-        start = torch.randint(0, 3000, (nreq,), generator=gen, device=DEV).tolist()
-    blocks = 40
-    tables = torch.stack(
-        [
-            torch.randperm(nreq * blocks + 7, generator=gen, device=DEV)[: nreq * blocks]
-            .view(nreq, blocks)
-            .int()
-            for _ in range(swa_layers)
-        ]
+    main_logical = mapping = None
+    if ratio:
+        main_logical = c["idx"]
+        mapping = csa2_main_mapping(
+            c["main_table"],
+            c["rid"],
+            (c["pos"].long() + 1) // ratio,
+            ratio,
+            c["main_table"].shape[1] * (128 // ratio),
+        )
+    return c, (
+        c["q"],
+        c["sink"],
+        c["swa_pool"],
+        reads[0],
+        c["main_pool"] if ratio else None,
+        main_logical,
+        mapping,
+        spec["topk"],
     )
-    # the live pages of a request are the ones its window touches; the rest is unmapped (-1)
-    live = torch.zeros(nreq, blocks, dtype=torch.bool, device=DEV)
-    pos = []
-    for r in range(nreq):
-        for j in range(rows):
-            pos.append(start[r] + j)
-        live[r, max(0, (start[r] - 127) // 128) : (start[r] + rows) // 128 + 1] = True
-    tables = torch.where(live[None], tables, torch.full_like(tables, -1))
-    if spec["start"] == "random":  # also an unmapped page inside some windows
-        tables[:, ::7, 0] = -1
-    pos = torch.tensor(pos, dtype=torch.int32, device=DEV)
-    rid = torch.arange(nreq, device=DEV).repeat_interleave(rows)
-    ratios = torch.tensor(
-        [0, 0] + [2] * 6 + [1] * (layers - 8) if layers >= 8 else [2] * layers,
-        dtype=torch.int32,
-        device=DEV,
-    )[:layers]
-    floors = torch.zeros(nreq, dtype=torch.int64, device=DEV)
-    return pos, rid, tables.contiguous(), ratios, floors, window
 
 
-@SLOTS
+@STAGED
 @pytest.mark.parametrize(
-    "cell", csa2_swa_slots.CELLS, ids=[c.why[:48] for c in csa2_swa_slots.CELLS]
+    "cell", csa2_staged_generation.CELLS, ids=[c.why[:44] for c in csa2_staged_generation.CELLS]
 )
-def test_swa_slots_cells(cell, certifying):  # noqa: F811
-    certifying(csa2_swa_slots)
-    pos, rid, tables, ratios, floors, window = _slot_inputs(cell.spec, gen_for(cell))
-    desc = csa2_swa_table_descriptors(tables)
-    args = (pos, rid, tables, desc, ratios, floors, window, 128)
-    with validating(csa2_swa_slots):
-        got = csa2_swa_slots(*args)
-    ref = csa2_swa_slots.reference(*args)
-    for name, g, r in zip(("reads", "writes", "visible"), got, ref):
-        assert g.shape == r.shape and g.dtype == torch.int64, name
-        assert torch.equal(g, r), name
-    reads = got[0]
-    assert (reads == -1).any() and (reads >= 0).any(), (
-        "the cell must exercise mapped and unmapped rows"
-    )
+def test_staged_generation_cells(cell, certifying):  # noqa: F811
+    certifying(csa2_staged_generation)
+    c, args = _staged_gen_case(cell.spec)
+    n, heads = c["q"].shape[:2]
+    ref = csa2_staged_generation.reference(*args)
+    with validating(csa2_staged_generation):
+        got = csa2_staged_generation(*args)
+    assert got.dtype == torch.bfloat16 and got.shape == (n, heads, 512)
+    rel = _rel(got, ref)
+    print(f"staged generation {cell.why}: vs reference {rel:.4f}")
+    assert rel < 6e-2, rel
+    assert torch.equal(csa2_staged_generation(*args), got)
+    assert torch.equal(csa2_staged_generation(*args, graph=True), got)
+
+
+@STAGED
+def test_staged_generation_under_a_cuda_graph():
+    c, args = _staged_gen_case(dict(heads=8, rows=(4,) * 16, topk=512, hist=(3000,) * 16))
+    q = args[0].clone()
+    rest = args[1:]
+    csa2_staged_generation(q, *rest, graph=True)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = csa2_staged_generation(q, *rest, graph=True)
+    q.copy_(args[0] * 0.5)
+    g.replay()
+    torch.cuda.synchronize()
+    want = csa2_staged_generation(args[0] * 0.5, *rest)
+    assert _rel(out, want) < 1e-6

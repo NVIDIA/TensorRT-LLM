@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 def _batch():
     batch = MagicMock(name="previous_batch")
+    batch.multistep_prefix = ()
     batch.scheduled_requests.all_requests.return_value = ["r1", "r2"]
     return batch
 
@@ -45,6 +46,7 @@ def _batch():
 class _Rank:
     """Records what the retirement helper does on one rank."""
 
+    _commit_overlap_samples = PyExecutor._commit_overlap_samples
     _retire_inflight_batch_for_control = PyExecutor._retire_inflight_batch_for_control
 
     def __init__(
@@ -54,21 +56,21 @@ class _Rank:
         pp_size=1,
         overlap=True,
         early_first_token=False,
-        drafter=None,
-        use_spec_decode=False,
     ):
         self.dist = MagicMock(pp_size=pp_size, world_size=8)
         self.disable_overlap_scheduler = not overlap
         self.previous_batch = previous_batch
         self.speculation_gate = None
         self.enable_early_first_token_response = early_first_token
-        self.drafter = drafter
-        self.use_spec_decode = use_spec_decode
         self.has_previous_draft_tokens = True
         self.perf_manager = MagicMock()
         self.iter_counter = 7
         self.calls = []
         self.gathers = 0  # attention-DP collectives this rank takes part in
+        self.unprocessed_reports = []
+
+    def _report_unprocessed_context(self, batch):
+        self.unprocessed_reports.append(batch)
 
     def _update_requests(self, sample_state):
         self.calls.append("update_requests")
@@ -115,6 +117,8 @@ class TestRetireInflightBatch:
             "process_previous_batch",
         ]
         assert rank.previous_batch is None
+        # The retired batch no longer holds context requests back from preemption.
+        assert rank.unprocessed_reports == [None]
         rank.perf_manager.compute_batch_gpu_times.assert_called_once_with(["r1", "r2"])
         assert rank.has_previous_draft_tokens is False
 

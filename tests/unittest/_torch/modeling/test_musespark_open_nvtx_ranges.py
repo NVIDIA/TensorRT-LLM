@@ -87,9 +87,9 @@ def _nvtx_names_by_class() -> dict:
                 and isinstance(node.value, ast.Call)
                 and getattr(node.value.func, "id", "") == "LayerNvtx"
             ):
-                declared |= {
-                    e.value for e in node.value.args[2].elts if isinstance(e, ast.Constant)
-                }
+                ranges = node.value.args[2]
+                assert isinstance(ranges, (ast.Tuple, ast.List))
+                declared |= {e.value for e in ranges.elts if isinstance(e, ast.Constant)}
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)

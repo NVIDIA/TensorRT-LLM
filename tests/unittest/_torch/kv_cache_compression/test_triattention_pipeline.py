@@ -26,14 +26,6 @@ from unittest import mock
 
 import pytest
 import torch
-from conftest import make_bare_staging as _make_bare_staging
-from conftest import make_fake_v2 as _make_fake_v2
-from conftest import make_request as _make_request
-from conftest import make_staging_manager as _make_staging_manager
-from conftest import make_test_pretrained_config as _make_test_pretrained_config
-from conftest import make_tri_config as _make_tri_config
-from conftest import make_triattention as _make_triattention
-from conftest import mocked_eviction_internals as _mocked_eviction_internals
 
 # TriAttention lives in the kv_cache_compression package. It exposes only the
 # compression manager -- no attention classes or KV-cache-manager subclass.
@@ -47,6 +39,15 @@ from tensorrt_llm._torch.pyexecutor._util import (
     create_kv_cache_compression_manager,
     validate_kv_cache_compression_compatibility,
 )
+
+from .conftest import make_bare_staging as _make_bare_staging
+from .conftest import make_fake_v2 as _make_fake_v2
+from .conftest import make_request as _make_request
+from .conftest import make_staging_manager as _make_staging_manager
+from .conftest import make_test_pretrained_config as _make_test_pretrained_config
+from .conftest import make_tri_config as _make_tri_config
+from .conftest import make_triattention as _make_triattention
+from .conftest import mocked_eviction_internals as _mocked_eviction_internals
 
 
 @pytest.fixture

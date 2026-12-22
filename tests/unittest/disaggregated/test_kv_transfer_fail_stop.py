@@ -561,6 +561,7 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
     receiver._ownership_admission_lock = threading.Lock()
     receiver._ownership_poisoned = None
     receiver._dealers = {}
+    receiver._registrations = {}
     receiver._messenger = Mock()
     receiver.send_cancel_to_senders = Mock(return_value=None)
     aux = Mock()
@@ -574,6 +575,7 @@ def _shutdown_transceiver() -> tuple[KvCacheTransceiverV2, transfer_mod.RxSessio
         aux_buffer=aux,
         timeout_s=5.0,
         retirement_watchdog=watchdog,
+        prompt_embeds_digest=None,
     )
     worker = transfer_mod.TransferWorker.__new__(transfer_mod.TransferWorker)
     worker._retirement_watchdog = watchdog

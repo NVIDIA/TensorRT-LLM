@@ -29,6 +29,7 @@ import torch.nn as nn
 from pydantic import ConfigDict, Field, model_validator
 
 from tensorrt_llm._torch.autotuner import autotune
+from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.nccl_window_graph import release_nccl_window_graph_owner
 from tensorrt_llm._torch.nccl_window_tensor_scope import (
     discard_nccl_window_tensor_outputs,
@@ -46,11 +47,13 @@ from tensorrt_llm.visual_gen.params import MediaRole, declared_type_mismatch, is
 
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
 from .checkpoints import WeightLoader
+from .config import clear_attention_metadata_state
 from .cuda_graph_runner import (
     BlockCUDAGraphRunner,
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
     SharedGraphPool,
+    cuda_graph_warmup_scope,
     wrap_blocks_with_cuda_graphs,
 )
 from .mapping import _VisualGenAutotuneDist
@@ -96,6 +99,12 @@ class ExtraParamSchema(StrictBaseModel):
         "tensor format and rejects an explicit encoder format. Declared here "
         "rather than hard-coded in the routes so the serving layer needs no "
         "per-model knowledge.",
+    )
+
+    tensor_output_values: Optional[tuple[str, ...]] = Field(
+        default=None,
+        description="Specific string values of this parameter that require a tensor "
+        "payload instead of encoded media. Other values keep normal format routing.",
     )
 
 
@@ -342,6 +351,56 @@ if TYPE_CHECKING:
     from .executor import DiffusionRequest
     from .sleep import SleepRestoreMode
     from .slot_pool import DeliverySlot
+    from .ulysses_ce_context import HeadChunkedUlysses
+
+
+class _PipelineUlyssesCEContext:
+    """Own the CE exchanges used by one pipeline's attention layers."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._exchanges: dict[dist.ProcessGroup, "HeadChunkedUlysses"] = {}
+
+    def get_exchange(self, group: dist.ProcessGroup, plan: str) -> "HeadChunkedUlysses":
+        exchange = self._exchanges.get(group)
+        if exchange is None:
+            from .ulysses_ce_context import HeadChunkedUlysses
+
+            exchange = HeadChunkedUlysses(group, self.device, plan)
+            self._exchanges[group] = exchange
+        elif exchange.plan != plan:
+            raise ValueError("One Ulysses group cannot use different CE head plans in one pipeline")
+        return exchange
+
+    @property
+    def has_live_transport(self) -> bool:
+        return any(exchange.transport is not None for exchange in self._exchanges.values())
+
+    @property
+    def needs_eager_warmup(self) -> bool:
+        return self.has_live_transport
+
+    @property
+    def ce_use_count(self) -> int:
+        """Count CE uses, including graph replays, since this pipeline was created."""
+        return sum(exchange.ce_use_count for exchange in self._exchanges.values())
+
+    def ce_use_counts(self) -> dict["HeadChunkedUlysses", int]:
+        """Snapshot each exchange separately so graphs track only their own CE users."""
+        return {exchange: exchange.ce_use_count for exchange in self._exchanges.values()}
+
+    def prepare(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.prepare()
+
+    def before_graph_replay(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.before_graph_replay()
+
+    def close(self) -> None:
+        for exchange in self._exchanges.values():
+            exchange.close()
+        self._exchanges.clear()
 
 
 class BasePipeline(nn.Module):
@@ -359,6 +418,10 @@ class BasePipeline(nn.Module):
     # warmup did not reach, such as a later sparse-attention phase) run without graphs and
     # log a warning once per new input.
     supports_blockwise_cuda_graphs: bool = False
+    # [completed, total] steps of each denoise loop of the current pipeline call.
+    # DiffusionExecutor._run_request sets a new list for each call and logs it.
+    # None (warmup, direct calls and the streaming executor): not recorded.
+    denoise_progress: Optional[List[List[Optional[int]]]] = None
 
     @classmethod
     def resolve_variant(cls, config: "DiffusionPipelineConfig") -> Type["BasePipeline"]:
@@ -373,7 +436,22 @@ class BasePipeline(nn.Module):
 
     def __init__(self, pipeline_config: "DiffusionPipelineConfig"):
         super().__init__()
+        parallel = getattr(pipeline_config, "parallel", None)
+        self._ulysses_ce_context = (
+            _PipelineUlyssesCEContext(torch.device(getattr(pipeline_config, "device", "cuda")))
+            if getattr(parallel, "ulysses_head_plan", None) is not None
+            else None
+        )
         self.pipeline_config = pipeline_config
+        if self._ulysses_ce_context is not None:
+            self.pipeline_config = pipeline_config.model_copy(
+                update={
+                    "model_configs": {
+                        name: self._with_ulysses_ce_context(config)
+                        for name, config in pipeline_config.model_configs.items()
+                    }
+                }
+            )
         self.config = pipeline_config.primary_pretrained_config
         self.mapping: Mapping = getattr(pipeline_config, "mapping", None) or Mapping()
         self._device = torch.device(getattr(pipeline_config, "device", "cuda"))
@@ -410,9 +488,21 @@ class BasePipeline(nn.Module):
         # graphed transformer.forward if should_compute == True.
         self._setup_transformer_quant_graphs()
 
+    def _with_ulysses_ce_context(self, config: "DiffusionModelConfig") -> "DiffusionModelConfig":
+        if self._ulysses_ce_context is None:
+            return config
+        state = dict(config.attention_metadata_state or {})
+        state["_ulysses_ce_context"] = self._ulysses_ce_context
+        return config.model_copy(update={"attention_metadata_state": state})
+
     def run_inference(self, req: Any) -> Any:
         """Run model-specific inference within shared request profiler boundaries."""
         return self._run_scoped(self.infer, req)
+
+    @property
+    def ulysses_ce_use_count(self) -> int:
+        context = getattr(self, "_ulysses_ce_context", None)
+        return context.ce_use_count if isinstance(context, _PipelineUlyssesCEContext) else 0
 
     def run_session_call(
         self, hook: Callable[..., Any], *args: Any, keep: Any = None, capture: bool
@@ -432,6 +522,7 @@ class BasePipeline(nn.Module):
             contextlib.nullcontext() if self._is_warmup else self._profiler.request_scope()
         )
         held = []
+        ce_uses_before = getattr(self, "ulysses_ce_use_count", 0)
         if not capture:
             for runner in getattr(self, "_cuda_graph_runners", {}).values():
                 held.append((runner, runner.allow_capture))
@@ -447,6 +538,15 @@ class BasePipeline(nn.Module):
                     if keep is not None:
                         scope.escape(keep)
                     return result
+        except Exception as exc:
+            if getattr(self, "ulysses_ce_use_count", 0) != ce_uses_before:
+                from .parallel.ce_transport import CeTransportUnrecoverableError
+
+                if not isinstance(exc, CeTransportUnrecoverableError):
+                    raise CeTransportUnrecoverableError(
+                        "A pipeline call failed after Ulysses CE began; restart the process group."
+                    ) from exc
+            raise
         finally:
             # Restored first, so closing block capture below is not undone.
             for runner, allowed in held:
@@ -470,7 +570,8 @@ class BasePipeline(nn.Module):
         It also publishes each step as ``(step, num_steps)`` under
         ``denoise_step`` in every transformer component's attention metadata
         state, for the attention recipes that follow the step schedule, and
-        clears it when the loop ends.
+        clears it when the loop ends. It records the loop's progress in
+        ``denoise_progress`` (see ``_count_denoise_steps``).
         """
         try:
             num_steps = len(timesteps) if hasattr(timesteps, "__len__") else None
@@ -480,11 +581,35 @@ class BasePipeline(nn.Module):
             if not self._is_warmup and num_steps is not None:
                 self._validate_quant_ignore_steps(num_steps)
             steps = enumerate(timesteps) if self._is_warmup else self._profiler.steps(timesteps)
-            for i, t in steps:
+            for i, t in self._count_denoise_steps(steps, num_steps):
                 self._publish_denoise_step(None if num_steps is None else (i, num_steps))
                 yield i, t
         finally:
             self._publish_denoise_step(None)
+
+    def _count_denoise_steps(
+        self, steps: Iterable[Tuple[int, Any]], num_steps: Optional[int]
+    ) -> Iterator[Tuple[int, Any]]:
+        """Pass a denoise loop's ``(step, timestep)`` pairs through and record its progress.
+
+        When ``denoise_progress`` is a list, the loop adds one ``[completed, num_steps]``
+        entry. A step counts as completed when the loop asks for the next step or ends
+        normally, so a step that raises does not count. Recording never consumes ``steps``
+        ahead of the loop: a ``num_steps`` of ``None`` (an iterable without a length) becomes
+        the completed count when the loop runs out, and stays ``None`` if it stops early.
+        A loop that does not use ``_profile_denoise_steps`` wraps its ``enumerate()`` in
+        this method.
+        """
+        if self.denoise_progress is None:
+            yield from steps
+            return
+        progress = [0, num_steps]
+        self.denoise_progress.append(progress)
+        for i, t in steps:
+            yield i, t
+            progress[0] = i + 1
+        if progress[1] is None:
+            progress[1] = progress[0]
 
     def _validate_quant_ignore_steps(self, num_steps: int) -> None:
         """Validate exclusions against the active stage's local step range."""
@@ -537,9 +662,11 @@ class BasePipeline(nn.Module):
 
     def _fixed_pipeline_quant_config(self, linear_quant_ignored: bool) -> "DiffusionPipelineConfig":
         configs = {
-            name: fixed_quant_config(
-                config,
-                linear_quant_ignored and name in self._transformer_quant_dispatchers,
+            name: self._with_ulysses_ce_context(
+                fixed_quant_config(
+                    config,
+                    linear_quant_ignored and name in self._transformer_quant_dispatchers,
+                )
             )
             for name, config in self.pipeline_config.model_configs.items()
         }
@@ -648,6 +775,7 @@ class BasePipeline(nn.Module):
         dispatchers = self._transformer_quant_dispatchers
         runners = self._cuda_graph_runners
         if not dispatchers or not runners:
+            self._install_ulysses_ce_replay_hook(runners.values())
             return
 
         # Keep the existing runners for components whose Linear precision stays fixed.
@@ -662,6 +790,15 @@ class BasePipeline(nn.Module):
                 runners[f"{name}_bf16"] = self._cuda_graph_runners[name]
         finally:
             self._cuda_graph_runners = runners
+        self._install_ulysses_ce_replay_hook(runners.values())
+
+    def _install_ulysses_ce_replay_hook(self, runners: Iterable[CUDAGraphRunner]) -> None:
+        context = self._ulysses_ce_context
+        if context is not None:
+            for runner in runners:
+                runner.set_ce_replay_hook(
+                    context.before_graph_replay, use_counts=context.ce_use_counts
+                )
 
     @contextlib.contextmanager
     def transformer_quant_stage(self, *, ignore_steps_offset: int) -> Iterator[None]:
@@ -817,6 +954,7 @@ class BasePipeline(nn.Module):
                 continue
             block_attrs = self._find_transformer_blocks(model)
             runners = wrap_blocks_with_cuda_graphs(model, block_attrs, shared_pool, name=name)
+            self._install_ulysses_ce_replay_hook(runners.values())
             logger.info(
                 f"CUDA graph runner: Cache-DiT is enabled, capturing each of the "
                 f"{len(runners)} blocks in {name}.{{{', '.join(block_attrs)}}} as its "
@@ -1169,6 +1307,22 @@ class BasePipeline(nn.Module):
         for _, model in self.transformer_quant_models("transformer"):
             if model is not None and hasattr(model, "post_load_weights"):
                 model.post_load_weights()
+        # Model construction occurs under MetaInitMode. Initialize collectives and
+        # side streams only after all weights have been materialized on the GPU.
+        context = getattr(self, "_ulysses_ce_context", None)
+        if context is not None:
+            context.prepare()
+
+    def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
+        """Prepare native Linear bindings in the same model order on all ranks."""
+        visited: set[int] = set()
+        for _, model in self.transformer_quant_models():
+            if model is None:
+                continue
+            for module in model.modules():
+                if isinstance(module, Linear) and id(module) not in visited:
+                    visited.add(id(module))
+                    module.prepare_fused_gemm_allreduce(device)
 
     def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         """Return model-specific offload stages requested by shorthand config.
@@ -1618,6 +1772,13 @@ class BasePipeline(nn.Module):
             logger.info("Warmup disabled (no warmup shapes)")
             return
 
+        context = getattr(self, "_ulysses_ce_context", None)
+        needs_ce_eager_pass = (
+            context is not None
+            and context.needs_eager_warmup
+            and self.pipeline_config.cuda_graph.enable
+        )
+
         shape_list = ", ".join(f"{h}x{w}x{f}" for h, w, f in shapes)
         logger.info(
             f"Running warmup for {self.__class__.__name__}: "
@@ -1638,6 +1799,11 @@ class BasePipeline(nn.Module):
 
         self._is_warmup = True
         try:
+            if needs_ce_eager_pass and post_tune_merge_dist is None:
+                # Reserve for every shape before the first graph captures CE pool addresses.
+                # Multi-rank autotune already runs all shapes with capture disabled below.
+                with self.disallow_cuda_graph_capture():
+                    self._run_warmup_pass(shapes, steps)
             if not enable_autotune:
                 self._run_warmup_pass(shapes, steps)
             elif post_tune_merge_dist is None:
@@ -1676,9 +1842,10 @@ class BasePipeline(nn.Module):
             key for schedule in schedules.values() for key in schedule.warmup_keys
         }
         try:
-            for key in sorted(keys):
-                self._forced_quant_ignore_key = key
-                self._run_fixed_warmup_pass(shapes, steps)
+            with cuda_graph_warmup_scope():
+                for key in sorted(keys):
+                    self._forced_quant_ignore_key = key
+                    self._run_fixed_warmup_pass(shapes, steps)
         finally:
             self._forced_quant_ignore_key = None
             self._publish_denoise_step(None)
@@ -1707,6 +1874,14 @@ class BasePipeline(nn.Module):
             "skipping warmup for this shape."
         )
 
+    def decodes_latents(self) -> bool:
+        """Whether this rank decodes in ``decode_latents``: a rank in ``vgm.vae_ranks``
+        when parallel-VAE mode is on, rank 0 otherwise."""
+        if not self._parallel_vae_enabled:
+            return self.rank == 0
+        vgm = self.pipeline_config.visual_gen_mapping
+        return vgm is not None and self.rank in vgm.vae_ranks
+
     def decode_latents(
         self,
         latents: torch.Tensor,
@@ -1734,13 +1909,7 @@ class BasePipeline(nn.Module):
             Single result if no ``extra_latents``, else a tuple of results.
             Non-decoding ranks return ``None`` (or a tuple of ``None``).
         """
-        if self._parallel_vae_enabled:
-            vgm = self.pipeline_config.visual_gen_mapping
-            decode_ranks = set(vgm.vae_ranks)
-        else:
-            decode_ranks = {0}
-
-        if self.rank in decode_ranks:
+        if self.decodes_latents():
             primary_result = decode_fn(latents)
             if extra_latents:
                 extra_results = [efn(elat) for _, (elat, efn) in extra_latents.items()]
@@ -2258,6 +2427,69 @@ class BasePipeline(nn.Module):
 
         return (latents, extra_stream_latents) if has_extra_streams else latents
 
+    def _iter_attention_metadata_states(self) -> Iterator[Dict[str, Any]]:
+        """Yield distinct component attention_metadata_state dicts owned by this pipeline."""
+        seen: Set[int] = set()
+        candidates: List[Any] = []
+        pipeline_config = getattr(self, "pipeline_config", None)
+        model_configs = getattr(pipeline_config, "model_configs", None)
+        if isinstance(model_configs, dict):
+            for cfg in model_configs.values():
+                candidates.append(getattr(cfg, "attention_metadata_state", None))
+        if hasattr(self, "transformer") or getattr(self, "_transformer_quant_dispatchers", None):
+            for _, model in self.transformer_quant_models():
+                candidates.append(
+                    getattr(getattr(model, "model_config", None), "attention_metadata_state", None)
+                )
+        for state in candidates:
+            if not isinstance(state, dict) or id(state) in seen:
+                continue
+            seen.add(id(state))
+            yield state
+
+    def _clear_attention_metadata_caches(self) -> None:
+        """Clear TRTLLM and FlashInfer plan/metadata caches after graph teardown."""
+        for state in self._iter_attention_metadata_states():
+            clear_attention_metadata_state(state)
+
+    def _release_async_ulysses_ops(self) -> None:
+        """Release C++ AsyncUlyssesOp slot buffers owned by this pipeline's modules.
+
+        Run on every rank after resetting CUDA graphs; synchronizes the pipeline
+        device (and any side streams) before releasing each group name process-wide.
+        """
+        from .attention.backends.parallel import UlyssesAttention, release_async_ulysses_op
+
+        if not getattr(self, "_modules", None):
+            return
+
+        boxed_groups: dict[int, torch.ScriptObject] = {}
+        for module in self.modules():
+            for attr in (
+                "attn",
+                "_attn",
+                "_bf16_attn",
+                "_masked_attn",
+                "_attn_default",
+                "_bf16_attn_default",
+                "_attn_stage2",
+                "_bf16_attn_stage2",
+            ):
+                backend = getattr(module, attr, None)
+                if not isinstance(backend, UlyssesAttention):
+                    continue
+                pg_boxed = getattr(backend, "_pg_boxed", None)
+                if pg_boxed is not None:
+                    boxed_groups[id(pg_boxed)] = pg_boxed
+        if not boxed_groups:
+            return
+        if torch.cuda.is_available():
+            device = getattr(self, "_device", None)
+            if device is not None and device.type == "cuda":
+                torch.cuda.synchronize(device)
+        for pg_boxed in boxed_groups.values():
+            release_async_ulysses_op(pg_boxed)
+
     def cleanup(self):
         """Call before dist.destroy_process_group()."""
         self._profiler.close_window()
@@ -2274,3 +2506,10 @@ class BasePipeline(nn.Module):
             runner.clear()
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
+        self._clear_attention_metadata_caches()
+        # Captured graphs hold addresses inside the CE pool and async-Ulysses
+        # slot buffers until their runners clear.
+        context = getattr(self, "_ulysses_ce_context", None)
+        if context is not None:
+            context.close()
+        self._release_async_ulysses_ops()

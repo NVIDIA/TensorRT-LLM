@@ -24,6 +24,7 @@ from .api_router import attach_render_routes, mount_render_endpoints, render_end
 from .chat import (
     PreparedChat,
     arender_chat,
+    prefer_native_ids_for_chat,
     prepare_chat_request,
     prompt_tokens_excluded_from_usage,
     render_chat,
@@ -72,6 +73,7 @@ __all__ = [
     "fingerprints_match",
     "harmony_enabled_for",
     "mount_render_endpoints",
+    "prefer_native_ids_for_chat",
     "prepare_chat_request",
     "prompt_tokens_excluded_from_usage",
     "render_chat",

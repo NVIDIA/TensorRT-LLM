@@ -28,6 +28,7 @@ def _core(fail=False):
     core = object.__new__(modeling.ModelingV2Core)
     nn.Module.__init__(core)
     core._recovery, core._recovery_logged, core.seen = None, False, []
+    core.serves_images = False
 
     def body(attn_metadata, input_ids, position_ids, inputs_embeds, **kwargs):
         core.seen.append((core._recovery, dict(kwargs)))

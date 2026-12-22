@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from ..infra.files import write_text_atomic
 from ..infra.git import git_output
 from .harness.test_driver import RECORD_VERSION, SESSIONS_DIRNAME
 
@@ -123,9 +124,11 @@ def recorded(cache: str | Path, commit: str, env_digest: str = "") -> Results:
 
 
 def list_test_files(repo: str | Path, commit: str, paths: Iterable[str]) -> list[str]:
-    """The test files under ``paths`` at ``commit``; none where git cannot say."""
-    listing = git_output(repo, "ls-tree", "-r", "-z", "--name-only", commit, "--", *paths) or ""
-    return sorted(f for f in listing.split("\0") if f and TEST_FILE.search(f))
+    """The test files at ``commit``; an unreadable tree is not an empty selection."""
+    listing = git_output(repo, "ls-tree", "-r", "-z", "--name-only", commit, "--", *paths)
+    if listing is None and (Path(repo) / ".git").exists():
+        raise ValueError(f"could not enumerate tests at {commit[:12]}")
+    return sorted(f for f in (listing or "").split("\0") if f and TEST_FILE.search(f))
 
 
 @dataclass
@@ -190,7 +193,7 @@ def head_results(results: Results, files: Iterable[str]) -> HeadResults:
 def write_selection(path: Path, lines: Sequence[str]) -> Path:
     """``lines``, one per line, at ``path``: what one driver job runs."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    write_text_atomic(path, "".join(f"{line}\n" for line in lines))
     return path
 
 

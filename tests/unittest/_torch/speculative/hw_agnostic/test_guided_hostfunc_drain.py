@@ -34,6 +34,8 @@ work. An eager forward with no constrained request enqueues none, still drains
 a replayed graph, and cannot be captured.
 """
 
+import sys
+import types
 from queue import Queue
 from unittest.mock import MagicMock, patch
 
@@ -46,9 +48,12 @@ from tensorrt_llm._torch.pyexecutor.guided_decoder import (
     CapturableGuidedDecoder,
     GuidedDecoder,
     GuidedRequests,
+    _disable_torch_native_cuda_overrides,
 )
 from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+pytestmark = pytest.mark.cpu_only
 
 
 class _Worker(SpecWorkerBase):
@@ -286,7 +291,7 @@ def test_skip_drafting_routes_through_the_guided_helper():
     ``guided_decoder.execute`` directly) so every guard in the helper covers it."""
     worker = _Worker(MagicMock(name="guided_decoder"))
     batch_size = 3
-    attn_metadata = MagicMock(num_seqs=batch_size, num_contexts=1)
+    attn_metadata = MagicMock(num_seqs=batch_size, num_contexts=1, kv_cache_manager=None)
     logits = torch.zeros((batch_size, 8))
     with (
         patch.object(_Worker, "_execute_guided_decoder_if_present") as helper,
@@ -308,3 +313,56 @@ def test_skip_drafting_routes_through_the_guided_helper():
 
     helper.assert_called_once_with(logits)
     assert out["new_tokens"].tolist() == [[0], [1], [2]]
+
+
+def test_disable_torch_native_cuda_overrides_deregisters_cuda(monkeypatch):
+    """When `torch._native.registry` is available, deregister its CUDA overrides."""
+    # Use CPU-only mocks so pre-merge tests run without a GPU or NGC PyTorch.
+    # Remove this mock test if a GPU subprocess deadlock test replaces it.
+    deregister = MagicMock(name="deregister_op_overrides")
+    fake_registry = types.ModuleType("torch._native.registry")
+    fake_registry.deregister_op_overrides = deregister
+    fake_native = types.ModuleType("torch._native")
+    fake_native.registry = fake_registry
+    monkeypatch.setitem(sys.modules, "torch._native", fake_native)
+    monkeypatch.setitem(sys.modules, "torch._native.registry", fake_registry)
+
+    _disable_torch_native_cuda_overrides()
+
+    deregister.assert_called_once_with(disable_dispatch_keys="CUDA")
+
+
+def test_disable_torch_native_cuda_overrides_noop_when_absent(monkeypatch):
+    """Older PyTorch builds without `torch._native` must be a clean no-op."""
+    monkeypatch.setitem(sys.modules, "torch._native.registry", None)
+
+    _disable_torch_native_cuda_overrides()
+
+
+def test_capturable_decoder_init_disables_torch_native_cuda_overrides(monkeypatch):
+    """`CapturableGuidedDecoder.__init__` disables both torch.compile and torch._native CUDA overrides."""
+    set_stance = MagicMock(name="set_stance")
+    disable_native = MagicMock(name="disable_native")
+    monkeypatch.setattr(torch.compiler, "set_stance", set_stance)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.guided_decoder._disable_torch_native_cuda_overrides",
+        disable_native,
+    )
+
+    def fake_base_init(self, **kwargs):
+        self.max_num_draft_tokens = 0
+        self.max_num_sequences = 1
+
+    monkeypatch.setattr(GuidedDecoder, "__init__", fake_base_init)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.guided_decoder.prefer_pinned", lambda: False
+    )
+
+    CapturableGuidedDecoder(
+        guided_decoding_config=MagicMock(),
+        max_num_sequences=1,
+        vocab_size_padded=8,
+    )
+
+    set_stance.assert_called_once_with("force_eager")
+    disable_native.assert_called_once_with()

@@ -111,6 +111,18 @@ def test_dspark_draft_config_inherits_load_balancer():
     assert kwargs["moe_load_balancer"] is lb_config
 
 
+@pytest.mark.parametrize("backend", [None, "CUTLASS"])
+def test_dspark_marks_draft_without_changing_other_backends(backend):
+    target = _model_config()
+    target.moe_backend = "MEGAMOE_CUTEDSL"
+    target.use_low_precision_moe_combine = True
+    spec = _spec_config(SpeculativeDecodingMode.DSPARK)
+    spec.moe_backend = backend
+    kwargs = external_drafter_config_kwargs(target, spec)
+    assert kwargs["moe_backend"] == (backend or target.moe_backend)
+    assert kwargs["is_speculative_draft"] and kwargs["use_low_precision_moe_combine"]
+
+
 def test_dspark_draft_config_does_not_recurse_into_spec_dec():
     # Regression guard: propagating moe_load_balancer must not tempt anyone into
     # also forwarding spec_config, which would recursively build a drafter.

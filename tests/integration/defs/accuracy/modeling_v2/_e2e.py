@@ -850,7 +850,7 @@ def assert_all_passed(case_id: str, lines: Sequence[Mapping[str, Any]]) -> None:
 
 #: The text the reuse and chunk probes tokenize and repeat to the length they need.
 PROBE_TEXT = (
-    "The river ran slowly past the mill, and the miller counted the sacks of grain "
+    "The river ran slowly past the mill, and the worker counted the sacks of grain "
     "that the farmers had brought in from the valley. Each sack was weighed twice, "
     "once when it arrived and once before it was ground, and the two numbers were "
     "written side by side in a ledger that had been kept in the same hand for years."

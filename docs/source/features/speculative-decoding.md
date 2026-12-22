@@ -189,6 +189,47 @@ speculative_config = DFlashDecodingConfig(
 llm = LLM("/path/to/target_model", speculative_config=speculative_config)
 ```
 
+#### DFlash drafts of another width
+
+A DFlash draft can have a hidden size other than its target's, usually a smaller
+one, as trained and exported by Model Optimizer or SpecForge. Its config sets
+`target_hidden_size` to the target's hidden size, and its checkpoint has these
+weights:
+
+* `input_adapter.weight` with shape `[hidden_size, target_hidden_size]`, which
+  maps the target's token embeddings to the draft's width.
+* `output_adapter.weight` with shape `[target_hidden_size, hidden_size]`, which
+  maps the draft's output back to the width of the target's LM head.
+* `fc.weight` with shape `[hidden_size, len(target_layer_ids) * target_hidden_size]`,
+  as for any DFlash draft.
+
+Both adapters are bias-free. A checkpoint that misses one of these fails at
+startup or at load time with an error that names it. Only plain DFlash drafts
+can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
+drafts reject such a config.
+
+When the draft is narrower than the target and runs on one GPU,
+TensorRT LLM folds `output_adapter` into the LM head. This needs a BF16 draft
+and an unquantized BF16 target LM head without a bias or LoRA. At load time,
+TensorRT LLM multiplies the two weights into a folded head of shape
+`[vocab_size, hidden_size]`. The folded head is a separate tensor in GPU
+memory, next to the target's LM head. The draft logits then come from one GEMM
+that reads `hidden_size` instead of `target_hidden_size` values for each
+vocabulary entry. For example, Qwen3-8B has a vocabulary of 151936 and a
+hidden size of 4096. For a draft with `hidden_size` 2048, the folded head uses
+about 620 MB. Each draft step reads it instead of the 1.24 GB target head.
+The fold changes the BF16 rounding of the draft logits, so the draft tokens
+and the output can change. The target still verifies each draft token. Other
+configurations, and `TRTLLM_DFLASH_FOLD_LM_HEAD=0`, keep the two GEMMs. At
+load time, an info log line tells whether TensorRT LLM folds `output_adapter`.
+If it does not, the line gives the reason.
+
+The folded head decreases the GPU memory that is available for the KV cache.
+In the Qwen3-8B example, with the default `free_gpu_memory_fraction` of 0.9,
+the KV cache gets about 560 MB less. A disaggregated context server does not
+read the folded head. Set `TRTLLM_DFLASH_FOLD_LM_HEAD=0` on such a server, or
+when the KV cache is too small for your batch size.
+
 #### DFlash draft KV cache
 
 With `attention_backend="TRTLLM"`, TRTLLM target attention, and the default
@@ -491,7 +532,8 @@ The field name `speculative_model_dir` can also be used as an alias for `specula
 ### CUDA graph sampling variants
 
 One-engine speculative decoding captures its decode CUDA graphs once per sampling variant: `greedy` for
-batches whose requests all decode greedily, `advanced` for batches with a sampled request (one whose
+batches whose requests all decode greedily and none asks for
+[target logprobs](sampling.md#get-per-token-logprob-of-the-target-model), `advanced` for batches with a sampled request (one whose
 temperature, top-k, top-p or min-p does not resolve to greedy decoding; a seed or a penalty alone does not),
 and `temperature_only` for sampled batches whose sampled requests set only a temperature. `temperature_only`
 needs target tokens sampled from vocabulary-sharded logits: MTP-Eagle one-model decode on a model with the
@@ -535,6 +577,17 @@ use the checkpoint's MXFP8 attention and capture projections. Set `bf16` to
 disable these attention-DP MXFP8 projections. The sharded attention-TP fast
 path uses the attention modules' native FP8 weights separately.
 
+### DSpark draft attention on GB300
+
+The native BF16 operator on GB300 (SM103) accepts eligible eight-head calls
+at per-rank batch sizes 1–4 and 8 or larger. DeepSeek-V4.1 attention TP also
+limits its fused caller to `batch × draft tokens <= 64`. To use CuTe DSL, set
+`TRTLLM_ENABLE_DSPARK_SM103_H8=0` before engine creation. The default enables
+the native kernel, as do `1` and `true`. CuTe-eligible calls use CuTe DSL if
+the native operator is unavailable or declines the call. The engine requires
+a build that supports its GPU. CUDA Graph replay keeps the path selected at
+capture time.
+
 ### DSpark stage-0 token table
 
 Set `TRTLLM_DSPARK_STAGE0_TABLE=1` to enable the optional DeepSeek-V4.1 stage-0
@@ -551,10 +604,76 @@ and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
 Look for the `stage-0 token table` log line to confirm that validation accepted
 the table.
 
+On SM103, the drafter automatically selects a fused kernel for a validated
+table with hidden size 5120 and four residual streams. It builds the block
+embeddings, RoPE phases and stage-0 attention inputs in one launch.
+It preserves the BF16 table values and validated FP32 RoPE arithmetic.
+Unsupported inputs and `FAST_MATH` builds use separate preparation and gather
+kernels when the table is available.
+
+On SM103, the embedded DSpark draft head automatically omits the final
+residual write at the fused TP MoE boundary. The head consumes only the
+normalized output, which keeps the existing BF16 rounding order.
+
 The first RL weight refit disables the enabled table and retires the
 one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain
 batch-one graph replay across refits.
+
+### DSpark Markov chain on SM103 (B300 and GB300)
+
+DeepSeek-V4.1 uses the native Markov hop for eligible batch-one greedy drafts
+on SM103. The path was tuned and validated on GB300 for a local full-vocabulary
+head, a Markov projection width of 256, 2–8 draft positions, and 4096 to 131072
+vocabulary entries. It uses the existing BF16 projection and FP32 score
+addition. Each hop also writes the embedding for the following hop. When the
+worker requests next-step inputs, the chain writes the bonus and draft tokens
+in the same order as the standard preparation path.
+
+Other architectures and shapes, vocabulary-sharded heads, attention-DP
+group-split heads, and builds that enable `FAST_MATH` use their existing paths.
+
+### Experimental multi-step DSpark CUDA graph
+
+Set `TRTLLM_DSPARK_MULTISTEP_GRAPH=1` to request eight-step decode on SM103
+with DeepSeek-V4.1 Modeling V2. The default is off. The switch accepts
+`1/true/on/yes` and `0/false/off/no` in any case. Empty values disable it.
+Other values raise a configuration error. Set the same value on every rank
+through `env_overrides` or the launcher. Before warmup, pure TP ranks check
+their settings once. If they disagree, all ranks use single-step decode.
+
+The overlap scheduler publishes the first token before grouping steps.
+Each group runs one ordinary step and exactly seven follow-ups in one
+additional CUDA graph launch. Each follow-up uses the previous step's
+accepted tokens and drafts. The sampler stages the final tokens and combined
+offset for the next forward. The executor commits the saved results in order
+and reclaims unused KV capacity.
+
+Use the following settings for multi-step decode.
+
+- Use an embedded DSpark draft with the target's KV manager,
+  `kv_cache_config.use_kv_cache_manager_v2=True`, `max_batch_size=1` and
+  overlap scheduling. Use pure TP without attention DP, PP or CP.
+- Enable a batch-one decode graph without LoRA, M-RoPE, host callbacks
+  or external input copies. Disable disaggregated serving, KV connectors,
+  KV cache events, guided decoding, acceptance-rate gating, step folding
+  and confidence scheduling.
+- Disable `enable_iter_perf_stats` and `return_perf_metrics`. These metrics
+  require individual forward and sampling boundaries.
+- Use a non-streaming greedy request that ignores EOS and has no stop
+  sequences. Do not request log probabilities, generation logits or additional
+  outputs. Use the full draft length.
+
+The scheduler assigns sequence slots. Only slot zero supports multi-step
+decode. Other slots fall back to single-step decode. With overlap scheduling
+and `max_batch_size=1`, two slots typically alternate, so about half of
+otherwise eligible requests can use the graph.
+
+All TP ranks must agree on the KV reservation and parent graph. The executor
+uses single-step decode if the request lacks token or KV capacity.
+It also falls back if the group can cross `short_long_seq_len_threshold`
+after accounting for speculative KV headroom. Look for
+`Multi-step CUDA graph launched` to confirm activation.
 
 ### Packed FP4 MLA wave planning
 
@@ -576,3 +695,24 @@ parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
 are numerically equivalent to the full layer's but not bitwise identical for
 MoE draft layers, whose kernels may round differently at another row count, so
 an occasional draft token can differ.
+
+### Native host loop acceleration (opt-in)
+
+The one-model speculative sampler and `PyExecutor._accumulate_spec_dec_stats`
+include optional C++20 nanobind host loops (`tensorrt_llm.bindings.internal.spec_host`)
+preserving bitwise identical behavior for standard integer or unset `py_end_id`. All
+paths default to **OFF**. Switches accept
+`1`/`true`/`yes`/`on` to enable and `0`/`false`/`no`/`off` to disable; empty values
+are treated as unset (inheriting `TLLM_SPEC_HOST_ACCEL`), and unrecognized values log
+a one-time warning and are ignored:
+
+* `TLLM_SPEC_HOST_ACCEL`: Master opt-in switch (default `0`).
+* `TLLM_SPEC_HOST_FUSED_UPDATE`: Per-loop override for `SpecSampler.update_requests`
+  (`fused_update`). Declines and falls back to Python on non-CPU/non-`int32`/non-contiguous
+  host snapshots, ragged `verify_lens` steps, target-logprob steps, or non-plain request subclasses
+  (`__setattr__`/`__getattr__`/`__slots__`/MRO descriptors).
+* `TLLM_SPEC_HOST_SCAN_SAMPLE`: Per-loop override for `SpecSampler.sample_async`
+  (`scan_sample2`).
+* `TLLM_SPEC_HOST_ACCUMULATE_STATS`: Per-loop override for
+  `PyExecutor._accumulate_spec_dec_stats` (a no-op on requests with no verified
+  draft tokens, including non-speculative models).

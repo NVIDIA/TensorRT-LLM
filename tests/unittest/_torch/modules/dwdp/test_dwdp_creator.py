@@ -190,6 +190,7 @@ def _create(
     copy_mode: str | None = None,
     moe_backend: str = "CUTEDSL",
     moe_tactic: str | None = None,
+    deferred_weights: bool = False,
 ) -> tuple[list, object]:
     """Run ``create_py_executor`` with DWDP in ``mode``, start a forward of the executor it returns.
 
@@ -220,15 +221,24 @@ def _create(
         return managers[-1]
 
     def kv_cache_creator(**_kwargs: object) -> SimpleNamespace:
+        def _try_prepare_estimation(encoder_profile_scope: object = None) -> bool:
+            if deferred_weights:
+                log.append("try_prepare_estimation")
+            return kv_cache == "estimated"
+
         return SimpleNamespace(
-            try_prepare_estimation=lambda encoder_profile_scope=None: kv_cache == "estimated",
+            try_prepare_estimation=_try_prepare_estimation,
             release_encoder_profile_output=lambda: None,
+            # The serving phase is rebuilt: this test pins the DWDP hand-off, not in-place expansion.
+            can_reuse_kv_cache_manager_after_estimation=lambda _resources, _max_seq_len: False,
             build_managers=lambda _resources, estimating: log.append(
                 ("build_managers", estimating)
             ),
             # Ends the profiling phase, as KvCacheCreator.configure_kv_cache_capacity does.
             configure_kv_cache_capacity=lambda executor: executor.release_resources(),
             teardown_managers=lambda _resources: None,
+            # The startup rollback calls it first, so a failure reports its own error.
+            close_remote_donor=lambda _error=None: None,
         )
 
     def create_py_executor_instance(**kwargs: object) -> PyExecutor:
@@ -236,6 +246,7 @@ def _create(
         log.append(("executor", *given))
         executor = object.__new__(PyExecutor)  # with what the creator and _prime_dwdp read
         executor._metrics, executor.start_worker = {}, lambda: None
+        executor._resources_released = False
         executor.peft_cache_config = kwargs["peft_cache_config"]
         executor.dwdp_manager, executor.dense_dwdp_manager = given
 
@@ -243,12 +254,14 @@ def _create(
             """Log the managers ``PyExecutor.release_resources`` would exit."""
             log.append(("release", executor.dwdp_manager, executor.dense_dwdp_manager))
             executor.dwdp_manager = executor.dense_dwdp_manager = None
+            executor._resources_released = True
 
         def rebind_resources(resources: SimpleNamespace) -> None:
             """Bind the serving phase's managers, as ``_initialize_execution`` does."""
             log.append("rebind")
             executor.dwdp_manager = resources.dwdp_manager
             executor.dense_dwdp_manager = resources.dense_dwdp_manager
+            executor._resources_released = False
 
         executor.release_resources = release_resources
         executor.rebind_resources = rebind_resources
@@ -266,6 +279,24 @@ def _create(
         engine = _DummyModelEngine(
             attn_runtime_features=attn_runtime_features, kv_cache_quant_algo=QuantAlgo.NO_QUANT
         )
+        if deferred_weights:
+            import torch
+            from torch import nn
+
+            from tensorrt_llm._torch.models.checkpoints import memory_init
+
+            mod = nn.Module()
+            p = nn.Parameter(torch.empty((2, 2), device="meta"))
+            setattr(p, memory_init.DEFER_MATERIALIZATION_ATTR, True)
+            mod.register_parameter("w", p)
+
+            def _load() -> None:
+                log.append("load_deferred_weights")
+                mod.register_parameter("w", nn.Parameter(torch.zeros((2, 2))))
+
+            mod.load_deferred_weights = _load
+            mod.model_config = engine.model.model_config
+            engine.model = mod
         return engine
 
     dense_mode = {"attached": DenseMode.ATTACHED, "standalone": DenseMode.STANDALONE}.get(mode)
@@ -295,6 +326,7 @@ def _create(
         reset_peak_memory_stats=lambda: None,
         current_device=lambda: 0,
         memory_stats=lambda: {"allocated_bytes.all.current": 0},
+        synchronize=lambda: None,
         Stream=lambda: SimpleNamespace(cuda_stream=123),
     )
     for name, fake in cuda.items():
@@ -316,6 +348,7 @@ def _create(
     if real_dense_manager:
         monkeypatch.setattr(DenseDwdpManager, "setup", lambda _self, _model: log.append("setup"))
     executor = py_executor_creator.create_py_executor(llm_args=llm_args, checkpoint_dir=None)
+    assert isinstance(executor, PyExecutor)
     executor._prime_dwdp()
     (manager,) = [executor.dense_dwdp_manager] if real_dense_manager else managers
     return log, manager
@@ -338,20 +371,29 @@ def test_only_the_serving_phase_gets_the_manager(
 
     given = (None, manager) if mode == "standalone" else (manager, None)
     final_kv_cache = ("build_managers", False)
-    expected = {
-        "estimated": [
-            ("build_managers", True),
-            "setup",
-            ("executor", None, None),
-            ("release", None, None),
-            final_kv_cache,
-            ("serving resources", *given),
-            "rebind",
-        ],
-        "not_estimated": ["setup", final_kv_cache],
-    }[kv_cache]
-    if kv_cache != "estimated":
-        expected.append(("executor", *given))
+    if kv_cache == "estimated":
+        if mode == "standalone":
+            expected = [
+                "setup",
+                ("build_managers", True),
+                ("executor", None, None),
+                ("release", None, None),
+                final_kv_cache,
+                ("serving resources", *given),
+                "rebind",
+            ]
+        else:
+            expected = [
+                ("build_managers", True),
+                "setup",
+                ("executor", None, None),
+                ("release", None, None),
+                final_kv_cache,
+                ("serving resources", *given),
+                "rebind",
+            ]
+    else:
+        expected = ["setup", final_kv_cache, ("executor", *given)]
     start = "prefetch_first_layers" if mode == "standalone" else "start_forward"
     assert log == ["gate"] * (mode != "expert") + expected + [start]
 
@@ -405,3 +447,24 @@ def test_a_standalone_gather_reserves_its_sms_before_the_model_is_built(
         finally:
             manager.__exit__(None, None, None)
     assert sm_reserve() == 0
+
+
+@pytest.mark.parametrize("kv_cache", ["estimated", "not_estimated"])
+@pytest.mark.parametrize("mode", ["expert", "attached", "standalone"])
+def test_deferred_weights_load_before_kv_cache_and_after_standalone_setup(
+    monkeypatch: pytest.MonkeyPatch, mode: str, kv_cache: str
+) -> None:
+    """Deferred weights materialize once: after standalone dense setup, before KV build and expert DWDP."""
+    log, _ = _create(monkeypatch, mode, kv_cache, deferred_weights=True)
+    assert log.count("load_deferred_weights") == 1
+    load_idx = log.index("load_deferred_weights")
+    prepare_idx = log.index("try_prepare_estimation")
+    first_kv_idx = next(
+        i for i, e in enumerate(log) if isinstance(e, tuple) and e[0] == "build_managers"
+    )
+    setup_idx = log.index("setup")
+    assert load_idx < prepare_idx < first_kv_idx
+    if mode == "standalone":
+        assert setup_idx < load_idx
+    else:
+        assert load_idx < setup_idx

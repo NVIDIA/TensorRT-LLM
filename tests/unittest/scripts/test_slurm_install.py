@@ -225,6 +225,7 @@ def _run_slurm_install(
     *,
     cpp_bundle: bool = False,
     fat: bool = False,
+    populate_fat_dir: bool = True,
 ) -> _Run:
     """Run slurm_install.sh as a node of a Slurm job does, up to extracting the downloaded package.
 
@@ -279,6 +280,10 @@ def _run_slurm_install(
 
     resource_dir = tmp_path / "resource"
     resource_dir.mkdir()
+    fat_dir = tmp_path / "opt-trtllm-fat"
+    if fat and populate_fat_dir:
+        (fat_dir / "TensorRT-LLM" / "src").mkdir(parents=True)
+        (fat_dir / "trtllm_installed.txt").write_text(f"{ARTIFACT_PATH}\n", encoding="utf-8")
     cpp_artifact_path = ARTIFACT_PATH.rsplit("/", 1)[0] + "/cpp-tests-TensorRT-LLM.tar.gz"
     fetch_log = tmp_path / "fetch_calls.jsonl"
     env = {
@@ -298,6 +303,7 @@ def _run_slurm_install(
             "pytestCommand": "pytest",
             "cppTestTarArtifactPath": cpp_artifact_path if cpp_bundle else "",
             "SKIP_INSTALL": "1" if fat else "0",
+            "FAT_SQSH_DIR": str(fat_dir),
             "TEST_CPP_BUNDLE": "1" if cpp_bundle else "0",
             "TEST_RESOURCE_DIR": str(resource_dir),
             "INSTALL_STUB_LOG": str(tmp_path / "install_args.txt"),
@@ -371,8 +377,22 @@ def test_slurm_install_cpp_bundle_uses_existing_credentials(tmp_path: Path, fat:
     ]
     assert not run.netrc_at_extraction
     assert not run.netrc.exists()
-    if not fat:
+    if fat:
+        linked = run.archive.parent / "TensorRT-LLM"
+        assert linked.is_symlink()
+        assert linked.resolve() == (tmp_path / "opt-trtllm-fat" / "TensorRT-LLM").resolve()
+    else:
         assert "requirements-grpc-smg.txt" in (tmp_path / "install_args.txt").read_text()
+
+
+def test_slurm_install_fat_sqsh_falls_back_when_prebaked_tree_missing(tmp_path: Path) -> None:
+    run = _run_slurm_install(tmp_path, [0], fat=True, populate_fat_dir=False)
+    assert run.returncode == 42, run.output
+    assert "falling back to full install" in run.stdout
+    assert len(run.fetch_calls) == 1
+    assert run.fetch_calls[0]["args"][0] == ARTIFACT_PATH
+    assert not run.netrc_at_extraction
+    assert not run.netrc.exists()
 
 
 def test_slurm_install_missing_cpp_bundle_fails(tmp_path: Path) -> None:
@@ -935,6 +955,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         "fatArtifactoryNetrcPathNode",
         "s3SecretKeyPathNode",
         '"${enrootConfigDirNode}/.credentials"',
+        '"${mxEnrootConfigDirNode}/.credentials"',
     }
     assert {
         remote for remote, found in entries.items() if any('mode: "600"' in e for e in found)
@@ -1251,7 +1272,7 @@ def test_l0_takes_checkpoints_from_a_watcher_beside_the_tests() -> None:
     batch = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
     stop = batch.index('touch "\\$PROGRESS_STOP_FILE"')
     busy = batch.index('while [ -e "\\$PROGRESS_STOP_FILE.busy" ]', stop)
-    final_copy = batch.index("${scpXmlCmd} && break", busy)
+    final_copy = batch.index("${scpXmlCmd} && { touch '${finalXmlMarker}'; break; }", busy)
     assert busy < batch.index("${scpCollectionCmd}", busy) < final_copy
     assert busy < batch.index("/results_isolated_*.xml", busy) < final_copy
     batch.index('touch "\\$PROGRESS_DONE_FILE"', final_copy)
@@ -1259,6 +1280,14 @@ def test_l0_takes_checkpoints_from_a_watcher_beside_the_tests() -> None:
     # copy brings nothing back.
     for name in ("SNAPSHOT_REQUIRES", "FINAL_REQUIRES"):
         assert f'"{name}=${{WORKSPACE}}/${{stageName}}/results.xml",' in batch
+
+
+def test_l0_require_final_slurm_results_accepts_empty_cbts_xml() -> None:
+    """Empty CBTS Slurm shards emit results-cbts-empty.xml instead of results.xml."""
+    body = _groovy_function_body(_l0_test_code_lines(), "requireFinalSlurmResults")
+    assert "!fileExists(finalXmlMarker)" in body
+    assert 'fileExists("${stageName}/results.xml")' in body
+    assert 'fileExists("${stageName}/results-cbts-empty.xml")' in body
 
 
 def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
@@ -1288,17 +1317,27 @@ def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
     assert "throw" not in on_failure
 
 
+# A call of a shared-library helper that signs in to the index of TensorRT's internal packages,
+# such as trt-test-db: the install, the download, and any other whose name ends as theirs do.
+_INDEX_SIGN_IN = re.compile(r"\btrtllm_utils\.\w*FromTensorrtPypi\(")
+# What else puts an Artifactory credential on the node: the library's netrc writer, a credential
+# binding, and the read helper's callers.
+_OTHER_SIGN_INS = ("writeArtifactoryNetrc(", "withCredentials(", "fetchBuildArtifact(")
+
+
 def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
     """The "Run LLMAPI Test" step's sanity tests run code from the wheel without a credential."""
     lines = _l0_test_code_lines()
     code = "\n".join(lines)
 
     # The step names its attempt before it starts the sanity tests, and no other step does.
-    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)"
+    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)"
+    sanity_tests = 'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"'
     assert code.count("CHECKPOINT_NETRC_WITHHELD <<") == 1
-    code.index(
-        'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"', code.index(withheld)
-    )
+    run_call_start = code.index(sanity_tests, code.index(withheld))
+    run_call = code[run_call_start : code.index("\n", run_call_start)]
+    assert "toStageName(values[0], key)" in run_call
+    assert "sanityPostTag" in run_call
 
     # For such an attempt, the watcher gets no netrc and no target, so it uploads no checkpoint.
     prepare = _groovy_function_body(lines, "prepareCheckpointWatcher")
@@ -1311,6 +1350,72 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
         "CHECKPOINT_NETRC_FILE",
     ):
         assert prepare.index(later) > returned, later
+
+    # The pipelines sign in to the index that serves trt-test-db. The step downloads the package
+    # signed in with its other reads, and records the copy among them, before the block that runs
+    # code from the wheel and may run it again. From that block to the sanity tests, nothing
+    # signs in.
+    download = "trtllm_utils.downloadFromTensorrtPypi("
+    assert code.count(download) == 1
+    downloaded = code.index(download, code.index("def sanityReads = prefetchTestlistReads("))
+    wheel_runs = code.index('trtllm_utils.llmRetry(1, "checkPipInstall", {', downloaded)
+    assert "sanityReads[testDbRequirement] = " in code[downloaded:wheel_runs]
+    tests_start = code.index(sanity_tests, wheel_runs)
+    after_wheel = code[wheel_runs:tests_start]
+    assert "checkPipInstall(pipeline, wheelFile)" in after_wheel
+    assert not _INDEX_SIGN_IN.search(after_wheel)
+    for other in _OTHER_SIGN_INS:
+        assert other not in after_wheel, other
+
+    # The sanity tests hand those reads on, and they reach renderTestDB.
+    assert code[tests_start:].split("\n", 1)[0].rstrip().endswith(", packageFile, sanityReads)")
+    wrapper = _groovy_function_body(lines, "runLLMTestlistOnPlatform")
+    assert "retryContext, prefetchedPackage, prefetchedReads)" in wrapper
+    tests = _groovy_function_body(lines, "runLLMTestlistOnPlatformImpl")
+    assert re.search(r"\brenderTestDB\([^\n]*, prefetchedReads\)", tests)
+
+    # renderTestDB signs in to the index once, for a caller that hands over no reads, and binds
+    # no Artifactory credential itself: its read of the CBTS archive goes through
+    # fetchOrUsePrefetched, which binds none when it is given reads. Given reads, it installs
+    # the wheel that the step downloaded, by its path, and names no index and no requirement.
+    render = _groovy_function_body(lines, "renderTestDB").splitlines()
+    sign_ins = [index for index, line in enumerate(render) if _INDEX_SIGN_IN.search(line)]
+    assert len(sign_ins) == 1, "renderTestDB signs in to the index in one place"
+    sign_in = sign_ins[0]
+    assert "trtllm_utils.installFromTensorrtPypi(" in render[sign_in]
+    assert _enclosing_blocks(render, sign_in)[0] == "if (prefetched == null) {"
+    for other in _OTHER_SIGN_INS:
+        assert other not in "\n".join(render), other
+    offline_installs = [index for index, line in enumerate(render) if "testDb.file" in line]
+    assert len(offline_installs) == 1, "renderTestDB installs the downloaded copy in one place"
+    offline = offline_installs[0]
+    # Between the two installs, the else of that check alone is outside the check's first branch.
+    depth = len(render[sign_in]) - len(render[sign_in].lstrip())
+    outside = [
+        line.strip()
+        for line in render[sign_in + 1 : offline]
+        if line.strip() and len(line) - len(line.lstrip()) < depth
+    ]
+    assert outside == ["} else {"]
+    assert "pip3 install" in render[offline]
+    assert "--ignore-installed" in render[offline]
+    assert "'${testDb.file}/'*.whl" in render[offline]
+    assert not re.search(r"index-url|api/pypi|find-links|testDbRequirement", render[offline])
+
+
+def test_l0_pip_signs_in_to_the_internal_index_with_one_credential_setting() -> None:
+    """Every sign-in to the index of internal packages takes its credential from one setting."""
+    code = _groovy_code(L0_TEST)
+
+    # Every sign-in to the index names one setting as its credential, the second argument.
+    sign_ins = list(_INDEX_SIGN_IN.finditer(code))
+    assert sign_ins
+    for call in sign_ins:
+        arguments = code[call.end() :]
+        assert re.match(r"\s*[^,]+?,\s*TENSORRT_PYPI_CREDENTIALS_ID\s*[,)]", arguments), (
+            "a sign-in to the internal index names TENSORRT_PYPI_CREDENTIALS_ID as its "
+            f"credential, the second argument: {call[0]}{arguments.splitlines()[0]}"
+        )
 
 
 # A netrc entry that a pipeline writes with printf, which keeps the secret off the command line.
@@ -1358,6 +1463,8 @@ _LIBRARY_HELPERS = (
     "llmArtifactsHost",
     "llmArtifactsBrowseUrl",
     "writeArtifactoryNetrc",
+    "installFromTensorrtPypi",
+    "downloadFromTensorrtPypi",
 )
 
 
@@ -1674,3 +1781,142 @@ def test_fat_build_inline_forwards_pip_index_url_to_enroot_start(
         assert start_args[start_args.index("--env") + 1] == "PIP_INDEX_URL"
     else:
         assert "--env" not in start_args
+
+
+def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> None:
+    """When fat_sqsh links resourcePathNode/TensorRT-LLM, slurm_run.sh canonicalizes --rootdir."""
+    slurm_run = REPO_ROOT / "jenkins" / "scripts" / "slurm_run.sh"
+    real_src = tmp_path / "opt-trtllm-fat" / "TensorRT-LLM" / "src"
+    (real_src / "tensorrt_llm" / "llmapi").mkdir(parents=True)
+    (real_src / "tensorrt_llm" / "llmapi" / "trtllm-llmapi-launch").write_text("#!/bin/bash\n")
+    (real_src / "tests" / "integration" / "defs").mkdir(parents=True)
+    (real_src / "jenkins" / "scripts").mkdir(parents=True)
+    (real_src / "jenkins" / "scripts" / "slurm_env_setup.sh").write_text(
+        "slurm_setup_runtime_env() { export LD_LIBRARY_PATH=/tmp/lib; }\n"
+    )
+    (real_src / "jenkins" / "scripts" / "run_tests.py").write_text("import sys; sys.exit(0)\n")
+    (real_src / "tests" / "test_common").mkdir(parents=True)
+    (real_src / "tests" / "test_common" / "s3_output.py").write_text("import sys; sys.exit(0)\n")
+
+    resource_dir = tmp_path / "resource"
+    resource_dir.mkdir()
+    (resource_dir / "TensorRT-LLM").symlink_to(real_src.parent)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run_copy = workspace / f"{JOB_PREFIX}slurm_run.sh"
+    shutil.copy(slurm_run, run_copy)
+    (workspace / f"{JOB_PREFIX}slurm_install.sh").write_text("slurm_install_setup() { :; }\n")
+    (workspace / ".coveragerc").write_text("")
+    test_list = workspace / "l0_a100.txt"
+    test_list.write_text("")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture_log = tmp_path / "run_tests_argv.json"
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {tmp_path}/site"\n')
+    _write_executable(
+        bin_dir / "python3",
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'if sys.argv[1].endswith("run_tests.py"):\n'
+        '    with open(os.environ["TEST_CAPTURE_LOG"], "w", encoding="utf-8") as fp:\n'
+        '        json.dump({"argv": sys.argv[1:], "cwd": os.getcwd()}, fp)\n'
+        "sys.exit(0)\n",
+    )
+
+    symlink_src = str(resource_dir / "TensorRT-LLM" / "src")
+    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV" and not k.startswith("SLURM_")}
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "HOME": str(tmp_path),
+            "SLURM_PROCID": "0",
+            "SLURM_JOB_NUM_NODES": "1",
+            "SLURM_NTASKS": "1",
+            "resourcePathNode": str(resource_dir),
+            "jobWorkspace": str(workspace),
+            "stageName": "DGX_A100-PyTorch-1",
+            "useRunTests": "true",
+            "testListPathNode": str(test_list),
+            "testSplits": "1",
+            "testGroup": "1",
+            "coverageConfigFile": str(workspace / ".coveragerc"),
+            "pytestCommand": (
+                f"LLM_ROOT={symlink_src} pytest --rootdir {symlink_src}/tests/integration/defs"
+            ),
+            "TEST_CAPTURE_LOG": str(capture_log),
+        }
+    )
+    proc = subprocess.run(
+        ["bash", str(run_copy)], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    captured = json.loads(capture_log.read_text(encoding="utf-8"))
+    real_src_str = str(real_src.resolve())
+    assert captured["cwd"] == f"{real_src_str}/tests/integration/defs"
+    argv = captured["argv"]
+    assert argv[argv.index("--working-dir") + 1] == f"{real_src_str}/tests/integration/defs"
+    base_cmd = argv[argv.index("--pytest-base-cmd") + 1]
+    assert f"--rootdir {real_src_str}/tests/integration/defs" in base_cmd
+    assert f"LLM_ROOT={real_src_str}" in base_cmd
+    assert symlink_src not in base_cmd
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "net_devices", "expect_override"),
+    (
+        ("1", "mlx5_1:1,mlx5_2:1", True),
+        ("2", "mlx5_1:1,mlx5_2:1", False),
+        ("1", "ens300np0", False),
+    ),
+    ids=("single-node-ib", "multi-node-ib", "single-node-eth"),
+)
+def test_slurm_env_setup_overrides_single_node_ib_ucx(
+    tmp_path: Path, num_nodes: str, net_devices: str, expect_override: bool
+) -> None:
+    site_dir = tmp_path / "site"
+    (site_dir / "tensorrt_llm" / "libs").mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("UCX_", "SLURM_")) and k != "LD_LIBRARY_PATH"
+    }
+    env.update(
+        {
+            "PATH": os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath))),
+            "SLURM_JOB_NUM_NODES": num_nodes,
+            "UCX_TLS": "all",
+            "UCX_NET_DEVICES": net_devices,
+            "UCX_IB_TRAFFIC_CLASS": "41",
+        }
+    )
+    env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            '&& printf "UCX_TLS=%s\\nUCX_NET_DEVICES=%s\\nUCX_IB_TRAFFIC_CLASS=%s\\n" '
+            '"${UCX_TLS:-}" "${UCX_NET_DEVICES:-}" "${UCX_IB_TRAFFIC_CLASS:-}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    vals = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+    if expect_override:
+        assert vals["UCX_TLS"] == "sm,self,cuda_copy,cuda_ipc,tcp"
+        assert vals["UCX_NET_DEVICES"] == "lo"
+        assert vals["UCX_IB_TRAFFIC_CLASS"] == ""
+    else:
+        assert vals["UCX_TLS"] == "all"
+        assert vals["UCX_NET_DEVICES"] == net_devices
+        assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"

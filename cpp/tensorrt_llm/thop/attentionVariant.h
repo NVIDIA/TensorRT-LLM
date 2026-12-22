@@ -26,6 +26,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -157,6 +158,19 @@ public:
         derived().enqueueGeneration(p, *fmha);
     }
 
+    /// Prepares this call's generation phase and grows its workspace as `runGeneration()` does,
+    /// without launching.
+    void prepareGenerationWorkspace(PhasedFmha<Derived>* fmha, FmhaParams& p)
+    {
+        TLLM_CHECK_WITH_INFO(fmha != nullptr,
+            "The attention op does not list the requested FMHA library for the key: %s", toString().c_str());
+        prepare(p, /*isGen=*/true, *fmha);
+        if (p.max_num_segment_rows > 0)
+        {
+            static_cast<void>(getMultiCtasKvCounter(p));
+        }
+    }
+
     /// Runner construction, scratch allocation and workspace growth are illegal while a
     /// stream is capturing; warmup must have exercised the phase first.
     static void checkNotCapturing(char const* what)
@@ -179,7 +193,7 @@ protected:
     /// The checks every variant shares: the query dtype, then every feature's `checkParams()`.
     [[nodiscard]] static bool checkFeatureParams(FmhaParams const& p, bool isGen)
     {
-        return p.getQueryInput().scalar_type() != torch::kFloat8_e4m3fn && (Features::checkParams(p, isGen) && ...);
+        return p.getActivationType() != torch::kFloat8_e4m3fn && (Features::checkParams(p, isGen) && ...);
     }
 
     template <AttentionFeature F>
@@ -285,30 +299,47 @@ protected:
         growWorkspace(p, isGen, fmha);
     }
 
-    /// Multi-CTA KV counter semaphores on \p device, allocated on first use and grown when
-    /// \p maxNumSequences needs more. Consumers dereference it without a null check -- MMHA
-    /// at `params.block_counter[bhi]`, XQA at `semaphores[idxSeq]`, and the trtllm-gen
-    /// kernels for their multi-CTA reduction. One counter per head per decoder sequence,
-    /// floored at the SM count for the kernels that split one head across blocks, rounded
-    /// up to the group size; the kernels reset it at the end of each launch.
-    [[nodiscard]] std::int32_t* getMultiCtasKvCounter(std::int64_t maxNumSequences, c10::Device device) const
+    /// The generation runner divides its SM budget across sequences and KV heads.
+    /// Use the same budget for kernel selection and multi-CTA scratch sizing.
+    [[nodiscard]] int getGenerationSmCount(FmhaParams const& p) const
+    {
+        auto const requested = p.min_kv_splits * p.batch_size * mNumAttnKVHeads;
+        return std::max(mMultiProcessorCount, static_cast<int>(requested));
+    }
+
+    /// MMHA, XQA and trtllm-gen reset these semaphores at the end of each launch. A
+    /// prepared decode can have more rows than the layer's batch bound times its
+    /// head count: each segment becomes a request and draft tokens fold into heads.
+    [[nodiscard]] std::int32_t* getMultiCtasKvCounter(FmhaParams const& p) const
     {
         auto constexpr kCounterAlignment = std::int64_t{8};
-        auto const numCounters = std::max<std::int64_t>(num_heads * maxNumSequences, mMultiProcessorCount);
-        auto const alignedCounters = (numCounters + kCounterAlignment - 1) / kCounterAlignment * kCounterAlignment;
-        auto const counterBytes = alignedCounters * static_cast<std::int64_t>(sizeof(std::int32_t));
-        if (!mMultiCtasKvCounter.defined() || mMultiCtasKvCounter.device() != device
-            || mMultiCtasKvCounter.numel() < counterBytes)
+        auto const device = p.getQueryInput().device();
+        auto const rows = std::max<std::int64_t>({num_heads * p.getMaxNumSequences(),
+            p.batch_size * p.getNumQueryHeads(), p.max_num_segment_rows, getGenerationSmCount(p)});
+        auto const count = (rows + kCounterAlignment - 1) / kCounterAlignment * kCounterAlignment;
+        if (p.is_prepared_query && p.multi_ctas_kv_counter.has_value())
+        {
+            auto const& counter = *p.multi_ctas_kv_counter;
+            TORCH_CHECK(counter.device() == device && counter.scalar_type() == at::kInt && counter.is_contiguous()
+                    && counter.numel() >= count,
+                "Prepared decode requires at least ", count, " contiguous int32 counters on the query device.");
+            return p.getMultiCtasKvCounter();
+        }
+        if (mMultiCtasKvCounters.empty() || mMultiCtasKvCounters.back().numel() < count)
         {
             checkNotCapturing("multi-CTA KV counter allocation");
-            mMultiCtasKvCounter = at::zeros({counterBytes}, at::TensorOptions().dtype(at::kByte).device(device));
+            // Captured graphs retain the earlier addresses. Grow geometrically to bound
+            // total storage even when eager batches increase one sequence at a time.
+            auto const capacity
+                = mMultiCtasKvCounters.empty() ? count : std::max(count, 2 * mMultiCtasKvCounters.back().numel());
+            mMultiCtasKvCounters.push_back(at::zeros({capacity}, at::TensorOptions().dtype(at::kInt).device(device)));
         }
-        return static_cast<std::int32_t*>(mMultiCtasKvCounter.data_ptr());
+        return mMultiCtasKvCounters.back().data_ptr<std::int32_t>();
     }
 
     bool mContextInitialized = false;
     bool mGenerationInitialized = false;
-    mutable at::Tensor mMultiCtasKvCounter;
+    mutable std::vector<at::Tensor> mMultiCtasKvCounters;
 };
 
 /// Bits per KV-cache element for a quantization mode and activation width.
@@ -338,7 +369,8 @@ public:
     using AttentionMaskType = tensorrt_llm::kernels::AttentionMaskType;
 
     /// Whether this op serves the call's inputs. Static, so a call it declines builds no op.
-    /// Separate Q/K/V input is read only by cross attention and SageAttention.
+    /// Separate Q/K/V input is read only by cross attention and SageAttention; a Q-only input
+    /// reads its K/V from the paged cache.
     [[nodiscard]] static bool checkParams(FmhaParams const& p, bool isGen)
     {
         if (p.attn.uses_spcompress && tensorrt_llm::common::getSMVersion() != 107)
@@ -359,7 +391,8 @@ public:
                 return false;
             }
         }
-        return (p.fwd.is_fused_qkv || p.is_cross || torch_ext::SageAttnFeature::isRequested(p))
+        return (p.fwd.is_fused_qkv || (isGen && p.is_prepared_query) || p.is_cross
+                   || torch_ext::SageAttnFeature::isRequested(p) || p.isQOnlyCachedKv())
             && checkFeatureParams(p, isGen);
     }
 

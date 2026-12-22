@@ -69,7 +69,6 @@ _junit_culprits = _TEST_UNITTESTS._junit_culprits
 _fail_unittests = _TEST_UNITTESTS._fail_unittests
 _parallel_config_key = _TEST_UNITTESTS._parallel_config_key
 _read_no_xdist_tests = _TEST_UNITTESTS._read_no_xdist_tests
-_stage_unittest_markexpr = _TEST_UNITTESTS._stage_unittest_markexpr
 _unittest_case_filename = _TEST_UNITTESTS._unittest_case_filename
 
 
@@ -345,25 +344,6 @@ def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: s
     assert _parallel_config_key(case) == expected
 
 
-@pytest.mark.parametrize(
-    ("markexpr", "stage_name", "expected"),
-    [
-        ("not cpu_only", "DGX_B200-PyTorch-1", "(not cpu_only) and not post_merge"),
-        ("not cpu_only", "DGX_B200-PyTorch-1-cbts", "(not cpu_only) and not post_merge"),
-        ("cpu_only", "CPU-PyTorch-1", "(cpu_only) and not post_merge"),
-        ("", "DGX_H100-PyTorch-Sanity-Test-1", "not post_merge"),
-        ("not cpu_only", "DGX_B200-PyTorch-Post-Merge-1", "not cpu_only"),
-        ("not cpu_only", "GB300-4_GPUs-PyTorch-Post-Merge-2", "not cpu_only"),
-        ("not cpu_only", None, "not cpu_only"),
-        (None, "", None),
-    ],
-)
-def test_stage_unittest_markexpr_keeps_post_merge_tests_out_of_pre_merge_stages(
-    markexpr: str | None, stage_name: str | None, expected: str | None
-) -> None:
-    assert _stage_unittest_markexpr(markexpr, stage_name) == expected
-
-
 def test_read_no_xdist_tests_consumes_the_list(tmp_path: Path) -> None:
     listed = tmp_path / "no-xdist-tests.txt"
     listed.write_text("CPU/unittest/a.py::test_alone\n\nCPU/unittest/b.py::TestB::test_x\n")
@@ -470,12 +450,19 @@ _FAKE_CASE_FN = _unittest_case_filename(_FAKE_CASE)
 
 
 def _run_wrapper(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venv: _ScriptedVenv, workers: int = 2
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    venv: _ScriptedVenv,
+    workers: int = 2,
+    *,
+    case: str = _FAKE_CASE,
+    test_prefix: str | None = None,
+    markexpr: str | None = None,
 ) -> Path:
-    """Run the wrapper on a fake case with ``workers`` workers and return its final report."""
+    """Run the wrapper on a fake case and return its final report."""
     monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", str(workers))
     monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
-    options = {"--run-ray": False}
+    options = {"--run-ray": False, "--test-prefix": test_prefix, "--unittest-markexpr": markexpr}
     request = SimpleNamespace(
         config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)),
         node=SimpleNamespace(user_properties=[]),
@@ -487,8 +474,37 @@ def _run_wrapper(
         warnings.filterwarnings(
             "ignore", message="Cannot find parallel config entry", category=UserWarning
         )
-        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, _FAKE_CASE, str(output_dir), request)
-    return output_dir / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, case, str(output_dir), request)
+    return output_dir / f"results-sub-unittests-{_unittest_case_filename(case)}.xml"
+
+
+@pytest.mark.parametrize(
+    ("case", "markexpr", "expected"),
+    [
+        (_FAKE_CASE, None, None),
+        (_FAKE_CASE, "(not cpu_only) and not post_merge", "(not cpu_only) and not post_merge"),
+        (f"{_FAKE_CASE} -m post_merge", None, "post_merge"),
+        (f"{_FAKE_CASE} -m post_merge", "not cpu_only", "(post_merge) and (not cpu_only)"),
+    ],
+)
+def test_wrapper_uses_explicit_marker_filters_with_a_reporting_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    markexpr: str | None,
+    expected: str | None,
+) -> None:
+    venv = _ScriptedVenv([{"tests": {"test_example": "passed"}}])
+    _run_wrapper(
+        tmp_path, monkeypatch, venv, workers=1, case=case, test_prefix="debug", markexpr=markexpr
+    )
+
+    command = venv.commands[0]
+    args = command[command.index("pytest") + 1 :]
+    assert "--test-prefix=debug/unittest" in args
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "-m"] == (
+        [] if expected is None else [expected]
+    )
 
 
 def test_worker_run_without_no_xdist_tests_is_one_phase(
@@ -688,3 +704,128 @@ def test_report_from_an_earlier_run_is_not_blamed_for_a_crash(
 
     assert "old" not in str(error.value)
     assert not stale.exists()
+
+
+def test_retry_skipping_a_failed_test_still_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {
+                "serial_list": [],
+                "tests": {"t1": "passed", "t2": "failed", "t3": "failed"},
+                "returncode": 1,
+            },
+            {"tests": {"t2": "passed"}},
+        ]
+    )
+
+    with pytest.raises(AssertionError, match=r"FAILED test_fake::t3"):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "parallel --lf"]
+    assert "--lfnf=none" in venv.commands[1]
+    report = tmp_path / "output" / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    suite = ElementTree.parse(report).find(".//testsuite")
+    assert suite is not None
+    assert suite.attrib["tests"] == "3"
+    assert suite.attrib["failures"] == "1"
+    assert suite.attrib["errors"] == "0"
+    assert suite.attrib["skipped"] == "0"
+
+
+def test_parallel_failure_without_failed_test_does_not_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": [], "tests": {"t1": "passed", "t2": "passed"}, "returncode": 3},
+        ]
+    )
+
+    with pytest.raises(
+        AssertionError, match=r"parallel phase exited with code 3 without a failed test"
+    ):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel"]
+    report = tmp_path / "output" / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+
+
+def test_serial_run_exiting_zero_with_failed_xml_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv([{"tests": {"t1": "passed", "t2": "failed"}, "returncode": 0}])
+
+    with pytest.raises(AssertionError, match=r"FAILED test_fake::t2"):
+        _run_wrapper(tmp_path, monkeypatch, venv, workers=1)
+
+
+@pytest.mark.parametrize("fault", ["interrupted", "missing", "entry", "attempt", "incomplete"])
+def test_visual_gen_serial_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", "1")
+    monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
+    output = tmp_path / "reports"
+    output.mkdir()
+    first = 'unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"'
+    second = 'unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -m "gpu8"'
+    options = {"--test-prefix": "DGX_B200-8_GPUs-PyTorch-2", "--unittest-markexpr": "not cpu_only"}
+    config = SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
+    attempts = []
+
+    def launch(cmd: list[str], cwd: str, env: dict[str, str]) -> None:
+        assert Path(cwd) != tmp_path
+        assert cmd[:2] == ["-m", "pytest"]
+        path = Path(
+            next(s.split("=", 1)[1] for s in cmd if s.startswith("--periodic-junit-xmlpath="))
+        )
+        assert path.parent == output and not path.exists()
+        entry, report_id = env["TRTLLM_UNITTEST_ENTRY"], env["TRTLLM_UNITTEST_REPORT_ID"]
+        attempts.append((entry, report_id))
+        if entry == first:
+            assert cmd[cmd.index("-k") + 1] == "nccl and [8]"
+        else:
+            combined = cmd[cmd.index("-m", 2) + 1]
+            assert combined.startswith("(gpu8) and (") and "not cpu_only" in combined
+        error = fault if len(attempts) == 2 else None
+        if error == "interrupted":
+            _write_junit(str(path), {"interrupted": "failed"})
+            raise CalledProcessError(-15, cmd)
+        if error == "missing":
+            return
+        _write_junit(str(path), {"inner": "passed"})
+        tree = ElementTree.parse(path)
+        suite = tree.find("testsuite")
+        assert suite is not None
+        props = ElementTree.SubElement(suite, "properties")
+        for name, value in {
+            "unittest_entry": first if error == "entry" else entry,
+            "unittest_report_id": attempts[0][1] if error == "attempt" else report_id,
+            "pytest_session_complete": "false" if error == "incomplete" else "true",
+        }.items():
+            ElementTree.SubElement(props, "property", name=name, value=value)
+        tree.write(path)
+
+    def run(case: str) -> None:
+        request = SimpleNamespace(config=config, node=SimpleNamespace(user_properties=[]))
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Cannot find parallel config entry")
+            _TEST_UNITTESTS.test_unittests_v2(
+                str(tmp_path), SimpleNamespace(run_cmd=launch), case, "reports", request
+            )
+        assert dict(request.node.user_properties)["unittest_report_id"] == attempts[-1][1]
+
+    run(first)
+    completed = output / f"results-sub-unittests-{_unittest_case_filename(first)}.xml"
+    saved = completed.read_bytes()
+    reason = {"interrupted": "interrupted", "missing": "Cannot read", "incomplete": "Incomplete"}
+    with pytest.raises(AssertionError, match=reason.get(fault, "Wrong unittest")):
+        run(second)
+    run(second)
+    assert [case for case, _ in attempts] == [first, second, second]
+    assert len({key for _, key in attempts}) == 3
+    assert completed.read_bytes() == saved
