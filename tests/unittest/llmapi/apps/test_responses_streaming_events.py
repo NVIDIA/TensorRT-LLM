@@ -963,6 +963,7 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
     server.processor = None
     server.multimodal_server_config = None
     server.chat_template = None
+    server.allow_request_chat_template = False
     server.tool_parser = None
     server.metrics_collector = None
     server.conversation_store = None
