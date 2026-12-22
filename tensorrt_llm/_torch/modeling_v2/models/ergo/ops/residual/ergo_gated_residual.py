@@ -36,8 +36,11 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ._persistent_gated_residual import persistent_gated_residual
+
 # Warps per program. One program holds one row of the model's width.
 _ROW_WARPS = 16
+PERSISTENT_JOIN_MIN_ROWS = 1024
 
 
 def gate_coefficients(scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -186,6 +189,54 @@ class ErgoPrenorm(OpWrapper):
         assert weight.is_contiguous(), "the kernel reads the norm weight as adjacent elements"
 
 
+def _launch_gated_residual(
+    prefill_sms: int,
+    out: torch.Tensor,
+    nxt: torch.Tensor,
+    branch: torch.Tensor,
+    shared: torch.Tensor,
+    residual: torch.Tensor,
+    shared_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    branch_coeff: torch.Tensor,
+    residual_coeff: torch.Tensor,
+    next_weight: torch.Tensor,
+    eps: float,
+    *,
+    has_shared: bool,
+    expert_input: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> None:
+    rows, hidden = residual.shape
+    operands = (
+        out,
+        nxt,
+        branch,
+        shared,
+        residual,
+        shared_weight,
+        norm_weight,
+        branch_coeff,
+        residual_coeff,
+        next_weight,
+        eps,
+    )
+    launch = dict(
+        HIDDEN=hidden,
+        BLOCK_H=triton.next_power_of_2(hidden),
+        HAS_SHARED=has_shared,
+        num_warps=_ROW_WARPS,
+    )
+    if expert_input is not None or (
+        prefill_sms > 0 and rows >= PERSISTENT_JOIN_MIN_ROWS and hidden == 8192
+    ):
+        data, scales = (nxt, nxt) if expert_input is None else expert_input
+        persistent_gated_residual[(min(rows, prefill_sms),)](
+            *operands, rows, data, scales, WRITE_MXFP8=expert_input is not None, **launch
+        )
+    else:
+        _gated_residual_kernel[(rows,)](*operands, **launch)
+
+
 class ErgoGatedResidual(OpWrapper):
     """`branch` `[T, H]` bf16, `residual` `[T, H]` fp32, `norm_weight`,
     `branch_coeff`, `residual_coeff`, `next_weight` `[H]` fp32 ->
@@ -195,6 +246,10 @@ class ErgoGatedResidual(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="a long prefill spanning several waves with a partial final wave",
+            spec=dict(tokens=1025, hidden=8192, branch_dtype=torch.bfloat16, persistent=True),
+        ),
         Cell(
             why="a prefill step: the model's width, enough rows to cover both tails of the gate",
             spec=dict(tokens=257, hidden=8192, branch_dtype=torch.bfloat16),
@@ -221,11 +276,13 @@ class ErgoGatedResidual(OpWrapper):
         next_weight: torch.Tensor,
         eps: float,
         next_dtype: torch.dtype,
+        *,
+        prefill_sms: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = residual.shape[-1]
         out = torch.empty_like(residual)
         nxt = torch.empty(residual.shape, dtype=next_dtype, device=residual.device)
-        _gated_residual_kernel[(residual.shape[0],)](
+        _launch_gated_residual(
+            prefill_sms,
             out,
             nxt,
             branch,
@@ -237,10 +294,7 @@ class ErgoGatedResidual(OpWrapper):
             residual_coeff,
             next_weight,
             eps,
-            HIDDEN=hidden,
-            BLOCK_H=triton.next_power_of_2(hidden),
-            HAS_SHARED=False,
-            num_warps=_ROW_WARPS,
+            has_shared=False,
         )
         return out, nxt
 
@@ -254,6 +308,8 @@ class ErgoGatedResidual(OpWrapper):
         next_weight: torch.Tensor,
         eps: float,
         next_dtype: torch.dtype,
+        *,
+        prefill_sms: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """fp64 throughout: the stream rounded once to fp32, and the pre-norm of that fp32
         stream rounded once to `next_dtype`."""
@@ -271,6 +327,8 @@ class ErgoGatedResidual(OpWrapper):
         next_weight: torch.Tensor,
         eps: float,
         next_dtype: torch.dtype,
+        *,
+        prefill_sms: int = 0,
     ) -> None:
         assert residual.dtype == torch.float32, "the residual stream is fp32"
         assert branch.shape == residual.shape and branch.is_contiguous(), (
@@ -294,6 +352,109 @@ class ErgoGatedResidual(OpWrapper):
             )
 
 
+class ErgoGatedResidualForExperts(OpWrapper):
+    """Return the FP32 stream, BF16 pre-norm, and its linear MXFP8 expert data and scales."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = (
+        Cell(
+            why="a partial wave in a long TEP8 prefill entering routed experts",
+            spec=dict(tokens=1025, hidden=8192, branch_dtype=torch.bfloat16),
+        ),
+    )
+
+    def __call__(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+        prefill_sms: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        out = torch.empty_like(residual)
+        nxt = torch.empty_like(branch)
+        data = torch.empty_like(branch, dtype=torch.float8_e4m3fn)
+        scales = torch.empty(branch.numel() // 32, device=branch.device, dtype=torch.uint8)
+        _launch_gated_residual(
+            prefill_sms,
+            out,
+            nxt,
+            branch,
+            branch,
+            residual,
+            norm_weight,
+            norm_weight,
+            branch_coeff,
+            residual_coeff,
+            next_weight,
+            eps,
+            has_shared=False,
+            expert_input=(data, scales),
+        )
+        return out, nxt, data, scales
+
+    def reference(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+        prefill_sms: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        out, nxt = ergo_gated_residual.reference(
+            branch,
+            residual,
+            norm_weight,
+            branch_coeff,
+            residual_coeff,
+            next_weight,
+            eps,
+            torch.bfloat16,
+        )
+        blocks = nxt.float().view(nxt.shape[0], -1, 32)
+        mantissa, exponent = torch.frexp(blocks.abs().amax(dim=-1).double() / 448.0)
+        # Code zero is the quantizer's zero-block encoding, including underflow.
+        codes = (exponent + 127 - (mantissa == 0.5).int()).clamp(0, 254)
+        codes = torch.where(mantissa == 0, 0, codes)
+        inv = torch.where(codes == 0, 0.0, torch.exp2(127.0 - codes))
+        data = (blocks * inv.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        return out, nxt, data.view_as(nxt), codes.byte().flatten()
+
+    def is_valid(
+        self,
+        branch: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        branch_coeff: torch.Tensor,
+        residual_coeff: torch.Tensor,
+        next_weight: torch.Tensor,
+        eps: float,
+        prefill_sms: int,
+    ) -> None:
+        ergo_gated_residual.is_valid(
+            branch,
+            residual,
+            norm_weight,
+            branch_coeff,
+            residual_coeff,
+            next_weight,
+            eps,
+            torch.bfloat16,
+        )
+        assert (
+            prefill_sms > 0 and branch.ndim == 2 and branch.shape[0] > 0 and branch.shape[1] == 8192
+        )
+        assert branch.dtype == torch.bfloat16 and branch.device == residual.device
+        for w in (norm_weight, branch_coeff, residual_coeff, next_weight):
+            assert w.shape == (8192,) and w.is_contiguous() and w.device == branch.device
+
+
 class ErgoFeedForwardJoin(OpWrapper):
     """A MoE layer's tail. `routed`, `shared` `[T, H]` in the activation dtype, `shared_weight`
     `[H]` fp32, then `ergo_gated_residual`'s operands ->
@@ -303,6 +464,10 @@ class ErgoFeedForwardJoin(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="a long prefill spanning several waves with a partial final wave",
+            spec=dict(tokens=1025, hidden=8192, dtype=torch.bfloat16, persistent=True),
+        ),
         Cell(
             why="a prefill step at the model's width",
             spec=dict(tokens=257, hidden=8192, dtype=torch.bfloat16),
@@ -333,11 +498,13 @@ class ErgoFeedForwardJoin(OpWrapper):
         residual_coeff: torch.Tensor,
         next_weight: torch.Tensor,
         eps: float,
+        *,
+        prefill_sms: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = residual.shape[-1]
         out = torch.empty_like(residual)
         nxt = torch.empty(residual.shape, dtype=routed.dtype, device=residual.device)
-        _gated_residual_kernel[(residual.shape[0],)](
+        _launch_gated_residual(
+            prefill_sms,
             out,
             nxt,
             routed,
@@ -349,10 +516,7 @@ class ErgoFeedForwardJoin(OpWrapper):
             residual_coeff,
             next_weight,
             eps,
-            HIDDEN=hidden,
-            BLOCK_H=triton.next_power_of_2(hidden),
-            HAS_SHARED=True,
-            num_warps=_ROW_WARPS,
+            has_shared=True,
         )
         return out, nxt
 
@@ -367,6 +531,8 @@ class ErgoFeedForwardJoin(OpWrapper):
         residual_coeff: torch.Tensor,
         next_weight: torch.Tensor,
         eps: float,
+        *,
+        prefill_sms: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """fp64 throughout, rounded at the composition's three rounding points: the branch to
         the activation dtype, the stream to fp32, the pre-norm to the activation dtype."""
@@ -386,6 +552,8 @@ class ErgoFeedForwardJoin(OpWrapper):
         residual_coeff: torch.Tensor,
         next_weight: torch.Tensor,
         eps: float,
+        *,
+        prefill_sms: int = 0,
     ) -> None:
         assert residual.dtype == torch.float32 and residual.is_contiguous(), (
             "the residual stream is a contiguous fp32 [T, H]"
@@ -413,4 +581,5 @@ class ErgoFeedForwardJoin(OpWrapper):
 
 ergo_prenorm = ErgoPrenorm()
 ergo_gated_residual = ErgoGatedResidual()
+ergo_gated_residual_for_experts = ErgoGatedResidualForExperts()
 ergo_feed_forward_join = ErgoFeedForwardJoin()

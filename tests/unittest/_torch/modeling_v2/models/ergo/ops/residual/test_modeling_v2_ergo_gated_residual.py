@@ -15,6 +15,9 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residua
     ergo_gated_residual as op,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
+    ergo_gated_residual_for_experts as expert_op,
+)
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
     ergo_prenorm as prenorm_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.residual.ergo_gated_residual import (
@@ -136,7 +139,16 @@ def _g64(scale: torch.Tensor) -> torch.Tensor:
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     args = _build(cell.spec, _seed(cell.why))
-    stream, nxt = op(*args)
+    sms = (
+        torch.cuda.get_device_properties(args[0].device).multi_processor_count
+        if cell.spec.get("persistent")
+        else 0
+    )
+    stream, nxt = op(*args, prefill_sms=sms)
+    if sms:
+        plain_stream, plain_next = op(*args)
+        assert torch.equal(stream.view(torch.uint8), plain_stream.view(torch.uint8))
+        assert torch.equal(nxt.view(torch.uint8), plain_next.view(torch.uint8))
     ref_stream, ref_next = op.reference(*args)
     shape = (cell.spec["tokens"], cell.spec["hidden"])
     assert stream.shape == shape and nxt.shape == shape
@@ -165,7 +177,16 @@ def test_prenorm_certified_cells(cell, certifying) -> None:  # noqa: F811
 def test_feed_forward_join_certified_cells(cell, certifying) -> None:  # noqa: F811
     certifying(join_op)
     args = _build_join(cell.spec, _seed(cell.why))
-    stream, nxt = join_op(*args)
+    sms = (
+        torch.cuda.get_device_properties(args[0].device).multi_processor_count
+        if cell.spec.get("persistent")
+        else 0
+    )
+    stream, nxt = join_op(*args, prefill_sms=sms)
+    if sms:
+        plain_stream, plain_next = join_op(*args)
+        assert torch.equal(stream.view(torch.uint8), plain_stream.view(torch.uint8))
+        assert torch.equal(nxt.view(torch.uint8), plain_next.view(torch.uint8))
     ref_stream, ref_next = join_op.reference(*args)
     shape = (cell.spec["tokens"], cell.spec["hidden"])
     assert stream.shape == shape and stream.dtype == torch.float32
@@ -295,3 +316,29 @@ def test_prenorm_guard_refuses_a_bf16_stream() -> None:
     prenorm_op.is_valid(x, weight, EPS, BF16)
     with pytest.raises(AssertionError, match="fp32"):
         prenorm_op.is_valid(x.to(BF16), weight, EPS, BF16)
+
+
+@pytest.mark.parametrize("cell", expert_op.CELLS, ids=[c.why[:48] for c in expert_op.CELLS])
+def test_quantized_join(cell, certifying) -> None:  # noqa: F811
+    from flashinfer import mxfp8_quantize
+
+    certifying(expert_op)
+    args = _build(cell.spec, _seed(cell.why))
+    sms = torch.cuda.get_device_properties(args[0].device).multi_processor_count
+    stream, nxt, data, scales = expert_op(*args[:-1], sms)
+    ref_stream, ref_next, ref_data, ref_scales = expert_op.reference(*args[:-1], sms)
+    assert_within_ulp(stream, ref_stream, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
+    assert_within_ulp(nxt, ref_next, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
+    same_input = (nxt.view(-1, 32) == ref_next.view(-1, 32)).all(dim=1)
+    assert same_input.any()
+    assert torch.equal(scales[same_input], ref_scales[same_input])
+    assert torch.equal(
+        data.view(torch.uint8).view(-1, 32)[same_input],
+        ref_data.view(torch.uint8).view(-1, 32)[same_input],
+    )
+    old_stream, old_next = op(*args, prefill_sms=sms)
+    old_data, old_scales = mxfp8_quantize(old_next, False)
+    for actual, old in zip(
+        (stream, nxt, data, scales), (old_stream, old_next, old_data, old_scales)
+    ):
+        assert torch.equal(actual.view(torch.uint8), old.view(torch.uint8))
