@@ -564,7 +564,10 @@ def test_dspark_commits_the_tp_leaders_tokens_and_lengths(monkeypatch: pytest.Mo
     )
     metadata.is_all_greedy_sample = True
     torch.testing.assert_close(worker._commit_accepted_tokens(local, 2, metadata), local)
-    torch.testing.assert_close(committed, [local, (tokens, lengths), local])
+    metadata.is_all_greedy_sample = False
+    single = (tokens[:, :1].contiguous(), torch.ones_like(lengths))
+    torch.testing.assert_close(worker._commit_accepted_tokens(single, 2, metadata), single)
+    torch.testing.assert_close(committed, [local, (tokens, lengths), local, single])
 
 
 def test_dspark_sample_sync_requires_a_shared_tp_batch() -> None:
