@@ -58,9 +58,9 @@ class CeWorkspace:
 
     Slots select payload storage; boundaries are serialized on the compute stream. The
     transport owns copy streams, ready flags, completion fencing and interrupted recovery.
-    Construction and eager drain points are collective on the TP ranks. A Gloo control
-    group keeps host agreement independent of pending CUDA waits; capture uses no host
-    collectives. All ranks must enter eager drain points in the same order.
+    Normal boundaries and graph replays check local readiness. Request entry, pool
+    allocation, and shutdown agree on workspace state over Gloo. All TP ranks must enter
+    these collective points in the same order.
     """
 
     def __init__(
@@ -200,7 +200,7 @@ class CeWorkspace:
 
     def open(self, slot: int, expected: Iterable[tuple[int, int]]) -> None:
         self._check_slot(slot)
-        self.drain()
+        self.require_ready()
         self.ce_use_count += 1
         boundary = self.ce.boundary(expected)
         boundary.__enter__()
@@ -223,7 +223,7 @@ class CeWorkspace:
             self._in_flight[slot] = False
 
     def reset(self) -> None:
-        """Mark the active boundary interrupted; recover collectively on the next eager use."""
+        """Mark the active boundary interrupted until the ranks agree on recovery."""
         boundary, self._boundary = self._boundary, None
         try:
             if boundary is not None:
@@ -282,9 +282,7 @@ class CeWorkspace:
         A peer may already be waiting in its graph even if local input copying fails.
         Successful submissions are counted for the next host agreement, not synchronized.
         """
-        self.require_usable()
-        if self._replay_pending:
-            self._fail_group("CE graph replay submission is already pending")
+        self.require_ready()
         self._replay_pending = True
         if self._captured:
             self.ce_use_count += 1
@@ -307,20 +305,28 @@ class CeWorkspace:
         if self._closed:
             raise RuntimeError("CE workspace is closed.")
 
+    def require_ready(self) -> None:
+        """Check that this rank can start a boundary or submit a graph."""
+        self.require_usable()
+        if any(self._in_flight):
+            raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
+        if self._replay_pending:
+            self._fail_group("CE graph replay submission is already pending")
+        if self._needs_recovery:
+            if _is_capturing():
+                raise RuntimeError("Recover CE eagerly before capturing another boundary.")
+            self._fail_group("CE workspace was reused before collective recovery")
+
     @torch.inference_mode(False)
     def drain(self) -> None:
-        """Collectively agree before eager reuse or recovery; perform local checks in capture.
+        """Agree at a collective checkpoint and recover interrupted eager work.
 
         Every rank participates even when its own previous boundary completed. Mixed
-        completion and interrupted captures are refused before entering transport recovery.
-        A lost peer still requires restarting the group at its control-group deadline.
+        completion and interrupted captures require the group to restart.
         """
         self.require_usable()
         if _is_capturing():
-            if any(self._in_flight):
-                raise RuntimeError("CE workspace has a boundary in flight; call done() first.")
-            if self._needs_recovery:
-                raise RuntimeError("Recover CE eagerly before capturing another boundary.")
+            self.require_ready()
             return
         states = self._agree_state("drain")
         if any(state.in_flight for state in states):

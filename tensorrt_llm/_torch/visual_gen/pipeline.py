@@ -349,9 +349,24 @@ if TYPE_CHECKING:
     from .cache import CacheAccelerator
     from .config import DiffusionModelConfig, DiffusionPipelineConfig
     from .executor import DiffusionRequest
+    from .parallel.token_sharded_ce_workspace import CeWorkspace
     from .sleep import SleepRestoreMode
     from .slot_pool import DeliverySlot
     from .ulysses_ce_context import HeadChunkedUlysses
+
+
+def token_sharded_ce_workspaces(pipeline: "BasePipeline") -> tuple["CeWorkspace", ...]:
+    """Visit each live TP workspace once in transformer order."""
+    parallel = getattr(getattr(pipeline, "pipeline_config", None), "parallel", None)
+    if not getattr(parallel, "token_sharded_tp", False):
+        return ()
+    return tuple(
+        dict.fromkeys(
+            workspace
+            for _, model in pipeline.transformer_quant_models()
+            for workspace in getattr(getattr(model, "sharder", None), "ce_workspaces", ())
+        )
+    )
 
 
 def request_ce_use_count(pipeline: "BasePipeline") -> int:
@@ -514,15 +529,7 @@ class BasePipeline(nn.Module):
     @property
     def token_sharded_ce_use_count(self) -> int:
         """Count submissions across the shared TP workspaces and quant variants."""
-        parallel = getattr(getattr(self, "pipeline_config", None), "parallel", None)
-        if not getattr(parallel, "token_sharded_tp", False):
-            return 0
-        workspaces = {
-            workspace
-            for _, model in self.transformer_quant_models()
-            for workspace in getattr(getattr(model, "sharder", None), "ce_workspaces", ())
-        }
-        return sum(workspace.ce_use_count for workspace in workspaces)
+        return sum(workspace.ce_use_count for workspace in token_sharded_ce_workspaces(self))
 
     def run_session_call(
         self, hook: Callable[..., Any], *args: Any, keep: Any = None, capture: bool

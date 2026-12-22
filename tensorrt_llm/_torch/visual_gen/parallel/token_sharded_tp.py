@@ -1140,22 +1140,20 @@ class TokenShardedTP:
             self._rs_state = None
 
     def before_forward(self, _module: nn.Module, _args: tuple) -> None:
-        """Agree on CE recovery before model execution, including cached CUDA graph replay.
+        """Check shared CE readiness before model execution or graph replay.
 
-        Registered as a model pre-hook outside its graph-wrapped forward. The shared states
-        are resolved on every call so another transformer using the group cannot bypass an
-        interrupted boundary. Backend selection happens at the start of each forward.
+        Resolve the shared states so each transformer checks the group's active workspaces.
         """
         if self.gather_mode != "nccl":
             state = self._ensure_ce_state()
             state.require_open()
             if state.transport is not None:
-                state.transport.drain()
+                state.transport.require_ready()
         if self.reduce_scatter_mode != "nccl":
             rs_state = self._ensure_rs_state()
             rs_state.require_open()
             if rs_state.transport is not None:
-                rs_state.transport.drain()
+                rs_state.transport.require_ready()
 
     @contextmanager
     def graph_capture(self) -> Iterator[None]:

@@ -53,7 +53,10 @@ from tensorrt_llm._torch.visual_gen.batching import (
 from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
 from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
-from tensorrt_llm._torch.visual_gen.pipeline import request_ce_use_count
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    request_ce_use_count,
+    token_sharded_ce_workspaces,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.bindings.BuildInfo import check_cuda_architecture_supported
 from tensorrt_llm.bindings.internal import start_coordinator_watchdog
@@ -1093,6 +1096,9 @@ class DiffusionExecutor:
         try:
             responses: List[DiffusionResponse] = []
             with _request_completion_rendezvous(self, ce_uses_before):
+                # All ranks enter before request preparation can fail on one rank.
+                for workspace in token_sharded_ce_workspaces(self.pipeline):
+                    workspace.drain()
                 self._merge_defaults(req)
                 # Include request preparation in executor-side generation latency.
                 # Model-specific preparation runs before the warmup lookup so it

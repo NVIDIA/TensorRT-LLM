@@ -22,6 +22,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -69,6 +70,7 @@ def test_request_waits_for_peer_completion_before_publishing(
     status_group = object()
     group_creations = []
     set_timeouts = []
+    request_entry_checks = set()
 
     def new_group(**kwargs: object) -> object:
         group_creations.append(kwargs)
@@ -150,6 +152,18 @@ def test_request_waits_for_peer_completion_before_publishing(
             return SimpleNamespace(to_handle=to_handle, release_handles=handoff_released.set)
 
         pipeline.run_inference = run_inference
+        if protocol == "token_sharded":
+            workspace = Mock(drain=lambda: request_entry_checks.add(rank))
+            model = SimpleNamespace(sharder=SimpleNamespace(ce_workspaces=(workspace,)))
+            pipeline.pipeline_config = SimpleNamespace(
+                parallel=executor.visual_gen_args.parallel_config
+            )
+            pipeline.transformer_quant_models = lambda: iter([("transformer", model)])
+
+            def check_request_preparation(_: object) -> None:
+                assert rank in request_entry_checks
+
+            pipeline.prepare_request = check_request_preparation
         executor.pipeline = pipeline
         return executor
 

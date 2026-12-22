@@ -129,19 +129,20 @@ def test_workspace_completion_precedes_slot_reuse():
 
 
 @pytest.mark.parametrize("recoverable", [False, True])
-def test_workspace_recovers_before_next_boundary(recoverable):
+def test_workspace_recovers_at_collective_checkpoint(recoverable):
     workspace, ce = _workspace()
     ce.recoverable = recoverable
     workspace.open(0, [(1, 0)])
     workspace.reset()
     assert ce.events == [("open", ((1, 0),)), "interrupted"]
     if recoverable:
+        workspace.drain()
         workspace.open(1, [(1, 1)])
         workspace.done(1)
         assert ce.events[-3:] == ["recover", ("open", ((1, 1),)), "completion fence"]
     else:
         with pytest.raises(ws.CeRestartRequiredError, match="could not recover"):
-            workspace.open(1, [(1, 1)])
+            workspace.drain()
         assert ce.events[-1] == "recover"
         assert not any(workspace._in_flight)
 
@@ -227,9 +228,9 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     return tp, state
 
 
-def test_pipeline_counts_shared_token_sharded_transports_once(monkeypatch: pytest.MonkeyPatch):
+def test_pipeline_visits_shared_workspaces_once(monkeypatch: pytest.MonkeyPatch):
     from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedSequenceSharder
-    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+    from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, token_sharded_ce_workspaces
 
     workspace, _ = _workspace()
     tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
@@ -241,11 +242,27 @@ def test_pipeline_counts_shared_token_sharded_transports_once(monkeypatch: pytes
         pipeline_config=SimpleNamespace(parallel=SimpleNamespace(token_sharded_tp=True)),
         transformer_quant_models=lambda: iter(models),
     )
+    assert token_sharded_ce_workspaces(pipeline) == (workspace,)
     count = BasePipeline.token_sharded_ce_use_count.fget
     assert count(pipeline) == 0
-    with workspace.boundary(0):
-        workspace.open(0, [])
-    assert count(pipeline) == 1
+    phases = []
+
+    def agree(states, local, group):
+        phases.append(local.phase)
+        states[:] = [local] * len(states)
+
+    monkeypatch.setattr(ws.dist, "all_gather_object", agree)
+
+    for current in token_sharded_ce_workspaces(pipeline):
+        current.drain()
+    tp.before_forward(None, ())
+    for slot in (0, 1):
+        with workspace.boundary(slot):
+            workspace.open(slot, [])
+    with workspace.graph_replay():
+        pass
+    assert phases == ["drain"]
+    assert count(pipeline) == 2
 
 
 @pytest.mark.parametrize("protocol", ["gather", "reduce_scatter"])
@@ -255,11 +272,11 @@ def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch,
     workspace.open(0, [])
     workspace.reset()
     ce.recoverable = False
-    # prepare() drains before the fused op's fallback handlers run.
+    # The old forward must be recovered at a collective checkpoint before reuse.
     with pytest.raises(ws.CeRestartRequiredError, match="restart the process group") as caught:
         state.prepare(SimpleNamespace(local_rows=4))
     assert isinstance(caught.value, ws.CeTransportUnrecoverableError)
-    assert ce.events.count("recover") == 1
+    assert "recover" not in ce.events
 
     def unexpected(*args: object, **kwargs: object) -> None:
         pytest.fail("fatal workspaces must not enter another collective or release their pool")
@@ -269,7 +286,7 @@ def test_failed_prepare_requires_worker_restart(monkeypatch: pytest.MonkeyPatch,
     for retry in (lambda: state.prepare(None), lambda: tp.before_forward(None, ()), tp.close):
         with pytest.raises(ws.CeRestartRequiredError, match="restart the process group"):
             retry()
-    assert not ce.pool.released and ce.events.count("recover") == 1
+    assert not ce.pool.released and "recover" not in ce.events
 
 
 @pytest.mark.parametrize(
@@ -400,7 +417,15 @@ def test_model_checks_recovery_before_cached_graph_replay(
     runner.graphs[key] = SimpleNamespace(replay=lambda: ce.events.append("replay"))
     runner.static_inputs[key] = ([static], {})
     runner.graph_outputs[key] = static
+    state_agreements = []
+
+    def agree(states, local, group):
+        state_agreements.append(local.phase)
+        states[:] = [local] * len(states)
+
+    monkeypatch.setattr(ws.dist, "all_gather_object", agree)
     assert model(tensor) is static
+    assert state_agreements == []
     assert ce.events[-1] == "replay" and torch.equal(static, tensor)
     assert workspace._replays == 1
 
@@ -416,11 +441,15 @@ def test_model_checks_recovery_before_cached_graph_replay(
         monkeypatch.setattr(ws.dist, "all_gather_object", mixed)
     tensor.fill_(2)
     if outcome == "recover":
+        workspace.drain()
         model(tensor)
+        assert state_agreements == ["drain"]
         assert ce.events[-2:] == ["recover", "replay"]
         assert torch.equal(static, tensor)
         tp.close()
     else:
+        with pytest.raises(ws.CeRestartRequiredError):
+            workspace.drain()
         with pytest.raises(ws.CeRestartRequiredError):
             model(tensor)
         assert ce.events.count("replay") == 1
@@ -742,6 +771,7 @@ def test_fused_paths_preserve_interrupt_and_clear_slots(
     assert workspace._boundary is None and workspace._needs_recovery
     assert "completion fence" not in ce.events
     failing = False
+    workspace.drain()
     run()
     assert ce.events[-3:] == ["recover", ("open", ((1, 0),)), "completion fence"]
     assert not any(workspace._in_flight) and not workspace._needs_recovery
