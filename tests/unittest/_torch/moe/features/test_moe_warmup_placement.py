@@ -685,6 +685,18 @@ def test_expected_tiles() -> None:
     assert tiles[1, 1] == pytest.approx(1.5)
     assert mwp._expected_tiles(np.array(512), 256, 0.0) == pytest.approx(2.5)
 
+    # With EP32, batch 512 and draft length 3, a hot expert can see all 65,536 rows.
+    hot = np.array([0.0, 256.0, 65536.0, 131072.0])
+    np.testing.assert_allclose(mwp._expected_tiles(hot, 256, 0.15), [0, 1.5, 256.5, 512.5])
+    # Narrow distributions still need the boundary probability above 64 tiles.
+    mean = 256 * 80 + 64
+    expected = 1 + sum(
+        0.5 * math.erfc((k * 256 - mean) / math.sqrt(2 * mean)) for k in range(1, 100)
+    )
+    assert mwp._expected_tiles(np.array(mean), 256, 0.0) == pytest.approx(expected)
+    max_rows = (2**31 - 1) * 4 * 32
+    assert mwp._expected_tiles(np.array(max_rows), 256, 0.15) == max_rows / 256 + 0.5
+
 
 @pytest.mark.cpu_only
 def test_tile_cost_planning(monkeypatch: pytest.MonkeyPatch) -> None:

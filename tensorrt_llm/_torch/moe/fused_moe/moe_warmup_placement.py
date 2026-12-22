@@ -368,17 +368,37 @@ def _expected_tiles(lam: np.ndarray, tile_n: int, cv: float) -> np.ndarray:
     if peak == 0.0:
         return tiles
     sigma = np.sqrt(np.maximum(lam + (cv * lam) ** 2, 1e-6))
-    # Bound work for skewed loads and truncate the tail after four standard deviations.
-    limit = min(64, math.ceil((peak + 4 * math.sqrt(peak + (cv * peak) ** 2)) / tile_n))
-    for k in range(1, limit + 1):
-        z = (k * tile_n - lam) / sigma
-        tail = np.fromiter(
-            (0.5 * math.erfc(float(v) * 0.7071067811865475) for v in z.flat),
-            dtype=np.float64,
-            count=z.size,
-        )
-        tiles = tiles + tail.reshape(z.shape)
-    return tiles
+
+    def add_crossings(
+        total: np.ndarray, mean: np.ndarray, std: np.ndarray, limit: int
+    ) -> np.ndarray:
+        for k in range(1, limit + 1):
+            z = (k * tile_n - mean) / std
+            tail = np.fromiter(
+                (0.5 * math.erfc(float(v) * 0.7071067811865475) for v in z.flat),
+                dtype=np.float64,
+                count=z.size,
+            )
+            total = total + tail.reshape(z.shape)
+        return total
+
+    # Sum the same boundaries for all experts when the range is small.
+    limit = math.ceil((peak + 4 * math.hypot(math.sqrt(peak), cv * peak)) / tile_n)
+    if limit <= 64:
+        return add_crossings(tiles, lam, sigma, limit)
+
+    # Once the deviation spans a tile, the fractional tile is nearly uniform.
+    # Rounding up adds half a tile on average, even for very hot experts.
+    result = np.asarray(lam / tile_n + 0.5)
+    narrow = sigma < tile_n
+    if narrow.any():
+        # Count full tiles directly. Sum only near the transition for narrow loads.
+        mean, std = lam[narrow], sigma[narrow]
+        full = np.maximum(0.0, np.floor((mean - 6 * std) / tile_n))
+        residual = mean - full * tile_n
+        limit = math.ceil(float((residual + 6 * std).max()) / tile_n)
+        result[narrow] = add_crossings(tiles[narrow] + full, residual, std, limit)
+    return result
 
 
 def _tile_weight_fn(a: float, b: float, rows_per_step: float = 0.0) -> _Weight:

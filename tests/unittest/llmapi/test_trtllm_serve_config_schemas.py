@@ -1567,13 +1567,16 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
         ),
         ({"num_slots": 288, "warmup_placement": {"interval_steps": 4000}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "interval_steps": 0}}, False),
-        (
-            {
-                "num_slots": 288,
-                "warmup_placement": {**_WARMUP_PLACEMENT, "cost_target_batch_size": 0},
-            },
-            False,
-        ),
+        *[
+            (
+                {
+                    "num_slots": 288,
+                    "warmup_placement": {**_WARMUP_PLACEMENT, "cost_target_batch_size": target},
+                },
+                valid,
+            )
+            for target, valid in [(0, False), (2**31 - 1, True), (2**31, False), (10**400, False)]
+        ],
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": 1.0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": -0.1}}, False),

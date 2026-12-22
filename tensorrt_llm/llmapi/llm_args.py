@@ -2261,6 +2261,7 @@ class MoeWarmupPlacementConfig(StrictBaseModel):
         status="prototype")
     cost_target_batch_size: Optional[PositiveInt] = Field(
         default=None,
+        le=2**31 - 1,  # Match the executor batch size type (SizeType32).
         description=
         "Steady-state requests per EP rank for the last initial cost planning round. "
         "Each pass uses at least this many requests times its rows per request. "
