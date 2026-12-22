@@ -203,12 +203,34 @@ def test_operands_are_views_of_the_fused_banks():
 
 
 @cpu_only
+def test_operands_follow_in_place_parameter_storage_replacement():
+    banks = _fused_banks(4, 128, 256, 128 * 32)
+    state = _operand_state(banks)
+    down = banks["bank"]["down"]
+    weight = down["weight"] = torch.nn.Parameter(down["weight"], requires_grad=False)
+    get = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands
+    original = get(state, 3)
+    weight.zero_()
+    assert get(state, 3) is original
+    weight.data = torch.full_like(weight, 7)
+    rebuilt = get(state, 3)
+    assert rebuilt is not original
+    assert rebuilt.fc2_weight.data_ptr() == weight.data_ptr()
+    assert torch.equal(rebuilt.fc2_weight.view(torch.uint8), weight)
+    assert get(state, 3) is rebuilt
+
+
+@cpu_only
 @pytest.mark.parametrize("field", ["weight", "weight_scale"])
 def test_operands_refuse_fc1_halves_that_are_not_adjacent(field):
     banks = _fused_banks(4, 128, 256, 128 * 32)
-    banks["bank"]["up"][field] = banks["bank"]["up"][field].clone()
+    state = _operand_state(banks)
+    get = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands
+    get(state, 3)
+    up = banks["bank"]["up"][field]
+    up.data = up.clone()
     with pytest.raises(RuntimeError, match="two halves of one FC1 storage"):
-        nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands(_operand_state(banks), 3)
+        get(state, 3)
 
 
 # ------------------------------------------------------------------ CUDA: generated experts

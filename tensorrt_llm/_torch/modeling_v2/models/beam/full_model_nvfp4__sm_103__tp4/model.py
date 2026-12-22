@@ -292,8 +292,8 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
         logical layer with its kind and window, final norm, head). ``generation_rows`` and
         ``extra_kv_tokens`` state the step's speculative shape (``check_call``);
         ``block_output`` is called with each layer's completed block output. ``gather_ids``,
-        the engine's own logits rows when it states them, must name exactly the rows
-        ``logit_rows`` selects. With ``return_hidden`` the result is ``(logits, x)``, ``x``
+        when supplied, determines the logits order. Diagnostics also compare it with the
+        expected ``logit_rows``. With ``return_hidden`` the result is ``(logits, x)``, ``x``
         the last block's output ``[T, hidden]`` before the final norm.
         """
         self._check_usable()
@@ -335,23 +335,29 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
                         "window": self.window if sliding else attn_metadata.max_seq_len,
                     }
                 )
-        selected = x if len(rows) == num_tokens and rows == list(range(num_tokens)) else x[rows]
+        if gather_ids is not None:
+            # Even a full-length gather can reorder rows, including during graph replay.
+            selected = torch.index_select(x, 0, gather_ids)
+        else:
+            selected = x if len(rows) == num_tokens and rows == list(range(num_tokens)) else x[rows]
         normed = self.final_norm(selected.contiguous())
         logits = self.head(normed)
         if trace is not None:
-            trace.append({"stage": "final_norm", "rows": rows})
+            trace.append(
+                {"stage": "final_norm", "rows": rows if gather_ids is None else gather_ids}
+            )
             trace.append({"stage": "head", "rows": len(rows), "vocab": int(logits.shape[-1])})
         return (logits, x) if return_hidden else logits
 
     def _check_gather_ids(self, gather_ids: torch.Tensor, rows: list) -> None:
-        """Raise ValueError unless the engine's ``gather_ids`` are exactly ``rows``, in order.
+        """Validate the engine index tensor and, in diagnostics, its expected order.
 
         The tensor's kind, length and device are checked on every call; its values, one
         device comparison read back, in diagnostic mode only.
         """
         if (
             not isinstance(gather_ids, torch.Tensor)
-            or gather_ids.is_floating_point()
+            or gather_ids.dtype not in (torch.int32, torch.int64)
             or gather_ids.dim() != 1
             or gather_ids.numel() != len(rows)
             or gather_ids.device != self.device
@@ -359,8 +365,8 @@ class BeamFullModelNvfp4Sm103Tp4(BeamCheckpointLayoutNvfp4Sm103Tp4):
             raise ValueError(
                 f"the engine gathers logits rows "
                 f"{None if not isinstance(gather_ids, torch.Tensor) else list(gather_ids.shape)} "
-                f"on {getattr(gather_ids, 'device', None)}; this step's verifier reads "
-                f"{len(rows)} rows on {self.device}"
+                f"on {getattr(gather_ids, 'device', None)}; this step's verifier needs "
+                f"{len(rows)} int32 or int64 indices on {self.device}"
             )
         if not self.diagnostics:
             return

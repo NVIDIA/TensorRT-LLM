@@ -218,18 +218,30 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
     def expert_operands(self, layer: int) -> routed_experts.ExpertOperands:
         """The grouped GEMM's operands of sparse layer ``layer``: views of its current banks.
 
-        Resolved from the registered parameters, so a replaced bank is what the next call uses;
-        the views are rebuilt only when a parameter object changes. The up and gate banks must
-        still be the two adjacent halves of one storage (as construction allocates them), else
-        ``RuntimeError``. Reads tensor metadata only.
+        Check the parameter objects and their storage layouts without reading device data.
+        The up and gate banks must remain adjacent halves of one storage. As with all graph
+        inputs, changing weight storage requires recapturing any existing CUDA graphs.
         """
         bank = self.expert_bank(layer)
-        params = tuple(bank[kind][field] for kind in _KINDS for field in BANK_FIELDS)
-        cached = self._operands.get(layer)
-        if cached is not None and len(cached[0]) == len(params):
-            if all(a is b for a, b in zip(cached[0], params)):
-                return cached[1]
         up, gate, down = bank["up"], bank["gate"], bank["down"]
+        params = (
+            up["weight"],
+            up["weight_scale"],
+            gate["weight"],
+            gate["weight_scale"],
+            gate["alpha"],
+            gate["g"],
+            down["weight"],
+            down["weight_scale"],
+            down["alpha"],
+            down["g"],
+        )
+        cached = self._operands.get(layer)
+        if cached is not None and all(
+            p is original and p.dtype == snapshot.dtype and p.is_set_to(snapshot)
+            for p, (original, snapshot) in zip(params, cached[0])
+        ):
+            return cached[1]
         codes = _joined(up["weight"], gate["weight"], 1)
         scales = _joined(up["weight_scale"], gate["weight_scale"], 1)
         if codes is None or scales is None:
@@ -249,7 +261,8 @@ class BeamCheckpointLayoutNvfp4Sm103Tp4(BeamCheckpointLayoutBf16Sm103Tp4):
             fc2_input_scale_inv=down["g"],
             fc2_alpha=down["alpha"],
         )
-        self._operands[layer] = (params, operands)
+        # detach() preserves the current storage, offset, shape and strides across p.data swaps.
+        self._operands[layer] = (tuple((p, p.detach()) for p in params), operands)
         return operands
 
     # ------------------------------------------------------------------ loading

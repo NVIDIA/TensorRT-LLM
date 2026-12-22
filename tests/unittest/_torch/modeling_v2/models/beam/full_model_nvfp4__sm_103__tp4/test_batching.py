@@ -391,6 +391,45 @@ def test_rejected_cache_manager_is_checked_again():
         assert state._checked_manager is None
 
 
+@pytest.mark.parametrize(
+    "contexts, spans, order, dtype",
+    [
+        (1, [(0, 3), (7, 1), (8, 1)], [2, 4, 3], torch.int32),
+        (0, [(3, 1), (7, 1), (8, 1)], [2, 0, 1], torch.int64),
+    ],
+)
+def test_verification_logits_follow_engine_order_without_reordering_hidden(
+    contexts, spans, order, dtype
+):
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    ids = torch.arange(sum(n for _, n in spans), device="cuda")
+    model = BeamFullModelNvfp4Sm103Tp4
+    state = SimpleNamespace(
+        device=ids.device,
+        diagnostics=False,
+        _check_usable=lambda: None,
+        check_call=lambda *a, **kw: (ids, None, spans),
+        embed=lambda tokens, **kw: tokens[:, None].float(),
+        block=lambda layer, x, *a, **kw: x,
+        final_norm=lambda x: x,
+        head=lambda x: x + 10,
+    )
+    state._select_rows = types.MethodType(model._select_rows, state)
+    state._check_gather_ids = types.MethodType(model._check_gather_ids, state)
+    logits, hidden = model.forward(
+        state,
+        ids,
+        ids,
+        SimpleNamespace(num_contexts=contexts),
+        logit_rows="verification",
+        gather_ids=torch.tensor(order, dtype=dtype, device=ids.device),
+        return_hidden=True,
+    )
+    assert torch.equal(logits[:, 0], ids[order].float() + 10)
+    assert torch.equal(hidden[:, 0], ids.float())
+
+
 @pytest.mark.parametrize("diagnostics", [False, True], ids=["off", "on"])
 def test_gather_id_values_are_compared_in_diagnostic_mode_only(diagnostics):
     if not torch.cuda.is_available():
@@ -405,7 +444,9 @@ def test_gather_id_values_are_compared_in_diagnostic_mode_only(diagnostics):
         check(state, torch.tensor(rows[:2], device="cuda"), rows)
     with pytest.raises(ValueError, match="gathers logits rows"):
         check(state, torch.tensor(rows), rows)
-    wrong = torch.tensor([3, 4, 6], device="cuda")
+    with pytest.raises(ValueError, match="int32 or int64"):
+        check(state, torch.tensor(rows, device="cuda", dtype=torch.bool), rows)
+    wrong = torch.tensor([3, 5, 4], device="cuda")
     if diagnostics:
         with pytest.raises(ValueError, match="need the rows"):
             check(state, wrong, rows)
