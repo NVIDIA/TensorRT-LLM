@@ -16,8 +16,8 @@
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/4db5176d9758b720b05460c50ace3c01026eb158/vllm/entrypoints/openai/protocol.py
 
-from typing import (Any, Dict, List, Literal, Mapping, Optional, Sequence,
-                    Tuple, Union)
+from collections.abc import Mapping
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import xgrammar
 from pydantic import (BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt,
@@ -37,8 +37,23 @@ EarlyStopping: TypeAlias = Union[bool, Literal["never"]]
 
 def ensure_request_chat_template_allowed(request: Any,
                                          allow_request_chat_template: bool):
-    if (getattr(request, "chat_template", None) is not None
-            and not allow_request_chat_template):
+    """Enforce permission for request-level template selection.
+
+    Args:
+        request: Request with optional ``chat_template`` and
+            ``chat_template_kwargs`` attributes. Direct values and mapping entries
+            named ``chat_template`` require permission unless they are ``None``.
+            Non-mapping kwargs are ignored.
+        allow_request_chat_template: Whether request-level templates are permitted.
+
+    Raises:
+        ValueError: The request supplies a template without permission.
+    """
+    chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
+    if (not allow_request_chat_template
+            and (getattr(request, "chat_template", None) is not None or
+                 (isinstance(chat_template_kwargs, Mapping)
+                  and chat_template_kwargs.get("chat_template") is not None))):
         raise ValueError(
             "chat_template cannot be supplied per request unless request-level "
             "chat templates are enabled at server startup.")

@@ -14,6 +14,9 @@
 # limitations under the License.
 """Serving-boundary helpers for uvicorn servers: signal telemetry and startup failures."""
 
+# Note: tensorrt_llm/serve/api/visual_gen/server.py mirrors these Uvicorn signal
+# telemetry helpers for VisualGen CBTS import isolation; keep compatibility updates in sync.
+
 import inspect
 import socket
 

@@ -64,6 +64,7 @@ _PR_GET_THP_DISABLE = 42
 # asks for it. PR_GET_THP_DISABLE then reads 1 | this.
 _PR_THP_DISABLE_EXCEPT_ADVISED = 1 << 1
 _UNIFIED_CACHE_ROOT_ENV = "TRTLLM_CACHE_DIR"
+_LOCAL_CACHE_ROOT_ENV = "TRTLLM_LOCAL_CACHE_DIR"
 _TRTLLM_DG_CACHE_ENV = "TRTLLM_DG_CACHE_DIR"
 _TRTLLM_DG_DUMP_CUBIN_ENV = "TRTLLM_DG_JIT_DUMP_CUBIN"
 _UNIFIED_CACHE_ENV_VARS = (
@@ -99,6 +100,11 @@ def _unified_cache_defaults(cache_root: str) -> dict[str, str]:
 
 def _setup_unified_cache() -> None:
     """Configure compiled-artifact cache defaults before framework imports."""
+    if os.environ.get(_LOCAL_CACHE_ROOT_ENV):
+        from ._local_cache import setup as setup_local_cache
+
+        setup_local_cache()
+
     cache_root = os.environ.get(_UNIFIED_CACHE_ROOT_ENV)
     if cache_root:
         for name, path in _unified_cache_defaults(cache_root).items():

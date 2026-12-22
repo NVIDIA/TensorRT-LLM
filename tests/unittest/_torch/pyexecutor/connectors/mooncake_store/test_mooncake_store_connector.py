@@ -35,6 +35,7 @@ from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -51,6 +52,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheRegion,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import gpudirect as gpudirect_module
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as worker_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.addressing import (
@@ -88,9 +90,16 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.validation import 
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
     MooncakeStoreConnectorWorker,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
+    ADPRouter,
+    DefaultADPRouter,
+    WorkAwareADPRouter,
+)
 from tensorrt_llm.llmapi.llm_args import (
+    AttentionDpConfig,
     AutoDecodingConfig,
     Eagle3DecodingConfig,
+    KvCacheConnectorAdmissionConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     SADecodingConfig,
@@ -332,6 +341,7 @@ def make_llm_args(
     local_reuse_backoff: str = "off",
     speculative_config: SpeculativeConfig | None = None,
     disable_overlap_scheduler: bool = True,
+    admission_query: KvCacheConnectorAdmissionConfig | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model="/models/test-model",
@@ -354,6 +364,7 @@ def make_llm_args(
                 exclusive_pool=False,
                 local_reuse_backoff=local_reuse_backoff,
             ),
+            admission_query=admission_query,
         ),
     )
 
@@ -1660,6 +1671,20 @@ def test_worker_counts_a_single_block_hole(store_config, fake_store):
         assert stats.lookups == 0
 
 
+def test_worker_probe_lookup_leaves_the_hole_stats_alone(store_config, fake_store):
+    """`record_stats=False` answers the same prefix and records nothing."""
+    set_pool_setting(store_config, stats_interval=60)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        hashes = [bytes([index]) * 16 for index in range(3)]
+        # Stored, missing, stored: a hole the statistics would count.
+        _store_blocks(fake_store, worker, hashes, [0, 2])
+        assert worker.count_prefix_hit(hashes, record_stats=False) == 1
+        assert worker._hole_stats.lookups == 0
+        assert worker._hole_stats.holes == 0
+        assert worker.count_prefix_hit(hashes) == 1
+        assert (worker._hole_stats.lookups, worker._hole_stats.holes) == (1, 1)
+
+
 def test_worker_hole_stats_ignore_a_clean_prefix(store_config, fake_store):
     set_pool_setting(store_config, stats_interval=60)
     with make_worker(fake_store, layout=make_layout()) as worker:
@@ -2076,6 +2101,22 @@ def _untranslated_max_concurrency():
     return config
 
 
+@pytest.mark.parametrize(
+    "role, async_load, expected",
+    [
+        ("both", True, True),
+        ("producer", True, False),
+        ("both", False, False),
+    ],
+)
+def test_scheduler_loads_async_follows_async_load_and_role(
+    store_config, role, async_load, expected
+):
+    set_pool_setting(store_config, role=role, async_load=async_load)
+    scheduler = make_scheduler(store_config)
+    assert scheduler.loads_async is expected
+
+
 def test_mooncake_declares_speculative_prefill_support():
     assert MooncakeStoreConnectorScheduler.supports_speculative_prefill is True
     assert MooncakeStoreConnectorWorker.supports_speculative_prefill is True
@@ -2164,6 +2205,61 @@ def test_worker_accepts_shared_one_model_draft_and_capacity_role(
     with make_worker(fake_store, speculative_config=make_spec_config()) as worker:
         assert worker.capacity_only is (role == "capacity")
     assert len(fake_store.workers) == 1
+
+
+@pytest.mark.parametrize(
+    "role, host_tier_chain, shares",
+    [
+        ("both", False, True),
+        # Never saves, so this server's own prompts never reach the pool.
+        ("consumer", False, False),
+        # Never loads, so another rank's prefix is recomputed here.
+        ("producer", False, False),
+        ("capacity", False, False),
+        # Pages reach the pool only when the host tier drops them.
+        ("both", True, False),
+        ("consumer", True, False),
+    ],
+)
+def test_worker_reports_whether_ranks_share_prefixes(
+    store_config, fake_store, role, host_tier_chain, shares
+):
+    """Work-aware attention-DP routing assumes this server's prompts come back on every rank."""
+    set_pool_setting(store_config, role=role)
+    with make_worker(fake_store) as worker:
+        # Read from mooncake_store.host_tier_chain at construction.
+        worker._host_tier_chain = host_tier_chain
+        assert worker.shares_prefixes_across_ranks is shares
+
+
+@pytest.mark.parametrize(
+    "role, host_tier_chain, router",
+    [
+        ("consumer", False, DefaultADPRouter),
+        ("both", False, WorkAwareADPRouter),
+        ("producer", False, DefaultADPRouter),
+        ("capacity", False, DefaultADPRouter),
+        ("both", True, DefaultADPRouter),
+    ],
+)
+def test_work_aware_routing_follows_the_worker_through_the_manager(
+    store_config, fake_store, monkeypatch, role, host_tier_chain, router
+):
+    """The worker's answer reaches ADPRouter.create through the connector manager."""
+    set_pool_setting(store_config, role=role)
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector.mpi_rank", lambda: 0
+    )
+    with make_worker(fake_store) as worker:
+        worker._host_tier_chain = host_tier_chain
+        manager = KvCacheConnectorManager(worker, MagicMock())
+        built = ADPRouter.create(
+            dist=MagicMock(),
+            has_seq_slot_headroom=False,
+            attention_dp_config=AttentionDpConfig(enable_work_aware_routing=True),
+            kv_connector_manager=manager,
+        )
+    assert type(built) is router
 
 
 # ---- host staging ----
@@ -3326,13 +3422,16 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
+        #: The `record_stats` of each query, in order.
+        self.recorded = []
         #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
         self.submitted = set()
 
-    def count_prefix_hit(self, block_hashes):
+    def count_prefix_hit(self, block_hashes, *, record_stats=True):
         self.queries.append(list(block_hashes))
+        self.recorded.append(record_stats)
         return min(self.hit_blocks, len(block_hashes))
 
     def take_submitted_saves(self):
@@ -4191,6 +4290,103 @@ def take_async_loads(scheduler):
     return scheduler.build_connector_meta(SchedulerOutput()).async_loads
 
 
+def test_scheduler_declares_admission_queries() -> None:
+    """A query has no effect beyond its answer until the pages are reported.
+
+    So the KV cache manager may ask while the scheduler is still admitting the
+    request (`kv_connector_config.admission_query`).
+    """
+    assert MooncakeStoreConnectorScheduler.supports_admission_query is True
+
+
+@pytest.mark.parametrize(
+    "max_uncharged_parks, async_load, warned",
+    [(1, False, True), (1, True, False), (0, False, False)],
+    ids=["sync_offers", "async_offers", "no_parks"],
+)
+def test_scheduler_warns_when_no_chunk_can_park(
+    store_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_uncharged_parks: int,
+    async_load: bool,
+    warned: bool,
+) -> None:
+    """Only an asynchronous offer parks, so max_uncharged_parks needs async_load."""
+    if async_load:
+        enable_async_load(store_config)
+    warnings = []
+    monkeypatch.setattr(scheduler_module.logger, "warning", warnings.append)
+    MooncakeStoreConnectorScheduler(
+        make_llm_args(
+            admission_query=KvCacheConnectorAdmissionConfig(max_uncharged_parks=max_uncharged_parks)
+        )
+    )
+    assert sum("max_uncharged_parks" in message for message in warnings) == int(warned)
+
+
+def test_scheduler_repeated_query_replaces_the_answer(store_config: Path) -> None:
+    """A request asked at admission and asked again is served by the last answer only."""
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    request = make_request(1, tokens)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (2 * TOKENS_PER_BLOCK, False)
+    scheduler._worker.hit_blocks = 3
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (3 * TOKENS_PER_BLOCK, False)
+    assert len(scheduler._worker.queries) == 2
+
+    pages = [10, 11, 12, 13, 14]
+    settle_offer(scheduler, request, 3 * TOKENS_PER_BLOCK, pages)
+    data = request_data(
+        1, tokens, pages, computed_position=0, num_scheduled_tokens=2 * TOKENS_PER_BLOCK
+    )
+    metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
+    assert [page.page_index for transfers in metadata.loads for page in transfers.pages] == [
+        10,
+        11,
+        12,
+    ]
+    assert saved_pages(metadata) == [13, 14]
+
+    # The offer is consumed once. The follow-up carries no new tokens, since the
+    # adapter accumulates the per-step token deltas.
+    again = scheduler.build_connector_meta(
+        SchedulerOutput(
+            cached_requests=[
+                request_data(
+                    1, [], [], computed_position=5 * TOKENS_PER_BLOCK, num_scheduled_tokens=0
+                )
+            ]
+        )
+    )
+    assert again.loads == []
+
+
+def test_scheduler_query_reset_query_is_clean(store_config: Path) -> None:
+    """The KV cache manager can free an allocation between two queries.
+
+    `free_resources` resets the request, for example from
+    `KVCacheV2Scheduler.release_context_admission`. The next query serves
+    only the new answer.
+    """
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    request = make_request(1, tokens)
+    scheduler.get_num_new_matched_tokens(request, 0)
+
+    scheduler.request_reset(request)
+    scheduler._worker.hit_blocks = 1
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (TOKENS_PER_BLOCK, False)
+
+    pages = [20, 21, 22, 23, 24]
+    settle_offer(scheduler, request, TOKENS_PER_BLOCK, pages)
+    data = request_data(
+        1, tokens, pages, computed_position=0, num_scheduled_tokens=4 * TOKENS_PER_BLOCK
+    )
+    metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
+    assert [page.page_index for transfers in metadata.loads for page in transfers.pages] == [20]
+    assert saved_pages(metadata) == [21, 22, 23, 24]
+
+
 def test_scheduler_offers_asynchronously_when_enabled(store_config):
     scheduler = make_async_scheduler(store_config, hit_blocks=2)
     request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
@@ -4400,6 +4596,78 @@ def test_scheduler_recomputes_after_failed_load_despite_persistent_store_hit(
     # The fallback belongs to this request, not the pool or other requests.
     healthy = make_request(2, tokens)
     assert scheduler.get_num_new_matched_tokens(healthy, 0) == (2 * TOKENS_PER_BLOCK, async_load)
+
+
+# ---- prefix probe ----
+
+
+@pytest.mark.parametrize("local", [0, TOKENS_PER_BLOCK])
+def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config, local):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    probed = make_scheduler(store_config, hit_blocks=3)
+    looked_up = make_scheduler(store_config, hit_blocks=3)
+    offered, _ = looked_up.get_num_new_matched_tokens(make_request(1, tokens), local)
+    assert probed.probe_num_matched_tokens(make_request(1, tokens), local) == offered > 0
+    assert probed._worker.queries == looked_up._worker.queries
+    # The probe leaves the hit statistics alone; the lookup counts its hit.
+    assert set(probed._worker.recorded) == {False}
+    assert set(looked_up._worker.recorded) == {True}
+    assert probed._requests == {}
+
+
+def test_probe_leaves_an_offered_lookup_alone(store_config):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=3)
+    request = make_request(1, tokens)
+    offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
+    assert offered == 3 * TOKENS_PER_BLOCK
+    state = scheduler._requests[1]
+    before = (state.load_first_block, state.load_blocks, state.load_async)
+    # The store now holds less; a probe reports that without replacing the offer.
+    scheduler._worker.hit_blocks = 2
+    assert scheduler.probe_num_matched_tokens(request, 0) == 2 * TOKENS_PER_BLOCK
+    assert (state.load_first_block, state.load_blocks, state.load_async) == before
+    assert scheduler._worker.recorded == [True, False]
+    assert scheduler._probe_chains == {}
+
+
+@pytest.mark.parametrize("refusal", ["load_failed", "producer"])
+def test_probe_offers_nothing_where_the_lookup_would_not(store_config, refusal):
+    if refusal == "producer":
+        set_pool_setting(store_config, role="producer")
+    scheduler = make_scheduler(store_config, hit_blocks=3)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    if refusal == "load_failed":
+        request.py_connector_load_failed = True
+    assert scheduler.probe_num_matched_tokens(request, 0) == 0
+    assert scheduler._worker.queries == []
+
+
+@pytest.mark.parametrize("forget", ["request_finished", "request_reset"])
+def test_lookup_reuses_the_probe_chain_until_the_request_ends(store_config, forget):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    request = make_request(1, tokens)
+    scheduler.probe_num_matched_tokens(request, 0)
+    chain = scheduler._probe_chains[1]
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 2 * TOKENS_PER_BLOCK
+    assert scheduler._requests[1].chain is chain and scheduler._probe_chains == {}
+
+    other = make_request(2, tokens)
+    scheduler.probe_num_matched_tokens(other, 0)
+    if forget == "request_finished":
+        scheduler.request_finished(other, [])
+    else:
+        scheduler.request_reset(other)
+    assert scheduler._probe_chains == {}
+
+
+def test_probe_chain_cache_is_bounded(store_config, monkeypatch):
+    monkeypatch.setattr(scheduler_module, "PROBE_CHAIN_CACHE_SIZE", 2)
+    scheduler = make_scheduler(store_config, hit_blocks=2)
+    for request_id in (1, 2, 3):
+        scheduler.probe_num_matched_tokens(make_request(request_id, list(range(20))), 0)
+    assert list(scheduler._probe_chains) == [2, 3]
 
 
 # ---- cold-page codec ----

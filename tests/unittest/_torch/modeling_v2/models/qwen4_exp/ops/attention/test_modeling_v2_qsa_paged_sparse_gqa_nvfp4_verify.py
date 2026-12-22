@@ -96,9 +96,11 @@ def build(
     pool_pages=None,
     q_heads=24,
     kv_heads=2,
+    spread=False,
 ):
     """The decode op's test state for `segments` ((first position, rows) per request, in row
-    order) with `_selected_tokens(overlap)`."""
+    order) with `_selected_tokens(overlap)`. `spread` scatters the requests' pages over the whole
+    pool, its last page among them."""
     gen = torch.Generator(device=DEV).manual_seed(seed)
     tpb, kv, d = 32, kv_heads, 256
     positions = torch.cat([torch.arange(s, s + n, device=DEV) for s, n in segments])
@@ -110,16 +112,23 @@ def build(
     needed = sum(mapped) + 7
     planes = slice(2 * layer, 2 * layer + 2)
     pool_pages = pool_pages or needed
-    first = pool_pages - needed
-    page_ids = first + torch.randperm(needed, generator=gen, device=DEV).to(torch.int32)
+    if spread:
+        picked = torch.randperm(pool_pages - 1, generator=gen, device=DEV)[: needed - 1]
+        last = torch.full((1,), pool_pages - 1, device=DEV)
+        page_ids = torch.cat([last, picked]).to(torch.int32)
+        resident = page_ids.long()
+    else:
+        first = pool_pages - needed
+        page_ids = first + torch.randperm(needed, generator=gen, device=DEV).to(torch.int32)
+        resident = slice(first, None)
     data = torch.zeros(pool_pages, slot_pages, kv, tpb, d // 2, dtype=torch.uint8, device=DEV)
     scales = torch.full(
         (pool_pages, slot_pages, kv, tpb, d // 16), E4M3_NAN, dtype=torch.uint8, device=DEV
     )
-    data[first:, planes] = torch.randint(
+    data[resident, planes] = torch.randint(
         0, 256, (needed, 2, kv, tpb, d // 2), generator=gen, device=DEV
     ).to(torch.uint8)
-    scales[first:, planes] = torch.randint(
+    scales[resident, planes] = torch.randint(
         0x08, 0x31, (needed, 2, kv, tpb, d // 16), generator=gen, device=DEV
     ).to(torch.uint8)
     block_table = torch.full((slots, pages), -1, dtype=torch.int32, device=DEV)
@@ -146,9 +155,13 @@ def build(
     )
 
 
+#: Spec keys that describe the cell rather than the state `build` makes.
+_CELL_ONLY = ("segments", "gated", "rows_per_request", "large", "offset_edges")
+
+
 def _args(spec, seed):
     """A cell's arguments, `rows_per_request` and the gate included."""
-    kw = {k: v for k, v in spec.items() if k not in ("segments", "gated", "rows_per_request")}
+    kw = {k: v for k, v in spec.items() if k not in _CELL_ONLY}
     args = build(spec["segments"], seed=seed, **kw)
     args["rows_per_request"] = spec["rows_per_request"]
     if spec.get("gated"):
@@ -159,7 +172,7 @@ def _args(spec, seed):
     return args
 
 
-def _takes_grouped(args):
+def _takes_grouped(args, *, allow_hashed: bool = True):
     return _verify_module.takes_grouped(
         args["q"],
         args["k_cache"],
@@ -167,6 +180,7 @@ def _takes_grouped(args):
         args["selected_tokens"],
         args["tokens_per_block"],
         args["rows_per_request"],
+        allow_hashed=allow_hashed,
     )
 
 
@@ -178,12 +192,33 @@ def _segments(requests, rows_each, first=4000, step=37):
     return tuple((first + step * i, rows_each) for i in range(requests))
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+def _assert_straddles(args, edges) -> None:
+    """The pages the rows read put the K and V data planes' byte offsets (from the plane's first
+    page) on both sides of every edge."""
+    table = args["block_table"]
+    pages = table[table >= 0].long()
+    for name in ("k_cache", "v_cache"):
+        plane = args[name]
+        ends = pages * plane.stride(0) + plane[0].numel() - 1
+        for edge in edges:
+            assert bool((ends >= edge).any()), f"{name}: no page the rows read lies past {edge}"
+            assert bool((ends < edge).any()), f"{name}: every page the rows read lies past {edge}"
+
+
+def _marks(cell):
+    return (pytest.mark.high_cuda_memory,) if cell.spec.get("large") else ()
+
+
+@pytest.mark.parametrize(
+    "cell", [pytest.param(c, marks=_marks(c), id=c.why[:44]) for c in op.CELLS]
+)
 def test_certified_cells(cell) -> None:
     args = _args(cell.spec, zlib.crc32(cell.why.encode()) % (2**31))
-    op.is_valid(**args)
-    assert _takes_grouped(args), "every cell runs on the grouped kernel"
-    out = op(**args)
+    if "offset_edges" in cell.spec:
+        _assert_straddles(args, cell.spec["offset_edges"])
+    op.is_valid(**args, allow_hashed=True)
+    assert _takes_grouped(args, allow_hashed=True), "every cell runs on the grouped kernel"
+    out = op(**args, allow_hashed=True)
     assert out.dtype == torch.bfloat16 and not out.isnan().any()
     el, rms, ok = within_ulp(out, op.reference(**args))
     assert ok, f"vs reference: {el:.2f} ulp element, {rms:.2f} ulp RMS"
