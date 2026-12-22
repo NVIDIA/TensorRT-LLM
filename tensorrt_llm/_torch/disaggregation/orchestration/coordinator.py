@@ -1514,6 +1514,10 @@ class DisaggTransferCoordinator:
         """Whether cancelled receives still retain resources on this rank."""
         return bool(self._retiring_gen_receives)
 
+    def set_fleet_has_retiring_gen_receives(self, value: bool) -> None:
+        """Update the TP-wide retiring receive flag from a packed loop-head exchange."""
+        self._fleet_has_retiring_gen_receives = bool(value)
+
     @property
     def supports_group_receive_cancellation(self) -> bool:
         """Whether receive progress agrees logical outcomes across owned participants."""
@@ -2189,6 +2193,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
 
     def local_error_vote(self) -> Dict[str, List[int]]:
         return {"error_ids": [], "blocked_ids": []}
+
+    def set_fleet_has_retiring_gen_receives(self, value: bool) -> None:
+        return None
 
     def take_pending_context_failures(self) -> Set[int]:
         return set()

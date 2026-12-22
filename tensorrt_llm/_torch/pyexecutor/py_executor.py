@@ -813,6 +813,7 @@ class _ADPLoopHeadResult:
     any_timeout: bool
     rank_states: List
     timed_out_requests: List[LlmRequest]
+    any_retiring_gen_receives: bool = False
 
 
 @dataclasses.dataclass
@@ -8892,9 +8893,10 @@ class PyExecutor:
         """Packed loop-head exchange (enable_packed_sync, "Group A").
 
         One int64 tensor all-gather carries, per rank, the disagg transfer
-        error vote counts, the KV-transfer timeout vote and the attention-DP
-        RankState that _fetch_new_requests would otherwise gather itself.
-        Replaces the coordinator's handle_errors_synced (steady state) and
+        error vote counts, the KV-transfer timeout vote, the retiring
+        generation-receive flag and the attention-DP RankState that
+        _fetch_new_requests would otherwise gather itself. Replaces the
+        coordinator's handle_errors_synced (steady state) and
         handle_timeouts_synced and the RankState all-gather.
         Local state is always *sent*; whether anything happens is decided by
         the gathered vectors in _adp_apply_loop_head_actions.
@@ -8908,6 +8910,8 @@ class PyExecutor:
         # vote: a non-empty local buffer implies any_timeout.
         timed_out = self.disagg.take_pending_timed_out()
         has_kv_timeout = int(bool(timed_out))
+        has_retiring_gen_receives = int(
+            self.disagg.has_local_retiring_gen_receives)
 
         # RankState built exactly as _fetch_new_requests does (next_payload
         # only peeks; finalize consumes once the states are aligned).
@@ -8921,7 +8925,12 @@ class PyExecutor:
             num_pending_new_requests = (
                 len(self.request_accumulated) +
                 self.executor_request_queue.get_request_queue_size())
-        extra_ints = [n_error_ids, n_blocked_ids, has_kv_timeout]
+        extra_ints = [
+            n_error_ids,
+            n_blocked_ids,
+            has_kv_timeout,
+            has_retiring_gen_receives,
+        ]
         rank_states, vectors = self.adp_router.gather_all_rank_states_with_extras(
             self.active_requests,
             extra_ints,
@@ -8929,12 +8938,15 @@ class PyExecutor:
             num_pending_new_requests=num_pending_new_requests)
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
+        any_retiring_gen_receives = any(vector[3] > 0 for vector in vectors)
 
-        return _ADPLoopHeadResult(vectors=vectors,
-                                  any_error=any_error,
-                                  any_timeout=any_timeout,
-                                  rank_states=rank_states,
-                                  timed_out_requests=timed_out)
+        return _ADPLoopHeadResult(
+            vectors=vectors,
+            any_error=any_error,
+            any_timeout=any_timeout,
+            rank_states=rank_states,
+            timed_out_requests=timed_out,
+            any_retiring_gen_receives=any_retiring_gen_receives)
 
     def _adp_apply_loop_head_actions(self, result: _ADPLoopHeadResult) -> bool:
         """Apply the voted loop-head actions (enable_packed_sync).
@@ -8944,14 +8956,19 @@ class PyExecutor:
         all-gather carries the variable-size id lists, only needed now) and
         the RankStates (likewise after a timeout vote) are considered stale, so _fetch_new_requests gathers
         again after the failed requests left active_requests -- exactly
-        today's routing inputs. Otherwise the states are stashed for it. On a
-        timeout vote the coordinator fails this rank's drained buffer (an
-        empty list on ranks without a timeout, like handle_timeouts_synced).
+        today's routing inputs. Otherwise the packed retiring-receive vote
+        updates the coordinator's fleet flag and the states are stashed for
+        _fetch_new_requests. On a timeout vote the coordinator fails this
+        rank's drained buffer (an empty list on ranks without a timeout, like
+        handle_timeouts_synced).
         Returns the coordinator's flush-before-idle-fetch flag.
         """
         flush_transfer_errors = False
         if result.any_error:
             flush_transfer_errors = self.disagg.handle_errors_synced()
+        else:
+            self.disagg.set_fleet_has_retiring_gen_receives(
+                result.any_retiring_gen_receives)
         if result.any_timeout:
             self.disagg.fail_timed_out_synced(result.timed_out_requests)
         if result.any_error or result.any_timeout:
