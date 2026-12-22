@@ -1127,9 +1127,12 @@ def dspark_accept_prepare(
     rng: tuple = (0, 0, 0),
     warmup_force: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """``dspark_strict_accept`` then ``dspark_generation_prepare`` (draft length ``K`` of
-    ``draft``) in one launch: their arguments and results, the accepted tokens and counts
-    first."""
+    """Fuse ``dspark_strict_accept`` and ``dspark_generation_prepare`` for real requests.
+
+    Accepted tokens and counts come first. Padding rows sharing the scratch slot
+    can differ from the two-launch path. The multi-CTA kernel returns each
+    padding row's own valid length and leaves the shared scratch state cleared.
+    """
     num_gens, draft_len = draft.shape
     multi_cta = (
         num_gens >= 64

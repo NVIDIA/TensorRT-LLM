@@ -11,6 +11,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
+from cutlass.base_dsl.common import DSLBaseError
 from cutlass.cute.typing import Numeric, Pointer, Type
 
 from ..._utils import env_switch, get_sm_version
@@ -58,7 +59,7 @@ _DSV4_DSPARK_SUPPORTED_NUM_HEADS = (8, 16, 32, 64, 128)
 _DSV4_DSPARK_PAGE_SIZES = (16, 32, 64, 128, 256)
 
 
-_dspark_k64_cache: dict[bool, Callable[..., None]] = {}
+_dspark_k64_cache: dict[bool, Callable[..., None] | None] = {}
 _dspark_attention_kernel_cache: dict[tuple[int, int, int, str, bool], Callable[..., None]] = {}
 
 
@@ -544,12 +545,20 @@ def is_fused_dsv4_dspark_attention_supported(
 
 def _get_dspark_k64_kernel(*, pdl: bool = False) -> Callable[..., None]:
     use_pdl = _attention_pdl(pdl, "sm_103")
+    # Cache failed specializations per PDL mode. A cold graph capture must
+    # leave the entry absent so the next eager call can still compile it.
+    if use_pdl not in _dspark_k64_cache and not torch.cuda.is_current_stream_capturing():
+        try:
+            compiled = _compile_dspark_attention(1, "sm_103", 128, 64, use_pdl, high_batch=True)
+        except (DSLBaseError, OSError, RuntimeError, ValueError) as error:
+            logger.warning(
+                f"DSpark K64 compilation failed (PDL={use_pdl}), using ordinary attention: {error}"
+            )
+            compiled = None
+        _dspark_k64_cache[use_pdl] = compiled
     compiled = _dspark_k64_cache.get(use_pdl)
     if compiled is None:
-        if torch.cuda.is_current_stream_capturing():
-            return _get_dspark_attention_kernel(1, 64, 128, "sm_103", pdl=use_pdl)
-        compiled = _compile_dspark_attention(1, "sm_103", 128, 64, use_pdl, high_batch=True)
-        _dspark_k64_cache[use_pdl] = compiled
+        return _get_dspark_attention_kernel(1, 64, 128, "sm_103", pdl=use_pdl)
     return compiled
 
 

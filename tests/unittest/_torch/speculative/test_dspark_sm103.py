@@ -124,25 +124,40 @@ def test_k64_dispatch_and_rounding(batch):
     assert torch.equal(actual.view(torch.int16), baseline.view(torch.int16))
 
 
-def test_k64_compile_failure_keeps_capture_fallback(monkeypatch):
+def test_k64_compile_failure_falls_back_once_per_mode(monkeypatch):
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
     monkeypatch.setattr(attention, "_dspark_k64_cache", {})
     monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", {})
     ordinary = {False: Mock(), True: Mock()}
+    attempts = []
 
     def compile_attention(block, arch, page, heads, use_pdl, *, high_batch=False):
         if high_batch:
+            attempts.append(use_pdl)
             raise RuntimeError("K64 unavailable")
         return ordinary[use_pdl]
 
     monkeypatch.setattr(attention, "_compile_dspark_attention", compile_attention)
     inputs = _make_inputs(batch=77, block=1, heads=64, page_size=128)
     attention.warmup_paged_dspark(inputs["q"].device, 128, 1, 1e-6, 1, {64}, tp_heads={64})
-    assert not attention._dspark_k64_cache
+    assert attention._dspark_k64_cache == {False: None, True: None}
     for pdl in (False, True):
         with torch.cuda.graph(torch.cuda.CUDAGraph()):
             attention.fused_dsv4_dspark_attention(**inputs, pdl=pdl)
-        ordinary[pdl].assert_called_once()
+        attention.fused_dsv4_dspark_attention(**inputs, pdl=pdl)
+        assert ordinary[pdl].call_count == 2
+    assert attempts == [False, True]
+
+    attention._dspark_k64_cache.clear()
+    for _ in range(2):
+        attention.fused_dsv4_dspark_attention(**inputs)
+    assert attempts == [False, True, False]
+    assert ordinary[False].call_count == 4
+
+    attention._dspark_k64_cache[False] = Mock(side_effect=RuntimeError("launch failed"))
+    with pytest.raises(RuntimeError, match="launch failed"):
+        attention.fused_dsv4_dspark_attention(**inputs)
+    assert ordinary[False].call_count == 4
 
 
 @pytest.mark.parametrize("pdl", [False, True])
@@ -167,6 +182,7 @@ def test_k64_paged_attention(pdl, monkeypatch):
         attention.warmup_fused_dsv4_dspark_attention(1, 1e-6, 64)
         assert set(attention._dspark_k64_cache) == {False}
 
+    assert attention._dspark_k64_cache[pdl] is not None
     launch = Mock(wraps=attention._dspark_k64_cache[pdl])
     attention._dspark_k64_cache[pdl] = launch
     queries = inputs["q"]
@@ -204,6 +220,29 @@ def test_k64_paged_attention(pdl, monkeypatch):
     inputs["attn_sink"][0] = -torch.inf
     graph.replay()
     assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, _reference(**inputs), rtol=5e-2, atol=3e-2)
+
+
+def test_k64_persistent_buffer_reuse(monkeypatch):
+    # CTA 0 processes five requests, reusing both the two- and four-stage buffers.
+    batch = 4 * 152 + 1
+    positions = [0, 1, 63, 128, 145, 257, 390]
+    inputs = _make_inputs(block=1, heads=64, page_size=128, positions=positions)
+    # Share read-only pages while keeping queries and draft tokens distinct.
+    rows = torch.arange(batch, device="cuda") % len(positions)
+    for key in ("positions", "valid_lengths", "capacities", "block_tables", "inverse_rope_freqs"):
+        inputs[key] = inputs[key].index_select(0, rows)
+    inputs["q"] = _bf16(batch, 1, 64, 512)
+    inputs["draft_block"] = _bf16(batch, 8, 512)
+    compiled = attention._get_dspark_k64_kernel()
+    assert attention._dspark_k64_cache[False] is compiled
+    launch = Mock(wraps=compiled)
+    monkeypatch.setitem(attention._dspark_k64_cache, False, launch)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = attention.fused_dsv4_dspark_attention(**inputs)
+    launch.assert_called_once()
+    graph.replay()
     torch.testing.assert_close(actual, _reference(**inputs), rtol=5e-2, atol=3e-2)
 
 
@@ -282,13 +321,7 @@ def test_single_step_adp_proposal(monkeypatch, use_fp8):
     assert torch.equal(tokens, expected())
 
 
-@pytest.mark.skipif(
-    not dspark.IS_FLASHINFER_AVAILABLE, reason="The local boundary requires FlashInfer RMSNorm"
-)
-def test_local_moe_stage_handoff(monkeypatch):
-    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeSharedAdd
-
-    batch, hidden = 64, 5120
+def _local_draft_model(batch, hidden):
     model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
     torch.nn.Module.__init__(model)
     model.model_config = SimpleNamespace(mapping=SimpleNamespace(enable_attention_dp=True))
@@ -301,10 +334,41 @@ def test_local_moe_stage_handoff(monkeypatch):
     model.forward_embed = Mock(return_value=(residual, layer[:, 0], ids))
     model._dspark_freqs_table = Mock(return_value=torch.ones(batch + 1, 1, device="cuda"))
     model.forward_head = Mock(return_value=(ids, None))
-    monkeypatch.setattr(dspark, "dspark_attention_forward_batched", Mock(return_value=layer))
-
     norm = RMSNorm(hidden_size=hidden, eps=1e-6, dtype=torch.bfloat16, device=torch.device("cuda"))
     norm.weight.data.fill_(1)
+    return model, ids, residual, layer, norm
+
+
+@pytest.mark.skipif(
+    not dspark.IS_FLASHINFER_AVAILABLE, reason="The local boundary requires FlashInfer RMSNorm"
+)
+@pytest.mark.parametrize(("batch", "defer_stage"), [(1023, True), (1024, False)])
+def test_local_moe_stage_and_head_limits(batch, defer_stage):
+    model, ids, residual, _, norm = _local_draft_model(batch, 5120)
+    model.mtp_layers = [
+        SimpleNamespace(_dspark_attn={}, norm=norm, markov_head=None) for _ in range(2)
+    ]
+    first, last = object(), object()
+    stage_out = (residual, None, first) if defer_stage else (residual, None)
+    model._forward_stage = Mock(side_effect=[stage_out, (residual, None, last)])
+    model.forward_batched(None, ids, ids, kv_windows=_bf16(batch, 2, 1, 1), slots=ids)
+    stage, head = model._forward_stage.call_args_list
+    assert stage.kwargs["defer_out"] is defer_stage
+    assert head.kwargs["deferred_in"] is (first if defer_stage else None)
+    assert head.kwargs["defer_out"] is True
+    assert model.forward_head.call_args.kwargs["deferred"] is last
+
+
+@pytest.mark.skipif(
+    not dspark.IS_FLASHINFER_AVAILABLE, reason="The local boundary requires FlashInfer RMSNorm"
+)
+def test_local_moe_stage_handoff(monkeypatch):
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeSharedAdd
+
+    batch, hidden = 64, 5120
+    model, ids, residual, layer, norm = _local_draft_model(batch, hidden)
+    monkeypatch.setattr(dspark, "dspark_attention_forward_batched", Mock(return_value=layer))
+
     pre, post, comb = [torch.rand(batch, 1, 4, n, device="cuda") for n in (1, 1, 4)]
     shared = MoeSharedAdd(_bf16(batch, hidden), _bf16(batch, hidden))
     ffn = Mock(return_value=(residual, pre, post, comb, layer, None))
@@ -340,7 +404,8 @@ def test_multi_cta_padding_and_forced_accept_replay():
     logits.scatter_(1, positions[:, None], 1.0)
     draft = torch.zeros(batch, 1, device="cuda", dtype=torch.int32)
     ids = torch.arange(batch, device="cuda")
-    padded = ids % 8 == 0
+    # Adjacent padding rows share scratch but draw different acceptance counts.
+    padded = ids % 8 <= 1
     slots = torch.where(padded, batch, ids)
     ctx = torch.full((batch + 1,), 13, device="cuda", dtype=torch.int64)
     valid = ctx.clone()
@@ -381,7 +446,8 @@ def test_multi_cta_padding_and_forced_accept_replay():
         want = 1 + (pool[(step_id * 17 + ids * 5) % 256] < 0.5).long()
         assert counter.item() == step_id
         assert torch.equal(counts.long(), want)
-        prepare.dspark_generation_prepare(
+        assert want[0] != want[1]
+        reference = prepare.dspark_generation_prepare(
             positions.int().view(batch, 2),
             want.to(counts.dtype),
             positions,
@@ -400,6 +466,7 @@ def test_multi_cta_padding_and_forced_accept_replay():
         assert torch.equal(rows, 2 * ids + want - 1)
         assert torch.equal(bonus, rows)
         assert torch.equal(start[padded], (2 * ids + want)[padded])
+        assert torch.equal(valid_out[~padded], reference[3][~padded])
         assert torch.equal(valid_out[padded], want[padded])
         assert ctx[-1].item() == valid[-1].item() == 0 and not initialized[-1].item()
 
