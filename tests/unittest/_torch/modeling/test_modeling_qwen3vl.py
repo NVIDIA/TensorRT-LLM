@@ -1980,6 +1980,57 @@ def test_qwen_media_prefix_cache_fast_backend() -> None:
 
 
 @pytest.mark.cpu_only
+def test_cosmos3_edge_media_prefix_cache(monkeypatch) -> None:
+    from transformers import PreTrainedTokenizerFast
+
+    from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
+        Cosmos3EdgeImageProcessor,
+        Cosmos3EdgeProcessor,
+        Cosmos3EdgeVideoProcessor,
+    )
+
+    class CustomProcessor(Cosmos3EdgeProcessor):
+        pass
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    source = _qwen_media_tokenizer()
+
+    def make(processor_cls: type, tokenizer_cls: type) -> Cosmos3EdgeProcessor:
+        tokenizer = tokenizer_cls(
+            tokenizer_object=source.backend_tokenizer, pad_token=source.pad_token
+        )
+        return processor_cls(
+            image_processor=Cosmos3EdgeImageProcessor(patch_size=16),
+            video_processor=Cosmos3EdgeVideoProcessor(),
+            tokenizer=tokenizer,
+        )
+
+    adapter = Cosmos3EdgeInputProcessor.media_tokenizer
+    assert adapter is not None
+    processor = make(Cosmos3EdgeProcessor, PreTrainedTokenizerFast)
+    prompt = "history " * 4 + "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+    image = Image.new("RGB", (64, 64))
+    options = dict(images=[image], padding=True, do_resize=False, return_tensors="pt")
+    expected = processor(text=[prompt], **options)
+    adapter.install(processor)
+    for _ in range(2):
+        actual = processor(text=[prompt], **options)
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+    installed = getattr(processor, "tokenizer")
+    assert isinstance(installed, MediaTokenizer) and installed._cache.hits == 1
+    for custom in (
+        make(CustomProcessor, PreTrainedTokenizerFast),
+        make(Cosmos3EdgeProcessor, CustomTokenizer),
+    ):
+        original = getattr(custom, "tokenizer")
+        adapter.install(custom)
+        assert getattr(custom, "tokenizer") is original
+
+
+@pytest.mark.cpu_only
 def test_qwen_media_prefix_cache_rejects_unsafe_tokenizers() -> None:
     from tokenizers import AddedToken, normalizers, pre_tokenizers
     from tokenizers.models import WordLevel
