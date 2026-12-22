@@ -613,15 +613,21 @@ def test_multi_item_upload_waits_before_overwriting_host_shadow() -> None:
     ]
     shadow = torch.zeros(1)
     runner.shared_static_tensors_cpu = {"bias": shadow}
-    runner.shared_static_tensors = {"bias": torch.empty_like(shadow)}
+    destination = torch.zeros_like(shadow)
+    runner.shared_static_tensors = {"bias": destination}
     event = Mock()
     event.query.side_effect = [True, False]
     observed = []
     event.synchronize.side_effect = lambda: observed.append(shadow.item())
+    recorded = []
+    event.record.side_effect = lambda stream: recorded.append((stream, destination.item()))
     runner._extra_input_h2d_events = {"bias": event}
 
     for bias in (1.0, 2.0):
-        runner._stage_extra_inputs((1, 4, 4), {"bias": torch.tensor([bias])})
+        with patch("torch.cuda.current_stream") as current_stream:
+            runner._stage_extra_inputs((1, 4, 4), {"bias": torch.tensor([bias])})
+            current_stream.assert_called_once_with(destination.device)
+            assert recorded[-1] == (current_stream.return_value, bias)
 
     assert observed == [1.0]
     assert event.record.call_count == 2

@@ -3693,7 +3693,7 @@ class EncoderCUDAGraphRunner:
                     torch.narrow(host_buf, axis, actual_len, pad_len).zero_()
                 device_buf.copy_(host_buf, non_blocking=True)
                 if event is not None:
-                    event.record()
+                    event.record(torch.cuda.current_stream(device_buf.device))
 
     def _stage_encoder_decoder_inputs(
         self,
