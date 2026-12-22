@@ -16,6 +16,7 @@ import asyncio
 import json
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -174,9 +175,11 @@ def test_torch_llm_build_passes_model_dir_to_executor(monkeypatch, tmp_path):
 
 @pytest.mark.cpu_only
 def test_multimodal_encoder_build_passes_model_dir_to_executor(
-        monkeypatch, tmp_path):
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     encoder = object.__new__(MultimodalEncoder)
-    encoder.args = TorchLlmArgs(model=str(tmp_path), gpus_per_node=1)
+    encoder.args = TorchLlmArgs(model=str(tmp_path),
+                                gpus_per_node=1,
+                                enable_tokenization_cache=True)
     encoder.mpi_session = None
     encoder._is_attached_frontend = False
     encoder._executor_cls = MagicMock()
@@ -184,13 +187,15 @@ def test_multimodal_encoder_build_passes_model_dir_to_executor(
     monkeypatch.setattr(CachedModelLoader, "__call__", lambda self: tmp_path)
     monkeypatch.setattr(MultimodalEncoder, "_try_load_tokenizer",
                         lambda self: None)
+    create_processor = MagicMock(return_value=SimpleNamespace(tokenizer=None))
     monkeypatch.setattr(mm_encoder_module, "create_input_processor",
-                        lambda *args, **kwargs: SimpleNamespace(tokenizer=None))
+                        create_processor)
     monkeypatch.setattr(mm_encoder_module, "external_mpi_comm_available",
                         lambda world_size: False)
 
     encoder._build_model()
 
+    assert create_processor.call_args.kwargs["enable_tokenization_cache"] is True
     create_call = encoder._executor_cls.create.call_args
     assert create_call.args == ()
     assert create_call.kwargs["hf_model_dir"] == tmp_path
