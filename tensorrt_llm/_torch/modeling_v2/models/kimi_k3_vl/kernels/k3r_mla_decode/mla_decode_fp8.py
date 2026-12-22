@@ -3430,9 +3430,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         init_tStS = cute.make_tensor(common_params.tmem_ptr, init_tStS_layout)
         init_tAcc = init_tStS[(None, None), 0, 0, 0]
 
+        # Preserve the accumulator's warp layout so each warp addresses its own TMEM lanes.
         init_corr_layout = cute.make_layout(
-            (init_tAcc.shape[0], 4, self.mma_s_stage),
-            stride=(init_tAcc.stride[0], 1, self.tmem_corr_stage_cols),
+            (init_tAcc.shape[0], (4, init_tAcc.shape[1][1]), self.mma_s_stage),
+            stride=(init_tAcc.stride[0], (1, init_tAcc.stride[1][1]), self.tmem_corr_stage_cols),
         )
         init_tCor = cute.make_tensor(
             common_params.tmem_ptr + self.correction_factor_offset,
@@ -3496,8 +3497,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         tAcc = tStS[(None, None), 0, 0, 0]
 
         corr_layout = cute.make_layout(
-            (tAcc.shape[0], 4, self.mma_s_stage),
-            stride=(tAcc.stride[0], 1, self.tmem_corr_stage_cols),
+            (tAcc.shape[0], (4, tAcc.shape[1][1]), self.mma_s_stage),
+            stride=(tAcc.stride[0], (1, tAcc.stride[1][1]), self.tmem_corr_stage_cols),
         )
         tCor = cute.make_tensor(
             common_params.tmem_ptr + self.correction_factor_offset, corr_layout)
@@ -3536,8 +3537,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         race-on-row_sum is benign.
         """
         corr_layout_1 = cute.make_layout(
-            (tAcc.shape[0], 1, self.mma_s_stage),
-            stride=(tAcc.stride[0], 1, self.tmem_corr_stage_cols),
+            (tAcc.shape[0], (1, tAcc.shape[1][1]), self.mma_s_stage),
+            stride=(tAcc.stride[0], (1, tAcc.stride[1][1]), self.tmem_corr_stage_cols),
         )
         tCor = cute.make_tensor(
             common_params.tmem_ptr + self.correction_factor_offset,
