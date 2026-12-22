@@ -1252,7 +1252,7 @@ def _compile_routed_experts(n_tile: int, local_experts: int, max_rows: int) -> C
 
 @dataclass(frozen=True)
 class DecodeExpertPlan:
-    """Load-fixed launchers for an Ergo EP rank. Concurrent invocations share no mutable tensors."""
+    """Load-fixed launchers for an Ergo EP rank. The plan owns no mutable scratch."""
 
     small: Callable
     large: Callable
@@ -1279,8 +1279,13 @@ class DecodeExpertPlan:
         fc2_w: torch.Tensor,
         fc2_s: torch.Tensor,
         offset: int,
+        counters: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return BF16 FC2 rows and the local row index (or -1) of each token's eight routes."""
+        """Return BF16 FC2 rows and the local row index (or -1) of each token's eight routes.
+
+        Supplied counters must start at zero on the input device. The caller must order all
+        uses on the GPU. The last FC2 arrival resets both counters of each active tile.
+        """
         tokens, hidden = xq.shape
         routes = ids.numel()
         device = xq.device
@@ -1294,7 +1299,12 @@ class DecodeExpertPlan:
             tiles * (intermediate // KBLK) * tile * 16, dtype=torch.uint8, device=device
         )
         # The two rows count FC1 production and FC2 consumption for each route tile.
-        counters = torch.zeros((2, tiles), dtype=torch.int32, device=device)
+        if counters is None:
+            counters = torch.zeros((2, tiles), dtype=torch.int32, device=device)
+        else:
+            assert counters.dtype == torch.int32 and counters.device == device
+            assert counters.ndim == 2 and counters.shape[0] == 2 and counters.shape[1] >= tiles
+            assert counters.is_contiguous()
         launcher(
             _fp4_ptr(fc1_w.data_ptr()),
             _sf_ptr(fc1_s.data_ptr()),

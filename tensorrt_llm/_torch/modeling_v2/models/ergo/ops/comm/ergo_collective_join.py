@@ -10,6 +10,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...kernels.paged_verify_launch import QUERY_ROWS
 from ..moe.ergo_mxfp4_experts import combine_routes, ergo_mxfp4_experts
 from ..residual.ergo_gated_residual import (
     ergo_feed_forward_join,
@@ -140,8 +141,9 @@ class ErgoCollectiveExperts(OpWrapper):
         *,
         shared_stream: torch.cuda.Stream | None = None,
     ):
-        rows, permutation = experts.routed_rows(*xq, ids, *shard[:4], plan.local_offset)
         tokens, hidden = residual.shape
+        counters = plan.routed_counters if tokens == QUERY_ROWS else None
+        rows, permutation = experts.routed_rows(*xq, ids, *shard[:4], plan.local_offset, counters)
         if tokens <= plan.fold_limit:
             routed = None
             fold = (rows, permutation, ids, weights, shard.norm)
