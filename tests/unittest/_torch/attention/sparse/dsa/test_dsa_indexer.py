@@ -6017,6 +6017,275 @@ class TestPrepareRestoreAttnMetadataForDraftReplay:
         assert meta.slot_mapping_fp8 is target_buffers["slot_mapping_fp8"]
         assert meta.slot_mapping_fp8_fullkv is target_buffers["slot_mapping_fp8"]
 
+    @staticmethod
+    def _make_draft_replay_fixture(device: str):
+        """Build a minimal real DSAtrtllmAttentionMetadata + fake draft cache manager."""
+        num_seqs = 4
+        max_draft_tokens = 3
+        repeat_factor = 1 + max_draft_tokens
+        num_tokens = num_seqs * repeat_factor
+        tokens_per_block = 64
+        max_blocks_per_seq = 8
+
+        class _FakeDraftManager(DSACacheManager):
+            def __init__(self):
+                self.kv_connector_manager = None
+                self.is_estimating_kv_cache = False
+                self.index_head_dim = 128
+                self.tokens_per_block = tokens_per_block
+                self.max_blocks_per_seq = max_blocks_per_seq
+                self.indexer_k_cache_page_scale = 1
+                self.use_fp4 = False
+                self.host_kv_cache_block_offsets = torch.zeros(
+                    (num_seqs, max_blocks_per_seq), dtype=torch.int32
+                )
+                self.current_pool_indices = torch.zeros(
+                    (num_seqs, max_blocks_per_seq), dtype=torch.int32
+                )
+
+            def get_pool_block_indices(
+                self, num_seqs, request_ids=None, num_contexts=0, beam_width=1
+            ):
+                return self.current_pool_indices[:num_seqs]
+
+        meta = object.__new__(DSAtrtllmAttentionMetadata)
+        meta.enable_flash_mla = False
+        meta.enable_context_mla_with_cached_kv = False
+        meta.enable_helix = False
+        meta.indexer_head_dim = 128
+        meta.indexer_quant_block_size = 128
+        meta._tokens_per_block = tokens_per_block
+        meta.compress_ratios = frozenset({1})
+        meta._num_contexts = 0
+        meta._num_generations = num_seqs
+        meta._num_ctx_tokens = 0
+        meta._num_tokens = num_tokens
+        meta.beam_width = 1
+        meta.request_ids = list(range(num_seqs))
+        meta.seq_lens = torch.full((num_seqs,), repeat_factor, dtype=torch.int32)
+        meta.seq_lens_kv = meta.seq_lens.clone()
+        meta.kv_cache_params = SimpleNamespace(
+            num_cached_tokens_per_seq=[16] * num_seqs,
+            num_extra_kv_tokens=0,
+        )
+        meta.use_expanded_buffers_for_mtp = True
+        meta.ragged_verify_lens = None
+        meta.runtime_tokens_per_gen_step = repeat_factor
+        meta.expand_for_dsl = False
+        meta.dsl_expand_factor = 1
+        meta.max_draft_tokens = max_draft_tokens
+        meta.draft_replay_swapped_attrs = {}
+        meta._pool_cache_valid = False
+        meta._group_remap_batched = {}
+        meta._skipped_topk_groups = {}
+        meta.nvfp4_mla_context_fp8_scratch = None
+        meta.kv_cache_manager = object()
+        meta.kv_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_kv_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32
+        )
+        meta.draft_kv_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+
+        # Target buffers
+        meta.indexer_k_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_indexer_k_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32
+        )
+        meta.slot_mapping_fp8 = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_slot_mapping_fp8 = torch.zeros((num_tokens,), dtype=torch.int64)
+        meta.slot_mapping_scale = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_slot_mapping_scale = torch.zeros((num_tokens,), dtype=torch.int64)
+        meta.block_table = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.block_table_expanded = torch.zeros(
+            (num_tokens, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_block_table_expanded = torch.zeros(
+            (num_tokens, max_blocks_per_seq), dtype=torch.int32
+        )
+
+        # Dedicated draft device + persistent host buffers (used during capture)
+        pin = device.startswith("cuda")
+        meta.draft_indexer_k_cache_block_offsets = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_draft_indexer_k_cache_block_offsets = torch.full(
+            (num_seqs, max_blocks_per_seq), -7, dtype=torch.int32, pin_memory=pin
+        )
+        meta.draft_slot_mapping_fp8 = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_draft_slot_mapping_fp8 = torch.full(
+            (num_tokens,), -7, dtype=torch.int64, pin_memory=pin
+        )
+        meta.draft_slot_mapping_scale = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+        meta.host_draft_slot_mapping_scale = torch.full(
+            (num_tokens,), -7, dtype=torch.int64, pin_memory=pin
+        )
+        meta.draft_block_table = torch.zeros(
+            (num_seqs, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.draft_block_table_expanded = torch.zeros(
+            (num_tokens, max_blocks_per_seq), dtype=torch.int32, device=device
+        )
+        meta.host_draft_block_table_expanded = torch.full(
+            (num_tokens, max_blocks_per_seq), -7, dtype=torch.int32, pin_memory=pin
+        )
+
+        draft_mgr = _FakeDraftManager()
+        blocks_a = torch.arange(10, 10 + max_blocks_per_seq, dtype=torch.int32).repeat(num_seqs, 1)
+        blocks_b = torch.arange(100, 100 + max_blocks_per_seq, dtype=torch.int32).repeat(
+            num_seqs, 1
+        )
+        return meta, draft_mgr, blocks_a, blocks_b
+
+    def test_non_capture_draft_replay_uses_fresh_host_staging_buffers(self):
+        """Consecutive non-capture draft replays must not reuse persistent host_draft_* tensors."""
+        meta, draft_mgr, blocks_a, blocks_b = self._make_draft_replay_fixture("cpu")
+        target_host_offsets = meta.host_indexer_k_cache_block_offsets
+        target_host_expanded = meta.host_block_table_expanded
+        target_host_fp8 = meta.host_slot_mapping_fp8
+        target_host_scale = meta.host_slot_mapping_scale
+
+        staged_a = {}
+        orig_recompute = Indexer.recompute_slot_mappings
+
+        def capture_a(m, indexer_params=None):
+            staged_a["offsets"] = m.host_indexer_k_cache_block_offsets
+            staged_a["expanded"] = m.host_block_table_expanded
+            staged_a["fp8"] = m.host_slot_mapping_fp8
+            staged_a["scale"] = m.host_slot_mapping_scale
+            return orig_recompute(m, indexer_params=indexer_params)
+
+        with (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.torch.cuda.is_current_stream_capturing",
+                return_value=False,
+            ),
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.prefer_pinned",
+                return_value=False,
+            ),
+            patch.object(Indexer, "recompute_slot_mappings", side_effect=capture_a),
+        ):
+            draft_mgr.current_pool_indices = blocks_a
+            saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+            snap_a = {k: v.clone() for k, v in staged_a.items()}
+            restore_attn_metadata_after_draft_replay(meta, saved_a)
+
+            staged_b = {}
+
+            def capture_b(m, indexer_params=None):
+                staged_b["offsets"] = m.host_indexer_k_cache_block_offsets
+                staged_b["expanded"] = m.host_block_table_expanded
+                staged_b["fp8"] = m.host_slot_mapping_fp8
+                staged_b["scale"] = m.host_slot_mapping_scale
+                return orig_recompute(m, indexer_params=indexer_params)
+
+            with patch.object(Indexer, "recompute_slot_mappings", side_effect=capture_b):
+                draft_mgr.current_pool_indices = blocks_b
+                saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+                restore_attn_metadata_after_draft_replay(meta, saved_b)
+
+        # Every staged host buffer is fresh, distinct from persistent host_draft_*, and unaliased.
+        for key, persistent_name in (
+            ("offsets", "host_draft_indexer_k_cache_block_offsets"),
+            ("expanded", "host_draft_block_table_expanded"),
+            ("fp8", "host_draft_slot_mapping_fp8"),
+            ("scale", "host_draft_slot_mapping_scale"),
+        ):
+            assert staged_a[key] is not getattr(meta, persistent_name)
+            assert staged_b[key] is not getattr(meta, persistent_name)
+            assert staged_a[key] is not staged_b[key]
+            assert torch.equal(staged_a[key], snap_a[key])
+            assert torch.all(getattr(meta, persistent_name) == -7)
+
+        assert meta.host_indexer_k_cache_block_offsets is target_host_offsets
+        assert meta.host_block_table_expanded is target_host_expanded
+        assert meta.host_slot_mapping_fp8 is target_host_fp8
+        assert meta.host_slot_mapping_scale is target_host_scale
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dsa_draft_replay_no_pinned_overwrite_under_overlap_backlog():
+    """Regression for #24548: async H2D copies from Step A draft replay must not be
+    corrupted when Step B runs after an earlier _prepare_inputs_event completes."""
+    meta, draft_mgr, blocks_a, blocks_b = (
+        TestPrepareRestoreAttnMetadataForDraftReplay._make_draft_replay_fixture("cuda")
+    )
+    mat_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device="cuda")
+    mat_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((4096, 4096), dtype=torch.bfloat16, device="cuda")
+
+    # Compute expected Step A / Step B values synchronously first (also warms up).
+    draft_mgr.current_pool_indices = blocks_a
+    saved = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+    torch.cuda.synchronize()
+    expected_a = (
+        meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
+        meta.draft_block_table_expanded[:16, :4].clone(),
+        meta.draft_slot_mapping_fp8[:16].clone(),
+        meta.draft_slot_mapping_scale[:16].clone(),
+    )
+    restore_attn_metadata_after_draft_replay(meta, saved)
+
+    draft_mgr.current_pool_indices = blocks_b
+    saved = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+    torch.cuda.synchronize()
+    expected_b = (
+        meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
+        meta.draft_block_table_expanded[:16, :4].clone(),
+        meta.draft_slot_mapping_fp8[:16].clone(),
+        meta.draft_slot_mapping_scale[:16].clone(),
+    )
+    restore_attn_metadata_after_draft_replay(meta, saved)
+
+    prepare_inputs_event = torch.cuda.Event()
+    for round_idx in range(5):
+        # Mirror runner.py recording _prepare_inputs_event BEFORE draft replay.
+        prepare_inputs_event.record()
+        for _ in range(200):
+            torch.matmul(mat_a, mat_b, out=out)
+
+        draft_mgr.current_pool_indices = blocks_a
+        saved_a = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+        snap_a = (
+            meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
+            meta.draft_block_table_expanded[:16, :4].clone(),
+            meta.draft_slot_mapping_fp8[:16].clone(),
+            meta.draft_slot_mapping_scale[:16].clone(),
+        )
+        restore_attn_metadata_after_draft_replay(meta, saved_a)
+
+        # Mirror _wait_for_model_engine_input_copy() waiting only on the early event.
+        prepare_inputs_event.synchronize()
+
+        draft_mgr.current_pool_indices = blocks_b
+        saved_b = prepare_attn_metadata_for_draft_replay(meta, draft_mgr)
+        snap_b = (
+            meta.draft_indexer_k_cache_block_offsets[:4, :4].clone(),
+            meta.draft_block_table_expanded[:16, :4].clone(),
+            meta.draft_slot_mapping_fp8[:16].clone(),
+            meta.draft_slot_mapping_scale[:16].clone(),
+        )
+        restore_attn_metadata_after_draft_replay(meta, saved_b)
+        torch.cuda.synchronize()
+
+        for buf_idx, (got_a, exp_a, got_b, exp_b) in enumerate(
+            zip(snap_a, expected_a, snap_b, expected_b)
+        ):
+            assert torch.equal(got_a, exp_a), (
+                f"round {round_idx} buffer {buf_idx} corrupted: got {got_a.tolist()} != {exp_a.tolist()}"
+            )
+            assert torch.equal(got_b, exp_b), (
+                f"round {round_idx} buffer {buf_idx} Step B mismatch: got {got_b.tolist()} != {exp_b.tolist()}"
+            )
+
 
 @pytest.mark.skipif(not has_deep_gemm(), reason="DeepGEMM not available")
 @skip_pre_blackwell

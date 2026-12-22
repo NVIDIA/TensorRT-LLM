@@ -495,24 +495,86 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 }
             )
 
-        # Rebind to the draft manager's dedicated buffers instead of
-        # overwriting the target tensors in place. Rebinding is invisible to
-        # CUDA graph capture, so the target and draft segments of the graph
-        # bake distinct addresses (like draft_kv_cache_block_offsets) and no
-        # graph-recorded copy from a transient host buffer is needed.
-        self.swap_for_draft(
-            "host_indexer_k_cache_block_offsets", self.host_draft_indexer_k_cache_block_offsets
-        )
+        is_capturing = torch.cuda.is_current_stream_capturing()
+        indexer_params = None
+        if is_capturing:
+            host_indexer_offsets = self.host_draft_indexer_k_cache_block_offsets
+            host_slot_fp8 = self.host_draft_slot_mapping_fp8
+            host_slot_scale = self.host_draft_slot_mapping_scale
+            host_block_table_expanded = self.host_draft_block_table_expanded
+        else:
+            # Outside CUDA graph capture, stage async H2D copies through fresh
+            # per-call pinned buffers instead of reusing the persistent
+            # host_draft_* tensors: `_prepare_inputs_event` is recorded before
+            # draft replay, so overlapping iterations would otherwise overwrite
+            # those persistent buffers while the prior step's H2D DMA is still
+            # pending. PyTorch's CachingHostAllocator keeps each buffer alive
+            # until its queued stream copy completes.
+            pinned = prefer_pinned()
+            host_indexer_offsets = torch.zeros(
+                (self.num_seqs, self.host_draft_indexer_k_cache_block_offsets.shape[1]),
+                dtype=self.host_draft_indexer_k_cache_block_offsets.dtype,
+                pin_memory=pinned,
+            )
+
+            expanded_rows = 0
+            if self.num_generations > 0:
+                if self.use_expanded_buffers_for_mtp:
+                    expanded_rows = sum(self.gen_token_repeat_list())
+                elif self.expand_for_dsl and self.dsl_expand_factor > 1:
+                    expanded_rows = self.num_generations * self.dsl_expand_factor
+            if expanded_rows > 0:
+                host_block_table_expanded = torch.zeros(
+                    (expanded_rows, self.host_draft_block_table_expanded.shape[1]),
+                    dtype=self.host_draft_block_table_expanded.dtype,
+                    pin_memory=pinned,
+                )
+            else:
+                host_block_table_expanded = self.host_draft_block_table_expanded
+
+            indexer_params = Indexer.build_indexer_params(self)
+            if indexer_params is None:
+                host_slot_fp8 = self.host_draft_slot_mapping_fp8
+                host_slot_scale = self.host_draft_slot_mapping_scale
+            elif (
+                self.enable_helix
+                and self.num_generations > 0
+                and callable(getattr(self, "helix_host_gen_slot_rows", None))
+            ):
+                host_slot_fp8 = torch.zeros_like(
+                    self.host_draft_slot_mapping_fp8, pin_memory=pinned
+                )
+                host_slot_scale = torch.zeros_like(
+                    self.host_draft_slot_mapping_scale, pin_memory=pinned
+                )
+            else:
+                slot_rows = int(indexer_params.new_kv_tokens.sum().item())
+                host_slot_fp8 = torch.empty(
+                    (slot_rows,),
+                    dtype=self.host_draft_slot_mapping_fp8.dtype,
+                    pin_memory=pinned,
+                )
+                host_slot_scale = torch.empty(
+                    (slot_rows,),
+                    dtype=self.host_draft_slot_mapping_scale.dtype,
+                    pin_memory=pinned,
+                )
+
+        # Rebind to the draft manager's dedicated device buffers (and, during
+        # capture, persistent host buffers) instead of overwriting the target
+        # tensors in place. Rebinding is invisible to CUDA graph capture, so
+        # the target and draft segments bake distinct addresses.
+        self.swap_for_draft("host_indexer_k_cache_block_offsets", host_indexer_offsets)
         self.swap_for_draft(
             "indexer_k_cache_block_offsets", self.draft_indexer_k_cache_block_offsets
         )
-        self.swap_for_draft("host_slot_mapping_fp8", self.host_draft_slot_mapping_fp8)
+        self.swap_for_draft("host_slot_mapping_fp8", host_slot_fp8)
         self.swap_for_draft("slot_mapping_fp8", self.draft_slot_mapping_fp8)
-        self.swap_for_draft("host_slot_mapping_scale", self.host_draft_slot_mapping_scale)
+        self.swap_for_draft("host_slot_mapping_scale", host_slot_scale)
         self.swap_for_draft("slot_mapping_scale", self.draft_slot_mapping_scale)
         self.swap_for_draft("block_table", self.draft_block_table)
         self.swap_for_draft("block_table_expanded", self.draft_block_table_expanded)
-        self.swap_for_draft("host_block_table_expanded", self.host_draft_block_table_expanded)
+        self.swap_for_draft("host_block_table_expanded", host_block_table_expanded)
         # recompute_context_kv_gather_mappings() rebinds the aliases below.
         self.record_draft_swap("slot_mapping_fp8_fullkv")
         self.record_draft_swap("slot_mapping_scale_fullkv")
@@ -524,10 +586,10 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # advance inside the captured graph re-derives slot mappings on
         # device from the rebound block-offset buffer.
         # kv_cache_manager was already swapped to the draft manager above.
-        if not torch.cuda.is_current_stream_capturing():
+        if not is_capturing:
             self.prepare_for_indexer_k_cache()
             self._refresh_expanded_block_table()
-            Indexer.recompute_slot_mappings(self)
+            Indexer.recompute_slot_mappings(self, indexer_params=indexer_params)
         Indexer.recompute_context_kv_gather_mappings(self)
 
         return saved_state
