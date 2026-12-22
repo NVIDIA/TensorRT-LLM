@@ -3999,8 +3999,6 @@ class PyExecutor:
             release_model_owned_graphs: bool = False,
             preserve_kv_cache_managers: bool = False) -> bool:
         """Stop execution and release GPU resources; retain model ownership."""
-        if (gate := self._r0_io_gate) is not None:
-            gate.resume(shutdown=True)
         if getattr(self, "_shutdown_runtime_complete", False):
             # A donor whose earlier retirement failed is retried here.
             self._retire_store_host_donor()
