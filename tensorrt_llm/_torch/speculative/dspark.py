@@ -2463,9 +2463,14 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         batch_size: int,
         spec_metadata: SpecMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # A common seed does not guarantee identical floating-point sampling decisions.
-        # Agree before updating penalties, advancing the draft KV cache or finishing requests.
-        if self._tp_sample_mapping is not None and not spec_metadata.is_all_greedy_sample:
+        # skip_drafting commits a single token for its side effects and returns the local sample.
+        if (
+            self._tp_sample_mapping is not None
+            and not spec_metadata.is_all_greedy_sample
+            and accepted[0].shape[1] > 1
+        ):
+            # Seeded floating-point sampling can differ across ranks. Agree before
+            # updating penalties, advancing draft KV or finishing requests.
             accepted = _tp_leader_accepted(*accepted, self._tp_sample_mapping)
         return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
 
