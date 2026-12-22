@@ -55,6 +55,7 @@ from cutlass import Float32, Int32, Int64, Uint32, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 try:
     from cutlass.utils import SmemAllocator
@@ -973,7 +974,7 @@ class GqaSplitKvDecodeAttnKernel:
             else:
                 p = Int64(_ld_global_s32(pos_ptr.toint() + idx * 4))
             sPos[st // QL, st % QL] = p
-        cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+        prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
         NE: cutlass.Constexpr = (QL * 64 + 127) // 128
         for e in cutlass.range_constexpr(NE):
             idx = st + 128 * e
@@ -990,7 +991,7 @@ class GqaSplitKvDecodeAttnKernel:
                             sp = p
                     v = _ld_global_f32(cs_ptr.toint() + (sp * 64 + c) * 4)
                     sCS[t, c] = _selp_f32(valid, v, Float32(float("nan")))
-        cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+        prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
 
     @cute.jit
     def _fold_row_fp8(
@@ -1376,7 +1377,7 @@ class GqaSplitKvDecodeAttnKernel:
                 mx = cute.arch.warp_redux_sync(x[k], kind="fmax")
                 if lane == k:
                     sRed[sw, k] = mx
-            cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             for k in cutlass.range_constexpr(NQ):
                 mt = cute.arch.fmax(
                     cute.arch.fmax(sRed[0, k], sRed[1, k]), cute.arch.fmax(sRed[2, k], sRed[3, k])
@@ -1794,9 +1795,11 @@ class GqaSplitKvDecodeAttnKernel:
                         keep = hi_v if upper else lo_v
                         l_acc[k] = keep + cute.arch.shuffle_sync_bfly(send, offset=off)
                     cnt_live = half
+            # The last tile has no next max reduction to protect its peer reads.
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             if lane < NQ:
                 sRed[sw, lane] = l_acc[0]
-            cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             # Partial -> workspace: O^T (thread st owns d = st and 128 + st), then (m, l) per row
             o0 = cute.make_rmem_tensor_like(tSc, Float32)
             o1 = cute.make_rmem_tensor_like(tSc, Float32)
@@ -1814,7 +1817,7 @@ class GqaSplitKvDecodeAttnKernel:
             for k in cutlass.range_constexpr(R):
                 _st_shared_f32(stage_o + (k * HEAD_DIM + st) * 4, o0[k])
                 _st_shared_f32(stage_o + (k * HEAD_DIM + 128 + st) * 4, o1[k])
-            cute.arch.barrier(barrier_id=BAR_SOFTMAX, number_of_threads=128)
+            prims.barrier_cta_sync(BAR_SOFTMAX, thread_count=128)
             for it in cutlass.range_constexpr((R * 64 + 127) // 128):
                 idx = (
                     st + it * 128
@@ -2056,3 +2059,8 @@ class GqaSplitKvDecodeAttnKernel:
         if warp == 1:
             cute.arch.relinquish_tmem_alloc_permit()
             cute.arch.dealloc_tmem(tmem_ptr, self.tmem_cols)
+
+
+GqaSplitKvDecodeAttnKernel.kernel.set_name_prefix(
+    GqaSplitKvDecodeAttnKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

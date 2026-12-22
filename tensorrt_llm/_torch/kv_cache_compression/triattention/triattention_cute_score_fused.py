@@ -19,6 +19,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 
 @dsl_user_op
 def _sqrt_approx_ftz(value: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Float32:
@@ -630,7 +632,7 @@ class _TriAttentionScoreKernel:
         acc_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.accumulator_pipeline_stages
         )
-        stats_epilogue_barrier = pipeline.NamedBarrier(
+        stats_epilogue_barrier = SubsetNamedBarrier(
             barrier_id=1,
             num_threads=EPILOGUE_THREADS,
         )

@@ -113,6 +113,8 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm import sm100 as gemm_sm100
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 from .clc_tile_scheduler import (
     ClcDynamicPersistentTileScheduler,
     ClcDynamicPersistentTileSchedulerParams,
@@ -351,11 +353,11 @@ class CuteBlockScaledGemmFusedRMSNormRopeQuant:
         self.mainloop_reg_count = 88
         self.num_clc_stage = 1
         self.num_clc_response_bytes = 16
-        self.epilog_sync_barrier = pipeline.NamedBarrier(
+        self.epilog_sync_barrier = SubsetNamedBarrier(
             barrier_id=1,
             num_threads=self.threads_per_warp * len(self.epilog_warp_id),
         )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp * len((self.mma_warp_id, *self.epilog_warp_id)),
         )
@@ -1206,7 +1208,7 @@ class CuteBlockScaledGemmFusedRMSNormRopeQuant:
             else:
                 quant_scale_value = quant_scale_qkv[0]
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             tCtAcc_epi = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
@@ -1632,7 +1634,7 @@ class CuteBlockScaledGemmFusedRMSNormRopeQuant:
 
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.mainloop_reg_count)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
             sfa_tmem_ptr = cute.recast_ptr(
@@ -1844,6 +1846,13 @@ class CuteBlockScaledGemmFusedRMSNormRopeQuant:
                     position = context_len + local_token
                 seg_start = seg_end
         return position
+
+
+CuteBlockScaledGemmFusedRMSNormRopeQuant.kernel.set_name_prefix(
+    CuteBlockScaledGemmFusedRMSNormRopeQuant.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 class _CompiledHandle:

@@ -42,6 +42,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 from tensorrt_llm._torch.kernels.blackwell.utils import (
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
@@ -182,16 +183,16 @@ class DSparkAttentionKernel:
         self.correction_reg_num = 208
         self.other_reg_num = 96
         # Named barriers
-        self.tmem_ptr_sync_bar = pipeline.NamedBarrier(
+        self.tmem_ptr_sync_bar = SubsetNamedBarrier(
             barrier_id=1,
             num_threads=(
                 self.threads_per_warp + self.threads_per_warp * self.num_compute_warps * 2
             ),
         )
-        self.softmax_exchange_sync_bar = pipeline.NamedBarrier(
+        self.softmax_exchange_sync_bar = SubsetNamedBarrier(
             barrier_id=2, num_threads=(self.threads_per_warp * self.num_compute_warps)
         )
-        self.epilogue_exchange_sync_bar = pipeline.NamedBarrier(
+        self.epilogue_exchange_sync_bar = SubsetNamedBarrier(
             barrier_id=3, num_threads=(self.threads_per_warp * self.num_compute_warps)
         )
 
@@ -851,7 +852,7 @@ class DSparkAttentionKernel:
             cute.arch.setmaxregister_decrease(self.other_reg_num)
             # Alloc tensor memory buffer
             tmem.allocate(self.tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             load_q_consumer_state = pipeline.make_pipeline_state(
@@ -941,7 +942,7 @@ class DSparkAttentionKernel:
                 pipeline.PipelineUserType.Consumer, self.mma_o_stage
             )
             # sync with mma warp before retrieving tmem ptr
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
 
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
@@ -984,6 +985,7 @@ class DSparkAttentionKernel:
                 )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            p_mma_pipeline.producer_tail(p_mma_producer_state)
             p_cor_pipeline.producer_tail(p_cor_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
@@ -998,7 +1000,7 @@ class DSparkAttentionKernel:
                 pipeline.PipelineUserType.Consumer, self.mma_o_stage
             )
             # sync with mma warp before retrieving tmem ptr
-            tmem.wait_for_alloc()
+            self.tmem_ptr_sync_bar.arrive_and_wait()
 
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
@@ -2198,7 +2200,7 @@ class DSparkAttentionKernel:
         # if warps in N is 2, reduce row_max across warps (0, 1) and (2, 3)
         if cutlass.const_expr(self.warps_in_n == 2):
             common_params.smem_exchange[tidx] = row_max_new
-            self.softmax_exchange_sync_bar.wait()
+            self.softmax_exchange_sync_bar.arrive_and_wait()
             row_max_new = cute.arch.fmax(
                 row_max_new,
                 common_params.smem_exchange[
@@ -2207,7 +2209,7 @@ class DSparkAttentionKernel:
             )
             # Keep every warp from reusing its exchange slot until its peer has
             # consumed the value from this iteration.
-            self.softmax_exchange_sync_bar.wait()
+            self.softmax_exchange_sync_bar.arrive_and_wait()
 
         # find correction factor
         correction_factor = cute.math.exp2(
@@ -2502,7 +2504,7 @@ class DSparkAttentionKernel:
         # exchange row_sum between warps (0, 1) and (2, 3)
         if cutlass.const_expr(self.warps_in_n == 2):
             common_params.smem_exchange[tidx] = row_sum
-            self.epilogue_exchange_sync_bar.wait()
+            self.epilogue_exchange_sync_bar.arrive_and_wait()
             # (64, 2)
             row_sum = (
                 row_sum
@@ -2512,7 +2514,7 @@ class DSparkAttentionKernel:
             )
             # The persistent epilogue reuses one exchange buffer across work
             # tiles, so all peer reads must finish before the next write.
-            self.epilogue_exchange_sync_bar.wait()
+            self.epilogue_exchange_sync_bar.arrive_and_wait()
         # mma_o pipeline consumer wait
         common_params.mma_o_pipeline.consumer_wait(mma_o_consumer_state)
         if cutlass.const_expr(self.use_pdl):

@@ -51,6 +51,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute import runtime as _crt
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.utils.smem_allocator import SmemAllocator
 
 from . import gvr_topk_decode_self_sampling as C
@@ -166,7 +167,7 @@ def _lds_u32(saddr, *, loc=None, ip=None):
 
 def _bar_cons():
     """Consumer named barrier: every CTA-wide barrier of the ported selection."""
-    cute.arch.barrier(barrier_id=BAR_CONS, number_of_threads=WS_NCT)
+    prims.barrier_cta_sync(BAR_CONS, thread_count=WS_NCT)
 
 
 @cute.jit
@@ -1698,9 +1699,9 @@ class GvrTallWsKernel(GvrMainKernel):
                         ss20,
                         tidx & Int32(31),
                     )
-            cute.arch.barrier_arrive(barrier_id=BAR_EI, number_of_threads=64)
+            cute.arch.barrier_arrive(barrier_id=BAR_EI, number_of_threads=64, aligned=False)
         if warp == Int32(_PRODUCER_WARP):
-            cute.arch.barrier(barrier_id=BAR_EI, number_of_threads=64)
+            prims.barrier_cta_sync(BAR_EI, thread_count=64)
 
         if tidx < Int32(NB_PLAN):
             phist[tidx] = Int32(0)
@@ -1804,7 +1805,9 @@ class GvrTallWsKernel(GvrMainKernel):
                 cute.arch.sync_warp()
                 if i == Int32(0):
                     # row 0's slot is published: release the consumers waiting on BAR_S0
-                    cute.arch.barrier_arrive(barrier_id=BAR_S0, number_of_threads=WS_NCT + 32)
+                    cute.arch.barrier_arrive(
+                        barrier_id=BAR_S0, number_of_threads=WS_NCT + 32, aligned=False
+                    )
 
         # ================================ consumers ================================
         if warp >= Int32(_CONSUMER_WARP0):
@@ -1823,7 +1826,7 @@ class GvrTallWsKernel(GvrMainKernel):
                 if i == Int32(0):
                     # row 0's thresholds take the planner several microseconds: wait for them on a
                     # hardware barrier rather than in the mbarrier retry loop
-                    cute.arch.barrier(barrier_id=BAR_S0, number_of_threads=WS_NCT + 32)
+                    prims.barrier_cta_sync(BAR_S0, thread_count=WS_NCT + 32)
                 cute.arch.mbarrier_wait(thr_full + slot, use & Int32(1))
                 lb = slot * Int32(LADW)
                 n = s_lad[lb + Int32(L_N)]
@@ -1934,6 +1937,11 @@ class GvrTallWsKernel(GvrMainKernel):
         self.kern_ws(logits, out, kv_lens, npad, nrows, aim_base, sfac, sd_en).launch(
             grid=(grid, 1, 1), block=(self.nt, 1, 1), stream=stream, min_blocks_per_mp=1
         )
+
+
+GvrTallWsKernel.kern_ws.set_name_prefix(
+    GvrTallWsKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 _TALLWS_CACHE = {}

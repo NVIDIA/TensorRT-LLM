@@ -64,6 +64,7 @@ from cutlass._mlir.dialects import llvm as mlir_llvm
 from cutlass._mlir.dialects import math as mlir_math
 from cutlass.cute import runtime as _crt
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.utils.smem_allocator import SmemAllocator
 
 from ....cute_dsl_file_cache import KernelCache
@@ -128,7 +129,7 @@ def fused_canonical_store(staging, output, tid, blk: cutlass.Constexpr, fk: cutl
                 if cutlass.const_expr(distance >= 32 and distance < active):
                     for item in cutlass.range_constexpr(items):
                         staging[tid + cutlass.Int32(item * active)] = cutlass.Int32(keys[item])
-                    cute.arch.barrier(barrier_id=1, number_of_threads=active)
+                    prims.barrier_cta_sync(1, thread_count=active)
                 for item in cutlass.range_constexpr(items):
                     index = tid + cutlass.Int32(item * active)
                     other = cutlass.Uint32(0)
@@ -153,7 +154,7 @@ def fused_canonical_store(staging, output, tid, blk: cutlass.Constexpr, fk: cutl
                             value = other
                     next_keys[item] = value
                 if cutlass.const_expr(distance >= 32 and distance < active):
-                    cute.arch.barrier(barrier_id=1, number_of_threads=active)
+                    prims.barrier_cta_sync(1, thread_count=active)
                 for item in cutlass.range_constexpr(items):
                     keys[item] = next_keys[item]
         for item in cutlass.range_constexpr(items):
@@ -214,7 +215,7 @@ def fused_canonical_store_wide(staging, output, tid, blk: cutlass.Constexpr, fk:
                 if cutlass.const_expr(distance >= 32 and distance < active):
                     for item in cutlass.range_constexpr(items):
                         staging[tid + cutlass.Int32(item * active)] = cutlass.Int32(keys[item])
-                    cute.arch.barrier(barrier_id=1, number_of_threads=active)
+                    prims.barrier_cta_sync(1, thread_count=active)
                 for item in cutlass.range_constexpr(items):
                     index = tid + cutlass.Int32(item * active)
                     other = cutlass.Uint32(0)
@@ -239,7 +240,7 @@ def fused_canonical_store_wide(staging, output, tid, blk: cutlass.Constexpr, fk:
                             value = other
                     next_keys[item] = value
                 if cutlass.const_expr(distance >= 32 and distance < active):
-                    cute.arch.barrier(barrier_id=1, number_of_threads=active)
+                    prims.barrier_cta_sync(1, thread_count=active)
                 for item in cutlass.range_constexpr(items):
                     keys[item] = next_keys[item]
         for item in cutlass.range_constexpr(items):
