@@ -17,26 +17,30 @@ from _validating import certifying, validating  # noqa: E402,F401
 def test_replica_slots_on_graph_replay(cell, certifying):  # noqa: F811
     certifying(op)
     n = cell.spec["tokens"]
+    ranks = cell.spec.get("ranks", 8)
+    width = 256 // ranks
     t = torch.arange(n, device="cuda")[:, None]
     k = torch.arange(8, device="cuda")[None, :]
-    ids = (32 * k + (3 * t + k) % 32).int().contiguous()
-    for rank in range(8):
-        op(ids, rank)
+    ids = (width * k + (3 * t + k) % width).int().contiguous()
+    for rank in range(ranks):
+        op(ids, rank, ranks)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        outputs = [op(ids, rank) for rank in range(8)]
+        outputs = [op(ids, rank, ranks) for rank in range(ranks)]
     if cell.spec["skew"]:
-        ids.copy_(224 + (31 - 7 * t - k) % 32)
+        ids.copy_(256 - width + (width - 1 - 7 * t - k) % width)
     else:
-        ids.copy_(32 * k + (5 * t - k) % 32)
+        ids.copy_(width * k + (5 * t - k) % width)
     graph.replay()
     written = torch.zeros_like(ids)
     for rank, slots in enumerate(outputs):
-        assert torch.equal(slots, op.reference(ids, rank))
-        local = slots < 64
-        expert = torch.where(slots < 32, 32 * rank + slots, 32 * ((rank - 1) % 8) + slots - 32)
+        assert torch.equal(slots, op.reference(ids, rank, ranks))
+        local = slots < 2 * width
+        expert = torch.where(
+            slots < width, width * rank + slots, width * ((rank - 1) % ranks) + slots - width
+        )
         assert torch.equal(expert[local], ids[local])
         written += local
     assert torch.all(written == 1)
     if cell.spec["skew"]:
-        assert ((outputs[0] == 63) & (ids == 255)).any()
+        assert ((outputs[0] == 2 * width - 1) & (ids == 255)).any()

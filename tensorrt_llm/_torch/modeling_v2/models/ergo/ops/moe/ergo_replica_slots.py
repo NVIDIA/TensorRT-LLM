@@ -56,10 +56,14 @@ def _ring_slots(
 
 
 class ErgoReplicaSlots(OpWrapper):
-    """Map global top-8 expert IDs to this rank's 64 slots, or 255 for a remote route."""
+    """Map global top-8 expert IDs to this rank's owner and replica slots, or 255 for a remote route."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(
+            why="a TP16 verification block crossing from rank fifteen to rank zero",
+            spec=dict(tokens=9, skew=True, ranks=16),
+        ),
         Cell(
             why="one speculative verification block with the last owner's routes crossing to rank zero",
             spec=dict(tokens=9, skew=True),
@@ -72,7 +76,7 @@ class ErgoReplicaSlots(OpWrapper):
     note = """Each expert's tiles stay on one of its two ranks for this step. All ranks see
     the same router IDs. A slot on another rank is excluded by the local expert kernel."""
 
-    def __call__(self, ids: torch.Tensor, rank: int) -> torch.Tensor:
+    def __call__(self, ids: torch.Tensor, rank: int, ranks: int = 8) -> torch.Tensor:
         out = torch.empty_like(ids)
         _ring_slots[(1,)](
             ids,
@@ -80,41 +84,48 @@ class ErgoReplicaSlots(OpWrapper):
             ids.numel(),
             rank,
             EXPERTS=256,
-            RANKS=8,
+            RANKS=ranks,
             ROWS_PER_TILE=8,
             BLOCK=triton.next_power_of_2(ids.numel()),
             num_warps=1,
         )
         return out
 
-    def is_valid(self, ids: torch.Tensor, rank: int) -> None:
+    def is_valid(self, ids: torch.Tensor, rank: int, ranks: int = 8) -> None:
         assert ids.dtype == torch.int32 and ids.is_cuda and ids.is_contiguous()
         assert ids.ndim == 2 and ids.shape[1] == 8 and 0 < ids.shape[0] <= MAX_REPLICA_ROWS
-        assert 0 <= rank < 8
+        assert ranks in (8, 16) and 0 <= rank < ranks
 
-    def reference(self, ids: torch.Tensor, rank: int) -> torch.Tensor:
+    def reference(self, ids: torch.Tensor, rank: int, ranks: int = 8) -> torch.Tensor:
         """Compute flows from the excess over every contiguous ring segment ending at each owner."""
         counts = torch.bincount(ids.flatten().cpu().long(), minlength=256).tolist()
         tiles = [(n + 7) // 8 for n in counts]
-        load = [sum(tiles[32 * r : 32 * r + 32]) for r in range(8)]
-        low = max((sum(load) + 7) // 8, max(tiles))
+        local = 256 // ranks
+        load = [sum(tiles[local * r : local * (r + 1)]) for r in range(ranks)]
+        low = max((sum(load) + ranks - 1) // ranks, max(tiles))
         high = max(load)
         for i in range(8):
             cap = min(high, low + (i if i < 4 else 4 + max(high - low - 4, 0) * (i - 3) // 4))
             flow = [
-                max([0] + [sum(load[(r - j) % 8] - cap for j in range(n)) for n in range(1, 9)])
-                for r in range(8)
+                max(
+                    [0]
+                    + [
+                        sum(load[(r - j) % ranks] - cap for j in range(n))
+                        for n in range(1, ranks + 1)
+                    ]
+                )
+                for r in range(ranks)
             ]
             if all(f <= n for f, n in zip(flow, load)):
                 break
         slots = [255] * 256
-        for owner in range(8):
+        for owner in range(ranks):
             suffix = 0
-            for e in reversed(range(32 * owner, 32 * (owner + 1))):
+            for e in reversed(range(local * owner, local * (owner + 1))):
                 suffix += tiles[e]
                 moved = tiles[e] > 0 and suffix <= flow[owner]
-                if (owner + moved) % 8 == rank:
-                    slots[e] = e % 32 + 32 * moved
+                if (owner + moved) % ranks == rank:
+                    slots[e] = e % local + local * moved
         return torch.tensor(slots, dtype=torch.int32, device=ids.device)[ids.long()]
 
 

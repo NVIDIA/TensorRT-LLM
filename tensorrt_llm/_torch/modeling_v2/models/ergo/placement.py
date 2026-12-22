@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Load-time contract for static expert replicas on two four-GPU trays."""
+"""Load-time contract for static expert replicas on two or four GB300 trays."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ def placement_refusal(config: ModelConfig, layout: tuple[int, int, bool, int, in
         return None
     if lb.mode != "standard" or lb.layer_updates_per_iter or lb.warmup_placement is not None:
         return "Ergo supports only fixed static expert slots, without placement updates or warmup swaps"
-    if layout != (8, 2, False, 1, 8):
-        return "static expert replicas require attention TP8 and MoE EP8 over two four-GPU nodes"
+    if layout not in ((8, 2, False, 1, 8), (16, 4, False, 1, 16)):
+        return "static expert replicas require attention TP8 or TP16 with matching EP on four-GPU trays"
     cfg = config.pretrained_config.to_dict()
     if (
         cfg.get("num_experts"),
@@ -30,11 +30,12 @@ def placement_refusal(config: ModelConfig, layout: tuple[int, int, bool, int, in
         )
     if lb.num_slots != 512 or lb.initial_global_assignments is None:
         return "static expert replicas require 512 slots with explicit owner and left-neighbor assignments"
-    local = 32
+    ranks = layout[0]
+    local = 256 // ranks
     expected = [
         expert
-        for rank in range(8)
-        for owner in (rank, (rank - 1) % 8)
+        for rank in range(ranks)
+        for owner in (rank, (rank - 1) % ranks)
         for expert in range(owner * local, (owner + 1) * local)
     ]
     if cfg.get("num_dense_blocks") != 1 or cfg.get("num_hidden_layers") != 64:

@@ -208,9 +208,15 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
 
 @pytest.fixture(scope="module")
 def decode_expert_plan():
+    from functools import cache
+
     from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
 
-    return DecodeExpertPlan.build(torch.device("cuda", torch.cuda.current_device()), 32)
+    @cache
+    def plan(local):
+        return DecodeExpertPlan.build(torch.device("cuda", torch.cuda.current_device()), local)
+
+    return plan
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
@@ -229,7 +235,7 @@ def test_certified_cells(cell, certifying, expert_weights, request) -> None:  # 
     ref = op.reference(*ref_args)
     with torch.inference_mode():
         if spec.get("fused"):
-            plan = request.getfixturevalue("decode_expert_plan")
+            plan = request.getfixturevalue("decode_expert_plan")(spec["local"])
             out = op(*call_args, decode_plan=plan)
             torch.testing.assert_close(out, op(*call_args), rtol=0, atol=0)
             from flashinfer import mxfp8_quantize
