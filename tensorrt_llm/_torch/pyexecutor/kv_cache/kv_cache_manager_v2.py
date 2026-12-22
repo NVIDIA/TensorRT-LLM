@@ -34,6 +34,7 @@ from typing import (
     Literal,
     NamedTuple,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     TypeVar,
@@ -708,11 +709,57 @@ class BlockReusePolicy(StrEnum):
     PER_CONVERSATION = "per_conversation"
 
 
+class ContextCacheFactory(Protocol):
+    """Create one native prefix match with the request's fixed scope and allocation options."""
+
+    def __call__(
+        self, tokens: Sequence[TokenIdExt] | None, /, *, optional_reuse_max_backtrack: int = 0
+    ) -> _KVCache | None: ...
+
+
+class DraftContextWriteSpan(NamedTuple):
+    """Absolute bounds of an executed context chunk and its first writable draft token."""
+
+    start: int
+    stop: int
+    write_from: int
+
+
+class ContextCachePolicy(Protocol):
+    """Per-allocator owner of model-specific context matches and their temporary pages."""
+
+    def match(
+        self, req: LlmRequest, reuse_limit: int | None, create: ContextCacheFactory
+    ) -> tuple[_KVCache | None, int | None]: ...
+    def check_reuse_limit(self, req: LlmRequest, reuse_limit: int | None) -> None: ...
+    def resume(self, req: LlmRequest, kv_cache: _KVCache) -> bool | None: ...
+    def first_position(self, req: LlmRequest, matched: int) -> int: ...
+    def context_replay_tokens(self, req: LlmRequest) -> int | None: ...
+    def draft_context_write_spans(
+        self, request_ids: Sequence[int] | None, num_contexts: int
+    ) -> dict[int, DraftContextWriteSpan] | None: ...
+    def stage_base_rows(
+        self, request_ids: list[int], num_contexts: int, copy_idx: torch.Tensor
+    ) -> None: ...
+    def after_forward(self, scheduled_batch: ScheduledRequests) -> None: ...
+    def check_request_owner(self, request: LlmRequest) -> None: ...
+    def before_remove(self, request_id: int) -> None: ...
+    def close(self) -> None: ...
+
+
 class KVCacheLayerOwner(StrEnum):
     """Model component that reads and writes a cache layer."""
 
     TARGET = "target"
     DRAFT = "draft"
+
+
+@dataclass(frozen=True)
+class E4m3AttentionPages:
+    """Physical HND pages and their pool-indexed K/V offset table, owned by one manager."""
+
+    blocks: torch.Tensor
+    table_index: int
 
 
 @dataclass(frozen=True)
@@ -801,6 +848,13 @@ class KVCacheLayerSpec:
     def kv_factor(self) -> int:
         """Number of data planes exposed by the layer's paged tensor view."""
         return 2 if Role.VALUE in self.buffer_roles else 1
+
+
+class ContextCachePlan(Protocol):
+    """Declare recoverable layers at sizing time and bind their owner after allocation."""
+
+    def optional_layer_ids(self, layers: Sequence[KVCacheLayerSpec]) -> frozenset[int]: ...
+    def bind(self, manager: "KVCacheManagerV2") -> ContextCachePolicy: ...
 
 
 # Page eviction priorities of the V2 cache backend: [0, 100], default 35. Lower values are
@@ -2333,24 +2387,6 @@ def _update_kv_cache_draft_token_location(
 
 
 @maybe_compile(options={"max-autotune": True})
-def _copy_per_layer_block_offsets_compiled(
-    block_offsets: torch.Tensor,
-    copy_idx: torch.Tensor,
-    pool_ids: torch.Tensor,
-    scales: torch.Tensor,
-    layer_offsets: torch.Tensor,
-    output: torch.Tensor,
-) -> None:
-    base = block_offsets[pool_ids[:, :, None], copy_idx[None, None, :], 0, :]
-    converted = torch.where(
-        base == BAD_PAGE_INDEX,
-        BAD_PAGE_INDEX,
-        base * scales[:, :, None, None] + layer_offsets[:, :, None, None],
-    )
-    output.copy_(converted.permute(0, 2, 1, 3))
-
-
-@maybe_compile(options={"max-autotune": True})
 def _overlay_swa_scratch_pages_compiled(
     tables: torch.Tensor,
     pool_ids: torch.Tensor,
@@ -2945,6 +2981,7 @@ class KVCacheManagerV2(BaseResourceManager):
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
+    _e4m3_attention_pages: tuple[E4m3AttentionPages | None, ...] = ()
 
     _numa_local_pinned_buffers: bool = False
 
@@ -3085,6 +3122,8 @@ class KVCacheManagerV2(BaseResourceManager):
     layer_specs: Optional[Tuple["KVCacheLayerSpec", ...]] = None
     # A subclass whose extra buffers may join explicit layer specs (draft layers then get their own lifecycle).
     hosts_unified_draft_layers: bool = False
+    # A plain manager can transfer appended draft layers across TP after layout validation.
+    draft_layers_reshard_across_tp: bool = False
     # Layer specs coalesce NVFP4 data and scales apart; a subclass addressing its pools by size opts out.
     _separate_nvfp4_coalescing: bool = True
     # Declared regions and, once laid out, the ownership of their buffers; see region_layout.
@@ -3157,6 +3196,13 @@ class KVCacheManagerV2(BaseResourceManager):
     # manager's pools in place, so FMHA libraries that cache get_buffers()
     # views per manager invalidate estimation-sized views.
     pool_generation: int = 0
+
+    _context_cache_policy: Optional[ContextCachePolicy] = None
+
+    @property
+    def context_cache_policy(self) -> Optional[ContextCachePolicy]:
+        """The policy bound to this allocator, or None for ordinary context reuse."""
+        return self._context_cache_policy
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -5324,7 +5370,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         self._prepare_page_table_materializer(index_mapper_capacity)
         if self._use_per_layer_page_tables:
-            self._prepare_swa_scratch_copy_tensors(index_mapper_capacity)
+            self._prepare_per_layer_page_tables(index_mapper_capacity)
 
     def _prepare_page_table_materializer(self, index_mapper_capacity: int) -> None:
         """Initialize transport after a layout has allocated its host tables."""
@@ -5667,22 +5713,38 @@ class KVCacheManagerV2(BaseResourceManager):
         for entry in entries:
             logger.info(entry)
 
-    def _prepare_swa_scratch_copy_tensors(self, index_mapper_capacity: int) -> None:
+    def _per_layer_page_table_rows(self) -> slice:
+        """Output layers whose attention kernels consume block offsets."""
+        return slice(0, self.num_attention_op_pools)
+
+    def _new_per_layer_copy_inputs(
+        self, capacity: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty_like(self.host_kv_cache_block_offsets, device=device),
+            torch.empty(capacity, dtype=torch.int32, device=device),
+        )
+
+    def _prepare_per_layer_page_tables(self, index_mapper_capacity: int) -> None:
+        self._page_table_rows = self._per_layer_page_table_rows()
+        layers = range(self.num_local_layers)[self._page_table_rows]
+        if not layers:
+            return
         pool_ids = torch.empty(
-            self.num_attention_op_pools,
+            len(layers),
             2,
             dtype=torch.long,
             device="cpu",
         )
         scales = torch.empty(
-            self.num_attention_op_pools,
+            len(layers),
             2,
             dtype=torch.int32,
             device="cpu",
         )
         layer_offsets = torch.empty_like(scales)
         scratch_pages = torch.empty_like(scales)
-        for local_layer_idx in range(self.num_local_layers):
+        for row, local_layer_idx in enumerate(layers):
             layer_id = LayerId(local_layer_idx)
             pool_id = self._get_layer_execution_group(layer_id)
             role_a, role_b = self._get_layer_page_table_roles(layer_id, pool_id)
@@ -5698,19 +5760,39 @@ class KVCacheManagerV2(BaseResourceManager):
                         f"expanded page indices yet: layer={layer_id}, role={role}, "
                         f"expansion={converter.expansion}"
                     )
-                pool_ids[local_layer_idx, role_idx] = pool_id
-                scales[local_layer_idx, role_idx] = int(converter.scale)
-                layer_offsets[local_layer_idx, role_idx] = int(converter.layer_offset)
-                scratch_pages[local_layer_idx, role_idx] = int(converter.scratch_pages_per_block)
+                pool_ids[row, role_idx] = pool_id
+                scales[row, role_idx] = int(converter.scale)
+                layer_offsets[row, role_idx] = int(converter.layer_offset)
+                scratch_pages[row, role_idx] = int(converter.scratch_pages_per_block)
 
         staging_capacity = index_mapper_capacity * self.max_copy_beam_width
         device = torch.device("cuda", torch.cuda.current_device())
-        self._device_kv_cache_block_offsets_input = torch.empty_like(
-            self.host_kv_cache_block_offsets,
-            device=device,
+        if (
+            self._page_table_materializer.uses_device_staging
+            or self.enable_swa_scratch_reuse
+            or self._context_cache_policy is not None
+        ):
+            (
+                self._device_kv_cache_block_offsets_input,
+                self._device_copy_idx_int32_staging,
+            ) = self._new_per_layer_copy_inputs(staging_capacity, device)
+        # A lane addresses (output layer, K/V role) relative to the selected output rows.
+        lane_pools = pool_ids.reshape(-1)
+        pool_lanes = torch.argsort(lane_pools, stable=True).to(dtype=torch.int32)
+        pool_lane_offsets = torch.zeros(self.num_pools + 1, dtype=torch.int32)
+        pool_lane_offsets[1:] = torch.cumsum(
+            torch.bincount(lane_pools, minlength=self.num_pools), dim=0
         )
+        self._device_attention_op_converters = torch.stack(
+            (pool_ids.to(dtype=torch.int32), scales, layer_offsets), dim=-1
+        ).to(device=device)
+        self._device_attention_op_pool_lanes = pool_lanes.to(device=device)
+        self._device_attention_op_pool_lane_offsets = pool_lane_offsets.to(device=device)
+        if not self.enable_swa_scratch_reuse:
+            return
+
         self._device_attention_op_block_offsets_staging = torch.empty(
-            self.num_attention_op_pools,
+            len(layers),
             staging_capacity,
             2,
             self.max_blocks_per_seq,
@@ -5721,26 +5803,6 @@ class KVCacheManagerV2(BaseResourceManager):
         self._device_attention_op_pool_ids = pool_ids.to(device=device)
         self._device_attention_op_scales = scales.to(device=device)
         self._device_attention_op_layer_offsets = layer_offsets.to(device=device)
-        if self.enable_swa_scratch_reuse:
-            # Lane ``layer * 2 + role`` is relative to the full per-layer output.
-            lane_pools = pool_ids.reshape(-1)
-            pool_lanes = torch.argsort(lane_pools, stable=True).to(dtype=torch.int32)
-            pool_lane_offsets = torch.zeros(self.num_pools + 1, dtype=torch.int32)
-            pool_lane_offsets[1:] = torch.cumsum(
-                torch.bincount(lane_pools, minlength=self.num_pools), dim=0
-            )
-            self._device_copy_idx_int32_staging = torch.zeros(
-                staging_capacity, dtype=torch.int32, device=device
-            )
-            self._device_attention_op_converters = torch.stack(
-                (pool_ids.to(dtype=torch.int32), scales, layer_offsets), dim=-1
-            ).to(device=device)
-            self._device_attention_op_pool_lanes = pool_lanes.to(device=device)
-            self._device_attention_op_pool_lane_offsets = pool_lane_offsets.to(device=device)
-        else:
-            self._device_copy_idx_staging = torch.zeros(
-                staging_capacity, dtype=torch.long, device=device
-            )
         self._device_attention_op_scratch_pages = scratch_pages.to(device=device)
         self._device_block_positions = torch.arange(
             self.max_blocks_per_seq,
@@ -5864,9 +5926,25 @@ class KVCacheManagerV2(BaseResourceManager):
             # Both the table and IndexMapper's int32 row map are pinned host buffers.
             source = self.host_kv_cache_block_offsets
             rows = copy_idx
+        self._write_per_layer_block_offsets(source, rows, dst_tensor, num_blocks, stream)
+
+    def _write_per_layer_block_offsets(
+        self,
+        source: torch.Tensor,
+        rows: torch.Tensor,
+        dst_tensor: torch.Tensor,
+        num_blocks: int,
+        stream: torch.cuda.Stream,
+    ) -> None:
+        num_seqs = rows.size(0)
+        # The native kernel indexes contiguous rows; a caller may supply a strided graph view.
+        output = dst_tensor
+        if not dst_tensor.is_contiguous():
+            with torch.cuda.stream(stream):
+                output = dst_tensor.new_empty((dst_tensor.size(0), num_seqs, *dst_tensor.shape[2:]))
         copy_per_layer_block_offsets_to_device(
             source,
-            dst_tensor[: self.num_attention_op_pools],
+            output,
             rows,
             self._device_attention_op_converters,
             self._device_attention_op_pool_lane_offsets,
@@ -5874,6 +5952,20 @@ class KVCacheManagerV2(BaseResourceManager):
             num_blocks,
             stream.cuda_stream,
         )
+        if output is not dst_tensor:
+            with torch.cuda.stream(stream):
+                dst_tensor[:, :num_seqs, :, :num_blocks].copy_(output[..., :num_blocks])
+
+    def _stage_per_layer_base_rows(
+        self, request_ids: List[int], num_contexts: int, copy_idx: torch.Tensor
+    ) -> None:
+        """Stage the base rows consumed by per-layer attention conversion, not by KV transfer."""
+        self._device_kv_cache_block_offsets_input.copy_(
+            self.host_kv_cache_block_offsets, non_blocking=True
+        )
+
+        if self._context_cache_policy is not None:
+            self._context_cache_policy.stage_base_rows(request_ids, num_contexts, copy_idx)
 
     def _copy_batch_block_offsets_per_layer(
         self,
@@ -5884,28 +5976,28 @@ class KVCacheManagerV2(BaseResourceManager):
         num_seqs: int,
         max_blocks: Optional[int],
     ) -> None:
-        if not self.enable_swa_scratch_reuse:
-            self._device_kv_cache_block_offsets_input.copy_(
-                self.host_kv_cache_block_offsets, non_blocking=True
-            )
-            self._device_copy_idx_staging[:num_seqs].copy_(copy_idx, non_blocking=True)
-            # Conversion tensors and staging can contain only a subclass's output layers.
-            _copy_per_layer_block_offsets_compiled(
+        dst_tensor = dst_tensor[self._page_table_rows]
+        if self._context_cache_policy is not None and not self.enable_swa_scratch_reuse:
+            # Recovery edits the attention input, not the host row used by transfer.
+            stream = torch.cuda.current_stream()
+            self._stage_per_layer_base_rows(request_ids, num_contexts, copy_idx)
+            rows = self._device_copy_idx_int32_staging[:num_seqs]
+            rows.copy_(copy_idx, non_blocking=True)
+            self._write_per_layer_block_offsets(
                 self._device_kv_cache_block_offsets_input,
-                self._device_copy_idx_staging,
-                self._device_attention_op_pool_ids,
-                self._device_attention_op_scales,
-                self._device_attention_op_layer_offsets,
-                self._device_attention_op_block_offsets_staging,
-            )
-            dst_tensor[: self.num_attention_op_pools, :num_seqs].copy_(
-                self._device_attention_op_block_offsets_staging[:, :num_seqs],
-                non_blocking=True,
+                rows,
+                dst_tensor,
+                self.max_blocks_per_seq,
+                stream,
             )
             return
-        has_scratch = num_contexts > 0 and any(
-            self.kv_cache_map[request_id].has_scratch_slots
-            for request_id in request_ids[:num_contexts]
+        has_scratch = (
+            self.enable_swa_scratch_reuse
+            and num_contexts > 0
+            and any(
+                self.kv_cache_map[request_id].has_scratch_slots
+                for request_id in request_ids[:num_contexts]
+            )
         )
         uses_device_staging = self._page_table_materializer.uses_device_staging
         if not has_scratch:
@@ -5945,11 +6037,8 @@ class KVCacheManagerV2(BaseResourceManager):
             scratch_slots,
             self._device_num_contexts,
         )
-        dst_tensor[: self.num_attention_op_pools, :num_seqs].copy_(
-            self._device_attention_op_block_offsets_staging[
-                : self.num_attention_op_pools,
-                :num_seqs,
-            ],
+        dst_tensor[:, :num_seqs].copy_(
+            self._device_attention_op_block_offsets_staging[:, :num_seqs],
             non_blocking=True,
         )
 
@@ -7715,6 +7804,145 @@ class KVCacheManagerV2(BaseResourceManager):
             raise RuntimeError(f"global layer {global_layer_id} has no explicit layer spec")
         return layer
 
+    def bind_context_cache_plan(self, plan: ContextCachePlan) -> None:
+        """Publish the per-worker policy only after every rank has accepted the native layout."""
+        error = None
+        policy = None
+        inputs = None
+        try:
+            if self._context_cache_policy is not None or self.kv_cache_map:
+                raise ValueError("Context cache plans must bind before serving any requests")
+            policy = plan.bind(self)
+            if (
+                self._use_per_layer_page_tables
+                and not self._page_table_materializer.uses_device_staging
+                and not self.enable_swa_scratch_reuse
+            ):
+                inputs = self._new_per_layer_copy_inputs(
+                    self._index_mapper_capacity * self.max_copy_beam_width,
+                    self._device_attention_op_converters.device,
+                )
+        except Exception as exc:  # noqa: BLE001 - agree on binding failures before using the worker
+            error = exc
+        _raise_on_every_rank(error, self.mapping, "Binding context cache plan")
+        if inputs is not None:
+            self._device_kv_cache_block_offsets_input, self._device_copy_idx_int32_staging = inputs
+        self._context_cache_policy = policy
+
+    def prepare_e4m3_attention_pages(self, global_layers: frozenset[int]) -> None:
+        """Publish page views only when every participating rank can bind its layout."""
+        error = None
+        bindings = ()
+        try:
+            bindings = self._bind_e4m3_attention_pages(global_layers)
+        except Exception as exc:  # noqa: BLE001 - propagate a local binding failure to every rank
+            error = exc
+        _raise_on_every_rank(error, self.mapping, "Binding E4M3 attention pages")
+        self._e4m3_attention_pages = bindings
+
+    def _bind_e4m3_attention_pages(
+        self, global_layers: frozenset[int]
+    ) -> tuple[E4m3AttentionPages | None, ...]:
+        """Validate native pool extents and build non-owning HND views before warmup."""
+        if not global_layers or self._e4m3_attention_pages:
+            raise ValueError("E4M3 page binding requires a nonempty, previously unbound layout")
+        if not self._use_per_layer_page_tables or self.layer_specs is None:
+            raise ValueError("E4M3 page binding needs explicit per-layer K/V offset tables")
+
+        # Block-table offsets address GPU hot pages, even when the manager also offloads to host.
+        gpu_roots: dict[int, int] = {}
+        for group in self.impl.pool_group_descs:
+            for pool in group.pools:
+                if pool.storage_medium != CacheTier.GPU_MEM:
+                    continue
+                root = int(pool.base_address)
+                if not root or root in gpu_roots:
+                    raise ValueError("Missing or ambiguous native GPU pool root")
+                gpu_roots[root] = int(group.num_slots) * int(pool.slot_bytes)
+        bindings: list[E4m3AttentionPages | None] = [None] * len(self.layer_specs)
+        owned_roots: dict[KVCacheLayerOwner, set[int]] = {
+            KVCacheLayerOwner.TARGET: set(),
+            KVCacheLayerOwner.DRAFT: set(),
+        }
+        bound_ids = set()
+        for local, spec in enumerate(self.layer_specs):
+            if self.layer_offsets[spec.global_layer_id] != local:
+                raise ValueError("Attention storage specs are not in local page-table order")
+            if spec.buffer_roles != (Role.KEY, Role.VALUE):
+                raise ValueError("Only plain K and V planes support this mixed storage layout")
+            if spec.global_layer_id not in global_layers and spec.dtype != DataType.BF16:
+                raise ValueError("Undeclared and draft KV layers must remain BF16")
+            root = int(
+                self.impl.get_mem_pool_base_address(local, Role.KEY, PageIndexMode.PER_LAYER)
+            )
+            v_root = int(
+                self.impl.get_mem_pool_base_address(local, Role.VALUE, PageIndexMode.PER_LAYER)
+            )
+            if root not in gpu_roots or v_root not in gpu_roots:
+                raise ValueError("Hot K/V planes must belong to native GPU pools")
+            owned_roots[spec.owner].update((root, v_root))
+            if spec.global_layer_id not in global_layers:
+                continue
+            if (
+                spec.owner is not KVCacheLayerOwner.TARGET
+                or spec.dtype != DataType.FP8
+                or spec.sliding_window_size is not None
+            ):
+                raise ValueError("Only full-attention E4M3 target layers may bind FP8 pages")
+            index, offset = self.kv_cache_pool_mapping[local].tolist()
+            if (
+                index != local
+                or offset != 0
+                or not root
+                or root % 128
+                or root != v_root
+                or root != int(self.kv_cache_pool_pointers[index, 0])
+            ):
+                raise ValueError("Attention table and physical K/V pool origins do not agree")
+            page_bytes = self.tokens_per_block * spec.num_kv_heads * spec.head_dim
+            blocks, remainder = divmod(gpu_roots[root], page_bytes)
+            if remainder or blocks <= 0:
+                raise ValueError("E4M3 pages need a GPU pool containing whole physical pages")
+            offsets = []
+            for role in (Role.KEY, Role.VALUE):
+                converter = self.impl.get_page_index_converter(local, role)
+                role_offset = int(converter.layer_offset)
+                shared = int(self.impl.get_mem_pool_base_address(local, role, PageIndexMode.SHARED))
+                if (
+                    converter.expansion != 1
+                    or role_offset < 0
+                    or role_offset >= blocks
+                    or self.impl.get_page_stride(local, role) != page_bytes
+                    or self.impl.get_page_index_upper_bound(local, role) + role_offset != blocks
+                    or shared != root + role_offset * page_bytes
+                ):
+                    raise ValueError(
+                        "KV page strides or role-relative extents disagree with the pool"
+                    )
+                offsets.append(role_offset)
+            if offsets[0] == offsets[1]:
+                raise ValueError("The K and V planes of a layer may not alias")
+            shape = (blocks, spec.num_kv_heads, self.tokens_per_block, spec.head_dim)
+            pages = convert_to_torch_tensor(TensorWrapper(root, torch.float8_e4m3fn, shape))
+            bindings[local] = E4m3AttentionPages(pages, index)
+            bound_ids.add(spec.global_layer_id)
+        if (
+            bound_ids != global_layers
+            or not owned_roots[KVCacheLayerOwner.DRAFT]
+            or owned_roots[KVCacheLayerOwner.TARGET] & owned_roots[KVCacheLayerOwner.DRAFT]
+        ):
+            raise ValueError("Missing target E4M3 layers or a separate physical draft pool")
+        return tuple(bindings)
+
+    def get_e4m3_attention_pages(self, global_layer_id: int) -> E4m3AttentionPages:
+        """Return this manager's prebound view; the caller must keep the manager alive while used."""
+        if not self._e4m3_attention_pages:
+            raise RuntimeError("E4M3 attention pages have not been prepared")
+        binding = self._e4m3_attention_pages[self.layer_offsets[global_layer_id]]
+        if binding is None:
+            raise ValueError(f"Layer {global_layer_id} has no bound E4M3 target pages")
+        return binding
+
     def get_layer_owner(self, global_layer_id: int) -> KVCacheLayerOwner:
         if self.layer_specs is not None:
             return self.get_layer_cache_spec(global_layer_id).owner
@@ -7726,6 +7954,15 @@ class KVCacheManagerV2(BaseResourceManager):
         if local_layer_id is None:
             raise KeyError(f"global layer {global_layer_id} is not local to this rank")
         return KVCacheLayerOwner.TARGET
+
+    def get_attention_page_extent(self, local_layer_id: int) -> int:
+        """Exclusive bound for the layer's K/V page indices relative to its attention pool pointer."""
+        upper = self.impl.get_page_index_upper_bound(local_layer_id, Role.KEY)
+        if self._use_per_layer_page_tables:
+            # Per-layer tables count from the pool root rather than the first page of this layer.
+            converter = self.impl.get_page_index_converter(local_layer_id, Role.KEY)
+            upper += converter.layer_offset * converter.expansion
+        return int(upper)
 
     def get_layer_dtype(self, global_layer_id: int) -> DataType:
         if self.layer_specs is None:
@@ -9340,7 +9577,11 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
-        """Resume context pages; subclasses may select model-specific reuse groups."""
+        """Resume context pages; a policy can settle its selected match before ordinary resume."""
+        if self._context_cache_policy is not None:
+            resumed = self._context_cache_policy.resume(req, kv_cache)
+            if resumed is not None:
+                return resumed
         if (
             self.mixed_precision_reuse == "strict"
             or not req.is_first_context_chunk
@@ -9652,11 +9893,43 @@ class KVCacheManagerV2(BaseResourceManager):
             directory=config.directory,
         )
 
+    def _match_context_cache(
+        self, req: LlmRequest, reuse_limit: int | None, create: ContextCacheFactory
+    ) -> tuple[_KVCache | None, int | None]:
+        """Create a suspended first-chunk match and report the length of its lookup evidence."""
+        if self._context_cache_policy is not None and self.enable_block_reuse and not req.is_dummy:
+            return self._context_cache_policy.match(req, reuse_limit, create)
+        # An empty key stream still permits future commits; None disables lookup.
+        tokens = self._context_reuse_tokens(req, reuse_limit) if self.enable_block_reuse else None
+        cache = create(tokens)
+        if cache is None:
+            return None, None
+        back_off = (
+            self.last_n
+            if (self.mixed_precision_reuse == "recompute" or req.is_context_only_request)
+            and not self.is_draft
+            else 0
+        )
+        while True:
+            # Reclaim at a block boundary so the missing window contains only this request's KV.
+            limit = self._mixed_precision_reuse_limit(req, cache, back_off)
+            if limit is None:
+                break
+            self._remove_kv_cache(req.py_request_id)
+            tokens = self._context_reuse_tokens(req, limit)
+            cache = create(tokens)
+            if cache is None:
+                return None, None
+            back_off = 0
+        return cache, len(tokens) if tokens is not None else None
+
     def prepare_context_cache(self, req: LlmRequest, reuse_limit: int | None = None) -> int | None:
         """Create/resume a context cache without touching request cursors. ``reuse_limit``
         caps the claimed depth while retaining its lookahead evidence; the returned
         match lets the scheduler check both pools agree.
         """
+        if self._context_cache_policy is not None:
+            self._context_cache_policy.check_reuse_limit(req, reuse_limit)
         if req.is_first_context_chunk:
             if self.conversation_manager is not None:
                 self.conversation_manager.prepare_request(req)
@@ -9666,16 +9939,6 @@ class KVCacheManagerV2(BaseResourceManager):
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
             if kv_cache is None:
-                if self.enable_block_reuse:
-                    # Empty (not None) for a zero limit: lookup is off, but
-                    # newly computed blocks may still be committed.
-                    tokens = self._context_reuse_tokens(req, reuse_limit)
-                else:
-                    tokens = None
-                # Taken from the augmented sequence rather than derived as
-                # prompt_len - 1, because augmentation can change the length
-                # for multimodal requests.
-                num_lookup_tokens = len(tokens) if tokens is not None else None
                 locality_domain_id = self._request_locality_domain_id(req)
                 create = functools.partial(
                     self._create_kv_cache,
@@ -9689,31 +9952,9 @@ class KVCacheManagerV2(BaseResourceManager):
                     custom_priority_callback=self._context_priority_callback(req),
                     locality_domain_id=locality_domain_id,
                 )
-                kv_cache = create(tokens)
+                kv_cache, num_lookup_tokens = self._match_context_cache(req, reuse_limit, create)
                 if kv_cache is None:
                     return None
-                # Stop at a block boundary so the window pages after it hold only what this request
-                # computes; a rematch pruned inside a block backs off to the block's start.
-                # "recompute" stops N tokens earlier, and so does a disaggregated context request:
-                # the window it sends must hold computed tokens, not empty pages. A paired draft
-                # pool stops at the boundary only; the target backs off further, and the draft
-                # then claims the target's depth.
-                back_off = (
-                    self.last_n
-                    if (self.mixed_precision_reuse == "recompute" or req.is_context_only_request)
-                    and not self.is_draft
-                    else 0
-                )
-                while (
-                    window_limit := self._mixed_precision_reuse_limit(req, kv_cache, back_off)
-                ) is not None:
-                    self._remove_kv_cache(req.py_request_id)
-                    tokens = self._context_reuse_tokens(req, window_limit)
-                    num_lookup_tokens = len(tokens)
-                    kv_cache = create(tokens)
-                    if kv_cache is None:
-                        return None
-                    back_off = 0
                 if locality_domain_id is not None:
                     # Only localized placement has a domain to honor; the non-localized
                     # path leaves locality_domain_id None and has nothing to check.
@@ -9761,8 +10002,18 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
         return kv_cache.num_committed_tokens
 
+    def draft_context_write_spans(
+        self, request_ids: Sequence[int] | None, num_contexts: int
+    ) -> dict[int, DraftContextWriteSpan] | None:
+        """Protected chunks by request ID, or None when the manager tracks no protected contexts."""
+        if self._context_cache_policy is not None:
+            return self._context_cache_policy.draft_context_write_spans(request_ids, num_contexts)
+        return None
+
     def context_replay_tokens(self, req: LlmRequest) -> int | None:
         """Pending recovery rows fixed at resume; None keeps ordinary budgeting."""
+        if self._context_cache_policy is not None:
+            return self._context_cache_policy.context_replay_tokens(req)
         return None
 
     def context_reuse_claim_limit(self, req: LlmRequest) -> int | None:
@@ -9801,6 +10052,12 @@ class KVCacheManagerV2(BaseResourceManager):
             is_draft=self.is_draft,
         )
 
+    def _first_context_position(self, req: LlmRequest, matched: int) -> int:
+        """The first prompt row to execute; normally the end of the native match."""
+        if self._context_cache_policy is not None:
+            return self._context_cache_policy.first_position(req, matched)
+        return matched
+
     def prepare_context(self, req: LlmRequest) -> bool:
         """Create/resume the cache and expose local or reserved reuse before budgeting."""
         assert not req.is_disagg_generation_init_state, (
@@ -9812,7 +10069,9 @@ class KVCacheManagerV2(BaseResourceManager):
         # First chunk only: num_committed_tokens holds at the initial prefix
         # until context end, so reapplying later would rewind the cursor.
         if req.is_first_context_chunk and self.enable_block_reuse:
-            _settle_context_cursor(req, reused, self.tokens_per_block)
+            _settle_context_cursor(
+                req, self._first_context_position(req, reused), self.tokens_per_block
+            )
         self._prepare_connector_prefix_reservation(req)
         return True
 
@@ -13406,6 +13665,8 @@ class KVCacheManagerV2(BaseResourceManager):
         close it, clear its stats exclusion and free its index slot. Calling
         this again for the same id does nothing."""
         self._clear_deferred_tracking(request_id)
+        if self._context_cache_policy is not None:
+            self._context_cache_policy.before_remove(request_id)
         kv_cache = self.kv_cache_map.pop(request_id, None)
         if kv_cache is None:
             self.impl.clear_stats_excluded(request_id)
@@ -13594,6 +13855,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
+        if self._context_cache_policy is not None:
+            self._context_cache_policy.check_request_owner(request)
         keep_cache_scope = getattr(self, "_fhr_keep_cache_scope", None)
         if isinstance(keep_cache_scope, _ForwardHotReloadKeepCacheScope) and request.is_dummy:
             # Record the dummy's pages before they return to the free pool.
@@ -14085,6 +14348,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return None
 
     def shutdown(self):
+        self._e4m3_attention_pages = ()
         try:
             self._shutdown_caches()
         finally:
@@ -14101,6 +14365,8 @@ class KVCacheManagerV2(BaseResourceManager):
             self.event_manager.shutdown()
 
     def _shutdown_caches(self) -> None:
+        if self._context_cache_policy is not None:
+            self._context_cache_policy.close()
         # impl.shutdown() raises while any cache is open, deferred ones included.
         self.enable_deferred_close(False)
         # Before the caches close: a lender waiting on a lease has to be told to stop while
@@ -14672,6 +14938,9 @@ class KVCacheManagerV2(BaseResourceManager):
         Overrides must call wait_for_input_copy before changing host page tables
         that the model's input preparation may still be copying to the device.
         """
+
+        if self._context_cache_policy is not None:
+            self._context_cache_policy.after_forward(scheduled_batch)
 
     def update_context_resources(self, scheduled_batch: ScheduledRequests):
         """Update KV cache for context requests in the current batch.
