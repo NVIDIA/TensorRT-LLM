@@ -31,7 +31,7 @@ from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
 from ..modules.logits_processor import LogitsProcessor
-from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from ..pyexecutor.kv_cache.kv_cache_manager_v2 import DraftContextWriteSpan, KVCacheManagerV2, Role
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAcceptance
 from .accept_stats import maybe_create_recorder
@@ -2337,7 +2337,7 @@ class DFlashWorker(SpecWorkerBase):
         return True
 
     def _get_ctx_paged_append(self) -> Callable[..., None]:
-        """flashinfer paged append, shared by the TRTLLM and FA4 backends."""
+        """Flashinfer paged append, shared by the TRTLLM and FA4 backends."""
         if self._ctx_paged_append is None:
             self._ctx_paged_append = get_dflash_paged_append()
         return self._ctx_paged_append
@@ -2707,6 +2707,69 @@ class DFlashWorker(SpecWorkerBase):
             project_tap=getattr(draft_model, "project_capture_tap", None),
         )
 
+    def _protected_draft_writes(
+        self,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: "DFlashSpecMetadata",
+        device: torch.device,
+    ) -> dict[int, DraftContextWriteSpan] | None:
+        manager = attn_metadata.kv_cache_manager
+        if self._ctx_unified_cache and self._ctx_kv_manager is not manager:
+            raise ValueError("Target and unified draft cache no longer have the same owner")
+        if not isinstance(manager, KVCacheManagerV2):
+            return None
+        ids, nc = attn_metadata.request_ids, attn_metadata.num_contexts
+        spans = manager.draft_context_write_spans(ids, nc)
+        if spans is None:
+            return None
+        draft_ids = spec_metadata.request_ids
+        if ids is None or draft_ids is None or list(draft_ids[:nc]) != list(ids[:nc]):
+            raise ValueError("Draft store and target page table have different request rows")
+        if not spans:
+            return None
+
+        pos = spec_metadata.host_position_ids
+        if (
+            self._ctx_kv_manager is not manager
+            or not self._ctx_unified_cache
+            or not self._ctx_paged
+            or not self._ctx_reuse_addressable
+            or self._ctx_block_tables is None
+            or self._ctx_kv_buf is None
+            or not len(self._ctx_kv_buf)
+            or any(
+                b.dtype != torch.bfloat16 or b.device != device or b.ndim != 5 or b.size(1) != 2
+                for b in self._ctx_kv_buf
+            )
+            or pos is None
+            or pos.device.type != "cpu"
+            or pos.ndim != 1
+            or pos.dtype not in (torch.int32, torch.int64)
+            or (device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        ):
+            raise ValueError(
+                "Protected draft writes require the target's live, position-addressed BF16 paged store"
+            )
+        offset = 0
+        for i, rid in enumerate(ids[:nc]):
+            count = int(attn_metadata._seq_lens[i])
+            if count < 0:
+                raise ValueError("Negative draft context length")
+            span = spans.get(rid)
+            if span is not None and (
+                span.stop - span.start != count
+                or not span.start <= span.write_from <= span.stop
+                or not torch.equal(
+                    pos[offset : offset + count],
+                    torch.arange(span.start, span.stop, dtype=pos.dtype, device="cpu"),
+                )
+            ):
+                raise ValueError("Draft context rows do not match their borrowed chunk")
+            offset += count
+        if offset != attn_metadata.num_ctx_tokens:
+            raise ValueError("Draft context rows do not cover the declared tokens")
+        return spans
+
     def _store_prefill_context(
         self,
         draft_model,
@@ -2722,8 +2785,11 @@ class DFlashWorker(SpecWorkerBase):
         and store them per-request so the draft model can use the full prompt
         as cross-attention context on subsequent gen steps.
         """
+        spans = self._protected_draft_writes(attn_metadata, spec_metadata, position_ids.device)
         num_ctx_tokens = attn_metadata.num_ctx_tokens
         if num_ctx_tokens == 0:
+            if spans:
+                raise ValueError("No context tokens for the protected draft store")
             return
 
         projected = (
@@ -2735,9 +2801,13 @@ class DFlashWorker(SpecWorkerBase):
             ctx_proj = draft_model.finish_capture_projection(projected)
         else:
             if not callable(getattr(draft_model, "project_target_hidden", None)):
+                if spans:
+                    raise RuntimeError("Protected draft context has no hidden-state projection")
                 return
             captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
             if captured_hs is None:
+                if spans:
+                    raise RuntimeError("Missing hidden states for the protected draft store")
                 return
             # Project context tokens through fc + hidden_norm
             ctx_proj = draft_model.project_target_hidden(captured_hs[:num_ctx_tokens])
@@ -2769,6 +2839,7 @@ class DFlashWorker(SpecWorkerBase):
         fused_prefill = self._fused_prefill_store if self._ctx_paged else None
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
+            span = spans.get(req_id) if spans is not None else None
             slen = int(attn_metadata._seq_lens[i])
             chunk_proj = ctx_proj[offset : offset + slen].detach()
             chunk_pos = (
@@ -2797,6 +2868,8 @@ class DFlashWorker(SpecWorkerBase):
                 )
                 is None
             ):
+                if span is not None:
+                    raise RuntimeError("No draft slot for a protected context")
                 logger.warning("DFlash: no free slots, skipping context store")
                 self._req_ctx_pos.pop(req_id, None)
                 offset += slen
@@ -2809,6 +2882,8 @@ class DFlashWorker(SpecWorkerBase):
             # (precompute_context_kv is per-token in (hidden, p)); an unpaired
             # one does not, so the slot reads from a base above it.
             start = self._ctx_store_start(cur, first_pos)
+            if span is not None and (start != first_pos or span.stop > cap):
+                raise ValueError("Protected draft context does not fit its absolute-position slot")
             if start is None:
                 # Request-level, like the overflow below: the slot is released
                 # rather than failing the batch's forward.
@@ -2841,32 +2916,32 @@ class DFlashWorker(SpecWorkerBase):
                 continue
             end = cur + slen
             actual = end - cur
-            # Anchor to the true position rather than accumulating, and advance
-            # even when the slot is full so the next chunk still reads as a
-            # continuation.
-            self._req_ctx_pos[req_id] = first_pos + slen
-            if actual > 0:
+            start = span.write_from if span is not None else cur
+            if self._ctx_paged and retention is not None:
+                start = max(start, end - retention)
+            if start < end:
                 cache_dtype = (
                     self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
                 )
-                start = cur
-                if self._ctx_paged and retention is not None:
-                    start = max(cur, end - retention)
                 kept_proj = chunk_proj[start - cur : actual].to(cache_dtype)
-                ctx_len_updates[slot] = end
-                # Manager block tables are keyed by batch position, the
-                # private arena's by slot. See _ctx_paged_index_args.
-                if fused_prefill is not None and fused_prefill(
-                    draft_model,
-                    kept_proj,
-                    start,
-                    end,
-                    i if self._ctx_block_tables is not None else slot,
-                    self._ctx_block_tables
-                    if self._ctx_block_tables is not None
-                    else self._ctx_page_table,
-                    self._ctx_kv_buf,
+                # A protected store checks the K/V pairs before it modifies the borrowed pages.
+                if (
+                    span is None
+                    and fused_prefill is not None
+                    and fused_prefill(
+                        draft_model,
+                        kept_proj,
+                        start,
+                        end,
+                        i if self._ctx_block_tables is not None else slot,
+                        self._ctx_block_tables
+                        if self._ctx_block_tables is not None
+                        else self._ctx_page_table,
+                        self._ctx_kv_buf,
+                    )
                 ):
+                    self._req_ctx_pos[req_id] = first_pos + slen
+                    ctx_len_updates[slot] = end
                     self._after_context_chunk(req_id, slot, end)
                     offset += slen
                     continue
@@ -2884,7 +2959,23 @@ class DFlashWorker(SpecWorkerBase):
                 # renumbering is exact).
                 local_pos = torch.arange(start, end, dtype=torch.long, device=kept_proj.device)
                 chunk_k, chunk_v = draft_model.precompute_context_kv(kept_proj, local_pos)
-                # chunk_k/v: [end - start, L, nkv, hd] → [L, end - start, nkv, hd]
+                if span is not None and (
+                    chunk_v is None
+                    or chunk_k.dtype != cache_dtype
+                    or chunk_v.dtype != cache_dtype
+                    or chunk_k.device != local_pos.device
+                    or chunk_v.device != local_pos.device
+                    or chunk_k.shape != chunk_v.shape
+                    or chunk_k.ndim != 4
+                    or chunk_k.size(0) != end - start
+                    or chunk_k.size(1) != len(self._ctx_kv_buf)
+                    or chunk_k.size(2) != self._ctx_kv_buf[0].size(2)
+                    or chunk_k.size(3) != self._ctx_kv_buf[0].size(4)
+                ):
+                    raise ValueError(
+                        "Protected draft store requires one BF16 K/V pair per token and layer"
+                    )
+                # chunk_k/v: [writable tokens, L, nkv, hd].
                 if self._ctx_paged:
                     # Manager block tables are keyed by batch position, the
                     # private arena's by slot. See _ctx_paged_index_args.
@@ -2899,6 +2990,10 @@ class DFlashWorker(SpecWorkerBase):
                     self._ctx_k_buf[slot, :, start:end] = chunk_k.permute(1, 0, 2, 3)
                     if chunk_v is not None:
                         self._ctx_v_buf[slot, :, start:end] = chunk_v.permute(1, 0, 2, 3)
+            # Advance the slot even if the cache retained the entire chunk.
+            self._req_ctx_pos[req_id] = first_pos + slen
+            if actual > 0:
+                ctx_len_updates[slot] = end
             self._after_context_chunk(req_id, slot, end)
             offset += slen
 
@@ -2969,6 +3064,14 @@ class DFlashWorker(SpecWorkerBase):
                 logits = raw_logits = logits.gather()
 
         if K == 0:
+            if num_contexts:
+                manager = attn_metadata.kv_cache_manager
+                if isinstance(manager, KVCacheManagerV2) and manager.draft_context_write_spans(
+                    attn_metadata.request_ids, num_contexts
+                ):
+                    raise RuntimeError(
+                        "Cannot skip drafting for a context with protected draft pages"
+                    )
             return self.skip_drafting(
                 input_ids,
                 position_ids,
