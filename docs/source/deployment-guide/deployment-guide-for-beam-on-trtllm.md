@@ -72,11 +72,11 @@ The recipes under `examples/configs/curated/` hold these settings:
 
 | Recipe | Role |
 |---|---|
-| [`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml) | Aggregated server, eager |
-| [`beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml) | Aggregated server with decode CUDA graphs and overlap scheduling |
-| [`beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml) | Disaggregated context worker |
-| [`beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml) | Disaggregated generation worker, eager |
-| [`beam-nvfp4-dflash2-fp8kv-disagg-gen-go.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-gen-go.yaml) | Disaggregated generation worker with decode CUDA graphs and overlap scheduling |
+| [`beam-nvfp4-dflash2-fp8kv-aggregated.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/feat/reflection-beam/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml) | Aggregated server, eager |
+| [`beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/feat/reflection-beam/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml) | Aggregated server with decode CUDA graphs and overlap scheduling |
+| [`beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/feat/reflection-beam/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-ctx.yaml) | Disaggregated context worker |
+| [`beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/feat/reflection-beam/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-gen.yaml) | Disaggregated generation worker, eager |
+| [`beam-nvfp4-dflash2-fp8kv-disagg-gen-go.yaml`](https://github.com/NVIDIA/TensorRT-LLM/blob/feat/reflection-beam/examples/configs/curated/beam-nvfp4-dflash2-fp8kv-disagg-gen-go.yaml) | Disaggregated generation worker with decode CUDA graphs and overlap scheduling |
 
 Each recipe selects the Beam target and its supporting pieces by name:
 
@@ -568,14 +568,14 @@ speculative decoding) does not qualify this configuration.
   parallel layouts are not qualified by these recipes.
 
 The model's implementation and generated-input regression coverage are described in the
-[Beam source README](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/_experimental/modeling_v2/models/beam/README.md).
+[Beam source README](https://github.com/NVIDIA/TensorRT-LLM/blob/feat/reflection-beam/tensorrt_llm/_torch/_experimental/modeling_v2/models/beam/README.md).
 
 ## Evaluate GSM8K accuracy
 
 `examples/llm-api/eval_gsm8k.py` asks the first N questions (1 to 1319) of the pinned GSM8K test
 split through `/v1/chat/completions` and scores the final answers. Stage the dataset at revision
 `cc7b047b6e5bb11b4f1af84efc572db110a51b3c` as described in
-[the evaluator README](https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md).
+[the evaluator README](https://github.com/NVIDIA/TensorRT-LLM/blob/feat/reflection-beam/examples/llm-api/gsm8k_eval/README.md).
 
 Against a running deployment (endpoint mode needs only `requests` and `pyarrow` on the client and
 never starts or stops the server). The disaggregated router does not list its models, so name the
