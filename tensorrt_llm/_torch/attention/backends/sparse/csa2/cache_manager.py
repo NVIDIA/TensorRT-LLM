@@ -362,6 +362,7 @@ class CSA2CacheManager(KVCacheManagerV2):
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     requires_embedded_dspark_kv_match = True
     describes_own_target_layers = True
+    _supports_defer_decode_resize = True
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -1305,8 +1306,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         mappings, from a device snapshot of the host base rows of every pool.
         ``batch_page_table`` and ``batch_pages_allocated`` read the result. With
         ``swa_out`` (int32 ``[SWA tables, requests, width]``, unit column stride),
-        the leading SWA tables go there instead, and ``batch_page_table`` must not
-        read them. A generation-only batch with unchanged conversion inputs and
+        the converter writes the leading SWA tables there. ``batch_page_table``
+        can read them only when the destination aliases the manager's SWA prefix.
+        A generation-only batch with unchanged conversion inputs and
         ``swa_out`` keeps the previous tables (returns None), and one whose inputs changed
         for a few rows only converts those rows. Each row converts only the columns that
         may hold a page before or after the call, the rest stays BAD_PAGE_INDEX, and the
@@ -1321,6 +1323,10 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._batch_page_tables = self._device_batch_page_tables[:, :count]
         self._batch_scratch = None
         stream = self._wait_for_page_table_conversion()
+        # Direct callers can supply a view without claiming the destination first.
+        if swa_out is not None and self._block_offsets_live.invalidate_overlaps((swa_out,)):
+            self._swa_publication = None
+            swa_live = None
         reset_swa = swa_out is not None and swa_live is None
         if reset_swa:
             # A new or overlapping view may hold another batch's pages. Clearing
@@ -1377,6 +1383,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         live = self._live_columns(caches, scratch)
         bound = np.maximum(live, self._table_live[:count])
         if swa_out is None:
+            # Revoke overlapping publications before a direct conversion can write.
+            if self._block_offsets_live.invalidate_overlaps((self._batch_page_tables,)):
+                self._swa_publication = None
             np.maximum(bound, self._swa_table_live[:count], out=bound)
         else:
             np.maximum(bound, swa_live, out=bound)
@@ -1403,6 +1412,12 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._table_live[:count] = live
         if swa_out is None:
             self._swa_table_live[:count] = live
+        elif swa_out.untyped_storage().data_ptr() == self._device_batch_page_tables.data_ptr():
+            if swa_out.is_set_to(self._batch_page_tables[: self._batch_swa_layers]):
+                self._swa_table_live[:count] = live
+            else:
+                # A shifted view writes different rows. A narrow view leaves the old suffix.
+                self._swa_table_live.fill(self.max_blocks_per_seq)
         self._batch_caches = batch_caches
         self._batch_conversion_inputs = inputs
         return live
@@ -1421,7 +1436,14 @@ class CSA2CacheManager(KVCacheManagerV2):
             with self.page_table_read():
                 yield
             return
-        if self._block_offsets_live.invalidate_overlaps(targets):
+        writes_internal = any(
+            t.untyped_storage().data_ptr() == self._device_batch_page_tables.data_ptr()
+            for t in targets
+        )
+        if writes_internal:
+            # A metadata copy may extend a row beyond its last converted bound.
+            self._swa_table_live.fill(self.max_blocks_per_seq)
+        if self._block_offsets_live.invalidate_overlaps(targets) or writes_internal:
             self._batch_conversion_inputs = None
             self._swa_publication = None
         with self.page_table_read():
@@ -2028,6 +2050,8 @@ class CSA2CacheManager(KVCacheManagerV2):
         specs = [
             (layer, CSA2CacheRole.SWA) for layer in self.pp_layers if self.has_swa_cache(layer)
         ]
+        self._batch_swa_layers = len(specs)
+        self._shared_kv_block_offsets: torch.Tensor | None = None
         for role in (
             CSA2CacheRole.GLOBAL,
             CSA2CacheRole.COMPRESSOR_KV,
@@ -2143,6 +2167,31 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._block_offsets_live = PageTableBounds(
             track_overlaps=True, allow_same_view=self._use_delta_tables
         )
+
+    def _csa2_block_offsets_view(self, sequences: int) -> torch.Tensor | None:
+        """Return the manager's SWA prefix for eager and graph prepares.
+
+        Args:
+            sequences: Number of sequence rows required in every local layer.
+
+        Returns:
+            A one-plane view with the manager's layer stride, or None if the
+            manager cannot supply all layers and rows without block reuse.
+        """
+        tables = self._device_batch_page_tables
+        layers = self._batch_swa_layers
+        if not (
+            not self.enable_block_reuse
+            and 0 < layers == self.num_attention_op_pools
+            and 0 < sequences <= tables.shape[1]
+            and tables.shape[2] == self.max_blocks_per_seq
+        ):
+            return None
+        offsets = self._shared_kv_block_offsets
+        if offsets is None or offsets.shape[1] != sequences:
+            # Owner and draft tables follow the SWA prefix. Exclude them from padding.
+            offsets = self._shared_kv_block_offsets = tables[:layers, :sequences].unsqueeze(2)
+        return offsets
 
     def batch_block_table_key(self, request_ids) -> None:
         """None: every steady decode step converts the tables again (copy_batch_block_offsets)."""

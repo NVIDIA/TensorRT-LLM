@@ -52,6 +52,7 @@ from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkingPolicy,
     KvCacheConfig,
+    KvCacheConnectorAdmissionConfig,
 )
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -89,6 +90,8 @@ class FakeConnectorManager:
         self.capacity_only = False
         self.accepts_cache_tiers_below_gpu = False
         self.enable_attention_dp = False
+        # Each admission-time query test turns it on.
+        self.admission_query_capable = False
         self.reservations = {}
         self.reservation_requests = {}
         self.next_reservation_id = 1
@@ -387,7 +390,7 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
     manager, connector
 ) -> None:
     """A post-selection connector shift must keep the final window within the
-    scheduler's token charge, preserve bidirectional MM runs, and use only
+    sized chunk length, preserve bidirectional MM runs, and use only
     ready MM encoder items, while still honouring safe hits that cover an
     oversized run and leave a fitting text suffix."""
 
@@ -629,7 +632,115 @@ def test_connector_shift_preserves_bidirectional_runs_and_encoder_readiness(
     finally:
         connector.prefix_reservations_enabled = False
 
-    # 6. Warm local KV cache match ending inside a bidirectional MM run must
+    # 6. Admission-time connector queries (`cover_admission_offer`) share
+    # `_shifted_chunk_end` without clamping on pre-encoder item readiness: a
+    # run-splitting offer must not pre-grow pages, a safe offer whose shifted
+    # MM item finishes encoding before commit must keep its pages under KV
+    # pressure, and an item that remains unready at commit is clamped by
+    # `_reserve_connector_prefix` without re-querying.
+    connector.admission_query_capable = True
+    try:
+        adm_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=64,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            connector_admission=KvCacheConnectorAdmissionConfig(),
+        )
+        # 6a. Offer=64 splits [48, 112); initial chunk snaps down to 32.
+        connector.num_matched = 64
+        adm_split = make_mm_request(27, 224, [(48, 112)], item_ready=[True])
+        out = adm_sched.schedule_request([adm_split], set())
+        assert out.context_requests == [adm_split]
+        assert adm_split.context_chunk_size == 32
+        assert manager.kv_cache_map[27].capacity == 32
+        queries_before = len(connector.queries)
+        run(manager, adm_split)
+        assert len(connector.queries) == queries_before
+        assert adm_split.context_current_position == 0
+        assert adm_split.context_chunk_size == 32
+        manager.free_resources(adm_split)
+
+        # 6b. Readiness transition under KV pressure: leave exactly 7 free
+        # blocks (224 tokens) in the real pool. Offer=160 shifts the 64-token
+        # chunk to [160, 224) across run [160, 192), which is still unready at
+        # admission. Admission must reserve all 224 tokens so a competing
+        # 64-token request cannot take those pages before the encoder marks
+        # item 1 ready for commit.
+        pressure_sched = KVCacheV2Scheduler(
+            max_batch_size=4,
+            max_num_tokens=128,
+            kv_cache_manager=manager,
+            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+            connector_admission=KvCacheConnectorAdmissionConfig(),
+        )
+        blocker = manager.impl.create_kv_cache()
+        scheduled_pressure: list[LlmRequest] = []
+        try:
+            available_blocks = manager.get_num_free_blocks()
+            assert blocker.resume(manager._stream.cuda_stream)
+            for num_blocks in range(1, available_blocks + 2):
+                if not blocker.resize(num_blocks * TOKENS_PER_BLOCK):
+                    break
+            else:
+                pytest.fail("The blocker did not exhaust the resolved KV pool")
+            held_blocks = num_blocks - 1
+            assert held_blocks > 7
+            assert blocker.resize((held_blocks - 7) * TOKENS_PER_BLOCK)
+
+            connector.num_matched = 160
+            adm_ready = make_mm_request(28, 224, [(80, 152), (160, 192)], item_ready=[False, False])
+            competitor = LlmRequest(
+                request_id=29,
+                max_new_tokens=4,
+                input_tokens=list(range(1000, 1064)),
+                sampling_config=SamplingConfig(1),
+                is_streaming=False,
+            )
+            out = pressure_sched.schedule_request([adm_ready, competitor], set())
+            scheduled_pressure = list(out.context_requests)
+            assert out.context_requests == [adm_ready]
+            assert adm_ready.context_chunk_size == 64
+            assert manager.kv_cache_map[28].capacity == 224
+            assert manager.kv_cache_map[28].history_length == 0
+            queries_before = len(connector.queries)
+            adm_ready.py_mm_encoder_state.item_ready[1] = True
+            run(manager, adm_ready)
+            assert len(connector.queries) == queries_before
+            assert adm_ready.context_current_position == 160
+            assert adm_ready.context_chunk_size == 64
+            assert manager.kv_cache_map[28].history_length == 160
+            assert connector.commits[-1] == (28, 160, False)
+        finally:
+            for req in scheduled_pressure:
+                manager.free_resources(req)
+            blocker.close()
+
+        # 6c. Still-unready item at commit: offer=64 shifts to [64, 128) across
+        # [66, 90) and [92, 120), so admission books 128 tokens, and commit
+        # clamps to [64, 92) when item 1 remains unready.
+        connector.num_matched = 64
+        adm_still_unready = make_mm_request(
+            30, 224, [(66, 90), (92, 120)], item_ready=[True, False]
+        )
+        out = adm_sched.schedule_request([adm_still_unready], set())
+        assert out.context_requests == [adm_still_unready]
+        assert adm_still_unready.context_chunk_size == 64
+        assert manager.kv_cache_map[30].capacity == 128
+        assert manager.kv_cache_map[30].history_length == 0
+        queries_before = len(connector.queries)
+        run(manager, adm_still_unready)
+        assert len(connector.queries) == queries_before
+        assert adm_still_unready.context_current_position == 64
+        assert adm_still_unready.context_chunk_size == 28
+        assert manager.kv_cache_map[30].history_length == 64
+        manager.free_resources(adm_still_unready)
+    finally:
+        connector.admission_query_capable = False
+
+    # 7. Warm local KV cache match ending inside a bidirectional MM run must
     # rematch down to a safe block boundary (updating the real cache's
     # num_committed_tokens, not only the Python cursor) before connector
     # reservations are evaluated.
@@ -1764,3 +1875,110 @@ def test_external_prefix_backoff_recomputes_unsafe_block(
         manager.free_resources(request)
     finally:
         manager.shutdown()
+
+
+# -- admission-time connector queries ----------------------------------------------
+
+
+def _admission_scheduler(manager: KVCacheManagerV2, **kwargs):
+    """A real KVCacheV2Scheduler that admits one-block context chunks."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
+
+    return KVCacheV2Scheduler(
+        max_batch_size=4,
+        max_num_tokens=TOKENS_PER_BLOCK,
+        kv_cache_manager=manager,
+        scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, TOKENS_PER_BLOCK),
+        **kwargs,
+    )
+
+
+def test_admission_books_a_shifting_offer_on_real_pages(
+    manager: KVCacheManagerV2, connector: FakeConnectorManager
+) -> None:
+    """The window an offer moves the chunk to is allocated while the request is admitted."""
+    connector.num_matched = 64
+    connector.admission_query_capable = True
+    request = make_request()
+    scheduler = _admission_scheduler(manager, connector_admission=KvCacheConnectorAdmissionConfig())
+
+    output = scheduler.schedule_request([request], set())
+
+    assert [req.py_request_id for req in output.context_requests] == [request.py_request_id]
+    kv_cache = manager.kv_cache_map[request.py_request_id]
+    assert kv_cache.capacity >= 64 + TOKENS_PER_BLOCK
+    # Only the capacity moved: the served prefix is placed in prepare_resources.
+    assert kv_cache.history_length == 0
+    assert connector.queries == [(request.py_request_id, 0)]
+    assert scheduler.uncharged_park_ids == frozenset()
+
+    run(manager, request)
+
+    # The admission-time answer was used, not asked again.
+    assert connector.queries == [(request.py_request_id, 0)]
+    assert request.context_current_position == 64
+    assert request.context_chunk_size == TOKENS_PER_BLOCK
+    assert kv_cache.history_length == 64
+    assert connector.commits == [(request.py_request_id, 64, False)]
+
+
+def test_admission_without_pages_for_the_window_is_admitted_in_the_same_pass() -> None:
+    """A first chunk whose shifted window does not fit keeps its real pages and runs in the same pass."""
+    connector = FakeConnectorManager(num_matched=64)
+    connector.admission_query_capable = True
+    torch.cuda.init()
+    gc.collect()
+    torch.cuda.empty_cache()
+    manager = make_manager(
+        connector,
+        # The request resumes into a nearly full pool.
+        kv_cache_config=KvCacheConfig(
+            max_tokens=2048, enable_block_reuse=True, max_util_for_resume=1.0
+        ),
+    )
+    blocker = None
+    try:
+        # Leave exactly one free block: the one-block chunk fits, the window
+        # its offer moves it to does not.
+        available_blocks = manager.get_num_free_blocks()
+        blocker = manager.impl.create_kv_cache()
+        assert blocker.resume(manager._stream.cuda_stream)
+        for num_blocks in range(1, available_blocks + 2):
+            if not blocker.resize(num_blocks * TOKENS_PER_BLOCK):
+                break
+        else:
+            pytest.fail("The blocker did not exhaust the resolved KV pool")
+        held_blocks = num_blocks - 1
+        assert held_blocks > 1
+        assert blocker.resize((held_blocks - 1) * TOKENS_PER_BLOCK)
+
+        request = make_request()
+        scheduler = _admission_scheduler(
+            manager, connector_admission=KvCacheConnectorAdmissionConfig()
+        )
+
+        output = scheduler.schedule_request([request], set())
+
+        # Admitted with the pages its chunk holds; nothing is released.
+        assert [req.py_request_id for req in output.context_requests] == [request.py_request_id]
+        assert request.py_request_id in manager.kv_cache_map
+        assert connector.forgotten == []
+        assert connector.queries == [(request.py_request_id, 0)]
+
+        run(manager, request)
+
+        # The admission-time answer was used, not asked again.
+        assert connector.queries == [(request.py_request_id, 0)]
+        # The shifted window cannot grow and the capped fallback cannot advance.
+        assert connector.commits == [(request.py_request_id, 0, False)]
+        assert request.context_current_position == 0
+        manager.free_resources(request)
+    finally:
+        if blocker is not None:
+            blocker.close()
+        manager.shutdown()
+        del manager
+        gc.collect()
+        torch.cuda.empty_cache()

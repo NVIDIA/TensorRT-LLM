@@ -500,6 +500,11 @@ meta-models/Muse-Spark-Open-816B-A42B-NVFP4:
     kv_cache_quant_algo: FP8
     spec_dec_algo: SA
     accuracy: 94.81
+  # DFlash2 (examples/musespark_open/spec_dflash.yaml): 94.62 in each of two runs.
+  - quant_algo: NVFP4
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DFlash
+    accuracy: 94.62
 # Nemotron Shortcut, four GB300 GPUs, dense TP4 and MoE TP2 x EP2.
 # References average both exact-match filters on all 1319 questions
 # with raw five-shot prompts and greedy decoding.
@@ -528,11 +533,6 @@ mistralai/Ministral-8B-Instruct-2410:
   - quant_algo: FP8
     kv_cache_quant_algo: FP8
     accuracy: 78.35
-mistralai/Mistral-Small-3.1-24B-Instruct-2503:
-  - accuracy: 89.23
-  - quant_algo: FP8
-    kv_cache_quant_algo: FP8
-    accuracy: 89.23
 openai/gpt-oss-120b:
   - accuracy: 90.3
 openai/gpt-oss-20b:
@@ -674,10 +674,6 @@ nvidia/MiniMax-M3-NVFP4:
     spec_dec_algo: Eagle3
     accuracy: 90.485
 
-zai-org/GLM-4.7:
-  # B200 TP8/EP8 MTP baseline over the full 1319-sample split.
-  - spec_dec_algo: MTP
-    accuracy: 94.352
 zai-org/GLM-5-FP8:
   - accuracy: 78.0
   - quant_algo: FP8_BLOCK_SCALES
@@ -726,6 +722,17 @@ zai-org/GLM-5.3-Flash:
     kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 92.87
+Amazon-FMR/Ergo:
+  # Chat protocol with the thinking span, 8192 output tokens, all 1319 samples, flexible
+  # extraction, from CUDA graphs. GB300: TEP4 95.00, DEP4 94.24, TEP8 on two trays 95.00,
+  # DEP8 on two trays 94.92, DEP16 on four trays 94.84. B300: TEP4 94.69.
+  - quant_algo: W4A8_MXFP4_MXFP8
+    accuracy: 95.0
+  # With DSpark at eight draft tokens over an FP8 KV cache: 94.77.
+  - quant_algo: W4A8_MXFP4_MXFP8
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    accuracy: 94.77
 mistralai/Mistral-Large-4-1T-A52B:
   # The ModelOpt MIXED_PRECISION export (NVFP4 routed experts, FP8 128x128 block linears), FP8
   # latent KV cache, set on an earlier NVFP4 checkpoint than the released one. Measured on an

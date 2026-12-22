@@ -140,11 +140,17 @@ def _dwdp_launch_rules() -> list[dict]:
     to runtime validation, so no rule requires a field.
     """
 
-    def when(dwdp: dict, **then: dict) -> dict:
+    def when(
+        dwdp: dict,
+        *,
+        if_props: dict[str, dict] | None = None,
+        if_required: tuple[str, ...] = (),
+        **then: dict,
+    ) -> dict:
         return {
             "if": {
-                "properties": {"dwdp_config": {"type": "object", **dwdp}},
-                "required": ["dwdp_config"],
+                "properties": {"dwdp_config": {"type": "object", **dwdp}, **(if_props or {})},
+                "required": ["dwdp_config", *if_required],
             },
             "then": {"properties": then},
         }
@@ -156,6 +162,15 @@ def _dwdp_launch_rules() -> list[dict]:
         }
 
     unset = {"type": "null"}
+    standalone_dwdp = dwdp_fields(("enable_experts",), enable_experts=False)
+    dspark_context_kv_only = {
+        "type": "object",
+        "properties": {
+            "decoding_type": {"const": "DSpark"},
+            "context_kv_only": {"const": True},
+        },
+        "required": ["decoding_type", "context_kv_only"],
+    }
     return [
         # Expert DWDP (enable_experts, True by default): a DWDP group of complete model replicas,
         # no CUDA graphs.
@@ -174,10 +189,10 @@ def _dwdp_launch_rules() -> list[dict]:
             prefill_cuda_graph_backend={"const": "disabled"},
             sleep_config=unset,
             lora_config=unset,
-            speculative_config=unset,
+            speculative_config=_nullable(dspark_context_kv_only),
             enable_locality_domains={"const": False},
             pipeline_parallel_size={"const": 1},
-            context_parallel_size={"const": 1},
+            context_parallel_size={"minimum": 1},
         ),
         # Attached to expert DWDP: tensor parallel size 1, the overlap scheduler off.
         when(
@@ -185,10 +200,42 @@ def _dwdp_launch_rules() -> list[dict]:
             tensor_parallel_size={"const": 1},
             disable_overlap_scheduler={"const": True},
         ),
-        # Standalone on an attention-DP instance.
+        # Standalone on a Ulysses context-parallel instance (context_parallel_size > 1).
         when(
-            dwdp_fields(("enable_experts",), enable_experts=False),
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"minimum": 2}},
+            if_required=("context_parallel_size",),
+            cp_config={
+                "type": "object",
+                "properties": {"cp_type": {"const": "ULYSSES"}},
+            },
+            enable_attention_dp={"const": False},
+            tensor_parallel_size={"const": 1},
+        ),
+        # Standalone with context_parallel_size explicitly 1: attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"context_parallel_size": {"const": 1}},
+            if_required=("context_parallel_size",),
             tensor_parallel_size={"minimum": 2},
+            enable_attention_dp={"const": True},
+        ),
+        # Standalone with attention DP enabled (including when context_parallel_size is omitted
+        # or inherited in a disaggregated worker): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"enable_attention_dp": {"const": True}},
+            if_required=("enable_attention_dp",),
+            context_parallel_size={"const": 1},
+            tensor_parallel_size={"minimum": 2},
+        ),
+        # Standalone with tensor_parallel_size > 1 (including when context_parallel_size is
+        # omitted or inherited): must be an attention-DP instance.
+        when(
+            standalone_dwdp,
+            if_props={"tensor_parallel_size": {"minimum": 2}},
+            if_required=("tensor_parallel_size",),
+            context_parallel_size={"const": 1},
             enable_attention_dp={"const": True},
         ),
     ]
@@ -275,17 +322,22 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
-    # RemoteCacheConfig.validate_remote_cache().
+    # RemoteCacheConfig.validate_remote_cache() and RemoteDonorConfig._check_ranks().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},
         {"required": ["level"], "properties": {"level": {"type": "object"}}},
     ]
-    # KvCacheConfig.validate_remote_cache_config() and validate_defer_generation_only_release().
+    for branch in definitions["RemoteDonorConfig"]["properties"]["ranks"]["anyOf"]:
+        if branch.get("type") == "array":
+            branch.update(minItems=1, uniqueItems=True)
+    # KvCacheConfig.validate_remote_cache_config(), validate_defer_generation_only_release(),
+    # and validate_v2_host_scheduling_options().
     kv_v2 = {"properties": {"use_kv_cache_manager_v2": {"not": {"const": False}}}}
     definitions["KvCacheConfig"].setdefault("allOf", []).extend(
         [
             when(_is_set_to("remote_cache_config", {"type": "object"}), kv_v2),
             when(_is_set_to("defer_generation_only_release", {"const": True}), kv_v2),
+            when(_is_set_to("disagg_gen_prealloc_tokens", {"exclusiveMinimum": 0}), kv_v2),
             when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),
                 {
@@ -316,6 +368,11 @@ def _cross_field_rules(definitions: dict) -> None:
     )
     # AttentionDpConfig.validate_attention_dp_config().
     home_wait = _is_set_to("kv_cache_routing_home_wait_rounds", {"type": "integer"})
+    work_aware_exclusive = (
+        "enable_kv_cache_aware_routing",
+        "kv_cache_routing_conversation_affinity",
+        "enable_kv_balanced_admission",
+    )
     definitions["AttentionDpConfig"].setdefault("allOf", []).extend(
         [
             when(home_wait, _is_set_to("kv_cache_routing_conversation_affinity", {"const": True})),
@@ -326,6 +383,11 @@ def _cross_field_rules(definitions: dict) -> None:
                         "kv_cache_routing_strict_conversation_affinity": {"not": {"const": True}}
                     }
                 },
+            ),
+            # enable_work_aware_routing excludes the other routing modes.
+            when(
+                _is_set_to("enable_work_aware_routing", {"const": True}),
+                {"properties": {name: {"not": {"const": True}} for name in work_aware_exclusive}},
             ),
         ]
     )

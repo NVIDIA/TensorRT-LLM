@@ -2709,6 +2709,9 @@ class SpecWorkerBase(nn.Module, ABC):
     def snapshot_managed_draft_history(self) -> None:
         """Runtime hook after each non-warmup forward for such a worker; a no-op by default."""
 
+    def release_ctx_buffers(self) -> None:
+        """Release worker-owned context cache arenas on terminal executor teardown; a no-op by default."""
+
     def _commit_accepted_base_state(self,
                                     acceptance: SpeculativeAcceptance) -> None:
         """Have the cache keep the state written for the accepted tokens."""

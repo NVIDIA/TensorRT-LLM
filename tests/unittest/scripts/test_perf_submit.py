@@ -908,3 +908,152 @@ def test_example_server_config_copies_a_null_ctx_kv_transfer_timeout(
     )
     assert config["context_servers"].get("cache_transceiver_config") == expected
     assert "cache_transceiver_config" not in config["generation_servers"]
+
+
+@pytest.mark.cpu_only
+def test_resolve_remote_cache_accounts_for_donor_ranks(
+    example_submit_module: ModuleType,
+) -> None:
+    """`level.expected.num_donors` counts only donating ranks in `donor.ranks` per server."""
+    gib = 1 << 30
+    worker_config = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [0, 2, 6]},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [0, 2, 4, 6]},
+                    "level": {"size": 16 * gib},
+                }
+            }
+        },
+    }
+    # ctx: 2 servers * 2 in-range ranks ({0, 2} < 4) = 4 donating ranks;
+    # gen: 3 servers * 4 in-range ranks ({0, 2, 4, 6} < 8) = 12 donating ranks.
+    # claim_size still sums over all ranks: (2 * 4) * 32 GiB + (3 * 8) * 16 GiB = 640 GiB.
+    example_submit_module.resolve_remote_cache(
+        worker_config,
+        {"ctx": (2, 4), "gen": (3, 8)},
+        "/shared/kvcm2_remote",
+    )
+    expected = {"num_donors": 16, "claim_size": 640 * gib}
+    assert worker_config["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"] == (
+        expected
+    )
+    assert worker_config["gen"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"] == (
+        expected
+    )
+
+    # Explicit ranks=None donates from all ranks, and explicit level.expected override is preserved.
+    explicit_override = {"num_donors": 99, "claim_size": 99 * gib}
+    worker_config_override = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [2, 3]},
+                    "level": {"size": 32 * gib, "expected": dict(explicit_override)},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": None},
+                    "level": {"size": 16 * gib},
+                }
+            }
+        },
+    }
+    example_submit_module.resolve_remote_cache(
+        worker_config_override,
+        {"ctx": (2, 4), "gen": (3, 8)},
+        "/shared/kvcm2_remote",
+    )
+    assert (
+        worker_config_override["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]["expected"]
+        == explicit_override
+    )
+    assert worker_config_override["gen"]["kv_cache_config"]["remote_cache_config"]["level"][
+        "expected"
+    ] == {"num_donors": 28, "claim_size": 640 * gib}
+
+    # External rendezvous directory with 0 job-local donors is left untouched.
+    worker_config_external = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "directory": "/external/shared_donors",
+                    "donor": {"size": 64 * gib, "ranks": [8]},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "directory": "/external/shared_donors",
+                    "level": {
+                        "size": 16 * gib,
+                        "expected": {"num_donors": 1, "claim_size": 16 * gib},
+                    },
+                }
+            }
+        },
+    }
+    example_submit_module.resolve_remote_cache(
+        worker_config_external,
+        {"ctx": (2, 4), "gen": (1, 4)},
+        "/shared/kvcm2_remote",
+    )
+    assert (
+        "expected"
+        not in worker_config_external["ctx"]["kv_cache_config"]["remote_cache_config"]["level"]
+    )
+    assert worker_config_external["gen"]["kv_cache_config"]["remote_cache_config"]["level"][
+        "expected"
+    ] == {"num_donors": 1, "claim_size": 16 * gib}
+
+    # Job-local directory with 0 donating ranks and no explicit expected fails fast.
+    worker_config_zero_donors = {
+        "ctx": {
+            "kv_cache_config": {
+                "remote_cache_config": {
+                    "donor": {"size": 64 * gib, "ranks": [8]},
+                    "level": {"size": 32 * gib},
+                }
+            }
+        },
+        "gen": {"kv_cache_config": {}},
+    }
+    with pytest.raises(ValueError, match="0 donating ranks"):
+        example_submit_module.resolve_remote_cache(
+            worker_config_zero_donors,
+            {"ctx": (2, 4), "gen": (1, 4)},
+            "/shared/kvcm2_remote",
+        )
+
+    # Invalid donor.ranks values are rejected before writing worker YAML.
+    for bad_ranks in ([], [1, 1], [-1], [True], 2, "0,2"):
+        worker_config_bad = {
+            "ctx": {
+                "kv_cache_config": {
+                    "remote_cache_config": {
+                        "donor": {"size": 64 * gib, "ranks": bad_ranks},
+                        "level": {"size": 32 * gib},
+                    }
+                }
+            },
+            "gen": {"kv_cache_config": {}},
+        }
+        with pytest.raises(ValueError, match="nonempty list of unique non-negative"):
+            example_submit_module.resolve_remote_cache(
+                worker_config_bad,
+                {"ctx": (1, 4), "gen": (1, 4)},
+                "/shared/kvcm2_remote",
+            )

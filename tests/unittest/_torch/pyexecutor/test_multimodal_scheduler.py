@@ -2054,6 +2054,20 @@ def test_wrapper_forwards_ctx_demote_threshold() -> None:
     assert scheduler.ctx_demote_uncached_tokens == 7
 
 
+def test_wrapper_forwards_uncharged_park_ids() -> None:
+    assert _scheduler(max_batch_size=1, max_num_tokens=10).uncharged_park_ids == frozenset()
+
+    scheduler, _ = _make_v2_multimodal_scheduler(
+        kv_capacity=0,
+        max_num_tokens=10,
+        encoder_max_num_tokens=4,
+        encoder_batch_size=1,
+    )
+    _inner_v2_scheduler(scheduler)._uncharged_park_ids = frozenset({3})
+    # PyExecutor reads this to keep parks out of batch waiting and to check that each one parked.
+    assert scheduler.uncharged_park_ids == frozenset({3})
+
+
 @pytest.mark.parametrize("scheduler_cls", [MultimodalScheduler, MultimodalEagerEncoderScheduler])
 @pytest.mark.parametrize("prompt_len", [11, 15, 19, 20, 21, 25, 29])
 def test_prepared_v2_windows_finish_with_one_item_of_output_capacity(scheduler_cls, prompt_len):

@@ -4529,6 +4529,7 @@ def _make_batch_wait_executor(
     executor.inflight_req_ids = set()
     executor.scheduler = Mock(spec=["schedule_request", "take_lost_kv_requests"])
     executor.scheduler.take_lost_kv_requests.return_value = []
+    executor.scheduler.uncharged_park_ids = frozenset()
     executor.global_rank = 0
     return executor
 
@@ -4871,6 +4872,60 @@ class TestScheduleBatchWaiting:
             _schedule_batch_wait(executor, [ctx], [gen])
             executor._maybe_log_batch_wait_stats(force=True)
         mock_logger.info.assert_not_called()
+
+
+class TestScheduleUnchargedParks:
+    """`_schedule` with uncharged parks, which leave the batch before the forward pass.
+
+    Batch waiting and the context-MLA KV-length cap count only the charged
+    chunks. The parks stay in the batch, in order, for `prepare_resources`.
+    """
+
+    def test_a_park_does_not_end_a_hold_on_tokens(self):
+        executor = _make_batch_wait_executor(timeout_iters=3, ratio=0.5, max_num_tokens=8128)
+        park = _make_batch_wait_ctx(1, chunk=8000, remaining=8000)
+        charged = _make_batch_wait_ctx(2, chunk=100, remaining=100)
+        gen = _make_batch_wait_gen(100)
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        # Counted, the park's 8000 tokens would pass the 4064-token threshold.
+        assert _schedule_batch_wait(executor, [park, charged], [gen]) == [park]
+        assert charged.py_batch_wait_iters == 1
+        assert executor.batch_wait_iter_log == "batch_wait_hold = 1, "
+        # The executor releases the park without a counter, so no hold waits for it later.
+        assert park.py_batch_wait_iters == executor.batch_wait_timeout_iters + 1
+        assert executor._batch_wait_stats["release_tokens"] == 0
+
+        # Its load landed: the request comes back charged, and batch waiting does not hold it.
+        executor.scheduler.uncharged_park_ids = frozenset()
+        park.is_first_context_chunk = False
+        park.context_chunk_size = park.context_remaining_length = 100
+        assert _schedule_batch_wait(executor, [park, charged], [gen]) == [park, charged]
+
+    def test_parks_beside_generation_hold_nothing(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        park = _make_batch_wait_ctx(1)
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        assert _schedule_batch_wait(executor, [park], [_make_batch_wait_gen(100)]) == [park]
+        assert park.py_batch_wait_iters == executor.batch_wait_timeout_iters + 1
+        assert executor.batch_wait_iter_log == ""
+        assert executor._batch_wait_stats["held_iters"] == 0
+
+    def test_the_kv_length_cap_counts_only_charged_chunks(self):
+        """A park's attended KV does not push a charged chunk out; the cap still trims the rest."""
+        executor = _make_batch_wait_executor(timeout_iters=0, ratio=0)
+        # The real cap, not the stub's identity.
+        del executor._cap_context_by_total_kv_len
+        executor._get_ctx_mla_kv_len_cap = lambda: 1000
+        park = _make_batch_wait_ctx(1, chunk=900, remaining=900)
+        first = _make_batch_wait_ctx(2, chunk=600, remaining=600)
+        second = _make_batch_wait_ctx(3, chunk=600, remaining=600)
+        for req in (park, first, second):
+            req.orig_prompt_len = req.context_remaining_length
+        executor.scheduler.uncharged_park_ids = frozenset({park.py_request_id})
+
+        assert _schedule_batch_wait(executor, [park, first, second], []) == [park, first]
 
 
 # ---------------------------------------------------------------------------

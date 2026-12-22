@@ -481,6 +481,16 @@ class RequestScheduler(ABC):
         """Long-prefill demotion threshold in uncached tokens; 0 (the default) when off."""
         return 0
 
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        """Ids of the context requests that the last pass admitted with a 0-token charge.
+
+        Each one parks for an asynchronous KV connector load and leaves the batch
+        before the forward pass. Only the KV cache manager V2 scheduler admits
+        such requests; the default has none.
+        """
+        return frozenset()
+
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         """Return and reset the holds since the last call: gen-init cap, gen-init transfer budget,
         decoder-tail hold passes, and requests whose final window was held."""
@@ -869,6 +879,10 @@ class MultimodalScheduler(RequestScheduler):
     @property
     def ctx_demote_uncached_tokens(self) -> int:
         return self.scheduler.ctx_demote_uncached_tokens
+
+    @property
+    def uncharged_park_ids(self) -> frozenset[int]:
+        return self.scheduler.uncharged_park_ids
 
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         return self.scheduler.take_decision_counters()

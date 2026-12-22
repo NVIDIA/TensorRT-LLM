@@ -1091,6 +1091,11 @@ class MpiPoolSession(MpiSession):
             key: value
             for key, value in os.environ.items() if _is_forwarded_env(key)
         }
+        # Drop parent-managed per-worker local cache paths so each spawned MPI
+        # worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping
+        # explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.
+        from tensorrt_llm._local_cache import strip_managed_env
+        strip_managed_env(env)
         workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
         # Apply explicit worker overrides after removing the parent's generated settings.
         _clear_inherited_flashinfer_ccache(env)
