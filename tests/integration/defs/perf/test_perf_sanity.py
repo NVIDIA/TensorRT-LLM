@@ -1119,10 +1119,8 @@ CHECKPOINT_IO_POLICY_PATTERN = re.compile(
     r"selected=(?P<selected>[^,]+), activated=(?P<activated>True|False), "
     r"effective=(?P<effective>[^,]+), fallback_reason=(?P<fallback_reason>.*)\."
 )
-CHECKPOINT_IO_EXPERIMENT_VERSION = "checkpoint-io-v5-postmerge-50-auto-50-native"
+CHECKPOINT_IO_EXPERIMENT_VERSION = "checkpoint-io-v6-postmerge-100-auto-0-native"
 CHECKPOINT_IO_EXPERIMENT_OVERRIDE_ENV = "TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY"
-CHECKPOINT_IO_EXPERIMENT_BUCKET_COUNT = 2
-CHECKPOINT_IO_EXPERIMENT_NATIVE_BUCKET = 0
 CHECKPOINT_IO_FALLBACK_REASON_LIMIT = 256
 CHECKPOINT_IO_FALLBACK_REASON_COUNT_LIMIT = 4
 STARTUP_METADATA_NAMES = (
@@ -1178,12 +1176,11 @@ def assign_checkpoint_io_experiment(
     environment: Optional[dict] = None,
     job_info: Optional[dict] = None,
 ) -> CheckpointIoExperimentAssignment:
-    """Assign one deterministic policy and write it into generated configs.
+    """Assign one policy to the launch and write it into generated configs.
 
-    Pre-merge runs always exercise auto. Post-merge runs use the root Jenkins
-    build number to select native for even builds and auto for odd builds. Explicit
-    config policy remains authoritative and excludes the launch from
-    assignment. A valid override is intended for reproduction.
+    Pre-merge runs and post-merge runs load with auto. Explicit config policy
+    remains authoritative and excludes the launch from assignment. A valid
+    override is intended for reproduction, for example of a native baseline.
     """
     environment = os.environ if environment is None else environment
     override = environment.get(CHECKPOINT_IO_EXPERIMENT_OVERRIDE_ENV, "")
@@ -1227,16 +1224,16 @@ def assign_checkpoint_io_experiment(
             )
         elif job_info.get("b_is_post_merge", False):
             raw_build_number = str(job_info.get("s_job_id", ""))
-            if not raw_build_number.isdecimal() or int(raw_build_number) <= 0:
-                return _unassigned_checkpoint_io_experiment("missing_root_build")
-            root_build_number = int(raw_build_number)
-            bucket = root_build_number % CHECKPOINT_IO_EXPERIMENT_BUCKET_COUNT
-            assigned_arm = "native" if bucket == CHECKPOINT_IO_EXPERIMENT_NATIVE_BUCKET else "auto"
+            root_build_number = (
+                int(raw_build_number)
+                if raw_build_number.isdecimal() and int(raw_build_number) > 0
+                else None
+            )
             assignment = CheckpointIoExperimentAssignment(
                 version=CHECKPOINT_IO_EXPERIMENT_VERSION,
-                bucket=bucket,
-                assigned_arm=assigned_arm,
-                assignment_source="postmerge_build_number",
+                bucket=-1,
+                assigned_arm="auto",
+                assignment_source="postmerge_default",
                 pr_number=None,
                 root_build_number=root_build_number,
             )

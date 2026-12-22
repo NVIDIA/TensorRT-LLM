@@ -16,9 +16,11 @@
 """Report on the checkpoint I/O startup experiment of perf-sanity CI.
 
 Perf-sanity CI uploads one primary row per server startup to the perf-sanity OpenSearch project.
-In post-merge pipelines the root build number assigns the checkpoint I/O policy: even builds load
-with `native` and odd builds with `auto`, which selects rank-striped read-ahead for eligible loads
-(see `docs/source/features/checkpoint-loading.md`). This script reads the rows back and compares
+In experiment version `checkpoint-io-v5-postmerge-50-auto-50-native`, the root build number of a
+post-merge pipeline assigned the checkpoint I/O policy. Even builds loaded with `native`. Odd
+builds loaded with `auto`, which selects rank-striped read-ahead for eligible loads (see
+`docs/source/features/checkpoint-loading.md`). Later versions load with `auto` in all builds, so
+they have no `native` arm to compare. This script reads the rows of one version back and compares
 the two arms for every test case, GPU type and server role:
 
 * effective policy: startups that activated rank-striped read-ahead against native controls,
@@ -66,7 +68,8 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_EXPERIMENT_VERSION = "checkpoint-io-v4-postmerge-50-auto-50-native"
+# The last experiment version that has a `native` arm.
+DEFAULT_EXPERIMENT_VERSION = "checkpoint-io-v5-postmerge-50-auto-50-native"
 POSTMERGE_ASSIGNMENT = "postmerge_build_number"
 RANK_STRIPED_ACTIVATED = "rank_striped_activated"
 NATIVE_CONTROL = "native_control"
