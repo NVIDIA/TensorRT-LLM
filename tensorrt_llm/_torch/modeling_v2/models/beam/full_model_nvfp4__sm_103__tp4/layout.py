@@ -356,7 +356,9 @@ def check_drafter_config(
     head (no draft to target id map), runs the DFlash 2 recipe (block convolutions and the
     candidate selector) at the target's hidden size, and declares its own unary logit softcap.
     """
-    dflash = bf16_layout._get(drafter, "dflash_config") or {}
+    dflash = bf16_layout._get(drafter, "dflash_config")
+    if not isinstance(dflash, Mapping):
+        raise ValueError("dflash_config must be a JSON object")
     problems = []
     hidden = bf16_layout._get(drafter, "hidden_size")
     if hidden != target_config["hidden_size"]:
@@ -367,20 +369,32 @@ def check_drafter_config(
         if value is not None and value != vocab:
             problems.append(f"{key} {value} != the target's {vocab}")
     num_layers = bf16_layout.SUPPORTED_CONFIG["num_hidden_layers"]
-    layers = list(target_layer_ids or [])
+    layers = dflash.get("target_layer_ids")
     if (
-        not layers
-        or layers != sorted(set(layers))
+        not isinstance(layers, (list, tuple))
+        or not layers
         or not all(type(i) is int and 0 <= i < num_layers for i in layers)
-        or layers != list(dflash.get("target_layer_ids") or [])
+        or list(layers) != sorted(set(layers))
     ):
         problems.append(
-            f"target_layer_ids {layers} must be the drafter's own ascending, distinct layers in "
-            f"0..{num_layers - 1} (dflash_config: {dflash.get('target_layer_ids')})"
+            f"dflash_config.target_layer_ids must be a nonempty list of ascending, distinct "
+            f"integers in 0..{num_layers - 1}, got {layers!r}"
+        )
+    # Unset capture layers inherit the checkpoint IDs in DFlashDecodingConfig.
+    elif target_layer_ids is not None and (
+        not isinstance(target_layer_ids, Sequence)
+        or isinstance(target_layer_ids, (str, bytes, bytearray))
+        or not all(type(i) is int for i in target_layer_ids)
+        or list(target_layer_ids) != list(layers)
+    ):
+        problems.append(
+            f"target_layer_ids {target_layer_ids!r} must match dflash_config.target_layer_ids "
+            f"{layers!r} exactly"
         )
     for key in ("conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"):
-        if not int(dflash.get(key, 0) or 0) > 0:
-            problems.append(f"dflash_config.{key} is missing")
+        value = dflash.get(key)
+        if type(value) is not int or value <= 0:
+            problems.append(f"dflash_config.{key} must be a positive integer, got {value!r}")
     cap = dflash.get("final_logit_softcapping")
     if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not (0 < cap < math.inf):
         problems.append("dflash_config.final_logit_softcapping must be a finite positive number")

@@ -393,18 +393,20 @@ _TARGET_CONFIG = {"hidden_size": 5120, "vocab_size": 151936}
 
 def test_drafter_contract_accepts_the_dflash2_drafter():
     check_drafter_config(drafter_config(), _TARGET_CONFIG, [4, 16, 28, 40, 46])
+    check_drafter_config(drafter_config(), _TARGET_CONFIG, None)
 
 
 @pytest.mark.parametrize(
     "config,layers,reason",
     [
         (drafter_config(), [3, 15, 27, 39, 45], "target_layer_ids"),
+        (drafter_config(), [4.0, 16, 28, 40, 46], "target_layer_ids"),
         (drafter_config(target_layer_ids=[4, 16, 28, 40, 52]), [4, 16, 28, 40, 52], "0..51"),
         (drafter_config(target_layer_ids=[16, 4]), [16, 4], "ascending"),
         (drafter_config(final_logit_softcapping=None), [4, 16, 28, 40, 46], "softcapping"),
         (drafter_config(selector_rank=0), [4, 16, 28, 40, 46], "selector_rank"),
     ],
-    ids=["shifted", "out-of-range", "unordered", "no-softcap", "no-selector"],
+    ids=["shifted", "float-id", "out-of-range", "unordered", "no-softcap", "no-selector"],
 )
 def test_drafter_contract_refuses_a_mismatch(config, layers, reason):
     with pytest.raises(ValueError, match=reason):
@@ -505,15 +507,39 @@ def test_resolver_reports_the_checkpoint_refusal(monkeypatch, tmp_path, mode):
         ({**drafter_config(), "hidden_size": 4096}, "hidden_size 4096"),
         (drafter_config(selector_top_k=0), "selector_top_k"),
         (drafter_config(final_logit_softcapping=None), "softcapping"),
+        ({**drafter_config(), "dflash_config": [1]}, "dflash_config must be a JSON object"),
+        (drafter_config(target_layer_ids=4), "target_layer_ids must be a nonempty list"),
+        (drafter_config(target_layer_ids=[4, "16"]), "target_layer_ids must be a nonempty list"),
+        (drafter_config(conv_kernel_size=[2]), "conv_kernel_size must be a positive integer"),
+        (
+            drafter_config(conv_group_size=float("inf")),
+            "conv_group_size must be a positive integer",
+        ),
+        (drafter_config(selector_rank=1.5), "selector_rank must be a positive integer"),
+        (drafter_config(selector_top_k=True), "selector_top_k must be a positive integer"),
         (None, "not a readable JSON file"),
     ],
-    ids=["width", "selector", "softcap", "no-config"],
+    ids=[
+        "width",
+        "selector",
+        "softcap",
+        "non-object",
+        "scalar-ids",
+        "mixed-ids",
+        "list-kernel",
+        "infinite-group",
+        "fractional-rank",
+        "boolean-top-k",
+        "no-config",
+    ],
 )
 def test_selection_refuses_a_drafter_the_target_would_refuse(tmp_path, drafter, reason):
     directory = tmp_path / "drafter"
     directory.mkdir()
     if drafter is not None:
         (directory / "config.json").write_text(json.dumps(drafter))
+        with pytest.raises(ValueError, match=reason):
+            check_drafter_config(drafter, _TARGET_CONFIG, None)
     with pytest.raises(NoTarget, match=reason):
         _route(_beam_config(), _mapping(), (10, 3), _dflash(speculative_model=str(directory)), None)
 
