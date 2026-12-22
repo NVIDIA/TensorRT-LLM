@@ -4615,6 +4615,19 @@ def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config,
     assert probed._requests == {}
 
 
+def test_probe_leaves_an_offered_lookup_alone(store_config):
+    tokens = list(range(5 * TOKENS_PER_BLOCK))
+    scheduler = make_scheduler(store_config, hit_blocks=3)
+    request = make_request(1, tokens)
+    offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
+    state = scheduler._requests[1]
+    before = (state.load_first_block, state.load_blocks, state.load_async)
+    # A probe of a request that already has an offer reuses its chain and records nothing.
+    assert scheduler.probe_num_matched_tokens(request, 0) == offered
+    assert (state.load_first_block, state.load_blocks, state.load_async) == before
+    assert scheduler._probe_chains == {}
+
+
 @pytest.mark.parametrize("refusal", ["load_failed", "producer"])
 def test_probe_offers_nothing_where_the_lookup_would_not(store_config, refusal):
     if refusal == "producer":
