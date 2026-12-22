@@ -4436,7 +4436,9 @@ void StorageManager::readRemotePrefetch(BackgroundPrefetch& progress)
     auto& read = *progress.read;
     // The manager and its transient cache stay open. No page or allocator
     // state is accessed between the preparation and publication locks.
-    progress.completion->synchronize();
+    // Finish the stream waits and detach the staging lease. A timed-out
+    // transfer can stay quarantined longer than the helper owns this stream.
+    read.staging->setStream(std::nullopt);
     read.client->prepareHelperThread(common::Logger::captureCurrentThreadConfig());
     runRemoteTransfer(
         *read.client, false, read.ios, read.pageBytes, progress.completion->handle(), read.staging, read.quarantine);
@@ -4668,6 +4670,12 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             {
                 auto const finishEvent = tempStream.takeFinishEvent();
                 copyFinishEvent = finishEvent;
+                if (prefetched)
+                {
+                    // The lease outlives tempStream. Retire it on the same
+                    // completion event as the decoded pages, even on unwind.
+                    prefetched->setCompletionEvent(finishEvent);
+                }
                 for (std::size_t i = 0; i < srcPages.size(); ++i)
                 {
                     dstSlots.at(i).readyEvent = finishEvent;
@@ -4684,7 +4692,6 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             CUstream const stream = tempStream.get();
             if (prefetched)
             {
-                prefetched->setStream(stream);
                 TLLM_CHECK_WITH_INFO(
                     decodeColdPages(batchingLayerGroupId, reinterpret_cast<void const*>(prefetched->address()),
                         pageIndices.data(), pageIndices.size(), stream),

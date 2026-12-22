@@ -470,6 +470,19 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         prefetch = self.manager._prefetch_reuse_to_gpu
         self.assertEqual(prefetch(scope, prompt, is_cancelled=lambda: True), 0)
         self.assertEqual(self._residency(prompt), cold)
+
+        # The cancellation check runs after the remote read and before
+        # publication. Replace GPU backing in that gap without cancelling.
+        version = self.manager.get_reuse_state_version()
+
+        def sleep_and_wake() -> bool:
+            self.manager.release_gpu_memory(discard=False)
+            self.manager.materialize_gpu_memory()
+            return False
+
+        self.assertEqual(prefetch(scope, prompt, is_cancelled=sleep_and_wake), 0)
+        self.assertGreater(self.manager.get_reuse_state_version(), version)
+        self.assertEqual(self._residency(prompt), cold)
         self.assertGreater(prefetch(scope, prompt), 0)
         self._reuse_and_check(prompt, stream)
 

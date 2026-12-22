@@ -1029,9 +1029,11 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
                 cache->close();
         });
     bool success;
+    uint64_t version;
     {
         auto const apiLock = lockExclusive();
-        TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for prefetch");
+        TLLM_CHECK_WITH_INFO(
+            !mShutDown && mMemoryState == MemoryState::kActive, "Cache memory is not ready for prefetch");
         if (target < kHotLevel || target >= mStorage->numCacheLevels())
             throw std::out_of_range("Prefetch target is outside the configured cache tiers");
         _unlinkPagesOfFailedRemoteLevels();
@@ -1048,6 +1050,7 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
             close.run();
             return success;
         }
+        version = mReuseStateVersion;
     }
 
     // Keep the transient cache open across the read. Its holds keep the
@@ -1055,7 +1058,12 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
     StorageManager::readRemotePrefetch(*background);
     bool const publish = !background->cancelled || !background->cancelled();
     auto const apiLock = lockExclusive();
-    mStorage->finishRemotePrefetch(*background, publish && !cache->mReuseStateInvalidated);
+    KVCM2_REJECT_IF_POISONED();
+    // A preserving sleep can replace GPU backing without invalidating this
+    // suspended cache. Discard reads from any earlier memory generation.
+    bool const current = !mShutDown && mMemoryState == MemoryState::kActive && mReuseStateVersion == version
+        && !cache->mReuseStateInvalidated;
+    mStorage->finishRemotePrefetch(*background, publish && current);
     close.run();
     return success;
 }
