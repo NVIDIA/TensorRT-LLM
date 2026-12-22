@@ -864,6 +864,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """In chain mode a writing role keeps the host tier and puts what it drops to the pool."""
         return self._host_tier_chain and self._config.role.saves
 
+    @property
+    def shares_prefixes_across_ranks(self) -> bool:
+        """Whether this server's own prompts reach the pool and load back on any rank.
+
+        Only role `both` without `host_tier_chain` qualifies. A `consumer`
+        never saves the prompts this server computes, and a `producer` never
+        loads. Under the chain, a page reaches the pool only when the host tier
+        drops it, and an exclusive pool removes the copy a rank loads.
+        `validate_attention_dp_config` rejects role `both` on aggregated
+        attention DP, so under attention DP only a disaggregated server
+        reports True.
+        """
+        role = self._config.role
+        return role.saves and role.loads and not self._host_tier_chain
+
     def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
         self._kv_cache_manager = kv_cache_manager
 
@@ -1380,7 +1395,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Whether a KV cache layout has been registered yet."""
         return self._addressing is not None
 
-    def count_prefix_hit(self, block_hashes: Sequence[bytes]) -> int:
+    def count_prefix_hit(self, block_hashes: Sequence[bytes], *, record_stats: bool = True) -> int:
         """How many leading blocks of `block_hashes` are fully present.
 
         A block counts only when every layer group and every attention shard
@@ -1389,6 +1404,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         Args:
             block_hashes: Candidate hashes in block order.
+            record_stats: Count the lookup in the prefix-hole statistics. A
+                ranking probe leaves them to the request's own lookup.
 
         Returns:
             Length of the usable prefix, in blocks.
@@ -1426,7 +1443,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if not all(status == 1 for status in window):
                 break
             hit_blocks += 1
-        if self._hole_stats is not None:
+        if record_stats and self._hole_stats is not None:
             # From the same answer, so the diagnostics cost no store call.
             self._record_prefix_hole(present, keys_per_block, len(block_hashes), hit_blocks)
         return hit_blocks

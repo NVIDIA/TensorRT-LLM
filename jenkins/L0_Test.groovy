@@ -35,6 +35,7 @@ import org.jsoup.Jsoup
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils as jUtils
 import trtllm.FailureClassifier
 import trtllm.ContextDeath
+import trtllm.LocalTimeout
 import trtllm.exceptions.InfraFailure
 import trtllm.exceptions.PipelineInterruption
 import trtllm.exceptions.TrtllmCiException
@@ -145,6 +146,10 @@ ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
 // credential, the one the pipelines publish build artifacts and test results with and that
 // trtllm_utils.writeArtifactoryNetrc puts in the helper's netrc.
 LLM_ARTIFACTS_CREDENTIALS_ID = LLM_ARTIFACTS_LOCATIONS.aws.credential
+// Credential with which pip signs in to the index of internal packages, such as trt-test-db, on
+// artifactory.nvidia.com, through trtllm_utils.installFromTensorrtPypi and
+// downloadFromTensorrtPypi. The pull credential above cannot read that index.
+TENSORRT_PYPI_CREDENTIALS_ID = LLM_ARTIFACTS_CREDENTIALS_ID
 
 // Proxy for nvcr.io on artifactory.nvidia.com. Its "docker" repository does not proxy nvcr.io.
 NVCR_PROXY_PREFIX = "${ARTIFACTORY_DOCKER_HOST}/nvcr-remote/"
@@ -447,18 +452,19 @@ def pullCbtsCoverageArchive(pipeline, Map remote, String remoteArchive, String l
 def echoRemoteLogTail(def pipeline, Map remote, String remotePath, int lines = 200) {
     pipeline.echo("===== Last ${lines} lines of ${remotePath} on ${remote.host} =====")
     try {
-        def tailOut = Utils.exec(
+        def tailOut = LocalTimeout.convert("tail of the remote log") { Utils.exec(
             pipeline,
             script: Utils.sshUserCmd(remote,
                 "\"bash -c 'if [ -f \\\"${remotePath}\\\" ]; then tail -n ${lines} -- \\\"${remotePath}\\\"; " +
                 "else echo \\\"[log not found: ${remotePath}]\\\"; fi'\""),
             returnStdout: true,
             numRetries: 1,
-        )?.trim()
+        ) }?.trim()
         pipeline.echo(tailOut ?: "")
     } catch (InterruptedException e) {
         throw e
     } catch (Exception tailEx) {
+        if (trtllm_utils.hasAgentOfflineFailure(tailEx)) throw tailEx
         pipeline.echo("Ignorable warning: could not tail ${remotePath} on ${remote.host}: ${tailEx.message}")
     }
 }
@@ -885,11 +891,11 @@ def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
     def scripts = slurmUploadScripts(stageDir, workspace, files)
     try {
         pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
-        Utils.exec(
+        LocalTimeout.convert("upload the SLURM workspace files") { Utils.exec(
             pipeline,
             script: "cat '${stageDir}.tar' | " + Utils.sshUserCmd(remote, "\"${scripts.unpack}\""),
             numRetries: 3
-        )
+        ) }
     } finally {
         pipeline.sh(label: "Remove staged files", script: "rm -rf '${stageDir}' '${stageDir}.tar'")
     }
@@ -980,6 +986,51 @@ def fatEarlySubmitResult(String output) {
     return match.find() ? match.group(1) : null
 }
 
+@NonCPS
+def extractSacctMetaLine(String rawOutput, String slurmJobID) {
+    if (!rawOutput || !slurmJobID) {
+        return null
+    }
+    def prefix = "${slurmJobID}|"
+    String matched = null
+    for (String rawLine : rawOutput.readLines()) {
+        def trimmed = rawLine.trim()
+        if (trimmed.startsWith(prefix)) {
+            matched = trimmed
+        }
+    }
+    return matched
+}
+
+def emitSlurmJobMeta(def pipeline, def remote, def slurmJobID) {
+    if (!isValidSlurmJobId(slurmJobID)) {
+        return
+    }
+    def jobId = slurmJobID.toString().trim()
+    def baseFields = "JobID,Cluster,Partition,NodeList,AllocNodes,AllocTRES,State,ExitCode,Reason,ElapsedRaw,Submit,Eligible,Start,End"
+    def sacctEnv = "env TZ=UTC SLURM_TIME_FORMAT=standard"
+    def sacctCmd = "${sacctEnv} sacct -j ${jobId} -X --parsable2 -n --format=${baseFields},FailedNode 2>/dev/null " +
+        "|| ${sacctEnv} sacct -j ${jobId} -X --parsable2 -n --format=${baseFields} 2>/dev/null || true"
+    try {
+        def out = Utils.exec(
+            pipeline,
+            script: "timeout 30 " + Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd(sacctCmd)),
+            returnStdout: true,
+            numRetries: 1,
+        )
+        def metaLine = extractSacctMetaLine(out?.toString(), jobId)
+        if (metaLine) {
+            pipeline.echo("[SLURM-META] v1 ${metaLine}")
+        }
+    } catch (FlowInterruptedException e) {
+        throw e
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Warning: could not emit SLURM metadata for job ${jobId}: ${e.message}")
+    }
+}
+
 def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName, String jobUID){
     CloudManager.withSlurmFrontendFailover(pipeline, clusterName, cluster) { remote ->
         def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
@@ -988,7 +1039,7 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         Utils.exec(pipeline, script: "echo \"=== [Clean Up Slurm Resource] START: \$(date '+%Y-%m-%d %H:%M:%S') jobUID=${jobUID} ===\"")
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job completion; sleep 30")
 
-        def slurmJobID = Utils.exec(
+        def slurmJobID = LocalTimeout.convert("read the SLURM job id") { Utils.exec(
             pipeline,
             // Try to grab the job id from ${jobWorkspace}/slurm_job_id.txt.
             // The slurm_run.sh will add the slurm job id in that file.
@@ -997,23 +1048,24 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
                 "\"cat ${jobWorkspace}/slurm_job_id.txt || true\""
             ),
             returnStdout: true
-        ).trim()
+        ) }.trim()
 
         if (!isValidSlurmJobId(slurmJobID)) {
             echo "Slurm job may not submit successfully. No job ID found."
         } else {
             Utils.exec(pipeline, script: "echo \"=== [Clean Up Slurm Resource] gpu_job_id=${slurmJobID} ===\"")
 
-            Utils.exec(
+            LocalTimeout.convert("cancel the SLURM job") { Utils.exec(
                 pipeline,
                 script: Utils.sshUserCmd(
                     remote,
                     "\"scancel ${slurmJobID} || true; sacct -j ${slurmJobID} --format=JobID,JobName%100,Partition%15,Account%15,State,ExitCode,NodeList%30 || true; scontrol show job ${slurmJobID} || true\""
                 )
-            )
+            ) }
         }
 
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job termination; sleep 30")
+        emitSlurmJobMeta(pipeline, remote, slurmJobID)
 
         // A fat sqsh builder that this stage submitted must not start after the stage ends: it
         // would read the netrc and scripts deleted below. Its sbatch wrapper is the stage's own,
@@ -1053,13 +1105,13 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             // netrc files hold the Artifactory credentials.
             "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
         ].join(" ; ")
-        Utils.exec(
+        LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
             pipeline,
             script: Utils.sshUserCmd(
                 remote,
                 Utils.bashWrappedRemoteCmd(cleanupCommands)
             )
-        )
+        ) }
 
         Utils.exec(pipeline, script: "echo \"=== [Clean Up Slurm Resource] END: \$(date '+%Y-%m-%d %H:%M:%S') gpu_job_id=${slurmJobID} jobUID=${jobUID} cleaned up ===\"")
     }
@@ -1083,16 +1135,17 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
         } else {
             Utils.exec(pipeline, script: "echo Slurm job ID: ${slurmJobID}")
 
-            Utils.exec(
+            LocalTimeout.convert("cancel the SLURM job") { Utils.exec(
                 pipeline,
                 script: Utils.sshUserCmd(
                     remote,
                     "\"scancel ${slurmJobID} || true; sacct -j ${slurmJobID} --format=JobID,JobName%100,Partition%15,Account%15,State,ExitCode,NodeList%30 || true; scontrol show job ${slurmJobID} || true\""
                 )
-            )
+            ) }
         }
 
         Utils.exec(pipeline, script: "echo Sleeping to allow Slurm job termination; sleep 30")
+        emitSlurmJobMeta(pipeline, remote, slurmJobID)
 
         def entrypoint = SlurmConfig.containerRuntimeToEntrypoint[cluster.containerRuntime]
         def cleanupCommands = [
@@ -1108,13 +1161,13 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
             "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh' -mtime +2 -delete 2>/dev/null || true",
             "find ${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh -maxdepth 1 -name 'fat-*.sqsh.*.tmp' -mtime +1 -delete 2>/dev/null || true",
         ].join(" ; ")
-        Utils.exec(
+        LocalTimeout.convert("clean up the node workspace") { Utils.exec(
             pipeline,
             script: Utils.sshUserCmd(
                 remote,
                 Utils.bashWrappedRemoteCmd(cleanupCommands)
             )
-        )
+        ) }
 
         Utils.exec(pipeline, script: "echo Slurm job ID: ${slurmJobID} cleaned up")
     }
@@ -1269,7 +1322,7 @@ def sweepOrphanedSlurmResources(pipeline) {
 // "OUT_OF_MEMORY", "CANCELLED" -- or null when it can't be determined.
 //
 // Best-effort: SSH/sacct errors return null so callers fall back to the
-// duration heuristic. Pipeline interruptions must still propagate.
+// duration heuristic. Propagate pipeline interruptions and agent loss.
 def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, String slurmJobID) {
     if (!isValidSlurmJobId(slurmJobID)) {
         return null
@@ -1281,11 +1334,11 @@ def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, S
             // parsable, no header. First line's first token is the job state;
             // SLURM renders cancellations as "CANCELLED by <uid>", so we keep
             // only the leading token.
-            def out = Utils.exec(
+            def out = LocalTimeout.convert("query the SLURM job state") { Utils.exec(
                 pipeline,
                 script: Utils.sshUserCmd(remote, "\"sacct -j ${slurmJobID} --format=State -Pn -X || true\""),
                 returnStdout: true,
-            )?.trim()
+            ) }?.trim()
             if (out) {
                 state = out.readLines()[0]?.trim()?.tokenize(' ')?.getAt(0)?.toUpperCase(java.util.Locale.ROOT)
             }
@@ -1293,6 +1346,7 @@ def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, S
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
+        if (trtllm_utils.hasAgentOfflineFailure(e)) throw e
         pipeline.echo("[INFRA-RETRY] Could not query SLURM job ${slurmJobID} state via sacct: ${e.message}")
     }
     return state
@@ -1355,10 +1409,10 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
 
             stage("Initialize Test") {
                 println("Selected Cluster: ${cluster.name}")
-                Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${agentJobWorkspace}\""), numRetries: 3)
+                LocalTimeout.convert("create the agent job workspace") { Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${agentJobWorkspace}\""), numRetries: 3) }
 
                 if (cluster.fatBuilderArgs != null) {
-                    timeout(time: 30, unit: 'MINUTES') {
+                    LocalTimeout.run(pipeline, 30, "package download") {
                         fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
                     }
                     sh "cd ${llmPath} && tar -zxf ${tarName}"
@@ -1471,7 +1525,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                                 EOF
                             '''.replaceAll("\\n\\s*", "\n"))
                         }
-                        Utils.exec(pipeline, script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("mkdir -p '${enrootConfigDir}'")))
+                        LocalTimeout.convert("create the enroot config directory") { Utils.exec(pipeline, script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("mkdir -p '${enrootConfigDir}'"))) }
                         Utils.copyFileToRemoteHost(
                             pipeline,
                             remote,
@@ -1493,14 +1547,14 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                 if (cluster.fatBuilderArgs != null && cluster.containerRuntime.toString() == "ENROOT") {
                     echo "Fat sqsh check: ${fatSqshPath}"
                     // Simple SSH check: just test the pre-computed literal path.
-                    def fatCheckResult = Utils.exec(
+                    def fatCheckResult = LocalTimeout.convert("check the fat sqsh") { Utils.exec(
                         pipeline,
                         returnStdout: true,
                         script: Utils.sshUserCmd(
                             remote,
                             "\"test -f '${fatSqshPath}' && echo '${fatSqshPath}' || echo MISSING\""
                         )
-                    ).trim()
+                    ) }.trim()
                     if (fatCheckResult != "MISSING" && fatCheckResult) {
                         echo "Fat sqsh ready; using it as agent container image: ${fatCheckResult}"
                         containerImageForAgent = fatCheckResult
@@ -1740,12 +1794,12 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
 
                     if (cluster.containerRuntime.toString() == "ENROOT" && slurmJobID) {
                         def setupLogPath = "/home/svc_tensorrt/slurm-logs/slurm-${slurmJobID}-${nodeName}.out"
-                        def enrootLog = Utils.exec(
+                        def enrootLog = LocalTimeout.convert("read the enroot setup log") { Utils.exec(
                             pipeline,
                             script: CloudManager.sshUserCmdWithSlurmFrontendFailover(remotes, Utils.bashWrappedRemoteCmd("grep '\\[ENROOT\\]' ${setupLogPath} 2>/dev/null || true")),
                             returnStdout: true,
                             numRetries: 3
-                        ).trim()
+                        ) }.trim()
                         if (enrootLog) {
                             echo "[Enroot setup log]\n${enrootLog}"
                         }
@@ -1759,6 +1813,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     } catch (InterruptedException e) {
                         throw e
                     } catch (Exception logEx) {
+                        if (trtllm_utils.hasAgentOfflineFailure(logEx)) throw logEx
                         echo "Ignorable warning: could not retrieve ${setupLogPath}: ${logEx.message}"
                     }
                     throw new InfraFailure(
@@ -2207,7 +2262,9 @@ def fetchBuildArtifact(pipeline, String artifactPath, String dest, String mode =
 // prefetchBuildArtifact, as a map from an artifact path to [status: the read helper's exit status,
 // file: the local copy when the status is 0]. With a map, nothing is read and no credential is
 // bound here: dest is copied from the map's file, and a path that the map lacks counts as
-// FETCH_ABSENT.
+// FETCH_ABSENT. A step may keep other earlier reads in the map under keys that are no artifact
+// path, as "Run LLMAPI Test" keeps the directory of its trt-test-db download under the pinned
+// requirement, for renderTestDB; nothing here looks those up.
 def fetchOrUsePrefetched(pipeline, Map prefetched, String artifactPath, String dest, String mode = "download")
 {
     if (prefetched == null) {
@@ -2284,7 +2341,10 @@ def prefetchBuildArtifact(pipeline, Map prefetched, String artifactPath, String 
 // package, so that a step can make them before code from a wheel runs on the node: the merged
 // waives and initial TOT snapshot, the CBTS test-db archive when CBTS narrowed the run, and the
 // archives of the stage's earlier attempts when postTag names a retry. Returns them for
-// fetchOrUsePrefetched.
+// fetchOrUsePrefetched. The tests' trt-test-db is not among them: renderTestDB fails when it is
+// given this map without that package, which the step downloads with
+// trtllm_utils.downloadFromTensorrtPypi and records in the map under trtTestDbRequirement's
+// requirement, as "Run LLMAPI Test" does.
 def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir)
 {
     def prefetched = [:]
@@ -2470,6 +2530,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def scriptSubmitPathLocal = Utils.createTempLocation(pipeline, "./slurm_submit.sh")
             def scriptSubmitPathNode = "${jobWorkspace}/${jobUID}-slurm_submit.sh"
             def sbatchFailureMarker = "[TRTLLM_SBATCH_FINAL_FAILURE]"
+            def slurmStateQueryFailureMarker = "[TRTLLM_SLURM_STATE_QUERY_FAILURE]"
             def scriptTrackPathLocal = Utils.createTempLocation(pipeline, "./slurm_track.sh")
             def scriptTrackPathNode = "${jobWorkspace}/${jobUID}-slurm_track.sh"
             def s3SecretKeyPathLocal = Utils.createTempLocation(pipeline, "./s3_secret_key")
@@ -2503,7 +2564,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // helper. The URL that --exists resolves is for the older slurm_install.sh inside a
                 // package built before the helper existed, which downloads that URL instead.
                 def llmTarfileLocation = ""
-                timeout(time: 30, unit: 'MINUTES') {
+                LocalTimeout.run(pipeline, 30, "package download") {
                     llmTarfileLocation = fetchBuildArtifact(pipeline, llmTarArtifactPath, null, "exists")
                     fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
                 }
@@ -3053,7 +3114,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     set -xEeuo pipefail
                     trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
 
-                    # Reuse an already-active job after an ambiguous frontend disconnect.
+                    # Resume monitoring an existing job, including terminal results.
                     if [ -f "${jobWorkspace}/slurm_job_id.txt" ]; then
                         previous_job_id=\$(cat "${jobWorkspace}/slurm_job_id.txt")
                         echo "Found previous Slurm job ID: \${previous_job_id}"
@@ -3062,15 +3123,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                             previous_state=\$(scontrol show job "\${previous_job_id}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 || true)
                         fi
                         case "\${previous_state}" in
-                            RUNNING|PENDING|CONFIGURING|COMPLETING|REQUEUED|RESIZING|SUSPENDED|SIGNALING|STOPPED)
-                                echo "Reusing active Slurm job \${previous_job_id} in state \${previous_state}"
-                                exit 0
+                            ""|UNKNOWN)
+                                echo "${sbatchFailureMarker} ${slurmStateQueryFailureMarker} Cannot determine state for existing Slurm job \${previous_job_id}; refusing resubmission."
+                                exit 1
                                 ;;
                             *)
-                                echo "Previous Slurm job \${previous_job_id} is not active (state='\${previous_state:-UNKNOWN}'). Cleaning it up before resubmission."
-                                scancel "\${previous_job_id}" || true
-                                # Wait for 120 seconds to ensure the previous job is canceled
-                                sleep 120
+                                echo "Reusing existing Slurm job \${previous_job_id} in state \${previous_state}"
+                                exit 0
                                 ;;
                         esac
                     fi
@@ -3258,9 +3317,17 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def diagnosticEvidence = FailureEvidenceCollector.collectOriginatingStepEvidence(
                         pipeline,
                         submitEx,
-                        [[id: "slurm-sbatch-final-failure", anyOf: [sbatchFailureMarker]]]
+                        [
+                            [id: "slurm-state-query-failure", anyOf: [slurmStateQueryFailureMarker]],
+                            [id: "slurm-sbatch-final-failure", anyOf: [sbatchFailureMarker]],
+                        ]
                     )
                     if (diagnosticEvidence.collectionStatus == "MATCHED") {
+                        if (diagnosticEvidence.matchedQueryId == "slurm-state-query-failure") {
+                            throw new InfraFailure(
+                                diagnosticEvidence.matchedMessage, submitEx,
+                                InfraFailure.TRANSIENT, InfraFailure.SLURM, "<typed:slurm-state-query-failure>")
+                        }
                         throw FailureClassifier.classify(submitEx, InfraFailure.SLURM, diagnosticEvidence)
                     }
                     throw submitEx
@@ -3272,12 +3339,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // `|| true` so a missing file (submission never wrote it) yields
                     // an empty string and reaches the typed throw below, instead of a
                     // generic "script returned exit code 1" the classifier can't act on.
-                    slurmJobId = Utils.exec(
+                    slurmJobId = LocalTimeout.convert("read the SLURM job id") { Utils.exec(
                         pipeline,
                         script: Utils.sshUserCmd(remote, "\"cat ${jobWorkspace}/slurm_job_id.txt 2>/dev/null || true\""),
                         returnStdout: true,
                         numRetries: 3
-                    ).trim()
+                    ) }.trim()
                     recordSlurmPlacementContext(placementContext, slurmJobId, null, stageName)
                 }
                 if (!isValidSlurmJobId(slurmJobId)) {
@@ -3419,7 +3486,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // verdict, so a re-run can't change a terminal state. A frontend lost
                 // mid-monitor is recovered by the enclosing withSlurmFrontendFailover
                 // -- it fails the closure over to another frontend and the submit guard
-                // reuses the still-active job -- so the monitor needs no same-frontend
+                // reuses the existing job -- so the monitor needs no same-frontend
                 // retries of its own.
                 // The job is tracked in the foreground of one step and the checkpoint
                 // watcher runs in its background, so that Blue Ocean draws the stage as
@@ -3427,7 +3494,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 // job's results back when the remote results.xml's mtime has advanced and
                 // uploads them as a checkpoint.
                 def remoteWorkspaceTrk = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
-                def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode)
+                // Keep the long-lived track session off the ControlMaster socket so it
+                // does not share fate with short ssh/scp calls or checkpoint polling.
+                def trackCmd = Utils.sshUserCmd(remote, scriptTrackPathNode, CloudManager.SLURM_SSH_NO_MUX_OPTIONS)
                 // Stat on the compute node via srun --overlap to bypass the login
                 // node's NFS attribute cache.  The login node's NFS client can cache
                 // a stale directory view for up to acdirmax seconds after the compute
@@ -4422,7 +4491,7 @@ def rememberAvoidedSlurmNodeLists(Map avoidedNodeListsByCluster, String clusterN
 def readSlurmWorkspaceFile(def pipeline, Map remote, String path, String stageName, int numRetries=1)
 {
     try {
-        def value = Utils.exec(
+        def value = LocalTimeout.convert("read a SLURM workspace file") { Utils.exec(
             pipeline,
             script: Utils.sshUserCmd(
                 remote,
@@ -4430,16 +4499,14 @@ def readSlurmWorkspaceFile(def pipeline, Map remote, String path, String stageNa
             ),
             returnStdout: true,
             numRetries: numRetries
-        ).trim()
+        ) }.trim()
         return value.readLines().collect { it.trim() }.find { it } ?: ""
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        // A dead frontend must propagate so the enclosing withSlurmFrontendFailover
-        // fails over to another remote; swallowing it as "" would strand the stage on
-        // the unreachable frontend. Any other read failure (missing file, transient)
-        // is non-fatal -- the metadata is best-effort, so return "" and carry on.
-        if (CloudManager.isSlurmFrontendConnectionFailure(pipeline, e)) {
+        // Propagate agent loss and let the caller switch frontends on a connection failure.
+        // Other read errors leave the metadata unavailable.
+        if (trtllm_utils.hasAgentOfflineFailure(e) || CloudManager.isSlurmFrontendConnectionFailure(pipeline, e)) {
             throw e
         }
         echo "[INFRA-RETRY] ${stageName}: unable to read SLURM metadata file ${path}: ${e.toString()}"
@@ -4524,7 +4591,7 @@ def captureSlurmJobNodeList(def pipeline, SlurmCluster cluster, String clusterNa
                 return
             }
 
-            nodeList = Utils.exec(
+            nodeList = LocalTimeout.convert("query the job node list") { Utils.exec(
                 pipeline,
                 script: Utils.sshUserCmd(
                     remote,
@@ -4532,9 +4599,9 @@ def captureSlurmJobNodeList(def pipeline, SlurmCluster cluster, String clusterNa
                 ),
                 returnStdout: true,
                 numRetries: 1
-            ).trim()
+            ) }.trim()
             if (!nodeList) {
-                nodeList = Utils.exec(
+                nodeList = LocalTimeout.convert("query the job node list") { Utils.exec(
                     pipeline,
                     script: Utils.sshUserCmd(
                         remote,
@@ -4542,12 +4609,13 @@ def captureSlurmJobNodeList(def pipeline, SlurmCluster cluster, String clusterNa
                     ),
                     returnStdout: true,
                     numRetries: 1
-                ).trim()
+                ) }.trim()
             }
         }
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
+        if (trtllm_utils.hasAgentOfflineFailure(e)) throw e
         echo "[INFRA-RETRY] ${stageName}: unable to capture SLURM node list for job ${capturedJobID}: ${e.toString()}"
     }
 
@@ -5320,7 +5388,7 @@ def getMakoOpts(getMakoScript, makoArgs=[]) {
         echo "Scripts to get Mako list, cmd: ${listMakoCmd}"
 
         // Capture the mako output, add timeout in case any hang
-        timeout(time: 30, unit: 'MINUTES'){
+        LocalTimeout.run(this, 30, "Mako parameters") {
             makoOutput = sh(label: "Capture Mako Parameters", script: listMakoCmd, returnStdout: true)
         }
     }
@@ -5432,6 +5500,23 @@ CBTS_SUPPORT_PY
     """) == 0
 }
 
+// The trt-test-db that the tests of a build take, as the pinned requirement that pip is given:
+// the version in the build's jenkins/ci_versions.properties, at ciVersionsPath. Artifacts built
+// before ci_versions.properties existed (e.g. via reuse_build) lack the file; fall back to the
+// version those artifacts were pinned to. The log says which of the two the version came from.
+def trtTestDbRequirement(String ciVersionsPath)
+{
+    def found = fileExists(ciVersionsPath)
+    def ciVersions = found
+        ? readProperties(file: ciVersionsPath)
+        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
+    // A String, so that it can be a key of a step's prefetched reads.
+    def requirement = "trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}".toString()
+    echo "trtTestDbRequirement: ${requirement}, " +
+         (found ? "from ${ciVersionsPath}" : "the fallback: there is no ${ciVersionsPath}")
+    return requirement
+}
+
 def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=null, String clusterName=null, Map prefetched=null) {
     def makoOpts = preDefinedMakoOpts
 
@@ -5469,13 +5554,24 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
              "Test-db blocks conditioned on those properties (e.g. linux_distribution_name: ubuntu*) " +
              "will NOT be selected."
     }
-    // Artifacts built before ci_versions.properties existed (e.g. via reuse_build)
-    // lack the file; fall back to the version those artifacts were pinned to.
-    def ciVersionsPath = "${llmSrc}/jenkins/ci_versions.properties"
-    def ciVersions = fileExists(ciVersionsPath)
-        ? readProperties(file: ciVersionsPath)
-        : [TRT_TEST_DB_VERSION: "1.8.5+bc6df7"]
-    sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"
+    def testDbRequirement = trtTestDbRequirement("${llmSrc}/jenkins/ci_versions.properties")
+    if (prefetched == null) {
+        // trt-test-db is an internal package: the helper signs in to its index and retries the
+        // install.
+        trtllm_utils.installFromTensorrtPypi(testDbRequirement, TENSORRT_PYPI_CREDENTIALS_ID, true)
+    } else {
+        // The caller made its reads before code from a wheel ran on this node, so nothing signs
+        // in here. pip installs the wheel of trt-test-db that the caller downloaded, by its path
+        // in the directory that the caller recorded under the requirement, so no index can
+        // supply the package. The wheel's dependencies come from the index that the pipeline
+        // sets (PIP_INDEX_URL).
+        def testDb = prefetched[testDbRequirement]
+        if (testDb == null) {
+            error("renderTestDB: ${testDbRequirement} was not downloaded earlier in this step.")
+        }
+        trtllm_utils.llmExecStepWithRetry(pipeline, label: "Install ${testDbRequirement}",
+            script: "pip3 install --no-input --ignore-installed '${testDb.file}/'*.whl")
+    }
     // CBTS Layer 3: read the pre-built cbts_test_db/ tarball that the
     // orchestrator published (see getCbtsResult in L0_MergeRequest.groovy)
     // through the read helper, or take it from the reads that the caller made
@@ -6211,7 +6307,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
             sh "cd ${llmPath} && tar -zxf '${prefetchedPackage}'"
         } else {
             def llmTarArtifactPath = boltedTarArtifactPath(pipeline, config, tarName)
-            timeout(time: 30, unit: 'MINUTES') {
+            LocalTimeout.run(pipeline, 30, "package download") {
                 fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")
             }
             sh "cd ${llmPath} && tar -zxf ${tarName}"
@@ -6360,7 +6456,7 @@ def runLLMTestlistOnPlatformImpl(pipeline, platform, testList, config=VANILLA_CO
         def cppTestTarArtifactPath = cppTestArtifactPath(config, stageName)
         if (cppTestTarArtifactPath) {
             def cppTestArchive = "${llmPath}/cpp-tests.tar.gz"
-            timeout(time: 30, unit: 'MINUTES') {
+            LocalTimeout.run(pipeline, 30, "cpp test download") {
                 fetchBuildArtifact(pipeline, cppTestTarArtifactPath, cppTestArchive)
             }
             sh "tar -zxf '${cppTestArchive}' -C '${llmSrc}'"
@@ -6879,9 +6975,10 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
             }
 
             // Read the wheel, the packaged build, and whatever else the sanity tests
-            // read by name through the read helper before the wheel is installed. The
-            // helper removes its netrc after each read, the tests take these files
-            // instead of reading again, and their checkpoint watcher gets no netrc
+            // read by name through the read helper before the wheel is installed, and
+            // download trt-test-db, signed in to its index. Each helper removes
+            // its netrc after each read, the tests take these files instead of
+            // reading again, and their checkpoint watcher gets no netrc
             // (CHECKPOINT_NETRC_WITHHELD), so no Artifactory credential is in this
             // container once code from the wheel runs. The node's temporary directory
             // is outside the checkout and outside the workspace that the sanity tests
@@ -6898,20 +6995,34 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
             checkPublishedWheelBolt(pipeline, wheelArtifact, boltConsume)
 
             def readDir = "${pwd(tmp: true)}/llmapi-read-${UUID.randomUUID().toString()}"
-            sh "mkdir -p '${readDir}/wheel' '${readDir}/package'"
+            sh "mkdir -p '${readDir}/wheel' '${readDir}/package' '${readDir}/pip'"
             def wheelFile = "${readDir}/wheel/${wheelName}"
             // A wheel of about 2 GiB takes about 11 minutes at 3 MB/s.
-            timeout(time: 40, unit: 'MINUTES') {
+            LocalTimeout.run(pipeline, 40, "wheel download") {
                 fetchBuildArtifact(pipeline, wheelArtifact, wheelFile)
             }
             def packageName = BUILD_CONFIGS[config][TARNAME]
             def packageFile = "${readDir}/package/${packageName}"
             def packageArtifactPath = boltedTarArtifactPath(pipeline, config, packageName)
-            timeout(time: 30, unit: 'MINUTES') {
+            LocalTimeout.run(pipeline, 30, "package download") {
                 fetchBuildArtifact(pipeline, packageArtifactPath, packageFile)
             }
             def sanityPostTag = "-SubJob-RunTest" + attemptTag
             def sanityReads = prefetchTestlistReads(pipeline, toStageName(values[0], key), sanityPostTag, "${readDir}/reads")
+            // The sanity tests take the trt-test-db that the packaged build names, so
+            // the version is read from the package. tar fails for a package that lacks
+            // ci_versions.properties, and for one that it cannot read, which the
+            // extraction of the package fails on later. Either leaves the version to
+            // the fallback of trtTestDbRequirement, whose log line says so. pip
+            // downloads the package alone and installs nothing, so the image is still
+            // as stock when checkPipInstall installs the wheel; renderTestDB installs
+            // this copy later, without a sign-in.
+            def packagedCiVersions = "${readDir}/ci_versions.properties"
+            sh "tar --occurrence=1 -xzOf '${packageFile}' TensorRT-LLM/src/jenkins/ci_versions.properties > '${packagedCiVersions}' || rm -f '${packagedCiVersions}'"
+            def testDbRequirement = trtTestDbRequirement(packagedCiVersions)
+            def testDbDir = "${readDir}/pip"
+            trtllm_utils.downloadFromTensorrtPypi(testDbRequirement, TENSORRT_PYPI_CREDENTIALS_ID, testDbDir)
+            sanityReads[testDbRequirement] = [status: 0, file: testDbDir]
 
             // A stock image, so nothing here went through Dockerfile.multi or
             // install_base.sh: what a singleton MPI_Comm_spawn needs has to be
@@ -7771,7 +7882,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_H100-2_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 2, 2],
         "DGX_H100-2_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x2", "l0_dgx_h100", 2, 2, 2],
         "DGX_H100-2_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
-        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
+        "DGX_H100-4_GPUs-PyTorch-DeepSeek-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
@@ -7880,18 +7992,21 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         // [platform, testList, splitId, splits, gpuCount, nodeCount?, runWithSbatch?, useClusterDurations?]
         // useClusterDurations=true: record actual test times so each cluster builds its own
         // .test_durations_<clusterName> baseline for load-balanced sharding.
-        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-6": ["auto:gb200-x4", "l0_gb200_multi_gpus", 6, 6, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 2, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 2, 4, 1, false, true],
         "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
-        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 4, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 4, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 4, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-5": ["auto:gb300-x4", "l0_gb300", 5, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-6": ["auto:gb300-x4", "l0_gb300", 6, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
@@ -7995,8 +8110,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     docBuildSpec = createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build")
     docBuildConfigs = [
         "CPU-Build_Docs": [docBuildSpec, {
-            sh "rm -rf **/*.xml *.tar.gz"
-            runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
+            LocalTimeout.run(pipeline, 30, "CPU-Build_Docs") {
+                sh "rm -rf **/*.xml *.tar.gz"
+                runLLMDocBuild(pipeline, VANILLA_CONFIG, versionOverride)
+            }
         }],
     ]
 

@@ -5,6 +5,7 @@
 import array
 import asyncio
 import base64
+import copy
 import functools
 import json
 import os
@@ -12,8 +13,6 @@ import re
 import signal
 import socket
 import stat as stat_module
-import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -25,20 +24,17 @@ from contextvars import copy_context
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
-from typing import (TYPE_CHECKING, Annotated, Any, AsyncGenerator,
-                    AsyncIterator, Callable, Dict, List, Optional, Tuple,
-                    TypeVar, Union, cast)
+from typing import (Annotated, Any, AsyncGenerator, AsyncIterator, Callable,
+                    Dict, List, Optional, Tuple, TypeVar, Union)
 
 import torch
 import uvicorn
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import (FileResponse, JSONResponse, Response,
-                               StreamingResponse)
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.routing import Mount
 from transformers import AutoProcessor
-from typing_extensions import TypeIs
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -52,7 +48,6 @@ from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         is_context_length_exceeded_message,
                                          is_request_rejection)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
@@ -72,11 +67,10 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs, RequestOutput
 from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.thinking_bad_words import add_thinking_bad_words
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.logger import logger
-from tensorrt_llm.media.encoding import image_to_bytes
-from tensorrt_llm.media.tensor_payload import is_tensor_format
 from tensorrt_llm.metrics.collector import MetricsCollector
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
@@ -88,11 +82,10 @@ from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
+from tensorrt_llm.serve._base.serving import BaseServing
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
                                                     _frontend_ready_timeout_s)
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
-from tensorrt_llm.serve._visual_gen_errors import \
-    render_visual_gen_validation_error
 from tensorrt_llm.serve.anthropic_adapter import (
     AnthropicRequestError, AnthropicResponseError,
     anthropic_chat_error_response, anthropic_error_response,
@@ -109,7 +102,8 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicMessagesRequest)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
-from tensorrt_llm.serve.chat_utils import (load_chat_template,
+from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
+                                           load_chat_template,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
@@ -137,18 +131,15 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse, ChatCompletionResponseChoice,
     ChatCompletionToolsParam, ChatMessage, CompletionRequest,
     CompletionResponse, CompletionResponseChoice, EmbeddingRequest,
-    EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo, ErrorResponse,
-    ImageEditRequest, ImageGenerationRequest, ImageGenerationResponse,
-    ImageObject, MemoryUpdateRequest, PromptTokensDetails, RerankDocument,
-    RerankRequest, RerankResponse, RerankResult, RerankUsageInfo,
-    RerankV2Request, RerankV2Response, RerankV2Result, ResponseFormat,
-    ResponsesRequest, ResponsesResponse, RuntimeMemoryUpdateRequest,
-    StartProfileRequest, TokenizeRequest, TokenizeResponse,
-    UpdateWeightsRequest, UsageInfo, VideoGenerationRequest,
+    EmbeddingResponse, EmbeddingResponseData, EmbeddingUsageInfo,
+    MemoryUpdateRequest, PromptTokensDetails, RerankDocument, RerankRequest,
+    RerankResponse, RerankResult, RerankUsageInfo, RerankV2Request,
+    RerankV2Response, RerankV2Result, ResponseFormat, ResponsesRequest,
+    ResponsesResponse, RuntimeMemoryUpdateRequest, StartProfileRequest,
+    TokenizeRequest, TokenizeResponse, UpdateWeightsRequest, UsageInfo,
     _response_format_to_guided_decoding_params,
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
-from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
 from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
     ToolParserFactory
 from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
@@ -163,6 +154,7 @@ from tensorrt_llm.serve.postprocess_handlers import (
     responses_api_streaming_post_processor, select_postproc_strategy)
 from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               ChatPromptEmbedsPart,
+                                              byte_limit_from_env,
                                               decode_prompt_embeds,
                                               has_prompt_embeds_parts,
                                               model_hidden_size,
@@ -199,12 +191,6 @@ from tensorrt_llm.serve.serving_extensions import (
     resolve_structured_output_format, validate_tools_for)
 from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
                                                     start_tokenization_owners)
-from tensorrt_llm.serve.visual_gen_metrics import (
-    build_visual_gen_server_timings, build_visual_gen_timing_headers)
-from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
-                                                 parse_visual_gen_params,
-                                                 path_response_is_disabled,
-                                                 request_reads_files)
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
 from tensorrt_llm.version import __version__ as VERSION
 
@@ -213,11 +199,6 @@ from .._utils import (AdjustedSteadyClock,
                       set_prometheus_multiproc_dir)
 from ._telemetry import create_uvicorn_server, serve_uvicorn
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
-
-if TYPE_CHECKING:
-    from tensorrt_llm.visual_gen import VisualGen, VisualGenParams
-    from tensorrt_llm.visual_gen.output import VisualGenOutput
-    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
 
 def _log_request_error(e: Exception) -> None:
@@ -251,22 +232,6 @@ def _prompt_token_count(promise: Any) -> int:
         if isinstance(num, int):
             return num
     return len(promise.prompt_token_ids)
-
-
-def _is_visual_gen_instance(obj: object) -> TypeIs["VisualGen"]:
-    """isinstance(obj, VisualGen) without importing the visual_gen tree.
-
-    Probes the module that defines the class, not the (lazily loaded)
-    package: a process that only imported config leaves like
-    tensorrt_llm.visual_gen.args has the package in sys.modules, but
-    reading VisualGen off it would import the whole runtime tree via
-    __getattr__. If the defining module was never imported, obj cannot
-    be a VisualGen instance, so the LLM serving path never pays the
-    visual_gen import cost.
-    """
-    visual_gen = sys.modules.get("tensorrt_llm.visual_gen.visual_gen")
-    return visual_gen is not None and isinstance(obj, visual_gen.VisualGen)
-
 # yapf: enable
 
 TIMEOUT_KEEP_ALIVE = 5  # seconds.
@@ -774,84 +739,6 @@ def _resolve_unsigned_profile_output_dir(output_dir: str) -> str:
     return forwarded
 
 
-def _new_media_dir(root: Path) -> Path:
-    """Create a directory under ``root`` stamped with the current time.
-
-    ``mkdir`` without ``exist_ok`` is what makes this safe: the kernel either
-    creates the directory or raises, so two servers starting in the same
-    second take separate names instead of sharing one.
-    """
-    stamp = datetime.now().strftime("%y%m%d-%H%M%S")
-    root.mkdir(parents=True, exist_ok=True)
-    n = 1
-    while True:
-        candidate = root / (stamp if n == 1 else f"{stamp}-{n}")
-        try:
-            candidate.mkdir()
-            return candidate
-        except FileExistsError:
-            n += 1
-
-
-def _resolve_media_dir() -> Path:
-    """Create and return the directory to store generated media in.
-
-    ``TRTLLM_MEDIA_STORAGE_PATH`` names the directory outright, empty meaning
-    unset. Otherwise it goes beside the working directory, and where that
-    cannot be written it goes to a private temporary one: a shared ``/tmp``
-    holds directories owned by other users, so the fallback takes a name
-    nobody else can hold rather than a fixed one.
-    """
-    explicit = envs.TRTLLM_MEDIA_STORAGE_PATH
-    if explicit:
-        path = Path(explicit)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-    try:
-        return _new_media_dir(Path.cwd() / "trtllm_generated")
-    except OSError:
-        # OSError rather than PermissionError: a read-only mount raises
-        # EROFS, which is not one.
-        stamp = datetime.now().strftime("%y%m%d-%H%M%S")
-        return Path(tempfile.mkdtemp(prefix=f"trtllm_generated-{stamp}-"))
-
-
-def _normalize_image_output(image) -> list:
-    """Normalize image output to a list of individual images.
-
-    Handles single tensors, batched 4D tensors, and lists.
-    """
-    if isinstance(image, list):
-        return image
-    if hasattr(image, "dim") and image.dim() == 4:
-        return [image[i] for i in range(image.shape[0])]
-    return [image]
-
-
-def _image_output_size(image) -> Optional[str]:
-    pil_size = getattr(image, "size", None)
-    if isinstance(pil_size, tuple) and len(pil_size) >= 2:
-        width, height = pil_size[:2]
-        return f"{int(width)}x{int(height)}"
-
-    shape = getattr(image, "shape", None)
-    if shape is None:
-        return None
-
-    dims = tuple(int(dim) for dim in shape)
-    if len(dims) == 2:
-        height, width = dims
-    elif len(dims) == 3:
-        if dims[0] in (1, 3, 4) and dims[1] > 4 and dims[2] > 4:
-            height, width = dims[1], dims[2]
-        else:
-            height, width = dims[0], dims[1]
-    else:
-        return None
-
-    return f"{width}x{height}"
-
-
 def resolve_spec_decode_num_spec_tokens(args: Any) -> Optional[int]:
     """Fixed per-step draft bound to report, or None when there is not one.
 
@@ -870,7 +757,7 @@ def resolve_spec_decode_num_spec_tokens(args: Any) -> Optional[int]:
 _InputProcessingResult = TypeVar("_InputProcessingResult")
 
 
-class OpenAIServer(_VideoRoutesMixin):
+class OpenAIServer:
 
     @staticmethod
     def _iteration_stats_buffer_maxlen(
@@ -883,7 +770,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
     def __init__(
             self,
-            generator: Union[LLM, MultimodalEncoder, "VisualGen"],
+            generator: Union[LLM, MultimodalEncoder],
             model: str,
             tool_parser: Optional[str],
             server_role: Optional[ServerRole],
@@ -906,6 +793,10 @@ class OpenAIServer(_VideoRoutesMixin):
             enable_checkpoint_mode: bool = False,
             enable_prompt_embeds: bool = False,
             suppress_health_sigint: bool = False) -> None:
+        if server_role is ServerRole.VISUAL_GEN:
+            raise ValueError(
+                "ServerRole.VISUAL_GEN is served by VisualGenServer, "
+                "not OpenAIServer.")
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -964,7 +855,6 @@ class OpenAIServer(_VideoRoutesMixin):
         # the first request that consults it.
         load_builtin_extensions()
         self.generator = generator
-        self._is_visual_gen = _is_visual_gen_instance(generator)
         # Keep the established embedding_* constructor keywords for API
         # compatibility; the underlying batcher is shared by encode-only roles.
         self._encode_max_queue_delay = embedding_max_queue_delay
@@ -977,7 +867,10 @@ class OpenAIServer(_VideoRoutesMixin):
         self.metadata_server = (create_metadata_server(metadata_server_cfg)
                                 if self._registers_server else None)
         self.disagg_cluster_config = disagg_cluster_config
-        self.multimodal_server_config = multimodal_server_config
+        # A copy, so neither the media-IO defaults nor the embeddings limit
+        # below reach another server built from the same config.
+        self.multimodal_server_config = copy.copy(multimodal_server_config
+                                                  or MultimodalServerConfig())
         # Seed media-IO decode defaults from the model's input processor, then
         # let the server's --media_io_kwargs win (per-request kwargs still
         # override at request time).
@@ -986,14 +879,11 @@ class OpenAIServer(_VideoRoutesMixin):
             model_pref = ip.get_preferred_media_io_kwargs() or {}
             _validate_media_io_kwargs(model_pref)
             if model_pref:
-                cfg = self.multimodal_server_config or MultimodalServerConfig()
+                cfg = self.multimodal_server_config
                 merged = {m: dict(kw) for m, kw in model_pref.items()}
                 for modality, kw in (cfg.media_io_kwargs or {}).items():
                     merged.setdefault(modality, {}).update(kw)
                 cfg.media_io_kwargs = merged
-                self.multimodal_server_config = cfg
-        if self._is_visual_gen:
-            check_path_response_policy()
 
         self.allow_request_chat_template = allow_request_chat_template
         # Clients may send tensor payloads (prompt_embeds) only when enabled.
@@ -1001,6 +891,15 @@ class OpenAIServer(_VideoRoutesMixin):
         # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
         self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
                                          if enable_prompt_embeds else None)
+        # TRTLLM_MM_EMBEDS_MAX_BYTES, if set, replaces the configured limit;
+        # every OpenAIServer reads it at startup, so a bad value fails here.
+        self.multimodal_server_config.embeds_max_bytes = byte_limit_from_env(
+            envs.TRTLLM_MM_EMBEDS_MAX_BYTES, MM_EMBEDS_MAX_BYTES_ENV,
+            self.multimodal_server_config.embeds_max_bytes)
+        logger.info(
+            "Per-request embeddings limits: image/video embeddings "
+            f"{self.multimodal_server_config.embeds_max_bytes} bytes, "
+            f"prompt_embeds {self._prompt_embeds_max_bytes or 'disabled'}.")
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
@@ -1133,12 +1032,7 @@ class OpenAIServer(_VideoRoutesMixin):
         self._registration_task: Optional[asyncio.Task] = None
         self.resource_governor = None
 
-        # Skip loading AutoProcessor and model_config for VISUAL_GEN models
-        # These are LLM-specific and can cause unnecessary memory usage
-        if self._is_visual_gen:
-            self._init_visual_gen()
-        else:
-            self._init_llm(chat_template)
+        self._init_llm(chat_template)
         self._postproc = select_postproc_strategy(self.postproc_worker_enabled)
 
         @asynccontextmanager
@@ -1146,59 +1040,55 @@ class OpenAIServer(_VideoRoutesMixin):
             await self._perf_metrics_writer.start()
             self._register_server()
 
-            # VisualGen has no args
-            if not self._is_visual_gen:
-                # Start energy monitoring if enabled
-                if getattr(self.generator.args, "enable_energy_metrics", False):
-                    try:
-                        world_size = self.generator.args.parallel_config.world_size
-                        self.energy_monitor = EnergyMonitor(world_size)
-                        logger.info("Initialized GPU energy monitoring")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to initialize GPU energy monitoring: {e}")
-                        self.energy_monitor = None
+            # Start energy monitoring if enabled
+            if getattr(self.generator.args, "enable_energy_metrics", False):
+                try:
+                    world_size = self.generator.args.parallel_config.world_size
+                    self.energy_monitor = EnergyMonitor(world_size)
+                    logger.info("Initialized GPU energy monitoring")
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to initialize GPU energy monitoring: {e}")
+                    self.energy_monitor = None
 
-                # Start background iteration stats collector if metrics are enabled
-                # The PyTorch backend args include `enable_iter_perf_stats`.
-                # Attached frontends leave the engine queue to the launcher.
-                is_attached_frontend = (self._multi_frontend is not None
-                                        and self._multi_frontend.is_attached)
-                if is_attached_frontend:
-                    if self._launcher_watchdog is not None:
-                        self._launcher_watchdog_task = asyncio.create_task(
-                            self._launcher_watchdog.run())
-                    if self._shared_clock_offset is not None:
-                        self._clock_offset_task = asyncio.create_task(
-                            follow_clock_offset(
-                                self._shared_clock_offset,
-                                self._apply_shared_clock_offset))
-                    logger.info(
-                        "Attached frontend: forwarding launcher-owned routes "
-                        f"to {self._multi_frontend.launcher_uds}")
-                elif self.metrics_collector and getattr(
-                        self.generator.args, "enable_iter_perf_stats", True):
-                    # The background loop becomes the sole consumer of the
-                    # engine stats queue; /metrics reads from a tee buffer
-                    # bounded by iter_stats_max_iterations to avoid racing
-                    # the loop for the queue (nvbug 6102381).
-                    # One shared buffer is sufficient while this collector task
-                    # is the only consumer of the engine iteration-stats queue.
-                    # Other consumers can read it through get_iteration_stats(),
-                    # which clears the buffer. Adding another queue consumer
-                    # requires revisiting the buffering and clearing ownership.
-                    max_buf = self._iteration_stats_buffer_maxlen(
-                        getattr(self.generator.args,
-                                "iter_stats_max_iterations", 1000))
-                    self._iteration_stats_buffer = deque(maxlen=max_buf)
-                    self._iteration_stats_collector_task = asyncio.create_task(
-                        self._iteration_stats_collector_loop())
-                    # Wake up the collector immediately so it processes the
-                    # initial stats emitted by the executor at startup (e.g.
-                    # cache_config_info).
-                    self._iteration_stats_wakeup_event.set()
-                    logger.info(
-                        "Started background iteration stats collector task")
+            # Start background iteration stats collector if metrics are enabled
+            # The PyTorch backend args include `enable_iter_perf_stats`.
+            # Attached frontends leave the engine queue to the launcher.
+            is_attached_frontend = (self._multi_frontend is not None
+                                    and self._multi_frontend.is_attached)
+            if is_attached_frontend:
+                if self._launcher_watchdog is not None:
+                    self._launcher_watchdog_task = asyncio.create_task(
+                        self._launcher_watchdog.run())
+                if self._shared_clock_offset is not None:
+                    self._clock_offset_task = asyncio.create_task(
+                        follow_clock_offset(self._shared_clock_offset,
+                                            self._apply_shared_clock_offset))
+                logger.info(
+                    "Attached frontend: forwarding launcher-owned routes "
+                    f"to {self._multi_frontend.launcher_uds}")
+            elif self.metrics_collector and getattr(
+                    self.generator.args, "enable_iter_perf_stats", True):
+                # The background loop becomes the sole consumer of the
+                # engine stats queue; /metrics reads from a tee buffer
+                # bounded by iter_stats_max_iterations to avoid racing
+                # the loop for the queue (nvbug 6102381).
+                # One shared buffer is sufficient while this collector task
+                # is the only consumer of the engine iteration-stats queue.
+                # Other consumers can read it through get_iteration_stats(),
+                # which clears the buffer. Adding another queue consumer
+                # requires revisiting the buffering and clearing ownership.
+                max_buf = self._iteration_stats_buffer_maxlen(
+                    getattr(self.generator.args, "iter_stats_max_iterations",
+                            1000))
+                self._iteration_stats_buffer = deque(maxlen=max_buf)
+                self._iteration_stats_collector_task = asyncio.create_task(
+                    self._iteration_stats_collector_loop())
+                # Wake up the collector immediately so it processes the
+                # initial stats emitted by the executor at startup (e.g.
+                # cache_config_info).
+                self._iteration_stats_wakeup_event.set()
+                logger.info("Started background iteration stats collector task")
 
             # The encode batcher must start inside the running event loop,
             # hence here rather than __init__.
@@ -1240,8 +1130,6 @@ class OpenAIServer(_VideoRoutesMixin):
             await self._deregister_server()
             if self.resource_governor is not None:
                 self.resource_governor.close()
-            if self._is_visual_gen:
-                await self._shutdown_image_edit_tasks()
             self.generator.shutdown()
             # A stats read still in flight fails fast now that the executor is
             # down; the /metrics handler already treats that as no stats.
@@ -1280,13 +1168,9 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.metrics_collector.log_request_error(http_code=400)
                 return anthropic_error_response(redact_validation_error(exc),
                                                 "invalid_request_error", 400)
-            if self.server_role is ServerRole.VISUAL_GEN:
-                return render_visual_gen_validation_error(
-                    exc, self.create_error_response)
-            # Non-visual-gen roles keep the shared 400 + ``{"error": ...}``
-            # response shape that integration tests (e.g.
-            # ``test_malformed_json_request``) and existing clients
-            # expect.
+            # Keep the shared 400 + ``{"error": ...}`` response shape that
+            # integration tests (e.g. ``test_malformed_json_request``) and
+            # existing clients expect.
             if self.metrics_collector:
                 self.metrics_collector.log_request_error(http_code=400)
             # pydantic echoes each failing input verbatim, which can be
@@ -1311,11 +1195,7 @@ class OpenAIServer(_VideoRoutesMixin):
             readiness_probe=self._frontend_is_ready)
         attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
 
-        if self.server_role is ServerRole.VISUAL_GEN:
-            assert self._is_visual_gen, \
-                "generator must be a VisualGen for VISUAL_GEN server"
-            self.register_visual_gen_routes()
-        elif self.server_role is ServerRole.MM_ENCODER:
+        if self.server_role is ServerRole.MM_ENCODER:
             assert isinstance(
                 self.generator, MultimodalEncoder
             ), "generator must be a MultimodalEncoder for multimodal encoder"
@@ -1353,84 +1233,6 @@ class OpenAIServer(_VideoRoutesMixin):
     @property
     def _media_processor(self) -> Any:
         return getattr(self.generator, "input_processor", None)
-
-    def _init_visual_gen(self):
-        self.processor = None
-        self.model_config = None
-        self.media_storage_path = _resolve_media_dir()
-        logger.info(f"VisualGen media storage path: {self.media_storage_path}")
-        self.video_gen_tasks = {}
-        self._image_edit_tasks: set[asyncio.Task["VisualGenOutput"]] = set()
-        self._image_edit_submissions: set[
-            asyncio.Task["VisualGenResult"]] = set()
-
-    def _on_image_edit_task_done(
-            self,
-            task: "asyncio.Task[VisualGenOutput]",
-            *,
-            submission: Optional["asyncio.Task[VisualGenResult]"] = None
-    ) -> None:
-        """Retire an edit's generation task and observe any late failure."""
-        self._image_edit_tasks.discard(task)
-        if task.cancelled():
-            if submission is not None:
-                submission.add_done_callback(
-                    self._on_image_edit_submission_done)
-            return
-        error = task.exception()
-        if error is not None:
-            logger.error(f"Background image edit generation failed: {error!r}")
-
-    def _on_image_edit_submission_done(
-            self, submission: "asyncio.Task[VisualGenResult]") -> None:
-        """Observe a submission failure after its generation owner was cancelled."""
-        if submission.cancelled():
-            return
-        error = submission.exception()
-        if error is not None:
-            logger.error(f"Background image edit generation failed: {error!r}")
-
-    async def _shutdown_image_edit_tasks(self) -> None:
-        """Settle submissions, then boundedly observe cancelled result waits."""
-        observed = set()
-        while True:
-            # A cancelled await cannot stop a submitting worker. Keep its
-            # executor live until the callable returns or raises, including
-            # submissions registered by continuations while we were waiting.
-            while self._image_edit_submissions:
-                await asyncio.gather(
-                    *(asyncio.shield(task)
-                      for task in tuple(self._image_edit_submissions)),
-                    return_exceptions=True)
-            tasks = tuple(self._image_edit_tasks - observed)
-            if not tasks:
-                return
-            observed.update(tasks)
-            for task in tasks:
-                task.cancel()
-            _, pending = await asyncio.wait(tasks, timeout=1.0)
-            if pending:
-                logger.warning(
-                    f"{len(pending)} image edit generation task(s) still pending at shutdown"
-                )
-
-    def _supports_image_edit(self) -> bool:
-        if not self._is_visual_gen:
-            return False
-
-        executor = getattr(self.generator, "executor", None)
-        if executor is None:
-            return False
-
-        pipeline = getattr(executor, "pipeline", None)
-        if pipeline is not None:
-            return bool(getattr(pipeline, "supports_image_edit", False))
-
-        supports_image_edit = getattr(executor, "supports_image_edit", None)
-        if supports_image_edit is not None:
-            return bool(supports_image_edit)
-
-        return False
 
     def _init_llm(self, chat_template: Optional[str] = None):
         self.tokenizer = self.generator.tokenizer
@@ -1664,18 +1466,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 f"{raw_request.client} is disconnected, abort {promise.request_id}"
             )
 
-    @functools.cached_property
-    def _is_visual_gen(self) -> bool:
-        # __init__ pre-caches this (so a probe patched during construction
-        # sticks); computing on demand keeps instances built without
-        # __init__ (unit tests use OpenAIServer.__new__) working.
-        return _is_visual_gen_instance(self.generator)
-
     @property
     def postproc_worker_enabled(self) -> bool:
-        if self._is_visual_gen:
-            return False
-
         return True if self.generator.args.num_postprocess_workers > 0 else False
 
     @functools.cached_property
@@ -1694,25 +1486,7 @@ class OpenAIServer(_VideoRoutesMixin):
         HTTPStatus.INTERNAL_SERVER_ERROR: "InternalServerError",
     }
 
-    @staticmethod
-    def create_error_response(
-            message: str,
-            err_type: str = "BadRequestError",
-            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
-            error_code: Optional[Union[int, str]] = None) -> Response:
-        message = sanitize_opaque_state_text(message)
-        # Over-length prompts are detected from the message text: this takes
-        # only a message, and no exception type marks that one refusal (a
-        # RequestRejectedError does not say why the request was rejected).
-        code: Union[int, str] = (error_code if error_code is not None else
-                                 status_code.value)
-        if error_code is None and is_context_length_exceeded_message(message):
-            code = CONTEXT_LENGTH_EXCEEDED_CODE
-        error_response = ErrorResponse(message=message,
-                                       type=err_type,
-                                       code=code)
-        return JSONResponse(content=error_response.model_dump(),
-                            status_code=status_code.value)
+    create_error_response = staticmethod(BaseServing.create_error_response)
 
     def _create_error_response_for_exception(
             self,
@@ -1784,12 +1558,7 @@ class OpenAIServer(_VideoRoutesMixin):
         batcher = self.encode_batcher
         if batcher is not None and not batcher.is_alive():
             return False
-        if self._is_visual_gen:
-            # VisualGen has no check_health(), so its /health always
-            # answers 200.
-            return True
-        return cast(Union[LLM, MultimodalEncoder],
-                    self.generator).check_health()
+        return self.generator.check_health()
 
     def register_routes(self):
         self.app.add_api_route("/health_generate",
@@ -1829,6 +1598,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 harmony_adapter_factory=get_harmony_adapter
                 if self.use_harmony else None,
                 chat_template=self.chat_template,
+                # Only the embeddings limit: the truncate routes keep the
+                # loader's own media decode defaults.
+                multimodal_server_config=MultimodalServerConfig(
+                    embeds_max_bytes=self.multimodal_server_config.
+                    embeds_max_bytes),
             )
             self.resource_governor.register_routes(self.app)
         else:
@@ -2007,9 +1781,8 @@ class OpenAIServer(_VideoRoutesMixin):
         stack mode, source paths, and each request makes every rank build a
         report next to its executor loop. The route therefore takes the
         runtime-control request signing, like ``/memory_status``, and exists
-        only when full mode is requested (for LLM, via
-        ``memory_monitor_config``, which folds ``TLLM_MEM_MONITOR`` into it;
-        for VisualGen, via ``TLLM_MEM_MONITOR``) and a runtime-control key is
+        only when full mode is requested (via ``memory_monitor_config``, which
+        folds ``TLLM_MEM_MONITOR`` into it) and a runtime-control key is
         set. Sleep mode is not needed. The key is the server's
         ``runtime_control_api_key`` or, failing that,
         ``TRTLLM_RUNTIME_CONTROL_API_KEY``. With several frontends the route
@@ -2017,25 +1790,18 @@ class OpenAIServer(_VideoRoutesMixin):
         frontend is rank 0 and serves every rank's report, so
         ``TLLM_MEM_MONITOR_RANKS`` does not decide whether it exists.
         """
-        from tensorrt_llm._torch.memory.monitor.settings import (
-            full_mode_in, full_mode_requested)
+        from tensorrt_llm._torch.memory.monitor.settings import full_mode_in
 
         args = getattr(self.generator, "args", None)
-        is_visual_gen = getattr(self, "_is_visual_gen", False)
-        if is_visual_gen:
-            if not full_mode_requested():
-                return
-        elif not full_mode_in(getattr(args, "memory_monitor_config", None)):
+        if not full_mode_in(getattr(args, "memory_monitor_config", None)):
             return
         api_key = (self._runtime_control_api_key
                    or envs.TRTLLM_RUNTIME_CONTROL_API_KEY)
         if not api_key:
-            api_name = ("VisualGen.get_memory_report()"
-                        if is_visual_gen else "LLM.get_memory_report()")
             logger.info(
                 "GET /memory_report is not served: set "
                 "TRTLLM_RUNTIME_CONTROL_API_KEY to serve it with signed "
-                f"requests. {api_name} returns the same reports.")
+                "requests. LLM.get_memory_report() returns the same reports.")
             return
         if getattr(args, "num_serve_frontends", 1) > 1:
             logger.info(
@@ -2262,12 +2028,7 @@ class OpenAIServer(_VideoRoutesMixin):
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
 
             try:
-                for token_ids in token_ids_list:
-                    self.encode_batcher.validate_input(token_ids)
-                outputs = await asyncio.gather(*[
-                    self.encode_batcher.submit(token_ids)
-                    for token_ids in token_ids_list
-                ])
+                outputs = await self.encode_batcher.submit_many(token_ids_list)
             except InputTooLongError as e:
                 return self.create_error_response(
                     str(e), status_code=HTTPStatus.BAD_REQUEST)
@@ -2328,51 +2089,6 @@ class OpenAIServer(_VideoRoutesMixin):
                         raw_request: Request) -> Response:
         del raw_request
         return await self._rerank(request)
-
-    def register_visual_gen_routes(self):
-        """Register routes for diffusion model serving."""
-        self.app.add_api_route("/metrics",
-                               self.get_iteration_stats,
-                               methods=["GET"])
-
-        # Image generation endpoints (OpenAI compatible)
-        self.app.add_api_route("/v1/images/generations",
-                               self.openai_image_generation,
-                               methods=["POST"])
-        self.app.add_api_route("/v1/images/edits",
-                               self.openai_image_edit,
-                               methods=["POST"])
-        self.app.add_api_route("/v1/images/{image_id}/content",
-                               self.get_image_content,
-                               methods=["GET"])
-
-        # Video generation endpoints (Extended OpenAI API)
-        # Asynchronous video generation (returns immediately with job metadata, OpenAI API)
-        self.app.add_api_route("/v1/videos",
-                               self.openai_video_generation_async,
-                               methods=["POST"])
-        # Synchronous video generation (waits for completion, extended API)
-        self.app.add_api_route("/v1/videos/sync",
-                               self.openai_video_generation_sync,
-                               methods=["POST"])
-        # Deprecated alias of /v1/videos/sync, retained for upstream
-        # back-compat after the rename; both hit the same sync handler.
-        self.app.add_api_route("/v1/videos/generations",
-                               self.openai_video_generation_sync,
-                               methods=["POST"],
-                               deprecated=True)
-        # Video management endpoints
-        self.app.add_api_route("/v1/videos", self.list_videos, methods=["GET"])
-        self.app.add_api_route("/v1/videos/{video_id}",
-                               self.get_video_metadata,
-                               methods=["GET"])
-        self.app.add_api_route("/v1/videos/{video_id}/content",
-                               self.get_video_content,
-                               methods=["GET"])
-        self.app.add_api_route("/v1/videos/{video_id}",
-                               self.delete_video,
-                               methods=["DELETE"])
-        self._register_memory_report_route()
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
@@ -2490,10 +2206,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # its graceful shutdown sequence.  _signal_shutdown_once ensures we
             # only send SIGINT once across repeated health probes and concurrent
             # engine/launcher-loss callbacks.
-            generator = None if self._is_visual_gen else cast(
-                Union[LLM, MultimodalEncoder], self.generator)
-            fatal_error = (None if generator is None else generator.fatal_error)
-            if fatal_error is not None and generator is not None and not generator.shutdown_started:
+            fatal_error = self.generator.fatal_error
+            if fatal_error is not None and not self.generator.shutdown_started:
                 self._signal_shutdown_once(
                     "Health check detected fatal engine error, initiating "
                     f"server shutdown: {fatal_error}")
@@ -2549,19 +2263,6 @@ class OpenAIServer(_VideoRoutesMixin):
                             content=f"Generation health check failed: {str(e)}")
 
     async def get_iteration_stats(self) -> JSONResponse:
-        # Visual-gen deployments use a separate iteration-stats producer
-        # (see ``DiffusionRemoteClient._iter_stats``).  The LLM PyExecutor
-        # stats queue is empty in visual-gen mode, so route /metrics to the
-        # visual-gen-shaped producer instead. Each snapshot mirrors LLM
-        # field names where it makes sense (numActiveRequests,
-        # numQueuedRequests) so downstream consumers that already parse the
-        # LLM /metrics shape work for visual-gen with minimal changes.
-        if self._is_visual_gen:
-            stats = []
-            async for stat in self.generator.get_stats_async(timeout=None):
-                stats.append(stat)
-            return JSONResponse(content=stats)
-
         # Without iteration stats the engine produces none, so there is
         # nothing to wait for.
         if not getattr(self.generator.args, "enable_iter_perf_stats", True):
@@ -2895,7 +2596,6 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
-        assert not _is_visual_gen_instance(self.generator)
 
         def get_role() -> str:
             if request.add_generation_prompt:
@@ -3031,6 +2731,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 reasoning_parser=self.generator.args.reasoning_parser,
                 tokenizer=self.tokenizer,
                 chat_template_kwargs=request.chat_template_kwargs,
+            )
+            add_thinking_bad_words(
+                sampling_params,
+                reasoning_parser=getattr(self.generator.args,
+                                         "reasoning_parser", None),
+                speculative_config=getattr(self.generator.args,
+                                           "speculative_config", None),
             )
             # Resolve a named tool_choice (OpenAI spec / Azure compat):
             #   tool_choice = {"type": "function", "function": {"name": "X"}}
@@ -4577,6 +4284,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
         input_started = _start_input_processing()
         try:
+            ensure_request_chat_template_allowed(
+                request, self.allow_request_chat_template)
             if request.background:
                 logger.warning(
                     "Request.background is not supported yet, will fallback to foreground processing."
@@ -4720,6 +4429,15 @@ class OpenAIServer(_VideoRoutesMixin):
                     reasoning_parser_name=self.generator.args.reasoning_parser,
                     tool_parser_name=self.tool_parser,
                     has_tools=bool(request.tools))
+                # The request renders through the chat template, as a chat
+                # request does, so the reply starts in the same place.
+                add_thinking_bad_words(
+                    sampling_params,
+                    reasoning_parser=getattr(self.generator.args,
+                                             "reasoning_parser", None),
+                    speculative_config=getattr(self.generator.args,
+                                               "speculative_config", None),
+                )
             if (single_call_stops and request.tools
                     and request.tool_choice != "none"):
                 # A Responses request sets no stops of its own, so these
@@ -5183,408 +4901,6 @@ class OpenAIServer(_VideoRoutesMixin):
                 content.update(engine_server_info())
                 content["engine"] = engine_block()
         return JSONResponse(content=content)
-
-    async def openai_image_generation(self, request: ImageGenerationRequest,
-                                      raw_request: Request) -> Response:
-        """OpenAI-compatible image generation endpoint.
-
-        Follows the OpenAI Images API specification for image generation,
-        with ``request.format`` extended to accept tensor payloads
-        (``"safetensors"``/``"pt"``) alongside the PNG/WebP/JPEG encoders.
-        """
-        request_received = raw_request.state.server_arrival_time
-        try:
-            image_id = f"image_{uuid.uuid4().hex}"
-
-            path_error = self._reject_disabled_path(request.response_format)
-            if path_error is not None:
-                return path_error
-
-            # Client-side ValueErrors from request translation and
-            # parameter validation are 400. Serialization failures below
-            # (server-side: missing media, inconsistent batch) fall
-            # through to the outer ``except Exception`` → 500 so the
-            # client doesn't get blamed for a server-internal failure.
-            try:
-                params = await self._parse_visual_gen_params(request)
-                logger.info(
-                    f"Generating image: {image_id} with params: {params} and prompt: {request.prompt}"
-                )
-                image_gen_start = time.perf_counter()
-                # Offload the blocking resolve/enqueue off the event loop but
-                # await it (bad params → 400 here); then await generation.
-                handle = await asyncio.to_thread(self.generator.generate_async,
-                                                 request.prompt, params)
-                output = await handle.aresult()
-            except ValueError as exc:
-                logger.error(f"Image request error: {exc}")
-                return self.create_error_response(
-                    message=str(exc),
-                    status_code=HTTPStatus.BAD_REQUEST,
-                )
-
-            if output.image is None:
-                return self.create_error_response(
-                    message="Image generation failed",
-                    err_type="InternalServerError",
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-
-            if is_tensor_format(request.format):
-                # Tensor payloads carry every populated modality in a
-                # single file. Match the image-encoder fan-out by
-                # emitting one ``ImageObject`` per batch item.
-                from tensorrt_llm.media.tensor_payload import infer_batch_size
-
-                ext = f".{request.format}"
-                batch_size = infer_batch_size(output)
-                if request.response_format == "b64_json":
-                    data = [
-                        ImageObject(
-                            b64_json=base64.b64encode(
-                                output._save_bytes(
-                                    request.format,
-                                    batch_index=i)).decode("utf-8"),
-                            revised_prompt=request.prompt,
-                        ) for i in range(batch_size)
-                    ]
-                else:
-                    paths_in = [
-                        self.media_storage_path / f"{image_id}_{i}{ext}"
-                        for i in range(batch_size)
-                    ]
-                    # Report the paths save() actually wrote, not paths_in --
-                    # save() may normalize (e.g. fill a missing extension), so
-                    # its return is the on-disk location the client will open().
-                    saved = output.save(paths_in, format=request.format)
-                    data = [
-                        self._image_object(request, raw_request, image_id, i,
-                                           saved[i]) for i in range(batch_size)
-                    ]
-                response = ImageGenerationResponse(
-                    created=int(time.time()),
-                    data=data,
-                    output_format=request.format,
-                    size=f"{params.width}x{params.height}",
-                )
-            else:
-                output_images = _normalize_image_output(output.image)
-                # Pillow's format name is the upper-case form of our
-                # request token. The on-disk extension matches the
-                # request token directly; ``.jpeg`` is interchangeable
-                # with ``.jpg`` for Pillow, the OS, and the OpenAI API.
-                pil_format = request.format.upper()
-                ext = f".{request.format}"
-                if request.response_format == "b64_json":
-                    data = [
-                        ImageObject(
-                            b64_json=base64.b64encode(
-                                image_to_bytes(
-                                    image, format=pil_format)).decode("utf-8"),
-                            revised_prompt=request.prompt,
-                        ) for image in output_images
-                    ]
-                else:
-                    data = []
-                    for i, image in enumerate(output_images):
-                        path = self.media_storage_path / f"{image_id}_{i}{ext}"
-                        path.write_bytes(
-                            image_to_bytes(image, format=pil_format))
-                        data.append(
-                            self._image_object(request, raw_request, image_id,
-                                               i, path))
-                response = ImageGenerationResponse(
-                    created=int(time.time()),
-                    data=data,
-                    output_format=request.format,
-                    size=f"{params.width}x{params.height}",
-                )
-
-            latency = time.perf_counter() - image_gen_start  # seconds
-            metrics = output.metrics
-            generation = metrics.generation if metrics is not None else 0.0
-            denoise = metrics.denoise if metrics is not None else 0.0
-            logger.info(f"Image {image_id} generated and encoded: "
-                        f"latency={latency:.3f}s generation={generation:.3f}s "
-                        f"denoise={denoise:.3f}s")
-            total = self._adjusted_steady_clock.now() - request_received
-            headers = build_visual_gen_timing_headers(
-                build_visual_gen_server_timings(metrics, total=total))
-
-            return JSONResponse(content=response.model_dump(), headers=headers)
-
-        except Exception as e:
-            logger.error(traceback.format_exc())
-            return self.create_error_response(
-                message=str(e),
-                err_type="InternalServerError",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
-
-    async def get_image_content(
-        self,
-        image_id: str,
-        raw_request: Request,
-        i: int = 0,
-    ) -> Response:
-        """Serve a generated image by ID and batch index.
-
-        ``GET /v1/images/{image_id}/content?i=<batch_index>`` returns
-        the image file the corresponding ``POST /v1/images/generations``
-        wrote into ``media_storage_path``. ``i`` defaults to ``0`` for
-        single-image requests; URL responses for ``n > 1`` requests
-        carry ``?i=N`` per item.
-        """
-        for ext in (".png", ".webp", ".jpg", ".jpeg", ".safetensors", ".pt"):
-            candidate = self.media_storage_path / f"{image_id}_{i}{ext}"
-            if candidate.exists():
-                media_type = ("application/octet-stream"
-                              if ext in (".safetensors", ".pt") else
-                              f"image/{ext.lstrip('.').replace('jpg', 'jpeg')}")
-                return FileResponse(
-                    str(candidate),
-                    media_type=media_type,
-                    filename=candidate.name,
-                )
-        return self.create_error_response(
-            message=f"Image {image_id!r} (batch index {i}) not found",
-            err_type="NotFoundError",
-            status_code=HTTPStatus.NOT_FOUND,
-        )
-
-    @staticmethod
-    def _build_image_content_url(raw_request: Request, image_id: str,
-                                 i: int) -> str:
-        """Return a fetchable HTTP URL for a generated image item."""
-        base = str(raw_request.base_url).rstrip("/")
-        return f"{base}/v1/images/{image_id}/content?i={i}"
-
-    def _reject_disabled_path(
-            self, response_format: Optional[str]) -> Optional[Response]:
-        """Return a 400 when ``response_format='path'`` but it is disabled.
-
-        See :func:`path_response_is_disabled`. Returns ``None`` when allowed.
-        """
-        if response_format != "path":
-            return None
-        if path_response_is_disabled():
-            return self.create_error_response(
-                "response_format='path' is disabled on this server "
-                "(TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1); it returns "
-                "server-side filesystem paths and is only meaningful for "
-                "co-located clients.",
-                err_type="BadRequestError",
-                status_code=HTTPStatus.BAD_REQUEST,
-            )
-        return None
-
-    async def _parse_visual_gen_params(
-        self, request: Union[ImageGenerationRequest, ImageEditRequest,
-                             VideoGenerationRequest]
-    ) -> "VisualGenParams":
-        """Translate a VisualGen request with `parse_visual_gen_params`.
-
-        A request that reads files (a ``format='path'`` reference or an
-        upload) is parsed on the media-load pool, which bounds how many
-        requests read at once; a read keeps its worker until it finishes,
-        even after its request is cancelled. Any other request is parsed
-        inline.
-        """
-        if not request_reads_files(request):
-            return parse_visual_gen_params(request, self.generator)
-        return await asyncio.get_running_loop().run_in_executor(
-            self._media_load_executor, parse_visual_gen_params, request,
-            self.generator)
-
-    def _image_object(self, request: Union[ImageGenerationRequest,
-                                           ImageEditRequest],
-                      raw_request: Request, image_id: str, i: int,
-                      path: Path) -> ImageObject:
-        """Build the per-item ``ImageObject`` for the ``path``/``url`` transports.
-
-        ``b64_json`` is handled separately. Shared by the generation
-        (tensor + encoder) and edit routes so they cannot drift when a
-        transport changes.
-        """
-        if request.response_format == "path":
-            return ImageObject(path=str(path), revised_prompt=request.prompt)
-        return ImageObject(url=self._build_image_content_url(
-            raw_request, image_id, i),
-                           revised_prompt=request.prompt)
-
-    async def _parse_image_edit_request(
-        self,
-        raw_request: Request,
-    ) -> ImageEditRequest:
-        """Parse an image edit request from JSON or multipart form data."""
-        content_type = raw_request.headers.get("content-type", "")
-        normalized_content_type = content_type.lower()
-
-        if "application/json" in normalized_content_type:
-            body = await raw_request.json()
-            if not isinstance(body, dict):
-                raise ValueError(
-                    "JSON image edit request body must be an object")
-            return ImageEditRequest(**body)
-
-        if "multipart/form-data" in normalized_content_type:
-            form = await raw_request.form()
-            data = {}
-            for key in form:
-                values = form.getlist(key)
-                if key == "image":
-                    values = [
-                        value for value in values
-                        if not (isinstance(value, str) and value == "")
-                    ]
-                    if not values:
-                        continue
-                    data[key] = values if len(values) > 1 else values[-1]
-                    continue
-
-                value = values[-1]
-                if key == "extra_params":
-                    if value == "":
-                        continue
-                    if not isinstance(value, str):
-                        raise ValueError(
-                            "'extra_params' must be a JSON object string")
-                    try:
-                        data[key] = json.loads(value)
-                    except (json.JSONDecodeError, TypeError) as exc:
-                        raise ValueError(
-                            f"'extra_params' must be a JSON object string; {exc}"
-                        ) from exc
-                    continue
-                if value == "":
-                    continue
-                data[key] = value
-            return ImageEditRequest(**data)
-
-        raise ValueError(
-            f"Unsupported content-type: {content_type}. Use 'application/json' or 'multipart/form-data'"
-        )
-
-    async def openai_image_edit(self, raw_request: Request) -> Response:
-        """OpenAI-compatible image editing endpoint."""
-        request_received = raw_request.state.server_arrival_time
-        if not self._supports_image_edit():
-            return self._create_not_supported_error(
-                "Image editing is not supported by the loaded visual generation model."
-            )
-
-        try:
-            image_id = f"image_{uuid.uuid4().hex}"
-
-            try:
-                request = await self._parse_image_edit_request(raw_request)
-                path_error = self._reject_disabled_path(request.response_format)
-                if path_error is not None:
-                    return path_error
-                params = await self._parse_visual_gen_params(request)
-                logger.info(
-                    f"Editing image: {image_id} with params: {params} and prompt: {request.prompt}"
-                )
-                image_edit_start = time.perf_counter()
-
-                submission_ready = asyncio.Event()
-
-                async def _submit() -> "VisualGenResult":
-                    await submission_ready.wait()
-                    return await asyncio.to_thread(
-                        self.generator.generate_async, request.prompt, params)
-
-                submission = asyncio.create_task(_submit())
-                self._image_edit_submissions.add(submission)
-                submission.add_done_callback(
-                    self._image_edit_submissions.discard)
-                submission_ready.set()
-
-                async def _submit_and_wait() -> "VisualGenOutput":
-                    handle = await asyncio.shield(submission)
-                    return await handle.aresult()
-
-                # Keep ownership across both awaits even if the request goes
-                # away: generation cannot be cancelled, so consume its result.
-                task = asyncio.create_task(_submit_and_wait())
-                self._image_edit_tasks.add(task)
-                task.add_done_callback(
-                    functools.partial(self._on_image_edit_task_done,
-                                      submission=submission))
-                output = await asyncio.shield(task)
-            except ValidationError as exc:
-                return render_visual_gen_validation_error(
-                    exc, self.create_error_response)
-            except ValueError as exc:
-                logger.error(f"Image edit request error: {exc}")
-                return self.create_error_response(
-                    message=str(exc),
-                    status_code=HTTPStatus.BAD_REQUEST,
-                )
-
-            if output.image is None:
-                return self.create_error_response(
-                    message="Image editing failed",
-                    err_type="InternalServerError",
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-
-            # Model-specific ``extra_params`` stay pipeline-owned. Layered
-            # image-edit models such as Qwen-Image-Layered use
-            # ``save_layers_to_grid`` to pack all layers into one image here.
-            output_images = _normalize_image_output(output.image)
-            output_size = _image_output_size(
-                output_images[0]) if output_images else None
-            pil_format = request.output_format.upper()
-            ext = f".{request.output_format}"
-            if request.response_format == "b64_json":
-                data = [
-                    ImageObject(
-                        b64_json=base64.b64encode(
-                            image_to_bytes(image,
-                                           format=pil_format)).decode("utf-8"),
-                        revised_prompt=request.prompt,
-                    ) for image in output_images
-                ]
-            else:
-                data = []
-                for i, image in enumerate(output_images):
-                    path = self.media_storage_path / f"{image_id}_{i}{ext}"
-                    path.write_bytes(image_to_bytes(image, format=pil_format))
-                    data.append(
-                        self._image_object(request, raw_request, image_id, i,
-                                           path))
-
-            response = ImageGenerationResponse(
-                created=int(time.time()),
-                data=data,
-                output_format=request.output_format,
-                size=output_size,
-            )
-
-            latency = time.perf_counter() - image_edit_start
-            metrics = output.metrics
-            generation = metrics.generation if metrics is not None else 0.0
-            denoise = metrics.denoise if metrics is not None else 0.0
-            logger.info(f"Image {image_id} edited and encoded: "
-                        f"latency={latency:.3f}s generation={generation:.3f}s "
-                        f"denoise={denoise:.3f}s")
-            total = self._adjusted_steady_clock.now() - request_received
-            headers = build_visual_gen_timing_headers(
-                build_visual_gen_server_timings(metrics, total=total))
-
-            return JSONResponse(content=response.model_dump(), headers=headers)
-
-        except ValidationError as exc:
-            return render_visual_gen_validation_error(
-                exc, self.create_error_response)
-        except Exception as e:
-            logger.error(traceback.format_exc())
-            return self.create_error_response(
-                message=str(e),
-                err_type="InternalServerError",
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            )
 
     async def _wait_for_frontend_affinity_ports(self) -> None:
         """Wait for attached affinity listeners before advertising this worker.

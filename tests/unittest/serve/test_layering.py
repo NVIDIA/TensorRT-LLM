@@ -223,7 +223,6 @@ CONTRACTS = (
             "tensorrt_llm.serve.openai_disagg_service",
             "tensorrt_llm.serve.openai_server",
             "tensorrt_llm.serve.openai_service",
-            "tensorrt_llm.serve.openai_video_routes",
             "tensorrt_llm.serve.perf_metrics",
         ),
         fix=(
@@ -515,12 +514,16 @@ def test_serve_base_contract_rejects_server_and_endpoint_imports(tmp_path):
         textwrap.dedent(
             """
             import tensorrt_llm.serve.coordinator_server
-            import tensorrt_llm.serve.openai_video_routes
+            import tensorrt_llm.serve.api.ops.system.serving
             import tensorrt_llm.serve.perf_metrics
             """
         )
     )
     edges = build_import_graph(tmp_path, "tensorrt_llm")
     problems = check_contracts(edges, CONTRACTS)
-    assert len(problems) == 3
-    assert all("serve/_base depends on no server or endpoint module" in p for p in problems)
+    base_problems = [
+        problem
+        for problem in problems
+        if "serve/_base depends on no server or endpoint module" in problem
+    ]
+    assert len(base_problems) == 3
