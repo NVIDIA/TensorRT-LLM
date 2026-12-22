@@ -66,11 +66,13 @@ WORKER_PATH = Path(__file__).with_name("mx_e2e_worker.py")
 WEIGHT_SUFFIXES = frozenset({".bin", ".ckpt", ".gguf", ".pt", ".pth", ".safetensors"})
 SAFETENSORS_INDEX = "model.safetensors.index.json"
 # The decoder-layer number in a checkpoint tensor name: `model.layers.3.mlp.gate.weight` in the
-# Hugging Face layout, or `layers.3.ffn.gate.weight` in DeepSeek's own layout.
-_DECODER_LAYER_PATTERN = re.compile(r"^(?:model\.)?layers\.(\d+)\.")
-# The MTP (next-n prediction) layers of DeepSeek's own layout, such as `mtp.0.attn.wq_a.weight`.
-# A target-only load does not build them.
-_MTP_LAYER_PATTERN = re.compile(r"^mtp\.\d+\.")
+# Hugging Face layout, `model.language_model.layers.3.mlp.gate.weight` in a composite
+# vision-language checkpoint, or `layers.3.ffn.gate.weight` in DeepSeek's own layout.
+_DECODER_LAYER_PATTERN = re.compile(r"^(?:model\.(?:language_model\.)?)?layers\.(\d+)\.")
+# The tensors of the MTP (next-n prediction) layers: `mtp.0.attn.wq_a.weight` in DeepSeek's own
+# layout, or `mtp.layers.0.mlp.gate.weight` and `mtp.fc_embedding.weight` in a Qwen4Exp
+# checkpoint. A target-only load builds none of them.
+_MTP_PATTERN = re.compile(r"^mtp\.")
 # A numbered layer of any stack, such as a vision encoder's `vision_tower.encoder.layers.20.`.
 _ANY_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.\d+\.")
 MINIMUM_MODELEXPRESS_VERSION = Version("0.5.1")
@@ -146,7 +148,9 @@ class MxE2ECase:
 
     `model_kwargs` overrides checkpoint config values in every role, through
     `LLM(model_kwargs=...)`. `{"num_hidden_layers": N}` loads only the first
-    `N` decoder layers of a checkpoint too large for the row's GPUs.
+    `N` decoder layers of a checkpoint too large for the row's GPUs. A
+    vision-language checkpoint takes it under `text_config`, together with
+    the matching `layer_types`.
     """
 
     model_env: str
@@ -369,13 +373,13 @@ def first_layers_checkpoint_files(
 ) -> tuple[tuple[Path, ...], bytes]:
     """Select the files of a sharded SafeTensors checkpoint that its first decoder layers need.
 
-    A load with `model_kwargs={"num_hidden_layers": N}` reads the tensors of
-    the decoder layers below `N` and every tensor outside the decoder layers.
-    The decoder layers are the tensors under `model.layers.`, or under
-    `layers.` in DeepSeek's own layout. That layout also keeps its MTP layers
-    under `mtp.`; a target-only load does not build them, so their tensors do
-    not count. The weight shards that hold none of the counted tensors are left
-    out. A kept shard can still hold tensors that the load ignores.
+    A load with `num_hidden_layers=N` reads the tensors of the decoder layers
+    below `N` and every tensor outside the decoder layers. The decoder layers
+    are the tensors under `model.layers.`, `model.language_model.layers.`, or
+    `layers.` in DeepSeek's own layout. The MTP tensors under `mtp.` do not
+    count, because a target-only load does not build them. The weight shards
+    that hold none of the counted tensors are left out. A kept shard can still
+    hold tensors that the load ignores.
 
     Args:
         model_path: Checkpoint directory with a `model.safetensors.index.json`.
@@ -396,7 +400,7 @@ def first_layers_checkpoint_files(
     weight_map = index["weight_map"]
     kept_shards = set()
     for tensor_name, shard in weight_map.items():
-        if _MTP_LAYER_PATTERN.match(tensor_name):
+        if _MTP_PATTERN.match(tensor_name):
             continue
         layer = _DECODER_LAYER_PATTERN.match(tensor_name)
         if layer is None and _ANY_LAYER_PATTERN.search(tensor_name):
@@ -425,11 +429,20 @@ def first_layers_checkpoint_files(
     return kept_files, (json.dumps(restricted_index, indent=2) + "\n").encode()
 
 
+def _overridden_num_hidden_layers(model_kwargs: Mapping[str, object]) -> int | None:
+    """Return the decoder-layer count that `model_kwargs` sets, at the top or under `text_config`."""
+    text_config = model_kwargs.get("text_config")
+    if isinstance(text_config, Mapping) and "num_hidden_layers" in text_config:
+        return int(text_config["num_hidden_layers"])
+    num_hidden_layers = model_kwargs.get("num_hidden_layers")
+    return None if num_hidden_layers is None else int(num_hidden_layers)
+
+
 def build_canonical_snapshot(case: MxE2ECase, model_path: Path, run_dir: Path) -> Path:
     """Symlink the checkpoint into an HF-cache-shaped snapshot keyed by its `ArtifactIdentity`.
 
-    When the row's `model_kwargs` limit `num_hidden_layers` and the checkpoint
-    has a SafeTensors index, the snapshot holds only the files that those
+    When the row's `model_kwargs` limit `num_hidden_layers`, at the top or under
+    `text_config`, and the checkpoint has a SafeTensors index, the snapshot holds only the files that those
     layers need (see `first_layers_checkpoint_files`), so neither the identity
     hash nor any role reads the other shards.
     """
@@ -440,7 +453,7 @@ def build_canonical_snapshot(case: MxE2ECase, model_path: Path, run_dir: Path) -
         pytest.fail(f"MX E2E donor checkpoint contains no recognized weight files: {model_path}")
 
     generated_files: dict[str, bytes] = {}
-    num_hidden_layers = case.model_kwargs.get("num_hidden_layers")
+    num_hidden_layers = _overridden_num_hidden_layers(case.model_kwargs)
     if num_hidden_layers is not None and (model_path / SAFETENSORS_INDEX).is_file():
         files, generated_files[SAFETENSORS_INDEX] = first_layers_checkpoint_files(
             model_path, files, num_hidden_layers

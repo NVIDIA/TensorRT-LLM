@@ -41,6 +41,7 @@ from tensorrt_llm._torch.weight_sharing import (
     QWEN3_DENSE_POST_TRANSFORM_LAYOUT_ABI_V1,
     QWEN3_DENSE_TIED_POST_TRANSFORM_LAYOUT_ABI_V1,
     QWEN3_MOE_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1,
+    QWEN4_EXP_VL_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1,
     LazyRootModelIdentity,
     PostTransformConfigIdentity,
     PostTransformFeature,
@@ -176,6 +177,14 @@ _MX_QWEN3_5_MOE_VL_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
     attention_tp_sizes=frozenset({1, 2, 4}),
     moe_tp_sizes=frozenset({1, 2, 4}),
     moe_ep_sizes=frozenset({1, 2, 4}),
+)
+# The Qwen4Exp vision-language root realizes the runtime of the Qwen3.5 MoE
+# vision-language root, with TP 1, 2 or 4. Its full-attention layers also run
+# QSA sparse attention, which the model's defaults turn on.
+_MX_QWEN4_EXP_VL_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
+    _MX_QWEN3_5_MOE_VL_BF16_CUTLASS_RUNTIME_CONSTRAINTS,
+    sparse_attention_enabled=frozenset({True}),
+    sparse_attention_algorithms=frozenset({"qsa"}),
 )
 
 
@@ -406,6 +415,19 @@ MX_POST_TRANSFORM_PROFILE_REGISTRY = PostTransformProfileRegistry(
             transform_abi_id=QWEN3_5_MOE_VL_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1,
             transfer_scope=PostTransformTransferScope.COMPLETE_MODEL,
             runtime_constraints=_MX_QWEN3_5_MOE_VL_BF16_CUTLASS_RUNTIME_CONSTRAINTS,
+        ),
+        PostTransformProfile(
+            profile_id="qwen4_exp-for-conditional-generation-bf16-cutlass-complete-v1",
+            root_model_class=LazyRootModelIdentity(
+                "tensorrt_llm._torch.models.modeling_qwen4_exp", "Qwen4ExpForConditionalGeneration"
+            ),
+            architecture="Qwen4ExpForConditionalGeneration",
+            model_type="qwen4_exp",
+            speculative_mode=None,
+            protocol_version=MX_STAGED_RECEIVER_TRANSFORM_PROTOCOL_VERSION,
+            transform_abi_id=QWEN4_EXP_VL_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1,
+            transfer_scope=PostTransformTransferScope.COMPLETE_MODEL,
+            runtime_constraints=_MX_QWEN4_EXP_VL_BF16_CUTLASS_RUNTIME_CONSTRAINTS,
         ),
         PostTransformProfile(
             profile_id="glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1",

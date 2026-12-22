@@ -1107,3 +1107,26 @@ class PostTransformProfileRegistry:
 QWEN3_5_MOE_VL_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1 = (
     "trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1"
 )
+# Stable contract for the unquantized Qwen4Exp vision-language root, as the
+# Qwen3.8-Flash-Next and Qwen4-35B-A3B checkpoints load it:
+# - the fused-QKV tensors of the Qwen3-VL vision tower;
+# - in each Gated DeltaNet layer, the input projections in their dense per-rank
+#   `[Q|K|V|Z]` and `[b|a]` row order, a rank-interleaved `conv1d` weight, and
+#   fp32 `A_log` and `dt_bias`;
+# - in each full-attention layer, an output-gated fused `qkv_proj` with Q/K norm
+#   state, and the replicated QSA indexer (`index_qk_proj`, `q_layernorm` and
+#   `k_layernorm`);
+# - in each layer, the replicated router and `shared_expert_gate` weights, a
+#   fused `gate_up_proj` shared expert, and CUTLASS routed-expert tensors
+#   (`w3_w1_weight` with the up projection before the gate projection, and
+#   `w2_weight`) partitioned by MoE TP, MoE EP, or both at TP 4;
+# - in each layer, two hyper-connection blocks. Each holds its down rows, its
+#   injection rows and zero padding in `input_mix_weight_down_block_inject`,
+#   aligned to 16 rows. The final mixer keeps `input_mix_weight_down`;
+# - the PLE side path: its projections, norms and `conv1d`, and the n-gram table
+#   split by rows over the TP ranks. The config sets its hash buffers, which
+#   are not transferred.
+# Complete-model receiver finalization rebuilds only the fused Gated DeltaNet
+# in-projection. Routed expert layouts differ per MoE implementation, so
+# another implementation needs its own ID.
+QWEN4_EXP_VL_CUTLASS_POST_TRANSFORM_LAYOUT_ABI_V1 = "trtllm-qwen4-exp-vl-cutlass-complete-layout-v1"

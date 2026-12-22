@@ -36,6 +36,7 @@ profiles:
 | `qwen3-moe-for-causal-lm-bf16-cutlass-target-v1` | `Qwen3MoeForCausalLM` | `Qwen3MoeForCausalLM` / `qwen3_moe` | Target model | 1 | `trtllm-qwen3-moe-cutlass-target-layout-v1` | Single-node MoE BF16, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, default fused QK-norm/RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `deepseek-v3-for-causal-lm-bf16-cutlass-target-v1` | `DeepseekV3ForCausalLM` | `DeepseekV3ForCausalLM` / `deepseek_v3` | Target model | 1 | `trtllm-deepseek-v3-mla-cutlass-target-layout-v1` | Single-node MoE BF16, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, a dense first layer and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1` | `Qwen3_5MoeVLModel` | `Qwen3_5MoeForConditionalGeneration` / `qwen3_5_moe` | Complete model | 1 | `trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1` | Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1, 2 or 4, MoE TP=1, 2 or 4 and MoE EP=1, 2 or 4 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
+| `qwen4_exp-for-conditional-generation-bf16-cutlass-complete-v1` | `Qwen4ExpForConditionalGeneration` | `Qwen4ExpForConditionalGeneration` / `qwen4_exp` | Complete model | 1 | `trtllm-qwen4-exp-vl-cutlass-complete-layout-v1` | Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM QSA sparse attention with a compressed indexer in every full-attention layer, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1, 2 or 4, MoE TP=1, 2 or 4 and MoE EP=1, 2 or 4 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1` | `GlmMoeDsaForCausalLM` | `GlmMoeDsaForCausalLM` / `glm_moe_dsa` | Target model | 1 | `trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only, TRTLLM DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and `weights_proj` projections, CUTLASS MoE backend, dense first three layers and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1` | `DeepseekV4ForCausalLM` | `DeepseekV4ForCausalLM` / `deepseek_v4` | Target model | 1 | `trtllm-deepseek-v4-mxfp4-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights with W4A16 MXFP4 routed experts and an FP8 (`fp8_ds_mla`) KV cache, SM90 only, TRTLLM DeepSeek-V4 sparse attention with its compressors and indexers, CUTLASS MoE backend, YaRN fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 
@@ -148,6 +149,25 @@ than about 120 GiB of memory each, such as B200 or B300. At TP=4 it takes about
 TP=4 its roughly 807 GB of BF16 weights take about 188 GiB per GPU. It qualifies
 on GPUs with more memory than that, such as B300 or GB300. The Qwen3.5-35B-A3B
 rows exercise the TP=2 and TP=4 layouts, and no row loads the 122B or the 397B.
+
+The Qwen4Exp identity covers Hugging Face-format checkpoints that resolve to the
+exact `Qwen4ExpForConditionalGeneration` / `qwen4_exp` pair, served with the
+vision encoder in the same instance. The config loader resolves both
+Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B
+(`Qwen4MoeForConditionalGeneration` / `qwen4_moe`) to that pair, so one profile
+covers both. Three of every four decoder layers are Gated DeltaNet layers. The
+fourth runs full attention with a QSA indexer, which the model's defaults turn
+on. Every layer holds a MoE block and two hyper-connection blocks, and one layer
+holds the PLE side path with its n-gram table. The profile adds QSA sparse
+attention to the constraints of the Qwen3.5 MoE vision-language profile. The
+receiver rebuilds only the fused Gated DeltaNet in-projection. Qwen3.8-Flash-Next
+is the qualified canary. Its PLE table alone takes about 102 GB, split by rows
+over the TP ranks, so the full model needs TP=4 on H200. With
+`TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1`, the table stays in pinned host memory. An
+MX load then fails with an error and does not fall back. FP8 and NVFP4
+checkpoints and MTP fall back. Where Modeling V2 serves a checkpoint, such as
+Qwen4-35B-A3B BF16 on SM103, the default `modeling_v2=auto` builds another root,
+which falls back too.
 A deployment at TP greater than 4 falls back at the TP constraint. The text-only
 `Qwen3_5MoeForCausalLM` root is a different identity and falls back. The profile
 pins the CUTLASS MoE backend, which `moe_config.backend: AUTO` selects for BF16
@@ -298,7 +318,7 @@ submodel.
 The Llama, Qwen2, Qwen3, Mistral, Phi3, Qwen3 MoE, DeepSeek-V3, GLM-5, and
 DeepSeek-V4 profiles are text-only. They do not enable reward-model, embedding,
 or vision-language roots. Qwen3 MoE, DeepSeek-V3, GLM-5, DeepSeek-V4, and the
-Qwen3.5 MoE vision-language root are the only qualified MoE roots. Each of these
+Qwen3.5 MoE and Qwen4Exp vision-language roots are the only qualified MoE roots. Each of these
 requires separate qualification rows:
 
 - FP16;
@@ -315,7 +335,8 @@ requires separate qualification rows:
 - multi-node transfer;
 - speculative decoding.
 
-The Qwen3.5 MoE vision-language root also qualifies TP=4. The DeepSeek-V4 profile also
+The Qwen3.5 MoE vision-language root also qualifies TP=4. The Qwen4Exp profile also
+qualifies TP=4 and QSA sparse attention. The DeepSeek-V4 profile also
 qualifies W4A16 MXFP4 routed experts, the FP8 `fp8_ds_mla` KV cache, YaRN scaling,
 and DeepSeek-V4 sparse attention. The Qwen3 FP8 block-scale, GLM-5, and
 DeepSeek-V4 profiles pin SM90, because their realized weight and scale layouts
@@ -329,8 +350,8 @@ The Mistral profile additionally pins the realized attention window: every
 attention layer must run without a sliding window, so sliding-window
 checkpoints such as Ministral fall back to the Hugging Face path until they are
 qualified separately. The dense profiles do not constrain MoE-only backend and
-mapping settings because dense roots do not consume them; the Qwen3 MoE and
-Qwen3.5 MoE profiles pin them as the table above lists. The DeepSeek-V3, GLM-5,
+mapping settings because dense roots do not consume them; the Qwen3 MoE,
+Qwen3.5 MoE, and Qwen4Exp profiles pin them as the table above lists. The DeepSeek-V3, GLM-5,
 and DeepSeek-V4 profiles pin the same MoE settings, and DeepSeek-V3 and GLM-5
 also pin their MoE layer layouts.
 `SourceIdentity` still requires donor and receiver configurations to match.
@@ -526,7 +547,20 @@ their default `DeepSeek-V4-Flash` checkpoint. They also load only the first four
 decoder layers, which hold every DeepSeek-V4 layer type, and they run only on
 SM90 GPUs. Their snapshot leaves out the checkpoint's MTP layers (`mtp.`), which
 a target-only load does not build. They also send one 129-token prompt, so that
-the layer with compression ratio 128 writes and reads a compressed KV entry. All
+the layer with compression ratio 128 writes and reads a compressed KV entry.
+The Qwen4Exp rows load only the first four decoder layers: three Gated DeltaNet
+layers and one QSA full-attention layer, with the PLE table on layer 1. Their
+`model_kwargs` set `num_hidden_layers` and the matching `layer_types` under
+`text_config`. The rows `qwen4-35b-bf16-tp1`, `qwen4-35b-bf16-tp2` (MoE TP=2),
+and `qwen4-35b-bf16-tp2-ep2` (MoE EP=2) load Qwen4-35B-A3B.
+`TRTLLM_MX_QWEN4_35B_MODEL` overrides their default `Qwen4-35B-A3B` checkpoint.
+The rows `qwen3_8-flash-next-bf16-tp4` (MoE TP=4),
+`qwen3_8-flash-next-bf16-tp4-ep2` (MoE TP=2 x MoE EP=2), and
+`qwen3_8-flash-next-bf16-tp4-ep4` (MoE EP=4) load Qwen3.8-Flash-Next.
+`TRTLLM_MX_QWEN3_8_FLASH_NEXT_MODEL` overrides their default
+`Qwen3.8-Flash-Next` checkpoint. All six rows probe with images. The image
+prompts stay below the 2048-token threshold of QSA, so the full-attention layer
+runs dense. The manifests still compare the indexer tensors byte for byte. All
 roles of
 the MoE rows set `moe_config.disable_finalize_fusion=True`: the CUTLASS
 FC2+finalize fusion is not deterministic for top-k greater than 2, and the test
@@ -711,8 +745,8 @@ therefore pins the MoE backend together with the quantization, which must name
 exactly one implementation, and each implementation gets its own ABI ID. A
 backend that gains a second implementation for the pinned quantization needs a
 realized-implementation constraint before its profile stays exact.
-The Qwen3 MoE, Qwen3.5 MoE, and DeepSeek-V3 profiles all realize the CUTLASS
-implementation for unquantized weights, yet keep separate ABI IDs because each
+The Qwen3 MoE, Qwen3.5 MoE, Qwen4Exp, and DeepSeek-V3 profiles all realize the
+CUTLASS implementation for unquantized weights, yet keep separate ABI IDs because each
 root's tensor set, aliases, and finalization differ. The GLM-5 profile pins the
 same CUTLASS literal with FP8 block-scale weights, which realizes the DeepGEMM
 Hopper implementation on SM90 only, so the profile also pins the SM version.
@@ -813,8 +847,8 @@ path.
 - Post-transform MX reception is currently limited to the exact Llama,
   Qwen2/Qwen2.5 dense, Qwen3 dense (BF16 or SM90 FP8 block-scale), Mistral
   dense, Phi3 dense, Qwen3.5 dense vision-language, Qwen3 MoE, DeepSeek-V3 MoE,
-  Qwen3.5 MoE, GLM-5 MoE (SM90 FP8 block-scale), and DeepSeek-V4 MoE (SM90)
-  profiles above. Other roots
+  Qwen3.5 MoE, Qwen4Exp MoE vision-language, GLM-5 MoE (SM90 FP8 block-scale),
+  and DeepSeek-V4 MoE (SM90) profiles above. Other roots
   and variants that do not match the documented identity and runtime envelope
   safely fall back to Hugging Face loading until explicitly qualified.
 - Mistral checkpoints served through the native `mistral` checkpoint format

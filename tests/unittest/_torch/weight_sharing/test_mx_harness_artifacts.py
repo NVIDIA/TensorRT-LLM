@@ -744,6 +744,21 @@ _DEEPSEEK_SHARDED_WEIGHT_MAP = {
 }
 
 
+# The same layout in a composite vision-language checkpoint, such as a Qwen4Exp one. The
+# text model sits under `model.language_model.`, the vision tower under `model.visual.`, and
+# the MTP tensors under `mtp.` have their own shard.
+_COMPOSITE_SHARDED_WEIGHT_MAP = {
+    "model.language_model.embed_tokens.weight": "model-00001-of-00004.safetensors",
+    "model.visual.blocks.0.attn.qkv.weight": "model-00001-of-00004.safetensors",
+    "model.language_model.layers.0.mlp.gate.weight": "model-00001-of-00004.safetensors",
+    "model.language_model.layers.1.mlp.gate.weight": "model-00002-of-00004.safetensors",
+    "model.language_model.layers.2.mlp.gate.weight": "model-00003-of-00004.safetensors",
+    "lm_head.weight": "model-00003-of-00004.safetensors",
+    "mtp.layers.0.mlp.gate.weight": "model-00004-of-00004.safetensors",
+    "mtp.fc_embedding.weight": "model-00004-of-00004.safetensors",
+}
+
+
 def _sharded_checkpoint(root: Path, weight_map: dict[str, str] = _SHARDED_WEIGHT_MAP) -> Path:
     root.mkdir()
     (root / "config.json").write_text(json.dumps({"num_hidden_layers": 3}), encoding="utf-8")
@@ -782,28 +797,33 @@ def test_first_layers_keep_only_the_shards_those_layers_need(tmp_path: Path) -> 
     }
 
 
-def test_first_layers_read_the_deepseek_layout_and_leave_out_its_mtp_layers(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "weight_map",
+    [
+        pytest.param(_DEEPSEEK_SHARDED_WEIGHT_MAP, id="deepseek"),
+        pytest.param(_COMPOSITE_SHARDED_WEIGHT_MAP, id="composite-vision-language"),
+    ],
+)
+def test_first_layers_read_other_layouts_and_leave_out_their_mtp_layers(
+    tmp_path: Path, weight_map: dict[str, str]
 ) -> None:
-    model_path = _sharded_checkpoint(tmp_path / "model", _DEEPSEEK_SHARDED_WEIGHT_MAP)
+    model_path = _sharded_checkpoint(tmp_path / "model", weight_map)
 
     kept_files, index = first_layers_checkpoint_files(
         model_path, tuple(sorted(model_path.iterdir())), num_hidden_layers=1
     )
 
-    # Layer 0 and the embedding share shard 1, and shard 3 holds the norm and
-    # LM head. A target-only load builds no MTP layer, so shard 4 is left out.
+    # Layer 0 and the embedding share shard 1, and shard 3 holds the LM head. A
+    # target-only load builds no MTP layer, so shard 4 is left out.
     assert {path.name for path in kept_files} == {
         "config.json",
         "model-00001-of-00004.safetensors",
         "model-00003-of-00004.safetensors",
     }
     assert set(json.loads(index)["weight_map"]) == {
-        "embed.weight",
-        "layers.0.attn.wq_a.weight",
-        "layers.2.attn.wq_a.weight",
-        "norm.weight",
-        "head.weight",
+        name
+        for name, shard in weight_map.items()
+        if shard in ("model-00001-of-00004.safetensors", "model-00003-of-00004.safetensors")
     }
 
 
@@ -824,14 +844,27 @@ def test_first_layers_reject_a_layer_stack_outside_the_decoder(tmp_path: Path) -
         )
 
 
-def test_snapshot_of_the_first_layers_holds_and_hashes_only_their_shards(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "model_kwargs",
+    [
+        pytest.param({"num_hidden_layers": 2}, id="top-level"),
+        pytest.param(
+            {"text_config": {"num_hidden_layers": 2, "layer_types": ["linear_attention"] * 2}},
+            id="text-config",
+        ),
+    ],
+)
+def test_snapshot_of_the_first_layers_holds_and_hashes_only_their_shards(
+    tmp_path: Path, model_kwargs: dict[str, object]
+) -> None:
+    """A vision-language row sets the layer count under `text_config`."""
     model_path = _sharded_checkpoint(tmp_path / "model")
     case = MxE2ECase(
         model_env="TRTLLM_MX_UNIT_MODEL",
         default_model_subdir="tiny",
         repository_cache_prefix="models--trtllm-mx-unit--first-layers-tp1",
         tp_size=1,
-        model_kwargs={"num_hidden_layers": 2},
+        model_kwargs=model_kwargs,
     )
 
     snapshot = build_canonical_snapshot(case, model_path, tmp_path / "run")

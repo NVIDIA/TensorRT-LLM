@@ -465,6 +465,160 @@ _MX_CASES = (
         # Each role holds about 8 GiB per GPU.
         marks=[pytest.mark.skip_less_device(4), skip_no_hopper],
     ),
+    # Qwen4-35B-A3B and Qwen3.8-Flash-Next load as the same Qwen4Exp root. Every role
+    # loads only the first four decoder layers: three Gated DeltaNet layers and one QSA
+    # full-attention layer, with the PLE table on layer 1. The override sets the layer
+    # count and the layer types of `text_config`. The image probe runs the vision encoder.
+    # Qwen4-35B-A3B gives the TP=1 and TP=2 rows, which fit H100.
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN4_35B_MODEL",
+            default_model_subdir="Qwen4-35B-A3B",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen4-35b-tp1",
+            tp_size=1,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+            model_kwargs={
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "full_attention",
+                    ],
+                }
+            },
+        ),
+        id="qwen4-35b-bf16-tp1",
+        # Each role holds about 50 GiB on one GPU, most of it the PLE table.
+        marks=[pytest.mark.skip_less_device(2), pytest.mark.skip_less_device_memory(60000)],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN4_35B_MODEL",
+            default_model_subdir="Qwen4-35B-A3B",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen4-35b-tp2",
+            tp_size=2,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+            model_kwargs={
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "full_attention",
+                    ],
+                }
+            },
+        ),
+        id="qwen4-35b-bf16-tp2",
+        # Each role holds about 26 GiB per GPU.
+        marks=[pytest.mark.skip_less_device(4), pytest.mark.skip_less_device_memory(40000)],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN4_35B_MODEL",
+            default_model_subdir="Qwen4-35B-A3B",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen4-35b-tp2-ep2",
+            tp_size=2,
+            moe_ep_size=2,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+            model_kwargs={
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "full_attention",
+                    ],
+                }
+            },
+        ),
+        id="qwen4-35b-bf16-tp2-ep2",
+        # MoE EP=2.
+        marks=[pytest.mark.skip_less_device(4), pytest.mark.skip_less_device_memory(40000)],
+    ),
+    # Qwen3.8-Flash-Next gives the TP=4 rows. Its PLE table alone takes 102 GB, so it
+    # needs TP=4 on H200, even with four layers.
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN3_8_FLASH_NEXT_MODEL",
+            default_model_subdir="Qwen3.8-Flash-Next",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen3_8-flash-next-tp4",
+            tp_size=4,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+            model_kwargs={
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "full_attention",
+                    ],
+                }
+            },
+        ),
+        id="qwen3_8-flash-next-bf16-tp4",
+        # Each role holds about 32 GiB per GPU, three quarters of it the PLE table.
+        marks=[pytest.mark.skip_less_device(8), pytest.mark.skip_less_device_memory(50000)],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN3_8_FLASH_NEXT_MODEL",
+            default_model_subdir="Qwen3.8-Flash-Next",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen3_8-flash-next-tp4-ep2",
+            tp_size=4,
+            moe_ep_size=2,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+            model_kwargs={
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "full_attention",
+                    ],
+                }
+            },
+        ),
+        id="qwen3_8-flash-next-bf16-tp4-ep2",
+        # MoE TP=2 x MoE EP=2.
+        marks=[pytest.mark.skip_less_device(8), pytest.mark.skip_less_device_memory(50000)],
+    ),
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN3_8_FLASH_NEXT_MODEL",
+            default_model_subdir="Qwen3.8-Flash-Next",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen3_8-flash-next-tp4-ep4",
+            tp_size=4,
+            moe_ep_size=4,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+            model_kwargs={
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "layer_types": [
+                        "linear_attention",
+                        "linear_attention",
+                        "linear_attention",
+                        "full_attention",
+                    ],
+                }
+            },
+        ),
+        id="qwen3_8-flash-next-bf16-tp4-ep4",
+        # MoE EP=4.
+        marks=[pytest.mark.skip_less_device(8), pytest.mark.skip_less_device_memory(50000)],
+    ),
 )
 
 

@@ -42,6 +42,7 @@ from tensorrt_llm._torch import distributed as distributed_mod
 from tensorrt_llm._torch import model_config as model_config_mod
 from tensorrt_llm._torch.attention import mla as mla_mod
 from tensorrt_llm._torch.attention.mla import MLA
+from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv3 as modeling_deepseekv3_mod
@@ -780,6 +781,23 @@ def _qwen3_5_35b_a3b_expert_config() -> PretrainedConfig:
     )
 
 
+_QWEN4_EXP_PROFILE_ID = "qwen4_exp-for-conditional-generation-bf16-cutlass-complete-v1"
+
+
+def _qwen3_8_flash_next_expert_config() -> PretrainedConfig:
+    # The Qwen3.8-Flash-Next language-model expert shapes: 512 experts, top-10,
+    # MoE and shared-expert intermediate size 640. Qwen4-35B-A3B has the same
+    # profile with 256 experts, top-8, at hidden size 2048.
+    return Qwen4ExpTextConfig(
+        hidden_size=2560,
+        moe_intermediate_size=640,
+        shared_expert_intermediate_size=640,
+        num_experts=512,
+        num_experts_per_tok=10,
+        torch_dtype=torch.bfloat16,
+    )
+
+
 _GLM5_PROFILE_ID = "glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1"
 
 
@@ -827,6 +845,7 @@ _MOE_PROFILE_CANARY_CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     _QWEN3_5_MOE_PROFILE_ID: _qwen3_5_35b_a3b_expert_config,
     _GLM5_PROFILE_ID: _glm5_fp8_expert_config,
     _DEEPSEEK_V4_PROFILE_ID: _deepseek_v4_flash_expert_config,
+    _QWEN4_EXP_PROFILE_ID: _qwen3_8_flash_next_expert_config,
 }
 
 
@@ -1340,6 +1359,10 @@ _DOCUMENTED_SPARSE_ATTENTION = {
         " DeepSeek-V4 sparse attention with its compressors and indexers",
         False,
     ),
+    (frozenset({True}), frozenset({"qsa"}), None, None): (
+        " QSA sparse attention with a compressed indexer in every full-attention layer",
+        False,
+    ),
 }
 # Documented weight and KV-cache quantization envelopes, keyed by the
 # quant_algorithms, layerwise_quant_algorithms, kv_cache_quant_algorithms,
@@ -1658,8 +1681,9 @@ def _moe_ep_row_partitions(profile: PostTransformProfile) -> list[tuple[int, int
 # for each TP size N that the profile admits. A MoE profile also has
 # `<case-ID stem>-tp<N>-ep<M>` for each MoE EP size M above 1 that it admits at
 # TP N. A family can have several profiles, so a profile ID does not name its
-# rows.
-_MX_E2E_ROWS = {
+# rows. A profile whose checkpoints fit different TP sizes maps each tuple of
+# TP sizes to the rows of one checkpoint.
+_MX_E2E_ROWS: dict[str, tuple[str, str, str] | dict[tuple[int, ...], tuple[str, str, str]]] = {
     "llama-for-causal-lm-target-v1": ("llama-bf16", "llama", "TRTLLM_MX_LLAMA_MODEL"),
     "qwen2-for-causal-lm-bf16-target-v1": ("qwen2-bf16", "qwen2", "TRTLLM_MX_QWEN2_MODEL"),
     "qwen3-for-causal-lm-bf16-target-v1": ("qwen3-bf16", "qwen3", "TRTLLM_MX_QWEN3_MODEL"),
@@ -1705,7 +1729,29 @@ _MX_E2E_ROWS = {
         "qwen3-tied",
         "TRTLLM_MX_QWEN3_TIED_MODEL",
     ),
+    # Qwen4-35B-A3B fits one H100 GPU when cut to four layers. Qwen3.8-Flash-Next
+    # needs four H200 GPUs for its PLE table alone.
+    "qwen4_exp-for-conditional-generation-bf16-cutlass-complete-v1": {
+        (1, 2): ("qwen4-35b-bf16", "qwen4-35b", "TRTLLM_MX_QWEN4_35B_MODEL"),
+        (4,): (
+            "qwen3_8-flash-next-bf16",
+            "qwen3_8-flash-next",
+            "TRTLLM_MX_QWEN3_8_FLASH_NEXT_MODEL",
+        ),
+    },
 }
+
+
+def _mx_e2e_row_groups(profile: PostTransformProfile) -> dict[int, tuple[str, str, str]]:
+    """Map each TP size that `profile` admits to the `_MX_E2E_ROWS` stems of its rows."""
+    rows = _MX_E2E_ROWS[profile.profile_id]
+    if isinstance(rows, tuple):
+        return {tp_size: rows for tp_size in profile.runtime_constraints.tp_sizes}
+    groups = {tp_size: stems for tp_sizes, stems in rows.items() for tp_size in tp_sizes}
+    assert set(groups) == set(profile.runtime_constraints.tp_sizes), (
+        f"The `_MX_E2E_ROWS` groups of {profile.profile_id} must cover its TP sizes exactly"
+    )
+    return groups
 
 
 # The SM version of the GPU of each `l0_model_express.yml` block outside the home blocks.
@@ -1724,8 +1770,9 @@ def test_mx_e2e_rows_outside_home_blocks_repeat_home_rows() -> None:
     cases = _mx_e2e_cases()
     home_case_ids = _l0_model_express_case_ids()
     sm_versions_by_stem = {
-        _MX_E2E_ROWS[profile.profile_id][0]: profile.runtime_constraints.sm_versions
+        stems[0]: profile.runtime_constraints.sm_versions
         for profile in mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
+        for stems in _mx_e2e_row_groups(profile).values()
     }
     for gpus, gpu_count, case_ids in _l0_model_express_blocks():
         if gpus == _L0_MODEL_EXPRESS_HOME_GPUS.get(gpu_count):
@@ -1755,27 +1802,35 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
     scheme, and `l0_model_express.yml` must list each row exactly once, in a
     block whose GPU count matches the row's two TP groups. All rows of a
     profile load the same checkpoint with the same `model_kwargs`, if any, and
-    send the same `long_prompt_tokens` prompt, if any.
+    send the same `long_prompt_tokens` prompt, if any. A profile with one
+    checkpoint per group of TP sizes applies this to the rows of each group.
     """
     profiles = mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
     assert set(_MX_E2E_ROWS) == {profile.profile_id for profile in profiles}, (
         "Every qualified profile needs exactly one `_MX_E2E_ROWS` entry"
     )
-    for column in zip(*_MX_E2E_ROWS.values(), strict=True):
+    all_stems = [
+        stems for profile in profiles for stems in set(_mx_e2e_row_groups(profile).values())
+    ]
+    for column in zip(*all_stems, strict=True):
         assert len(set(column)) == len(column), (
-            f"Two profiles share the `_MX_E2E_ROWS` value of one column: {column}"
+            f"Two checkpoints share the `_MX_E2E_ROWS` value of one column: {column}"
         )
     cases = _mx_e2e_cases()
     ci_case_ids = _l0_model_express_case_ids()
     expected_case_ids = set()
     for profile in profiles:
-        case_stem, cache_stem, model_env = _MX_E2E_ROWS[profile.profile_id]
+        row_groups = _mx_e2e_row_groups(profile)
         for tp_size in sorted(profile.runtime_constraints.tp_sizes):
+            case_stem, cache_stem, model_env = row_groups[tp_size]
+            # The first row of the checkpoint holds the values that all its rows share.
+            first_tp_size = min(size for size, stems in row_groups.items() if stems[0] == case_stem)
+            first_row = cases[f"{case_stem}-tp{first_tp_size}"]
             case_id = f"{case_stem}-tp{tp_size}"
             expected_case_ids.add(case_id)
             expected_row = {
                 "model_env": model_env,
-                "default_model_subdir": cases[f"{case_stem}-tp1"]["default_model_subdir"],
+                "default_model_subdir": first_row["default_model_subdir"],
                 "repository_cache_prefix": f"models--trtllm-mx-e2e--{cache_stem}-tp{tp_size}",
                 "tp_size": tp_size,
                 # The donor and the receiver each hold one TP group.
@@ -1788,15 +1843,17 @@ def test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry() -> None:
                 # MoE rows disable the CUTLASS FC2+finalize fusion, which is not
                 # deterministic for top-k greater than 2.
                 expected_row["moe_disable_finalize_fusion"] = True
-            # A checkpoint config override or a long probe prompt applies to all rows of a profile.
+            # A checkpoint config override or a long probe prompt applies to all rows of a
+            # checkpoint.
             for option in ("model_kwargs", "long_prompt_tokens"):
-                if option in cases[f"{case_stem}-tp1"]:
-                    expected_row[option] = cases[f"{case_stem}-tp1"][option]
+                if option in first_row:
+                    expected_row[option] = first_row[option]
             assert cases[case_id] == expected_row
             assert case_id in ci_case_ids[2 * tp_size]
         # A MoE profile has one more row for each admitted MoE EP size above 1. It
         # repeats the row of its TP size with its own repository cache and MoE EP size.
         for tp_size, moe_ep_size in _moe_ep_row_partitions(profile):
+            case_stem, cache_stem, _ = row_groups[tp_size]
             case_id = f"{case_stem}-tp{tp_size}-ep{moe_ep_size}"
             expected_case_ids.add(case_id)
             assert cases[case_id] == {
