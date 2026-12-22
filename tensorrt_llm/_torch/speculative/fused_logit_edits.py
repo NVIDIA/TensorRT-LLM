@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Edit a single request's linear verification rows with device-resident slot state."""
+"""Edit linear verification rows and commit the accepted prefix to one request slot."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 @triton.jit
 def _edit_rows(
     logits,
+    edited,
     slots,
     drafts,
     counts,
@@ -39,6 +40,8 @@ def _edit_rows(
     presence,
     frequency,
     active,
+    bias_ids,
+    bias_values,
     ban_ids,
     ban_valid,
     prefixes,
@@ -46,6 +49,7 @@ def _edit_rows(
     SLOTS: tl.constexpr,
     VOCAB: tl.constexpr,
     DRAFT: tl.constexpr,
+    BIASES: tl.constexpr,
     RULES: tl.constexpr,
     TAIL: tl.constexpr,
     HISTORY: tl.constexpr,
@@ -53,16 +57,38 @@ def _edit_rows(
 ):
     row = tl.program_id(0)
     start = tl.program_id(1) * TILE
+    tokens = start + tl.arange(0, TILE)
+    valid = tokens < VOCAB
+    scores = edited + row * VOCAB
+    x = tl.load(logits + row * VOCAB + tokens, valid, 0.0).to(tl.float32)
+    tl.store(scores + tokens, x, valid)
+
     slot = tl.load(slots)
     slot = tl.where(slot < 0, slot + SLOTS, slot)
     if (slot < 0) | (slot >= SLOTS):
         return
-    scores = logits + row * VOCAB
+
+    # A tile owns all operations on its tokens. Keep the FP32 atomic addition
+    # of scatter_add_, including one zero addition for the padding at token 0.
+    entries = tl.arange(0, BIASES)
+    ids = tl.load(bias_ids + slot * BIASES + entries)
+    owned = (ids >= start) & (ids < tl.minimum(start + TILE, VOCAB))
+    if tl.max(owned.to(tl.int32), 0) != 0:
+        values = tl.load(bias_values + slot * BIASES + entries)
+        padding = (ids == 0) & (values == 0.0)
+        first = tl.min(tl.where(padding, entries, BIASES), 0)
+        tl.debug_barrier()
+        tl.atomic_add(
+            scores + ids,
+            values,
+            mask=owned & (~padding | (entries == first)),
+            sem="relaxed",
+            scope="cta",
+        )
+        tl.debug_barrier()
 
     # A slot may acquire penalties after graph capture. Only the device can skip them.
     if tl.load(active + slot) != 0:
-        tokens = start + tl.arange(0, TILE)
-        valid = tokens < VOCAB
         x = tl.load(scores + tokens, valid, 0.0)
         count = tl.load(counts + slot * VOCAB + tokens, valid, 0)
         for j in tl.static_range(DRAFT):
@@ -122,7 +148,8 @@ def edit_single_request(
     if slots is None or penalty is None or edits is None:
         return None
     if (
-        logits.ndim != 2
+        not logits.is_cuda
+        or logits.ndim != 2
         or not logits.is_contiguous()
         or logits.requires_grad
         or logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)
@@ -145,6 +172,7 @@ def edit_single_request(
     capacity = penalty.dummy_row + 1
     rules = logit_edits.MAX_BAD_WORDS
     tail = logit_edits.MAX_BAD_WORD_LEN - 1
+    biases = logit_edits.MAX_BIAS_TOKENS
     if edits.dummy_row != penalty.dummy_row:
         return None
     for buf, dtype, shape in (
@@ -154,6 +182,8 @@ def edit_single_request(
         (penalty.presence, torch.float32, (capacity,)),
         (penalty.frequency, torch.float32, (capacity,)),
         (penalty.active, torch.bool, (capacity,)),
+        (edits.bias_ids, torch.int64, (capacity, biases)),
+        (edits.bias_values, torch.float32, (capacity, biases)),
         (edits.ban_tokens, torch.int64, (capacity, rules)),
         (edits.ban_valid, torch.bool, (capacity, rules)),
         (edits.ban_prefixes, torch.int32, (capacity, rules, tail)),
@@ -167,11 +197,10 @@ def edit_single_request(
         ):
             return None
 
-    # Keep the scatter's FP32 atomic addition, including token zero and its padding entries.
-    out = logits.to(torch.float32, copy=True)
-    logit_edits.apply_embedding_bias(out, edits, slots[:1].expand(rows))
-    tile = 4096
+    out = torch.empty_like(logits, dtype=torch.float32)
+    tile = 8192
     _edit_rows[(rows, triton.cdiv(vocab, tile))](
+        logits,
         out,
         slots,
         drafts,
@@ -181,6 +210,8 @@ def edit_single_request(
         penalty.presence,
         penalty.frequency,
         penalty.active.view(torch.uint8),
+        edits.bias_ids,
+        edits.bias_values,
         edits.ban_tokens,
         edits.ban_valid.view(torch.uint8),
         edits.ban_prefixes,
@@ -188,12 +219,111 @@ def edit_single_request(
         SLOTS=capacity,
         VOCAB=vocab,
         DRAFT=drafts.shape[1],
+        BIASES=biases,
         RULES=rules,
         TAIL=tail,
         HISTORY=triton.next_power_of_2(tail),
         TILE=tile,
-        num_warps=4,
+        num_warps=8,
         # Inductor fuses the frequency multiply with the presence add.
         enable_fp_fusion=True,
     )
     return out
+
+
+@triton.jit
+def _commit_history(
+    accepted,
+    lengths,
+    slots,
+    counts,
+    active,
+    tails,
+    SLOTS: tl.constexpr,
+    VOCAB: tl.constexpr,
+    WIDTH: tl.constexpr,
+    TAIL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    slot = tl.load(slots)
+    if (slot < 0) | (slot >= SLOTS):
+        return
+    n = tl.minimum(tl.maximum(tl.load(lengths), 0), WIDTH)
+    positions = tl.arange(0, BLOCK)
+    if tl.load(active + slot) != 0:
+        tokens = tl.load(accepted + positions, positions < n, -1)
+        valid = (tokens >= 0) & (tokens < VOCAB)
+        # Repeated accepted IDs each contribute one occurrence.
+        tl.atomic_add(counts + slot * VOCAB + tl.where(valid, tokens, 0), 1, mask=valid)
+
+    # The bad-word tail advances even when occurrence penalties are inactive.
+    tail = tails + slot * TAIL
+    idx = positions + n
+    old = tl.load(tail + idx, idx < TAIL, 0)
+    new = tl.load(accepted + (idx - TAIL), (idx >= TAIL) & (positions < TAIL), 0)
+    tl.debug_barrier()
+    tl.store(tail + positions, tl.where(idx < TAIL, old, new), positions < TAIL)
+
+
+def commit_single_request(
+    accepted_tokens: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    slots: torch.Tensor | None,
+    penalty: PenaltyState | None,
+    edits: logit_edits.LogitEditState | None,
+) -> bool:
+    """Update one request's occurrence counts and bad-word tail.
+
+    Args:
+        accepted_tokens: Int32 token IDs of shape [1, 9], including the emitted token.
+        num_accepted_tokens: Int32 accepted prefix length of shape [1].
+        slots: Int64 slot IDs in batch order.
+        penalty: Persistent occurrence counts and slot activation flags.
+        edits: Persistent logit edits and token history.
+
+    Returns:
+        True after launch. Unsupported layouts return False without updating state.
+    """
+    if slots is None or penalty is None or edits is None:
+        return False
+    if (
+        not accepted_tokens.is_cuda
+        or slots.ndim != 1
+        or slots.numel() < 1
+        or slots.dtype != torch.int64
+        or slots.device != accepted_tokens.device
+        or edits.dummy_row != penalty.dummy_row
+        or edits.vocab_size <= 0
+    ):
+        return False
+    capacity = penalty.dummy_row + 1
+    tail = logit_edits.MAX_BAD_WORD_LEN - 1
+    for buf, dtype, shape in (
+        (accepted_tokens, torch.int32, (1, 9)),
+        (num_accepted_tokens, torch.int32, (1,)),
+        (penalty.counts, torch.int32, (capacity, edits.vocab_size)),
+        (penalty.active, torch.bool, (capacity,)),
+        (edits.tail, torch.int32, (capacity, tail)),
+    ):
+        if (
+            buf.device != accepted_tokens.device
+            or buf.dtype != dtype
+            or buf.shape != shape
+            or not buf.is_contiguous()
+        ):
+            return False
+    _commit_history[(1,)](
+        accepted_tokens,
+        num_accepted_tokens,
+        slots,
+        penalty.counts,
+        penalty.active.view(torch.uint8),
+        edits.tail,
+        SLOTS=capacity,
+        VOCAB=edits.vocab_size,
+        WIDTH=accepted_tokens.shape[1],
+        TAIL=tail,
+        BLOCK=triton.next_power_of_2(max(accepted_tokens.shape[1], tail)),
+        num_warps=1,
+    )
+    return True

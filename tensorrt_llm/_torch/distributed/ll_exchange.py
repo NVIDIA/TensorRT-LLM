@@ -584,6 +584,15 @@ class _PeerBuffers:
                 del ipc
                 return None
             return cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, "IPC", ipc)
+        return cls.create_mnnvl(mapping, nbytes, fill, comm)
+
+    @classmethod
+    def create_mnnvl(
+        cls, mapping: Mapping, nbytes: int, fill: int, comm: Any
+    ) -> Optional["_PeerBuffers"]:
+        """Collectively allocate after checking MNNVL support across the TP group."""
+        from .mnnvl_memory import TpMnnvlMemory
+
         try:
             mem = TpMnnvlMemory(mapping, nbytes)
         except RuntimeError as e:  # raised on every rank: the allocation agrees on failures
@@ -1546,6 +1555,50 @@ class TPGroupExchange:
             gather_head_dim,
         )
 
+    @classmethod
+    def create_tp16_allgather(cls, mapping: Mapping, max_words: int) -> Optional["TPGroupExchange"]:
+        """Create one private, gather-only channel across a full 16-rank SM103 TP group.
+
+        Called once on all ranks before graph capture. The peer allocation is collective, and
+        a rank can still fail while allocating its local epoch table after the mapping succeeds.
+        """
+        from tensorrt_llm._utils import mpi_disabled
+
+        from .mnnvl_memory import MnnvlMemory, TpMnnvlMemory
+
+        if (
+            mapping.tp_size != 16
+            or mapping.enable_attention_dp
+            or mapping.has_pp()
+            or mapping.cp_size != 1
+            or not mapping.is_multi_node()
+            or mpi_disabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+
+        comm = TpMnnvlMemory.get_comm(mapping)
+        ready = torch.cuda.get_device_capability() == (10, 3) and MnnvlMemory.supports_mnnvl()
+        if not all(comm.allgather(ready)):
+            return None
+        # A second, rank-local NVLink probe here could strand peers in the allocation.
+        buffers = _PeerBuffers.create_mnnvl(
+            mapping, cls.buffer_bytes(16, max_words, 1), LAMPORT_EMPTY & 0xFF, comm
+        )
+        if buffers is None:
+            return None
+
+        exchange = None
+        try:
+            exchange = cls(mapping, buffers, 16, max_words, max_merge_rows=0, num_channels=1)
+        except (RuntimeError, ValueError) as error:
+            logger.warning(f"[TPGroupExchange] TP16 gather setup failed: {error}")
+        if not all(comm.allgather(exchange is not None)):
+            if exchange is not None:
+                exchange.close()
+            return None
+        return exchange
+
     def close(self) -> None:
         """Release the peer memory (every rank calls it after its last launch)."""
         if self._buffers is not None:
@@ -1577,7 +1630,10 @@ class TPGroupExchange:
             raise ValueError(f"payload of {n_words} words exceeds {self.max_words}")
         block = 256
         num_blocks = triton.cdiv(n_words, block)
-        _ll_group_kernel[(min(num_blocks, _GROUP_GRID * self._num_sms),)](
+        # At TP16, four warps poll 16 x 256 words, 32 per thread. Cap the
+        # SM103 grid at four programs per SM so every polling block can reside.
+        grid_per_sm = 4 if self.group_size == 16 else _GROUP_GRID
+        _ll_group_kernel[(min(num_blocks, grid_per_sm * self._num_sms),)](
             src_words,
             out_words,
             self._state[channel],
