@@ -1450,8 +1450,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Close the store of a worker whose start failed, which is never shut down.
 
         Mooncake's ``close()`` clears the native client even when it reports a
-        failure, so a kept handle holds nothing usable; it is kept only so that
-        nothing else closes it again.
+        failure, so the handle is dropped either way: a second close, from
+        `shutdown` at finalization, would act on a cleared client.
         """
         if self._store is None:
             return
@@ -1460,10 +1460,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         except Exception as exc:  # noqa: BLE001 - the original error is the one to report
             status = f"{type(exc).__name__}: {exc}"
         if status not in (0, None):
-            # Kept, as `shutdown` keeps a store whose close failed: what it
-            # registered may still be in use.
             logger.warning(f"mooncake-store close after a failed start failed: {status}")
-            return
         self._store = None
 
     def _open_egm_direct(self) -> None:

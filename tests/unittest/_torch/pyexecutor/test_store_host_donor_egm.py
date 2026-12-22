@@ -18,8 +18,8 @@ Runs without Mooncake, a GPU or NUMA hardware: the client is a fake whose
 dictionary setup charges a simulated job cgroup, as EGM does.
 """
 
+import dataclasses
 import json
-import threading
 from types import SimpleNamespace
 
 import pytest
@@ -125,7 +125,6 @@ def reset(monkeypatch):
     monkeypatch.setattr(shd, "_ACTIVE", None)
     monkeypatch.setattr(shd, "NODE_LOCK_PATH", None)
     monkeypatch.setitem(shd._EGM_STATE, "clients", 0)
-    monkeypatch.setattr(shd, "EGM_SETTLE_SECONDS", 0.0)
     for name in (shd.STORE_EGM_ENV, shd.DISABLE_ENV, *shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
         # setenv first, so teardown restores keys the latch creates.
         monkeypatch.setenv(name, "")
@@ -164,7 +163,6 @@ def make_donor(shares, node, driver=None, *, egm=True, local_rank=0, local_size=
         job_memory=node.job_memory,
         node_lock=None,
         egm=egm,
-        egm_usable=driver.usable.get,
         **kwargs,
     )
 
@@ -235,18 +233,6 @@ def test_wheel_whose_loads_cannot_group_is_refused():
     make_donor([], Node(), factory=Grouped)
 
 
-def test_usable_bytes_count_only_blocks_an_egm_allocation_can_use(tmp_path):
-    path = tmp_path / "buddyinfo"
-    path.write_text(
-        "Node 0, zone   Normal   1180  16528  25762  20012  16262  13330   8795\n"
-        "Node 1, zone   Normal  21330  17368  13329  10672   6767   6492   4565\n"
-    )
-    page = 64 << 10  # 2 MiB blocks are order 5 and up
-    assert shd.node_egm_usable_bytes(0, str(path), page) == (13330 * 32 + 8795 * 64) * page
-    assert shd.node_egm_usable_bytes(0, str(path), 4096) == 0  # order 9, beyond these columns
-    assert shd.node_egm_usable_bytes(2, str(path), page) is None
-
-
 # -- donor ------------------------------------------------------------------------
 
 
@@ -273,139 +259,6 @@ def test_each_share_is_its_own_egm_client_rounded_to_a_gib(logs):
     assert donor.close() and all(store.closed for store in driver.stores)
 
 
-def test_failed_lend_is_retried_from_the_kept_memory_then_spilled(logs):
-    # The home socket can back only 110 GiB of the 123 GiB asked.
-    node = Node()
-    driver = Driver(node, {0: 110 * GIB, 1: 300 * GIB})
-    donor = make_donor([], node, driver)
-    summary = donor._lend_egm_locked("late", 0, 123 * GIB)
-    assert driver.calls == [(0, 123 * GIB), (0, 110 * GIB), (1, 13 * GIB)]
-    assert summary["lent"] == 123 * GIB == summary["cgroup_growth"] and summary["short"] == 0
-    assert driver.kept == {0: 0, 1: 0} and donor._egm_stop is None
-    (retry,) = records(logs, f"{shd.EGM_TAG}_LEND_RETRY")
-    assert retry["kept"] == 110 * GIB and retry["kept_basis"] == "job_cgroup"
-
-
-def _with_side_effect(driver, effect):
-    """Run ``effect(node, call index)`` right after each driver allocation."""
-    real = driver.allocate
-
-    def allocate(numa, size):
-        status = real(numa, size)
-        effect(len(driver.calls))
-        return status
-
-    driver.allocate = allocate
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["job_grows_elsewhere", "node_activity_outside_the_job", "no_cgroup_reading"],
-)
-def test_a_failure_keeps_only_what_left_its_node(logs, case):
-    # The failed 8 GiB setup keeps 1 GiB on node 0. Another process grows the
-    # job by 3 GiB elsewhere, or takes 300 MiB of node 0 outside the job, or no
-    # cgroup limit is readable. Only the donor's 1 GiB counts as kept: the
-    # retry reuses it, node 1 takes the other 7 GiB, and lending goes on.
-    node = Node()
-    if case == "no_cgroup_reading":
-        node.job_memory = lambda: {"limit": None, "nonfile": None, "path": None}
-    driver = Driver(node, {0: GIB, 1: 300 * GIB})
-
-    def effect(call):
-        if call == 1 and case == "job_grows_elsewhere":
-            node.usage += 3 * GIB
-        if call == 1 and case == "node_activity_outside_the_job":
-            node.numa_free -= 300 * MIB
-
-    _with_side_effect(driver, effect)
-    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 8 * GIB)
-    assert driver.calls == [(0, 8 * GIB), (0, GIB), (1, 7 * GIB)]
-    assert summary["lent"] == 8 * GIB and summary["egm_stop"] is None
-    (retry,) = records(logs, f"{shd.EGM_TAG}_LEND_RETRY")
-    assert retry["kept"] == GIB
-
-
-def test_kept_memory_is_reused_in_one_segment_on_a_full_node(logs):
-    # 110 GiB on a node with 115 GiB free and 100 GiB of large blocks: the
-    # failed setup keeps 100 GiB, which the retry reuses in one segment, since
-    # the node's room test credits it; node 1 takes the last 10 GiB.
-    node = Node(numa_free=115 * GIB)
-    driver = Driver(node, {0: 100 * GIB, 1: 300 * GIB})
-    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 110 * GIB)
-    assert driver.calls == [(0, 110 * GIB), (0, 100 * GIB), (1, 10 * GIB)]
-    assert summary["lent"] == 110 * GIB and len(summary["segments"]) == 2
-
-
-def test_a_retry_carries_no_growth_of_other_processes(logs):
-    # Another process grows the job by 2 GiB during the first failure and
-    # frees it later. Only the donor's kept memory is carried, so the retry
-    # for the short part lends it in full.
-    node = Node()
-    driver = Driver(node, {0: 4 * GIB, 1: 0}, refuse={1: 99})
-    _with_side_effect(
-        driver, lambda call: setattr(node, "usage", node.usage + 2 * GIB * (call == 1))
-    )
-    donor = make_donor([], node, driver)
-    first = donor._lend_egm_locked("late", 0, 8 * GIB)
-    assert first["lent"] == 4 * GIB and first["kept"] == {}
-    node.usage -= 2 * GIB
-    driver.usable[0] += 4 * GIB
-    retry = donor._lend_egm_locked("late_retry1", 0, first["short"])
-    assert retry["lent"] == 4 * GIB
-
-
-def test_kept_memory_is_one_ledger_across_shares(logs):
-    # Share A keeps 8 GiB on node 0 and lends nothing. Share B, homed on node
-    # 1, spills onto node 0: its room test credits A's kept memory (only 4 GiB
-    # is free there), so it reuses all 8 GiB. A's retry then knows the memory
-    # is gone and lends on node 1: the job grows by the two plans.
-    fails = shd.EGM_LEND_FAILS_PER_NODE
-    node = Node(numa_free=12 * GIB)
-    driver = Driver(node, {0: 8 * GIB, 1: 0}, refuse={0: fails})
-    donor = make_donor([], node, driver)
-    a = donor._lend_egm_locked("late", 0, 8 * GIB)
-    assert a["lent"] == 0 and a["kept"] == {"0": 8 * GIB}
-    first_of_b = len(driver.calls)
-    b = donor._lend_egm_locked("late", 1, 8 * GIB)
-    assert b["lent"] == 8 * GIB and b["kept"] == {}
-    assert (0, 8 * GIB) in driver.calls[first_of_b:]
-    node.numa_free += 8 * GIB
-    driver.usable[1] = 8 * GIB
-    retry = donor._lend_egm_locked("late_retry1", 0, a["short"])
-    assert retry["lent"] == 8 * GIB and node.usage - 100 * GIB == 16 * GIB
-
-
-def test_a_lost_usage_reading_ends_the_lend_without_stopping_lending(logs):
-    # A cgroup limit whose usage cannot be read after a failed setup: the
-    # lend ends with its shortfall for a later retry; lending is not stopped.
-    node = Node()
-    driver = Driver(node, {0: GIB, 1: 300 * GIB})
-    reads = {"missing": False}
-    node.job_memory = lambda: {
-        "limit": node.limit,
-        "nonfile": None if reads["missing"] else node.usage,
-        "path": "/job",
-    }
-    _with_side_effect(driver, lambda call: reads.update(missing=call == 1))
-    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 8 * GIB)
-    assert driver.calls == [(0, 8 * GIB)] and summary["lent"] == 0
-    # Nothing is credited without the usage reading; the room checks read again.
-    assert summary["unmeasured"] and summary["egm_stop"] is None and summary["kept"] == {}
-
-
-def test_home_that_keeps_failing_does_not_let_spill_exceed_the_plan(logs):
-    # Home keeps 60 GiB on its first failure and fails every retry: the spill
-    # may only add what keeps the job within the 100 GiB plan.
-    node = Node()
-    driver = Driver(node, {0: 60 * GIB, 1: 300 * GIB}, refuse={0: 99})
-    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 100 * GIB)
-    assert node.usage - 100 * GIB == 100 * GIB == summary["cgroup_growth"]
-    assert summary["lent"] == 40 * GIB and summary["kept"] == {"0": 60 * GIB}
-    assert [numa for numa, _ in driver.calls].count(0) == shd.EGM_LEND_FAILS_PER_NODE
-    assert records(logs, f"{shd.EGM_TAG}_KEPT")
-
-
 def _late_auto(margin_per_gpu=0, job_memory_limit=None):
     return shd.LateAuto(
         host_budget_per_gpu=0,
@@ -420,14 +273,25 @@ def _late_auto(margin_per_gpu=0, job_memory_limit=None):
 
 
 def test_auto_lend_shrinks_to_the_job_bound(logs):
-    # The plan fit once; by the (retried) lend the job has only 50 GiB of room
+    # The plan fit once; by the late lend the job has only 50 GiB of room
     # left under its configured limit, so a 100 GiB AUTO lend shrinks to fit.
     node = Node(usage=200 * GIB, limit=None)
     node.job_memory = lambda: {"limit": None, "nonfile": node.usage, "host_used": node.usage}
     donor = make_donor([], node, late_auto=_late_auto(job_memory_limit=250 * GIB))
-    summary = donor._lend_egm_locked("late_retry1", 0, 100 * GIB, auto=True)
+    summary = donor._lend_egm_locked("late", 0, 100 * GIB, auto=True)
     assert not summary["refused"] and 0 < summary["lent"] <= 50 * GIB
     assert node.usage + donor.local_buffer_size <= 250 * GIB
+
+
+def test_auto_lend_keeps_whole_granules_and_segments(logs):
+    # A 1.5 GiB AUTO granularity and 1 GiB EGM segments: sizes are multiples
+    # of both (3 GiB), so 4 GiB of room lends one 3 GiB segment.
+    node = Node(numa_free=5 * GIB)
+    auto = dataclasses.replace(_late_auto(job_memory_limit=10**15), granularity=3 * GIB // 2)
+    node.job_memory = lambda: {"limit": None, "nonfile": node.usage, "host_used": node.usage}
+    donor = make_donor([], node, late_auto=auto)
+    summary = donor._lend_egm_locked("late", 0, 6 * GIB, auto=True)
+    assert [segment["bytes"] for segment in summary["segments"]] == [3 * GIB]
 
 
 def test_auto_lend_keeps_the_socket_margin(logs):
@@ -441,47 +305,50 @@ def test_auto_lend_keeps_the_socket_margin(logs):
     assert node.numa_free >= shd.NODE_HEADROOM_BYTES + donor._socket_margin()
 
 
-def test_a_raising_setup_counts_as_a_failed_setup(logs):
+def test_a_failed_late_setup_ends_the_share_within_its_plan(logs):
+    # The node backs only 3 GiB of the 8 GiB share: the setup fails, the
+    # share's late lending ends for the run, and nothing is retried. The job
+    # grows by what the failure took, within the plan.
     node = Node()
-    driver = Driver(node, {0: 10**15, 1: 10**15})
-    real, raised = driver.allocate, []
+    driver = Driver(node, {0: 3 * GIB, 1: 300 * GIB})
+    donor = make_donor([shd.DonorShare(0, 0, 8 * GIB)], node, driver)
+    donor.register_late()
+    donor.register_late()  # the late pass runs once: the share is not lent again
+    late_thread = donor._late_thread
+    donor.schedule_late()  # nor schedules another pass that close() could miss
+    assert donor._late_thread is late_thread
+    assert driver.calls == [(0, 8 * GIB)]
+    (summary,) = records(logs, f"{shd.EGM_TAG}_LATE_LEND")
+    assert summary["lent"] == 0 and summary["failed"]["bytes"] == 8 * GIB
+    assert summary["egm_stop"] is None and donor._egm_stop is None
+    assert node.usage - 100 * GIB <= 8 * GIB
+    assert donor.close() and donor._registrations == []
 
-    def allocate(numa, size):
-        if not raised:
-            raised.append(size)
-            raise RuntimeError("transport lost")
-        return real(numa, size)
 
-    driver.allocate = allocate
+def test_a_late_share_lends_what_its_node_has_room_for(logs):
+    # Only 5 GiB fits beside the 1 GiB headroom: that much is lent, without
+    # a failed setup, and the rest stays short.
+    node = Node(numa_free=6 * GIB)
+    driver = Driver(node, {0: 300 * GIB, 1: 300 * GIB})
     summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 8 * GIB)
-    assert summary["failures"] == 1 and summary["lent"] == 8 * GIB
+    assert driver.calls == [(0, 5 * GIB)]
+    assert summary["lent"] == 5 * GIB and summary["short"] == 3 * GIB and summary["failed"] is None
 
 
-@pytest.mark.parametrize("start, changed", [("/job", "/job/child"), (None, "/job")])
-def test_a_changed_binding_cgroup_leaves_a_failure_unmeasured(logs, start, changed):
-    # Usage read from two cgroups, or from one that appeared, is not
-    # comparable: lending stops rather than count the failure's memory wrongly.
+def test_a_segment_that_raises_after_registering_counts_as_lent(logs, monkeypatch):
+    # An error after the segment registered still counts it, so the share
+    # cannot lend the same bytes again; the error ends the share.
     node = Node()
-    node.path = start
+    driver = Driver(node, {0: 300 * GIB, 1: 300 * GIB})
+    donor = make_donor([], node, driver)
 
-    def job_memory():
-        # As the cgroup reader reports it: no limit, no usage and no path
-        # until a binding cgroup appears.
-        if node.path is None:
-            return {"limit": None, "nonfile": None, "path": None}
-        return {"limit": node.limit, "nonfile": node.usage, "path": node.path}
+    def broken_log(*args, **kwargs):
+        raise RuntimeError("log sink gone")
 
-    node.job_memory = job_memory
-    driver = Driver(node, {0: 10**15, 1: 10**15}, refuse={0: 1})
-    real = driver.allocate
-
-    def allocate(numa, size):
-        node.path = changed
-        return real(numa, size)
-
-    driver.allocate = allocate
-    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 8 * GIB)
-    assert summary["lent"] == 0 and summary["egm_stop"] == "egm_unmeasured"
+    monkeypatch.setattr(donor, "_log_registered", broken_log)
+    summary = donor._lend_egm_locked("late", 0, 8 * GIB)
+    assert driver.calls == [(0, 8 * GIB)] and summary["lent"] == 8 * GIB
+    assert summary["failed"]["error"] == "log sink gone"
 
 
 def test_uncharged_segment_stops_lending(logs):
@@ -508,50 +375,6 @@ def test_client_cap_stops_late_lends(monkeypatch):
     donor.adopt_store_segment(4 * GIB, *POOL)
     summary = donor._lend_egm_locked("late", 0, 8 * GIB)
     assert summary["lent"] == 0 and donor._egm_stop == "egm_client_cap"
-
-
-def test_late_share_left_short_is_retried_and_close_waits_for_the_retry(logs, monkeypatch):
-    # Five failed setups leave 100 GiB kept and nothing lent; the background
-    # retry reuses the kept memory and grows the job by the plan only. A close
-    # that begins while the retry setup runs waits for it and releases it.
-    monkeypatch.setattr(shd, "EGM_LATE_RETRY_SECONDS", 0.0)
-    node = Node()
-    driver = Driver(node, {0: 100 * GIB, 1: 0}, refuse={0: 5})
-    in_retry, release = threading.Event(), threading.Event()
-    real = driver.allocate
-
-    def allocate(numa, size):
-        if len(driver.calls) >= 5:
-            in_retry.set()
-            assert release.wait(10)
-        return real(numa, size)
-
-    driver.allocate = allocate
-    donor = make_donor([shd.DonorShare(0, 0, 100 * GIB)], node, driver)
-    closing = threading.Event()
-    closer = threading.Thread(target=lambda: closing.set() or donor.close())
-    try:
-        donor.register_late()
-        assert in_retry.wait(10)
-        closer.start()
-        assert closing.wait(10)
-        closer.join(0.3)
-        assert closer.is_alive()  # waits for the setup in flight
-    finally:
-        # Released and joined even when an assertion above failed.
-        release.set()
-        if closer.ident is not None:
-            closer.join(10)
-        retry_thread = donor._egm_late_retry_thread
-        if retry_thread is not None and retry_thread.ident is not None:
-            retry_thread.join(10)
-    assert not closer.is_alive()
-    first, retry = records(logs, f"{shd.EGM_TAG}_LATE_LEND")
-    assert first["lent"] == 0 and first["kept"] == {"0": 100 * GIB}
-    assert retry["phase"] == "late_retry1" and retry["lent"] == 100 * GIB
-    assert node.usage - 100 * GIB == 100 * GIB
-    assert donor._closed and donor._registrations == []
-    assert all(store.closed for store in driver.stores)
 
 
 def test_adoption_lands_on_the_ranks_socket(logs):

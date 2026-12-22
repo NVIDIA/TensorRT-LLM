@@ -2320,8 +2320,6 @@ def _register_store_host_donor_late(py_executor: PyExecutor,
     _share_egm_stop(donor, dist)
     if donor.late_delay_seconds == 0:
         _fleet_vote(dist, donor.register_late)
-        # Also stops the background retries a late share left behind.
-        _share_egm_stop(donor, dist)
 
 
 def _share_egm_stop(donor: StoreHostDonor, dist: Distributed) -> None:

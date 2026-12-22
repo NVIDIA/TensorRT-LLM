@@ -1816,11 +1816,10 @@ def test_fleet_vote_and_late_phase():
                 [None, None],
                 [None, (host, "egm_uncharged")],
                 [None, None],
-                [None, (host, None)],
             ]
         )
         creator._register_store_host_donor_late(executor, donor, votes)
-        assert stopped == expect and calls == ["wait", "late"]
+        assert stopped == expect and calls == ["wait", "late"] and votes.answers == []
 
     with pytest.raises(RuntimeError, match="other ranks"):
         creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)

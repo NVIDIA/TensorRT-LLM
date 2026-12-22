@@ -1212,16 +1212,12 @@ does not wait for the forward pass in flight.
 The standalone donor (`trtllm-serve mooncake_donor`) lends RDMA segments only, so it refuses to start
 when `TLLM_MOONCAKE_STORE_EGM=1` is set. The donor lends each share as whole 1 GiB EGM segments, each its own Mooncake client, and sets the
 `MC_*` variables EGM needs for the whole process before its first client. A late share that does not
-fit in one piece is lent as smaller segments, also on the node's other NUMA nodes, and what is
-still short is retried in the background. A segment the job's memory cgroup does not account for
-stops further lending on that rank. So does a failed setup whose node lost far more memory than the
-cgroup was charged, or any setup whose readings cannot be compared: no node reading, or a binding
-cgroup that appeared or changed during the setup. A usage reading that fails under a cgroup memory limit only
-ends the lend in progress; its shortfall is retried later. Without a cgroup memory limit, the donor reads what a failed
-setup kept from the node's obtainable memory. The server keeps the capacity it already lent. Only an
-uncharged segment or failed setup also stops the node's other ranks, which pick it up after startup and around a
-synchronous late registration (`late_delay_seconds: 0`); a delayed late registration and background
-retries see only their own rank's stop.
+fit in one piece is lent as smaller segments, also on the node's other NUMA nodes. A late setup that
+fails ends that share's late lending for the run: the share stays short and is not retried. A
+segment the job's memory cgroup does not account for, or a segment set up without a node reading or
+while its binding cgroup appeared or changed, stops further lending on that rank. The server keeps the
+capacity it already lent. An uncharged segment also stops the node's other ranks, which pick it up
+after startup.
 
 `store_host_donor.hbm_lend_size_per_gpu` also lends GPU memory to the pool. It needs a Mooncake
 binding whose `mount_segment` takes a caller buffer (`buffer_ptr`), which the pinned
