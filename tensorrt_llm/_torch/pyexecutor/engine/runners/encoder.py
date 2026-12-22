@@ -35,6 +35,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     EncoderCUDAGraphRunner,
     EncoderCUDAGraphRunnerConfig,
     EncoderKeyType,
+    MultiItemCaptureSkip,
     MultiItemEncoderKey,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
@@ -1181,7 +1182,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             }
             with with_shared_pool(runner.get_graph_pool()):
                 captured = runner.capture(MultiItemEncoderKey(layout), forward, capture_inputs)
-            if captured is None:
+            if captured is MultiItemCaptureSkip.NO_TOKEN_LOGITS:
                 return
 
     def _prepare_capture_inputs(self, sequence_lengths: list[int]) -> EncoderPreparedInputs:
