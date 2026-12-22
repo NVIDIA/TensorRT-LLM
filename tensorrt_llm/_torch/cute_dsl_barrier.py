@@ -15,7 +15,6 @@
 
 """Named CTA barriers for warp-specialized CuTe DSL kernels."""
 
-import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 from cutlass.pipeline import NamedBarrier
@@ -37,10 +36,3 @@ class SubsetNamedBarrier(NamedBarrier):
         prims.barrier_cta_arrive(self.barrier_id, self.num_threads, loc=loc, ip=ip)
 
     wait_unaligned = arrive_and_wait
-
-
-@dsl_user_op
-def fence_tma_readers(*, loc=None, ip=None) -> None:
-    """Order every lane's shared loads before the signaling lane releases a TMA slot."""
-    cute.arch.fence_view_async_shared(loc=loc, ip=ip)
-    cute.arch.sync_warp(loc=loc, ip=ip)
