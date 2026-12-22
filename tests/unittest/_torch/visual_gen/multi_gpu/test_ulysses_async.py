@@ -242,7 +242,7 @@ def _slot_memory_logic(rank: int, world_size: int):
         return usage.get("ulysses_a2a_slots", (0, 0))
 
     def prepare(t):
-        torch.ops.trtllm.ulysses_a2a_async_prepare(t, pg.boxed())
+        torch.ops.trtllm.ulysses_a2a_async_prepare(t, pg_boxed)
         torch.cuda.synchronize()
 
     B, S_local, H, D = 2, 64, world_size * 8, 128
@@ -250,6 +250,23 @@ def _slot_memory_logic(rank: int, world_size: int):
     small = x.numel() * x.element_size()
     # A group of its own gets a fresh slot ring, whatever ran in this worker before.
     pg = dist.new_group(ranks=list(range(world_size)))
+    assert isinstance(pg, dist.ProcessGroup)
+    pg_boxed = pg.boxed()
+    side_stream = torch.cuda.Stream(device=device)
+
+    def push_and_barrier(send_h):
+        ev = torch.cuda.Event()
+        ev.record()
+        with torch.cuda.stream(side_stream):
+            ev.wait()
+            torch.ops.trtllm.ulysses_a2a_async_push(send_h, pg_boxed)
+            torch.ops.trtllm.ulysses_a2a_async_barrier(pg_boxed)
+        ev_done = torch.cuda.Event()
+        with torch.cuda.stream(side_stream):
+            ev_done.record()
+        torch.cuda.current_stream().wait_event(ev_done)
+        torch.cuda.synchronize()
+
     count, size = recorded()
     prepare(x)
     assert recorded() == (count + 1, size + 2 * small)
@@ -266,10 +283,8 @@ def _slot_memory_logic(rank: int, world_size: int):
     # Any other slot also releases both of its buffers on resize.
     prepare(big)
     assert recorded() == (count + 3, size + 2 * small + 4 * large)
-    recv_5d, send_h = torch.ops.trtllm.ulysses_a2a_async_prepare(big, pg.boxed())
-    torch.ops.trtllm.ulysses_a2a_async_push(send_h, pg.boxed())
-    torch.ops.trtllm.ulysses_a2a_async_barrier(pg.boxed())
-    torch.cuda.synchronize()
+    recv_5d, send_h = torch.ops.trtllm.ulysses_a2a_async_prepare(big, pg_boxed)
+    push_and_barrier(send_h)
     async_out = (
         recv_5d.permute(1, 0, 2, 3, 4)
         .contiguous()
@@ -277,16 +292,14 @@ def _slot_memory_logic(rank: int, world_size: int):
     )
     assert torch.equal(async_out, all_to_all_4d(big, scatter_dim=2, gather_dim=1, process_group=pg))
     # Explicit release frees every cached slot and returns the ledger to baseline.
-    torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
+    torch.ops.trtllm.ulysses_a2a_async_release(pg_boxed)
     assert recorded() == (count, size)
     # Releasing an already-released group is idempotent, and subsequent calls
     # re-allocate cleanly (including push+barrier).
-    torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
+    torch.ops.trtllm.ulysses_a2a_async_release(pg_boxed)
     assert recorded() == (count, size)
-    recv_small, send_small = torch.ops.trtllm.ulysses_a2a_async_prepare(x, pg.boxed())
-    torch.ops.trtllm.ulysses_a2a_async_push(send_small, pg.boxed())
-    torch.ops.trtllm.ulysses_a2a_async_barrier(pg.boxed())
-    torch.cuda.synchronize()
+    recv_small, send_small = torch.ops.trtllm.ulysses_a2a_async_prepare(x, pg_boxed)
+    push_and_barrier(send_small)
     assert recorded() == (count + 1, size + 2 * small)
     small_out = (
         recv_small.permute(1, 0, 2, 3, 4)
@@ -294,7 +307,7 @@ def _slot_memory_logic(rank: int, world_size: int):
         .view(B, world_size * S_local, H // world_size, D)
     )
     assert torch.equal(small_out, all_to_all_4d(x, scatter_dim=2, gather_dim=1, process_group=pg))
-    torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
+    torch.ops.trtllm.ulysses_a2a_async_release(pg_boxed)
     assert recorded() == (count, size)
 
     # Capture-aware retirement: if a CUDA graph captures the three slots and a
