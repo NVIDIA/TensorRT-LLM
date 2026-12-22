@@ -1448,8 +1448,13 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
 def test_bot_promotes_merged_upstream_pin_without_metadata(
     world: World, review_curl: Mock, caplog: pytest.LogCaptureFixture
 ) -> None:
+    def timeout_before_ci(command: list[str], *, timeout: int, **_: object) -> None:
+        assert not world.comments
+        assert world.prs[99]["auto_merge"] is None
+        raise subprocess.TimeoutExpired(command, timeout)
+
     _pin_upstream(world)
-    review_curl.side_effect = subprocess.TimeoutExpired("curl", 10)
+    review_curl.side_effect = timeout_before_ci
     with contextlib.closing(b.Store(":memory:")) as store:
         b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
     review_curl.assert_called_once()
