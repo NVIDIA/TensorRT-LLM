@@ -3395,6 +3395,7 @@
   "disaggregated/test_disaggregated.py::test_disaggregated_ctxpp4_gentp4": 89.092,
   "disaggregated/test_disaggregated.py::test_disaggregated_ctxtp2pp2_gentp2pp2": 110.244,
   "disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_ctxtp2ep2pp2_gentp4_one_mtp_block_reuse[DeepSeek-V3-Lite-fp8]": 194.827,
+  "disaggregated/test_disaggregated.py::test_disaggregated_mixed_stress_test[req120-conc64-qwen3_32b_fp8_mixed_stress]": 207.196,
   "disaggregated/test_disaggregated.py::test_disaggregated_qwen3_32b_fp8[Qwen3/Qwen3-32B-FP8]": 175.977
  },
  "GB10-PyTorch": {
