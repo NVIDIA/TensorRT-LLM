@@ -1711,14 +1711,15 @@ def test_unresolved_production_reference_keeps_registered_tests() -> None:
 
 
 @pytest.mark.parametrize("old_present", [False, True])
-def test_missing_import_target_keeps_independent_hits(tmp_path: Path, old_present: bool) -> None:
+def test_missing_import_target_requires_full_run_even_with_sanity(
+    tmp_path: Path, old_present: bool
+) -> None:
     path, diff = _write_import_replacement_files(
         tmp_path, include_old_binding=old_present, include_new_helper=not old_present
     )
     result = CoverageSelector(_ImportReplacementDB(), tmp_path, import_sanity_files={path}).decide(
         [path], {path: diff}
     )
-    assert result.ok
-    assert result.import_sanity_files == {path}
-    expected = {"test_consumer"} if old_present else {"test_consumer", "test_new"}
-    assert result.impacted == {"A10-PyTorch": expected}
+    assert not result.ok
+    assert "import-executed change" in result.reason
+    assert ("new_helper" if old_present else "old_helper") in result.reason

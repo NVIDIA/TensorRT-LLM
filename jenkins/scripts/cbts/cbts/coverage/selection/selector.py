@@ -99,6 +99,10 @@ class _UnboundedTestReference(Exception):
     """A test reference cannot be mapped to a registered entry."""
 
 
+class _UnboundImportTarget(Exception):
+    """A repository module can load the name dynamically or import a submodule."""
+
+
 class CoverageSelector:
     """Select runtime hits and independently identified test consumers.
 
@@ -316,7 +320,11 @@ class CoverageSelector:
             # A class in the new image can replace a function with the same name.
             runtime.update(phases.runtime_qualnames & import_executed)
             if imports:
-                tests, limitation = self._binding_impact(cf, dependencies)
+                try:
+                    tests, limitation = self._binding_impact(cf, dependencies)
+                except _UnboundImportTarget as exc:
+                    why = f"import-executed change, no sound bound: {path}::{min(imports)} ({exc})"
+                    return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
                 impacted.update(tests)
                 if limitation:
                     if (
@@ -597,7 +605,7 @@ class CoverageSelector:
         if target.name not in bindings:
             kind = "static function" if require_function else "static binding"
             prefix = "import target" if require_function else "old import target"
-            return None, f"{prefix} is not a {kind}: {target_path}::{target.name}"
+            raise _UnboundImportTarget(f"{prefix} is not a {kind}: {target_path}::{target.name}")
         if require_function and target.name not in functions:
             return None, f"import target is not a static function: {target_path}::{target.name}"
         return (canon(target_path), target.name), None

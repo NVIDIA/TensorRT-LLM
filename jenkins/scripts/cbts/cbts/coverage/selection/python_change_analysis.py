@@ -993,27 +993,27 @@ def _import_from_replacement(
     current = _import_from_bindings(node)
     if current is None or not isinstance(node, ast.ImportFrom):
         return None
-    if old_module_nodes is not None:
-        candidates = [
-            old_node
-            for old_node in old_module_nodes
-            if isinstance(old_node, ast.ImportFrom)
-            and old_node.module == node.module
-            and old_node.level == node.level
-        ]
-        if len(candidates) != 1:
-            return None
-        old_node = candidates[0]
-    else:
-        try:
-            old_tree = ast.parse("\n".join(deleted))
-        except SyntaxError:
-            return None
-        if len(old_tree.body) != 1 or not isinstance(old_tree.body[0], ast.ImportFrom):
-            return None
-        old_node = old_tree.body[0]
+    # Without a complete module delta, the anchor must account for every deletion.
+    try:
+        removed = ast.parse("\n".join(deleted)).body if deleted else []
+    except SyntaxError:
+        return None
+    if old_module_nodes is None:
+        old_module_nodes = removed
+    candidates = [
+        old_node
+        for old_node in old_module_nodes
+        if isinstance(old_node, ast.ImportFrom)
+        and old_node.module == node.module
+        and old_node.level == node.level
+    ]
+    if len(candidates) != 1:
+        return None
+    old_node = candidates[0]
+    if deleted and (len(removed) != 1 or not _same_ast(old_node, removed[0])):
+        return None
     previous = _import_from_bindings(old_node)
-    if previous is None or old_node.module != node.module or old_node.level != node.level:
+    if previous is None:
         return None
 
     changed_locals = {
@@ -1021,6 +1021,8 @@ def _import_from_replacement(
         for local in previous.keys() | current.keys()
         if previous.get(local) != current.get(local)
     }
+    if not current.keys() & changed_locals:
+        return None
     old_targets = {previous[local] for local in changed_locals if local in previous}
     new_targets = {current[local] for local in changed_locals if local in current}
     added_locals = current.keys() - previous.keys()
@@ -2174,6 +2176,8 @@ def analyze_python_changes(
             and _trusted_type_checking_guard(node, module_nodes)
         ):
             continue
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
         if isinstance(node, ast.ImportFrom) and import_from_delta is not None:
             changed_locals, old_targets, new_targets, added_locals = import_from_delta
             current = _import_from_bindings(node)
