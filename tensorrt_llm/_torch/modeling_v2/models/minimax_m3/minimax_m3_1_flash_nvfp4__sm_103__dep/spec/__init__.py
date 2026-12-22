@@ -81,7 +81,7 @@ def install(model, plan) -> Dict[str, int]:
     batched slot writes and vocab-parallel Markov block, and the drafter's FP8 E4M3 KV pool."""
     counts = {
         "logits processors": logits.install(model),
-        "DSpark worker": int(worker.install(model, glue.DRAFT_PDL_MAX_REQUESTS[plan.world_size])),
+        "DSpark worker": int(worker.install(model)),
         "step tail": int(tail.install(model.spec_worker)),
         "block verification": int(block_verify.install(model.spec_worker)),
         "batched slot writes": int(model.spec_worker.enable_batch_slot_writes(True)),

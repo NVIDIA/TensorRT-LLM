@@ -85,54 +85,6 @@ def _advance_case(n, width, page, block, seed):
     )
 
 
-@pytest.mark.parametrize("n", [1, 8])
-def test_prep_fold_matches_fused_advance(n):
-    adv = _mod("ops.spec_decode.dspark_ctx_advance")
-    fwd = _mod("ops.spec_decode.dspark_forward_indices")
-    glue = _mod("dspark_drafter_glue")
-    adv.enable_wide_advance(True)
-    width, page, block = 4096, 32, 7
-    a = _advance_case(n, width, page, block, seed=n)
-    b = _advance_case(n, width, page, block, seed=n)
-
-    # Stock: the fused advance, the seq_lens store, then the forward's index prelude on its result.
-    ref = adv.advance_ctx_and_read_view(
-        a.slots,
-        a.rows,
-        a.nacc,
-        a.ctx_len,
-        a.max_ctx,
-        a.dummy,
-        a.counts,
-        a.base,
-        a.tables,
-        a.read,
-        a.page,
-        a.block,
-    )
-    a.seq_lens[:] = block + 1
-    ref_idx = fwd.forward_indices(ref, a.rows, a.qpos, block, width, page)
-
-    prep = glue.DrafterPrep(embed_type=type(None))
-    got, written = prep.fold(
-        b.slots, b.rows, b.nacc, b.ctx_len, b.max_ctx, b.dummy, b.counts, b.base, b.tables, b.read, b.page, b.block,
-        seq_lens=b.seq_lens, seq_len_value=block + 1, query_positions=b.qpos,
-    )  # fmt: skip
-    got_idx = prep.forward_indices(got, b.rows, b.qpos, block, width, page)
-    torch.cuda.synchronize()
-
-    assert written
-    assert _equal(got, ref)
-    assert _equal(b.ctx_len, a.ctx_len)
-    assert _equal(b.read, a.read)
-    assert _equal(b.seq_lens, a.seq_lens)
-    assert len(got_idx) == len(ref_idx) == 7
-    for x, y in zip(got_idx, ref_idx):
-        assert _equal(x, y)
-    # The record is consumed by its one reader: the next call computes the prelude itself.
-    assert prep._idx is None
-
-
 class _StoreDrafter:
     """The drafter attributes the fused context store's support check reads (one KV head, head_dim 128, NeoX RoPE over
     the whole head)."""
@@ -170,10 +122,21 @@ def _fold_state(c, out, idx):
     return (out, c.ctx_len, c.read, c.seq_lens, *idx)
 
 
+def _stock_advance(c, width, page, block):
+    """The stock lines the fold replaces: the fused advance, the seq_lens store, then the forward's index prelude on
+    its result."""
+    adv = _mod("ops.spec_decode.dspark_ctx_advance")
+    fwd = _mod("ops.spec_decode.dspark_forward_indices")
+    out = adv.advance_ctx_and_read_view(*_fold_args(c))
+    c.seq_lens[:] = block + 1
+    return out, fwd.forward_indices(out, c.rows, c.qpos, block, width, page)
+
+
 @pytest.mark.parametrize("n", [1, 8])
-def test_early_prep_fold_matches_in_place(n):
-    """The early fold on the side stream + join against the in-place fold: the same context lengths, read view,
-    seq_lens and index prelude, eager and replayed from a CUDA graph captured with the side stream."""
+def test_prep_fold_matches_the_stock_advance(n):
+    """The fold on the side stream + join against the stock lines (the fused advance, the seq_lens store and
+    `forward_indices` on its result): the same context lengths, read view, seq_lens and index prelude, eager and
+    replayed from a CUDA graph captured with the side stream."""
     adv = _mod("ops.spec_decode.dspark_ctx_advance")
     glue = _mod("dspark_drafter_glue")
     adv.enable_wide_advance(True)
@@ -186,10 +149,7 @@ def test_early_prep_fold_matches_in_place(n):
 
     a = _advance_case(n, width, page, block, seed=10 + n)
     b = _advance_case(n, width, page, block, seed=10 + n)
-    want = glue.DrafterPrep(embed_type=type(None))
-    want._side = torch.cuda.Stream()
-    ref, _ = want.fold(*_fold_args(a), seq_lens=a.seq_lens, query_positions=a.qpos, **kw)
-    ref_idx = want._idx[-1]
+    ref, ref_idx = _stock_advance(a, width, page, block)
 
     prep = glue.DrafterPrep(embed_type=type(None))
     prep._side = torch.cuda.Stream()
@@ -200,8 +160,11 @@ def test_early_prep_fold_matches_in_place(n):
     got_idx = prep.forward_indices(got, b.rows, b.qpos, block, width, page)
     torch.cuda.synchronize()
     assert written
+    assert len(got_idx) == len(ref_idx) == 7
     for x, y in zip(_fold_state(b, got, got_idx), _fold_state(a, ref, ref_idx)):
         assert _equal(x, y)
+    # The record is consumed by its one reader: the next call computes the prelude itself.
+    assert prep._idx is None
 
     # Captured: the graph replays the side-stream fold, joined before the main stream reads its outputs.
     c = _advance_case(n, width, page, block, seed=20 + n)
@@ -223,8 +186,7 @@ def test_early_prep_fold_matches_in_place(n):
             mirror = out_g.clone()  # a main-stream read of the joined output
     # Capture launches nothing: d still holds c's inputs.
     graph.replay()
-    ref_c, _ = want.fold(*_fold_args(c), seq_lens=c.seq_lens, query_positions=c.qpos, **kw)
-    ref_c_idx = want._idx[-1]
+    ref_c, ref_c_idx = _stock_advance(c, width, page, block)
     torch.cuda.synchronize()
     for x, y in zip(_fold_state(d, out_g, idx_g), _fold_state(c, ref_c, ref_c_idx)):
         assert _equal(x, y)
@@ -234,7 +196,7 @@ def test_early_prep_fold_matches_in_place(n):
 def test_early_prep_fold_declines_where_the_store_would():
     """The early start is taken only where the fused context store takes the step (the worker raises if a store
     declines after an early start): every operand the store declines makes the early call decline, having launched
-    nothing, and the in-place fold then runs at the advance's place."""
+    nothing, and the engine's fused advance then runs at its place."""
     adv = _mod("ops.spec_decode.dspark_ctx_advance")
     glue = _mod("dspark_drafter_glue")
     store = _mod("ops.spec_decode.dspark_ctx_store")

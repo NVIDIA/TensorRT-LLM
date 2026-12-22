@@ -11,10 +11,11 @@ dtypes and host state only, to the stock path for operands it does not take.
     second copy is the first drafter layer's residual (`residual_clone`), so no clone launch;
   - the context advance (`fold`) also stores the step's seq_lens and computes the drafter forward's index prelude
     in its launch (`dspark_ctx_advance.advance_ctx_fold`); `forward_indices` hands that prelude to the forward
-    when the forward asks for exactly the operands it was computed from. When the fused context store will take the
-    step, that launch starts right after the step inputs on a side stream, beside the projection and the store (it
-    reads and writes none of their tensors; the fused store derives its columns from the positions and never reads
-    the context lengths the advance moves), and the main stream waits for it where the advance runs otherwise;
+    when the forward asks for exactly the operands it was computed from. It is taken only when the fused context
+    store will take the step: that launch starts right after the step inputs on a side stream, beside the projection
+    and the store (it reads and writes none of their tensors; the fused store derives its columns from the positions
+    and never reads the context lengths the advance moves), and the main stream waits for it where the advance runs;
+    otherwise the engine's fused advance runs there;
   - the fused context store and advance take the accepted counts as int32 (no widening launch);
   - a residual clone the step inputs did not write runs as one PDL copy kernel (the family's
     `ops/step_copy.pdl_clone`).
@@ -208,25 +209,23 @@ class DrafterPrep:
         seq_lens,
         seq_len_value,
         query_positions,
-        early=None,
+        early,
     ):
-        """`DFlashWorker.enable_fused_prep_fold`'s op: the fused advance with the seq_lens store and the forward's
-        index prelude in its launch; (context lengths, True), or None (nothing written). With `early`
-        (draft_model, ctx kv buffer): the same launch on the side stream, taken only when the fused context store
-        takes the step (shapes, dtypes and host state); (context lengths, True, join), or None (nothing launched)."""
+        """`DFlashWorker.enable_fused_prep_fold`'s op, called right after the step's drafter inputs with `early`
+        (draft_model, ctx kv buffer): the fused advance with the seq_lens store and the forward's index prelude in its
+        launch, on the side stream, taken only when the fused context store takes the step (shapes, dtypes and host
+        state); (context lengths, True, join), or None (nothing launched)."""
         self._idx = None
-        side = None
-        if early is not None:
-            draft_model, kv_buf = early
-            if (
-                self._side is None
-                or kv_buf is None
-                or block_counts.dtype != torch.int64
-                or not _ctx_store.ctx_store_supported(draft_model, kv_buf)
-                or _ctx_store._cache_arg(kv_buf) is None
-            ):
-                return None
-            side = self._side
+        draft_model, kv_buf = early
+        if (
+            self._side is None
+            or kv_buf is None
+            or block_counts.dtype != torch.int64
+            or not _ctx_store.ctx_store_supported(draft_model, kv_buf)
+            or _ctx_store._cache_arg(kv_buf) is None
+        ):
+            return None
+        side = self._side
         main = torch.cuda.current_stream()
         res = advance_ctx_fold(
             slots, rows, num_accepted, ctx_len, max_ctx, dummy_slot, block_counts, base_pages, tables, tables_read,
@@ -247,16 +246,11 @@ class DrafterPrep:
             int(page_size),
             idx,
         )
-        if side is not None:
-            _log_once(
-                "fold-side",
-                "drafter context advance on a side stream beside the projection and the store",
-            )
-            return out, True, (lambda: main.wait_stream(side))
         _log_once(
-            "fold", "drafter context advance + seq_lens store + forward index prelude in one launch"
+            "fold-side",
+            "drafter context advance on a side stream beside the projection and the store",
         )
-        return out, True
+        return out, True, (lambda: main.wait_stream(side))
 
     def forward_indices(
         self, num_ctx, batch_idx, query_positions, block_size, pages_per_slot, page_size

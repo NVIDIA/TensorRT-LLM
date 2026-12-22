@@ -34,8 +34,7 @@ the nearest config at the other shapes.
 Programmatic dependent launch of the drafter forward at 32 ranks: a drafter forward of at most
 `DRAFT_PDL_MAX_REQUESTS` requests launches its q / k norm + RoPE (+ append), its index prelude, its windowed decode
 and its later-key merge with PDL; each of those hooks decides it per call from the call's own request count (rows /
-block size, or the batch), against that bound fixed at load. The drafter's block attention takes the same decision
-from the worker's drafter forward (`worker.DepDSparkWorker._draft_block_forward`).
+block size, or the batch), against that bound fixed at load.
 """
 
 import functools

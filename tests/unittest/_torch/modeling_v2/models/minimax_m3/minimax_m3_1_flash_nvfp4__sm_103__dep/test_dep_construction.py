@@ -182,7 +182,7 @@ def construct(monkeypatch):
     monkeypatch.setattr(attention_backend, "use_dep_backend", lambda attn: False)
     monkeypatch.setattr(handoff, "install", lambda linear: False)
     monkeypatch.setattr(decoder, "install", lambda layers: {"layers": len(layers)})
-    monkeypatch.setattr(worker, "install", lambda model, draft_pdl_max_requests: True)
+    monkeypatch.setattr(worker, "install", lambda model: True)
     monkeypatch.setattr(tail, "install", lambda spec_worker: True)
     # Block verification binds the ModelCore's ops (stand-ins here) and installs on the stub worker below.
     monkeypatch.setattr(
@@ -224,7 +224,7 @@ def construct(monkeypatch):
                 return ["layer 0: not MegaMoE"]
             return []
 
-        def failing_install(model, draft_pdl_max_requests):
+        def failing_install(model):
             record()
             raise _ConstructionFailed
 

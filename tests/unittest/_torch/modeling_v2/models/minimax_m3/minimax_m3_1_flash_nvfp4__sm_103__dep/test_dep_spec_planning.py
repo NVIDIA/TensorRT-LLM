@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The host-side planning of the MiniMax-M3.1 sm_103 DEP ModelCore's LM heads and speculative decoding: the wide head
-group's vocab-slice layout, the top-p renorm's launch plan, the DSpark worker's preconditions, failed-step cleanup and
-per-call drafter PDL, the sampler's workspace reservation and the vocab-parallel Markov block's setup after a failure,
-and the drafter merge hooks' operand checks. CPU only."""
+group's vocab-slice layout, the top-p renorm's launch plan, the DSpark worker's preconditions and failed-step cleanup,
+the sampler's workspace reservation and the vocab-parallel Markov block's setup after a failure, and the drafter merge
+hooks' operand checks. CPU only."""
 
 from types import SimpleNamespace
 
@@ -15,7 +15,6 @@ from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.spec import (  # noqa: E501
         decode_merge,
-        glue,
         later_key_merge,
         lmhead_tp,
         markov_vp,
@@ -70,23 +69,6 @@ def test_dspark_worker_preconditions():
         SimpleNamespace(has_markov_head=False),
     )
     assert worker.declines(worker.DSparkWorker.__new__(worker.DSparkWorker), drafter) == ""
-
-
-@pytest.mark.parametrize(
-    "world_size, requests, pdl", [(16, 1, False), (32, 7, True), (32, 8, False)]
-)
-def test_drafter_forward_pdl_follows_its_request_count(world_size, requests, pdl):
-    calls = []
-
-    class _Drafter:
-        def dflash_forward(self, **kwargs):
-            calls.append(kwargs)
-
-    dep_worker = worker.DepDSparkWorker.__new__(worker.DepDSparkWorker)
-    dep_worker.draft_pdl_max_requests = glue.DRAFT_PDL_MAX_REQUESTS[world_size]
-    noise = SimpleNamespace(shape=(requests, 8, 16))
-    dep_worker._draft_block_forward(_Drafter(), None, noise_embedding=noise, query_positions=None)
-    assert calls == [{"noise_embedding": noise, "query_positions": None, "enable_pdl": pdl}]
 
 
 @pytest.mark.parametrize("rows", [1, 80, 1100])
