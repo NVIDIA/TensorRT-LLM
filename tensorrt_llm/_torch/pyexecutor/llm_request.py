@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
+    from .kv_cache.kv_cache_manager_v2 import ConnectorAdmissionOffer
 
 
 @dataclass(slots=True)
@@ -1293,6 +1294,13 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Survives allocation resets so a failed external read cannot keep
         # restarting the request while the store still advertises its keys.
         self.py_connector_load_failed: bool = False
+
+        # The connector's answer for this allocation when the scheduler asked
+        # at admission (kv_connector_config.admission_query), so
+        # prepare_resources uses it instead of asking again. Cleared when read
+        # and when the allocation is released.
+        self.py_connector_admission_offer: Optional[
+            "ConnectorAdmissionOffer"] = None
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained

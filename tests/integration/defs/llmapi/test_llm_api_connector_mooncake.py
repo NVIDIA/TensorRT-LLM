@@ -62,6 +62,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ColdPageQuantizationCompressionConfig,
     Eagle3DecodingConfig,
     KvCacheConfig,
+    KvCacheConnectorAdmissionConfig,
     KvCacheConnectorConfig,
     MooncakeStoreConfig,
 )
@@ -297,6 +298,48 @@ def connector_answers(monkeypatch):
 
 
 @pytest.fixture
+def admission_answers(monkeypatch):
+    """Every admission-time query's answer: whether the runtime will park the request.
+
+    Only usable when the executor runs in this process, like
+    `matched_token_counts`.
+    """
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    answers = []
+    original = KVCacheManagerV2.query_connector_at_admission
+
+    def recording(self, req):
+        parks = original(self, req)
+        answers.append(parks)
+        return parks
+
+    monkeypatch.setattr(KVCacheManagerV2, "query_connector_at_admission", recording)
+    return answers
+
+
+@pytest.fixture
+def waived_charges(monkeypatch):
+    """Every admission-time charge decision: True when the scheduler waived the chunk's charge.
+
+    Only usable when the executor runs in this process, like
+    `matched_token_counts`.
+    """
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    waived = []
+    original = KVCacheV2Scheduler._query_connector_and_waive_charge
+
+    def recording(self, req, budget, chunk_tokens):
+        uncharged = original(self, req, budget, chunk_tokens)
+        waived.append(uncharged)
+        return uncharged
+
+    monkeypatch.setattr(KVCacheV2Scheduler, "_query_connector_and_waive_charge", recording)
+    return waived
+
+
+@pytest.fixture
 def single_process_worker(monkeypatch):
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
     yield
@@ -480,7 +523,7 @@ def test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages(
 
 @pytest.mark.threadleak(enabled=False)
 def test_mooncake_e2e_async_load_matches_sync_tokens(
-    single_process_worker, mooncake_pool, connector_answers
+    single_process_worker, mooncake_pool, connector_answers, admission_answers, waived_charges
 ):
     """A prefix loaded on background threads replays like one loaded in the iteration.
 
@@ -489,6 +532,10 @@ def test_mooncake_e2e_async_load_matches_sync_tokens(
     request is parked while a load thread fills its pages through that thread's
     own staging slots, and only rejoins the batch once they landed. Pages reported before they
     landed, or scattered into the wrong slots, diverge early.
+
+    A third engine asks the pool while it admits the request
+    (`kv_connector_config.admission_query`). It parks the request without a
+    token charge, and its tokens must agree too.
     """
     sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
 
@@ -528,6 +575,45 @@ def test_mooncake_e2e_async_load_matches_sync_tokens(
         list(cold_output[0].outputs[0].token_ids),
         list(warm_output[0].outputs[0].token_ids),
         context="Prefix reuse through asynchronous loads",
+    )
+
+    assert admission_answers == [], (
+        f"An engine without admission_query was asked at admission ({admission_answers})."
+    )
+    assert True not in waived_charges, (
+        f"An engine without admission_query waived a chunk's charge ({waived_charges})."
+    )
+    admission = KvCacheConnectorConfig(
+        connector="mooncake-store",
+        mooncake_store=mooncake_pool.config,
+        admission_query=KvCacheConnectorAdmissionConfig(max_uncharged_parks=1),
+    )
+    _set_client_settings(mooncake_pool.config_path, async_load=True, async_load_workers=2)
+    try:
+        # Admission-time queries need context chunking.
+        admitting = LLM(
+            **llm_kwargs(mooncake_pool, kv_connector_config=admission, enable_chunked_prefill=True)
+        )
+        try:
+            admitting_output = admitting.generate([PROMPT], sampling_params)
+        finally:
+            admitting.shutdown()
+    finally:
+        _set_client_settings(mooncake_pool.config_path, async_load=False, async_load_workers=1)
+
+    # Membership, not equality: the scheduler may ask about other requests too.
+    assert True in admission_answers, (
+        f"No admission-time query parked the request (answers {admission_answers}), "
+        "so admission_query did not reach the scheduler or the pool missed."
+    )
+    assert True in waived_charges, (
+        f"The scheduler admitted no chunk uncharged (decisions {waived_charges}). "
+        "Either max_uncharged_parks did not reach it, or the chunk was under two blocks."
+    )
+    assert_tokens_agree(
+        list(cold_output[0].outputs[0].token_ids),
+        list(admitting_output[0].outputs[0].token_ids),
+        context="Prefix reuse through a park admitted without a token charge",
     )
 
 
@@ -610,14 +696,18 @@ def _ranks_recorded_since(run_dir: str, stamps: dict) -> set:
     return {rank for rank, _ in _records_since(run_dir, stamps)}
 
 
-def _rank0_rows(stats) -> list:
-    """Rank 0's iteration statistics.
+def _owner_rows(stats, owner: int) -> list:
+    """One attention-DP owner's iteration statistics.
 
     Under attention DP rank 0 reports one row per owner, each tagged with
-    `attentionDpRank`. Connector and KV cache counters ride on rank 0's rows
-    only.
+    `attentionDpRank` and carrying that owner's batch counters.
     """
-    return [entry for entry in stats if entry.get("attentionDpRank", 0) == 0]
+    return [entry for entry in stats if entry.get("attentionDpRank", 0) == owner]
+
+
+def _rank0_rows(stats) -> list:
+    """Rank 0's iteration statistics; connector and KV cache counters ride on these only."""
+    return _owner_rows(stats, 0)
 
 
 def _connector_cached_tokens(stats) -> int:
