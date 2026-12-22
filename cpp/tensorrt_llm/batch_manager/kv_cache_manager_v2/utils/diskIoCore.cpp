@@ -741,7 +741,7 @@ void setSlotStateCounters(DiskPageSlotState& slot, DiskPageState newState, std::
     }
     else if (slot.state == DiskPageState::kFailed)
     {
-        failedCounter.fetch_sub(1, std::memory_order_relaxed);
+        failedCounter.fetch_sub(1, std::memory_order_acq_rel);
     }
     slot.state = newState;
     if (newState == DiskPageState::kStaged)
@@ -750,7 +750,7 @@ void setSlotStateCounters(DiskPageSlotState& slot, DiskPageState newState, std::
     }
     else if (newState == DiskPageState::kFailed)
     {
-        failedCounter.fetch_add(1, std::memory_order_relaxed);
+        failedCounter.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 
@@ -1498,9 +1498,10 @@ void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGener
                 auto slot = std::make_shared<DiskPageSlotState>();
                 slot->key = key;
                 slot->ownerInstance = resolvedInst;
-                setSlotStateCounters(*slot, DiskPageState::kFailed, mStagedPages, mFailedPages);
                 slot->retainedFailureReported = false;
-                mPages.emplace(key, std::move(slot));
+                auto [insertedIt, inserted] = mPages.emplace(key, std::move(slot));
+                (void) inserted;
+                setSlotStateCounters(*insertedIt->second, DiskPageState::kFailed, mStagedPages, mFailedPages);
                 if (resolvedInst != nullptr)
                 {
                     resolvedInst->trackedSlots.fetch_add(1, std::memory_order_release);
@@ -1520,6 +1521,36 @@ void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGener
     }
     released.reset();
     notifyStateChange();
+}
+
+bool DiskWriteBehindCore::checkUntrackedReadAllowed(int fd, ssize_t pos, uint64_t fileGeneration) noexcept
+{
+    if (mFailedPages.load(std::memory_order_acquire) == 0 && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+
+    uint64_t resolvedGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+    resolveFile(fd, resolvedGen, resolvedInst);
+    if (fileGeneration == 0 && resolvedGen != 0)
+    {
+        fileGeneration = resolvedGen;
+    }
+    DiskPageKey const key{fd, fileGeneration, pos};
+    std::lock_guard<std::mutex> lock(mPageMutex);
+    if (isEmergencyFailedLocked(key))
+    {
+        ++mRejectedFailedReads;
+        return false;
+    }
+    auto it = mPages.find(key);
+    if (it != mPages.end() && (it->second->retiring || it->second->state == DiskPageState::kFailed))
+    {
+        ++mRejectedFailedReads;
+        return false;
+    }
+    return true;
 }
 
 void DiskWriteBehindCore::waitSlotWritable(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq) noexcept
@@ -1933,7 +1964,7 @@ void DiskWriteBehindCore::resetCountersForTesting() noexcept
 {
     {
         std::lock_guard<std::mutex> lock(mBufferMutex);
-        mPeakPhysicalBytes = mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes;
+        mPeakPhysicalBytes = physicalBytesLocked();
         mBufferAllocations = 0;
         mBufferReuses = 0;
     }
@@ -3163,7 +3194,14 @@ void DiskIoPoolCore::runReadInline(
     }
     else if (transfer->ok.load(std::memory_order_acquire))
     {
-        pieceOk = diskReadAll(r.fd, r.pos + offset, static_cast<std::byte*>(r.dst) + offset, length);
+        if (mWriteBehind != nullptr && !mWriteBehind->checkUntrackedReadAllowed(r.fd, r.pos, r.fileGeneration))
+        {
+            pieceOk = false;
+        }
+        else
+        {
+            pieceOk = diskReadAll(r.fd, r.pos + offset, static_cast<std::byte*>(r.dst) + offset, length);
+        }
     }
 
     if (!pieceOk)
@@ -3219,7 +3257,15 @@ bool DiskIoPoolCore::executeReadPieceWorker(std::list<Piece>& node) noexcept
     }
     else
     {
-        pieceOk = diskReadAll(r.fd, r.pos + piece.offset, static_cast<std::byte*>(r.dst) + piece.offset, piece.length);
+        if (mWriteBehind != nullptr && !mWriteBehind->checkUntrackedReadAllowed(r.fd, r.pos, r.fileGeneration))
+        {
+            pieceOk = false;
+        }
+        else
+        {
+            pieceOk
+                = diskReadAll(r.fd, r.pos + piece.offset, static_cast<std::byte*>(r.dst) + piece.offset, piece.length);
+        }
     }
 
     if (!pieceOk)

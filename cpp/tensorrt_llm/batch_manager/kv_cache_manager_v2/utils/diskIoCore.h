@@ -396,6 +396,10 @@ public:
     //! Record failure for an untracked zero-quota direct write (allocation-safe via emergency fail-closed fallback).
     void recordUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos) noexcept;
 
+    //! Non-blocking failure check for an untracked (zero-quota) async read before calling diskReadAll().
+    //! Fast-paths with lock-free atomic loads when no slot in the process is failed or emergency-failed.
+    [[nodiscard]] bool checkUntrackedReadAllowed(int fd, ssize_t pos, uint64_t fileGeneration = 0) noexcept;
+
     //! Synchronous page read honoring staged copies, in-flight writes, and kFailed rejection.
     [[nodiscard]] bool readPageSync(int fd, ssize_t pos, void* dst, ssize_t numBytes) noexcept;
 

@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -1309,6 +1310,90 @@ TEST(DiskIoCoreTest, DiscardPagesBatchedStagedAndLargeFailedRange)
     wb.unregisterInstance(std::move(inst));
     EXPECT_EQ(wb.stats(false).freeBytes, 0u);
     EXPECT_EQ(wb.stats(false).releasingBytes, 0u);
+}
+
+TEST(DiskIoCoreTest, ZeroQuotaUntrackedReadRejectsPriorRealWriteFailureWithoutInjection)
+{
+    auto runScenario = [](bool mixedWithPositiveInstance, bool forceInlineRead)
+    {
+        char path[] = "/tmp/kvcm2_zero_ro_XXXXXX";
+        int const rwFd = ::mkstemp(path);
+        ASSERT_GE(rwFd, 0);
+        auto const oldData = makePattern(kTestPageBytes, 0x58); // 'X'
+        auto const newData = makePattern(kTestPageBytes, 0x59); // 'Y'
+        ASSERT_TRUE(diskWriteAll(rwFd, 0, oldData.data(), kTestPageBytes));
+        int const roFd = ::open(path, O_RDONLY);
+        ::unlink(path);
+        ::close(rwFd);
+        ASSERT_GE(roFd, 0);
+
+        DiskWriteBehindCore wb;
+        DiskIoPoolCore pool(kTestPageBytes, &wb);
+        ASSERT_EQ(pool.start(4, /*maxWriters=*/2, /*detach=*/false), 4u);
+
+        std::shared_ptr<DiskWriteBehindInstance> posInst;
+        std::shared_ptr<DiskWriteBehindInstance> zeroInst;
+        std::unique_ptr<TempFile> posFile;
+        uint64_t posGen = 0;
+        uint64_t zeroGen = 0;
+        if (mixedWithPositiveInstance)
+        {
+            posFile = std::make_unique<TempFile>(static_cast<size_t>(kTestPageBytes) * 2);
+            posInst = wb.registerInstance(static_cast<size_t>(kTestPageBytes) * 2);
+            posGen = wb.registerFile(posFile->fd(), posInst);
+            zeroInst = wb.registerInstance(0);
+            zeroGen = wb.registerFile(roFd, zeroInst);
+        }
+
+        // Assemble both W (untracked, slot=nullptr) and R (untracked, pin=nullptr) BEFORE W runs, mirroring stream
+        // submission on the zero-quota fast path with no failure injection configured.
+        auto writeTransfer = std::make_shared<DiskIoTransfer>();
+        writeTransfer->isRead = false;
+        writeTransfer->writeBehind = &wb;
+        writeTransfer->numBytes = kTestPageBytes;
+        writeTransfer->writes.push_back(DiskIoWriteTask{roFd, 0, newData.data(), zeroGen, nullptr, 0});
+
+        auto const sentinel = makePattern(kTestPageBytes, 0x5A);
+        auto readDst = sentinel;
+        auto readTransfer = std::make_shared<DiskIoTransfer>();
+        readTransfer->isRead = true;
+        readTransfer->writeBehind = &wb;
+        readTransfer->numBytes = kTestPageBytes;
+        readTransfer->reads.push_back(DiskIoReadTask{readDst.data(), roFd, 0, nullptr, zeroGen});
+
+        // Stream order: W executes and fails with real EBADF on O_RDONLY fd, then R executes.
+        pool.submit(writeTransfer);
+        writeTransfer->wait();
+        EXPECT_FALSE(writeTransfer->ok.load(std::memory_order_acquire));
+        EXPECT_FALSE(wb.preflightReadSource(roFd, 0));
+
+        if (forceInlineRead)
+        {
+            pool.injectQueuePushFailuresForTesting(1);
+        }
+        pool.submit(readTransfer);
+        readTransfer->wait();
+        EXPECT_FALSE(readTransfer->ok.load(std::memory_order_acquire));
+        EXPECT_EQ(readDst, sentinel);
+        EXPECT_GE(wb.stats(false).rejectedFailedReads, 1u);
+
+        pool.waitIdle();
+        wb.discardPages(roFd, 0, zeroGen);
+        if (mixedWithPositiveInstance)
+        {
+            wb.unregisterFile(roFd, zeroGen);
+            wb.unregisterInstance(std::move(zeroInst));
+            wb.discardPages(posFile->fd(), 0, posGen);
+            wb.unregisterFile(posFile->fd(), posGen);
+            wb.unregisterInstance(std::move(posInst));
+        }
+        ::close(roFd);
+    };
+
+    runScenario(/*mixedWithPositiveInstance=*/false, /*forceInlineRead=*/false);
+    runScenario(/*mixedWithPositiveInstance=*/false, /*forceInlineRead=*/true);
+    runScenario(/*mixedWithPositiveInstance=*/true, /*forceInlineRead=*/false);
+    runScenario(/*mixedWithPositiveInstance=*/true, /*forceInlineRead=*/true);
 }
 
 } // namespace
