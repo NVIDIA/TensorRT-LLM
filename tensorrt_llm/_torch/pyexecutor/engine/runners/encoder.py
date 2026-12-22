@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionBackend,
     AttentionMetadata,
     AttentionRuntimeFeatures,
+    MultiItemCudaGraphMetadata,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
@@ -132,11 +133,12 @@ class EncoderConfig(RunnerConfig):
                 or model_graph_spec is not None
                 or mapping.world_size != 1
                 or not attention_backend.support_multi_item_scoring()
+                or not issubclass(attention_backend.Metadata, MultiItemCudaGraphMetadata)
                 or is_mla(model.model_config.pretrained_config)
             ):
                 logger.warning(
-                    "Multi-item encoder CUDA graphs require a single-device FlashInfer "
-                    "token encoder with logits, without MLA. "
+                    "Multi-item encoder CUDA graphs require a backend with fixed-layout "
+                    "support and a single-device token encoder with logits, without MLA. "
                     "Multi-item capture is disabled."
                 )
                 multi_item_layouts = ()
@@ -363,7 +365,7 @@ class EncoderMixin:
         cache_indirection: torch.Tensor | None = None,
         enable_context_mla_with_cached_kv: bool | None = None,
         max_num_heads_per_kv: int | None = None,
-        flashinfer_workspace: torch.Tensor | None = None,
+        multi_item_workspace: torch.Tensor | None = None,
         multi_item_layout: tuple[int, ...] | None = None,
     ) -> AttentionMetadata:
         if multi_item_layout is None:
@@ -384,7 +386,7 @@ class EncoderMixin:
             kv_cache_manager=None,
             enable_context_mla_with_cached_kv=enable_context_mla_with_cached_kv,
             max_num_heads_per_kv=max_num_heads_per_kv,
-            flashinfer_workspace=flashinfer_workspace,
+            multi_item_workspace=multi_item_workspace,
         )
         metadata.block_ids_per_seq = None
         metadata.kv_block_ids_per_seq = None
@@ -1180,16 +1182,14 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         if not runner.enabled or not runner.config.multi_item_seq_lens:
             return
 
-        from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttentionMetadata
-
         forward = partial(self._forward_step, gather_context_logits=True)
         # Layouts replay serially. Only the scratch workspace can be shared across plans.
         workspace = None
         for layout in runner.config.multi_item_seq_lens:
             metadata = self._create_attention_metadata(
-                flashinfer_workspace=workspace, multi_item_layout=layout
+                multi_item_workspace=workspace, multi_item_layout=layout
             )
-            assert isinstance(metadata, FlashInferAttentionMetadata)
+            assert isinstance(metadata, MultiItemCudaGraphMetadata)
             workspace = metadata.workspace_buffer
             metadata.max_seq_len = self._config.max_seq_len
             parts = [[1, width - 3] for width in layout]

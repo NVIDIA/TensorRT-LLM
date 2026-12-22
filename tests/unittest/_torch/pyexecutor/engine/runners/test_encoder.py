@@ -62,6 +62,7 @@ def _encoder_config(
     declares_feature_spec: bool,
     tp_size: int = 1,
     encoder_decoder: bool = False,
+    attention_backend: type[AttentionBackend] = TrtllmAttention,
     max_batch_size: int = 8,
     max_num_tokens: int = 8 * 1_500,
     max_seq_len: int = 1_500,
@@ -87,7 +88,7 @@ def _encoder_config(
         max_seq_len=max_seq_len,
         max_beam_width=1,
         without_logits=False,
-        attention_backend=TrtllmAttention,
+        attention_backend=attention_backend,
         enable_autotuner=False,
         is_encoder_decoder=encoder_decoder,
     )
@@ -240,17 +241,32 @@ def test_multi_item_graph_config_without_flashinfer(monkeypatch: pytest.MonkeyPa
     assert config.multi_item_seq_lens == ()
 
 
+def test_eager_multi_item_backend_keeps_ordinary_token_graphs() -> None:
+    with patch.object(TrtllmAttention, "support_multi_item_scoring", return_value=True):
+        config, _ = _encoder_config(
+            EncodeCudaGraphConfig(
+                batch_sizes=[1], num_tokens=[4], seq_lens=[4], multi_item_seq_lens=[[4]]
+            ),
+            declares_feature_spec=False,
+        )
+
+    assert config.multi_item_seq_lens == ()
+    assert config.cuda_graph_enabled
+    assert config.cuda_graph_num_tokens == [4]
+    assert config.cuda_graph_seq_lens == [4]
+
+
 @pytest.mark.parametrize(
     ("layout", "valid"), [([4, 4, 4], False), ([21], False), ([20, 20], False), ([19, 20], True)]
 )
 def test_multi_item_graph_layout_limits(layout: list[int], valid: bool) -> None:
-    with (
-        patch.object(TrtllmAttention, "support_multi_item_scoring", return_value=True),
-        nullcontext() if valid else pytest.raises(ValueError, match="multi_item_seq_lens exceed"),
-    ):
+    from tensorrt_llm._torch.attention.backends.flashinfer import FlashInferAttention
+
+    with nullcontext() if valid else pytest.raises(ValueError, match="multi_item_seq_lens exceed"):
         config, _ = _encoder_config(
             EncodeCudaGraphConfig(multi_item_seq_lens=[layout]),
             declares_feature_spec=False,
+            attention_backend=FlashInferAttention,
             max_batch_size=2,
             max_seq_len=20,
             max_num_tokens=39,

@@ -48,7 +48,8 @@ from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ...utils import get_global_attrs, get_model_extra_attrs, torch_multi_arange
 from .interface import (AttentionBackend, AttentionForwardArgs,
                         AttentionInputType, AttentionMetadata,
-                        CustomAttentionMask, MLAParams, PredefinedAttentionMask,
+                        CustomAttentionMask, MLAParams,
+                        MultiItemCudaGraphMetadata, PredefinedAttentionMask,
                         merge_attention_forward_args)
 from .utils import check_page_table, log_attention_failure_context
 
@@ -362,13 +363,11 @@ class _XqaTargetInputs:
 
 
 @dataclass(kw_only=True)
-class FlashInferAttentionMetadata(AttentionMetadata):
+class FlashInferAttentionMetadata(MultiItemCudaGraphMetadata):
     # Report budget for the page-table check. A class attribute, because it
     # bounds a run's log rather than a batch's, and deliberately unannotated so
     # that @dataclass does not turn it into a field.
     _page_table_check_budget = _PAGE_TABLE_CHECK_REPORTS
-
-    workspace_buffer: Optional[torch.Tensor] = None
 
     paged_kv_indptr_decode: torch.Tensor = field(init=False)
     paged_kv_indptr_prefill: torch.Tensor = field(init=False)
