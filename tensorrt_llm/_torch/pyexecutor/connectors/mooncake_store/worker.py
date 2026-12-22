@@ -289,29 +289,6 @@ def _wait_event(event: Optional[torch.cuda.Event]) -> None:
         wait_event(event)
 
 
-#: A save puts a page at most this many times, retrying only refused pages.
-MAX_PUT_ATTEMPTS = 3
-#: Retries start only within this long of the first put's answer.
-SAVE_RETRY_WINDOW_SECONDS = 0.1
-#: The pause before each retry, which gives an evicting master time to free space.
-SAVE_RETRY_PAUSE_SECONDS = 0.02
-
-
-def _store_statuses(result: object, count: int) -> List[Optional[int]]:
-    """Read per-key integer statuses from a batched store answer; None marks an unknown status.
-
-    An answer in the wrong shape leaves every status unknown. This helper
-    catches nothing: a store call that raises ends the save pass, and
-    `_drain_saves` logs it.
-    """
-    if not isinstance(result, (list, tuple)) or len(result) != count:
-        return [None] * count
-    return [
-        value if isinstance(value, int) and not isinstance(value, bool) else None
-        for value in result
-    ]
-
-
 def _replicate_config(soft_pin_ttl_ms: Optional[int], group_ids: Optional[Sequence[str]] = None):
     """The Mooncake `ReplicateConfig` for one put call, or None for the store's defaults.
 
@@ -2543,70 +2520,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         else:
                             self._outstanding_saves[entry.request_id] = remaining
 
-    def _put_with_retries(
-        self,
-        keys: Sequence[str],
-        addresses: Sequence[Sequence[int]],
-        sizes: Sequence[Sequence[int]],
-        groups: Optional[Sequence[str]],
-    ) -> Tuple[int, int]:
-        """Put `keys` and retry the refused ones.
-
-        Pools refuse puts in bursts while the master evicts, and each refused
-        page is a prefix hole for later requests. Each retry waits
-        `SAVE_RETRY_PAUSE_SECONDS` first. The call is synchronous, so the
-        source pages and staging slots stay owned until it returns. A store
-        call that raises propagates and ends the save pass.
-
-        Returns:
-            How many pages stay unsaved, and how many of them the pool refused
-            with a negative status. The rest got an unreadable answer.
-        """
-        unresolved = list(range(len(keys)))
-        status: Dict[int, Optional[int]] = {}
-        deadline = 0.0
-        for attempt in range(MAX_PUT_ATTEMPTS):
-            if attempt:
-                if time.monotonic() + SAVE_RETRY_PAUSE_SECONDS > deadline:
-                    break
-                time.sleep(SAVE_RETRY_PAUSE_SECONDS)
-                if time.monotonic() > deadline:
-                    break
-                unknown = [i for i in unresolved if status[i] is None]
-                if unknown:
-                    # A put whose answer was unreadable may still have landed.
-                    present = _store_statuses(
-                        self._store.batch_is_exist([keys[i] for i in unknown]), len(unknown)
-                    )
-                    landed = {i for i, answer in zip(unknown, present) if answer == 1}
-                    unresolved = [i for i in unresolved if i not in landed]
-                    if not unresolved:
-                        break
-            put_args = (
-                [keys[i] for i in unresolved],
-                [addresses[i] for i in unresolved],
-                [sizes[i] for i in unresolved],
-            )
-            if groups is not None:
-                # One eviction group per key this put carries.
-                put_args += (
-                    _replicate_config(self._soft_pin_ttl_ms, [groups[i] for i in unresolved]),
-                )
-            elif self._put_config is not None:
-                put_args += (self._put_config,)
-            if attempt and time.monotonic() > deadline:
-                # The pause, the probe or building the put ran past the window.
-                break
-            answer = self._store.batch_put_from_multi_buffers(*put_args)
-            if not attempt:
-                deadline = time.monotonic() + SAVE_RETRY_WINDOW_SECONDS
-            results = _store_statuses(answer, len(unresolved))
-            status.update(zip(unresolved, results))
-            unresolved = [i for i in unresolved if status[i] is None or status[i] < 0]
-            if not unresolved:
-                break
-        return len(unresolved), sum(1 for i in unresolved if status[i] is not None)
-
     def _put(self, transfers: Sequence[RequestTransfers]) -> None:
         if self._codec is not None:
             self._put_encoded(transfers)
@@ -2629,7 +2542,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # Skip pages another rank or another instance already wrote. The
             # scheduler holds no store handle, and the answer changes between
             # the time it builds metadata and now.
-            present = _store_statuses(self._store.batch_is_exist(list(batch_keys)), len(batch_keys))
+            present = self._store.batch_is_exist(list(batch_keys))
             pending = [
                 index
                 for index, status in enumerate(present)
@@ -2647,12 +2560,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
                 # The store reads the slots on this thread, so fill them first.
                 _sync_stream(handle)
-            failures, refused = self._put_with_retries(
-                [batch_keys[i] for i in pending],
-                source_addresses,
-                source_sizes,
-                [batch_groups[i] for i in pending] if self._group_blocks else None,
-            )
+            put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
+            if self._group_blocks:
+                # One group per key that survived the existence filter.
+                put_args += (
+                    _replicate_config(self._soft_pin_ttl_ms, [batch_groups[i] for i in pending]),
+                )
+            elif self._put_config is not None:
+                put_args += (self._put_config,)
+            # With neither option set this is the plain three-argument put.
+            results = self._store.batch_put_from_multi_buffers(*put_args)
+            failures = sum(1 for result in results if not isinstance(result, int) or result < 0)
             if failures:
                 # A dropped write only costs a future cache miss, which is not
                 # worth failing a request that already answered.
@@ -2660,7 +2578,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} failed to save {failures} of "
                     f"{len(pending)} pages"
                 )
-                if self._soft_pin_ttl_ms is not None and refused == len(pending):
+                if self._soft_pin_ttl_ms is not None and failures == len(pending):
                     self._warn_soft_pin_refused()
 
     def _warn_soft_pin_refused(self) -> None:
@@ -2759,18 +2677,26 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             base: Host address of the arena half holding the batch.
             groups: Eviction group by key under `group_blocks`, else None.
         """
-        failures, refused = self._put_with_retries(
+        put_args = (
             batch.keys,
             [[base + address] for address in batch.addresses],
             [[size] for size in batch.sizes],
-            None if groups is None else [groups[key] for key in batch.keys],
         )
+        # The same write options as a raw put; see `_put`.
+        if groups is not None:
+            put_args += (
+                _replicate_config(self._soft_pin_ttl_ms, [groups[key] for key in batch.keys]),
+            )
+        elif self._put_config is not None:
+            put_args += (self._put_config,)
+        results = self._store.batch_put_from_multi_buffers(*put_args)
+        failures = sum(1 for result in results if not isinstance(result, int) or result < 0)
         if failures:
             logger.warning(
                 f"mooncake-store rank {self._rank} failed to save {failures} of "
                 f"{len(batch.keys)} encoded pages"
             )
-            if self._soft_pin_ttl_ms is not None and refused == len(batch.keys):
+            if self._soft_pin_ttl_ms is not None and failures == len(batch.keys):
                 self._warn_soft_pin_refused()
 
     # ---- shared ----

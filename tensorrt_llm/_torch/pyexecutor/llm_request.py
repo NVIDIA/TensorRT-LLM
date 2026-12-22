@@ -1286,6 +1286,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Destination pages are reported once per allocation. Destroying the
         # allocation clears this flag so replay can report its new pages.
         self.py_connector_allocation_reported = False
+        # Reported in the scheduling pass by early admission and not parked;
+        # cleared once the chunk runs. A drop before then releases the
+        # allocation (`PyExecutor._revert_context_chunks`).
+        self.py_connector_reported_at_admission = False
 
         # Survives allocation resets so a failed external read cannot keep
         # restarting the request while the store still advertises its keys.

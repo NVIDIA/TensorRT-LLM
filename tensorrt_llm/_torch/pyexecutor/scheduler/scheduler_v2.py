@@ -693,9 +693,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Context fill: a first chunk whose store probe predicts a connector-served prefix is
         # charged only the tokens its forward pass can compute (see _ctx_fill_chunk). Without
         # it an asynchronously loaded store hit leaves the batch after scheduling and the
-        # budget it was charged stays unused for that step. Early admission parks such hits
-        # before they are charged; the fill still sizes hits past its per-pass bound and
-        # every hit where early admission is off.
+        # budget it was charged stays unused for that step. For a connector built for early
+        # admission, the asynchronous case is left to it: it parks such hits before they
+        # are charged.
         # TRTLLM_DISABLE_CTX_FILL=1 (alias TRTLLM_M31_DISABLE_CTXFILL=1) charges the full chunk.
         self._ctx_fill = self._ctx_store_aware and not any(
             env_switch(name) is True
@@ -748,6 +748,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._early_admission_disabled = _env_switch(
             "TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION", False
         )
+        # Whether the connector supports early admission here, whether or not
+        # the switch above turns it off; resolved with `_early_admission`.
+        self._early_admission_capable = False
 
     def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
         try:
@@ -1877,13 +1880,13 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _resolve_early_admission(self) -> bool:
         """Whether admitted first chunks may be parked for their connector load."""
-        enabled = (
-            not self._early_admission_disabled
-            and self.cross_kv_cache_manager is None
+        self._early_admission_capable = (
+            self.cross_kv_cache_manager is None
             and self.peft_cache_manager is None
             and not self.has_cp_helix
             and self.kv_cache_manager.can_park_for_connector_load() is True
         )
+        enabled = self._early_admission_capable and not self._early_admission_disabled
         if enabled:
             logger.info(f"KV connector early admission enabled on rank {mpi_rank()}")
         return enabled
@@ -2114,11 +2117,17 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._lease_touch = None
 
     def _prune_store_probes(self, active_requests: RequestList) -> None:
-        """Forget the store probe of every request that is no longer ranked."""
+        """Forget the store probe of every request that is no longer ranked.
+
+        A request whose connector load failed recomputes its prefix, so its
+        earlier probe no longer describes it.
+        """
         ranked = {
             req.py_request_id
             for req in active_requests
-            if req.state_value == self._context_init_state_value and req.is_first_context_chunk
+            if req.state_value == self._context_init_state_value
+            and req.is_first_context_chunk
+            and getattr(req, "py_connector_load_failed", False) is not True
         }
         for request_id in [rid for rid in self._store_probes if rid not in ranked]:
             del self._store_probes[request_id]
@@ -2130,9 +2139,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _ctx_fill_chunk(self, req: LlmRequest, chunk_size: int) -> int:
         """Size a first chunk whose ranked store probe predicts a connector-served prefix.
 
-        Here the connector is queried only after the batch is final (a request early
-        admission parks is never charged this size), and the prefix it serves is never
-        computed: an asynchronous load takes the request out of this step's
+        Here the connector is queried only after the batch is final, and the prefix it
+        serves is never computed (asynchronous hits of a connector built for early
+        admission are left to it): an asynchronous load takes the request out of this step's
         forward pass, and a synchronous one shifts the chunk to start at the served end.
         Either way the forward pass computes at most ``context_chunk_size`` tokens, so a
         smaller chunk keeps the budget charge an upper bound even when the store answers
@@ -2152,6 +2161,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         position = req.context_current_position
         loads_async = self.kv_cache_manager.connector_loads_prefix_async()
         if loads_async is not True and loads_async is not False:
+            return chunk_size
+        if loads_async and self._early_admission_capable:
+            # Asynchronous hits of a connector built for early admission are
+            # left to it: it parks them before they are charged. A hit past
+            # its per-pass bound, or with the switch off, keeps its whole chunk.
             return chunk_size
         unit = max(self.chunk_unit_size, 1)
         if loads_async:

@@ -1320,28 +1320,21 @@ def test_worker_reports_a_request_finished_once_its_saves_drain(store_config, fa
         assert worker.get_finished([], []) == ([], [])
 
 
-@pytest.mark.parametrize("raising_call", ["batch_is_exist", "batch_put_from_multi_buffers"])
 def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
-    store_config, fake_store, monkeypatch, raising_call
+    store_config, fake_store, monkeypatch
 ):
     """A write that did not land costs a cache miss, not the server.
 
     Failing the batch instead would also strand the request whose pages it was
     pinned on, which is what a thread that stops draining its queue leaves
-    behind. A store call that raises ends the pass at once: no retry runs.
+    behind.
     """
-    calls = []
 
-    def refuse(*_args, **_kwargs):
-        calls.append(raising_call)
+    def refuse(_keys):
         raise RuntimeError("store RPC failed")
 
-    errors = []
-    monkeypatch.setattr(worker_module.logger, "error", errors.append)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
-    set_pool_setting(store_config, transfer_batch_size=1)
     with make_worker(fake_store, layout=make_layout()) as worker:
-        monkeypatch.setattr(fake_store, raising_call, refuse)
+        monkeypatch.setattr(fake_store, "batch_is_exist", refuse)
 
         # What `wait_for_save` hands the thread, minus the CUDA event this host
         # has no device for.
@@ -1350,11 +1343,7 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
         worker._save_queue.put(
             (
                 SimpleNamespace(synchronize=lambda: None),
-                [
-                    RequestTransfers(
-                        42, [PageTransfer(b"\x01" * 16, 0, 1), PageTransfer(b"\x02" * 16, 0, 2)]
-                    )
-                ],
+                [RequestTransfers(42, [PageTransfer(b"\x01" * 16, 0, 1)])],
             )
         )
 
@@ -1363,8 +1352,6 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
             time.sleep(0.01)
 
         assert worker.get_finished([42], []) == ([42], [])
-    assert calls == [raising_call]
-    assert any("dropped a save batch" in message for message in errors)
 
 
 def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatch):
@@ -1427,206 +1414,6 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
         worker.bind_connector_meta(MooncakeStoreMetadata(saves=saves, confirms=[4]))
         worker.wait_for_save(None)
         assert worker.take_submitted_saves() == {4, 7}
-
-
-# ---- put retries ----
-
-
-def _fail_puts(fake_store, monkeypatch, answer, *, puts=1, store=False):
-    """Answer the first ``puts`` puts with ``answer(keys, results)``; later puts succeed.
-
-    The pages are stored only when ``store`` is set, as by a put that landed
-    but answered badly.
-    """
-    store_put = fake_store.batch_put_from_multi_buffers
-
-    def put(keys, *args, **kwargs):
-        results = store_put(keys, *args, **kwargs)
-        if len(fake_store.put_calls) > puts:
-            return results
-        if not store:
-            fake_store.objects.difference_update(keys)
-        return answer(keys, results)
-
-    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
-    # Keep the retry window open however slow the test runs, with no pause.
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.0)
-
-
-def _fail_first_put(fake_store, monkeypatch, index):
-    """Refuse key ``index`` of the first put; later puts succeed."""
-    store_put = fake_store.batch_put_from_multi_buffers
-
-    def put(keys, *args, **kwargs):
-        results = store_put(keys, *args, **kwargs)
-        if len(fake_store.put_calls) == 1:
-            fake_store.objects.discard(keys[index])
-            results[index] = -200
-        return results
-
-    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.0)
-
-
-def test_worker_retries_only_a_refused_page(store_config, fake_store, monkeypatch):
-    _fail_first_put(fake_store, monkeypatch, 1)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        first, retry = fake_store.put_calls
-        # The retry carries the refused page's own key, address and size.
-        assert retry == tuple(part[1:] for part in first)
-        assert set(first[0]) <= fake_store.objects
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        pytest.param(lambda keys, results: results[:1], id="wrong_length"),
-        pytest.param(lambda keys, results: [True] * len(keys), id="booleans"),
-        pytest.param(lambda keys, results: None, id="not_a_list"),
-    ],
-)
-def test_worker_probes_an_unreadable_put_before_retrying(
-    store_config, fake_store, monkeypatch, answer
-):
-    """An unreadable answer is no success: the probe finds the page that landed."""
-    _fail_puts(fake_store, monkeypatch, answer, store=True)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        probes = len(fake_store.exist_calls)
-        _save_two_pages(worker)
-        # Both pages landed, so the retry's probe ends it with no second put.
-        assert len(fake_store.put_calls) == 1
-        assert len(fake_store.exist_calls) == probes + 2
-
-
-def test_worker_stops_after_the_attempt_limit_and_reports_the_unsaved_pages(
-    store_config, fake_store, monkeypatch
-):
-    _fail_puts(fake_store, monkeypatch, lambda keys, results: [-200] * len(keys), puts=99)
-    warnings = []
-    monkeypatch.setattr(worker_module.logger, "warning", warnings.append)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-    assert len(fake_store.put_calls) == worker_module.MAX_PUT_ATTEMPTS
-    assert any("failed to save 2 of 2 pages" in message for message in warnings)
-
-
-def test_worker_retry_keeps_a_page_one_put_stored(store_config, fake_store, monkeypatch):
-    """A put that stores one page and refuses the other retries only the other."""
-
-    def refuse_second(keys, results):
-        fake_store.objects.add(keys[0])
-        return [0, -200]
-
-    _fail_puts(fake_store, monkeypatch, refuse_second)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        first, retry = fake_store.put_calls
-        assert retry == tuple(part[1:] for part in first)
-        assert set(first[0]) <= fake_store.objects
-
-
-def test_an_unreadable_put_does_not_blame_the_soft_pin(store_config, fake_store, monkeypatch):
-    """Only pages the pool refused with a status count toward the soft-pin warning."""
-    _record_put_configs(monkeypatch)
-    _fail_puts(fake_store, monkeypatch, lambda keys, results: None, puts=99)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        blamed = []
-        monkeypatch.setattr(worker, "_warn_soft_pin_refused", lambda: blamed.append(True))
-        _save_two_pages(worker)
-    assert blamed == []
-
-
-def test_worker_retry_pauses_then_probes_only_unreadable_pages(
-    store_config, fake_store, monkeypatch
-):
-    """A refused page is retried unprobed; an unreadable one is probed first.
-
-    The window starts when the first put answers, so a slow first put still
-    gets its retry, after one pause.
-    """
-    clock = [0.0]
-    sleeps, probes, put_times = [], [], []
-
-    def sleep(seconds):
-        sleeps.append(seconds)
-        clock[0] += seconds
-
-    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(worker_module.time, "sleep", sleep)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.1)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.02)
-    store_put = fake_store.batch_put_from_multi_buffers
-    store_probe = fake_store.batch_is_exist
-
-    def put(keys, *args, **kwargs):
-        put_times.append(clock[0])
-        results = store_put(keys, *args, **kwargs)
-        if len(fake_store.put_calls) > 1:
-            return results
-        clock[0] += 0.5  # a slow first put
-        fake_store.objects.difference_update(keys)
-        return [-200, None]  # refused, then unreadable
-
-    def probe(keys):
-        probes.append(list(keys))
-        return store_probe(keys)
-
-    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        monkeypatch.setattr(fake_store, "batch_is_exist", probe)
-        _save_two_pages(worker)
-        first, retry = fake_store.put_calls
-    # The existence filter, then a probe of the unreadable page alone.
-    assert probes[1:] == [[first[0][1]]]
-    assert sleeps == [0.02]
-    assert put_times == [0.0, pytest.approx(0.52)]
-    assert retry == first
-
-
-def test_worker_starts_no_put_once_the_pause_and_probe_pass_the_window(
-    store_config, fake_store, monkeypatch
-):
-    """The window bounds when a retry put may start, after its pause and its probe."""
-    clock = [0.0]
-    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(worker_module.time, "sleep", lambda seconds: None)
-    _fail_puts(fake_store, monkeypatch, lambda keys, results: None, puts=99)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.1)
-
-    def slow_probe(keys):
-        # The retry's probe ends past the window.
-        if fake_store.put_calls:
-            clock[0] += 0.2
-        return [0] * len(keys)
-
-    monkeypatch.setattr(fake_store, "batch_is_exist", slow_probe)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        assert len(fake_store.put_calls) == 1
-
-
-def test_worker_starts_no_retry_past_the_window(store_config, fake_store, monkeypatch):
-    _fail_first_put(fake_store, monkeypatch, 1)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.0)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_PAUSE_SECONDS", 0.01)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        assert len(fake_store.put_calls) == 1
-
-
-def test_worker_retry_names_only_the_retried_pages_groups(store_config, fake_store, monkeypatch):
-    built = _record_put_configs(monkeypatch)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
-    _fail_first_put(fake_store, monkeypatch, 0)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        hashes = [bytes([index]) * 16 for index in range(2)]
-        _save_two_pages(worker)
-        groups = [worker._namespaces[0].group(digest) for digest in hashes]
-    assert [entry.group_ids for entry in built] == [["probe"], groups, groups[:1]]
 
 
 # ---- soft-pinned and grouped puts ----
@@ -5796,24 +5583,6 @@ def test_codec_save_soft_pins_and_groups_like_a_raw_save(store_config, fake_stor
     assert config.soft_pin_ttl_ms == 5000
     # The construction-time probe, then the one put.
     assert len(built) == 2
-
-
-def test_codec_save_retries_only_the_refused_encoded_page(store_config, fake_store, monkeypatch):
-    """A refused encoded page is put again from the same arena bytes, with its own group."""
-    built = _record_put_configs(monkeypatch)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
-    _fail_first_put(fake_store, monkeypatch, 1)
-    codec = FakeCodec({0: 24, 1: 40})
-    with make_worker(fake_store, layout=codec_layout(codec, num_groups=2)) as worker:
-        hashes = [b"\x53" * 16, b"\x54" * 16]
-        worker._put(
-            [RequestTransfers(1, [PageTransfer(hashes[0], 0, 1), PageTransfer(hashes[1], 0, 3)])]
-        )
-        groups = [worker._namespaces[0].group(block_hash) for block_hash in hashes]
-    first, retry = fake_store.put_calls
-    assert retry == tuple(part[1:] for part in first)
-    # The construction-time probe, the first put, then the retry.
-    assert [entry.group_ids for entry in built[1:]] == [groups, groups[1:]]
 
 
 # ---- encoded batch planning ----

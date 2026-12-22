@@ -950,9 +950,8 @@ class KvCacheConnectorSchedulerOutputManager:
             )
 
             # Don't include the connector matched tokens in the initial scheduler output.
-            matched = self.external_loads.pop(req.request_id, None)
-            if matched is not None:
-                request_data.computed_position -= matched
+            if req.request_id in self.external_loads:
+                request_data.computed_position -= self.external_loads[req.request_id]
 
             if is_new:
                 scheduler_output.new_requests.append(request_data)
@@ -968,12 +967,7 @@ class KvCacheConnectorSchedulerOutputManager:
 
             scheduler_output.cached_requests.append(request_data)
 
-        # A loading request's adjustment is spent: its load runs outside any
-        # batch. An entry of a request the executor dropped from this batch
-        # after its allocation was reported (early admission) waits for the
-        # batch that runs it, or for `reset_request`.
-        for request_id in new_async_requests.loading_ids:
-            self.external_loads.pop(request_id, None)
+        self.external_loads = dict()
 
         return scheduler_output
 
@@ -1619,11 +1613,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         less than the offer; the unconsumed tail is recomputed locally and the
         connector releases the whole request at ``request_finished``. Must run
         in the iteration the request is scheduled, because every
-        ``build_scheduler_output`` consumes the ``external_loads`` of the requests it reports and
+        ``build_scheduler_output`` consumes and clears ``external_loads`` and
         reads ``new_async_requests.loading``. Early admission also calls it in
         the scheduling pass; ``start_parked_load`` then drops the entry of a
-        parked request, which no output reports. The entry of a chunk the
-        executor drops after this call stays until an output reports it.
+        parked request, which no output reports. A chunk the executor drops
+        after this call loses its allocation, and `reset_request` its entry.
 
         ``load_kv_async`` passes through unmodified even on a short honour, and
         even when nothing is honoured at all -- the one pair

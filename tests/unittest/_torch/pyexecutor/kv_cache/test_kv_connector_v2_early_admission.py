@@ -21,12 +21,14 @@ import pytest
 from test_kv_cache_v2_scheduler import ids, make_ctx_request, make_kv_cache_manager, make_scheduler
 from test_kv_connector_v2_prefix import PROMPT_LEN, FakeKvCache, FakeRequest, make_manager
 
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorManager,
     KvCacheConnectorScheduler,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2
 from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy
 
@@ -139,6 +141,31 @@ def test_a_starved_request_is_not_parked():
     assert split
     assert sorted(ids(out.context_requests)) == [0, 1]
     assert all(c.args[0] is not starved for c in mgr.park_for_async_connector_load.call_args_list)
+
+
+@pytest.mark.parametrize("capable", [True, False])
+def test_context_fill_leaves_asynchronous_hits_to_early_admission(capable, monkeypatch):
+    # The kill switch does not bring fill back for a connector built for early admission.
+    monkeypatch.setenv("TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION", "1")
+    mgr, sched = _scheduler(parks=set(), can_park=capable)
+    mgr.connector_loads_prefix_async.return_value = True
+    assert not sched._resolve_early_admission()
+    req = make_ctx_request(0, 4 * STEP)
+    sched._store_probes = {0: 3 * STEP}
+    fill = sched._ctx_fill_chunk(req, STEP)
+    # A capable connector's hit keeps its whole chunk; otherwise fill shrinks it.
+    assert (fill == STEP) is capable
+
+
+def test_a_failed_load_forgets_its_store_probe():
+    # The request recomputes its prefix, so its old store estimate must not rank it.
+    _, sched = _scheduler(parks=set())
+    failed, other = make_ctx_request(7, 400), make_ctx_request(8, 400)
+    failed.py_connector_load_failed = True
+    other.py_connector_load_failed = False
+    sched._store_probes = {7: 320, 8: 320}
+    sched._prune_store_probes([failed, other])
+    assert sched._store_probes == {8: 320}
 
 
 @pytest.mark.parametrize("excluded", ["cross_kv_cache_manager", "peft_cache_manager", "helix"])
@@ -278,32 +305,82 @@ def test_park_serves_the_prefix_starts_the_load_and_queries_once():
 
 
 @pytest.mark.parametrize("answer", [(0, False), (OFFERED, False)], ids=["miss", "sync_hit"])
-def test_a_request_left_in_the_batch_keeps_its_reported_allocation(answer):
+def test_a_dropped_chunk_reported_at_admission_is_released_and_rewound(answer):
     connector = _connector()
     connector.scheduler.get_num_new_matched_tokens.return_value = answer
     manager, req = _admitted(connector)
     manager._reserves_completion = False
-    req.py_ctx_pre_resize_cap = 0
 
     assert not manager.park_for_async_connector_load(req)
 
     assert req.state == LlmRequestState.CONTEXT_INIT
     assert req.py_connector_allocation_reported
+    assert req.py_connector_reported_at_admission
     connector.scheduler.dispatch_async_loads.assert_not_called()
-    # The executor may still drop the chunk; the connector holds its pages, so
-    # a revert must not shrink them.
-    capacity = manager.kv_cache_map[0].capacity
-    manager.revert_unexecuted_context_chunk(req)
-    assert manager.kv_cache_map[0].capacity == capacity
-    # Another request's batch runs first: the dropped chunk keeps its
-    # matched-token adjustment for the batch that runs it.
-    output = connector.scheduler_output_manager
-    before = dict(output.external_loads)
-    other = SimpleNamespace(context_requests=[], generation_requests=[])
-    output.build_scheduler_output(other, connector.new_async_requests, manager)
-    assert output.external_loads == before
-    if answer[0]:
-        assert before.get(0)
+    # The executor drops the chunk after the pass. The connector holds its
+    # page IDs, so the allocation is released, not shrunk under it, and the
+    # request is rewound for a fresh query; nothing stays pinned.
+    kv_cache = manager.kv_cache_map[0]
+    executor = SimpleNamespace(
+        _is_kv_manager_v2=True,
+        kv_cache_manager=manager,
+        enable_joint_kv_cache_reuse=False,
+        _num_dropped_ctx_chunks=0,
+        _num_reverted_ctx_tokens=0,
+    )
+    chunk = req.context_chunk_size
+    PyExecutor._revert_context_chunks(executor, [req])
+    assert (executor._num_dropped_ctx_chunks, executor._num_reverted_ctx_tokens) == (1, chunk)
+    assert kv_cache.closed
+    assert req.context_current_position == 0
+    assert not req.py_connector_allocation_reported
+    assert not req.py_connector_reported_at_admission
+    assert 0 not in connector.scheduler_output_manager.external_loads
+    connector.scheduler.request_reset.assert_called_once_with(req)
+
+
+def test_a_skipped_forward_releases_a_chunk_reported_at_admission():
+    # A batch vetoed before resource preparation: the final-batch hook never ran.
+    connector = _connector(offered=0)
+    manager, req = _admitted(connector)
+    manager._reserves_completion = False
+    assert not manager.park_for_async_connector_load(req)
+    kv_cache = manager.kv_cache_map[0]
+    # A KV-moving connector: main's rule would retain a reported allocation.
+    executor = SimpleNamespace(
+        _kv_connector_moves_kv=True,
+        kv_connector_manager=MagicMock(),
+        _is_kv_manager_v2=True,
+        kv_cache_manager=manager,
+        enable_joint_kv_cache_reuse=False,
+        _num_skipped_forward_ctx_chunks=0,
+        _num_reverted_ctx_tokens=0,
+    )
+    chunk = req.context_chunk_size
+    with patch.object(py_executor_module.torch.cuda, "current_stream", return_value=None):
+        PyExecutor._revert_unexecuted_alloc(
+            executor, SimpleNamespace(generation_requests=[], context_requests=[req])
+        )
+    executor.kv_connector_manager.finish_loads_of_skipped_forward.assert_called_once()
+    assert kv_cache.closed
+    assert not req.py_connector_allocation_reported
+    assert executor._num_reverted_ctx_tokens == chunk
+
+
+def test_a_chunk_reported_at_admission_that_runs_is_not_released():
+    connector = _connector(offered=0)
+    manager, req = _admitted(connector)
+    assert not manager.park_for_async_connector_load(req)
+    # A miss is reported too, so the chunk is marked.
+    assert req.py_connector_reported_at_admission
+    kv_cache = manager.kv_cache_map[0]
+    # The chunk survives the executor's drops and reaches the final-batch hook.
+    manager._run_kv_connector_hooks(
+        SimpleNamespace(context_requests=[req], reset_context_requests=lambda: None)
+    )
+    assert manager.kv_cache_map[0] is kv_cache and not kv_cache.closed
+    assert not req.py_connector_reported_at_admission
+    assert connector.scheduler.get_num_new_matched_tokens.call_count == 1
 
 
 def test_a_parked_load_whose_dispatch_fails_fails_the_executor():

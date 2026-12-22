@@ -7432,7 +7432,7 @@ class KVCacheManagerV2(BaseResourceManager):
         If the connector loads the prefix asynchronously, the request keeps its
         pages and moves to the loading state, and its load starts at once. It
         re-enters scheduling when the load lands, as from the final-batch path.
-        Otherwise it stays in the batch with its allocation reported and kept.
+        Otherwise it stays in the batch with its allocation reported.
 
         Returns:
             Whether the request was parked.
@@ -7443,10 +7443,11 @@ class KVCacheManagerV2(BaseResourceManager):
         connector = self.kv_connector_manager
         if req.request_id not in connector.new_async_requests.loading:
             if req.py_connector_allocation_reported:
-                # The executor can still drop this chunk after the pass. The
-                # connector holds its page IDs now, so a revert must not
-                # shrink them.
-                self.keep_context_allocation(req)
+                # The executor can still drop this chunk after the pass, and
+                # the connector already holds its page IDs. Such a drop
+                # releases the allocation instead of shrinking it; see
+                # `PyExecutor._revert_context_chunks`.
+                req.py_connector_reported_at_admission = True
             return False
         # No batch reports this cache, so adopt it here: the load's allocation
         # fence then waits for its allocation alone.
@@ -8158,8 +8159,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
         The connector already holds its page IDs, and shrinking could free pages a
         retry then replaces unnoticed. `resize_context` never shrinks, so the retry
-        reuses or extends this allocation. Early admission also calls this for a
-        first chunk it reported, so a later drop of that chunk keeps its pages.
+        reuses or extends this allocation.
         """
         if self.is_draft:
             req.py_draft_ctx_pre_resize_cap = None
@@ -10047,6 +10047,8 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         served_any = False
         for request in scheduled_batch.context_requests:
+            # Reported at admission and now running: no drop follows.
+            request.py_connector_reported_at_admission = False
             served_any |= self._report_connector_allocation(request)
 
         if served_any:

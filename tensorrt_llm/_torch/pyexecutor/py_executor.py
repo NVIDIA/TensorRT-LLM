@@ -7401,6 +7401,8 @@ class PyExecutor:
         rescheduled with another chunk still has capacity equal to history.
         A KV-moving connector may already hold the pages of generation and
         reported context allocations, so those are kept for the retry instead.
+        A first chunk reported at early admission, whose final-batch hook has
+        not run, is released and rewound instead, as in `_revert_context_chunks`.
 
         Only applies to KV cache manager V2 + scheduler V2, because the V2
         scheduler allocates KV cache capacity during scheduling, before the
@@ -7429,29 +7431,37 @@ class PyExecutor:
                     manager.keep_generation_allocation(req)
                 else:
                     manager.revert_allocate_generation(req)
-        reverted = []
+        reverted_tokens = 0
         for req in scheduled_batch.context_requests:
+            # Reported at admission, before any hook ran: released and rewound,
+            # as in `_revert_context_chunks`.
+            admitted = getattr(req, "py_connector_reported_at_admission",
+                               False) is True
+            req.py_connector_reported_at_admission = False
             retain = (self._kv_connector_moves_kv
-                      and req.py_connector_allocation_reported)
+                      and req.py_connector_allocation_reported and not admitted)
+            chunk_size = req.context_chunk_size
             for manager in managers:
-                if retain:
+                if admitted:
+                    manager.drop_context_allocation(req)
+                elif retain:
                     manager.keep_context_allocation(req)
                 else:
                     manager.revert_unexecuted_context_chunk(req)
             if not retain and not PyExecutor._is_stats_dummy_request(req):
-                reverted.append(req)
+                reverted_tokens += chunk_size
         self._num_skipped_forward_ctx_chunks += len([
             req for req in scheduled_batch.context_requests
             if not PyExecutor._is_stats_dummy_request(req)
         ])
-        self._num_reverted_ctx_tokens += sum(req.context_chunk_size
-                                             for req in reverted)
+        self._num_reverted_ctx_tokens += reverted_tokens
 
     def _revert_context_chunks(self, context_requests) -> None:
         """Give back the KV growth the V2 scheduler made for context chunks that will not run.
 
-        A chunk already reported to the KV connector keeps its growth; see
-        `KVCacheManagerV2.keep_context_allocation`.
+        A first chunk already reported to the KV connector at admission is
+        released and rewound instead, as after a failed prefix load: the
+        connector holds its page IDs, and the next admission queries it again.
         """
         if not self._is_kv_manager_v2:
             return
@@ -7459,16 +7469,18 @@ class PyExecutor:
         if self.enable_joint_kv_cache_reuse:
             managers.append(self.draft_kv_cache_manager)
         for req in context_requests:
-            # A first chunk early admission reported keeps its growth, so it
-            # gives nothing back.
-            kept = (req.is_first_context_chunk
-                    and getattr(req, "py_connector_allocation_reported", False)
-                    and getattr(req, "py_ctx_pre_resize_cap", None) is None)
+            reported = getattr(req, "py_connector_reported_at_admission", False)
+            req.py_connector_reported_at_admission = False
+            # Read before a drop rewinds the request to its whole prompt.
+            chunk_size = req.context_chunk_size
             for manager in managers:
-                manager.revert_unexecuted_context_chunk(req)
-            if not kept and not PyExecutor._is_stats_dummy_request(req):
+                if reported is True:
+                    manager.drop_context_allocation(req)
+                else:
+                    manager.revert_unexecuted_context_chunk(req)
+            if not PyExecutor._is_stats_dummy_request(req):
                 self._num_dropped_ctx_chunks += 1
-                self._num_reverted_ctx_tokens += req.context_chunk_size
+                self._num_reverted_ctx_tokens += chunk_size
 
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Update self, draft, and cross caches after a context forward."""
@@ -13150,7 +13162,7 @@ class PyExecutor:
             scheduled_context_requests)
         # Chunks the scheduler grew but that were dropped above (ADP balance, batch waiting, KV-length
         # cap) give the growth back, so a different chunk next iteration resizes from history. A chunk
-        # already reported to the KV connector at admission keeps it.
+        # already reported to the KV connector at admission is released and rewound instead.
         if len(scheduled_context_requests) < len(
                 scheduler_output.context_requests):
             kept = {id(req) for req in scheduled_context_requests}

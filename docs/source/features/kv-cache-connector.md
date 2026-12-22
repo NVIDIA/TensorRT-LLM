@@ -409,8 +409,8 @@ kv_cache_config:
 
 A reservation is released when the request finishes or is cancelled, when an unconsumed first
 chunk returns to the queue, when a generation-init admission is reverted before its transfer, and
-on shutdown. A first chunk already reported to the connector at early admission keeps its
-allocation and its reservation when the executor drops it, until it runs or is cancelled. The check counts free and evictable GPU pages, so droppable reusable pages do not
+on shutdown. A first chunk already reported to the connector at early admission is released and rewound
+when the executor drops it, and its next admission queries the connector again. The check counts free and evictable GPU pages, so droppable reusable pages do not
 block admission. Conservative padding and copy-on-write bounds are capped at idle pool capacity
 after subtracting live CUDA-graph padding allocations, including dummies created or resized
 after warmup. Requests whose completion cannot fit that capacity fail admission individually
