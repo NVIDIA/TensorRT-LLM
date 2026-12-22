@@ -28,6 +28,31 @@ import ast
 import textwrap
 from typing import Iterable, Sequence
 
+from moduleperf.adapters.base import CaseSpec
+
+
+def validate_dep16_generation(case: CaseSpec, points: tuple[int, ...]) -> None:
+    """Require a single uniform SM107 generation bucket on real attention-DP ranks."""
+    from moduleperf.adapters.moe_module import _tokens_for_rank
+
+    cfg = case.config
+    if (
+        (case.world_size, cfg["moe_ep_size"], cfg["moe_tp_size"]) != (16, 16, 1)
+        or cfg["simulated_parallel"]
+        or not cfg["enable_attention_dp"]
+    ):
+        raise ValueError(f"{case.recipe} requires real DEP16")
+    counts = {_tokens_for_rank(case, rank) for rank in range(16)}
+    if not cfg["cuda_graph"] or len(counts) != 1 or not counts.issubset(points):
+        raise ValueError(f"{case.recipe} requires cuda_graph=true and uniform rows from {points}")
+
+
+def check_sm107(device: str) -> None:
+    import torch
+
+    if torch.cuda.get_device_capability(device) != (10, 7):
+        raise ProductionGeometryMismatch("DEP16 generation requires SM107")
+
 
 class ProductionGeometryMismatch(ValueError):
     """A present production target no longer matches the recipe geometry."""
