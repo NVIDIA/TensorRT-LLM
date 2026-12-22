@@ -1409,6 +1409,7 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                 f"Cosmos3 video tensor must have shape [1, 3, T, H, W], got {tuple(video_tensor.shape)}."
             )
 
+        self.validate_parallel_vae_resolution(video_tensor.shape[-2], video_tensor.shape[-1])
         video = video_tensor.to(device=self.device, dtype=self.vae.dtype)
         with self.offloader.context_if_requested(PipelineComponent.VAE.value):
             latent = self.vae.encode(video).latent_dist.mode()
@@ -1837,6 +1838,16 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
                     f"source={action_source_w}x{action_source_h} "
                     f"(aspect {action_source_w / action_source_h:.3f})"
                 )
+
+        if getattr(self, "_parallel_vae_enabled", False):
+            scale = self.vae_scale_factor_spatial
+            if do_action:
+                assert action_content_h is not None and action_content_w is not None
+                latent_h = max(action_content_h // scale, 1)
+                latent_w = max(action_content_w // scale, 1)
+            else:
+                latent_h, latent_w = height // scale, width // scale
+            self.validate_parallel_vae_resolution(latent_h, latent_w, latent=True)
 
         return _ResolvedRequest(
             output_type=output_type,
