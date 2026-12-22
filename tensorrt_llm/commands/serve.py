@@ -2489,14 +2489,10 @@ def serve(
         parsed_visual_gen_args = (VisualGenArgs.from_yaml(visual_gen_args)
                                   if visual_gen_args is not None else None)
 
-        metadata_server_cfg = parse_metadata_server_config_file(
-            metadata_server_config_file)
-
         launch_visual_gen_server(host=host,
                                  port=port,
                                  model=model,
                                  visual_gen_args=parsed_visual_gen_args,
-                                 metadata_server_cfg=metadata_server_cfg,
                                  middleware=middleware,
                                  media_load_workers=num_media_load_workers)
 
@@ -2513,6 +2509,10 @@ def serve(
         if engine_endpoint is not None:
             raise click.UsageError(
                 "TLLM_ENGINE_ENDPOINT is not supported by the VisualGen server")
+        if metadata_server_config_file is not None:
+            raise click.UsageError(
+                "--metadata_server_config_file is not supported by the "
+                "VisualGen server")
         _serve_visual_gen()
     else:
         _serve_llm()

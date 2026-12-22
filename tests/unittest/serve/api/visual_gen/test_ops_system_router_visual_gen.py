@@ -44,3 +44,7 @@ def test_routes_come_from_visual_gen_server(config, tmp_path):
             f"{path} must be FastAPI's plain APIRoute on standalone VisualGenServer"
         )
         assert route.endpoint.__module__ == VISUAL_GEN_SERVER_MODULE
+    assert server.app.url_path_for("get_model") == "/v1/models"
+    assert server.app.openapi()["paths"]["/v1/models"]["get"]["operationId"] == (
+        "get_model_v1_models_get"
+    )

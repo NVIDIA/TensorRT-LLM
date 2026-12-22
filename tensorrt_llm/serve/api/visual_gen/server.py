@@ -281,7 +281,7 @@ class VisualGenServer:
     def _register_routes(self) -> None:
         self.app.add_api_route("/health", self.health, methods=["GET"])
         self.app.add_api_route("/version", self.version, methods=["GET"])
-        self.app.add_api_route("/v1/models", self.get_models, methods=["GET"])
+        self.app.add_api_route("/v1/models", self.get_models, methods=["GET"], name="get_model")
         self.app.add_api_route("/metrics", self.get_iteration_stats, methods=["GET"])
         attach_router(self.app)
         self._register_memory_report_route()
