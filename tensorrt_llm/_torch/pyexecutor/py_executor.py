@@ -193,6 +193,8 @@ from .sampler.sampler_features import first_stop_reason
 from .scheduler import (MultimodalScheduler, RequestScheduler,
                         ScheduledRequests, SerializableSchedulerOutput,
                         WaitingQueue, create_waiting_queue)
+from .scheduler.adp_prefill_sync import (AdpPrefillSyncController,
+                                         install_adp_prefill_sync)
 from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
                                    count_retiring_requests, is_retiring_request)
 from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
@@ -1161,6 +1163,8 @@ class PyExecutor:
     _fetch_may_block = False
     # Holds context final windows across passes when that empties decoder passes (set by __init__).
     ctx_decoder_batcher: Optional[CtxDecoderBatcher] = None
+    # Synchronizes attention-DP prefill cadence and Phase 2 context budgets (set by __init__).
+    adp_prefill_sync: Optional[AdpPrefillSyncController] = None
     # Process-wide PyTorch CUDA memory fraction applied for this executor on creation.
     _torch_mem_fraction: Optional[float] = None
     enable_batch_waiting: bool = False
@@ -1960,6 +1964,7 @@ class PyExecutor:
                                            _KvConnectorTransferDeadline] = {}
         self._error_budget = ErrorBudget()
         self.max_batch_size = max_batch_size
+        self.adp_prefill_sync = install_adp_prefill_sync(self)
         self.adp_ctx_waiting_iters_count = 0
         self.adp_ctx_batching_wait_iters_count = 0
         self._init_batch_wait_stats()
@@ -3813,6 +3818,7 @@ class PyExecutor:
         self.async_transfer_manager = None
         self.adp_router = None
         self.ctx_decoder_batcher = None
+        self.adp_prefill_sync = None
         self._kv_load_tracker = None
         self.hang_detector = None
         self._sleep_wakeup_comm = None
@@ -13286,13 +13292,25 @@ class PyExecutor:
                 if request.lora_task_id is None
             ]
         batcher = self.ctx_decoder_batcher
-        if batcher is not None:
-            batcher.before_schedule(scheduling_requests, self.inflight_req_ids)
+        prefill_sync = self.adp_prefill_sync
+        adp_cadence_active = False
+        batcher_entered = False
+        prefill_sync_entered = False
         try:
+            if batcher is not None:
+                batcher.before_schedule(scheduling_requests,
+                                        self.inflight_req_ids)
+                batcher_entered = True
+            if prefill_sync is not None:
+                prefill_sync_entered = True
+                adp_cadence_active = prefill_sync.before_schedule(
+                    scheduling_requests, self.inflight_req_ids)
             scheduler_output = self.scheduler.schedule_request(
                 scheduling_requests, self.inflight_req_ids)
         finally:
-            if batcher is not None:
+            if prefill_sync_entered and prefill_sync is not None:
+                prefill_sync.after_schedule()
+            if batcher_entered and batcher is not None:
                 batcher.after_schedule()
         # Requests the scheduler fails alone: those whose KV pages a failed remote cache level took with it, unable
         # to recompute them here, and under GUARANTEED_NO_EVICT those that can never fit. Neither is an executor
@@ -13327,7 +13345,8 @@ class PyExecutor:
                 if req.py_request_id not in park_ids
             ]
         scheduled_context_requests = context_requests
-        if self.enable_attention_dp and self.attention_dp_enable_balance:
+        if (self.enable_attention_dp and self.attention_dp_enable_balance
+                and not adp_cadence_active):
             scheduled_context_requests = self._balance_adp_requests(
                 context_requests, scheduler_output.generation_requests)
 
@@ -14178,7 +14197,8 @@ class PyExecutor:
         starved -- silently, since nothing on that path raises or times out.
 
         Padding is rank-local because `_schedule()` allgathers inside
-        `_balance_adp_requests`. The dummy follows the selected forward role;
+        `_balance_adp_requests` or `AdpPrefillSyncController.before_schedule`.
+        The dummy follows the selected forward role;
         a context-only cache cannot run a generation row, so there the dummy
         is a one-token context request. Not reached under pipeline
         parallelism, which does not call `_prepare_and_schedule_batch`.
