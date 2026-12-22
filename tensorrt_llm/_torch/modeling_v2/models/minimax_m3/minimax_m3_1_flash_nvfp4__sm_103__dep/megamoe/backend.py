@@ -19,9 +19,10 @@ create their weights) with:
   nothing. Any other activation is quantized as stock.
 * Routes in place (`m31_route_stage`, `m31_router_chain_stage`): the layer's routing kernels
   (`layers.kernels.m31_gen_fuse.route_stage`, `layers.kernels.m31_router_chain.stage`) write the bucket's slot ids
-  and weights (the padded tail and the dropped padding rows as -1 / 0) into its staging; the launch takes them as
-  handed out, even where the scheduler copied them. `routing.DepRoutingMethod` calls `m31_route_stage` where the
-  scheduler routes, and the decoder layer calls `m31_router_chain_stage` before the MoE.
+  and weights (the padded tail and the dropped padding rows as -1 / 0) into its staging; the scheduler passes the
+  handed-out view on unconverted (`routes_handed_out`), and the launch takes the routes as handed out even where the
+  scheduler replaced them. `routing.DepRoutingMethod` calls `m31_route_stage` where the scheduler routes, and the
+  decoder layer calls `m31_router_chain_stage` before the MoE.
 * Deferred top-k reduce (`m31_request_deferred_topk_reduce`, `m31_take_deferred_topk_reduce`): a single-chunk BF16
   launch leaves its top-k reduce to the layer, which reduces the pre-reduced plane together with the shared-expert add
   and the next boundary norm. The plane comes with the launch's epoch arrival words: the reader waits for them
@@ -405,8 +406,8 @@ class DepMegaMoe(TrtllmCutedslMegaMoeNvfp4Impl):
         return self._hand_out_routes(launch_max_T, rows, idx_buf, w_buf)
 
     def run_moe(self, ctx, *, workspace=None) -> torch.Tensor:
-        # The scheduler narrows the int64 slot ids the routing method handed out to int32 (a copy); the launch takes
-        # the handed-out staging itself.
+        # The scheduler passes the int64 slot ids the routing method handed out on unconverted (`routes_handed_out`);
+        # where it replaced them, the launch takes the handed-out staging itself.
         handed_out = self._handed_out_route_staging
         routes = ctx.token_selected_experts
         if (
