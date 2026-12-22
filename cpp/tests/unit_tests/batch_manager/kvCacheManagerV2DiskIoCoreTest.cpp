@@ -17,6 +17,7 @@
 
 // Pure-CPU unit tests for DiskIoPoolCore (writer concurrency cap, scheduling, fallback, completion ordering).
 
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/diskIoCore.h"
 
 #include <gtest/gtest.h>
@@ -27,9 +28,12 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -1394,6 +1398,50 @@ TEST(DiskIoCoreTest, ZeroQuotaUntrackedReadRejectsPriorRealWriteFailureWithoutIn
     runScenario(/*mixedWithPositiveInstance=*/false, /*forceInlineRead=*/true);
     runScenario(/*mixedWithPositiveInstance=*/true, /*forceInlineRead=*/false);
     runScenario(/*mixedWithPositiveInstance=*/true, /*forceInlineRead=*/true);
+}
+
+TEST(DiskCacheTierConfigTest, ValidateWriteBehindBounds)
+{
+    std::string const tmpDir = std::filesystem::temp_directory_path().string();
+    constexpr int64_t kMaxBytes = DiskCacheTierConfig::kMaxWriteBehindBytes;
+    static_assert(kMaxBytes == (int64_t{1} << 40));
+
+    auto makeConfig = [&](int numIoThreads, int64_t writeBehindBytes)
+    {
+        DiskCacheTierConfig cfg{};
+        cfg.quota = 2048;
+        cfg.path = tmpDir;
+        cfg.numIoThreads = numIoThreads;
+        cfg.writeBehindBytes = writeBehindBytes;
+        return cfg;
+    };
+
+    auto expectInvalidArgument = [](DiskCacheTierConfig const& cfg, std::string const& expectedSubstr)
+    {
+        try
+        {
+            cfg.validate();
+            FAIL() << "Expected std::invalid_argument containing: " << expectedSubstr;
+        }
+        catch (std::invalid_argument const& e)
+        {
+            EXPECT_NE(std::string(e.what()).find(expectedSubstr), std::string::npos) << "actual: " << e.what();
+        }
+    };
+
+    EXPECT_NO_THROW(makeConfig(0, 0).validate());
+    EXPECT_NO_THROW(makeConfig(4, 0).validate());
+    EXPECT_NO_THROW(makeConfig(4, int64_t{64} << 20).validate());
+    EXPECT_NO_THROW(makeConfig(4, kMaxBytes).validate());
+
+    std::string const expectedBoundsMsg = "writeBehindBytes must be between 0 and " + std::to_string(kMaxBytes);
+    expectInvalidArgument(makeConfig(4, -1), expectedBoundsMsg);
+    expectInvalidArgument(makeConfig(0, -1), expectedBoundsMsg);
+    expectInvalidArgument(makeConfig(4, kMaxBytes + 1), expectedBoundsMsg);
+    expectInvalidArgument(makeConfig(0, kMaxBytes + 1), expectedBoundsMsg);
+
+    expectInvalidArgument(makeConfig(0, int64_t{64} << 20), "writeBehindBytes requires numIoThreads > 0");
+    expectInvalidArgument(makeConfig(0, kMaxBytes), "writeBehindBytes requires numIoThreads > 0");
 }
 
 } // namespace

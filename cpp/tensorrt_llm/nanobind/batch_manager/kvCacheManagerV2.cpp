@@ -1848,9 +1848,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
 
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string, int, bool, bool, float, size_t>(), nb::arg("quota"), nb::arg("path"),
+        .def(nb::init<size_t, std::string, int, bool, bool, float, int64_t>(), nb::arg("quota"), nb::arg("path"),
             nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
-            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("write_behind_bytes") = size_t{0})
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("write_behind_bytes") = int64_t{0})
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)

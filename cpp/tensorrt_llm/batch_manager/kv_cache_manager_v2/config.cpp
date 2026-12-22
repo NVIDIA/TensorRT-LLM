@@ -167,6 +167,11 @@ void DiskCacheTierConfig::validate() const
     {
         throw std::invalid_argument("DiskCacheTierConfig: writeThrough requires numIoThreads > 0");
     }
+    if (writeBehindBytes < 0 || writeBehindBytes > kMaxWriteBehindBytes)
+    {
+        throw std::invalid_argument(
+            "DiskCacheTierConfig: writeBehindBytes must be between 0 and " + std::to_string(kMaxWriteBehindBytes));
+    }
     if (writeBehindBytes > 0 && numIoThreads == 0)
     {
         throw std::invalid_argument("DiskCacheTierConfig: writeBehindBytes requires numIoThreads > 0");

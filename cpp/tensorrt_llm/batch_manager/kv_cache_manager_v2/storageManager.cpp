@@ -760,14 +760,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             if (disk->writeBehindBytes > 0 && !asyncDiskIoEnabled())
             {
                 TLLM_LOG_WARNING(
-                    "[kvCacheManagerV2] disk tier %d: write_behind_bytes=%zu needs async disk I/O (num_io_threads > "
+                    "[kvCacheManagerV2] disk tier %d: write_behind_bytes=%lld needs async disk I/O (num_io_threads > "
                     "0); disabled",
-                    static_cast<int>(level.value()), disk->writeBehindBytes);
+                    static_cast<int>(level.value()), static_cast<long long>(disk->writeBehindBytes));
             }
             else if (disk->writeBehindBytes > 0)
             {
-                TLLM_LOG_INFO("[kvCacheManagerV2] disk tier %d: write_behind_bytes=%zu process_cap_bytes=%zu",
-                    static_cast<int>(level.value()), disk->writeBehindBytes, diskWriteBehindProcessCapacityBytes());
+                TLLM_LOG_INFO("[kvCacheManagerV2] disk tier %d: write_behind_bytes=%lld process_cap_bytes=%zu",
+                    static_cast<int>(level.value()), static_cast<long long>(disk->writeBehindBytes),
+                    diskWriteBehindProcessCapacityBytes());
             }
         }
         else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&config.cacheTiers[level]))

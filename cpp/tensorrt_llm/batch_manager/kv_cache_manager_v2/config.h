@@ -114,12 +114,15 @@ struct DiskCacheTierConfig
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
 
-    //! Host memory, in bytes, for write-behind of required host -> disk eviction writes (0: off). A page write that
-    //! fits completes once copied into staging; background flushes write it to disk afterwards, and reads serve the
-    //! staged copy until the flush succeeds. Requires numIoThreads > 0. Process-wide physical cap: the first nonzero
-    //! value sets the process cap C, each positive instance is capped to min(writeBehindBytes, C), and zero-quota
-    //! instances strictly bypass staging.
-    size_t writeBehindBytes = 0;
+    //! Upper bound of writeBehindBytes: 1 TiB, matching KvCacheConfig.disk_write_behind_mib (le=1 << 20 MiB).
+    static constexpr int64_t kMaxWriteBehindBytes = int64_t{1} << 40;
+
+    //! Host memory, in bytes, for write-behind of required host -> disk eviction writes (0 to kMaxWriteBehindBytes;
+    //! 0: off). A page write that fits completes once copied into staging; background flushes write it to disk
+    //! afterwards, and reads serve the staged copy until the flush succeeds. Requires numIoThreads > 0. Process-wide
+    //! physical cap: the first nonzero value sets the process cap C, each positive instance is capped to
+    //! min(writeBehindBytes, C), and zero-quota instances strictly bypass staging.
+    int64_t writeBehindBytes = 0;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {

@@ -1351,8 +1351,13 @@ std::unique_ptr<CacheLevelStorage> createCacheLevelStorage(CacheTierConfig const
             }
             else if constexpr (std::is_same_v<T, DiskCacheTierConfig>)
             {
+                TLLM_CHECK_WITH_INFO(
+                    cfg.writeBehindBytes >= 0 && cfg.writeBehindBytes <= DiskCacheTierConfig::kMaxWriteBehindBytes,
+                    "DiskCacheTierConfig: writeBehindBytes must be between 0 and %lld, got %lld",
+                    static_cast<long long>(DiskCacheTierConfig::kMaxWriteBehindBytes),
+                    static_cast<long long>(cfg.writeBehindBytes));
                 return std::make_unique<DiskCacheLevelStorage>(
-                    slotDescList, slotCountList, cfg.path, cfg.writeBehindBytes);
+                    slotDescList, slotCountList, cfg.path, static_cast<size_t>(cfg.writeBehindBytes));
             }
             else
             {
