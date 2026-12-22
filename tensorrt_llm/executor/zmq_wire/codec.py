@@ -4629,28 +4629,26 @@ def _build_frame_rows(
                         )
                     )
 
-                # Non-streaming final tensors (or routed_experts once on final)
-                gen_logits = getattr(res, "generation_logits", None)
-                if (
-                    gen_logits is not None
-                    and not stream_segs
-                    and not is_streaming_handle
-                    and s_idx == 0
-                ):
-                    fi.tensors.append(
-                        pb.output_pb2.OutputTensor(
-                            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
-                            token_range=pb.common_pb2.TokenRange(begin=0, end=len(toks)),
-                            ref=encode_tensor_ref(
-                                gen_logits,
-                                delivery_pref=tensor_delivery,
-                                max_inline_bytes=max_inline_bytes,
-                                blob_store=blob_store,
-                                session_id=session_id,
-                                handle=handle,
-                            ),
+                # Non-streaming final tensors (or routed_experts once on final).
+                # Read generation_logits only when emitting it (s_idx == 0) so
+                # multi-beam responses do not trigger redundant chunk joins.
+                if not stream_segs and not is_streaming_handle and s_idx == 0:
+                    gen_logits = getattr(res, "generation_logits", None)
+                    if gen_logits is not None:
+                        fi.tensors.append(
+                            pb.output_pb2.OutputTensor(
+                                kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                token_range=pb.common_pb2.TokenRange(begin=0, end=len(toks)),
+                                ref=encode_tensor_ref(
+                                    gen_logits,
+                                    delivery_pref=tensor_delivery,
+                                    max_inline_bytes=max_inline_bytes,
+                                    blob_store=blob_store,
+                                    session_id=session_id,
+                                    handle=handle,
+                                ),
+                            )
                         )
-                    )
                 add_gen = getattr(res, "additional_generation_outputs", None)
                 rexp = getattr(res, "routed_experts", None)
                 if rexp is None and isinstance(add_gen, Mapping):

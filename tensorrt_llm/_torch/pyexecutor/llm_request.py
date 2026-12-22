@@ -336,11 +336,11 @@ class LogitsStorage:
             last = -2 if exclude_last else -1
             start = 0 if all_logits else self._logits_indices[last][0]
             end = self._logits_indices[last][1]
-            host_chunks = getattr(self, "_host_chunks", None)
-            if host_chunks is None or len(host_chunks) == 1:
+            if not self.use_chunked_generation_logits or len(
+                    self._host_chunks) <= 1:
                 return self._storage[start:end]
             slices: list[torch.Tensor] = []
-            for base, chunk in host_chunks:
+            for base, chunk in self._host_chunks:
                 chunk_end = base + chunk.size(0)
                 if chunk_end <= start:
                     continue
