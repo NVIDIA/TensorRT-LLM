@@ -1280,6 +1280,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         prepared: EncoderPreparedInputs,
         *,
         gather_context_logits: bool = False,
+        host_logits_inference_mode: bool | None = None,
     ) -> dict[str, Any]:
         forward = partial(
             self._forward_step,
@@ -1313,6 +1314,11 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
                             ]
                             outputs[name] = torch.cat(rows, dim=0)
                             continue
+                        if host_logits_inference_mode is not None:
+                            # Finish the copy before another replay can overwrite the graph buffer.
+                            with torch.inference_mode(host_logits_inference_mode):
+                                outputs[name] = value.to("cpu", copy=True)
+                            continue
                     else:
                         value = value[: len(prepared.sequence_lengths)]
                 outputs[name] = value.clone()
@@ -1341,6 +1347,7 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         return self._execute_prepared(
             prepared,
             gather_context_logits=inputs.gather_context_logits,
+            host_logits_inference_mode=inputs.host_logits_inference_mode,
         )
 
     def forward(
