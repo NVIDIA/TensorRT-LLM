@@ -12,6 +12,7 @@ from tensorrt_llm._torch.utils import ActivationType
 
 from ...moe import clamped_relu2
 from ..gemm.block_scaled import nvfp4_roundtrip
+from .nvfp4_fused_moe import _ones_scales
 
 _F32_MIN_NORMAL = float.fromhex("0x1p-126")
 _F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
@@ -100,7 +101,7 @@ class Nvfp4FusedPreQMoe(OpWrapper):
             local_num_experts=num_local,
             tile_tokens_dim=128,
         )
-        fc1, fc1_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
+        fc1_args = dict(
             input=x_q.contiguous().view(torch.float4_e2m1fn_x2),
             weight=up_weight.view(torch.float4_e2m1fn_x2),
             input_scale=x_sf.contiguous().view(torch.uint8).view(ntokens, -1),
@@ -121,9 +122,7 @@ class Nvfp4FusedPreQMoe(OpWrapper):
             token_final_scales=scores,
         )
         fc2_args = dict(
-            input=fc1,
             weight=down_weight.view(torch.float4_e2m1fn_x2),
-            input_scale=fc1_sf,
             weight_scale=down_scales.view(num_local, down_weight.shape[1], -1),
             alpha=down_alpha,
             tile_idx_to_group_idx=tile_group,
@@ -135,6 +134,11 @@ class Nvfp4FusedPreQMoe(OpWrapper):
             tile_size=128,
         )
         if batch_invariant:
+            fc1, fc1_sf = torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
+                **fc1_args
+            )
+            fc2_args["input"] = fc1
+            fc2_args["input_scale"] = fc1_sf
             fc2_out = torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_blackwell(
                 **fc2_args, output_dtype=torch.bfloat16
             )
@@ -143,15 +147,22 @@ class Nvfp4FusedPreQMoe(OpWrapper):
                 idx = e2p[:, slot]
                 out += torch.where((idx >= 0).unsqueeze(-1), fc2_out[idx.clamp_min(0)].float(), 0.0)
         else:
-            out = torch.zeros(
+            out = torch.empty(
                 (ntokens, down_weight.shape[1]), dtype=torch.float32, device=x_q.device
             )
+            fc1, fc1_sf = (
+                torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_zero_blackwell(
+                    **fc1_args, zero_out=out
+                )
+            )
+            fc2_args["input"] = fc1
+            fc2_args["input_scale"] = fc1_sf
             torch.ops.trtllm.cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
                 **fc2_args,
                 output=out,
                 tile_idx_to_mn_limit=tile_limit,
                 permuted_idx_to_expanded_idx=p2e,
-                token_final_scales=torch.ones_like(scores),
+                token_final_scales=_ones_scales(scores),
                 output_dtype=torch.float32,
                 round_to_bf16_before_reduce=True,
             )
