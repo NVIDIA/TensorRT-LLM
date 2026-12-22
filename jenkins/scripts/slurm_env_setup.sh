@@ -30,10 +30,12 @@ slurm_setup_runtime_env() {
     local containerLDLibPath="${LD_LIBRARY_PATH:-}"
     containerLDLibPath=$(echo "$containerLDLibPath" | sed 's/[[:space:]]+/_/g')
     if [[ ":$containerLDLibPath:" != *":$containerPipLLMLibPath:"* ]]; then
-        containerLDLibPath="$containerPipLLMLibPath${containerLDLibPath:+:$containerLDLibPath}"
+        containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
+        containerLDLibPath="${containerLDLibPath%:}"
     fi
     if [[ -d "${containerPipLLMLibPath}/ucx" && ":$containerLDLibPath:" != *":${containerPipLLMLibPath}/ucx:"* ]]; then
-        containerLDLibPath="${containerPipLLMLibPath}/ucx${containerLDLibPath:+:$containerLDLibPath}"
+        containerLDLibPath="${containerPipLLMLibPath}/ucx:$containerLDLibPath"
+        containerLDLibPath="${containerLDLibPath%:}"
     fi
     export LD_LIBRARY_PATH=$containerLDLibPath
 
