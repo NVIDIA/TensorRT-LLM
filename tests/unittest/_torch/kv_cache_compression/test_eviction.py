@@ -123,8 +123,18 @@ def test_local_selection_needs_no_rank_agreement():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", ["upload", "score", "peer"])
-def test_triattention_checks_readiness_only_before_shared_scoring(failure):
+@pytest.mark.parametrize(
+    "mapping", [Mapping(), Mapping(world_size=2, tp_size=2, enable_attention_dp=True)]
+)
+def test_triattention_local_eviction_skips_tp_check(mapping):
+    policy = make_triattention(mapping=mapping, eviction_mode="union")
+    with mock.patch.object(Distributed, "get", side_effect=AssertionError("unexpected collective")):
+        policy.evict([])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["empty", "collect", "upload", "score", "peer"])
+def test_triattention_first_tp_check(case):
     from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
 
     from .conftest import mocked_eviction_internals
@@ -138,20 +148,26 @@ def test_triattention_checks_readiness_only_before_shared_scoring(failure):
         mock.patch.object(triattention, "allgather") as gather,
         mocked_eviction_internals(policy) as upload,
     ):
-        policy.evict([request])
-        group.assert_not_called()
-        cache.capacity = 10
         vote = group.return_value.tp_allgather_int64
+        vote.return_value = np.zeros((2, 5), dtype=np.int64)
+        policy.evict([request])
+        vote.assert_called_once()
+        np.testing.assert_array_equal(vote.call_args.args[0], [0] * 5)
+        vote.reset_mock()
+        cache.capacity = 6 if case == "empty" else 10
         vote.return_value = np.array([[1, 7, 2, 10, 0], [1, 8, 2, 10, 0]])
-        if failure == "upload":
+        if case == "collect":
+            cache.history_length = 11
+        elif case == "upload":
             upload.side_effect = RuntimeError("upload")
-        if failure == "score":
+        elif case == "score":
             policy._score_requests.side_effect = RuntimeError("score")
-        with pytest.raises(RuntimeError, match="TP ranks" if failure == "peer" else failure):
+        error = {"collect": "history", "upload": "upload", "score": "score"}.get(case, "TP ranks")
+        with pytest.raises(RuntimeError, match=error):
             policy.evict([request])
         vote.assert_called_once()
         assert vote.call_args.kwargs["prefer_cpu"]
-        expected = [1, 7, 2, 10, 0] if failure == "peer" else [-1] * 5
+        expected = {"empty": [0] * 5, "peer": [1, 7, 2, 10, 0]}.get(case, [-1] * 5)
         np.testing.assert_array_equal(vote.call_args.args[0], expected)
         gather.assert_not_called()
         policy.compaction.compact.assert_not_called()

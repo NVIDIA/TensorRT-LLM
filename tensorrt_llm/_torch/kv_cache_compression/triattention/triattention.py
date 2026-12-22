@@ -77,6 +77,9 @@ _REQUIRED_CALIBRATION_KEYS = frozenset({"E_q", "E_q_norm", "omega", "freq_scale_
 # Physical TopK rows follow the 256-token reduce/tie kernel tiles.
 _SELECTION_WIDTH_ALIGNMENT = 256
 
+# Match the first score exchange: count, request ID, prompt, source and compressed lengths.
+_EMPTY_TP_PLAN = (0, 0, 0, 0, 0)
+_FAILED_TP_PLAN = (-1,) * len(_EMPTY_TP_PLAN)
 
 _MEAN_PHASE_MAX_POSITION = 1 << 24
 _MEAN_PHASE_MAX_OFFSET = 1 << 16
@@ -429,15 +432,30 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self, requests: Iterable["LlmRequest"], *, reserved_ids: Collection[int] = ()
     ) -> None:
         """Keep the prompt and the selected decode tokens, then return unused pages."""
-        candidates = self.collect_eviction_requests(requests, reserved_ids=reserved_ids)
+        group = (
+            Distributed.get(self.kv_cache_manager.mapping)
+            if "scoring" in self.cross_rank_stages
+            else None
+        )
+        # A peer may already be preparing its first score row. Match its host
+        # collective even if this rank has no work or fails during collection.
+        try:
+            candidates = self.collect_eviction_requests(requests, reserved_ids=reserved_ids)
+        except Exception:
+            if group is not None:
+                group.tp_allgather_int64(_FAILED_TP_PLAN, prefer_cpu=True)
+            raise
         if not candidates:
+            if (
+                group is not None
+                and group.tp_allgather_int64(_EMPTY_TP_PLAN, prefer_cpu=True).any()
+            ):
+                raise RuntimeError("TP ranks did not prepare the same eviction")
             return
         count = len(candidates)
         scores = self._batch_score_buffer(count)
         compaction = self.compaction
         consumer = self.kv_cache_manager._stream
-        mapping = self.kv_cache_manager.mapping
-        group = Distributed.get(mapping) if "scoring" in self.cross_rank_stages else None
         serial = count > 1 and scores is None
         batches = ([item] for item in candidates) if serial else (candidates,)
 
@@ -493,7 +511,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             local = np.asarray(plan, dtype=np.uint64).view(np.int64)
         except Exception:
             # A failed allocation must not require another GPU allocation.
-            group.tp_allgather_int64([-1] * len(plan), prefer_cpu=True)
+            group.tp_allgather_int64(_FAILED_TP_PLAN, prefer_cpu=True)
             raise
         if (group.tp_allgather_int64(local, prefer_cpu=True) != local).any():
             raise RuntimeError("TP ranks did not prepare the same eviction")
