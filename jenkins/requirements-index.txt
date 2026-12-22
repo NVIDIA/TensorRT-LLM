@@ -13,9 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Pass this file to pip as the last -r argument. For build_wheel.py and
-# check_test_list.py, set TRTLLM_PIP_INDEX_FILE to its path from the repository root.
-# --index-url clears earlier indexes, including the public PyTorch index.
-# Keep the PyTorch mirror in sync with the whl/cu132 index in requirements.txt.
+# Internal Artifactory pip indexes for Jenkins CI only.
+#
+# requirements.txt sets a public PyTorch --extra-index-url, which PIP_INDEX_URL
+# cannot remove. Pass this file as the last -r flag so --index-url clears
+# earlier indexes and replaces them with the internal mirrors below:
+#   pip3 install -r requirements-dev.txt -r jenkins/requirements-index.txt
+#
+# Keep the PyTorch mirror below in sync with the PyTorch index in requirements.txt.
 --index-url https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple
 --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple
