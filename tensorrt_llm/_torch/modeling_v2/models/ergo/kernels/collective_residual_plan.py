@@ -30,6 +30,7 @@ from .collective_residual import (
     THREADS,
     ErgoCollectiveResidualKernel,
 )
+from .routed_experts import SUPPORTED_N_TILES, max_tiles_for
 
 MAX_JOIN_TOKENS = 36
 _FOLD_LIMIT = 27
@@ -98,6 +99,7 @@ class CollectiveResidualPlan:
     # Owning references keep mappings and device pointer tables alive as long as captured graphs use them.
     storage: tuple
     debug: torch.Tensor
+    routed_counters: torch.Tensor | None
     addresses: ReadOnlyMapping[tuple[int, bool], _Addresses]
     launchers: ReadOnlyMapping[tuple[int, bool, bool, bool, bool], Callable]
 
@@ -150,6 +152,11 @@ class CollectiveResidualPlan:
                 local.fill_(-0.0)
                 ctl = torch.zeros(control // 4, device=dev, dtype=torch.int32)
                 debug = torch.zeros(8, device=dev, dtype=torch.int32)
+                routed_counters = None
+                if replicas and ranks == 16:
+                    # The smallest tile bounds the scratch for every ordered use of this plan.
+                    tiles = max_tiles_for(MAX_JOIN_TOKENS, local_experts, min(SUPPORTED_N_TILES))
+                    routed_counters = torch.zeros((2, tiles), device=dev, dtype=torch.int32)
                 addresses = {
                     (a.kind, a.two_shot): _Addresses(
                         local.data_ptr() + a.offset,
@@ -214,6 +221,7 @@ class CollectiveResidualPlan:
             control,
             (handle, local, multicast, peers, ctl),
             debug,
+            routed_counters,
             MappingProxyType(addresses),
             MappingProxyType(launchers),
         )

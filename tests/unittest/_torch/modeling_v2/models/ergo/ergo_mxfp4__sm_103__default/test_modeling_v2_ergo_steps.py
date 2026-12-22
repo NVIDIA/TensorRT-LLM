@@ -414,7 +414,7 @@ def test_attention_tp_join_reads_the_completed_shared_rows(monkeypatch, tokens):
     target._decode_expert_plan = SimpleNamespace(
         routed_rows=lambda data, *args: (_as(_ROUTED, data), None)
     )
-    plan = SimpleNamespace(local_offset=0, fold_limit=27, eps=1e-6, moe=join)
+    plan = SimpleNamespace(local_offset=0, fold_limit=27, eps=1e-6, moe=join, routed_counters=None)
     collective = plan if tokens <= 36 else None
     routed, result = target._moe_feed_forward(
         target._layers[1],

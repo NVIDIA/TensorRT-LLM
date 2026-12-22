@@ -11,6 +11,7 @@ import torch.distributed as dist
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.collective_residual_plan import (
     CollectiveResidualPlan,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.paged_verify_launch import QUERY_ROWS
 from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.comm.ergo_collective_join import (
     ExpertShard,
@@ -136,6 +137,21 @@ def check_experts(plan, replicas):
         tail = (shared, shared_norm, *stream)
         ergo_collective_experts.is_valid(*args, packed, *tail, **kw)
         out = ergo_collective_experts(*args, packed, *tail, **kw)
+        if replicas and plan.ranks == 16 and t == QUERY_ROWS:
+            counters = plan.routed_counters
+            assert counters is not None
+            # All nine rows hit each selected expert, forcing a second tile on alternate owners.
+            other = torch.arange(ids.shape[1], device=ids.device, dtype=ids.dtype) * n + n // 2
+            slots = ergo_replica_slots(other.expand_as(ids).contiguous(), plan.rank, plan.ranks)
+            alternate = (plan, expert_plan, xq, slots, weights)
+            changed = ergo_collective_experts(*alternate, packed, *tail, **kw)
+            snapshot = counters.clone()
+            repeated = ergo_collective_experts(*args, packed, *tail, **kw)
+            assert not snapshot.any() and not counters.any()
+            expected = ergo_collective_experts.reference(*alternate, checkpoint, *tail, **kw)
+            _compare(changed, expected, moe=True)
+            for first, last in zip(out, repeated, strict=True):
+                assert torch.equal(first.view(torch.uint8), last.view(torch.uint8))
         ref = ergo_collective_experts.reference(*args, checkpoint, *tail, **kw)
         _compare(out, ref, moe=True)
 
