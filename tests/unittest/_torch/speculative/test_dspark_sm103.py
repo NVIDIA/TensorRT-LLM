@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 V4.1 draft kernels."""
+"""SM103 DSpark draft kernels."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -76,8 +76,8 @@ def test_draft_warmup_preserves_expert_count(ep):
 )
 @pytest.mark.parametrize("add", [False, True])
 def test_post_collapse_norm(add):
-    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.draft_glue_track2 import (
-        dspark_head_close,
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.head_post_norm import (
+        dspark_head_post_norm,
     )
 
     m, h = 256, 5120
@@ -89,7 +89,7 @@ def test_post_collapse_norm(add):
     want = norm(
         mHC.collapse(mhc_post_update(x if shared is None else x + shared, res, post, comb), pre)
     )
-    got = dspark_head_close(x, res, post, comb, pre, norm.weight, 1e-6, addend=shared)
+    got = dspark_head_post_norm(x, res, post, comb, pre, norm.weight, 1e-6, addend=shared)
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 

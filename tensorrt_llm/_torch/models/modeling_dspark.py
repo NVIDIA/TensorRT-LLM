@@ -4254,7 +4254,7 @@ class DSv4DSparkDraftModel(nn.Module):
         return tokens
 
     def _fuses_local_moe_boundary(self, x: torch.Tensor, rows: int) -> bool:
-        """Fold the V4.1 draft post update into the next stage or the final local norm."""
+        """Fold the draft post update into the next stage or the final local norm."""
         return (
             self.uses_lagged_pre
             and IS_CUTLASS_DSL_AVAILABLE
@@ -4388,7 +4388,9 @@ class DSv4DSparkDraftModel(nn.Module):
             *lead, hc, hidden = block_hidden.shape
             rows = block_hidden.numel() // (hc * hidden)
             if deferred.allreduce is None:
-                from ..attention.kernels.blackwell.dspark.draft_glue_track2 import dspark_head_close
+                from ..attention.kernels.blackwell.dspark.head_post_norm import (
+                    dspark_head_post_norm,
+                )
 
                 x = deferred.x
                 addend = None
@@ -4396,7 +4398,7 @@ class DSv4DSparkDraftModel(nn.Module):
                     x, addend = x.routed, x.shared
                 elif not isinstance(x, torch.Tensor):
                     x = x.finalize()
-                normalized = dspark_head_close(
+                normalized = dspark_head_post_norm(
                     x,
                     block_hidden.reshape(rows, hc, hidden),
                     deferred.post_mix,

@@ -225,7 +225,7 @@ K64_O_FREE = 29  # 7: 29..35
 K64_NUM_BARS = 36
 
 
-class DSparkAttentionSM103V4_K64:
+class DSparkAttentionSM103K64:
     """SM103 BF16 attention with FP32 accumulators and a 128-token window."""
 
     def __init__(self, pdl: bool) -> None:
@@ -1233,6 +1233,6 @@ class DSparkAttentionSM103V4_K64:
             cute.arch.cp_async_bulk_wait_group(0, read=False)
 
 
-DSparkAttentionSM103V4_K64.kernel.set_name_prefix(
-    DSparkAttentionSM103V4_K64.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+DSparkAttentionSM103K64.kernel.set_name_prefix(
+    DSparkAttentionSM103K64.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )

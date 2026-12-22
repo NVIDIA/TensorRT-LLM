@@ -116,11 +116,9 @@ def _compile_dspark_attention(
     # the returned stream is not part of the compiled TVM-FFI launch ABI.
     torch.cuda.current_stream()
     if high_batch:
-        from ..attention.kernels.blackwell.dspark.attention_sm103_v4 import (
-            DSparkAttentionSM103V4_K64,
-        )
+        from ..attention.kernels.blackwell.dspark.attention_sm103_k64 import DSparkAttentionSM103K64
 
-        wrapper = DSparkAttentionSM103V4_K64(use_pdl)
+        wrapper = DSparkAttentionSM103K64(use_pdl)
     else:
         hardware_info = cutlass_utils.HardwareInfo()
         max_active_clusters = hardware_info.get_max_active_clusters(2)

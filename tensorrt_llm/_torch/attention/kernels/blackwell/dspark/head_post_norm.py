@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Local V4.1 draft boundaries on SM103."""
+"""Fuse the draft head post update, collapse and RMSNorm on SM103."""
 
 import functools
 from typing import Optional
@@ -35,13 +35,13 @@ HC = 4
 VEC = 8
 
 
-class DSparkHeadClose64Kernel:
+class DSparkHeadPostNormKernel:
     """Fuse the last post update, collapse and RMSNorm without storing the four residual streams."""
 
     def __init__(self, hidden: int, threads_per_row: int, has_addend: bool, use_pdl: bool):
         if hidden % (VEC * threads_per_row) != 0:
             raise ValueError(
-                f"DSparkHeadClose64Kernel requires hidden ({hidden}) divisible by "
+                f"DSparkHeadPostNormKernel requires hidden ({hidden}) divisible by "
                 f"{VEC * threads_per_row}"
             )
         self.H = hidden
@@ -187,15 +187,15 @@ class DSparkHeadClose64Kernel:
             griddepcontrol_launch_dependents()
 
 
-DSparkHeadClose64Kernel.kernel.set_name_prefix(
-    DSparkHeadClose64Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+DSparkHeadPostNormKernel.kernel.set_name_prefix(
+    DSparkHeadPostNormKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
 
 
 @functools.cache
-def _compile_head_close(hidden: int, has_addend: bool, use_pdl: bool):
+def _compile_head_post_norm(hidden: int, has_addend: bool, use_pdl: bool):
     m_sym = cute.sym_int()
-    k = DSparkHeadClose64Kernel(hidden, 64, has_addend, use_pdl)
+    k = DSparkHeadPostNormKernel(hidden, 64, has_addend, use_pdl)
 
     def matrix(dtype, cols):
         return cute.runtime.make_fake_compact_tensor(
@@ -221,7 +221,7 @@ def _compile_head_close(hidden: int, has_addend: bool, use_pdl: bool):
     )
 
 
-def dspark_head_close(
+def dspark_head_post_norm(
     x: torch.Tensor,
     residual: torch.Tensor,
     post_mix: torch.Tensor,
@@ -239,7 +239,7 @@ def dspark_head_close(
     out = torch.empty_like(x.reshape(m, hidden), memory_format=torch.contiguous_format)
     if m == 0:
         return out
-    fn = _compile_head_close(hidden, addend is not None, get_env_enable_pdl())
+    fn = _compile_head_post_norm(hidden, addend is not None, get_env_enable_pdl())
     fn(
         x.reshape(m, hidden).contiguous(),
         None if addend is None else addend.reshape(m, hidden).contiguous(),
