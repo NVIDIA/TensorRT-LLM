@@ -4117,9 +4117,11 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
     sink = torch.zeros(heads)
     plans = []
 
+    seen_workspaces = []
+
     class Paged:
         def __init__(self, workspace, **kwargs):
-            pass
+            seen_workspaces.append(workspace)
 
         def plan(self, qo, indptr, page_indices, *args, **kwargs):
             plans.append(qo.numel() - 1)
@@ -4184,7 +4186,7 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
         assert helper._paged_plans[key(1)] is generation
         assert plans == [3, 1, 6, 7, 2, 4, 5]
 
-        # Multiple CSA2FlashInfer layer instances share one per-device workspace.
+        # Multiple CSA2FlashInfer layer instances on the same stream share one workspace tensor.
         second_helper = CSA2FlashInfer()
         second_helper.attention = helper.attention
         selection[0] = torch.arange(2 * width, dtype=torch.int32).reshape(2, width) % 7
@@ -4195,6 +4197,39 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
         )
         assert second_helper._workspaces is helper._workspaces
         assert len(CSA2FlashInfer._shared_workspaces) == 1
+        assert len(seen_workspaces) >= 2
+        assert all(ws is seen_workspaces[0] for ws in seen_workspaces)
+        # Distinct execution streams on the same CUDA device stay isolated.
+        stream_id = [101]
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(
+            torch.cuda,
+            "current_stream",
+            lambda _dev=None: SimpleNamespace(cuda_stream=stream_id[0]),
+        )
+        ws_cpu = CSA2FlashInfer._get_workspace(torch.device("cpu"))
+        assert ws_cpu is seen_workspaces[0]
+        assert CSA2FlashInfer._workspace_key(torch.device("cuda", 0)) == (
+            torch.device("cuda", 0),
+            101,
+        )
+        orig_empty = torch.empty
+        monkeypatch.setattr(
+            torch,
+            "empty",
+            lambda *args, device=None, **kwargs: orig_empty(*args, device="cpu", **kwargs),
+        )
+        ws_stream1 = CSA2FlashInfer._get_workspace(torch.device("cuda", 0))
+        stream_id[0] = 202
+        assert CSA2FlashInfer._workspace_key(torch.device("cuda", 0)) == (
+            torch.device("cuda", 0),
+            202,
+        )
+        ws_stream2 = CSA2FlashInfer._get_workspace(torch.device("cuda", 0))
+        assert ws_stream1 is not ws_stream2
+        assert len(CSA2FlashInfer._shared_workspaces) == 3
+        CSA2FlashInfer.release_shared_workspaces(device_index=0)
+        assert list(CSA2FlashInfer._shared_workspaces) == [(torch.device("cpu"), 0)]
     finally:
         CSA2FlashInfer.release_shared_workspaces()
         assert len(CSA2FlashInfer._shared_workspaces) == 0

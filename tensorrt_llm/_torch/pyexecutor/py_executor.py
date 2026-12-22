@@ -4324,7 +4324,10 @@ class PyExecutor:
             csa2_fi = getattr(csa2_backend, "CSA2FlashInfer",
                               None) if csa2_backend else None
             if csa2_fi is not None:
-                csa2_fi.release_shared_workspaces(device_index=device_index)
+                # Last live executor in the process is closing: release workspaces
+                # across all devices so entries from earlier executors on other
+                # devices are not stranded.
+                csa2_fi.release_shared_workspaces()
 
     def can_enqueue_requests(self) -> bool:
         """

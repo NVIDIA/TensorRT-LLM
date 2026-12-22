@@ -1438,34 +1438,45 @@ class CSA2FlashMLA(CSA2ComputeCapabilities):
 class CSA2FlashInfer(CSA2ComputeCapabilities):
     """Module-owned FlashInfer plans and selected-row attention execution."""
 
-    # Layers execute sequentially on a device and disable split-KV, so every
-    # CSA2FlashInfer instance on a device shares one 8 MiB scratch workspace.
-    _shared_workspaces: dict[torch.device, torch.Tensor] = {}
+    # Layers execute sequentially on a (device, stream) pair and disable split-KV,
+    # so CSA2FlashInfer instances on the same stream share one 8 MiB workspace while
+    # concurrent executors on separate streams remain isolated.
+    _shared_workspaces: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+    @staticmethod
+    def _workspace_key(device: torch.device) -> tuple[torch.device, int]:
+        stream_handle = (
+            torch.cuda.current_stream(device).cuda_stream
+            if device.type == "cuda" and torch.cuda.is_available()
+            else 0
+        )
+        return (device, stream_handle)
 
     @classmethod
     def _get_workspace(cls, device: torch.device) -> torch.Tensor:
-        workspace = cls._shared_workspaces.get(device)
+        key = cls._workspace_key(device)
+        workspace = cls._shared_workspaces.get(key)
         if workspace is None:
             # Plans use fixed query geometry and disable split-KV.
             workspace = torch.empty(8 * 1024 * 1024, dtype=torch.uint8, device=device)
-            cls._shared_workspaces[device] = workspace
+            cls._shared_workspaces[key] = workspace
         return workspace
 
     @classmethod
     def release_shared_workspaces(cls, device_index: int | None = None) -> None:
-        """Release shared per-device FlashInfer scratch workspaces."""
+        """Release shared per-(device, stream) FlashInfer scratch workspaces."""
         from tensorrt_llm._torch.memory_buffer_utils import release_guard
 
         with release_guard():
             if device_index is None:
                 cls._shared_workspaces.clear()
                 return
-            for dev in [
-                d
-                for d in list(cls._shared_workspaces)
-                if d.type == "cuda" and (d.index == device_index or d.index is None)
+            for key in [
+                k
+                for k in list(cls._shared_workspaces)
+                if k[0].type == "cuda" and (k[0].index == device_index or k[0].index is None)
             ]:
-                cls._shared_workspaces.pop(dev, None)
+                cls._shared_workspaces.pop(key, None)
 
     @dataclass
     class _Plan:

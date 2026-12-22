@@ -805,6 +805,18 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             stream_handle=None: events.append(("o_a", device_index, stream_handle))
         ),
     )
+    csa2_backend_module = "tensorrt_llm._torch.attention.backends.sparse.csa2.backend"
+    monkeypatch.setitem(
+        sys.modules,
+        csa2_backend_module,
+        SimpleNamespace(
+            CSA2FlashInfer=SimpleNamespace(
+                release_shared_workspaces=lambda device_index=None: events.append(
+                    ("csa2_fi", device_index)
+                )
+            )
+        ),
+    )
     executor_cls = _extract_class(
         _TORCH_ROOT / "pyexecutor/py_executor.py",
         "PyExecutor",
@@ -848,10 +860,11 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("cache", 3, 99),
         ("o_a", 3, None),
         ("shared_act",),
+        ("csa2_fi", None),
     ]
     assert executor._terminal_model_engines == ()
 
-    # When another open executor exists in the process, shared activation buffers stay live.
+    # When another open executor exists in the process, process-wide shared buffers stay live.
     events.clear()
     live_executors[0] = True
     executor.release_rank_local_caches()

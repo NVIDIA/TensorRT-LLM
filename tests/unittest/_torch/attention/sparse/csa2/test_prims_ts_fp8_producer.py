@@ -2124,25 +2124,28 @@ def test_prims_ts_selection_bank_storage_capacity(monkeypatch: pytest.MonkeyPatc
     # Never smaller than the reserved context bank rows, whatever the requested capacity.
     retained = main_records_storage(arenas, device, 1).untyped_storage()
     assert retained.nbytes() == main_bank_reserved_rows() * 512
+    # Use compact capacities just above the 64 MiB reserved floor (128k rows) for
+    # the growth/retirement lifecycle check so peak test memory stays modest.
+    reserved = main_bank_reserved_rows()
     # Eager-only growth drops the uncaptured old allocation rather than retiring it.
-    rows, capacity = 768 * 512, 1024 * 512
-    large = main_records_storage(arenas, device, rows, capacity=capacity)
-    assert large.shape == (rows, 512) and large.data_ptr() != small.data_ptr()
-    assert large.untyped_storage().nbytes() == capacity * 512
+    large = main_records_storage(arenas, device, reserved + 1, capacity=reserved + 64)
+    assert large.shape == (reserved + 1, 512) and large.data_ptr() != small.data_ptr()
+    assert large.untyped_storage().nbytes() == (reserved + 64) * 512
     assert (_RETIRED_RECORDS_CACHE_KEY, device) not in arenas
     # Simulate CUDA Graph capture touching `large`, then grow past it: `large` must be retired.
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert main_records_storage(arenas, device, 192 * 512).data_ptr() == large.data_ptr()
+    assert main_records_storage(arenas, device, 16).data_ptr() == large.data_ptr()
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    larger_rows = 1536 * 512
-    larger = main_records_storage(arenas, device, larger_rows, capacity=2048 * 512)
+    larger = main_records_storage(arenas, device, reserved + 65, capacity=reserved + 128)
     assert larger.data_ptr() != large.data_ptr()
     retired = arenas.get((_RETIRED_RECORDS_CACHE_KEY, device), [])
     assert any(old.data_ptr() == large.data_ptr() for old in retired)
     clear_retired_main_arenas(arenas)
     assert (_RETIRED_RECORDS_CACHE_KEY, device) not in arenas
     # Smaller tiles then reuse the largest storage in place.
-    assert main_records_storage(arenas, device, 192 * 512).data_ptr() == larger.data_ptr()
+    assert main_records_storage(arenas, device, 16).data_ptr() == larger.data_ptr()
+    del small, retained, large, larger, retired
+    arenas.clear()
     with pytest.raises(ValueError, match="selection bank"):
         main_records_storage(arenas, device, main_records_rows_limit() + 1)
     base = workspace_reservation_bytes(device, 64, 640, 768)

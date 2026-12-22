@@ -710,7 +710,7 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     monkeypatch.setattr(
         csa2_backend_mod.CSA2FlashInfer,
         "_shared_workspaces",
-        {torch.device("cuda", 0): _fake_cuda(csa2_fi_addr, nbytes=size)},
+        {(torch.device("cuda", 0), 0): _fake_cuda(csa2_fi_addr, nbytes=size)},
     )
     bs_wrapper = SimpleNamespace(
         plan_state=SimpleNamespace(
