@@ -206,8 +206,15 @@ def _check(out: torch.Tensor, ref: torch.Tensor, call_args, label: str) -> None:
     assert cos > MIN_COSINE, f"lowest per-token cosine {cos:.5f}"
 
 
+@pytest.fixture(scope="module")
+def decode_expert_plan():
+    from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.routed_experts import DecodeExpertPlan
+
+    return DecodeExpertPlan.build(torch.device("cuda", torch.cuda.current_device()), 32)
+
+
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
-def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F811
+def test_certified_cells(cell, certifying, expert_weights, request) -> None:  # noqa: F811
     """Each cell under inference mode, as the engine runs every forward.
 
     The pattern of `LOCAL_ROUTES` gives every cell of three tokens or more a token with no
@@ -221,7 +228,17 @@ def test_certified_cells(cell, certifying, expert_weights) -> None:  # noqa: F81
     )
     ref = op.reference(*ref_args)
     with torch.inference_mode():
-        out = op(*call_args)
+        if spec.get("fused"):
+            plan = request.getfixturevalue("decode_expert_plan")
+            out = op(*call_args, decode_plan=plan)
+            torch.testing.assert_close(out, op(*call_args), rtol=0, atol=0)
+            from flashinfer import mxfp8_quantize
+
+            expert_input = mxfp8_quantize(call_args[0], False, enable_pdl=PDL)
+            from_bytes = op(expert_input, *call_args[1:], decode_plan=plan)
+            assert torch.equal(from_bytes.view(torch.uint8), out.view(torch.uint8))
+        else:
+            out = op(*call_args)
     assert out.shape[0] == (2 * tokens if spec["append"] else tokens)
     if spec["append"]:
         # One message: the sums, and the shared expert's rows copied behind them bit for bit.

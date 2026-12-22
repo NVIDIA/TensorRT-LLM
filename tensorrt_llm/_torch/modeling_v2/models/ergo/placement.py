@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Load-time contract for static expert replicas on two four-GPU trays."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+
+def placement_refusal(config: ModelConfig, layout: tuple[int, int, bool, int, int]) -> str | None:
+    """Return the unmet placement requirement, or None when the placement is executable."""
+    lb = config.moe_load_balancer
+    if lb is None:
+        return None
+    if lb.mode != "standard" or lb.layer_updates_per_iter or lb.warmup_placement is not None:
+        return "Ergo supports only fixed static expert slots, without placement updates or warmup swaps"
+    if layout != (8, 2, False, 1, 8):
+        return "static expert replicas require attention TP8 and MoE EP8 over two four-GPU nodes"
+    cfg = config.pretrained_config.to_dict()
+    if (
+        cfg.get("num_experts"),
+        cfg.get("num_experts_per_tok"),
+        cfg.get("moe_intermediate_size"),
+    ) != (256, 8, 4096):
+        return (
+            "static expert replicas require 256 experts, top-8 routing and intermediate size 4096"
+        )
+    if lb.num_slots != 512 or lb.initial_global_assignments is None:
+        return "static expert replicas require 512 slots with explicit owner and left-neighbor assignments"
+    local = 32
+    expected = [
+        expert
+        for rank in range(8)
+        for owner in (rank, (rank - 1) % 8)
+        for expert in range(owner * local, (owner + 1) * local)
+    ]
+    if cfg.get("num_dense_blocks") != 1 or cfg.get("num_hidden_layers") != 64:
+        return "static expert replicas require one dense layer followed by 63 routed layers"
+    layers = range(1, 64)
+    assignments = lb.initial_global_assignments
+    if set(assignments) != set(layers) or any(assignments[i] != expected for i in layers):
+        return "each routed layer must place this rank's own experts before its left neighbor's experts"
+    return None
