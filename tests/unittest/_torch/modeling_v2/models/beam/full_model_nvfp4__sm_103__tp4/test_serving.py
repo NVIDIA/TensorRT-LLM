@@ -4,7 +4,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -377,15 +377,84 @@ def _mtp():
         (lambda: _dflash(max_draft_len=15), None, "max_draft_len 15, not 7"),
         (lambda: _dflash(max_draft_len=3), None, "max_draft_len 3, not 7"),
         (lambda: _dflash(draft_len_schedule={1: 7, 4: 3}), None, "draft_len_schedule"),
+        (lambda: _dflash(max_concurrency=4), None, "draft_len_schedule"),
         (lambda: _dflash(use_rejection_sampling=True), None, "rejection sampling"),
         (lambda: _dflash(speculative_model=None), None, "drafter checkpoint"),
         (lambda: _mtp(), None, "is not DFlash"),
     ],
-    ids=["vanilla", "fa4", "k15", "k3", "schedule", "rejection", "no-drafter", "mtp"],
+    ids=[
+        "vanilla",
+        "fa4",
+        "k15",
+        "k3",
+        "schedule",
+        "max-concurrency",
+        "rejection",
+        "no-drafter",
+        "mtp",
+    ],
 )
 def test_route_refuses_other_speculation_clearly(spec, args, reason):
     with pytest.raises(NoTarget, match=reason):
         _route(_beam_config(), _mapping(), (10, 3), spec(), None, llm_args=args)
+
+
+def test_dflash_zero_drafts_verifies_one_row_per_request():
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import modeling
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm.mapping import Mapping
+
+    # The acceptance-rate gate can reduce K to zero. One-engine DFlash keeps
+    # speculative metadata and still samples the pending row of each request.
+    spec = _dflash(acceptance_rate_window_size=4, acceptance_rate_threshold=0.5)
+    assert routing.speculation_refusal(spec) is None
+    assert spec.spec_dec_mode.use_one_engine()
+    metadata = SpecMetadata(
+        max_num_requests=2,
+        max_draft_len=spec.max_draft_len,
+        max_total_draft_tokens=spec.max_total_draft_tokens,
+        spec_dec_mode=spec.spec_dec_mode,
+        runtime_draft_len=0,
+        runtime_tokens_per_gen_step=spec.get_runtime_tokens_per_gen_step(0),
+        gather_ids=torch.arange(2),
+    )
+    attention = SimpleNamespace(
+        num_seqs=2,
+        num_contexts=0,
+        num_tokens=2,
+        kv_cache_manager=None,
+        has_spec_dec_saved_state=False,
+    )
+    target = SimpleNamespace(
+        spec_worker=DFlashWorker(spec, Mapping()),
+        _verify=modeling.VerifyTarget(Mock()),
+        extra_kv_tokens=0,
+        draft_model=Mock(),
+    )
+    logits = torch.tensor([[1.0, 4.0], [3.0, 2.0]])
+    with patch.object(target._verify, "_run", return_value=(logits, torch.zeros(2, 4))) as run:
+        result = modeling.ModelingV2BeamFullModelNvfp4Sm103Tp4.forward(
+            target, attention, torch.tensor([11, 22]), torch.tensor([5, 8]), spec_metadata=metadata
+        )
+    assert run.call_args.kwargs["generation_rows"] == 1
+    assert run.call_args.kwargs["gather_ids"] is metadata.gather_ids
+    assert result["new_tokens"].tolist() == [[1], [0]]
+    assert result["new_tokens_lens"].tolist() == [1, 1]
+    assert result["next_draft_tokens"].shape == (2, 0)
+    target.draft_model.assert_not_called()
+
+
+def test_dflash_missing_metadata_fails_before_verification():
+    from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.modeling import (
+        ModelingV2BeamFullModelNvfp4Sm103Tp4 as Target,
+    )
+
+    target = SimpleNamespace(spec_worker=Mock(), _verify=Mock())
+    with pytest.raises(ValueError, match="DFlash.*no speculative metadata"):
+        Target.forward(target, Mock(), torch.tensor([11]), spec_metadata=None)
+    target._verify.forward.assert_not_called()
+    target.spec_worker.assert_not_called()
 
 
 _TARGET_CONFIG = {"hidden_size": 5120, "vocab_size": 151936}
