@@ -176,11 +176,13 @@ class SessionInputSpec(StrictBaseModel):
     dtype: Optional[torch.dtype] = None
     shape: Optional[Tuple[int, ...]] = None
     policy: Literal["queued", "live"] = "queued"
-    validator: Optional[Callable[[SessionInputValue], None]] = None
+    # After mismatch(), the validator only needs to handle the declared type and None.
+    validator: Optional[Callable[[Any], None]] = None
+    # Keep the raw default for mismatch(). Pydantic can otherwise convert a tuple to a list.
     default: SkipValidation[SessionInputValue] = None
     description: Optional[str] = None
 
-    def mismatch(self, value: SessionInputValue) -> Optional[str]:
+    def mismatch(self, value: object) -> Optional[str]:
         """Why ``value`` is not of the declared type, or ``None`` when it is.
         ``None`` is never a mismatch: it stands for a value left unset."""
         if self.type != "tensor":
