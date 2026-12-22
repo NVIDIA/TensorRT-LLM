@@ -18318,6 +18318,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 m, n, k = a_tensor.shape[0], b_tensor.shape[0], a_tensor.shape[
                     1]
 
+                # The wrapper builds packed layouts from raw pointers. The
+                # untuned TMA path also needs 16-byte FP8 and FP16/BF16 rows.
+                if not a_tensor.is_contiguous() or not b_tensor.is_contiguous():
+                    raise ValueError("FP8 GEMM inputs must be contiguous")
+                if k % 16 or n % 8:
+                    raise ValueError(
+                        "FP8 GEMM requires 16-byte aligned rows: K must be a "
+                        "multiple of 16 and N a multiple of 8")
+
                 # TVM FFI cache hits pass raw addresses and bypass make_ptr.
                 a_addr = a_tensor.data_ptr()
                 b_addr = b_tensor.data_ptr()

@@ -307,6 +307,20 @@ def test_rubin_fp8_direct_store_cache(two_cta: bool, use_tvm_ffi: bool,
     check(full_m // 2, 256)
     assert len(builds) == len(runner.kernel_cache) == 2
 
+    # Aligned pointers alone do not guarantee packed input rows.
+    for bad_a, bad_b in ((a[::2], b), (a[:full_m], b[::2]),
+                         (a[:1].expand(full_m, k), b)):
+        with pytest.raises(ValueError, match="contiguous"):
+            runner.forward([bad_a, bad_b, scale, scale], tactic)
+
+    # The default TMA tactic bypasses can_implement.
+    for bad_a, bad_b in ((a[:full_m], b[:129]),
+                         (a[:full_m, :k - 8].contiguous(),
+                          b[:, :k - 8].contiguous())):
+        with pytest.raises(ValueError, match="16-byte aligned rows"):
+            runner.forward([bad_a, bad_b, scale, scale], -1)
+    assert len(builds) == 2
+
     # The cached TVM FFI path also requires aligned input pointers.
     if use_tvm_ffi:
         bad_a = a.flatten()[1:1 + full_m * k].view(full_m, k)

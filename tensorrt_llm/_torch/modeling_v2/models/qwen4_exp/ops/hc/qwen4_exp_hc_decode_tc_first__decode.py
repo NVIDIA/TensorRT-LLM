@@ -397,7 +397,7 @@ class HcDecodeTcFirstKernel:
         cute.arch.cluster_arrive_relaxed()
         if tidx == 0:
             cute.arch.mbarrier_arrive_and_expect_tx(
-                storage.recv_full, self.ks * self._rows_of(kr, nreal) * self.p_stride * 4
+                storage.recv_full, (self.ks - 1) * self._rows_of(kr, nreal) * self.p_stride * 4
             )
 
         if warp_idx == self.tma_warp_id:
@@ -495,16 +495,19 @@ class HcDecodeTcFirstKernel:
             tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
             tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
             # 32dp32b: warp w reads TMEM lanes [32w, 32w + 32), so this thread holds accumulator
-            # row `tidx`. Rows are staged in row order in the operand ring (dead once the
-            # accumulator is complete), so each owner's rows are one contiguous block.
+            # row `tidx`. Local rows already have the correct offset in slice `kr` of sP.
+            # Stage only remote rows in the operand ring for the cross-CTA bulk copies.
             send_base = cutlass.Int32(sA.iterator.toint())
+            target_base = send_base
+            if tidx // self.rows_per == kr:
+                target_base = p_base
             acc_pipeline.consumer_wait(acc_consumer_state)
             for sub in cutlass.range_constexpr(self.bn // self.epi_cols):
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, sub)], tTR_rAcc)
                 if tidx < nreal:
                     for q in cutlass.range_constexpr(self.epi_cols // 4):
                         _sts_v4_f32(
-                            send_base + (tidx * self.p_stride + sub * self.epi_cols + 4 * q) * 4,
+                            target_base + (tidx * self.p_stride + sub * self.epi_cols + 4 * q) * 4,
                             tTR_rAcc[4 * q],
                             tTR_rAcc[4 * q + 1],
                             tTR_rAcc[4 * q + 2],
@@ -524,10 +527,10 @@ class HcDecodeTcFirstKernel:
             # Peers' `recv_full` are initialized (the start-up barrier; warp-aligned wait).
             cute.arch.cluster_wait()
             if tidx == 0:
-                # One bulk copy per owner (this CTA included): its rows, into its block `kr`.
+                # Bulk copies require a destination in a different CTA.
                 for o in cutlass.range_constexpr(self.ks):
                     rows_o = self._rows_of(o, nreal)
-                    if rows_o > 0:
+                    if (rows_o > 0) & (kr != o):
                         _bulk_to_peer(
                             p_base + kr * self.rows_per * self.p_stride * 4,
                             send_base + o * self.rows_per * self.p_stride * 4,
@@ -538,8 +541,8 @@ class HcDecodeTcFirstKernel:
         else:
             cute.arch.cluster_wait()
 
-        # Every K slice's partial of this CTA's rows is local once `recv_full` completes;
-        # no DSMEM access follows (a CTA may exit once its own copies have read their source).
+        # All six warps read the local stores. recv_full tracks only peer copies.
+        cute.arch.sync_threads()
         cute.arch.mbarrier_wait(storage.recv_full, 0)
 
         # This CTA's rows [kr * rows_per, ...) of the tile's real rows, in 4-column groups,

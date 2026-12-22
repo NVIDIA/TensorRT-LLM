@@ -55,6 +55,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from .argmax_epilogue import (GREEDY_TEMPERATURE_THRESHOLD, LOG2_E,
                               argmax_add_base_fold_fast_row,
@@ -2498,10 +2499,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                         epilog_threads = 32 * (self.indexer_transform_warps
                                                if self.indexer_q_fusion else
                                                len(self.epilog_warp_id))
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=epilog_threads,
-                        )
+                        self._sync_epilogue(epilog_threads)
 
                         #
                         # TMA store C to global memory
@@ -2538,10 +2536,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                 # Fence and barrier to make sure shared memory store is visible to TMA store
                                 c_pipeline.producer_commit()
                                 c_pipeline.producer_acquire()
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=epilog_threads,
-                        )
+                        self._sync_epilogue(epilog_threads)
 
                     #
                     # Async arrive accumulator buffer empty
@@ -2656,10 +2651,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     for subtile_idx in cutlass.range(subtile_cnt):
                         c_buffer = ((num_prev_subtiles + subtile_idx) %
                                     self.num_c_stage)
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=transform_threads,
-                        )
+                        self._sync_epilogue(transform_threads)
                         self._indexer_q_transform_rows(
                             sC,
                             c_buffer,
@@ -2674,15 +2666,23 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             mPositionIds,
                             mCosSinCache,
                         )
-                        cute.arch.barrier(
-                            barrier_id=self.epilog_sync_bar_id,
-                            number_of_threads=transform_threads,
-                        )
+                        self._sync_epilogue(transform_threads)
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
 
         if cutlass.const_expr(not self.early_pdl):
             griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _sync_epilogue(self, threads: cutlass.Constexpr) -> None:
+        # Extra indexer warps join the same barrier from a separate branch.
+        if cutlass.const_expr(self.indexer_q_fusion
+                              and self.indexer_transform_warps > 4):
+            prims.barrier_cta_sync(self.epilog_sync_bar_id,
+                                   thread_count=threads)
+        else:
+            cute.arch.barrier(barrier_id=self.epilog_sync_bar_id,
+                              number_of_threads=threads)
 
     @cute.jit
     def _load_argmax_base_chunk64(
