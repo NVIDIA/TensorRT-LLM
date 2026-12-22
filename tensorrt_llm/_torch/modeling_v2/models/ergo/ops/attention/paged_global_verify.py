@@ -30,6 +30,7 @@ class PagedGlobalVerify(OpWrapper):
         ),
         Cell(why="two requests cross different physical pages", spec={"lengths": (35, 65)}),
         Cell(why="inactive graph lane beside a full verify block", spec={"lengths": (0, 9)}),
+        Cell(why="all TP8 verification lanes are padding", spec={"lengths": (0, 0, 0)}),
     )
 
     def __call__(
