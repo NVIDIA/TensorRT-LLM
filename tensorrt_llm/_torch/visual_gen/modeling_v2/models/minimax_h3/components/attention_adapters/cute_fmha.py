@@ -89,19 +89,18 @@ def _validate_valid_seq_len(valid_seq_len: object, max_keys: int) -> int:
 
 
 def _log_dit_attn_active() -> None:
-    if not torch.compiler.is_compiling():
-        logger.info_once(
-            "MiniMax-H3 CUTEDSL attention dispatches eligible dense BF16 calls to h3_dit_attn_cute.",
-            key=("h3_cute_dit_attn", "active"),
-        )
+    logger.info_once(
+        "MiniMax-H3 CUTEDSL attention dispatches eligible dense BF16 calls to h3_dit_attn_cute.",
+        key=("h3_cute_dit_attn", "active"),
+    )
 
 
+@torch.compiler.disable
 def _log_dit_attn_fallback(reason: str) -> None:
-    if not torch.compiler.is_compiling():
-        logger.info_once(
-            f"MiniMax-H3 CUTEDSL attention falls back from h3_dit_attn_cute: {reason}.",
-            key=("h3_cute_dit_attn", "fallback", reason),
-        )
+    logger.info_once(
+        f"MiniMax-H3 CUTEDSL attention falls back from h3_dit_attn_cute: {reason}.",
+        key=("h3_cute_dit_attn", "fallback", reason),
+    )
 
 
 class H3CuteFMHAAttention(H3AdapterBase):
@@ -169,7 +168,8 @@ class H3CuteFMHAAttention(H3AdapterBase):
             runtime=runtime,
         )
         if adapter.is_dense and torch.cuda.is_available():
-            adapter._dit_attn_available(torch.device("cuda", torch.cuda.current_device()))
+            if not adapter._dit_attn_available(torch.device("cuda", torch.cuda.current_device())):
+                _log_dit_attn_fallback("h3_dit_attn_cute is unavailable on this device")
         return adapter
 
     def __init__(
@@ -222,6 +222,7 @@ class H3CuteFMHAAttention(H3AdapterBase):
             return 0
         return h3_dit_attn_cute.tail_split_rows(q, k_real, v_real)
 
+    @torch.compiler.disable
     def _run_dit_attn_forward(
         self,
         q: torch.Tensor,
@@ -231,6 +232,7 @@ class H3CuteFMHAAttention(H3AdapterBase):
         v_real: torch.Tensor,
         keys: int,
     ) -> torch.Tensor:
+        _log_dit_attn_active()
         cache = self._dit_cache()
         main_rows = self._tail_split_rows(q, k_real, v_real)
         if main_rows == 0:
@@ -277,6 +279,7 @@ class H3CuteFMHAAttention(H3AdapterBase):
             )
         return None
 
+    @torch.compiler.disable
     def forward_last_head_apart(
         self,
         q: torch.Tensor,
@@ -379,7 +382,6 @@ class H3CuteFMHAAttention(H3AdapterBase):
                     q, k_real, v_real, softmax_scale=self.scale, check_available=False
                 )
                 if reason is None:
-                    _log_dit_attn_active()
                     return self._run_dit_attn_forward(q, k, v, k_real, v_real, keys)
                 _log_dit_attn_fallback(reason)
             else:

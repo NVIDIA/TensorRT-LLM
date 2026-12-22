@@ -560,6 +560,7 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
         )
         cute_forward = cute_candidate.forward_push if push else cute_candidate.forward
         cute_compiled = torch.compile(cute_forward)
+        cutedsl_ce_outputs = 0
         for cute_kwargs in ({}, {"valid_seq_len": sequence - 3}, {"valid_seq_len": 1024}):
             valid_keys = cute_kwargs.get("valid_seq_len", sequence)
             cute_declined = (
@@ -573,8 +574,10 @@ def _logic_ce_output(rank: int, world_size: int, push: bool) -> None:
                     actual = call(forward, cute_kwargs)
                     assert exchange.ce_outputs == before + (not cute_declined), exchange.facts()
                     if not cute_declined:
+                        cutedsl_ce_outputs += 1
                         assert exchange.last_ce_copies == world_size - 1, exchange.facts()
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert cutedsl_ce_outputs >= 6, exchange.facts()
         del actual
         dist.barrier()
 

@@ -81,6 +81,35 @@ def _expected_certified(q: torch.Tensor, k: torch.Tensor, kv_len: int) -> torch.
     return (((q_max + 1.0) * (k_max + 1.0)) <= limit_sq).to(torch.int32)
 
 
+def _expected_retry_flags(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Compute exact per-CTA Pass-1 retry flags from float64 scores."""
+    q_len, kv_len, heads = q.shape[1], k.shape[1], q.shape[2]
+    weight_shift = kernel_mod._compute_weight_shift(kv_len)
+    group_tiles = (q_len + kernel_mod.CLUSTER_M - 1) // kernel_mod.CLUSTER_M
+    qh = q.transpose(1, 2).double()
+    kh = k.transpose(1, 2).double()
+    scores = (qh @ kh.transpose(-1, -2)) * kernel_mod.SCALE_LOG2 - weight_shift
+    row_max = scores.amax(dim=-1)
+    log2_total = row_max + torch.log2(torch.exp2(scores - row_max.unsqueeze(-1)).sum(dim=-1))
+    bad_row = (
+        (log2_total < math.log2(1e-20))
+        | (log2_total > math.log2(1e20))
+        | ~torch.isfinite(log2_total)
+    )[0]
+    flags = torch.zeros(heads * group_tiles * 2, dtype=torch.int32, device=q.device)
+    for h in range(heads):
+        for pair_idx in range(group_tiles):
+            base = pair_idx * kernel_mod.CLUSTER_M
+            for peer in (0, 1):
+                r0 = base + peer * kernel_mod.M
+                r1 = base + kernel_mod.PAIR_M + peer * kernel_mod.M
+                hit = (
+                    r0 < q_len and bool(bad_row[h, r0 : min(r0 + kernel_mod.M, q_len)].any())
+                ) or (r1 < q_len and bool(bad_row[h, r1 : min(r1 + kernel_mod.M, q_len)].any()))
+                flags[(h * group_tiles + pair_idx) * 2 + peer] = int(hit)
+    return flags
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("capability", "supported"),
@@ -191,6 +220,7 @@ def test_tail_split_rows_derives_boundaries_from_sm_count(
 
 @pytest.mark.cpu_only
 def test_norm_limit_sq_bounds_certified_exponents():
+    assert kernel_mod._CERT_EXP_BOUND <= 125
     for kv_len in (128, 2048, 32769, 37912, 65536):
         shift = kernel_mod._compute_weight_shift(kv_len)
         limit_sq = kernel_mod._compute_norm_limit_sq(shift)
@@ -269,6 +299,14 @@ def test_op_wrapper_signature_parity_for_is_valid_and_reference(monkeypatch):
     q_c, k_c, v_c, out_c = (t.as_subclass(_FakeCuda) for t in (q, k, v, out))
     with pytest.raises(AssertionError, match="must not overlap q"):
         h3_dit_attn_cute.is_valid(q_c, k_c, v_c, out=q_c)
+    # Disjoint head slices from one allocation are valid; partially overlapping slices are rejected.
+    shared_buf = torch.randn((1, 8, 4, kernel_mod.D), dtype=torch.bfloat16)
+    q_slice = shared_buf[:, :, :2, :].as_subclass(_FakeCuda)
+    out_disjoint = shared_buf[:, :, 2:, :].as_subclass(_FakeCuda)
+    out_partial = shared_buf[:, :, 1:3, :].as_subclass(_FakeCuda)
+    h3_dit_attn_cute.is_valid(q_slice, k_c, v_c, out=out_disjoint)
+    with pytest.raises(AssertionError, match="must not overlap q"):
+        h3_dit_attn_cute.is_valid(q_slice, k_c, v_c, out=out_partial)
 
     monkeypatch.setattr(
         "tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.dit_attn_cute.run_dit_attn_cute",
@@ -465,6 +503,12 @@ def test_h3_cute_adapter_dispatch_and_fallback_gates(monkeypatch):
         dense.forward(q_long, q_long, q_long, valid_seq_len=4090)
         assert dit_calls == [(4096, 4090)]
 
+        # Quantized and skip-softmax modes route through cute_fmha and never dispatch to dit_attn.
+        quant.forward(q_long, q_long, q_long)
+        sparse.forward(q_long, q_long, q_long, timestep=torch.tensor([0.5]))
+        assert dit_calls == [(4096, 4090)]
+        assert cute_calls[-2:] == [(4096, 4096), (4096, 4096)]
+
         # Short-wave sequence declines CE (splitting adds a 2-CTA wave); wave-aligned accepts.
         assert dense.last_head_apart_decline(q_long, q_long[:, :4090]) is not None
         q_wave = _cuda_like(37888)
@@ -503,28 +547,24 @@ def test_h3_dit_attn_cute_matches_reference(cell):
     extreme = cell.spec["extreme"]
 
     gen = torch.Generator(device="cuda").manual_seed(17)
-    scale_factor = 40.0 if extreme else 1.0
-    q_buf = (
-        torch.randn(
-            (1, q_len, stride_heads, kernel_mod.D),
-            dtype=torch.bfloat16,
-            device="cuda",
-            generator=gen,
-        )
-        * scale_factor
+    q_buf = torch.randn(
+        (1, q_len, stride_heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
     )
-    k_buf = (
-        torch.randn(
-            (1, kv_len, stride_heads, kernel_mod.D),
-            dtype=torch.bfloat16,
-            device="cuda",
-            generator=gen,
-        )
-        * scale_factor
+    k_buf = torch.randn(
+        (1, kv_len, stride_heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
     )
     v_buf = torch.randn(
         (1, kv_len, stride_heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
     )
+    if extreme:
+        # Scale 2 of every 3 heads so persistent Pass-2 CTA pairs both run and skip interleaved items.
+        head_scales = torch.tensor(
+            [40.0 if (h % 3 != 0) else 0.5 for h in range(stride_heads)],
+            dtype=torch.bfloat16,
+            device="cuda",
+        ).view(1, 1, stride_heads, 1)
+        q_buf = q_buf * head_scales
+        k_buf = k_buf * head_scales
     q = q_buf[:, :, :heads]
     k = k_buf[:, :, :heads]
     v = v_buf[:, :, :heads]
@@ -534,6 +574,7 @@ def test_h3_dit_attn_cute_matches_reference(cell):
     cache = H3DitAttnCuteCache()
     out, flags = h3_dit_attn_cute(q, k, v, workspace_cache=cache, return_flags=True)
     ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
+    expected_flags = _expected_retry_flags(q, k)
     assert out.shape == q.shape and out.dtype == q.dtype
     assert cache.last_certified is not None
     cap = torch.cuda.get_device_capability(q.device)
@@ -542,14 +583,16 @@ def test_h3_dit_attn_cute_matches_reference(cell):
         assert torch.equal(cache.last_certified, expected_cert)
     else:
         assert torch.equal(cache.last_certified, torch.zeros_like(cache.last_certified))
+    assert torch.equal(flags[:-2], expected_flags)
     if extreme:
         assert int(flags[-1].item()) == 1
-        assert int(flags[:-2].sum().item()) > 0
+        assert 0 < int(flags[:-2].sum().item()) < flags[:-2].numel()
         # Reusing the same cache on a normal call resets flags[-1] cleanly to 0.
-        q_norm = q / scale_factor
-        k_norm = k / scale_factor
+        q_norm = q / 40.0
+        k_norm = k / 40.0
         _, flags2 = h3_dit_attn_cute(q_norm, k_norm, v, workspace_cache=cache, return_flags=True)
         assert int(flags2[-1].item()) == 0
+        assert int(flags2[:-2].sum().item()) == 0
     else:
         assert int(flags[-1].item()) == 0
         assert int(flags[:-2].sum().item()) == 0
@@ -562,8 +605,8 @@ def test_h3_dit_attn_cute_matches_reference(cell):
     reason="MiniMax-H3 CuTe-DSL 2-CTA attention requires Blackwell SM100 or SM103",
 )
 def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
-    """Verify norm certification (poly=True), skipped-norm reset (poly=False), and Pass-2 retry."""
-    q_len, kv_len, heads = 512, 256, 3
+    """Verify norm certification, skipped-norm reset, and both [1e-20, 1e20] retry window edges."""
+    q_len, kv_len, heads = 512, 256, 4
     weight_shift = kernel_mod._compute_weight_shift(kv_len)
     limit_sq = kernel_mod._compute_norm_limit_sq(weight_shift)
     # Target (norm_sq + 1)^2 == factor * limit_sq -> norm_sq = sqrt(factor * limit_sq) - 1.
@@ -578,27 +621,32 @@ def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
         (1, kv_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
     )
 
-    # Normalize every row to unit norm, then scale per head to exact 0.9x, 1.1x, and retry regimes.
     q_unit = (q.float() / q.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)).to(torch.bfloat16)
     k_unit = (k.float() / k.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)).to(torch.bfloat16)
     target_09 = math.sqrt(math.sqrt(0.9 * limit_sq) - 1.0)
     target_11 = math.sqrt(math.sqrt(1.1 * limit_sq) - 1.0)
-    q = q_unit.clone()
-    k = k_unit.clone()
+    q = q_unit * 0.5
+    k = k_unit * 0.5
     # Head 0: certified (0.9x limit), moderate scores -> Pass-1 polynomial, no retry.
     q[:, :, 0] = (q_unit[:, :, 0].float() * (target_09 * 0.2)).to(torch.bfloat16)
     k[:, :, 0] = (k_unit[:, :, 0].float() * (target_09 * 0.2)).to(torch.bfloat16)
     q[:, 0, 0] = (q_unit[:, 0, 0].float() * target_09).to(torch.bfloat16)
     k[:, 0, 0] = (k_unit[:, 0, 0].float() * target_09).to(torch.bfloat16)
     # Head 1: uncertified (1.1x limit), moderate dot products -> Pass-1 native exp2, no retry.
-    q[:, :, 1] = (q_unit[:, :, 1].float() * 0.5).to(torch.bfloat16)
-    k[:, :, 1] = (k_unit[:, :, 1].float() * 0.5).to(torch.bfloat16)
     q[:, 0, 1] = (q_unit[:, 0, 1].float() * target_11).to(torch.bfloat16)
-    k[:, 0, 1] = (k_unit[:, 0, 1].float() * target_11).to(torch.bfloat16)
-    k[:, 0, 1] = -q[:, 0, 1]  # keeps max score moderate while norm exceeds limit_sq
-    # Head 2: extreme aligned vectors -> uncertified AND overflows Pass-1 window -> Pass-2 retry.
-    q[:, :, 2] = (q_unit[:, :, 2].float() * 200.0).to(torch.bfloat16)
-    k[:, :, 2] = q[:, :kv_len, 2].clone()
+    k[:, 0, 1] = -q[:, 0, 1]
+    # Head 2: uncertified, overflows >1e20 on peer=1 only (row 128) -> sparse Pass-2 retry [0, 1].
+    q[:, :, 2] = 0.0
+    q[:, 128, 2] = (q_unit[:, 0, 2].float() * 200.0).to(torch.bfloat16)
+    k[:, :, 2] = (q_unit[:, 0:1, 2].float() * 200.0).to(torch.bfloat16)
+    # Head 3: certified (~0.65x limit), underflows <1e-20 on peer=0 only (row 0) -> [1, 0].
+    underflow_scale = 25.0
+    q[:, 0, 3] = (q_unit[:, 0, 3].float() * underflow_scale).to(torch.bfloat16)
+    k[:, :, 3] = (-q_unit[:, 0:1, 3].float() * underflow_scale).to(torch.bfloat16)
+    q[:, 1:, 3] = 0.0
+
+    expected_flags = _expected_retry_flags(q, k)
+    assert expected_flags.tolist() == [0, 0, 0, 0, 0, 1, 1, 0]
 
     cache = H3DitAttnCuteCache()
     out, flags = h3_dit_attn_cute(
@@ -606,22 +654,19 @@ def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
     )
     ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
     assert cache.last_certified is not None
-    assert cache.last_certified.tolist() == [1, 0, 0]
+    assert cache.last_certified.tolist() == [1, 0, 0, 1]
     assert int(flags[-1].item()) == 1
-    # Head 0 and head 1 CTAs stay on Pass 1; head 2 CTAs trigger Pass 2.
-    assert flags[0:4].tolist() == [0, 0, 0, 0]
-    assert sum(flags[4:6].tolist()) > 0
+    assert torch.equal(flags[:-2], expected_flags)
     _assert_bf16_rounding_bounds(out, ref, elem_scale)
 
     # Reusing the same dirty cache with use_polynomial=False skips norm scans, clears stale
-    # certified bits to [0, 0, 0], keeps Head 0/1 on Pass 1, and triggers Pass 2 on Head 2.
+    # certified bits to [0, 0, 0, 0], and triggers exact same sparse Pass-2 retries.
     out_nat, flags_nat = h3_dit_attn_cute(
         q, k, v, workspace_cache=cache, return_flags=True, use_polynomial=False
     )
-    assert cache.last_certified.tolist() == [0, 0, 0]
+    assert cache.last_certified.tolist() == [0, 0, 0, 0]
     assert int(flags_nat[-1].item()) == 1
-    assert flags_nat[0:4].tolist() == [0, 0, 0, 0]
-    assert sum(flags_nat[4:6].tolist()) > 0
+    assert torch.equal(flags_nat[:-2], expected_flags)
     _assert_bf16_rounding_bounds(out_nat, ref, elem_scale)
 
     # Subsequent normal call on the same cache cleanly resets flags[-1] to 0.
@@ -630,7 +675,7 @@ def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
     _, flags_clean = h3_dit_attn_cute(
         q_clean, k_clean, v, workspace_cache=cache, return_flags=True, use_polynomial=False
     )
-    assert cache.last_certified.tolist() == [0, 0, 0]
+    assert cache.last_certified.tolist() == [0, 0, 0, 0]
     assert int(flags_clean[-1].item()) == 0
     assert int(flags_clean[:-2].sum().item()) == 0
     cache.cleanup()
@@ -679,6 +724,21 @@ def test_h3_dit_attn_cute_dynamic_shapes_compile_once(monkeypatch):
         out = h3_dit_attn_cute(q, k, v, workspace_cache=cache)
         ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
         _assert_bf16_rounding_bounds(out, ref, elem_scale)
+    # Distinct Q/K/V/O row strides also reuse the single compiled binary.
+    q_ind = torch.randn(
+        (1, 512, 14, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+    )[:, :, :7]
+    k_ind = torch.randn(
+        (1, 512, 16, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+    )[:, :, :7]
+    v_ind = torch.randn(
+        (1, 512, 10, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+    )[:, :, :7]
+    o_buf = torch.empty((1, 512, 12, kernel_mod.D), dtype=torch.bfloat16, device="cuda")
+    o_ind = o_buf[:, :, :7]
+    h3_dit_attn_cute(q_ind, k_ind, v_ind, out=o_ind, workspace_cache=cache)
+    ref_ind, elem_ind = _float64_reference_and_elem_scale(q_ind, k_ind, v_ind)
+    _assert_bf16_rounding_bounds(o_ind, ref_ind, elem_ind)
     assert len(kernel_mod._compiled) == 1
     cache.cleanup()
 
@@ -801,6 +861,21 @@ def test_h3_cute_adapter_forward_and_last_head_apart_match_bit_for_bit():
         q[:, check_rows], k[:, :valid_seq_len], v[:, :valid_seq_len]
     )
     _assert_bf16_rounding_bounds(full[:, check_rows], ref, elem_scale)
+
+    # Verify torch.compile cleanly breaks at @torch.compiler.disable without tracing CuTe-DSL
+    # and still emits the active dispatch log.
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+    compiled_fwd = torch.compile(adapter.forward, fullgraph=False)
+    with (
+        patch.object(logger, "_appeared_keys", set()),
+        patch.object(logger, "log", wraps=logger.log) as emitted,
+        torch.inference_mode(),
+    ):
+        compiled_out = compiled_fwd(q, k, v, valid_seq_len=valid_seq_len)
+    assert torch.equal(compiled_out.view(torch.int16), full.view(torch.int16))
+    assert torch._dynamo.utils.counters["frames"].get("total", 0) <= 10
+    assert any("dispatches eligible dense BF16" in str(c) for c in emitted.call_args_list)
 
     cache = runtime.find_resource(H3DitAttnCuteCache)
     assert cache is not None and len(cache.workspaces) == 3

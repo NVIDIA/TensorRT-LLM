@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Literal, overload
+
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -41,6 +43,37 @@ def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
         return start, start
     span = sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) + 1
     return start, start + span * t.element_size()
+
+
+def _is_shd_head_slice(t: torch.Tensor) -> bool:
+    return (
+        t.ndim == 4
+        and t.shape[0] == 1
+        and t.shape[3] == D
+        and t.stride(3) == 1
+        and t.stride(2) == D
+        and (t.stride(1) % D) == 0
+        and t.stride(1) >= t.shape[2] * D
+    )
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    a0, a1 = _tensor_byte_span(a)
+    b0, b1 = _tensor_byte_span(b)
+    if a0 == a1 or b0 == b1 or a1 <= b0 or b1 <= a0:
+        return False
+    if _is_shd_head_slice(a) and _is_shd_head_slice(b):
+        elem = a.element_size()
+        row_a = a.stride(1) * elem
+        row_b = b.stride(1) * b.element_size()
+        if row_a == row_b and row_a > 0:
+            width_a = a.shape[2] * D * elem
+            width_b = b.shape[2] * D * b.element_size()
+            delta = b0 - a0
+            k_lo = max(-(a.shape[1] - 1), (-delta - width_b) // row_a + 1)
+            k_hi = min(b.shape[1] - 1, (-delta + width_a - 1) // row_a)
+            return k_lo <= k_hi
+    return True
 
 
 class H3DitAttnCuteCache:
@@ -97,7 +130,7 @@ class H3DitAttnCuteCache:
         key = (resolved, valid_keys)
         tensor = self.tail_lengths.get(key)
         if tensor is None:
-            tensor = torch.tensor([valid_keys], dtype=torch.int32, device=resolved)
+            tensor = torch.full((1,), valid_keys, dtype=torch.int32, device=resolved)
             self.tail_lengths[key] = tensor
         return tensor
 
@@ -123,8 +156,8 @@ class H3DitAttnCute(OpWrapper):
             dict(q_len=513, kv_len=500, heads=13, head_stride_heads=14, extreme=False),
         ),
         Cell(
-            "Pass-2 persistent multi-wave fallback with odd Q tile and 1-key tail",
-            dict(q_len=2816, kv_len=129, heads=32, head_stride_heads=32, extreme=True),
+            "Pass-2 persistent multi-wave fallback with odd Q tile, K/V ring wrap, and 1-key tail",
+            dict(q_len=2816, kv_len=641, heads=32, head_stride_heads=32, extreme=True),
         ),
     )
 
@@ -244,6 +277,32 @@ class H3DitAttnCute(OpWrapper):
         whole = -(-heads * clusters_per_head // num_clusters)
         return apart > whole
 
+    @overload
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        workspace_cache: H3DitAttnCuteCache | None = None,
+        return_flags: Literal[False] = False,
+        use_polynomial: bool | None = None,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        workspace_cache: H3DitAttnCuteCache | None = None,
+        return_flags: Literal[True],
+        use_polynomial: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
     def __call__(
         self,
         q: torch.Tensor,
@@ -339,10 +398,8 @@ class H3DitAttnCute(OpWrapper):
         assert abs(float(softmax_scale) - SCALE) <= 1e-6
         if out is not None:
             assert out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
-            o0, o1 = _tensor_byte_span(out)
             for name, inp in (("q", q), ("k", k), ("v", v)):
-                i0, i1 = _tensor_byte_span(inp)
-                assert not (i0 < o1 and o0 < i1), f"out must not overlap {name}"
+                assert not _tensors_overlap(inp, out), f"out must not overlap {name}"
 
 
 h3_dit_attn_cute = H3DitAttnCute()

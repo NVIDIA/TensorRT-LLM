@@ -40,6 +40,10 @@ WEIGHT_CHUNK = 16
 
 _SUPPORTED_CAPABILITIES = ((10, 0), (10, 3))
 _CERT_EXP_BOUND = 120
+_NORMAL_EXP2_MIN = -125
+_NORMAL_EXP2_MAX = 126
+if not (_NORMAL_EXP2_MIN <= -_CERT_EXP_BOUND and _CERT_EXP_BOUND <= _NORMAL_EXP2_MAX):
+    raise ValueError("_CERT_EXP_BOUND must stay inside normal_exp2_pair valid range [-125, 126].")
 _CERT_MARGIN = 1.125
 
 _CUTE_DSL_AVAILABLE = False
@@ -120,22 +124,16 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
     @dsl_user_op
     def normal_exp2_pair(x, y, *, loc=None, ip=None):
-        # Head norm certification bounds exponents to [-120, 120].
-        # Clamping to [-125, 126] keeps the integer exponent addition in normal FP32 range.
+        # Certified heads stay within [-_CERT_EXP_BOUND, _CERT_EXP_BOUND] inside [-125, 126].
         f32 = Float32.mlir_type
         result = llvm.inline_asm(
             llvm.StructType.get_literal([f32, f32]),
             [x.ir_value(loc=loc, ip=ip), y.ir_value(loc=loc, ip=ip)],
             """
             {
-                .reg .f32 cx, cy;
                 .reg .b64 input, rounded, fraction, poly, bias, c0, c1, c2, c3;
                 .reg .b32 exp_lo, exp_hi, bits_lo, bits_hi;
-                max.f32 cx, $2, 0fC2FA0000;
-                min.f32 cx, cx, 0f42FC0000;
-                max.f32 cy, $3, 0fC2FA0000;
-                min.f32 cy, cy, 0f42FC0000;
-                mov.b64 input, {cx, cy};
+                mov.b64 input, {$2, $3};
                 mov.b64 bias, 0x4b4000004b400000;
                 mov.b64 c3, 0x3d650e813d650e81;
                 mov.b64 c2, 0x3e7876a43e7876a4;
