@@ -60,8 +60,8 @@ The cache size can be tuned with environment variables:
 
 | Environment variable | Default | Behavior |
 |---|---:|---|
-| `TLLM_PREFIX_TOKEN_CACHE_ENTRIES` | 512 | Maximum number of cached prompts. Eviction is least-recently-used. |
-| `TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS` | 67108864 | Maximum total characters of cached prompt text. Cached ids are stored as int32, about one byte per character of English text, so this bounds host memory to roughly twice this many bytes. |
+| `TLLM_PREFIX_TOKEN_CACHE_ENTRIES` | 512 | Maximum number of prompts in the text cache. Eviction is least-recently-used. |
+| `TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS` | 67108864 | Maximum characters per cache. The text cache uses roughly twice this many bytes for English text and packed IDs. The media cache has its own byte limit. |
 | `TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS` | 4096 | Prompts shorter than this are tokenized normally and never cached. |
 | `TLLM_PREFIX_TOKEN_CACHE_ROUTE_BY_CONVERSATION` | 0 | Set to `1` to tokenize each conversation in one serving frontend; see [Multiple serving frontends](#multiple-serving-frontends). |
 
@@ -104,7 +104,7 @@ fails loudly rather than silently disabling a feature you turned on.
 
 ### Media requests
 
-The same switch enables reuse for these compatible media processors.
+The same switch enables reuse in the LLM frontend and the standalone encoder server for these compatible media processors.
 
 - Qwen2-VL, Qwen2.5-VL and Qwen3-VL, including Qwen3.5 and Qwen4-Exp checkpoints that use the stock Qwen3-VL processor
 - Cosmos3-Edge and EXAONE 4.5 with their respective processors
@@ -118,22 +118,28 @@ The installed Transformers version must support the checkpoint processor.
 For example, Transformers 5.17.0 includes the EXAONE 4.5 processor.
 Manual media expansion that operates directly on token IDs bypasses the cache.
 
-To opt in, set `media_tokenizer` on the input processor to a private `MediaTokenizer` subclass.
-Call `_init_media_tokenization_cache` when caching is enabled and the media processor is ready.
-Subclasses inherit the declaration and can set it to `None` to keep the original tokenizer without a media cache warning.
-
 The processor expands the media placeholders first. The cache splits eligible prompts after isolated message or media markers.
 The entire expanded segment must match for the processor to reuse its IDs.
 Dropping an image or editing a message preserves reuse of unchanged segments on either side.
 The processor tokenizes all distinct missing segments in one batch. It still processes the media on every request.
 Unsupported tokenizers and custom text options, such as truncation, use the original tokenizer call.
-If a declared adapter cannot handle a checkpoint, the processor logs one warning for that checkpoint.
+If an adapter cannot handle a checkpoint, the processor logs the reason once for that checkpoint.
+Each installed adapter warns on the first declined call that contains a vision marker.
+Every 1000 eligible requests, the `Media token cache` log reports reused segments, total segments and cache occupancy.
+The counts exclude a bare opening marker that unrelated prompts can share.
+
+The minimum length applies to the expanded prompt.
+Qwen-VL and Cosmos3-Edge also require a vision start marker.
+The last vision start or message start marker must start at or after `TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS` characters.
 
 The media processor can use a different tokenizer from the text processor.
-Each frontend keeps a separate media cache and a copy of the checkpoint tokenizer for segment encoding.
+Each frontend keeps a separate media cache and one private tokenizer copy per installed adapter.
+The copy is outside both cache budgets.
+After allocator trimming, the copy added about 52 MiB of resident memory for Qwen2-VL-7B-Instruct and 55 MiB for GLM-5.3-Flash.
+These estimates are medians from three fresh processes per checkpoint. Actual memory use depends on the tokenizer and allocator.
+
 The media cache counts each distinct segment once. It retains at most `TLLM_PREFIX_TOKEN_CACHE_MAX_CHARS` characters.
 The cache counts strings, int32 IDs, the lookup index and eviction history against twice this number of bytes (128 MiB by default).
-The prompt count limit applies only to the text cache. Both caches use the same minimum prompt length.
 A lookup refreshes the start of a conversation last, so eviction first removes its older, less recently used tail segments.
 New sessions can replace idle history even when the cache is full.
 The cache tracks hashes of evicted segments to prevent a rotation just beyond capacity from displacing every session.
