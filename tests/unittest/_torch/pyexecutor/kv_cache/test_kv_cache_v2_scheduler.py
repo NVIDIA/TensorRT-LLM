@@ -7265,6 +7265,7 @@ class TestLongContextDemotionExact:
         """`reused`: probe result per request id. `prepared_remaining`: the exact
         remainder prepare_context leaves per request id (its claimed reuse)."""
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        mgr.max_beam_width = 1
         reused = reused or {}
         prepared_remaining = prepared_remaining or {}
 
@@ -7590,12 +7591,12 @@ class TestLongContextDemotionExact:
         )
         mgr.any_remote_level_failed = False
         mgr.num_locality_domains = 1
-        mgr.kv_cache_manager_py_config.max_util_for_resume = 0.875
+        mgr.kv_cache_manager_py_config.max_util_for_resume = 0.95
         mgr._kv_alloc_extra_tokens = 1
         mgr._get_storage_statistics.return_value = [
-            # Reserve one eighth of each pool above the resume watermark.
-            SimpleNamespace(available=room[0] + 32, total=256),
-            SimpleNamespace(available=room[1] + 2, total=16),
+            # Native float32 rounds 0.95 down. Reserve 11 of 200 and 2 of 20.
+            SimpleNamespace(available=room[0] + 11, total=200),
+            SimpleNamespace(available=room[1] + 2, total=20),
         ]
         mgr.can_fit_context_prompts.side_effect = KVCacheManagerV2.can_fit_context_prompts.__get__(
             mgr
@@ -7644,6 +7645,22 @@ class TestLongContextDemotionExact:
         assert ids(out.context_requests) == [0]
         mgr.can_fit_context_prompts.assert_called_once_with(reqs[:2])
         draft.can_fit_context_prompts.assert_called_once_with(reqs[:2])
+
+    def test_short_chunk_still_needs_space_after_previous_holder_finishes(self):
+        cap = ContextChunkCapConfig(max_tokens_per_request=256, min_waiting_requests=2)
+        sched, mgr = self._make(exact=False, context_demote_max_iters=4, context_chunk_cap=cap)
+        mgr.can_fit_context_prompts.return_value = False
+        short = self._req(0, 512, 512)
+        holder = self._req(1, 256, 4096, prompt_len=4096)
+        holder.context_current_position = 3840
+        holder.is_first_context_chunk = False
+        waiting = self._req(2, 4096, 4096)
+        for req in (short, holder, waiting):
+            req.is_context_only_request = True
+        out = sched.schedule_request([short, holder, waiting], set())
+        assert ids(out.context_requests) == [0, 1]
+        assert short.context_chunk_size == 256
+        mgr.can_fit_context_prompts.assert_called_once_with([short, waiting])
 
     @pytest.mark.parametrize("remaining", [256, 2048])
     def test_cap_limits_new_long_prefills_until_holder_finishes(self, remaining):

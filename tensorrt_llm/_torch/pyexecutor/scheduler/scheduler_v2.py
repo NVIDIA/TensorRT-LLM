@@ -288,12 +288,12 @@ class _ContextDemotionPass:
         # A final chunk already has its pages. Its unused budget can start
         # another prefill, unless a different holder still needs to grow.
         rid = req.py_request_id
-        if chunked:
-            if rid in self.starters:
-                self.busy[self.domain(req)] += 1
-            # Include same-pass growth in a later starter's capacity check.
-            self.holders[rid] = self.domain(req)
-        elif rid in self.holders:
+        if chunked and rid not in self.holders:
+            # Even a short request can leave a continuation after a chunk cap.
+            domain = self.domain(req)
+            self.busy[domain] += 1
+            self.holders[rid] = domain
+        elif not chunked and rid in self.holders:
             self.busy[self.holders.pop(rid)] -= 1
 
 
@@ -2454,6 +2454,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # A local capacity sample cannot decide admission for lockstep ranks.
         if (
             demotion.checked_headroom
+            or not self._single_beam
             or not self.recover_lost_kv_per_rank
             or self.cross_kv_cache_manager is not None
             or self._guarantees_completion

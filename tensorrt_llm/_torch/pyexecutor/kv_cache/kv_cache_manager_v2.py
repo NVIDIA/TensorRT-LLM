@@ -10347,7 +10347,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self.impl, BatchDesc(kv_caches=descs), self.tokens_per_block
         )
         stats = self._get_storage_statistics(GPU_LEVEL)
-        resume_util = self.kv_cache_manager_py_config.max_util_for_resume
+        resume_util = float(np.float32(self.kv_cache_manager_py_config.max_util_for_resume))
         return (
             bool(required)
             and len(required) == len(stats)
