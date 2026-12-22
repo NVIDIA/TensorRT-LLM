@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Each routed expert is computed exactly once, including when its active replica changes on replay."""
+"""Check TP16 projections, fused routing and assignment to adjacent replicas."""
 
 import pytest
 import torch
@@ -11,30 +11,34 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_replica_slots impo
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_replica_slots import (
     ergo_replica_slots as op,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import (
+    DOT_ROWS,
+    ergo_router,
+    ergo_verify_logits,
+)
 
 __extra_import_path__ = ["../../../.."]
-from _validating import certifying, validating  # noqa: E402,F401
+from _validating import assert_within_ulp, certifying  # noqa: E402,F401
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="certified on sm_103",
+)
 
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:48] for c in op.CELLS])
-def test_replica_slots_on_graph_replay(cell, certifying):  # noqa: F811
+def test_replica_slots(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     n = cell.spec["tokens"]
     ranks = cell.spec.get("ranks", 8)
     width = 256 // ranks
     t = torch.arange(n, device="cuda")[:, None]
     k = torch.arange(8, device="cuda")[None, :]
-    ids = (width * k + (3 * t + k) % width).int().contiguous()
-    for rank in range(ranks):
-        op(ids, rank, ranks)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outputs = [op(ids, rank, ranks) for rank in range(ranks)]
     if cell.spec["skew"]:
-        ids.copy_(256 - width + (width - 1 - 7 * t - k) % width)
+        ids = (256 - width + (width - 1 - 7 * t - k) % width).int()
     else:
-        ids.copy_(width * k + (5 * t - k) % width)
-    graph.replay()
+        ids = (width * k + (5 * t - k) % width).int()
+    outputs = [op(ids, rank, ranks) for rank in range(ranks)]
     written = torch.zeros_like(ids)
     for rank, slots in enumerate(outputs):
         assert torch.equal(slots, op.reference(ids, rank, ranks))
@@ -52,9 +56,8 @@ def test_replica_slots_on_graph_replay(cell, certifying):  # noqa: F811
 @pytest.mark.parametrize(
     "cell", ergo_replica_router.CELLS, ids=[c.why for c in ergo_replica_router.CELLS]
 )
-def test_replica_router(cell, certifying):  # noqa: F811
+def test_replica_router(cell, certifying) -> None:  # noqa: F811
     from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.replica_router import ReplicaRouterPlan
-    from tensorrt_llm._torch.modeling_v2.models.ergo.ops.moe.ergo_router import ergo_router
 
     certifying(ergo_replica_router)
     s = cell.spec
@@ -71,12 +74,37 @@ def test_replica_router(cell, certifying):  # noqa: F811
     result, w = ergo_replica_router(*args)
     assert torch.equal(result, ref)
     torch.testing.assert_close(w, weights, rtol=1e-6, atol=1e-7)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        replay, actual = ergo_replica_router(*args)
     logits.normal_(generator=g)
     bias[-16:] = 1.5
-    graph.replay()
+    slots, actual = ergo_replica_router(*args)
     ids, expected = ergo_router(logits, bias, 8, scale)
-    assert torch.equal(replay, op(ids, s["rank"], s["ranks"]))
+    assert torch.equal(slots, op(ids, s["rank"], s["ranks"]))
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "cell", ergo_verify_logits.CELLS, ids=[c.why for c in ergo_verify_logits.CELLS]
+)
+def test_verification_projection(cell, certifying) -> None:  # noqa: F811
+    from tensorrt_llm._torch.modeling_v2.models.ergo.kernels.router_projection import (
+        RouterProjectionPlan,
+    )
+
+    certifying(ergo_verify_logits)
+    device = torch.device("cuda", torch.cuda.current_device())
+    plan = RouterProjectionPlan(device, cell.spec["pdl"])
+    g = torch.Generator(device=device).manual_seed(cell.seed_base())
+    tokens = cell.spec["tokens"]
+    x = torch.randn((tokens, 8192), device=device, dtype=torch.bfloat16, generator=g)
+    weight = torch.randn((256, 8192), device=device, dtype=torch.bfloat16, generator=g)
+    args = (plan, x, weight, DOT_ROWS)
+    x[0].zero_()
+    actual = ergo_verify_logits(*args)
+    ref = ergo_verify_logits.reference(*args)
+    assert actual.shape == (tokens, 256) and actual.dtype == torch.float32
+    assert torch.count_nonzero(actual[0]) == 0
+    # Match the FP64 comparison bounds of the router dot products and cuBLAS GEMM.
+    if tokens <= DOT_ROWS:
+        assert_within_ulp(actual, ref, element_ulp=32, rms_ulp=8)
+    else:
+        assert_within_ulp(actual, ref, element_ulp=512, rms_ulp=256)

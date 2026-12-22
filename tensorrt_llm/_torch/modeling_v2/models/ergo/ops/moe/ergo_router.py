@@ -10,7 +10,7 @@ The bias chooses the experts and never reaches the weights: the weights are gath
 unbiased scores. Every rank that holds the same `x` computes the same ids, which is what lets
 each rank run only its own experts on them.
 
-Two entries:
+The router has three entries.
 
 * `ergo_router` starts at the logits and is one kernel a step: a program sorts one token's
   biased scores and writes its ids and weights.
@@ -20,9 +20,13 @@ Two entries:
   fp32 output, an fp32 accumulation of the bf16 operands: at 16384 rows it is within 1.7e-5
   of an fp64 product, relative to a row's largest logit. A plain torch fp32 product is TF32
   on this hardware, about 1e-3 relative, enough to swap two experts whose scores are close.
+* `ergo_verify_logits` uses a CTA cluster for a nine-row TP16 verification block.
+  It calls `ergo_router_logits` for all other row counts.
 """
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 import torch
 import triton
@@ -30,6 +34,9 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+
+if TYPE_CHECKING:
+    from ...kernels.router_projection import RouterProjectionPlan
 
 _ROUTER_WARPS = 4
 # The sort key holds `255 - id` in its low 32 bits, so an expert id is at most 255.
@@ -251,3 +258,44 @@ class ErgoRouterLogits(OpWrapper):
 
 ergo_router = ErgoRouter()
 ergo_router_logits = ErgoRouterLogits()
+
+
+class ErgoVerifyLogits(OpWrapper):
+    """Project TP16 decode rows onto 256 router scores per token."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = (
+        Cell(why="one verification block with PDL", spec=dict(tokens=9, pdl=True)),
+        Cell(why="one verification block with stream ordering", spec=dict(tokens=9, pdl=False)),
+        Cell(why="dot products one row below a verification block", spec=dict(tokens=8, pdl=True)),
+        Cell(why="dot products one row above a verification block", spec=dict(tokens=10, pdl=True)),
+        Cell(why="two verification blocks use the GEMM", spec=dict(tokens=18, pdl=True)),
+    )
+    note = """Eight CTAs split the hidden dimension. Each accumulates BF16 products
+    in FP32. The leader adds partials in rank order. The FP64 reference and
+    tolerance are shared with the small-batch router dot products."""
+
+    def __call__(
+        self, plan: RouterProjectionPlan, x: torch.Tensor, weight_rows: torch.Tensor, dot_rows: int
+    ) -> torch.Tensor:
+        if x.shape[0] == 9:
+            return plan.run(x, weight_rows)
+        return ergo_router_logits(x, weight_rows, dot_rows)
+
+    def reference(
+        self, plan: RouterProjectionPlan, x: torch.Tensor, weight_rows: torch.Tensor, dot_rows: int
+    ) -> torch.Tensor:
+        return ergo_router_logits.reference(x, weight_rows, dot_rows)
+
+    def is_valid(
+        self, plan: RouterProjectionPlan, x: torch.Tensor, weight_rows: torch.Tensor, dot_rows: int
+    ) -> None:
+        ergo_router_logits.is_valid(x, weight_rows, dot_rows)
+        assert x.shape[0] > 0 and weight_rows.shape == (256, 8192)
+        assert x.device == weight_rows.device and x.is_cuda
+        assert x.dtype == torch.bfloat16
+        if x.shape[0] == 9:
+            assert x.data_ptr() % 16 == weight_rows.data_ptr() % 16 == 0
+
+
+ergo_verify_logits = ErgoVerifyLogits()
