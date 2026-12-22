@@ -653,7 +653,7 @@ def test_pp_pending_termination_keeps_idle_fetch_bounded(
 
         stage_ex.dist.isend_object = isend_object
         stage_ex.dist.recv_object = lambda src, tag, _r=pp_rank: mailboxes[_r].pop(0)
-        stage_ex.kv_cache_transceiver.kv_transfer_poll_interval_ms = 250
+        _require_v2_transceiver(stage_ex).kv_transfer_poll_interval_ms = 250
         stage_ex._wait_for_model_engine_input_copy = Mock()
         handler = DisaggPPTerminationHandler(stage_ex.dist, stage_ex._on_disagg_pp_termination)
         stage_ex._disagg_pp_termination_handler = handler
@@ -753,9 +753,10 @@ def test_synced_timeout_from_handle_responses_is_flushed_before_idle_fetch(
     allgather = Mock(side_effect=lambda responses: [responses, [], [], []])
     executor.dist.tp_gather = tp_gather
     executor.dist.allgather = allgather
-    executor.kv_cache_transceiver._ever_had_send_session = False
-    executor.kv_cache_transceiver._ctx_need_tp_sync = False
-    executor.kv_cache_transceiver._ctx_need_pp_sync = False
+    transceiver = _require_v2_transceiver(executor)
+    transceiver._ever_had_send_session = False
+    transceiver._ctx_need_tp_sync = False
+    transceiver._ctx_need_pp_sync = False
     executor._wait_for_model_engine_input_copy = Mock()
     executor.enable_kv_cache_events = False
     executor.enable_early_first_token_response = False
