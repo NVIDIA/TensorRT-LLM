@@ -39,6 +39,7 @@ only when all ranks line up on the same iteration.
 from __future__ import annotations
 
 import json
+import time
 import types
 from unittest.mock import MagicMock, patch
 
@@ -180,6 +181,7 @@ class _StubQueueItem:
             request_type = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
         from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 
+        self.num_input_tokens = None
         self.request = types.SimpleNamespace(
             input_token_ids=input_token_ids,
             num_input_tokens=len(input_token_ids),
@@ -219,9 +221,6 @@ def _build_fake_self(
       * ``resource_manager.resource_managers.get(...)`` — a KV cache manager
         reporting zeroed ``KvCacheStats`` and no per-iteration KV stats (the
         KV fields are not exercised here)
-      * ``drafter`` — None (spec-decode block no-ops when
-        ``stats.specdec_stats`` is None, which is the default on a fresh
-        ``IterationStats``)
 
     Per-request aggregation reads:
       * ``executor_request_queue.get_request_queue().queue`` — source for
@@ -286,7 +285,7 @@ def _invoke_update_iter_stats(
     """Call real ``PyExecutor._update_iter_stats`` unbound; return the stats.
 
     Patches ``torch.cuda.mem_get_info`` so the method can run on hosts
-    without a live CUDA context (the call is unconditional for
+    without a live CUDA context (a measured record queries it for
     ``gpu_mem_usage`` but the value is not consumed by the fields
     under test).
 
@@ -595,10 +594,14 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
             ),
         )
 
+    skipped = normal(1_000_004, 1, RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    skipped.num_input_tokens = 500
+    skipped.gen_skip_prompt = True
     envelope = [
         RequestQueueItem(CONTROL_REQUEST_ID),
         normal(1_000_001, 200),
         normal(1_000_002, 300, RequestType.REQUEST_TYPE_GENERATION_ONLY),
+        skipped,
         normal(1_000_003, 400),
         RequestQueueItem(1_000_003, is_canceled_request=True),
         RequestQueueItem(CONTROL_REQUEST_ID),
@@ -623,9 +626,9 @@ def test_queued_includes_requests_parked_behind_control_request(enable_attention
     # The cancelled request and the second control item are not backlog.
     assert ifb.num_queued_context_requests == 2
     assert ifb.num_queued_ctx_tokens == 300
-    assert ifb.num_queued_gen_requests == 1
-    assert ifb.num_queued_gen_kv_tokens == 300
-    assert stats.num_queued_requests == 3
+    assert ifb.num_queued_gen_requests == 2
+    assert ifb.num_queued_gen_kv_tokens == 800
+    assert stats.num_queued_requests == 4
 
 
 def test_queued_excludes_current_overlap_batch():
@@ -1026,6 +1029,45 @@ def test_specdec_aggregates_multiple_real_requests():
     assert sd.num_requests_with_draft_tokens == 2
     # (total_accepted + num_requests_with_draft) / num_requests_with_draft
     assert sd.acceptance_length == (4 + 2) / 2
+    assert sd.iter_latency_ms == 0.0
+    assert sd.draft_overhead == 0.0
+
+
+@pytest.mark.parametrize(
+    ("draft_tokens", "reported_ms", "iteration_ms", "expected_ms", "expected_overhead"),
+    [
+        pytest.param(2, 2.0, 10.0, 2.0, 0.2, id="measured-draft"),
+        pytest.param(0, 2.0, 10.0, 0.0, 0.0, id="no-draft-tokens"),
+        pytest.param(2, None, 10.0, 0.0, 0.0, id="no-fresh-measurement"),
+        pytest.param(2, 2.0, 0.0, 2.0, 0.0, id="zero-iteration-time"),
+    ],
+)
+def test_user_provided_drafter_timing(
+    draft_tokens: int,
+    reported_ms: float | None,
+    iteration_ms: float,
+    expected_ms: float,
+    expected_overhead: float,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.speculative.utils import get_spec_drafter
+    from tensorrt_llm.llmapi import UserProvidedDecodingConfig
+
+    drafter = types.SimpleNamespace(last_draft_latency_ms=7.0)
+    executor = _build_fake_self([], None)
+    executor.model_engine.spec_config = UserProvidedDecodingConfig(max_draft_len=2, drafter=drafter)
+    executor.drafter = get_spec_drafter(executor.model_engine, None)
+    stats = PyExecutor._get_init_iter_stats(executor, 0, 0.0)
+    if reported_ms is not None:
+        drafter.last_draft_latency_ms = reported_ms
+
+    batch = _StubScheduledBatch(gen_reqs=[_StubRequest(num_draft_tokens=draft_tokens)])
+    with patch.object(executor._gpu_mem_usage_sampler, "get", return_value=0):
+        PyExecutor._update_iter_stats(executor, stats, iteration_ms, 0, batch, 0)
+
+    spec_stats = json.loads(stats.to_json_str())["specDecodingStats"]
+    assert spec_stats["iterLatencyMS"] == expected_ms
+    assert spec_stats["draftOverhead"] == pytest.approx(expected_overhead)
 
 
 # ---------------------------------------------------------------------------
@@ -2112,3 +2154,52 @@ def test_update_iter_stats_uses_gpu_mem_usage_sampler(monkeypatch: pytest.Monkey
     third = _run(2)
     assert third.gpu_mem_usage == 900
     assert calls == 2
+
+
+def test_zero_duration_record_reuses_last_measured_gpu_mem_usage():
+    """Idle heartbeats and queue snapshots must not query CUDA.
+
+    The device may be unavailable while the engine is idle, e.g. while its CUDA
+    state is checkpointed, so such records repeat the value read at startup or
+    for the latest measured record.
+    """
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, ScheduledBatchStats
+
+    fake_self = _build_fake_self([], None)
+
+    def _run(consume_deltas):
+        stats = IterationStats()
+        stats.inflight_batching_stats = InflightBatchingStats()
+        PyExecutor._update_iter_stats(
+            fake_self,
+            stats,
+            iter_latency_ms=10.0 if consume_deltas else 0.0,
+            num_completed_requests=0,
+            scheduled_batch=_StubScheduledBatch(),
+            micro_batch_id=0,
+            scheduled_batch_stats=ScheduledBatchStats(num_ctx_tokens=0),
+            consume_deltas=consume_deltas,
+        )
+        return stats
+
+    mem_get_info_target = "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info"
+    unavailable = RuntimeError("CUDA unavailable")
+    with patch(mem_get_info_target, return_value=(2 << 30, 3 << 30)):
+        PyExecutor._emit_initial_stats(fake_self)
+    with patch(mem_get_info_target, side_effect=unavailable) as before_first_request:
+        startup_heartbeat = _run(consume_deltas=False)
+    with patch(mem_get_info_target, return_value=(1 << 30, 3 << 30)):
+        measured = _run(consume_deltas=True)
+    # Move the clock far ahead so that a time-based cache of the reading cannot hide a query.
+    later = time.monotonic() + 3600.0
+    with (
+        patch(mem_get_info_target, side_effect=unavailable) as after_measured,
+        patch("tensorrt_llm._torch.pyexecutor.py_executor.time.monotonic", return_value=later),
+    ):
+        quiescent = _run(consume_deltas=False)
+
+    before_first_request.assert_not_called()
+    after_measured.assert_not_called()
+    assert startup_heartbeat.gpu_mem_usage == 1 << 30
+    assert measured.gpu_mem_usage == 2 << 30
+    assert quiescent.gpu_mem_usage == 2 << 30

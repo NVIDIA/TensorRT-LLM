@@ -120,8 +120,9 @@ _MX_QWEN3_5_VL_BF16_RUNTIME_CONSTRAINTS = replace(
 # quantization must select exactly one implementation on every SM and admitted
 # partition: `CUTLASS` with unquantized weights is the
 # `trtllm.cutlass.grouped_gemm.none` leaf. With TP <= 2, MoE TP x MoE EP x MoE
-# cluster == TP admits only the pure MoE-TP and MoE-EP partitions; wider TP
-# needs a joint partition constraint.
+# cluster == TP admits only the pure MoE-TP and MoE-EP partitions. A profile
+# that admits TP 4 also admits the mixed MoE TP 2 x MoE EP 2 partition. Its rows
+# must qualify that partition too.
 _MX_QWEN3_MOE_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
     _MX_BF16_DENSE_RUNTIME_CONSTRAINTS,
     rope_fusion=frozenset({False}),
@@ -149,11 +150,16 @@ _MX_DEEPSEEK_V3_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
 )
 # The Qwen3.5 MoE vision-language root realizes the Qwen3.5 vision-language
 # runtime (interleaved M-RoPE through the fused QK-norm/RoPE kernel) over the
-# Qwen3 MoE CUTLASS backend and partition pins.
+# Qwen3 MoE CUTLASS backend. Unlike the Qwen3 MoE profile, it also admits TP 4,
+# with MoE TP 4, MoE TP 2 x MoE EP 2, or MoE EP 4.
 _MX_QWEN3_5_MOE_VL_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
     _MX_QWEN3_MOE_BF16_CUTLASS_RUNTIME_CONSTRAINTS,
     rope_types=_MX_QWEN3_5_VL_BF16_RUNTIME_CONSTRAINTS.rope_types,
     rope_fusion=_MX_QWEN3_5_VL_BF16_RUNTIME_CONSTRAINTS.rope_fusion,
+    tp_sizes=frozenset({1, 2, 4}),
+    attention_tp_sizes=frozenset({1, 2, 4}),
+    moe_tp_sizes=frozenset({1, 2, 4}),
+    moe_ep_sizes=frozenset({1, 2, 4}),
 )
 
 

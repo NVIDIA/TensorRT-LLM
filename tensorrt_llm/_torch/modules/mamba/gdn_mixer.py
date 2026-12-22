@@ -7,7 +7,7 @@ import functools
 import math
 import os
 import weakref
-from typing import NamedTuple, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -43,7 +43,6 @@ from ...cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ...distributed import AllReduceParams
 from ...model_config import ModelConfig
 from ...pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
-from ...pyexecutor.kv_cache.mamba_cache_manager.common import _stack_state_views
 from ...speculative import SpecMetadata
 from ...utils import (
     EventType,
@@ -52,7 +51,7 @@ from ...utils import (
     is_gdn_replay_enabled,
     is_torch_compiling,
 )
-from ..fla.gdn_metadata import GDNMambaMetadata, InforwardSnapshotSplit
+from ..fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode, InforwardSnapshotSplit
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -130,6 +129,7 @@ class GdnIterationContext(NamedTuple):
     num_prefill: int
     num_decodes: int
     is_target_verify: bool
+    step_width: int | None
     intermediate_state_indices: Optional[torch.Tensor]
     use_replay: bool
     replay_metadata: object
@@ -451,52 +451,6 @@ def _reset_gdn_states_all_layers_kernel(
     )
 
 
-def _all_layer_state_pools(kv_cache_manager) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """``(ssm [layers, slots, ...], conv [layers, slots, ...])`` spanning every local GDN layer.
-
-    The C++ hybrid manager keeps both as regular-stride views of one pool
-    (``all_ssm_states`` / ``all_conv_states``); the V2 manager keeps them as lists of
-    per-layer views, stacked here when their layer spacing is constant; the Python
-    manager keeps them as the ``temporal`` / ``conv`` tensors of its state container.
-    ``None`` when the manager exposes none of these, in which case the caller falls
-    back to the per-layer reset.
-    """
-    ssm = getattr(kv_cache_manager, "all_ssm_states", None)
-    conv = getattr(kv_cache_manager, "all_conv_states", None)
-    if isinstance(ssm, torch.Tensor) and isinstance(conv, torch.Tensor):
-        return ssm, conv
-    if isinstance(ssm, list) and isinstance(conv, list) and ssm and len(ssm) == len(conv):
-        # The V2 manager keeps one logical-slot-indexed view per layer; stack them when affine.
-        key = (len(ssm), ssm[0].data_ptr(), conv[0].data_ptr())
-        cached = getattr(kv_cache_manager, "_gdn_stacked_pools", None)
-        if cached is None or cached[0] != key:
-            stacked_ssm, stacked_conv = _stack_state_views(ssm), _stack_state_views(conv)
-            pools = (
-                (stacked_ssm, stacked_conv)
-                if stacked_ssm is not None and stacked_conv is not None
-                else None
-            )
-            cached = kv_cache_manager._gdn_stacked_pools = (key, pools)
-        return cached[1]
-    impl = getattr(kv_cache_manager, "_impl", None)
-    if impl is not None and impl is not kv_cache_manager:
-        pools = _all_layer_state_pools(impl)
-        if pools is not None:
-            return pools
-    cache = getattr(kv_cache_manager, "mamba_cache", None)
-    ssm = getattr(cache, "temporal", None)
-    conv = getattr(cache, "conv", None)
-    if (
-        isinstance(ssm, torch.Tensor)
-        and isinstance(conv, torch.Tensor)
-        and ssm.dim() == 5
-        and conv.dim() == 4
-        and ssm.shape[0] == conv.shape[0]
-    ):
-        return ssm, conv
-    return None
-
-
 def _reset_gdn_states_all_layers(
     ssm_states: torch.Tensor,
     conv_states: torch.Tensor,
@@ -799,7 +753,8 @@ def fused_gdn_gating_kernel(
     threshold: tl.constexpr,
     BLK_HEADS: tl.constexpr,
 ):
-    i_b, i_d = tl.program_id(0), tl.program_id(1)
+    # int64 rows: i_b * stride_a_row passes INT32_MAX for a long prefill of a packed view.
+    i_b, i_d = tl.program_id(0).to(tl.int64), tl.program_id(1)
     head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS)
     # a may be a row-strided view sliced out of the packed ba projection;
     # g is always allocated packed.
@@ -846,7 +801,7 @@ def fused_gdn_gating(
 def _verify_intermediate_state_indices(
     kv_cache_manager, num_decodes: int, device: torch.device
 ) -> torch.Tensor:
-    indices = getattr(kv_cache_manager, "intermediate_state_indices", None)
+    indices = kv_cache_manager.intermediate_state_indices
     if indices is None or indices.shape[0] < num_decodes:
         indices = _cached_arange(
             max(kv_cache_manager.get_max_resource_count(), num_decodes), device
@@ -883,9 +838,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
     # Row gates of the verify step's resident-weight in_proj_qkvz and split-K in_proj_ba (0: never).
     resident_min_rows: int = 0
     resident_ba_min_rows: int = 0
-    # Row gate of the verify replay + gated norm on the tcgen05 kernel (0: never), and its draft rows per request.
+    # Row gate of the verify replay + gated norm on the tcgen05 kernel (0: never), and its supported step widths.
     verify_tcgen05_min_rows: int = 0
-    verify_tcgen05_tokens: int = 0
+    verify_tcgen05_widths: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -1103,12 +1058,20 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         ):
             from ...kernels.blackwell import gdn_verify_tcgen05 as tcgen05
 
-            tokens = model_config.spec_config.tokens_per_gen_step
+            spec = model_config.spec_config
+            widths = {spec.tokens_per_gen_step}
+            if spec.draft_len_schedule:
+                widths.update(draft_len + 1 for draft_len in spec.draft_len_schedule.values())
             hv, hk = self.num_v_heads_per_tp, self.num_k_heads_per_tp
-            if tcgen05.gdn_verify_tcgen05_supported(tokens, hv, hk, fp8_out=True):
+            supported_widths = tuple(
+                width
+                for width in sorted(widths)
+                if tcgen05.gdn_verify_tcgen05_supported(width, hv, hk, fp8_out=True)
+            )
+            if supported_widths:
                 # Compiled by cache_derived_state, once the out_proj quantization is known.
                 self.verify_tcgen05_min_rows = verify_tcgen05_min_rows
-                self.verify_tcgen05_tokens = tokens
+                self.verify_tcgen05_widths = supported_widths
         self.fused_split_copies = fused_prefill
         self.fused_prefill_conv = fused_prefill and gdn_prefill_conv_supported(
             self.head_k_dim,
@@ -1145,9 +1108,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             # after loading and before any warm-up step or CUDA-graph capture, for an FP8QDQ out_proj only.
             from ...kernels.blackwell import gdn_verify_tcgen05 as tcgen05
 
-            tcgen05.compile_gdn_verify_tcgen05(
-                self.verify_tcgen05_tokens, self.num_v_heads_per_tp, self.num_k_heads_per_tp
-            )
+            for width in self.verify_tcgen05_widths:
+                tcgen05.compile_gdn_verify_tcgen05(
+                    width, self.num_v_heads_per_tp, self.num_k_heads_per_tp
+                )
         self._refresh_fused_in_proj()
 
     def _fused_in_proj_eligible(self) -> bool:
@@ -1427,35 +1391,31 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             or attn_metadata.num_contexts != 0
         ):
             return None
-        kv_cache_manager = attn_metadata.kv_cache_manager
+        kv_cache_manager: Any = attn_metadata.kv_cache_manager
         num_decodes = attn_metadata.seq_lens.shape[0]
         if (
             num_decodes == 0
-            # The fused kernels read the Triton replay history, not the FlashInfer
-            # ring or the GDN MTP replay history.
-            or getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False)
-            or getattr(kv_cache_manager, "use_gdn_mtp_replay", False)
+            # The fused kernels read the Triton cached replay history.
+            or kv_cache_manager.gdn_verify_mode is not GDNVerifyMode.CACHED_REPLAY
             or not kv_cache_manager.is_speculative()
             or kv_cache_manager.gdn_replay_partitioned(num_decodes)
         ):
             return None
-        draft_token_num = spec_metadata.runtime_draft_len + 1
+        mamba_metadata = attn_metadata.mamba_metadata
+        draft_token_num = mamba_metadata.replay_active_width
         replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
         if (
             replay_metadata is None
-            or draft_token_num != replay_metadata.replay_step_width
+            or draft_token_num < _FUSED_VERIFY_MIN_TOKENS
             or num_rows != num_decodes * draft_token_num
         ):
             return None
+        draft_token_num = mamba_metadata.replay_step_width(spec_metadata.runtime_draft_len)
         layer_cache = kv_cache_manager.mamba_layer_cache(self.layer_idx)
         if layer_cache is None or layer_cache.intermediate_conv_window is None:
             return None
-        mamba_metadata = attn_metadata.mamba_metadata
         state_indices = mamba_metadata.state_indices[:num_decodes]
-        # Metadata without replay slots of their own addresses the history by the state slots.
-        replay_indices = getattr(
-            mamba_metadata, "replay_state_indices", mamba_metadata.state_indices
-        )[:num_decodes]
+        replay_indices = mamba_metadata.replay_state_indices[:num_decodes]
         if not (
             _FUSED_VERIFY_MIN_TOKENS <= draft_token_num <= _FUSED_VERIFY_MAX_TOKENS
             and replay_metadata.replay_history_size == _FUSED_VERIFY_HISTORY
@@ -1491,7 +1451,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         verify = torch.ops.trtllm.gdn_verify
         if (
             0 < self.verify_tcgen05_min_rows <= mixed_qkv.shape[0]
-            and plan.draft_token_num == self.verify_tcgen05_tokens
+            and plan.draft_token_num in self.verify_tcgen05_widths
             and self.norm.fp8_scale is not None
         ):
             from ...kernels.blackwell.gdn_verify_tcgen05 import gdn_verify_tcgen05 as verify
@@ -1534,7 +1494,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 weight=plan.conv_weight,
                 state=layer_cache.conv,
                 slots=plan.state_indices,
-                windows=layer_cache.intermediate_conv_window,
+                windows=layer_cache.intermediate_conv_window[:, : plan.draft_token_num],
                 tokens=plan.draft_token_num,
             ),
         )
@@ -1584,7 +1544,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             weight=plan.conv_weight,
             state=layer_cache.conv,
             slots=plan.state_indices,
-            windows=layer_cache.intermediate_conv_window,
+            windows=layer_cache.intermediate_conv_window[:, : plan.draft_token_num],
             tokens=plan.draft_token_num,
         )
         weight = qkvz.weight
@@ -1700,10 +1660,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         assert replay_metadata is not None, (
             "GDN replay enabled but replay metadata was not allocated."
         )
-        assert draft_token_num == replay_metadata.replay_step_width, (
-            "GDN replay does not support dynamic draft length: "
-            f"{draft_token_num} != {replay_metadata.replay_step_width}"
-        )
         if gdn_mtp_replay is None:
             raise RuntimeError("GDN MTP replay requires CUTLASS DSL")
         if self.conv1d.bias is not None or self.activation not in ("silu", "swish"):
@@ -1733,7 +1689,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
             output=output,
-            candidate_x=layer_cache.intermediate_conv_window[:num_decodes],
+            candidate_x=layer_cache.intermediate_conv_window[:num_decodes, :draft_token_num],
+            history_window=replay_metadata.replay_history_size,
         )
         return output
 
@@ -1771,10 +1728,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         assert replay_metadata is not None, (
             "GDN replay enabled but replay metadata was not allocated."
         )
-        assert draft_token_num == replay_metadata.replay_step_width, (
-            "GDN replay does not support dynamic draft length yet: "
-            f"{draft_token_num} != {replay_metadata.replay_step_width}"
-        )
         if draft_token_num > 8 or replay_metadata.replay_history_size > 16:
             raise RuntimeError(
                 "GDN cached replay requires draft_token_num <= 8 and replay_history_size <= 16."
@@ -1783,7 +1736,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         replay_indices = (
             state_indices if replay_indices_d is None else replay_indices_d[:num_decodes]
         )
-        if layer_cache.cache_base is not None:
+        if layer_cache.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             # FlashInfer reads the history length and ring start per batch row.
             # It addresses the rings by the state slot, so ring buffers share
             # the recurrent-state slots and the replay slots equal them.
@@ -1852,13 +1805,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         num_decodes = kwargs["num_decodes"]
 
         if is_target_verify:
-            draft_token_num = spec_metadata.runtime_draft_len + 1
+            draft_token_num = kwargs.get("step_width")
+            if draft_token_num is None:
+                draft_token_num = spec_metadata.runtime_draft_len + 1
             assert num_decodes > 0
             assert mixed_qkv.shape[0] == num_decodes * draft_token_num
             assert a.shape[0] == num_decodes * draft_token_num
             assert b.shape[0] == num_decodes * draft_token_num
             assert intermediate_conv_states is not None
-            assert kwargs.get("use_replay", False) or intermediate_ssm_states is not None
 
             if kwargs.get("use_mtp_replay", False):
                 # The GDN MTP replay kernel runs the Conv4 update itself.
@@ -2012,6 +1966,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             # gathered from real slot indices.
             recurrent_state_source = ssm_states[cache_indices[:num_decodes]]
             recurrent_state_indices = kwargs["intermediate_state_indices"]
+            # The intermediate buffer keeps its allocated row width for every step.
+            cache_steps = (
+                intermediate_ssm_states.shape[1] if intermediate_ssm_states is not None else None
+            )
 
             output_d = None
             if output is not None:
@@ -2033,7 +1991,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 use_qk_l2norm_in_kernel=True,
                 disable_state_update=True,
                 intermediate_states_buffer=intermediate_ssm_states,
-                cache_steps=draft_token_num,
+                cache_steps=cache_steps,
                 output=output_d,
             )
             return attn_out.view(
@@ -2134,6 +2092,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # FlashInfer's packed views of the scratch-backed post-conv outputs.
         packed: Optional[_PackedPostConv] = None
 
+        prefill_inputs = verify_prefill_inputs = verify_decode_inputs = decode_qkv = None
         conv_states_to_use = conv_states
         use_mtp_replay = kwargs.get("use_mtp_replay", False)
         # Context-only batches may take the fused prefill conv, which leaves mixed_qkv untouched. Not under
@@ -2176,13 +2135,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             if is_target_verify:
                 a_d = a[num_prefill_tokens:]
                 b_d = b[num_prefill_tokens:]
-                draft_token_num = spec_metadata.runtime_draft_len + 1
+                draft_token_num = kwargs.get("step_width")
+                if draft_token_num is None:
+                    draft_token_num = spec_metadata.runtime_draft_len + 1
                 assert num_decodes > 0
                 assert mixed_qkv_d.shape[0] == num_decodes * draft_token_num
                 assert a_d.shape[0] == num_decodes * draft_token_num
                 assert b_d.shape[0] == num_decodes * draft_token_num
                 assert intermediate_conv_states is not None
-                assert kwargs.get("use_replay", False) or intermediate_ssm_states is not None
 
                 # The GDN MTP replay kernel runs the Conv4 update itself.
                 if not use_mtp_replay:
@@ -2204,6 +2164,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                         hoist_x=True,
                     )
                     mixed_qkv_d = mixed_qkv_d.transpose(1, 2).reshape(num_decode_tokens, -1)
+                verify_decode_inputs = (mixed_qkv_d, a_d, b_d)
             else:
                 mixed_qkv_d = causal_conv1d_update(
                     mixed_qkv_d,
@@ -2215,7 +2176,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 )
             if is_target_verify:
                 if num_prefill_tokens > 0:
-                    query_p, key_p, value_p, g_p, beta_p, _ = self._prefill_conv_post_conv(
+                    verify_prefill_inputs = self._prefill_conv_post_conv(
                         mixed_qkv_p,
                         conv_states_to_use,
                         has_initial_states_p,
@@ -2231,9 +2192,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 if use_mtp_replay:
                     pass  # The replay kernel reads the raw q|k|v rows.
                 elif (
-                    kwargs.get("use_replay", False)
-                    and layer_cache is not None
-                    and layer_cache.cache_base is not None
+                    layer_cache is not None
+                    and layer_cache.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY
                 ):
                     # FlashInfer ring replay needs q/k/v as slices of one buffer
                     # (strided mode), so slice the conv output like forward_decode.
@@ -2241,9 +2201,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     query_d = mixed_qkv_d[..., :key_size]
                     key_d = mixed_qkv_d[..., key_size : key_size * 2]
                     value_d = mixed_qkv_d[..., key_size * 2 :]
+                    decode_qkv = (query_d, key_d, value_d)
                 else:
                     # Copies q/k/v into separate contiguous tensors.
-                    query_d, key_d, value_d = pack_gdn_decode_qkv(
+                    decode_qkv = pack_gdn_decode_qkv(
                         mixed_qkv_d,
                         self.num_k_heads_per_tp,
                         self.head_k_dim,
@@ -2256,7 +2217,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 # prefill state workspace holds prefill requests only.
                 assert num_decode_tokens == num_decodes, "mixed decode rows are one token each"
                 decode_recurrent = (mixed_qkv_d, a[num_prefill_tokens:], b[num_prefill_tokens:])
-                query, key, value, g, beta, packed = self._prefill_conv_post_conv(
+                prefill_inputs = self._prefill_conv_post_conv(
                     mixed_qkv_p,
                     conv_states_to_use,
                     has_initial_states_p,
@@ -2267,7 +2228,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     g_linear,
                 )
         elif fused_conv:
-            query, key, value, g, beta, packed = self._fused_prefill_conv_post(
+            prefill_inputs = self._fused_prefill_conv_post(
                 mixed_qkv,
                 conv_states_to_use,
                 query_start_loc,
@@ -2288,7 +2249,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                         conv_states, inforward_window, inforward_split, kwargs["inforward_stage"][1]
                     )
         else:
-            query, key, value, g, beta, packed = self._prefill_conv_post_conv(
+            prefill_inputs = self._prefill_conv_post_conv(
                 mixed_qkv,
                 conv_states_to_use,
                 has_initial_states,
@@ -2303,9 +2264,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     conv_states, inforward_window, inforward_split, kwargs["inforward_stage"][1]
                 )
 
-        if is_target_verify and num_decode_tokens > 0:
+        if verify_decode_inputs is not None:
+            mixed_qkv_d, a_d, b_d = verify_decode_inputs
             attn_out_prefill = None
-            if num_prefill_tokens > 0:
+            if verify_prefill_inputs is not None:
+                query_p, key_p, value_p, g_p, beta_p, _ = verify_prefill_inputs
                 output_p = output[:, :num_prefill_tokens, :, :] if output is not None else None
                 # Same indexed, in-place state I/O as the non-verify prefill path
                 # below: read each request's initial state from its pool slot and
@@ -2333,7 +2296,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     g_is_linear=g_linear,
                 )
 
-            draft_token_num = spec_metadata.runtime_draft_len + 1
             if use_mtp_replay:
                 output_d = None
                 if output is not None:
@@ -2361,6 +2323,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     return attn_out_decode
                 return torch.cat((attn_out_prefill, attn_out_decode), dim=1)
 
+            assert decode_qkv is not None
+            query_d, key_d, value_d = decode_qkv
             query_d = query_d.reshape(
                 num_decodes, draft_token_num, self.num_k_heads // self.attn_tp_size, self.head_k_dim
             )
@@ -2436,6 +2400,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
                 recurrent_state_source = ssm_states[state_indices_d]
                 recurrent_state_indices = kwargs["intermediate_state_indices"]
+                cache_steps = (
+                    intermediate_ssm_states.shape[1]
+                    if intermediate_ssm_states is not None
+                    else None
+                )
 
                 attn_out_decode = fused_recurrent_gated_delta_rule_update(
                     q=query_d,
@@ -2448,7 +2417,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     use_qk_l2norm_in_kernel=True,
                     disable_state_update=True,
                     intermediate_states_buffer=intermediate_ssm_states,
-                    cache_steps=draft_token_num,
+                    cache_steps=cache_steps,
                     output=output_d,
                 ).view(1, num_decode_tokens, out_v_heads, self.head_v_dim)
 
@@ -2458,6 +2427,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 return attn_out_decode
             return torch.cat((attn_out_prefill, attn_out_decode), dim=1)
 
+        assert prefill_inputs is not None
+        query, key, value, g, beta, packed = prefill_inputs
         if inforward_split is not None:
             return _inforward_split_prefill_core(
                 query,
@@ -2501,8 +2472,17 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if packed is not None and g_linear and use_cp is False and output_p is not None:
             # FlashInfer's layouts straight from the scratch views: the launch
             # only, none of the adapter's layout / dtype / validation work.
+            q3, k3, v3, g2, beta2 = packed
             if chunk_gated_delta_rule_indexed_direct(
-                *packed, output_p.squeeze(0), scan_cu_seqlens, ssm_states, scan_state_indices
+                q3,
+                k3,
+                v3,
+                g2,
+                beta2,
+                output_p.squeeze(0),
+                scan_cu_seqlens,
+                ssm_states,
+                scan_state_indices,
             ):
                 core_attn_out = output_p
         if core_attn_out is None:
@@ -2874,11 +2854,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 ssm_states, state_indices_p, has_initial_states_p, conv_states
             )
             return
-        if not getattr(mamba_metadata, "prefill_needs_state_reset", True):
+        if not mamba_metadata.prefill_needs_state_reset:
             return
-        if getattr(mamba_metadata, "state_reset_done", False):
+        if mamba_metadata.state_reset_done:
             return
-        pools = _all_layer_state_pools(attn_metadata.kv_cache_manager)
+        kv_cache_manager: Any = attn_metadata.kv_cache_manager
+        pools = kv_cache_manager.all_layer_state_pools()
         if pools is None:
             reset_recurrent_state_rows(
                 ssm_states, state_indices_p, has_initial_states_p, conv_states
@@ -2986,27 +2967,37 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         has_initial_states = mamba_metadata.has_initial_states
         state_indices = mamba_metadata.state_indices[:batch_size]
         state_indices_p, state_indices_d = torch.split(state_indices, [num_prefills, num_decodes])
-        # Metadata without replay slots of their own addresses the history by the state slots.
-        replay_state_indices_d = getattr(
-            mamba_metadata, "replay_state_indices", mamba_metadata.state_indices
-        )[num_prefills : num_prefills + num_decodes]
-        kv_cache_manager = attn_metadata.kv_cache_manager
+        replay_state_indices_d = mamba_metadata.replay_state_indices[
+            num_prefills : num_prefills + num_decodes
+        ]
+        kv_cache_manager: Any = attn_metadata.kv_cache_manager
         is_target_verify = (
             num_decodes > 0
             and spec_metadata is not None
             and kv_cache_manager.is_speculative()
             and has_layer_cache
         )
+        verify_mode = kv_cache_manager.gdn_verify_mode if is_target_verify else None
+        replay_metadata = (
+            kv_cache_manager.get_replay_state_update_metadata()
+            if verify_mode not in (None, GDNVerifyMode.INTERMEDIATE)
+            else None
+        )
+        # Without replay history, a target-only step updates both base states in place.
+        if is_target_verify and replay_metadata is None and num_decode_tokens == num_decodes:
+            is_target_verify = False
         intermediate_state_indices = (
             _verify_intermediate_state_indices(kv_cache_manager, num_decodes, state_indices.device)
             if is_target_verify
             else None
         )
-        replay_metadata = (
-            kv_cache_manager.get_replay_state_update_metadata() if is_target_verify else None
-        )
         use_replay = replay_metadata is not None
-        use_mtp_replay = use_replay and getattr(kv_cache_manager, "use_gdn_mtp_replay", False)
+        use_mtp_replay = use_replay and verify_mode is GDNVerifyMode.MTP_REPLAY
+        step_width = (
+            mamba_metadata.replay_step_width(spec_metadata.runtime_draft_len)
+            if replay_metadata is not None
+            else None
+        )
         replay_is_dummy = None
         if use_mtp_replay:
             dummy_mask = kv_cache_manager.get_replay_dummy_request_mask()
@@ -3015,16 +3006,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # the FlashInfer ring kernel always folds in-kernel.
         partitioned_replay = (
             use_replay
-            and not use_mtp_replay
+            and verify_mode is GDNVerifyMode.CACHED_REPLAY
             and kv_cache_manager.gdn_replay_partitioned(num_decodes)
         )
-        pass_replay_work_items = partitioned_replay and not getattr(
-            kv_cache_manager, "use_gdn_flashinfer_ring_replay", False
+        pass_replay_work_items = partitioned_replay
+        use_cached_replay_all_layer_commit = (
+            partitioned_replay and kv_cache_manager.use_gdn_cached_replay_all_layer_commit
         )
-        use_cached_replay_all_layer_commit = partitioned_replay and getattr(
-            kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False
-        )
-        decode_state_indices = getattr(mamba_metadata, "state_indices_decode", None)
+        decode_state_indices = mamba_metadata.state_indices_decode
         if decode_state_indices is not None:
             decode_state_indices = decode_state_indices[:num_decodes]
         # Decode-only iterations carry no prefill layout (Mamba2Metadata.prepare
@@ -3062,6 +3051,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             num_prefill=num_prefills,
             num_decodes=num_decodes,
             is_target_verify=is_target_verify,
+            step_width=step_width,
             intermediate_state_indices=intermediate_state_indices,
             use_replay=use_replay,
             replay_metadata=replay_metadata,
@@ -3109,13 +3099,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # Everything below that derives from the metadata alone is the same for
         # every GDN layer of the iteration: the first layer builds it, the
         # others reuse it (GDNMambaMetadata.prepare clears the slot).
-        common = getattr(mamba_metadata, "gdn_iteration_context", None)
+        common = mamba_metadata.gdn_iteration_context
         if common is None:
             common = self._iteration_context(
                 attn_metadata, mamba_metadata, spec_metadata, layer_cache is not None
             )
-            if hasattr(mamba_metadata, "gdn_iteration_context"):
-                mamba_metadata.gdn_iteration_context = common
+            mamba_metadata.gdn_iteration_context = common
         num_prefills = common.num_prefill
         if num_prefills > 0:
             # PyExecutor guarantees prefill requests are placed before decode requests
@@ -3138,9 +3127,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         kwargs["a"] = a
         kwargs["b"] = b
         kwargs["layer_cache"] = layer_cache
-        inforward_split = (
-            getattr(mamba_metadata, "inforward_split", None) if num_prefills > 0 else None
-        )
+        inforward_split = mamba_metadata.inforward_split if num_prefills > 0 else None
         if inforward_split is not None:
             kwargs["inforward_split"] = inforward_split
             kwargs["inforward_stage"] = (

@@ -27,6 +27,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
+from starlette.routing import Route
 from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
@@ -457,7 +458,7 @@ class _StreamedGeneration:
             frames = self._steps.pop(0)
             return SimpleNamespace(
                 finished=not self._steps,
-                outputs=[SimpleNamespace(_postprocess_result=frames)],
+                outputs=[SimpleNamespace(postprocess_result=frames)],
             )
         if self._then is not None:
             raise self._then
@@ -493,7 +494,6 @@ def _streaming_chat_server(monkeypatch, generation):
     server.tool_parser = None
     server.tool_call_id_type = "random"
     server.multimodal_server_config = None
-    server._is_visual_gen = False
     server._adjusted_steady_clock = SimpleNamespace(now=time.monotonic)
     server.generator = SimpleNamespace(
         args=SimpleNamespace(
@@ -1025,7 +1025,7 @@ def test_standard_and_disagg_register_messages_route(prometheus_multiproc_dir):
     disagg.register_routes()
 
     for server in (standard, disagg):
-        paths = {route.path for route in server.app.routes}
+        paths = {route.path for route in server.app.routes if isinstance(route, Route)}
         assert "/v1/messages" in paths
 
     # Claude Code calls count_tokens before most turns to size its context.
@@ -1034,10 +1034,10 @@ def test_standard_and_disagg_register_messages_route(prometheus_multiproc_dir):
     # servers, because a client pointed at a disaggregated deployment cannot
     # tell the difference and must not lose the endpoint.
     for server in (standard, disagg):
-        paths = {route.path for route in server.app.routes}
+        paths = {route.path for route in server.app.routes if isinstance(route, Route)}
         assert "/v1/messages/count_tokens" in paths
 
-    disagg_paths = {route.path for route in disagg.app.routes}
+    disagg_paths = {route.path for route in disagg.app.routes if isinstance(route, Route)}
     assert "/v1/responses" in disagg_paths
     assert "/v1/models" in disagg_paths
 
@@ -1104,7 +1104,7 @@ def test_batch_routes_are_registered_on_the_standard_server():
     standard._enable_rl_control_endpoints = False
     standard.register_routes()
 
-    paths = {route.path for route in standard.app.routes}
+    paths = {route.path for route in standard.app.routes if isinstance(route, Route)}
     for path in (
         "/v1/messages/batches",
         "/v1/messages/batches/{batch_id}",

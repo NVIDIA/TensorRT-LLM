@@ -13,7 +13,7 @@ slurm_setup_runtime_env() {
     local containerPipLLMLibPath
     containerPipLLMLibPath=$(pip3 show tensorrt_llm | grep "Location" | awk -F ":" '{ gsub(/ /, "", $2); print $2"/tensorrt_llm/libs"}')
     containerPipLLMLibPath=$(echo "$containerPipLLMLibPath" | sed 's/[[:space:]]+/_/g')
-    local containerLDLibPath=$LD_LIBRARY_PATH
+    local containerLDLibPath="${LD_LIBRARY_PATH:-}"
     containerLDLibPath=$(echo "$containerLDLibPath" | sed 's/[[:space:]]+/_/g')
     if [[ "$containerLDLibPath" != *"$containerPipLLMLibPath"* ]]; then
         containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
@@ -27,6 +27,17 @@ slurm_setup_runtime_env() {
     if [ "${UCX_TLS:-}" = "tcp" ]; then
         unset UCX_TLS
         echo "Unset UCX_TLS (cluster injected UCX_TLS=tcp)"
+    fi
+
+    # Some clusters (e.g. oci-ord) inject IB/RoCE UCX settings (UCX_NET_DEVICES=mlx5_*,
+    # UCX_TLS=all, UCX_IB_TRAFFIC_CLASS=...) that fail ibv_create_ah for single-node
+    # local MPI/UCX traffic. On single-node jobs, switch to local transports (matching
+    # slurm_jenkins_agent_setup_enroot.sh and single_host_ucx_env()).
+    if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] && [[ "${UCX_NET_DEVICES:-}" == *mlx5_* ]]; then
+        export UCX_TLS="sm,self,cuda_copy,cuda_ipc,tcp"
+        export UCX_NET_DEVICES="lo"
+        unset UCX_IB_TRAFFIC_CLASS UCX_IB_ROCE_LOCAL_SUBNET UCX_IB_NUM_PATHS UCX_MAX_EAGER_RAILS UCX_MAX_RNDV_RAILS
+        echo "Overrode single-node IB UCX config to local transports (UCX_TLS=$UCX_TLS, UCX_NET_DEVICES=$UCX_NET_DEVICES)"
     fi
 
     # Force PMIx to use the in-memory hash GDS instead of ds12/ds21

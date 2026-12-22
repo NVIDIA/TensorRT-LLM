@@ -15,15 +15,14 @@
 
 import re
 import time
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 import requests
-import yaml
 
 from ..model_paths import get_model_path
-from .openai_server import RemoteOpenAIServer
+
+APP_TEST_CUDA_GRAPH_CONFIG = {"batch_sizes": [1, 2, 4, 8]}
 
 
 def get_token_id(tokenizer: Any, word: str) -> int:
@@ -169,38 +168,6 @@ async def invalid_logit_bias_helper(client: Any,
             )
         else:
             raise ValueError(f"Unsupported api_type: {api_type}")
-
-
-def make_server_with_custom_sampler_fixture(api_type: str) -> Callable:
-    '''Factory for a pytest fixture that launches a server with a custom sampler config.
-    api_type: 'chat' or 'completions' (for error messages only)
-    '''
-
-    @pytest.fixture(scope='function')
-    def server_with_custom_sampler(model_name: str, request: Any, backend: str,
-                                   tmp_path: Path) -> RemoteOpenAIServer:
-        '''Fixture to launch a server (pytorch backend only) for sampling tests.'''
-        if backend != 'pytorch':
-            pytest.skip(
-                f"Server with custom sampler is only supported for pytorch backend, skipping for {backend}"
-            )
-        model_path = get_model_path(model_name)
-        args = ['--backend', backend]
-        temp_file_path = tmp_path / f'test_sampler_config_{request.node.name}.yaml'
-        extra_llm_api_options_dict = {'enable_chunked_prefill': True}
-        with temp_file_path.open('w') as f:
-            yaml.dump(extra_llm_api_options_dict, f)
-        args.extend(['--extra_llm_api_options', str(temp_file_path)])
-        args.extend(['--num_postprocess_workers',
-                     str(0)])  # disable postprocess workers to avoid OOM
-        # Smaller batch size reduces chance of OOM
-        args.extend(["--max_batch_size", "128"])
-        args.extend(["--max_num_tokens", "1024"])
-
-        with RemoteOpenAIServer(model_path, args) as remote_server:
-            yield remote_server
-
-    return server_with_custom_sampler
 
 
 def expand_slurm_nodelist(nodelist_str):

@@ -55,8 +55,11 @@ def print_traceback_on_error(func):
         try:
             return func(*args, **kwargs)
         except Exception as e:
+            # Imported here: executor.utils imports this module.
+            from ..executor.utils import is_request_rejection
             logger_debug(f"Exception in {func.__name__}: {e}\n", "red")
-            traceback.print_exc()
+            if not is_request_rejection(e):  # a client error
+                traceback.print_exc()
             raise e
 
     return wrapper
@@ -800,6 +803,17 @@ def _reapply_current_thread_affinity_to_all_threads() -> tuple[int, int]:
             f"starting executor threads: {e}.")
         return 0, 0
     return _set_affinity_all_threads(cpus)
+
+
+def worker_affinity_managed() -> bool:
+    """Whether TensorRT-LLM manages its worker threads' CPU affinity.
+
+    False when ``TLLM_NUMA_AWARE_WORKER_AFFINITY`` is set to anything but 1 (the
+    user configures affinity, e.g. with numactl or a container cpuset). Every
+    affinity change of a worker -- ``configure_cpu_affinity`` and the executor
+    thread pinning a model opts into -- follows this one decision.
+    """
+    return os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY") in (None, "1")
 
 
 def configure_cpu_affinity(device_id: int) -> None:

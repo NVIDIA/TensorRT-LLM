@@ -120,6 +120,17 @@ def load_o_a(a, weights: dict, key: str, device, rows) -> None:
     a.wo_a_scale.data.copy_(scale)
 
 
+def load_global_projections(a, weights: dict, p: str, device) -> None:
+    """A KV owner's GLOBAL KV (compressor) and index-key projections from `layers.N.attn.*`."""
+    cp = lambda dst, src: dst.data.copy_(src)  # noqa: E731
+    cp(a.c_norm, weights[p + "compressor.norm.weight"].to(device))
+    cp(a.c_wkv, weights[p + "compressor.wkv.weight"].to(device).to(a.c_wkv.dtype))
+    if a.ratio == 2:
+        cp(a.c_wgate, weights[p + "compressor.wgate.weight"].to(device).float())
+    cp(a.i_wk, weights[p + "indexer.wk.weight"].to(device))
+    cp(a.i_knorm, weights[p + "indexer.k_norm.weight"].to(device))
+
+
 def load_attention(a, weights: dict, p: str, device) -> None:
     """Fill one layer's `_Attention` from `layers.N.attn.*`; under TP this rank takes its heads and groups."""
     t = a.tp_rank
@@ -135,12 +146,7 @@ def load_attention(a, weights: dict, p: str, device) -> None:
     load_o_a(a, weights, p + "wo_a.weight", device, (g0 * a.o_rank, g1 * a.o_rank))
     load_mxfp8(a, "wo_b", weights, p + "wo_b.weight", device, cols=(g0 * a.o_rank, g1 * a.o_rank))
     if a.is_owner:
-        cp(a.c_norm, weights[p + "compressor.norm.weight"].to(device))
-        cp(a.c_wkv, weights[p + "compressor.wkv.weight"].to(device).to(a.c_wkv.dtype))
-        if a.ratio == 2:
-            cp(a.c_wgate, weights[p + "compressor.wgate.weight"].to(device).float())
-        cp(a.i_wk, weights[p + "indexer.wk.weight"].to(device))
-        cp(a.i_knorm, weights[p + "indexer.k_norm.weight"].to(device))
+        load_global_projections(a, weights, p, device)
     if a.is_index_source:
         load_mxfp8(a, "i_wq_b", weights, p + "indexer.wq_b.weight", device)
         cp(a.i_wproj, weights[p + "indexer.weights_proj.weight"].to(device))

@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.kernels.blackwell.dspark.generation_prepare import (
+    dspark_accept_prepare,
     dspark_capture_mean,
     dspark_draft_block_inputs,
     dspark_next_new_tokens,
@@ -76,9 +77,13 @@ def test_fused_accept_matches_eager_path(force):
     attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0)
     eager, fused = _StubWorker(target, force), _StubWorker(target, force)
     # Later steps see the RNG counter the earlier ones advanced.
-    for _ in range(3):
+    mask = torch.tensor([False, False, True, True], device="cuda") if force else None
+    for real_rows in (None, mask, None):
+        spec.real_draft_rows = real_rows
         want = eager.sample_and_accept_draft_tokens(logits, attn, spec)
         got = fused._fused_accept(logits, attn, spec)
+        if real_rows is not None:
+            assert got[1][:2].tolist() == [1, 2]
         for g, w in zip(got, want):
             assert g.dtype == w.dtype and torch.equal(g, w)
 
@@ -103,6 +108,116 @@ def test_next_new_tokens_matches_eager_path():
         )
         got = dspark_next_new_tokens(accepted, draft, batch_indices, num_accepted)
         assert got.dtype == want.dtype and torch.equal(got, want)
+
+
+@pytest.mark.parametrize("gens", [65, 1025])
+def test_accept_prepare_keeps_bonus_after_64_requests(gens: int) -> None:
+    hops, eos = 5, 2
+    rows = gens * (hops + 1)
+    target = torch.arange(4, rows + 4, dtype=torch.int32, device="cuda").view(gens, hops + 1)
+    draft = target[:, :hops].contiguous()
+    # The last request rejects a draft EOS and accepts the target bonus at position 1.
+    draft[-1, 1] = eos
+    target[-1, 2] = eos
+    positions = torch.arange(rows, device="cuda")
+    slots = torch.arange(gens, device="cuda")
+    ctx_len = torch.zeros(gens + 1, dtype=torch.int64, device="cuda")
+    valid_len = torch.zeros_like(ctx_len)
+    initialized = torch.zeros(gens + 1, dtype=torch.bool, device="cuda")
+    expected = torch.full((gens,), hops + 1, device="cuda")
+    expected[-1] = 2
+    real = None
+    if gens == 1025:
+        # The two-launch fallback must also preserve the natural counts of masked rows.
+        draft[:-1].zero_()
+        real = slots == gens - 2
+        expected[:-1] = 1
+        expected[-2] = 3
+    accepted, counts, bonus, main_rows, start, valid, *_ = dspark_accept_prepare(
+        target.flatten(),
+        draft,
+        positions,
+        slots,
+        ctx_len,
+        valid_len,
+        initialized,
+        gen_start=0,
+        num_rows=rows,
+        scratch_slot=gens,
+        window=128,
+        position_cap=None,
+        force_base=3 if real is not None else None,
+        real_draft_rows=real,
+    )
+    assert torch.equal(accepted, target)
+    assert torch.equal(counts, expected)
+    want_rows = positions[:: hops + 1] + expected - 1
+    assert torch.equal(start, want_rows + 1)
+    assert torch.equal(ctx_len[:gens], start)
+    assert torch.equal(valid, expected)
+    assert torch.equal(valid_len[:gens], expected)
+    assert torch.equal(main_rows, want_rows)
+    assert torch.equal(bonus, target.flatten()[want_rows].long())
+    assert not torch.any(bonus == eos)
+
+
+@torch.inference_mode()
+def test_accept_prepare_replay_advances_rng() -> None:
+    hops = 2
+    target = torch.tensor([4, 5, 6], device="cuda")
+    worker = _StubWorker(target, force=0.5)
+    eager = _StubWorker(target, force=0.5)
+    spec = SimpleNamespace(
+        runtime_draft_len=hops,
+        draft_tokens=target[:hops],
+        is_ragged_verify=False,
+        is_cuda_graph=False,
+        use_rejection_sampling=False,
+        is_all_greedy_sample=False,
+    )
+    attn = SimpleNamespace(num_seqs=1, num_contexts=0, num_ctx_tokens=0)
+    logits = torch.empty((hops + 1, 1), device="cuda")
+    worker._win = 16
+    worker._position_cap = None
+    worker._scratch_slot = 1
+    worker._batch_to_slot = torch.zeros(1, dtype=torch.int64, device="cuda")
+    worker._ctx_len = torch.zeros(2, dtype=torch.int64, device="cuda")
+    worker._valid_len = torch.zeros_like(worker._ctx_len)
+    worker._position_initialized = torch.zeros(2, dtype=torch.bool, device="cuda")
+    positions = torch.arange(hops + 1, device="cuda")
+
+    def step() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _, counts, bonus, main_rows, *_ = worker._fused_accept(
+            logits, attn, spec, prepare=(positions, hops + 1)
+        )
+        return counts, bonus, main_rows
+
+    expected_counts = [
+        eager.sample_and_accept_draft_tokens(logits, attn, spec)[1].item() for _ in range(8)
+    ]
+    assert set(expected_counts) == {1, 2}
+
+    # Compile the forced branch eagerly, then emulate a graph-eligible verify step.
+    spec.real_draft_rows = torch.ones(1, dtype=torch.bool, device="cuda")
+    step()
+    spec.is_cuda_graph = True
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        counts, bonus, main_rows = step()
+    counter = worker._force_accept_rng_counter
+    assert counter is not None
+    counter.zero_()
+    for replay, want_count in enumerate(expected_counts, start=1):
+        # A masked row keeps both matching drafts. The next draw keeps its original index.
+        real = replay != 3
+        spec.real_draft_rows.fill_(real)
+        if not real:
+            want_count = hops + 1
+        graph.replay()
+        assert counter.item() == replay
+        assert counts.item() == want_count
+        assert main_rows.item() == want_count - 1
+        assert bonus.item() == target[want_count - 1].item()
 
 
 def test_draft_block_inputs_match_eager_path():

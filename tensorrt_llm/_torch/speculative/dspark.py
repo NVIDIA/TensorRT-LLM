@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 import torch
 from torch import nn
 
-from tensorrt_llm._utils import is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -48,6 +48,8 @@ from .interface import (
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
     SpecMetadata,
     SpecWorkerBase,
+    _force_accept_params,
+    _real_draft_rows,
 )
 from .vocab_parallel import markov_sampled_chain, tp_pair_exchange
 
@@ -67,6 +69,46 @@ _ONE_WARP_MAX_DRAFT_LEN = 31
 # Unscored-slot fill: sigmoid saturates to 1.0, so an unwritten row schedules
 # as "verify the whole block" (fail-safe).
 _NEUTRAL_CONFIDENCE_LOGIT = NEUTRAL_CONFIDENCE_LOGIT
+
+# A target's replacement of the ancestral draft loop's per-position glue,
+# installed at load time: an object whose
+#   step_bias(prev_tokens, markov_w1, markov_w2)  -> bias or None
+#   biased_logits(gen_logits, step, bias)         -> logits or None
+#   store_probs(draft_probs, slots, step, probs)  -> bool
+# each give exactly the stock line's result (``dspark_markov_step_bias``;
+# ``gen_logits[:, step] + bias.to(gen_logits.dtype)``;
+# ``draft_probs[slots, step, :vocab] = probs``) or decline (None / False), and
+# the stock line then runs. It acts on the per-position loop only (not the
+# fused chain). None (the default) keeps the stock lines.
+_ANCESTRAL_GLUE_OVERRIDE = None
+
+
+# MV2-EXCEPTION(op): set_ancestral_glue_override / set_ancestral_block_override - the M3.1 targets install their
+# ancestral draft glue and block sampler ops for the DSpark worker's sampled draft loop; the worker is built by the
+# shared one-model speculative model and the loop has no protected method a model-owned worker could override. None
+# keeps the stock loop.
+def set_ancestral_glue_override(glue) -> None:
+    """Install (or, with None, remove) the ancestral glue override used by
+    ``DSparkWorker._sample_block_draft_tokens``."""
+    global _ANCESTRAL_GLUE_OVERRIDE
+    _ANCESTRAL_GLUE_OVERRIDE = glue
+
+
+# A target's replacement of the whole ancestral draft block, installed at load
+# time: a callable
+#   (worker, draft_model, gen_logits, inputs, spec_metadata, num_contexts, batch_size)
+#       -> (int32 tokens [num_gens, K], stored vocab width) or None
+# that draws each position ancestrally under the request's temperature (not the
+# built-in RNG stream) and stores each position's proposal, or declines (None)
+# and the built-in fused chain or loop then runs. None (the default) keeps them.
+_ANCESTRAL_BLOCK_OVERRIDE = None
+
+
+def set_ancestral_block_override(draw_block) -> None:
+    """Install (or, with None, remove) the ancestral block override used by
+    ``DSparkWorker._sample_block_draft_tokens``."""
+    global _ANCESTRAL_BLOCK_OVERRIDE
+    _ANCESTRAL_BLOCK_OVERRIDE = draw_block
 
 
 def load_sts_temperatures_from_path(path: str) -> list[float]:
@@ -533,6 +575,19 @@ class DSparkConfidenceMixin:
         if self._confidence_logits is not None:
             self._confidence_logits[slot].fill_(_NEUTRAL_CONFIDENCE_LOGIT)
 
+    def _reset_confidence_for_forward_hot_reload(self) -> None:
+        """Make every confidence row neutral and forget staged snapshots, in place.
+
+        Captured graphs hold the confidence and stamp addresses. The draft
+        sequence counter stays monotonic, so zeroed stamps read as stale and
+        fall back to neutral.
+        """
+        if self._confidence_logits is not None:
+            self._confidence_logits.fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+            self._confidence_stamp.zero_()
+        if self.verify_planner is not None:
+            self.verify_planner.reset_forward_hot_reload_state()
+
     def _snapshot_confidence(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Copy of the confidence state, so a warmup forward's scores never reach the planner."""
         if self._confidence_logits is None:
@@ -757,6 +812,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
+        self._sm103_argmax_rows = 0
         self._fused_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
@@ -781,6 +837,33 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
     def _batch_slot_buffer(self) -> Optional[torch.Tensor]:
         return self._batch_to_slot
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Drop every request's rolling window for a drained forward hot reload.
+
+        Clears in place: captured graphs hold the window, slot-map and
+        confidence tensor addresses. Called by the forward hot reload adapter
+        (``pyexecutor/forward_hot_reload.py``) at a drained, synchronized boundary.
+        """
+        self._prep_fork = None
+        self._fused_target_tokens = None
+        draft_ref = getattr(self, "_draft_model_ref", None)
+        draft_model = draft_ref() if draft_ref is not None else None
+        take_next = getattr(draft_model, "take_next_new_tokens", None)
+        if callable(take_next):
+            take_next()
+        if not self._win_inited:
+            return
+        self._req_to_slot.clear()
+        self._free_slots = deque(range(self._scratch_slot))
+        self._host_batch_to_slot = []
+        self._batch_to_slot.fill_(self._scratch_slot)
+        if self._kv_windows is not None:
+            self._kv_windows.zero_()
+        self._ctx_len.zero_()
+        self._valid_len.zero_()
+        self._position_initialized.zero_()
+        self._reset_confidence_for_forward_hot_reload()
 
     @property
     def max_draft_len(self) -> int:
@@ -829,7 +912,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 # rank keeps its draft length: the acceptance-rate gate can stop one rank alone. The
                 # group head computes BF16 logits, so a head with another output dtype stays replicated.
                 if not (
-                    spec.use_rejection_sampling
+                    group_size not in (2, 4, 8)
+                    or spec.use_rejection_sampling
                     or spec.enable_penalty
                     or (
                         spec.acceptance_rate_window_size
@@ -949,7 +1033,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self, lm_head: nn.Module, attn_metadata: Any, spec_metadata: SpecMetadata
     ) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
-        CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
+        BF16 argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
         self._fused_target_tokens = None
         if not self._supports_replicated_bf16_head(lm_head):
             return False
@@ -994,8 +1078,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._fused_target_keys is None
                 or self._fused_target_keys.device != weight.device
                 or self._fused_target_keys.numel() < rows
-                or not is_bf16_argmax_ready(
-                    rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                or (
+                    (is_temp_only or rows > self._sm103_argmax_rows)
+                    and not is_bf16_argmax_ready(
+                        rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                    )
                 )
             ):
                 return False
@@ -1141,6 +1228,16 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     valid_n=valid_n,
                     keys=key_buf,
                 )
+            elif rows <= self._sm103_argmax_rows:
+                from ..kernels.blackwell.argmax_epilogue import (
+                    _ensure_bf16_aligned,
+                    argmax_tokens_from_keys,
+                )
+
+                torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                    _ensure_bf16_aligned(normalized), lm_head.weight, valid_n, 0, key_buf
+                )
+                tokens = argmax_tokens_from_keys(key_buf[:rows])
             else:
                 tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens
@@ -1588,21 +1685,17 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             target_tokens = self._sample_tokens_for_batch(logits, spec_metadata, 0, num_gens)
             target_tokens = target_tokens.reshape(-1).contiguous()
-        # TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, as _apply_force_accepted_tokens.
+        params = _force_accept_params(self, K, spec_metadata, device)
         force_base, force_frac = None, 0.0
-        if self.force_num_accepted_tokens != 0.0 and not (
-            spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
-        ):
-            int_part = int(self.force_num_accepted_tokens)
-            frac_part = self.force_num_accepted_tokens - int_part
-            force_base = min(int_part + 1, K + 1)
-            if frac_part > 0.0 and force_base < K + 1:
-                self._ensure_force_accept_rng_state(device)
+        if params is not None:
+            force_base, _, force_frac = params
+            if force_frac > 0.0:
+                # Advance before acceptance, including graph replays with direct Markov inputs.
                 self._force_accept_rng_counter += 1
-                force_frac = frac_part
         force = dict(
             force_base=force_base,
             force_frac=force_frac,
+            real_draft_rows=_real_draft_rows(spec_metadata, num_gens),
             rng_pool=self._force_accept_rng_pool,
             rng_counter=self._force_accept_rng_counter,
             rng=(
@@ -2366,6 +2459,27 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     :class:`DSv4DSparkWorker`.
     """
 
+    # Whether this worker draws sampled drafts through an installed ancestral block or glue
+    # override (enable_ancestral_override); off unless the model opts in.
+    _ancestral_override_enabled = False
+
+    # MV2-EXCEPTION(modelcore): DSparkWorker.enable_ancestral_override - the engine calls it when a model sets
+    # RuntimeHooks.dspark_ancestral_override (see that field); off by default.
+    def enable_ancestral_override(self, enabled: bool = True) -> bool:
+        """Let this worker draw sampled Markov-head drafts through the installed ancestral block or
+        glue override, even when ``use_ancestral_draft_sampling`` is unset; returns whether it is on.
+
+        ``TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE=1`` or an explicit
+        ``use_ancestral_draft_sampling=False`` keeps it off.
+        """
+        explicit_off = (
+            "use_ancestral_draft_sampling" in getattr(self.spec_config, "model_fields_set", ())
+            and not self.spec_config.use_ancestral_draft_sampling
+        )
+        killed = env_switch("TRTLLM_DSPARK_DISABLE_ANCESTRAL_OVERRIDE") is True
+        self._ancestral_override_enabled = bool(enabled) and not explicit_off and not killed
+        return self._ancestral_override_enabled
+
     def __init__(
         self,
         spec_config: "DSparkDecodingConfig",
@@ -2540,6 +2654,12 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             num_gens, block_size, num_draft_tokens, draft_model.shift_label, device="cuda"
         )
 
+    def _draft_slots_are_identity(
+        self, draft_model, block_size: int, num_draft_tokens: int
+    ) -> bool:
+        """Under ``shift_label`` with ``block_size == K`` the slots are ``arange(num_gens * K)``."""
+        return block_size == num_draft_tokens and bool(draft_model.shift_label)
+
     def _vocab_parallel_draft_tokens(self, draft_model) -> Optional[VocabParallelDraftTokens]:
         """A drafter with a Markov head chains the greedy block through it."""
         draft_tokens = super()._vocab_parallel_draft_tokens(draft_model)
@@ -2554,6 +2674,26 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             local_block, inputs["first_prev_tokens"], draft_model.markov_w1, draft_model.markov_w2
         )
 
+    def _samples_block_ancestrally(self, draft_model, spec_metadata) -> bool:
+        """Whether this step's sampled drafts may be drawn ancestrally through the Markov head.
+
+        True for a drafter with a Markov head and no DFlash 2 candidate scorer
+        (LiLiCorr or the selector) under advanced draft sampling. A model's
+        worker may narrow it to keep its own route through
+        :meth:`_refine_block_logits`. :meth:`_sample_block_draft_tokens` then
+        draws ancestrally only for the fused chain, ``use_ancestral_draft_sampling``
+        or an installed ancestral override on a worker that opted in
+        (:meth:`enable_ancestral_override`).
+        """
+        has_candidate_scorer = getattr(draft_model, "lilicorr", None) is not None or getattr(
+            draft_model, "has_candidate_selector", False
+        )
+        return bool(
+            getattr(draft_model, "has_markov_head", False)
+            and spec_metadata.wants_advanced_draft_sampling
+            and not has_candidate_scorer
+        )
+
     def _sample_block_draft_tokens(
         self,
         draft_model: torch.nn.Module,
@@ -2563,6 +2703,7 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         spec_metadata: SpecMetadata,
         num_contexts: int,
         batch_size: int,
+        logits_refined: bool = False,
     ) -> tuple[torch.Tensor, int]:
         """Draw sampled drafts ancestrally through the Markov head.
 
@@ -2581,20 +2722,19 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         (greedy-chained :meth:`_refine_block_logits`, then the scorer and the
         block sampler) applies.
         """
-        has_candidate_scorer = getattr(draft_model, "lilicorr", None) is not None or getattr(
-            draft_model, "has_candidate_selector", False
-        )
         # Deploy-time unfiltered drafts take the fused chain, which costs no more
         # than the block sampler, so they are drawn ancestrally without the option.
         fused_chain = (
             gen_logits.is_cuda
             and spec_metadata.advanced_sampling_mode is AdvancedSamplingMode.NO_TOPK_NO_TOPP
         )
+        overrides_on = self._ancestral_override_enabled
+        override_installed = overrides_on and (
+            _ANCESTRAL_BLOCK_OVERRIDE is not None or _ANCESTRAL_GLUE_OVERRIDE is not None
+        )
         if not (
-            (self.spec_config.use_ancestral_draft_sampling or fused_chain)
-            and getattr(draft_model, "has_markov_head", False)
-            and spec_metadata.wants_advanced_draft_sampling
-            and not has_candidate_scorer
+            (self.spec_config.use_ancestral_draft_sampling or fused_chain or override_installed)
+            and self._samples_block_ancestrally(draft_model, spec_metadata)
         ):
             return super()._sample_block_draft_tokens(
                 draft_model,
@@ -2604,9 +2744,16 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 spec_metadata,
                 num_contexts,
                 batch_size,
+                logits_refined=logits_refined,
             )
-        from ..models.modeling_speculative import markov_prev_embeddings
+        from ..models.modeling_speculative import dspark_markov_step_bias, markov_prev_embeddings
 
+        if overrides_on and _ANCESTRAL_BLOCK_OVERRIDE is not None:
+            drawn = _ANCESTRAL_BLOCK_OVERRIDE(
+                self, draft_model, gen_logits, inputs, spec_metadata, num_contexts, batch_size
+            )
+            if drawn is not None:
+                return drawn
         num_gens, num_drafts, _ = gen_logits.shape
         # The chain indexes the full Markov table, and verification reads
         # full-vocab proposals.
@@ -2662,17 +2809,30 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
             if draft_probs is not None:
                 spec_metadata.draft_probs_last_dim = vocab
             return tokens, vocab
+        # A model's ancestral glue override (set_ancestral_glue_override) replaces the
+        # per-position bias, add and store below where it takes them.
+        glue = _ANCESTRAL_GLUE_OVERRIDE if overrides_on else None
+        prev_tokens = inputs["first_prev_tokens"]
         # Only the anchor can be out of vocab (-1 for a row with no accepted
         # token); every token drawn below is a valid row of the table.
-        emb = markov_prev_embeddings(inputs["first_prev_tokens"], markov_w1)
+        if glue is None:
+            emb = markov_prev_embeddings(inputs["first_prev_tokens"], markov_w1)
         drawn = []
         for step in range(num_drafts):
-            # The add promotes the Markov head's (bf16) bias to the float32
-            # logits itself; the trailing cast only acts on a head wider than
-            # the logits, so no separate cast kernel runs otherwise.
-            step_logits = (gen_logits[:, step] + torch.nn.functional.linear(emb, markov_w2)).to(
-                gen_logits.dtype
-            )
+            if glue is not None:
+                bias = glue.step_bias(prev_tokens, markov_w1, markov_w2)
+                if bias is None:
+                    bias = dspark_markov_step_bias(prev_tokens, markov_w1, markov_w2)
+                step_logits = glue.biased_logits(gen_logits, step, bias)
+                if step_logits is None:
+                    step_logits = gen_logits[:, step] + bias.to(gen_logits.dtype)
+            else:
+                # The add promotes the Markov head's (bf16) bias to the float32
+                # logits itself; the trailing cast only acts on a head wider than
+                # the logits, so no separate cast kernel runs otherwise.
+                step_logits = (gen_logits[:, step] + torch.nn.functional.linear(emb, markov_w2)).to(
+                    gen_logits.dtype
+                )
             tokens, probs = self._sample_from_logits_with_probs(
                 spec_metadata.advanced_sampling_mode,
                 step_logits,
@@ -2680,10 +2840,13 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 seed=seed,
                 offset=offsets[step],
             )
-            if slots is not None:
+            if slots is not None and (
+                glue is None or not glue.store_probs(draft_probs, slots, step, probs)
+            ):
                 draft_probs[slots, step, :vocab] = probs
             drawn.append(tokens)
-            if step + 1 < num_drafts:
+            prev_tokens = tokens
+            if glue is None and step + 1 < num_drafts:
                 emb = torch.nn.functional.embedding(tokens, markov_w1)
         if draft_probs is not None:
             spec_metadata.draft_probs_last_dim = vocab

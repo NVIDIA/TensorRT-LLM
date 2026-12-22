@@ -29,6 +29,8 @@ from tensorrt_llm._torch.visual_gen.models.qwen_image_layered.transformer_qwen_i
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _tiny_qwen_layered_transformer_config(**overrides):
     config = {

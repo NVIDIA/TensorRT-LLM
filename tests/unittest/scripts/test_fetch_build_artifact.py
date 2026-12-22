@@ -1601,9 +1601,9 @@ AWS_ALONE = (
     "or testResultsDirTarget, because uploadArtifacts sends a target as it is written. No "
     "pipeline file uses the library's llmArtifactsTargets or uploadToTargets, which add urm. No "
     "pipeline file holds a name of a primary or of an optional secondary location, in code or in "
-    "a comment, and none names the urm location for llm-artifacts in its code: as a string, as "
-    "an entry of LLM_ARTIFACTS_LOCATIONS, by its credential, or by an address under urm's "
-    "Artifactory root other than its PyPI and GitHub mirrors."
+    "a comment, and none names urm in its code: as a location string, as an entry of "
+    "LLM_ARTIFACTS_LOCATIONS, by its credential, or by an address on its host, which rules out "
+    "its PyPI and GitHub mirrors and its container registry as well."
 )
 
 PIPELINES = sorted(
@@ -1623,16 +1623,19 @@ LOCATION_CHOICE_NAMES = (
     "FETCH_SECONDARY_FAILED",
 )
 
-# How code names the urm location for llm-artifacts: as a string, as an entry of the shared
-# library's locations, by its credential, and by an address under urm's Artifactory root, whole
-# or completed by a constant or an interpolated path. The PyPI and GitHub mirrors under that
-# root are other services, and so is the container registry, which is not under it.
+# How code names urm: its location for llm-artifacts as a string, as an entry of the shared
+# library's locations and by its credential, and any address on its host. The host covers its
+# Artifactory root, whole or completed by a constant or an interpolated path, its PyPI and
+# GitHub mirrors, and its container registry. Its dots may be escaped, as in a regular expression.
 URM_LOCATION_NAMES = re.compile(
     r"""["']urm["']"""
     r"|LLM_ARTIFACTS_LOCATIONS\.urm\b"
     r"|urm-artifactory-creds"
-    r"|urm\.nvidia\.com/artifactory(?!/(?:api/pypi|github-go-remote)\b)"
+    r"|urm\\*\.nvidia\\*\.com"
 )
+
+# The address a pipeline file gives GITHUB_MIRROR, in an environment block or a make argument.
+GITHUB_MIRROR_ADDRESS = re.compile(r"""\bGITHUB_MIRROR=["']?(https?://[^\s"']+)""")
 
 # An upload target in the repository on artifactory.nvidia.com: this run's folder of outputs, or
 # a legacy path that the shared library maps.
@@ -1655,7 +1658,7 @@ def _code_lines(block: str) -> list[str]:
 
 
 def _urm_location_names(text: str) -> list[str]:
-    """The lines of Groovy code in ``text`` that name the urm location for llm-artifacts."""
+    """The lines of Groovy code in ``text`` that name urm, as a location or by its host."""
     return [line for line in _code_lines(text) if URM_LOCATION_NAMES.search(line)]
 
 
@@ -1780,6 +1783,12 @@ def test_pipelines_do_not_name_the_urm_location(pipeline: str) -> None:
         "url: 'https://urm.nvidia.com/artifactory',",
         'upload(pattern, target) // goes to "urm"',
         '* @param location "aws" or "urm"',
+        'DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.09-py3"',
+        'def image = "urm.nvidia.com/sw-tensorrt-docker/tensorrt-llm:latest"',
+        'sh "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/simple"',
+        'GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"',
+        'def enroot = image.replace("urm.nvidia.com/", "urm.nvidia.com#")',
+        r"if (url ==~ /https:\/\/urm\.nvidia\.com\/.*/) {",
     ],
     ids=[
         "double-quoted",
@@ -1793,6 +1802,12 @@ def test_pipelines_do_not_name_the_urm_location(pipeline: str) -> None:
         "plugin-server-url",
         "comment-after-code",
         "block-comment",
+        "container-registry",
+        "team-registry",
+        "pypi-mirror",
+        "github-mirror",
+        "registry-host",
+        "escaped-host",
     ],
 )
 def test_urm_location_check_finds_each_name(line: str) -> None:
@@ -1802,26 +1817,126 @@ def test_urm_location_check_finds_each_name(line: str) -> None:
 @pytest.mark.parametrize(
     "line",
     [
-        'DLFW_IMAGE = "urm.nvidia.com/docker/nvidia/pytorch:26.09-py3"',
-        'def image = "urm.nvidia.com/sw-tensorrt-docker/tensorrt-llm:latest"',
-        'sh "pip3 install --extra-index-url https://urm.nvidia.com/artifactory/api/pypi/simple"',
-        'GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"',
-        'def enroot = image.replace("urm.nvidia.com/", "urm.nvidia.com#")',
         'UPLOAD_PATH = "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"',
         '// uploadArtifacts goes to "urm" when a call names no location.',
     ],
     ids=[
-        "container-registry",
-        "team-registry",
-        "pypi-mirror",
-        "github-mirror",
-        "registry-host",
         "legacy-path",
         "whole-line-comment",
     ],
 )
-def test_urm_location_check_passes_other_services_and_comments(line: str) -> None:
+def test_urm_location_check_passes_legacy_paths_and_comments(line: str) -> None:
     assert _urm_location_names(f"def before = 1\n    {line}\n") == []
+
+
+def test_pipelines_set_one_github_mirror() -> None:
+    # This repository has no Groovy file that the pipeline files all load, so each one that sets
+    # the mirror writes the address itself.
+    mirrors = {}
+    for pipeline in PIPELINES:
+        text = (REPO_ROOT / pipeline).read_text()
+        addresses = GITHUB_MIRROR_ADDRESS.findall(text)
+        # Every assignment of the mirror gives an address that is read here.
+        assigned = len(re.findall(r"\bGITHUB_MIRROR\s*=(?!=)", text))
+        assert assigned == len(addresses), (
+            f"{pipeline}: sets GITHUB_MIRROR {assigned} time(s), {len(addresses)} of them with an "
+            "address that this test can read"
+        )
+        if addresses:
+            mirrors[pipeline] = sorted(set(addresses))
+    assert mirrors, "no pipeline file sets GITHUB_MIRROR"
+    distinct = {address for addresses in mirrors.values() for address in addresses}
+    assert len(distinct) == 1, f"the pipeline files set different GitHub mirrors: {mirrors}"
+
+
+# The indexes of TensorRT's internal packages, such as trt-test-db, on any host, by the part of
+# their addresses that names their repositories. urm no longer serves its one, and the
+# pipelines sign in to the one on artifactory.nvidia.com. The shared library alone names them:
+# its helpers sign in, retry, and say why a read failed, and a pipeline's own pip command would
+# do none of that. A PyPI mirror is another repository.
+TENSORRT_PACKAGE_INDEX = re.compile(r"api/pypi/sw-tensorrt-")
+
+
+def _tensorrt_package_index_uses(text: str) -> list[str]:
+    """The lines of Groovy code in ``text`` that name an index of TensorRT's internal packages."""
+    return [line for line in _code_lines(text) if TENSORRT_PACKAGE_INDEX.search(line)]
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            'sh "pip3 install --extra-index-url https://artifactory.nvidia.com/artifactory/'
+            "api/pypi/sw-tensorrt-llm-pypi-local/simple --ignore-installed "
+            'trt-test-db==${ciVersions.TRT_TEST_DB_VERSION}"',
+            True,
+        ),
+        ('def index = "${root}/api/pypi/sw-tensorrt-llm-pypi-local/simple"', True),
+        ('sh "pip3 install -i urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple"', True),
+        ("trtllm_utils.installFromTensorrtPypi(requirement, TENSORRT_PYPI_CREDENTIALS_ID)", False),
+        ('sh "pip3 install --find-links ${dir} --ignore-installed trt-test-db==${v}"', False),
+        (
+            'PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/'
+            'pypi-remote/simple"',
+            False,
+        ),
+        ("// It read urm.nvidia.com/artifactory/api/pypi/sw-tensorrt-pypi/simple before.", False),
+    ],
+    ids=[
+        "anonymous-install",
+        "in-assignment",
+        "retired-urm-index",
+        "through-the-library",
+        "from-a-directory",
+        "pypi-mirror",
+        "whole-line-comment",
+    ],
+)
+def test_tensorrt_package_index_check_finds_the_indexes_alone(line: str, expected: bool) -> None:
+    assert bool(_tensorrt_package_index_uses(f"def before = 1\n    {line}\n")) is expected
+
+
+@pytest.mark.parametrize("pipeline", PIPELINES)
+def test_pipelines_reach_internal_packages_through_the_shared_library(pipeline: str) -> None:
+    text = (REPO_ROOT / pipeline).read_text()
+    found = _tensorrt_package_index_uses(text)
+    assert found == [], (
+        f"{pipeline}: {found}: only the shared library names an index of TensorRT's internal "
+        "packages. urm no longer serves its one, and the pipelines sign in to the one on "
+        "artifactory.nvidia.com: install such a package with trtllm_utils.installFromTensorrtPypi."
+    )
+
+
+def _library_entries(text: str) -> list[str]:
+    """The quoted entries of each ``@Library`` in the Groovy code of ``text``."""
+    calls = _call_arguments("\n".join(_code_lines(text)), "@Library(")
+    return [entry for call in calls for _, entry in re.findall(r"""(["'])(.*?)\1""", call)]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "@Library(['bloom-jenkins-shared-lib@main', 'trtllm-jenkins-shared-lib@a/fix-branch']) _",
+        "@Library(['bloom-jenkins-shared-lib@main',\n    'trtllm-jenkins-shared-lib@a/fix-branch']) _",
+        '@Library("trtllm-jenkins-shared-lib@a/fix-branch") _',
+        "@Library(value = 'trtllm-jenkins-shared-lib@a/fix-branch') _",
+    ],
+    ids=["list", "list-on-two-lines", "single-string", "value-form"],
+)
+def test_library_check_finds_an_entry_that_is_not_on_main(annotation: str) -> None:
+    entries = _library_entries(f"// @Library('a-comment@main')\n{annotation}\n")
+    assert [entry for entry in entries if not entry.endswith("@main")] == [
+        "trtllm-jenkins-shared-lib@a/fix-branch"
+    ]
+
+
+@pytest.mark.parametrize("pipeline", PIPELINES)
+def test_pipelines_load_the_shared_libraries_from_main(pipeline: str) -> None:
+    entries = _library_entries((REPO_ROOT / pipeline).read_text())
+    assert entries, f"{pipeline}: no @Library entry was read"
+    off_main = [entry for entry in entries if not entry.endswith("@main")]
+    # A branch of a shared library can be deleted or rewritten, and then the pipeline does not load.
+    assert off_main == [], f"{pipeline}: {off_main}: load each shared library from its main branch."
 
 
 @pytest.mark.parametrize("pipeline", ["jenkins/L0_Test.groovy", "jenkins/L0_MergeRequest.groovy"])

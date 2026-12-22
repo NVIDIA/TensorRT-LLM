@@ -21,16 +21,18 @@ Importing this package is what registers them; the registry in
 ``openai_server.py`` imports it at startup so a broken extension module fails
 the server start rather than the first request.
 
-Submodules may import ``openai_protocol`` (request/response types), which in
-turn imports the registry module. Nothing here may import ``openai_server``.
+Submodules may import ``openai_protocol`` (request/response types). Nothing here may import ``openai_server``.
 """
 
 from . import (
     beam,
     deepseek_v41,
+    ergo,
     gpt_oss,
+    inkling2,
     kimi_k3,
     kimi_k31,
+    minimax_m3,
     mistral_large_4,
     mistral_native,
     musespark,
@@ -42,9 +44,12 @@ from . import (
 __all__ = [
     "beam",
     "deepseek_v41",
+    "ergo",
     "gpt_oss",
+    "inkling2",
     "kimi_k3",
     "kimi_k31",
+    "minimax_m3",
     "mistral_large_4",
     "mistral_native",
     "musespark",

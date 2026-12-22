@@ -155,8 +155,8 @@ modes.
 
 * Occurrence penalties are supported: `repetition_penalty`, `presence_penalty` and
   `frequency_penalty` discourage (or encourage) the model from reusing tokens it has
-  already seen. All three rewrite the logits before temperature scaling, driven by the
-  occurrence history of the prompt plus everything generated so far. Writing `c` for the
+  already seen. All three rewrite the logits before temperature scaling. They are driven
+  by the occurrence history of the prompt plus everything generated so far. Writing `c` for the
   number of times a token has occurred in that history:
 
   * `repetition_penalty` (default `1.0`) rescales the logit of every token with `c > 0`:
@@ -185,25 +185,30 @@ modes.
   * With one-model speculative decoding the penalties must be enabled at deploy time
     with `enable_penalty: true` in the speculative decoding config, because they need
     an occurrence workspace that is allocated up front. While the flag is off, a
-    request that sets any of the three is rejected at admission rather than decoded
-    without them. Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-    suffix automaton are not supported and such requests are rejected even when the flag is on. Only the
+    request that sets any of the three to a non-neutral value is rejected at admission
+    rather than decoded without them. Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed
+    acceptance for thinking and standalone suffix automaton are not supported. Such requests are
+    rejected even when the flag is on. Only the
     target distribution is penalized; the draft model proposes from its unpenalized
     distribution, which leaves the sampled result unchanged but can lower the
     acceptance rate as the penalty grows.
 
-* An embedding bias (`embedding_bias`, or `logit_bias` of the OpenAI API) is added to the
-  logits before the penalties, and bad words (`bad`, `bad_token_ids`) are excluded from
-  sampling after them: a single-token bad word always, a longer one when the sequence
-  (prompt included) ends with all of its tokens but the last.
+* An embedding bias (`embedding_bias`, or `logit_bias` of `/v1/completions` and
+  `/v1/chat/completions`) is added to the logits before the penalties. Bad words (`bad`,
+  `bad_token_ids`) are excluded from sampling after them. A single-token bad word is always
+  excluded. A longer one is excluded when the sequence (prompt included) ends with all of
+  its tokens but the last. A request with a bias value
+  that is not finite in float32 (beyond about 3.4e38 in magnitude) is rejected at admission.
+  Over HTTP, each `logit_bias` value must also be within [-100, 100]. `/v1/responses` ignores
+  `logit_bias` and the occurrence penalties.
 
   * With one-model speculative decoding both must be enabled at deploy time with
     `enable_penalty: true` in the speculative decoding config, the flag that also enables
     the occurrence penalties; while it is off, a request that sets either is rejected at
     admission. A request may bias at most 1024 tokens and carry at most 256 bad words of
     at most 16 tokens each; a request beyond these limits is rejected at admission.
-    Tree speculation (a dynamic tree), relaxed acceptance for thinking and
-    SA are not supported, and such requests are rejected even when the flag is on. Both
+    Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed acceptance for
+    thinking and standalone SA are not supported. Such requests are rejected even when the flag is on. Both
     exact-match verification and rejection sampling verify against the edited target
     distribution, so the sampled result is the one of non-speculative decoding. The
     draft model proposes from its unedited distribution, which can lower the acceptance
@@ -265,9 +270,12 @@ Notes:
 * `no_topp` and `no_topk_no_topp` disable `top_p`, switching the sampler from the
   fused `top_p_sampling_from_probs` to the cheaper `sampling_from_probs`; `no_topk`
   keeps `top_p`.
-* Greedy requests are handled natively (via a sentinel temperature that makes the
-  softmax collapse to a one-hot argmax), so any mode supports mixed greedy +
-  sampling batches without a special case.
+* Greedy requests (temperature at or below the greedy threshold) can be batched with
+  sampled requests in any mode. In `full` the fused sampler returns their exact argmax
+  (the lowest token id on a tie), whatever else is in the batch. `no_topk`, `no_topp`
+  and `no_topk_no_topp` sample through FlashInfer at a sentinel temperature, which can
+  pick either of two exactly tied logits, so a greedy request can differ from a plain
+  greedy run. Use `full` when greedy outputs must be reproducible.
 * `advanced_sampling_mode` is a deploy-time choice; it is *not* part of the CUDA
   graph key, so it adds no extra warmup graphs.
 * Seeded draws of DFlash/DSpark: a one-model DFlash/DSpark deployment with
@@ -286,6 +294,46 @@ spec_config = MTPDecodingConfig(
     advanced_sampling_mode="no_topk_no_topp",  # temperature-only deploy config
 )
 ```
+
+### Get per-token logprob of the target model
+
+Post-training and similar workloads need the target model's logprob of each token that one-model speculative decoding
+(MTP, Eagle3, DraftTarget, DFlash, DSpark) generates. Only the simple logprob format is supported
+(`logprobs_simple_format=True`), which is a flat list of floats: the target model's logprob of each generated token.
+
+```python
+from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm.llmapi import MTPDecodingConfig
+
+llm = LLM("<model>", speculative_config=MTPDecodingConfig(max_draft_len=3))
+params = SamplingParams(
+    temperature=0.8,
+    logprobs=0,                  # the sampled token only
+    logprobs_simple_format=True,  # a flat list of floats
+    # logprobs_mode="processed",  # default "raw"; "processed" applies the temperature
+)
+output = llm.generate("Hello", params).outputs[0]
+print(output.logprobs)  # [-0.12, -1.93, ...], one float per generated token
+```
+
+Supported:
+
+* the sampled token's logprob, one `float` per generated token
+* `logprobs_mode`: `"raw"` (default) or `"processed"` (the logits divided by the request temperature, with
+  temperature-only sampling)
+* CUDA graphs, tensor parallelism, attention DP, rejection sampling and disaggregated serving
+  (context-first only: the first token's logprob travels in `DisaggregatedParams.first_gen_log_probs`; a
+  `generation_first` request with logprobs is rejected, because that logprob never reaches the generation worker)
+* `trtllm-serve` with one-model speculative decoding: chat `logprobs=true` and completions `logprobs=1` return the
+  sampled token's logprob, without `top_logprobs` (always `"raw"`)
+
+Not supported:
+
+* top-k logprobs: `logprobs > 0`, the dict format, or `top_logprobs`
+* `logprobs_mode="processed"` with top-k, top-p, min-p, penalties, bias or bad words
+* guided decoding and relaxed acceptance
+* dynamic trees, suffix automaton and DSpark confidence scheduling
+* `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` above 0
 
 ### Rejection sampling options
 
