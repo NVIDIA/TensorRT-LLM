@@ -38,6 +38,7 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
@@ -1897,7 +1898,7 @@ class _GroupedKernel:
                     )
         if const_expr(gated_whole):
             if whole:
-                cute.arch.barrier(barrier_id=1, number_of_threads=32 * SOFT_WARPS)
+                prims.barrier_cta_sync(1, thread_count=32 * SOFT_WARPS)
                 for j in cutlass.range_constexpr(n_gc):
                     k = st + 32 * SOFT_WARPS * j
                     gm = cutlass.min(k // cpr, rows_m - 1)
@@ -2049,6 +2050,11 @@ class _GroupedKernel:
                         _bf2_pack(res[0], res[1]),
                         _bf2_pack(res[2], res[3]),
                     )
+
+
+_GroupedKernel.kernel.set_name_prefix(
+    _GroupedKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 #: Threads of a merge CTA (four values a thread at a time).

@@ -37,6 +37,7 @@ from cutlass import Float8E4M3FN, Float16, Float32, Int8, Int32, Int64, Uint32, 
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.utils.smem_allocator import SmemAllocator
 
 from tensorrt_llm._torch.kernels.blackwell.cute_ptx_utils import (
@@ -475,7 +476,7 @@ class IndexDecodeScoreKernel:
 
                 if warp_id == 0:
                     cute.arch.mbarrier_wait(tma_full_mbar, 0)
-                cute.arch.barrier(barrier_id=self.BAR_MMA, number_of_threads=128)
+                prims.barrier_cta_sync(self.BAR_MMA, thread_count=128)
                 for q in cutlass.range_constexpr(Q_TILES):
                     cute.copy(ldsm_atom, sQ_ldsm[None, (q, None)], rQ[None, None, q])
                 cute.arch.mbarrier_arrive(tma_empty_mbar)
@@ -496,7 +497,7 @@ class IndexDecodeScoreKernel:
 
                     if warp_id == 0:
                         cute.arch.mbarrier_wait(tma_full_mbar + tma_stage, tma_parity)
-                    cute.arch.barrier(barrier_id=self.BAR_MMA, number_of_threads=128)
+                    prims.barrier_cta_sync(self.BAR_MMA, thread_count=128)
 
                     for k in cutlass.range_constexpr(head_dim // MMA_K):
                         cute.copy(
@@ -564,7 +565,7 @@ class IndexDecodeScoreKernel:
                         if lane_id * 2 < MMA_N:
                             epi_buffer[q * MMA_N + lane_id * 2 + 0, warp_id] = rScore[0]
                             epi_buffer[q * MMA_N + lane_id * 2 + 1, warp_id] = rScore[1]
-                    cute.arch.barrier(barrier_id=self.BAR_MMA, number_of_threads=128)
+                    prims.barrier_cta_sync(self.BAR_MMA, thread_count=128)
 
                     head_id = lane_id // MAX_DQL
                     q_local_pos = lane_id - head_id * MAX_DQL
@@ -837,7 +838,7 @@ class IndexDecodeScoreKernel:
 
                 if warp_id == 0:
                     cute.arch.mbarrier_wait(q_full_mbar, 0)
-                cute.arch.barrier(barrier_id=self.BAR_MMA, number_of_threads=128)
+                prims.barrier_cta_sync(self.BAR_MMA, thread_count=128)
                 for q in cutlass.range_constexpr(Q_TILES):
                     cute.copy(ldsm_atom, sQ_ldsm[None, (q, None)], rQ[None, None, q])
 
@@ -858,7 +859,7 @@ class IndexDecodeScoreKernel:
                         par = par1
                     if warp_id == 0:
                         cute.arch.mbarrier_wait(tma_full_mbar + s, par)
-                    cute.arch.barrier(barrier_id=self.BAR_MMA, number_of_threads=128)
+                    prims.barrier_cta_sync(self.BAR_MMA, thread_count=128)
                     blk = stage_blk[s]
                     if blk < 0:
                         active = Int32(0)
@@ -927,7 +928,7 @@ class IndexDecodeScoreKernel:
                             if lane_id * 2 < MMA_N:
                                 epi_buffer[q * MMA_N + lane_id * 2 + 0, warp_id] = rScore[0]
                                 epi_buffer[q * MMA_N + lane_id * 2 + 1, warp_id] = rScore[1]
-                        cute.arch.barrier(barrier_id=self.BAR_MMA, number_of_threads=128)
+                        prims.barrier_cta_sync(self.BAR_MMA, thread_count=128)
 
                         head_id = lane_id // MAX_DQL
                         q_local_pos = lane_id - head_id * MAX_DQL
@@ -950,6 +951,14 @@ class IndexDecodeScoreKernel:
                     # Early tiles past the request's true length: let them land before the CTA exits.
                     cute.arch.mbarrier_wait(q_full_mbar, 0)
                     cute.arch.mbarrier_wait(tma_full_mbar + 1, 0)
+
+
+IndexDecodeScoreKernel.kernel.set_name_prefix(
+    IndexDecodeScoreKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+IndexDecodeScoreKernel.kernel_qown.set_name_prefix(
+    IndexDecodeScoreKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 class IndexDecodeScoreKernelQown(IndexDecodeScoreKernel):

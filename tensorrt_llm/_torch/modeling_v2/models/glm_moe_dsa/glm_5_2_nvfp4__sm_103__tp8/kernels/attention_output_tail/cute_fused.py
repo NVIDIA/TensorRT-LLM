@@ -101,6 +101,7 @@ def _build_fused(
     from cutlass._mlir.dialects import llvm
     from cutlass.cute import runtime as cute_runtime
     from cutlass.cutlass_dsl import T, dsl_user_op
+    from cutlass.experimental import primitives as prims
     from cutlass.utils.smem_allocator import SmemAllocator
 
     from tensorrt_llm._torch.kernels.blackwell.cute_ptx_utils import mma_sync
@@ -217,7 +218,7 @@ def _build_fused(
 
     @cute.jit
     def compute_sync():
-        cute.arch.barrier(barrier_id=compute_bar, number_of_threads=_COMPUTE_THREADS)
+        prims.barrier_cta_sync(compute_bar, thread_count=_COMPUTE_THREADS)
 
     class FusedTail:
         @cute.kernel
@@ -503,6 +504,10 @@ def _build_fused(
             )
 
     r_sym, v_sym, o_sym = cute.sym_int(), cute.sym_int(), cute.sym_int()
+
+    FusedTail.kernel.set_name_prefix(
+        FusedTail.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     def fake(dtype, shape):
         return cute_runtime.make_fake_compact_tensor(

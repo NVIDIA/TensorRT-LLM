@@ -29,7 +29,6 @@ import os
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
-import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass._mlir.dialects import llvm as _llvm
@@ -38,6 +37,8 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync
 from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 
 try:
     from cutlass.memory import SmemAllocator
@@ -334,7 +335,7 @@ class _IndexTableAndGmaxKernel:
                 cute.arch.mbarrier_init(acc_empty + i, 32 * self.epi_warps)
         cute.arch.mbarrier_init_fence()
 
-        tmem_users = pipeline.NamedBarrier(barrier_id=1, num_threads=32 * (self.epi_warps + 1))
+        tmem_users = SubsetNamedBarrier(barrier_id=1, num_threads=32 * (self.epi_warps + 1))
         if warp_idx == self.mma_warp:
             cute.arch.alloc_tmem(self.tmem_cols, storage.tmem_holding.ptr)
             cute.arch.relinquish_tmem_alloc_permit()
@@ -855,7 +856,7 @@ class _IndexTableAndGmaxKernel:
         qrows: cutlass.Constexpr = self.qrows
         cols: cutlass.Constexpr = self.epi_cols
         rpc: cutlass.Constexpr = cols // HEADS
-        epi_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=32 * self.epi_warps)
+        epi_bar = SubsetNamedBarrier(barrier_id=2, num_threads=32 * self.epi_warps)
         sVis = cute.make_tensor(vis_ptr, cute.make_layout((qrows,)))
         mGmax = cute.make_tensor(gmax_out, cute.make_layout((1 << 30,)))
         tAcc_f = thr.make_fragment_C(thr.partition_shape_C((BM, bn)))
@@ -984,6 +985,11 @@ class _IndexTableAndGmaxKernel:
                                             rmax[rr]
                                         )
                     s = e
+
+
+_IndexTableAndGmaxKernel.fused_kernel.set_name_prefix(
+    _IndexTableAndGmaxKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 class _BoundRadixKernel:

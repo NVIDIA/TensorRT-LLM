@@ -45,7 +45,6 @@ import cuda.bindings.driver as cuda_drv
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
-import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass._mlir.dialects import nvvm as _nvvm
@@ -54,6 +53,7 @@ from cutlass.cute.runtime import make_ptr
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 
 try:
@@ -348,7 +348,7 @@ class _RowtileAttentionKernel:
                 cute.arch.mbarrier_init(sch_empty + i, 9)
         cute.arch.mbarrier_init_fence()
 
-        tmem_users = pipeline.NamedBarrier(barrier_id=1, num_threads=32 * 5)
+        tmem_users = SubsetNamedBarrier(barrier_id=1, num_threads=32 * 5)
         if warp_idx == self.mma_warp:
             cute.arch.alloc_tmem(self.tmem_cols, storage.tmem_holding.ptr)
             cute.arch.relinquish_tmem_alloc_permit()
@@ -939,7 +939,7 @@ class _RowtileAttentionKernel:
         tOtO_f = pv_thr.make_fragment_C(pv_thr.partition_shape_C((self.bm, self.d)))
         tOtO = cute.make_tensor(tmem_ptr + self.tmem_o, tOtO_f.layout)
         # The softmax warps' own barrier (hand-backs of the Q buffer, the TMA store's staging).
-        softmax_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=128)
+        softmax_bar = SubsetNamedBarrier(barrier_id=2, num_threads=128)
 
         # S: one 64-column load a tile; P: 32 packed-bf16 columns stored over the S it came from
         # (or two 16-column halves).
@@ -1244,6 +1244,11 @@ class _RowtileAttentionKernel:
             self.release_item(n, sch_empty)
             n = n + 1
             item = self.read_item(n, sch_full, sch_val)
+
+
+_RowtileAttentionKernel.kernel.set_name_prefix(
+    _RowtileAttentionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 @functools.lru_cache(maxsize=None)

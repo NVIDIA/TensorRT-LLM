@@ -132,6 +132,8 @@ from cutlass.memory import SmemAllocator, TmemAllocator
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.tensor_utils import LayoutEnum
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 from ..common import self_attn_prefill_act_quant_mxf8 as _mxf8
 from . import fmha_prefill_d256 as _d256  # noqa: E402
 
@@ -1444,12 +1446,12 @@ class GlmPrefillMhaVarlenD256(_d256.FusedMultiHeadAttentionPrefillD256):
                 cta_layout_vmnk=cluster_layout_vmnk,
                 defer_sync=True,
             )
-        tmem_alloc_barrier = pipeline.NamedBarrier(
+        tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
             num_threads=self.threads_per_warp
             * len((self.mma_warp_id, *self.softmax_warp_ids, *self.correction_warp_ids)),
         )
-        tmem_dealloc_barrier = pipeline.NamedBarrier(
+        tmem_dealloc_barrier = SubsetNamedBarrier(
             barrier_id=self.tmem_dealloc_sync_bar_id,
             num_threads=self.threads_per_warp * len(self.correction_warp_ids),
         )
@@ -1704,7 +1706,7 @@ class GlmPrefillMhaVarlenD256(_d256.FusedMultiHeadAttentionPrefillD256):
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait()
             while work_tile.is_valid_tile:
                 curr_block_coord = work_tile.tile_idx
                 mma_block_coord = (
@@ -1823,7 +1825,7 @@ class GlmPrefillMhaVarlenD256(_d256.FusedMultiHeadAttentionPrefillD256):
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx < self.correction_warp_ids[0] and warp_idx >= self.softmax_warp_ids[0]:
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait()
             while work_tile.is_valid_tile:
                 curr_block_coord = work_tile.tile_idx
                 mma_block_coord = (
@@ -1942,7 +1944,7 @@ class GlmPrefillMhaVarlenD256(_d256.FusedMultiHeadAttentionPrefillD256):
             else:
                 cute.arch.setmaxregister_decrease(self.num_regs_correction)
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             while work_tile.is_valid_tile:
                 curr_block_coord = work_tile.tile_idx
@@ -2124,6 +2126,11 @@ class GlmPrefillMhaVarlenD256(_d256.FusedMultiHeadAttentionPrefillD256):
                     )
 
         return
+
+
+GlmPrefillMhaVarlenD256.kernel.set_name_prefix(
+    GlmPrefillMhaVarlenD256.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 class GlmPrefillMhaVarlenD256Fp8(GlmPrefillMhaVarlenD256):

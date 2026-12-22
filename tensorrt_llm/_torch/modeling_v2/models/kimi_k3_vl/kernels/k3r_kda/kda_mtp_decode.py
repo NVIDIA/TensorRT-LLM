@@ -92,6 +92,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.typing import Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 # 16 warps: the full 128-row recurrent state is processed in one pass (eight
 # rows per warp) and the per-token precompute runs one (token, role) per warp.
@@ -1422,7 +1423,9 @@ def kda_decode_mtp_kernel(
                     )
                 sKbT[kq * TP_STRIDE + s_idx] = b_val
         if warp_idx == 0:
-            cute.arch.barrier_arrive(barrier_id=BAR_KBAR, number_of_threads=NUM_THREADS)
+            cute.arch.barrier_arrive(
+                barrier_id=BAR_KBAR, number_of_threads=NUM_THREADS, aligned=False
+            )
             tiled_mma3.set(tcgen05.Field.ACCUMULATE, False)
             for kb_i in cutlass.range_constexpr(K // KB_MMA):
                 cute.gemm(
@@ -1461,7 +1464,7 @@ def kda_decode_mtp_kernel(
             with cute.arch.elect_one():
                 tcgen05.commit(mbar1)
         else:
-            cute.arch.barrier(barrier_id=BAR_KBAR, number_of_threads=NUM_THREADS)
+            prims.barrier_cta_sync(BAR_KBAR, thread_count=NUM_THREADS)
         if cutlass.const_expr(PROFILE_STAGES):
             tp_j = read_globaltimer()
         if cutlass.const_expr(PROFILE_STAGES):
@@ -1923,7 +1926,9 @@ def kda_decode_mtp_kernel(
             # last TMEM reads of the kernel: warps 1..15 signal BAR_TMEM_FREE, warp 0 frees TMEM
             tcgen05_fence_before_thread_sync()
             if warp_idx > 0:
-                cute.arch.barrier_arrive(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
+                cute.arch.barrier_arrive(
+                    barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS, aligned=False
+                )
             if cutlass.const_expr(PROFILE_STAGES):
                 if tidx == 0:
                     _tq23 = read_globaltimer()
@@ -1937,7 +1942,7 @@ def kda_decode_mtp_kernel(
             cute.arch.fence_view_async_shared()
             if cutlass.const_expr(SPLIT_V == 1) or ((warp_idx % 4) // 2 == vh):
                 if wg < 2:
-                    cute.arch.barrier(barrier_id=BAR_STORE_LO, number_of_threads=256 // SPLIT_V)
+                    prims.barrier_cta_sync(BAR_STORE_LO, thread_count=256 // SPLIT_V)
                     if cutlass.const_expr(PROFILE_STAGES):
                         if tidx == 0:
                             _tq24 = read_globaltimer()
@@ -1957,7 +1962,7 @@ def kda_decode_mtp_kernel(
                                 _tq25 - t_stage0
                             )
                 else:
-                    cute.arch.barrier(barrier_id=BAR_STORE_HI, number_of_threads=256 // SPLIT_V)
+                    prims.barrier_cta_sync(BAR_STORE_HI, thread_count=256 // SPLIT_V)
                     if tidx == 256 + (V // 2) * vh:
                         for s in cutlass.range_constexpr(NUM_SLABS // 2, NUM_SLABS):
                             cute.copy(tma_atom_t, tS_list[s], tG_list[s])
@@ -1971,7 +1976,7 @@ def kda_decode_mtp_kernel(
                             )
             if warp_idx == 0:
                 # all TMEM reads are done (BAR_TMEM_FREE): free the columns while the store drains
-                cute.arch.barrier(barrier_id=BAR_TMEM_FREE, number_of_threads=NUM_THREADS)
+                prims.barrier_cta_sync(BAR_TMEM_FREE, thread_count=NUM_THREADS)
                 tcgen05_fence_after_thread_sync()
                 if cutlass.const_expr(not COMPACT):
                     cute.arch.relinquish_tmem_alloc_permit()

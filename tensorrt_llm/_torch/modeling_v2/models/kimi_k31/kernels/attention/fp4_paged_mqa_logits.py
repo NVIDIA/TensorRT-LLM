@@ -62,6 +62,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         ld_shared_b32,
         st_shared_b32,
     )
+    from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 
 #: Compute KV tile size per math warp group (2 WGs = 256 tokens per split).
 COMPUTE_BLOCK_KV = 128
@@ -798,9 +799,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 pipeline.PipelineUserType.Consumer, self.num_umma_stages
             )
 
-            tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=1, num_threads=320)
-            sfb_sync_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=64)
-            tmem_dealloc_barrier = pipeline.NamedBarrier(
+            tmem_alloc_barrier = SubsetNamedBarrier(barrier_id=1, num_threads=320)
+            sfb_sync_barrier = SubsetNamedBarrier(barrier_id=2, num_threads=64)
+            tmem_dealloc_barrier = SubsetNamedBarrier(
                 barrier_id=3, num_threads=self.num_math_threads
             )
             tmem = cutlass.memory.TmemAllocator(
@@ -1215,7 +1216,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 q_idx = batch_size
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                tmem.wait_for_alloc()
+                tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
 
@@ -1403,7 +1404,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 q_idx = batch_size
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                tmem.wait_for_alloc()
+                tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base_1 = cute.make_tensor(
                     tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout
@@ -1548,7 +1549,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
                 tmem.allocate(num_tmem_alloc_cols_total)
-                tmem.wait_for_alloc()
+                tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
                 tCtAcc_base_1 = cute.make_tensor(

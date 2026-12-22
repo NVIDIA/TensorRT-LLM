@@ -79,6 +79,8 @@ from cutlass.cute.nvgpu.tcgen05 import Field, OperandMajorMode, OperandSource
 from cutlass.cutlass_dsl import Int32, T, dsl_user_op
 from cutlass.utils import TensorMapManager, TensorMapUpdateMode
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 # Compatibility shim, global effect: flashinfer's gated_delta_net_tile_scheduler
 # imports CuteExperimentalDSL from cutlass.cutlass_dsl, which older CUTLASS DSL
 # releases do not define. Install an inert placeholder so the import below
@@ -599,9 +601,9 @@ def k4_persistent_kernel(
     if warp_idx == 0:
         cute.arch.alloc_tmem(512, tmem_smem)
 
-    sNV_ready_nbar = pipeline.NamedBarrier(3, warpgroup_threads + warp_threads)
-    sW_ready_nbar = pipeline.NamedBarrier(2, warpgroup_threads + warp_threads)
-    gk_load_nbar = pipeline.NamedBarrier(5, warpgroup_threads)
+    sNV_ready_nbar = SubsetNamedBarrier(3, warpgroup_threads + warp_threads)
+    sW_ready_nbar = SubsetNamedBarrier(2, warpgroup_threads + warp_threads)
+    gk_load_nbar = SubsetNamedBarrier(5, warpgroup_threads)
 
     elect_one = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
     wg_coop = pipeline.CooperativeGroup(pipeline.Agent.Thread, warpgroup_threads)

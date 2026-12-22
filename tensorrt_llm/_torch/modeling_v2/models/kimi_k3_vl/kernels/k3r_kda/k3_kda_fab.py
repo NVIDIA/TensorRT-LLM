@@ -71,6 +71,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 #: Width of ``f_a`` (the ``W_fb`` reduction size).
 FA_DIM = 128
@@ -1231,7 +1232,7 @@ class K3KdaFabKernel(_FabTail):
                                 acc[o + e] = d[e]
         # All MMA warps must be done with the chunk buffers before they become the reduction
         # buffer (named barrier over the MMA warps only).
-        cute.arch.barrier(barrier_id=1, number_of_threads=32 * self.num_mma_warps)
+        prims.barrier_cta_sync(1, thread_count=32 * self.num_mma_warps)
         red = w_base
         for j in cutlass.range_constexpr(nt):
             if wn * nt + j < cfg.ntg:
@@ -1243,6 +1244,11 @@ class K3KdaFabKernel(_FabTail):
                             red + ((wk * self.tg + token) * self.red_stride + row) * 4,
                             acc[(i * nt + j) * 4 + e],
                         )
+
+
+K3KdaFabKernel.kernel.set_name_prefix(
+    K3KdaFabKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 class K3KdaFabUmmaKernel(_FabTail):

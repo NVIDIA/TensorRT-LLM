@@ -51,6 +51,7 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -1776,7 +1777,7 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     )
         if const_expr(gated_whole):
             if whole:
-                cute.arch.barrier(barrier_id=1, number_of_threads=32 * SOFT_WARPS)
+                prims.barrier_cta_sync(1, thread_count=32 * SOFT_WARPS)
                 for j in cutlass.range_constexpr(n_gc):
                     k = st + 32 * SOFT_WARPS * j
                     gm = cutlass.min(k // cpr, rows_m - 1)
@@ -1802,7 +1803,12 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                             res[3],
                         )
 
-    # The MMAs (warp 4), softmax and epilogue (warps 0-3) are the base class's.
+
+_VerifyKernel.kernel.set_name_prefix(
+    _VerifyKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+# The MMAs (warp 4), softmax and epilogue (warps 0-3) are the base class's.
 
 
 # ---------------------------------------------------------------------------------------

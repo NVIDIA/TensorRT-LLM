@@ -15,7 +15,6 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
-import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass._mlir.dialects import nvvm as _nvvm
@@ -24,6 +23,7 @@ from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 from tensorrt_llm._torch.modeling_v2.catalog._op import OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_scores import (
@@ -295,7 +295,7 @@ class _IndexScoresKernel:
                 cute.arch.mbarrier_init(acc_empty + i, 32 * EPI_WARPS)
         cute.arch.mbarrier_init_fence()
 
-        tmem_users = pipeline.NamedBarrier(barrier_id=1, num_threads=32 * (EPI_WARPS + 1))
+        tmem_users = SubsetNamedBarrier(barrier_id=1, num_threads=32 * (EPI_WARPS + 1))
         if warp_idx == MMA_WARP:
             cute.arch.alloc_tmem(512, storage.tmem_holding.ptr)
             cute.arch.relinquish_tmem_alloc_permit()
@@ -747,7 +747,7 @@ class _IndexScoresKernel:
         acc_full,
         acc_empty,
     ):
-        epi_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=32 * EPI_WARPS)
+        epi_bar = SubsetNamedBarrier(barrier_id=2, num_threads=32 * EPI_WARPS)
         sVis = cute.make_tensor(vis_ptr, cute.make_layout((QROWS,)))
         tAcc_f = thr.make_fragment_C(thr.partition_shape_C((BM, BN)))
         cols = EPI_COLS
@@ -837,6 +837,11 @@ class _IndexScoresKernel:
                                                 mOut[base + Int64(r) * out_stride] = val
                         t = t + 1
                     s = e
+
+
+_IndexScoresKernel.kernel.set_name_prefix(
+    _IndexScoresKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 _COMPILED: dict = {}

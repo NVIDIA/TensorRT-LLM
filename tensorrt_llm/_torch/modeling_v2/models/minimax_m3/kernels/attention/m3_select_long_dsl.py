@@ -25,6 +25,7 @@ loads them before the executor's warmup, so a decode step never compiles one.
 
 import cutlass
 import cutlass.cute as cute
+from cutlass.experimental import primitives as prims
 from cutlass.utils.smem_allocator import SmemAllocator
 
 from tensorrt_llm._torch.kernels.blackwell.utils import (
@@ -146,7 +147,7 @@ def _select_row(
             local_min = _imin(local_min, cute.arch.shuffle_sync_bfly(local_min, 16))
             if lane < 16:
                 smem[_WARP_MIN + warp * cutlass.Int32(16) + lane] = local_min
-            cute.arch.barrier(barrier_id=bar_id, number_of_threads=SELECT_THREADS)
+            prims.barrier_cta_sync(bar_id, thread_count=SELECT_THREADS)
             if cutlass.const_expr(loaded_trigger):
                 griddepcontrol_launch_dependents()
             if tid < 16:
@@ -154,7 +155,7 @@ def _select_row(
                 for w in cutlass.range_constexpr(SELECT_WARPS):
                     g = _imin(g, smem[_WARP_MIN + w * 16 + tid])
                 smem[_GROUP_MIN + tid] = g
-            cute.arch.barrier(barrier_id=bar_id, number_of_threads=SELECT_THREADS)
+            prims.barrier_cta_sync(bar_id, thread_count=SELECT_THREADS)
             bound = cutlass.Int32(
                 -2147483648
             )  # the smallest key: signed keys, unlike the reference's unsigned ones
@@ -173,7 +174,7 @@ def _select_row(
                 incl += cutlass.select_(lane >= cutlass.Int32(1 << d), up, cutlass.Int32(0))
             if lane == 31:
                 smem[_WARP_CNT + warp] = incl
-            cute.arch.barrier(barrier_id=bar_id, number_of_threads=SELECT_THREADS)
+            prims.barrier_cta_sync(bar_id, thread_count=SELECT_THREADS)
             before = cutlass.Int32(0)
             total = cutlass.Int32(0)
             for w in cutlass.range_constexpr(SELECT_WARPS):
@@ -188,7 +189,7 @@ def _select_row(
                             tid + cutlass.Int32(s * SELECT_THREADS)
                         )
                     slot += 1
-            cute.arch.barrier(barrier_id=bar_id, number_of_threads=SELECT_THREADS)
+            prims.barrier_cta_sync(bar_id, thread_count=SELECT_THREADS)
 
             if total <= MAX_CAND:
                 for i in cutlass.range(tid, total, SELECT_THREADS, unroll=1):
@@ -212,7 +213,7 @@ def _select_row(
                         if rank < TOPK:
                             smem[_PICK_KEY + rank] = key[s]
                             smem[_PICK_BLOCK + rank] = block
-    cute.arch.barrier(barrier_id=bar_id, number_of_threads=SELECT_THREADS)
+    prims.barrier_cta_sync(bar_id, thread_count=SELECT_THREADS)
 
     if warp == 0:
         # The 16 picked block ids ascending (NO_KEY = empty or -inf, emitted as -1), bitonic over the warp.

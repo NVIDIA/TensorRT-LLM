@@ -1958,9 +1958,8 @@ def _load_runtime_t336_qk_tile(
                 * CLUSTER_SHAPE_MNK[0],
             )
         if cutlass.const_expr(split_prefix_owner):
-            prims.barrier(
-                barrier_id=SMEM_P4_QK1_SPLIT_ARM_BAR_ID,
-                number_of_threads=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QK1_SPLIT_ARM_BAR_ID, thread_count=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS
             )
     if prims.elect_sync():
         sB_slot = sB.subview(qk_slot_idx * ctm.Int32(SMEM_P4_K_COMPACT_SLOT_BYTES // 4))
@@ -2155,9 +2154,8 @@ def _issue_runtime_t336_qk_prefix_rank1(
     qk_slot_idx: ctm.Int32,
     page_size: ctm.Constexpr,
 ) -> None:
-    prims.barrier(
-        barrier_id=SMEM_P4_QK1_SPLIT_ARM_BAR_ID,
-        number_of_threads=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS,
+    prims.barrier_cta_sync(
+        SMEM_P4_QK1_SPLIT_ARM_BAR_ID, thread_count=SMEM_P4_QK1_SPLIT_ARM_BAR_THREADS
     )
     qk_bulk_tma_mbar = ctm.Array(qk_bulk_ready_mbar_ptr + qk_slot_idx, shape=1)
     if prims.elect_sync():
@@ -5190,10 +5188,7 @@ def _runtime_t336_prepare_p_source(
     )
     if is_compute_warp:
         p4_smem_slot0_producer.acquire()
-    prims.barrier(
-        barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-        number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-    )
+    prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
     if cutlass.const_expr(mask_valid_k):
         new_row_max, new_row_valid = _load_p4_n256_atomic_running_rowmax_with_validity(
             sAtomicRunningRowMax,
@@ -5423,10 +5418,7 @@ def _runtime_t336_producer_tile(
         )
     if is_compute_warp:
         p4_smem_slot0_producer.acquire()
-    prims.barrier(
-        barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-        number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-    )
+    prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
     new_row_max = running_row_max
     new_row_valid = ctm.Boolean(True)
     if cutlass.const_expr(is_final_tile):
@@ -5574,15 +5566,11 @@ def _runtime_t336_producer_tile(
             )
             tmem_score_slot0_consumer.advance()
     if is_compute_warp:
-        prims.barrier(
-            barrier_id=SMEM_P4_P4_SLOT0_BAR_ID,
-            number_of_threads=SMEM_P4_SCORE_SLOT_PRODUCER_THREADS,
+        prims.barrier_cta_sync(
+            SMEM_P4_P4_SLOT0_BAR_ID, thread_count=SMEM_P4_SCORE_SLOT_PRODUCER_THREADS
         )
     else:
-        prims.barrier(
-            barrier_id=SMEM_P4_P4_SLOT1_BAR_ID,
-            number_of_threads=SMEM_P4_CORRECTION_THREADS,
-        )
+        prims.barrier_cta_sync(SMEM_P4_P4_SLOT1_BAR_ID, thread_count=SMEM_P4_CORRECTION_THREADS)
     row_sum = prequant_row_sum
     rowsum_empty_mbar = pair_overlap_sync_mbars.subview(
         SMEM_P4_PAIR_HALF1_ROWSUM_READY_MBAR_OFFSET + bank_idx
@@ -5803,10 +5791,7 @@ def _finalize_pipelined_tile(
     )
     if is_compute_warp:
         p4_smem_slot0_producer.acquire()
-    prims.barrier(
-        barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-        number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-    )
+    prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
     parity = stream_li_idx & ctm.Int32(1)
     new_row_max = cute.arch.fmax(
         running_row_max,
@@ -6834,7 +6819,7 @@ def _run_mla_decode_body(
                 is_exclusive=SMEM_P4_TMEM_ALLOC_EXCLUSIVE,
                 group=prims.CTAGroup.CTA_2,
             )
-            prims.barrier(barrier_id=TMEM_BAR_ID, number_of_threads=TMEM_BAR_THREADS)
+            prims.barrier_cta_sync(TMEM_BAR_ID, thread_count=TMEM_BAR_THREADS)
         if warp_idx == TMA_QK_WARP_ID:
             if cutlass.const_expr(not pdl_wait):
                 for q_stage_idx in ctm.range_constexpr(NUM_QK_Q_STAGE):
@@ -7138,7 +7123,7 @@ def _run_mla_decode_body(
                         )
             v_smem_producer.tail()
         if warp_idx == PV_ISSUE_WARP_ID:
-            prims.barrier(barrier_id=TMEM_BAR_ID, number_of_threads=TMEM_BAR_THREADS)
+            prims.barrier_cta_sync(TMEM_BAR_ID, thread_count=TMEM_BAR_THREADS)
             if is_leader_cta:
                 qk_prefix_end = min(kv_tiles, ctm.Int32(3))
                 for qk_prefix_li_idx in cutlass.range(1, qk_prefix_end, 1, unroll=1):
@@ -7211,13 +7196,11 @@ def _run_mla_decode_body(
                             qsf_owner_ready_mbar, qsf_ready_cta_rank
                         )
                         _mbarrier_arrive_release_cta_shared_cluster(qsf_ready_peer_mbar)
-                prims.barrier(
-                    barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                    number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+                prims.barrier_cta_sync(
+                    SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
                 )
-                prims.barrier(
-                    barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                    number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+                prims.barrier_cta_sync(
+                    SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
                 )
                 while not prims.mbarrier_try_wait_parity(
                     qsf_owner_done_mbar, 0, time_limit=10000000
@@ -7336,13 +7319,11 @@ def _run_mla_decode_body(
             while not prims.mbarrier_try_wait_parity(qsf_owner_ready_mbar, 0, time_limit=10000000):
                 pass
             _fence_async_shared_cta()
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
     if warp_idx < MMA_WARP_ID:
         prims.setmaxregister(SMEM_P4_ALU_REGISTER_BUDGET, prims.SetMaxRegisterAction.INCREASE)
@@ -7355,15 +7336,14 @@ def _run_mla_decode_body(
             sPipelinedRowMax[warp_idx * ctm.Int32(32) + (tidx & ctm.Int32(31))] = (
                 _float_to_ordered_u32_for_atomic_max(ctm.Float32(-ctm.Float32.inf))
             )
-        prims.barrier(barrier_id=TMEM_BAR_ID, number_of_threads=TMEM_BAR_THREADS)
+        prims.barrier_cta_sync(TMEM_BAR_ID, thread_count=TMEM_BAR_THREADS)
         is_correction_warp = warp_idx >= ctm.Int32(SMEM_P4_CORRECTION_WARP_ID_BEGIN)
         if warp_idx < ctm.Int32(SMEM_P4_COMPUTE_WARPS):
             qsf_tmem_raw_addr = tmem_holding_buf.load()
             qsf_tmem_base_col_id = qsf_tmem_raw_addr & ctm.Int32(65535)
             qsf_tmem_base_row_id = qsf_tmem_raw_addr >> ctm.Int32(16)
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
             if warp_idx < ctm.Int32(SMEM_P4_BMM1_M // 32):
                 _permute_raw_trtllm_q_tail_in_smem(sA, warp_idx, tidx & ctm.Int32(31))
@@ -7376,9 +7356,8 @@ def _run_mla_decode_body(
                 warp_idx,
                 tidx & ctm.Int32(31),
             )
-            prims.barrier(
-                barrier_id=SMEM_P4_QSF_OWNER_BAR_ID,
-                number_of_threads=SMEM_P4_QSF_OWNER_BAR_THREADS,
+            prims.barrier_cta_sync(
+                SMEM_P4_QSF_OWNER_BAR_ID, thread_count=SMEM_P4_QSF_OWNER_BAR_THREADS
             )
             if warp_idx == 0:
                 if prims.elect_sync():
@@ -7594,10 +7573,7 @@ def _run_mla_decode_body(
         part_idx = (warp_idx >> ctm.Int32(2)) * ctm.Int32(2) + (part_local_warp_idx >> ctm.Int32(1))
         part_row = (part_local_warp_idx & ctm.Int32(1)) * ctm.Int32(32) + (tidx & ctm.Int32(31))
         sScoreSlotRowMax[part_idx * ctm.Int32(SMEM_P4_BMM1_M) + part_row] = running_part_sum
-        prims.barrier(
-            barrier_id=SMEM_P4_DUAL_HALF_BAR_ID,
-            number_of_threads=SMEM_P4_DUAL_HALF_BAR_THREADS,
-        )
+        prims.barrier_cta_sync(SMEM_P4_DUAL_HALF_BAR_ID, thread_count=SMEM_P4_DUAL_HALF_BAR_THREADS)
         if cutlass.const_expr(launch_dependents == LAUNCH_DEPENDENTS_EPILOGUE):
             _griddepcontrol_launch_dependents()
         if is_correction_warp:
@@ -7745,7 +7721,7 @@ def _run_mla_decode_body(
                     store_split=store_split,
                     producer_warp_base=SMEM_P4_CORRECTION_WARP_ID_BEGIN,
                 )
-            prims.barrier(barrier_id=O_STORE_BAR_ID, number_of_threads=O_STORE_BAR_THREADS)
+            prims.barrier_cta_sync(O_STORE_BAR_ID, thread_count=O_STORE_BAR_THREADS)
             _dealloc_tmem_cluster(
                 tmem_dealloc_mbar,
                 tmem_holding_buf,

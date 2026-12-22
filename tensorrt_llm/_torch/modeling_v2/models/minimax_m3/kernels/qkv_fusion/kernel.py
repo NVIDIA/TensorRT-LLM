@@ -111,6 +111,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm import sm100 as gemm_sm100
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import cute_aot
 
 from .clc_tile_scheduler import (
@@ -538,10 +539,10 @@ class M3QkvGemmNormRopeKvInsert:
         self.mainloop_reg_count = 88
         self.num_clc_stage = 1
         self.num_clc_response_bytes = 16
-        self.epilog_sync_barrier = pipeline.NamedBarrier(
+        self.epilog_sync_barrier = SubsetNamedBarrier(
             barrier_id=1, num_threads=32 * len(self.epilog_warp_id)
         )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=2, num_threads=32 * (1 + len(self.epilog_warp_id))
         )
         self.arch = "sm_107"
@@ -1121,7 +1122,7 @@ class M3QkvGemmNormRopeKvInsert:
             if cutlass.const_expr(self.enable_pdl):
                 cute.arch.griddepcontrol_wait()
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
 
             s_w_addr = cutlass.Int32(storage.sOnePlusW.data_ptr().toint())
@@ -1419,7 +1420,7 @@ class M3QkvGemmNormRopeKvInsert:
         # ==============================================================
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.mainloop_reg_count)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
             sfa_tmem_ptr = cute.recast_ptr(
@@ -1737,6 +1738,11 @@ class M3QkvGemmNormRopeKvInsert:
             sfb_s2t_bundle.sSF_compact[s2t_stage_coord],
             sfb_s2t_bundle.tSF_compact,
         )
+
+
+M3QkvGemmNormRopeKvInsert.kernel.set_name_prefix(
+    M3QkvGemmNormRopeKvInsert.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
 
 
 # ---------------------------------------------------------------------------
