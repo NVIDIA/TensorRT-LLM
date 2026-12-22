@@ -1008,8 +1008,14 @@ class _Target:
         # expert runs on local rows while the main stream gathers the routed rows.
         side = self._shared_stream
         if core.attention_dp:
-            if not captured or dp_sizes is not None or num_tokens not in _DEP16_VERIFY_ROWS:
-                side = None
+            if self._decode:
+                if not captured or dp_sizes is not None or num_tokens not in _DEP16_VERIFY_ROWS:
+                    side = None
+            elif side is not None:
+                # The host counts give every rank the same size before the gather.
+                rows = sum(dp_sizes) if dp_sizes is not None else num_tokens * self._expert_ranks
+                if captured or not num_tokens or rows < _MOE_MAX_ROWS:
+                    side = None
         elif collective is None or num_tokens != 9:
             side = None
         if side is not None:
@@ -1144,11 +1150,10 @@ class _StagedTarget(_Target):
         self._pages = pages
         device = core.w["final_norm"].device
         if (
-            decode
-            and pages is not None
+            pages is not None
             and core.attention_dp
-            and self._expert_ranks == 16
             and device.type == "cuda"
+            and ((decode and self._expert_ranks == 16) or (not decode and self._expert_ranks == 8))
         ):
             self._shared_stream = torch.cuda.Stream(device=device)
         self._replay = None if decode or core.attention_dp else PrefillAttentionReplay()
