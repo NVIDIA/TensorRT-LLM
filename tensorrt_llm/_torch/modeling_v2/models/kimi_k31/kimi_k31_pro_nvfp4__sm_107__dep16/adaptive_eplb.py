@@ -11,9 +11,11 @@ itself (``kernels/moe/rubin_megamoe.py``) from its own weight table, so it suppl
   slots) through ``catalog/moe/eplb.py``. :class:`K31Dep16AdaptiveBackend` is the layer's ``AdaptiveEplbBackend``:
   it names the seven slot planes of the weight table (``core.w``; no copy), which the balancer moves into MNNVL
   memory and installs replicas into, and times the decode kernels for the time model.
-* **The route.** A routing launch of more than 256 rows (the multi-CTA top-16) maps the expert ids to slots and
-  counts them itself (:func:`route_slot_map`), with the dispatch router's device code, and the launch takes no
-  adaptive route. Below that, and in a batch with context requests, :func:`router_kwargs` hands the balancer's
+* **The route.** A pure-decode routing launch of 1 to 2048 rows (the cluster and multi-CTA top-16 kernels; except
+  ``M = 32``, where ``_MOE_ROUTE_SKIP_M`` takes the staged dispatch-router path) maps the expert ids to slots and
+  counts them itself (:func:`route_slot_map`), with the dispatch router's device code, and the MegaMoE launch takes
+  no adaptive route. Outside that range, on a skipped width, and in a batch with context requests,
+  :func:`router_kwargs` hands the balancer's
   ``router_route`` to the launch (the op's ``adaptive_route_*`` tail), so the dispatch router maps the expert ids
   that the bucket routing writes into the launch bucket to slots and counts them. The gate is the bucket's kernel
   capability and the balancer, not the routing method (the router reads ids only).
@@ -50,6 +52,7 @@ from .kernels.moe.rubin_megamoe import (
     stage,
 )
 from .ops.moe.rubin_megamoe_quantize import rubin_megamoe_quantize
+from .ops.moe.rubin_route_topk_out import MAX_M
 
 #: The layer's slot planes in the weight table (``l{layer}_moe_{name}``), leading axis the local slot, and their
 #: byte alignments in the MNNVL block: the four NVFP4 weight / scale planes and the three per-slot FP32 scalars
@@ -151,24 +154,28 @@ class K31Dep16AdaptiveBackend(AdaptiveEplbBackendModule):
         self._staging_handed_out = True
         return MegaMoeRouteStaging(bucket.topk_idx, bucket.topk_weights, bucket.max_tokens, None)
 
-    def _calibration_launch(
-        self,
-        ws: MegaMoeWorkspace,
-        bucket: MegaMoeBucket,
-        experts: tuple,
-        in_scale: torch.Tensor,
-        x: torch.Tensor,
-        gates: torch.Tensor,
-        step: Callable[[], torch.Tensor],
-        agree: Optional[Callable] = None,
-    ) -> None:
-        """One launch of a calibration step: its host part (the step's routes into the bucket, the
-        quantization and staging), then the bucket's kernel. With ``agree``, every rank votes once per
-        launch, which raises on every rank if any rank failed: a host part's error instead of
-        launching; else at the op's last host step before the enqueue (``megamoe_before_enqueue``), or
-        a launch's error before it, after the launch. None enters the kernel alone."""
-        tokens, failure = int(x.shape[0]), None
-        try:
+    def _decode_time_geometry(self) -> Tuple[int, int]:
+        ws = self._workspace()
+        return int(ws.hidden), 3 * int(ws.intermediate)
+
+    def _calibration_geometry(self) -> tuple:
+        ws = self._workspace()
+        return int(ws.hidden), int(ws.top_k), int(ws.ep_rank), time.perf_counter, torch
+
+    def _calibration_stage(
+        self, tokens: int, x: torch.Tensor, gates: torch.Tensor, *, overrides: tuple = ()
+    ) -> Tuple[Callable, Callable]:
+        if overrides:
+            ws, bucket, experts, in_scale = overrides
+        else:
+            ws = self._workspace()
+            bucket, experts = bucket_for(ws, tokens, tokens), self._experts()
+            in_scale = self._core_or_raise().w[f"l{self.global_layer_idx}_moe_fc31_in_scale"]
+
+        def reset() -> None:
+            self._calibration_bucket, self._staging_handed_out = None, False
+
+        def stage_step(step: Callable[[], torch.Tensor]) -> Callable[[], None]:
             self._calibration_bucket, self._staging_handed_out = bucket, False
             try:
                 slots = step()
@@ -184,34 +191,10 @@ class K31Dep16AdaptiveBackend(AdaptiveEplbBackendModule):
                 bucket.topk_weights,
             )
             if not handed_out:
-                stage(bucket, None, None, slots, gates, tokens, ws.top_k, False)
-        except Exception as error:  # noqa: BLE001 - voted when agree is given
-            failure = error
-        if failure is not None:
-            if agree is not None:
-                agree(failure)
-            raise failure
-        if agree is None:
-            run_in_bucket(ws, bucket, experts, tokens)
-            return
-        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
-            megamoe_before_enqueue,
-        )
+                stage(bucket, None, None, slots, gates, int(x.shape[0]), ws.top_k, False)
+            return lambda: run_in_bucket(ws, bucket, experts, int(x.shape[0]))
 
-        voted = []
-
-        def vote(error):  # once per launch, on every rank
-            if not voted:
-                voted.append(error)
-                agree(error)
-
-        try:
-            with megamoe_before_enqueue(lambda: vote(None)):
-                run_in_bucket(ws, bucket, experts, tokens)
-        except Exception as error:  # noqa: BLE001 - a failure before the enqueue is voted
-            vote(error)
-            raise
-        vote(None)  # a launch that enqueued no kernel
+        return stage_step, reset
 
     def _decode_tactic(self, tokens: int) -> Optional[Tuple]:
         from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
@@ -231,6 +214,9 @@ class K31Dep16AdaptiveBackend(AdaptiveEplbBackendModule):
         if launched is not None:
             self._decode_tactic_source = "a launch"
             return launched
+        if bucket.resolved_tactic is not None:
+            self._decode_tactic_source = "workspace sizing"
+            return bucket.resolved_tactic
         self._decode_tactic_source = "the default tables, no launch yet"
         return op._default_megamoe_tactic_for_problem(
             sm_version=get_sm_version(),
@@ -279,93 +265,6 @@ class K31Dep16AdaptiveBackend(AdaptiveEplbBackendModule):
             launch_ladder=[int(bucket.max_tokens) for bucket in ws.buckets],
             tile_rows=tiles,
         )
-
-    def decode_time_model(
-        self, expert_bytes: int, rates: Tuple[float, float], *, tile_rows: int
-    ) -> Dict[str, float]:
-        """The generic MegaMoE backend's decode time structure (``decode_time_model``) at this layer's geometry."""
-        ws = self._workspace()
-        bandwidth, peak = rates
-        row_us = 2.0 * ws.hidden * (3 * ws.intermediate) / peak * 1e6
-        return dict(
-            per_active_slot_us=expert_bytes / bandwidth * 1e6,
-            per_extra_tile_us=tile_rows * row_us,
-            per_row_us=row_us,
-            hot_slot_extra_tile_us=tile_rows / 2 * row_us,
-            scale=1.0,
-            tile_rows=int(tile_rows),
-        )
-
-    @staticmethod
-    def max_sm_clock_mhz() -> int:
-        """The GPU's maximum SM clock (NVML), which prices the calibration's device sleep."""
-        import pynvml
-
-        from tensorrt_llm._torch.utils import get_device_uuid
-
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(torch.cuda.current_device()))
-            return pynvml.nvmlDeviceGetMaxClockInfo(handle, pynvml.NVML_CLOCK_SM)
-        finally:
-            pynvml.nvmlShutdown()
-
-    def prepare_time_decode_steps(self, tokens: int, sm_clock_mhz: int) -> Callable:
-        """The collective timer of decode steps of ``tokens`` tokens per GPU on this layer: each step's routes go
-        into the bucket (the route op through :meth:`route_staging`, or staged slots), its fixed activation is
-        quantized there, and the bucket's kernel runs on them. Every rank runs the same launches."""
-        ws = self._workspace()
-        device = torch.device("cuda", torch.cuda.current_device())
-        tokens = int(tokens)
-        bucket = bucket_for(ws, tokens, tokens)
-        generator = torch.Generator(device=device)
-        generator.manual_seed(int(ws.ep_rank))
-        x = torch.randn(
-            (tokens, ws.hidden), generator=generator, device=device, dtype=torch.bfloat16
-        )
-        gates = torch.full((tokens, ws.top_k), 1.0 / ws.top_k, dtype=torch.float32, device=device)
-        experts = self._experts()
-        in_scale = self._core_or_raise().w[f"l{self.global_layer_idx}_moe_fc31_in_scale"]
-
-        def launch(step: Callable[[], torch.Tensor], agree: Optional[Callable] = None) -> None:
-            self._calibration_launch(ws, bucket, experts, in_scale, x, gates, step, agree)
-
-        @torch.inference_mode()
-        def time_steps(
-            steps: List[Callable[[], torch.Tensor]],
-            *,
-            warmup: int,
-            iters: int,
-            agree: Optional[Callable] = None,
-            probes: Optional[List[Callable[[], torch.Tensor]]] = None,
-        ) -> Tuple[List[float], float]:
-            # As the generic MegaMoE backend: the first step, or the timer's probes with their host
-            # parts voted, before the host time is taken.
-            for step in probes or steps[:1]:
-                launch(step, agree)
-            torch.cuda.synchronize()
-            start = time.perf_counter()
-            for _ in range(warmup + iters):  # these and the timed launches vote too
-                launch(steps[0], agree)
-            host_us = (time.perf_counter() - start) * 1e6 / (warmup + iters)
-            torch.cuda.synchronize()
-            cycles = int(2 * host_us * (warmup + iters) * sm_clock_mhz)
-            events = []
-            for step in steps:
-                begin = torch.cuda.Event(enable_timing=True)
-                end = torch.cuda.Event(enable_timing=True)
-                torch.cuda._sleep(cycles)
-                for _ in range(warmup):
-                    launch(step, agree)
-                begin.record()
-                for _ in range(iters):
-                    launch(step, agree)
-                end.record()
-                events.append((begin, end))
-            torch.cuda.synchronize()
-            return [a.elapsed_time(b) * 1e3 / iters for a, b in events], host_us
-
-        return time_steps
 
 
 def register_layers(core: Any) -> Tuple[Optional[nn.ModuleList], Dict[int, Any]]:
@@ -440,14 +339,8 @@ def router_kwargs(
     )
 
 
-#: Routing launches of at least this many rows (the multi-CTA top-16) write slot ids themselves
-#: (``ops.moe.rubin_route_topk_out``'s ``slot_map``); the cluster kernel of fewer rows has no slot map, so the
-#: dispatch router maps those. A measurement that compares the two paths at one width raises it past that width.
-ROUTE_SLOT_MAP_MIN_ROWS = 257
-
-
 class RouteSlotMap(NamedTuple):
-    """The operands of a routing launch that writes slot ids (``kernels.moe.rubin_route_slots``): the layer's packed
+    """The operands of a routing launch that writes slot ids (``ops.moe.rubin_route_topk_out``): the layer's packed
     route table row (int32 ``counts | starts | slots | cumulative_shares``), statistics row (float32 per expert),
     forward count (int64), recording flag (int32), live-row word (int32), the rows the launch counts at most, whether
     it is the layer's first call of the forward, this EP rank and the layer's slots (all ranks)."""
@@ -469,13 +362,12 @@ def route_slot_map(
     """The ``slot_map`` of the routing launch of ``num_tokens`` rows into ``bucket``, or None: the routing then
     writes expert ids and the launch maps them as before (:func:`router_kwargs`, else :func:`route_fallback`).
 
-    None without a balancer, below ``ROUTE_SLOT_MAP_MIN_ROWS`` rows (the cluster kernel has no slot map), and in a
-    batch with context requests (only its generation rows count, which the router's ``record_routed_rows`` path
-    counts from the expert ids). Otherwise it takes the layer's route
-    exactly as :func:`router_kwargs` would (one ``router_route`` per launch, the same live-row word rule and
-    counted rows), so the slots and the statistics are the router's; the MegaMoE launch then takes no
-    ``adaptive_route_*`` arguments (its kernel without the adaptive route)."""
-    if handle is None or num_tokens < ROUTE_SLOT_MAP_MIN_ROWS:
+    None without a balancer, outside ``1 <= num_tokens <= MAX_M``, and in a batch with context requests (only its
+    generation rows count, which the router's ``record_routed_rows`` path counts from the expert ids). Otherwise it
+    takes the layer's route exactly as :func:`router_kwargs` would (one ``router_route`` per launch, the same
+    live-row word rule and counted rows), so the slots and the statistics are the router's; the MegaMoE launch then
+    takes no ``adaptive_route_*`` arguments (its kernel without the adaptive route)."""
+    if handle is None or not 1 <= num_tokens <= MAX_M:
         return None
     manager = getattr(handle, "manager", None)
     if manager is None or getattr(manager, "counted_rows", None) is not None:

@@ -33,7 +33,8 @@ from tensorrt_llm._torch.utils import relu2
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
 from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, ForwardPlan
+from tensorrt_llm._torch.visual_gen.attention.backends.utils import get_quant_algorithm
+from tensorrt_llm._torch.visual_gen.cache import ForwardPlan, PagedRolloutKVCache
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.cosmos3.checkpoint_keys import (
     remap_cosmos3_checkpoint_key,
@@ -75,15 +76,31 @@ def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
     )
 
 
+def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
+    """Return CUTEDSL; DeCo-Attention with NVFP4 PV (SM120 only) raises."""
+    if (
+        get_quant_algorithm(quant_attention_config) == "deco_attention"
+        and quant_attention_config.v_dtype == "nvfp4"
+    ):
+        raise ValueError(
+            "Cosmos3 with DeCo-Attention does not support v_dtype nvfp4. Use v_dtype fp8 or "
+            "attention backend VANILLA."
+        )
+    return "CUTEDSL"
+
+
 def _resolve_cosmos3_cross_attention_backend(
     backend: str,
     visual_gen_mapping: Optional[Any],
+    quant_attention_config: Optional[Any] = None,
 ) -> str:
     """Select a backend that preserves padded cross-attention semantics."""
     if backend == "TRTLLM":
         return "VANILLA"
-    if backend != "CUTEDSL" or visual_gen_mapping is None:
+    if backend != "CUTEDSL":
         return backend
+    if visual_gen_mapping is None:
+        return _cosmos3_cute_dsl_backend(quant_attention_config)
 
     attn2d_size = visual_gen_mapping.attn2d_row_size * visual_gen_mapping.attn2d_col_size
     if attn2d_size > 1:
@@ -98,7 +115,7 @@ def _resolve_cosmos3_cross_attention_backend(
             "because request prompt lengths may differ. Use attention backend "
             "VANILLA or FA4."
         )
-    return backend
+    return _cosmos3_cute_dsl_backend(quant_attention_config)
 
 
 def _noop_offload_context(_tower_name: str) -> ContextManager:
@@ -802,7 +819,9 @@ class Cosmos3CrossAttention(Attention):
             original_backend
             if is_sim
             else _resolve_cosmos3_cross_attention_backend(
-                original_backend, model_config.visual_gen_mapping
+                original_backend,
+                model_config.visual_gen_mapping,
+                model_config.attention.quant_attention_config,
             )
         )
         if resolved_backend != original_backend:
@@ -825,6 +844,10 @@ class Cosmos3CrossAttention(Attention):
                 num_key_value_heads=num_key_value_heads,
                 head_dim=head_dim,
                 qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
+                # Q, K and V project the generated tokens; forward prepends the text K/V afterwards
+                separate_qkv_is_self_attention=True,
+                # Bidirectional generation prepends the understanding K/V after projection.
+                fused_qkv_is_cross_attention=not is_sim,
                 qk_norm=False,
                 qk_norm_mode="per_head",
                 bias=False,
@@ -832,6 +855,7 @@ class Cosmos3CrossAttention(Attention):
                 layer_idx=layer_idx,
                 module_name=module_name,
                 enable_sequence_parallel=True,
+                cross_attention_layer=True,
             )
         finally:
             model_config.attention.backend = original_backend
@@ -1915,7 +1939,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
     @torch.no_grad()
     def write_prompt_kv(
         self,
-        kv_cache: BlockCausalKVCacheManager,
+        kv_cache: PagedRolloutKVCache,
         text_ids: torch.Tensor,
         text_len: int,
         tower_len: int,
@@ -1998,7 +2022,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         hidden_states: torch.Tensor,
         raw_timestep: Optional[torch.Tensor],
         *,
-        kv_cache: BlockCausalKVCacheManager,
+        kv_cache: PagedRolloutKVCache,
         first_frame: int,
         text_len: int,
         action_hidden: torch.Tensor,

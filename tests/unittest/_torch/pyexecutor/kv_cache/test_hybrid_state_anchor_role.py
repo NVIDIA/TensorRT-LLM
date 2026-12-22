@@ -76,7 +76,9 @@ class _UndeclaredAnchorManager(_WindowStateManager):
     _state_anchor_role = DataRole("test_undeclared")
 
 
-def _build(manager_cls: type, *, attention: bool = True) -> MambaHybridCacheManagerV2:
+def _build(
+    manager_cls: type[_WindowStateManager], *, attention: bool = True
+) -> _WindowStateManager:
     mamba_layer_mask = [True, False] if attention else [True]
     return manager_cls(
         mamba_params=MambaKVCacheParams(
@@ -105,14 +107,14 @@ def _build(manager_cls: type, *, attention: bool = True) -> MambaHybridCacheMana
 
 
 @pytest.fixture
-def manager() -> Iterator[MambaHybridCacheManagerV2]:
+def manager() -> Iterator[_WindowStateManager]:
     manager = _build(_WindowStateManager)
     yield manager
     manager.shutdown()
 
 
 def test_the_state_slots_are_addressed_through_the_anchor_role(
-    manager: MambaHybridCacheManagerV2,
+    manager: _WindowStateManager,
 ) -> None:
     layer = LayerId(manager.layer_offsets[_RECURRENT_LAYER])
     group = int(manager.impl.get_buffer_group_id(layer, _WINDOW_ROLE))
@@ -133,7 +135,7 @@ def test_the_state_slots_are_addressed_through_the_anchor_role(
     assert manager._get_external_cache_bytes(manager.impl) == slots * _SCRATCH_BYTES_PER_SLOT
 
 
-def test_a_request_gets_a_slot_of_the_anchor_group(manager: MambaHybridCacheManagerV2) -> None:
+def test_a_request_gets_a_slot_of_the_anchor_group(manager: _WindowStateManager) -> None:
     manager.add_dummy_requests([7], token_nums=[8], is_gen=False)
     kv_cache = manager.kv_cache_map[7]
     slot = kv_cache.get_ssm_block_base_index(manager.ssm_layer_group_id)

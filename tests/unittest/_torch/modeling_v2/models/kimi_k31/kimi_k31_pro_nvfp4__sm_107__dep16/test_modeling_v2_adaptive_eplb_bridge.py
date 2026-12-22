@@ -70,10 +70,17 @@ class _Logger:
 
 
 def _catalog_backend_base() -> type:
-    """The catalog's ``AdaptiveEplbBackendModule``, read from its source over a stand-in of the balancer's
-    ``AdaptiveEplbModule`` base."""
+    """Catalog ``AdaptiveEplbBackendModule`` read from source over ``AdaptiveEplbModule``."""
+    transport = ROOT / "tensorrt_llm/_torch/moe/fused_moe/adaptive_eplb/transport.py"
+    base_ns = {
+        "torch": SimpleNamespace(nn=SimpleNamespace(Module=object), Tensor=object, device=object),
+        "time": __import__("time"),
+        "Callable": object,
+        "Sequence": object,
+    }
+    eplb_module = _load(["AdaptiveEplbModule"], base_ns, transport)["AdaptiveEplbModule"]
     namespace = {
-        "AdaptiveEplbModule": type("AdaptiveEplbModule", (), {}),
+        "AdaptiveEplbModule": eplb_module,
         "MoEStaticCapability": lambda **kw: SimpleNamespace(**kw),
     }
     return _load(["AdaptiveEplbBackendModule"], namespace, CATALOG_EPLB)[
@@ -107,6 +114,7 @@ def _bridge(_register_names=False, **extra):
         "MegaMoeRouteStaging": _route_staging_type(),
         "MegaMoeBucket": object,
         "TOPK_DTYPE": "int32",
+        "MAX_M": _load(["MAX_M"], {}, TARGET / "ops/moe/rubin_route_topk_out.py")["MAX_M"],
         "NamedTuple": typing.NamedTuple,
     }
     namespace.update(extra)
@@ -120,7 +128,6 @@ def _bridge(_register_names=False, **extra):
         "record_routed_rows",
         "route_fallback",
         "RouteSlotMap",
-        "ROUTE_SLOT_MAP_MIN_ROWS",
         "route_slot_map",
     ]
     if _register_names:
@@ -369,13 +376,17 @@ def test_a_calibration_launch_votes_its_host_part_before_the_bucket_kernel(failu
         if error is not None or failure == "vote":
             raise RuntimeError("an EP rank could not stage its launch")
 
-    launch = backend._calibration_launch
-    args = (SimpleNamespace(top_k=16), bucket, (), None, SimpleNamespace(shape=(8, 64)), None)
+    stage_step, on_error = backend._calibration_stage(
+        8,
+        SimpleNamespace(shape=(8, 64)),
+        None,
+        overrides=(SimpleNamespace(top_k=16), bucket, (), None),
+    )
     if failure is None:
-        launch(*args, step, agree)
+        backend.run_calibration_launch(stage_step, step, agree, on_error=on_error)
     else:
         with pytest.raises(RuntimeError, match="could not stage"):
-            launch(*args, step, agree)
+            backend.run_calibration_launch(stage_step, step, agree, on_error=on_error)
     staged = ["route", "quantize", "stage"]
     expected = {
         None: [*staged, "kernel"],
@@ -754,7 +765,7 @@ def test_a_launch_in_its_bucket_gets_expert_ids_and_the_route_or_mapped_slots(
         assert bool((launch["ids"] == _expert_ids(8) + _SLOT_OFFSET).all())
 
 
-# ---- the routing launch maps the slots itself (``route_slot_map``): more than 256 rows, pure decode steps ------------
+# ---- the routing launch maps the slots itself (``route_slot_map``): 1..2048 rows, pure decode steps ----------------
 
 
 class _SlotHandle(_RoutingHandle):
@@ -769,7 +780,7 @@ class _SlotHandle(_RoutingHandle):
 
 
 @pytest.mark.parametrize(
-    "case", ["no-balancer", "min-rows-raised", "cluster-rows", "mixed-step", "no-route"]
+    "case", ["no-balancer", "zero-rows", "over-max-rows", "mixed-step", "no-route"]
 )
 def test_the_routing_launch_keeps_expert_ids_where_the_router_must_map(monkeypatch, case):
     _live_rows(monkeypatch)
@@ -778,49 +789,178 @@ def test_the_routing_launch_keeps_expert_ids_where_the_router_must_map(monkeypat
     handle, rows = _SlotHandle(route), 510
     if case == "no-balancer":
         handle = None
-    elif case == "min-rows-raised":  # how a measurement compares the router's map at this width
-        ns["ROUTE_SLOT_MAP_MIN_ROWS"] = rows + 1
-    elif case == "cluster-rows":
-        rows = ns["ROUTE_SLOT_MAP_MIN_ROWS"] - 1
+    elif case == "zero-rows":
+        rows = 0
+    elif case == "over-max-rows":
+        rows = 2049
     elif case == "mixed-step":
         handle = _SlotHandle(route, counted_rows=(0, 100))
     else:
         handle = _SlotHandle(None)
     assert ns["route_slot_map"](handle, _bucket(max_tokens=512), rows, first=True) is None
-    if case in ("min-rows-raised", "cluster-rows", "mixed-step"):
+    if case in ("zero-rows", "over-max-rows", "mixed-step"):
         assert handle.calls == []  # the router's route is left for the launch
 
 
-def test_a_wide_launch_in_its_bucket_gets_the_routing_slots_and_no_route(monkeypatch):
-    """510 rows: the routing writes and counts the slots, the launch takes no adaptive route and the route op does not
-    run; with ``ROUTE_SLOT_MAP_MIN_ROWS`` raised past them the launch's router maps the expert ids as before."""
-    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=512)
+@pytest.mark.parametrize("rows", [1, 32, 2048])
+def test_a_bucket_launch_gets_the_routing_slots_and_no_route_across_1_to_2048(monkeypatch, rows):
+    """Pure decode across 1..2048 rows: the bucket path writes and counts slots in routing and
+    launches MegaMoE with ``ak=None`` (except ``M = 32``, where ``_MOE_ROUTE_SKIP_M`` takes the
+    staged dispatch-router path), and a mixed step with context requests falls back to the dispatch
+    router."""
+    cap = max(64, rows)
+    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=cap)
     handle = _SlotHandle((TABLE, STATS, FORWARDS, True, True))
-    _run(ns, rt, handle, 510, chunk_max=510)
+    _run(ns, rt, handle, rows, chunk_max=rows)
+    if rows == 32:
+        (launch,) = launches
+        assert launch["entry"] == "staged" and launch["ak"]["adaptive_route_tables"] == TABLE
+        assert bool((launch["ids"] == _expert_ids(rows)).all())
+        assert handle.calls == [(True, {})] and handle.counted == []
+        return
     route, launch = launches
     slot_map = route["slot_map"]
-    assert route["entry"] == "route" and slot_map.stats_tokens == 510
-    # What the routing launch maps with: the layer's table, statistics, forward count, recording flag
-    # and first call, its EP rank and slots, and the live rows of the step (all of a chunked launch's
-    # rows when it has chunks).
+    assert route["entry"] == "route" and slot_map.stats_tokens == rows
     assert (slot_map.tables, slot_map.stats, slot_map.forwards) == (TABLE, STATS, FORWARDS)
     assert slot_map.stats_enabled is True and slot_map.stats_first is True
     assert (slot_map.ep_rank, slot_map.num_slots) == (3, 960)
     assert slot_map.live_word == ("current", "cuda:0")
     chunked = ns["route_slot_map"](
-        _SlotHandle(handle._route), _bucket(max_tokens=512), 300, first=True, multi_chunk=True
+        _SlotHandle(handle._route), _bucket(max_tokens=cap), rows, first=True, multi_chunk=True
     )
     assert chunked.live_word == ("all", "cuda:0")
     assert launch["entry"] == "bucket" and launch["ak"] is None
-    assert bool((launch["ids"] == _expert_ids(510) + _SLOT_OFFSET).all())
+    assert bool((launch["ids"] == _expert_ids(rows) + _SLOT_OFFSET).all())
     assert handle.calls == [(True, {})] and handle.counted == []
-    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=512)
-    ns["ROUTE_SLOT_MAP_MIN_ROWS"] = 511
-    handle = _SlotHandle((TABLE, STATS, FORWARDS, True, True))
-    _run(ns, rt, handle, 510, chunk_max=510)
+
+    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=cap)
+    mixed_handle = _SlotHandle((TABLE, STATS, FORWARDS, False, True), counted_rows=(0, 1))
+    _run(ns, rt, mixed_handle, rows, chunk_max=rows)
     (launch,) = launches
     assert launch["ak"]["adaptive_route_tables"] == TABLE
-    assert bool((launch["ids"] == _expert_ids(510)).all())
+    assert bool((launch["ids"] == _expert_ids(rows)).all())
+
+
+def test_rubin_megamoe_prime_warms_both_variants_and_precompiles_routing(monkeypatch):
+    """Under adaptive EPLB ``rubin_megamoe._prime`` warms both MegaMoE variants (``None`` for
+    routing-mapped pure decode, ``route_kwargs`` for staged and mixed launches) on every
+    ``routes_adaptive`` bucket without overwriting ``live``'s staged rows, and precompiles the
+    K3 routing kernels once on CUDA."""
+    import torch
+
+    launches, precompiled, synced = [], [], []
+    pkg = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
+    tail_mod = types.ModuleType(f"{pkg}.kernels.moe.rubin_route_tail")
+    tail_mod.precompile_k3_route_slot_map = precompiled.append
+    cute_mod = types.ModuleType("tensorrt_llm._torch.cute_dsl_utils")
+    cute_mod.IS_CUTLASS_DSL_AVAILABLE = True
+    monkeypatch.setitem(sys.modules, tail_mod.__name__, tail_mod)
+    monkeypatch.setitem(sys.modules, cute_mod.__name__, cute_mod)
+    monkeypatch.setattr(torch.cuda, "synchronize", synced.append)
+
+    ns = {
+        "__package__": f"{pkg}.kimi_k31_pro_nvfp4__sm_107__dep16.kernels.moe",
+        "Any": typing.Any,
+        "Mapping": typing.Mapping,
+        "NamedTuple": typing.NamedTuple,
+        "Optional": typing.Optional,
+        "Sequence": typing.Sequence,
+        "time": __import__("time"),
+        "torch": torch,
+        "logger": _Logger(),
+        "TOPK_DTYPE": torch.int32,
+        "_launch": lambda ws, b, act, sf, ids, w, ex, n, ak=None: launches.append(
+            (b.max_tokens, n, ids.clone(), ak)
+        ),
+    }
+    _load(
+        [
+            "_PRIMED",
+            "MegaMoeBucket",
+            "MegaMoeWorkspace",
+            "stage",
+            "_prime_adaptive_kwargs",
+            "_prime",
+        ],
+        ns,
+        KERNEL,
+    )
+    shared = torch.zeros(64, dtype=torch.uint8)
+
+    def make_bucket(cap, routes_adaptive, fill_id=99, combine_device=None):
+        combine = (
+            SimpleNamespace(device=combine_device)
+            if combine_device is not None
+            else torch.zeros(cap, 1, 32, dtype=torch.bfloat16)
+        )
+        return ns["MegaMoeBucket"](
+            max_tokens=cap,
+            activation=torch.zeros(cap, 16, dtype=torch.uint8),
+            activation_sf=torch.zeros(cap, 2, dtype=torch.uint8),
+            topk_weights=torch.full((cap, 16), 0.5),
+            combine_output=combine,
+            shared_workspace=shared,
+            peer_offsets=[0],
+            topk_idx=torch.full((cap, 16), fill_id, dtype=torch.int32),
+            direct_inputs=False,
+            routes_adaptive=routes_adaptive,
+        )
+
+    buckets = (make_bucket(128, True, fill_id=42), make_bucket(512, True), make_bucket(2048, False))
+    ws = ns["MegaMoeWorkspace"](
+        buckets=buckets,
+        ep_rank=0,
+        ep_size=16,
+        num_local_experts=60,
+        hidden=32,
+        intermediate=16,
+        top_k=16,
+        chunk_tokens=2048,
+        situ=(1.0, 1.0),
+        adaptive_route_experts=896,
+    )
+    ns["_prime"](ws, buckets[0], (), adaptive_kwargs=None)
+    assert [(cap, ak is not None) for cap, _, _, ak in launches] == [
+        (128, False),
+        (128, True),
+        (512, False),
+        (512, True),
+        (2048, False),
+    ]
+    assert all(n == 0 and bool((ids == -1).all()) for _, n, ids, _ in launches)
+    ak = launches[1][3]
+    assert (ak["adaptive_route_experts"], ak["adaptive_route_stats_tokens"]) == (896, 0)
+    assert ak["adaptive_route_stats_first"] is False
+    assert ak["adaptive_route_tables"].numel() == 2 * (896 + 960)
+    assert bool((buckets[0].topk_idx == 42).all()) and bool((buckets[0].topk_weights == 0.5).all())
+    assert bool((buckets[1].topk_idx == -1).all()) and not buckets[1].topk_weights.any()
+
+    ns["_prime"](ws, buckets[0], (), adaptive_kwargs=None)
+    assert len(launches) == 5  # _PRIMED hit
+
+    launches.clear()
+    ns["_prime"](ws._replace(adaptive_route_experts=0), buckets[0], ())
+    assert [(cap, ak) for cap, _, _, ak in launches] == [(512, None), (2048, None)]
+
+    launches.clear()
+    cuda_dev = SimpleNamespace(type="cuda")
+    cuda_buckets = (
+        make_bucket(128, True, fill_id=7, combine_device=cuda_dev),
+        make_bucket(512, True, combine_device=cuda_dev),
+    )
+    handed = dict(
+        adaptive_route_experts=896,
+        adaptive_route_tables="T",
+        adaptive_route_stats_tokens=64,
+        adaptive_route_stats_first=True,
+    )
+    ns["_prime"](ws._replace(buckets=cuda_buckets), cuda_buckets[0], (), adaptive_kwargs=handed)
+    assert precompiled == [960] and synced == []
+    got = [
+        (cap, ak and (ak["adaptive_route_stats_tokens"], ak["adaptive_route_stats_first"]))
+        for cap, _, _, ak in launches
+    ]
+    assert got == [(128, None), (128, (0, False)), (512, None), (512, (0, False))]
 
 
 # ---- the target reaches the balancer and its own kernels, not the engine's MoE backends -----------------------------

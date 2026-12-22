@@ -51,6 +51,9 @@ LogOnceRegistry& logOnceRegistry()
     return *registry;
 }
 
+thread_local Logger::ThreadInitConfig const* tNoCudaInitConfig = nullptr;
+thread_local bool tNoCudaInitialized = false;
+
 } // namespace
 
 bool Logger::consumeLogOnceKey(std::string_view module, std::string_view key)
@@ -188,6 +191,14 @@ std::map<std::string, Logger::Level, std::less<>> Logger::parseModuleLevels(char
 
 Logger::Logger()
 {
+    if (tNoCudaInitConfig != nullptr)
+    {
+        level_ = tNoCudaInitConfig->level;
+        rank_ = tNoCudaInitConfig->rank;
+        moduleLevels_ = tNoCudaInitConfig->moduleLevels;
+        return;
+    }
+
     rank_ = detectRank();
 
     // Parse per-module log level overrides.
@@ -230,6 +241,43 @@ Logger* Logger::getLogger()
 {
     thread_local Logger instance;
     return &instance;
+}
+
+Logger::ThreadInitConfig Logger::captureCurrentThreadConfig()
+{
+    auto const* const logger = getLogger();
+    char const* const isFirstRankOnlyChar = std::getenv("TLLM_LOG_FIRST_RANK_ONLY");
+    bool const isFirstRankOnly = (isFirstRankOnlyChar != nullptr && std::string_view(isFirstRankOnlyChar) == "ON");
+    return ThreadInitConfig{logger->level_, logger->rank_, logger->moduleLevels_, isFirstRankOnly};
+}
+
+void Logger::initCurrentThreadWithoutCuda(ThreadInitConfig const& config)
+{
+    struct ResetGuard
+    {
+        ThreadInitConfig const* prev;
+
+        ~ResetGuard() noexcept
+        {
+            tNoCudaInitConfig = prev;
+        }
+    } const guard{tNoCudaInitConfig};
+
+    tNoCudaInitConfig = &config;
+    auto* const logger = getLogger();
+    logger->level_ = config.level;
+    logger->rank_ = config.rank;
+    logger->moduleLevels_ = config.moduleLevels;
+    tNoCudaInitialized = true;
+}
+
+void Logger::ensureCurrentThreadInitializedWithoutCuda(ThreadInitConfig const& config)
+{
+    if (tNoCudaInitialized)
+    {
+        return;
+    }
+    initCurrentThreadWithoutCuda(config);
 }
 } // namespace common
 

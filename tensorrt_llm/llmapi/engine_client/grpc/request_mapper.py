@@ -13,9 +13,15 @@ from typing import TypeGuard
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 from .capabilities import CapabilityCache, param_domain_accepts
 from .errors import EngineValidationError
+from .handoff import (
+    GenerationRequestHandoff,
+    apply_context_request_disagg,
+    apply_generation_request_disagg,
+)
 
 __all__ = [
     "MappedRequest",
@@ -38,14 +44,17 @@ _LOGPROBS_MODE_TO_PROTO: dict[str, int] = {
 
 @dataclasses.dataclass
 class MappedRequest:
-    """Mapped trtllm.engine.v1.Request together with frontend-side stop metadata."""
+    """Mapped trtllm.engine.v1.Request together with frontend-side stop and disagg metadata."""
 
-    request: ProtoMessage  # request_pb2.Request
+    request: pb.request_pb2.Request
     # Index-aligned metadata for Frame.stop_index -> stop_reason resolution:
     # each entry is (stop_reason_value: int | str, token_ids: tuple[int, ...])
     stop_sequence_entries: list[tuple[int | str, tuple[int, ...]]] = dataclasses.field(
         default_factory=list
     )
+    phase: int = int(pb.common_pb2.PHASE_AGGREGATED)
+    disagg_request_id: int | None = None
+    handoff_key: tuple[str, int] | None = None
 
 
 def perf_metrics_emitted(
@@ -100,10 +109,10 @@ def apply_prompt_truncation(
     return ids
 
 
-def _encode_text_no_special(tokenizer: object, text: str) -> list[int]:
+def _encode_text_no_special(tokenizer: object, text: str, *, field: str | None = None) -> list[int]:
     """Encode a stop/bad string without special tokens using HF/TRT-LLM tokenizer."""
     if tokenizer is None:
-        raise EngineValidationError(f"Tokenizer is required to encode string {text!r}")
+        raise EngineValidationError(f"Tokenizer is required to encode string {text!r}", field=field)
 
     inner_tok = getattr(tokenizer, "tokenizer", None)
     candidates: list[object] = [tokenizer]
@@ -158,13 +167,17 @@ def tokenize_stop_sequences(
 
     if stop_strings is not None:
         strs = [stop_strings] if isinstance(stop_strings, str) else list(stop_strings)
+        seen_strings: set[str] = set()
         for s in strs:
             if not isinstance(s, str) or not s:
                 raise EngineValidationError(
                     f"stop strings must be non-empty strings, got {s!r}",
                     field=field,
                 )
-            ids = tuple(_encode_text_no_special(tokenizer, s))
+            if s in seen_strings:
+                continue
+            seen_strings.add(s)
+            ids = tuple(_encode_text_no_special(tokenizer, s, field=field))
             if ids and ids not in seen_seqs:
                 seen_seqs.add(ids)
                 entries.append((s, ids))
@@ -399,17 +412,19 @@ class RequestMapper:
         validate: bool = True,
         max_request_bytes: int = 0,
     ) -> MappedRequest:
-        """Synchronously build and validate an aggregated trtllm.engine.v1.Request."""
+        """Synchronously build and validate an aggregated or disaggregated trtllm.engine.v1.Request."""
         if prompt_adapter_request is not None:
             raise EngineValidationError(
                 "prompt_adapter_request is deprecated and not supported",
                 code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                 field="prompt_adapter_request",
             )
-        if disaggregated_params is not None:
+        if disaggregated_params is not None and not isinstance(
+            disaggregated_params, DisaggregatedParams
+        ):
             raise EngineValidationError(
-                "disaggregated_params is not supported on the aggregated engine gRPC client",
-                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                "disaggregated_params must be a DisaggregatedParams instance",
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
                 field="disagg",
             )
         if lora_request is not None:
@@ -550,9 +565,116 @@ class RequestMapper:
                 if isinstance(ts, str) and ts and ts.isascii() and ts.isprintable():
                     req.trace.tracestate = ts
 
+        disagg_request_id: int | None = None
+        handoff_key: tuple[str, int] | None = None
+        if disaggregated_params is not None:
+            disagg_request_id, handoff_key = self._fill_disagg(
+                req,
+                disaggregated_params,
+                explicit_queue_age_us=queue_age_us,
+            )
+
         if validate:
             self._caps.validate_request(req, max_request_bytes=max_request_bytes)
-        return MappedRequest(request=req, stop_sequence_entries=stop_entries)
+        return MappedRequest(
+            request=req,
+            stop_sequence_entries=stop_entries,
+            phase=int(req.phase),
+            disagg_request_id=disagg_request_id,
+            handoff_key=handoff_key,
+        )
+
+    def _fill_disagg(
+        self,
+        req: pb.request_pb2.Request,
+        dp: DisaggregatedParams,
+        *,
+        explicit_queue_age_us: int | None,
+    ) -> tuple[int | None, tuple[str, int] | None]:
+        req_type = dp.request_type
+        if req_type is None or req_type == "context_and_generation":
+            return None, None
+        disagg_request_id: int | None = None
+        handoff_key: tuple[str, int] | None = None
+        gen_handoff: GenerationRequestHandoff | None = None
+
+        if req_type == "context_only":
+            apply_context_request_disagg(req, dp)
+            if req.disagg.HasField("request_id"):
+                disagg_request_id = int(req.disagg.request_id)
+                inst_id = self._caps.disagg_instance_id
+                if inst_id:
+                    handoff_key = (inst_id, disagg_request_id)
+        elif req_type == "generation_only":
+            caps_proto = self._caps.capabilities
+            is_benchmark_gen_only = (
+                dp.opaque_state is None
+                and caps_proto.HasField("disagg")
+                and bool(caps_proto.disagg.benchmark_gen_only)
+            )
+            if is_benchmark_gen_only:
+                req.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+                req.disagg.SetInParent()
+                if dp.disagg_request_id is not None:
+                    rid = dp.disagg_request_id
+                    if (
+                        isinstance(rid, bool)
+                        or not isinstance(rid, int)
+                        or not (0 <= rid <= _UINT64_MAX)
+                    ):
+                        raise EngineValidationError(
+                            f"disagg_request_id must be uint64, got {rid!r}",
+                            field="disagg.request_id",
+                        )
+                    req.disagg.request_id = rid
+                    disagg_request_id = rid
+            else:
+                max_ho = self._caps.disagg_max_handoff_bytes or None
+                gen_handoff = apply_generation_request_disagg(
+                    req,
+                    dp,
+                    prompt_tail_omitted_tokens=0,
+                    max_handoff_bytes=max_ho,
+                )
+                disagg_request_id = gen_handoff.disagg_request_id
+                if gen_handoff.kv_handoff.ctx_instance_id:
+                    handoff_key = (gen_handoff.kv_handoff.ctx_instance_id, disagg_request_id)
+                if (
+                    gen_handoff.kv_handoff.HasField("expanded_prompt_tokens")
+                    and gen_handoff.kv_handoff.expanded_prompt_tokens.tokens
+                ):
+                    req.prompt_tokens[:] = [
+                        int(t) for t in gen_handoff.kv_handoff.expanded_prompt_tokens.tokens
+                    ]
+        else:
+            raise EngineValidationError(
+                f"Unsupported disaggregated_params.request_type: {req_type!r}",
+                field="disagg",
+            )
+
+        if explicit_queue_age_us is None and dp.orig_elapsed_s is not None:
+            raw_elapsed = dp.orig_elapsed_s
+            if (
+                isinstance(raw_elapsed, bool)
+                or not isinstance(raw_elapsed, (int, float))
+                or not math.isfinite(float(raw_elapsed))
+            ):
+                raise EngineValidationError(
+                    f"orig_elapsed_s must be a finite number, got {raw_elapsed!r}",
+                    field="queue_age_us",
+                )
+            is_gen_first_gen = int(req.phase) == int(pb.common_pb2.PHASE_GENERATION_ONLY) and int(
+                req.disagg.schedule_style
+            ) == int(pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+            if (
+                self._caps.supports_queue_age
+                and self._caps.supports_disagg_queue_age
+                and not is_gen_first_gen
+            ):
+                age_us = max(0, min(_UINT64_MAX, int(round(float(raw_elapsed) * 1_000_000))))
+                req.queue_age_us = age_us
+
+        return disagg_request_id, handoff_key
 
     def _fill_sampling(
         self,
@@ -831,9 +953,15 @@ class RequestMapper:
                 if sp is not None
                 else []
             )
-            extra_eos = [
-                x for x in (*self._extra_eos_token_ids, *sp_model_extra_eos) if x != end_id
-            ]
+            # An explicit end_id (including -1) replaces all model EOS defaults.
+            use_model_eos = getattr(sp, "end_id", None) is None or getattr(
+                sp, "_uses_model_eos", False
+            )
+            extra_eos = (
+                [x for x in (*self._extra_eos_token_ids, *sp_model_extra_eos) if x != end_id]
+                if use_model_eos
+                else []
+            )
             seen_seqs = {seq for _label, seq in user_entries}
             dedup_extra: list[int] = []
             for tid in extra_eos:
@@ -1061,6 +1189,10 @@ class RequestMapper:
                         field="sched.attention_dp_rank",
                     )
             dp_relax = getattr(scheduling_params, "attention_dp_relax", None)
+            if dp_relax is not None and not isinstance(dp_relax, bool):
+                raise EngineValidationError(
+                    "attention_dp_relax must be a bool", field="sched.attention_dp_relax"
+                )
             # Without attention DP, rank 0 and the relax flag have no effect (the
             # native executor ignores them too), so they are left off the wire
             # rather than tripping the engine's dp_targeting capability check.
@@ -1075,14 +1207,26 @@ class RequestMapper:
                     sched.attention_dp_relax = bool(dp_relax)
                     any_set = True
             hierarchy = getattr(scheduling_params, "agent_hierarchy", None)
-            if hierarchy:
-                for agent_type, node_id in hierarchy:
-                    sched.agent_hierarchy.append(
-                        pb.request_pb2.AgentHierarchyNode(
-                            agent_type=str(agent_type), node_id=int(node_id)
-                        )
+            if hierarchy is not None:
+                if not isinstance(hierarchy, (list, tuple)):
+                    raise EngineValidationError(
+                        "agent_hierarchy must be a sequence", field="sched.agent_hierarchy"
                     )
-                any_set = True
+                for node in hierarchy:
+                    if (
+                        not isinstance(node, (list, tuple))
+                        or len(node) != 2
+                        or not isinstance(node[0], str)
+                        or isinstance(node[1], bool)
+                        or not isinstance(node[1], int)
+                        or not -(1 << 63) <= node[1] < (1 << 63)
+                    ):
+                        raise EngineValidationError(
+                            "agent_hierarchy entries must be (str, int64) pairs",
+                            field="sched.agent_hierarchy",
+                        )
+                    sched.agent_hierarchy.add(agent_type=node[0], node_id=node[1])
+                    any_set = True
             affinity = getattr(scheduling_params, "subagent_affinity_id", None)
             if affinity is not None:
                 sched.subagent_affinity_id = str(affinity)
@@ -1091,8 +1235,12 @@ class RequestMapper:
             cid = getattr(conversation_params, "conversation_id", None)
             if isinstance(conversation_params, str):
                 cid = conversation_params
-            if cid:
-                sched.conversation_id = str(cid)
+            if cid is not None and not isinstance(cid, str):
+                raise EngineValidationError(
+                    "conversation_id must be a string", field="sched.conversation_id"
+                )
+            if cid and self._caps.supports_conversation_id:
+                sched.conversation_id = cid
                 any_set = True
         if any_set:
             req.sched.CopyFrom(sched)

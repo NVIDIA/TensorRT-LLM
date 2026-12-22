@@ -70,6 +70,10 @@ AARCH64_TRIPLE = "aarch64-linux-gnu"
 
 LLM_DOCKER_IMAGE = env.dockerImage
 AGENT_IMAGE = env.dockerImage ? env.dockerImage.replace("aarch64", "x86_64") : env.dockerImage
+// Registry host of the CI images
+ARTIFACTORY_DOCKER_HOST = "artifactory.nvidia.com"
+// Read-only artifactory pull credentials
+ARTIFACTORY_CREDENTIALS_ID = "trtllm-artifactory-credentials"
 
 // ---- bolt-specific params ---------------------------------------------------
 // Declared in the parameters{} block below and/or passed by launchJob; each
@@ -157,7 +161,6 @@ BOLT_WORKLOADS = [
     //     with per-workload best-effort collection (merge over whatever .fdata
     //     landed, failing only if the validated agg set is missing).
     // [name: "dsr1_disagg_128k8k_c1",  testId: "perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_deepseek-r1-fp4_128k8k_con1_ctx1_pp8_gen1_tep8_eplb0_mtp3_ccb-NIXL]"],
-    // [name: "k2_disagg_1k1k_c4",      testId: "perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_kimi-k25-thinking-fp4_1k1k_con4_ctx1_dep4_gen1_tep4_eplb0_mtp0_ccb-NIXL]"],
     // [name: "dsr1_disagg_1k1k_c1",    testId: "perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_deepseek-r1-fp4_1k1k_con1_ctx1_dep4_gen1_tep8_eplb0_mtp3_ccb-NIXL]"],
     // [name: "dsr1_disagg_128k8k_c128",testId: "perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_deepseek-r1-fp4_128k8k_con128_ctx1_pp8_gen1_dep16_eplb0_mtp1_ccb-NIXL]"],
     // [name: "dsv32_disagg_32k4k_c1",  testId: "perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_deepseek-v32-fp4_32k4k_con1_ctx1_dep4_gen1_tep8_eplb0_mtp3_ccb-NIXL]"],
@@ -281,6 +284,61 @@ def bashRemoteScriptFile(pipeline, remote, String script, String localPath, Stri
     pipeline.writeFile(file: localPath, text: script)
     Utils.copyFileToRemoteHost(pipeline, remote, localPath, remotePath)
     return "\"bash ${remotePath}\""
+}
+
+// An image address in the enroot URI form that pyxis takes, <host>#<path>. This is the
+// conversion L0_Test.groovy makes for its SLURM jobs. An address already in that form
+// is returned as it is.
+def enrootImage(String image)
+{
+    return (image ?: "").replace("${ARTIFACTORY_DOCKER_HOST}/", "${ARTIFACTORY_DOCKER_HOST}#")
+}
+
+// Gives the collect and merge jobs of one run their sign-in to the image registry,
+// which refuses anonymous pulls. enroot takes the sign-in from
+// $ENROOT_CONFIG_PATH/.credentials, so the run gets a directory of its own for it,
+// as the SLURM jobs of L0_Test.groovy do, and not the account's ~/.config/enroot,
+// which every job of the account shares. The entry reaches the cluster as the netrc
+// of the tarball download does: rendered from shell variables on the agent and fed
+// over ssh stdin, never part of a script's text.
+def writeEnrootCredentials(pipeline, remote, String configDir, String localScriptDir,
+                           String remoteScriptDir)
+{
+    def write = """
+        set -e
+        umask 077
+        mkdir -p ${configDir}
+        # The modes must also hold for a path that an earlier build left behind.
+        chmod 700 ${configDir}
+        rm -f ${configDir}/.credentials
+        cat > ${configDir}/.credentials
+    """.stripIndent()
+    def runWrite = bashRemoteScriptFile(pipeline, remote, write,
+        "${localScriptDir}/write_enroot_credentials.sh", "${remoteScriptDir}/write_enroot_credentials.sh")
+    pipeline.withCredentials([pipeline.usernamePassword(credentialsId: ARTIFACTORY_CREDENTIALS_ID,
+            usernameVariable: 'ART_USER', passwordVariable: 'ART_PASS')]) {
+        // set +x keeps the printf arguments out of the step's trace. The two
+        // variables are left for the agent's shell to expand.
+        def feed = "set +x\nprintf 'machine ${ARTIFACTORY_DOCKER_HOST} login %s password %s\\n' \"\$ART_USER\" \"\$ART_PASS\" | "
+        Utils.exec(pipeline, timeout: false, numRetries: 2, noNVDFEvent: true,
+            script: feed + Utils.sshUserCmd(remote, runWrite))
+    }
+}
+
+// Removes that directory when the collect and merge steps have ended, or when the
+// write or one of the steps has failed. A job that is still queued then fails at
+// its image import. A failed removal is logged and not raised, so that it does not
+// take the place of the jobs' own outcome. An interrupted build is not held back.
+def removeEnrootCredentials(pipeline, remote, String configDir)
+{
+    try {
+        Utils.exec(pipeline, timeout: false, numRetries: 1,
+            script: Utils.sshUserCmd(remote, "\"rm -rf ${configDir}\""))
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Throwable e) {
+        pipeline.echo("enroot credentials not removed from ${configDir}: ${e.message}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -648,7 +706,13 @@ def submitProfileGen(pipeline, String readHelper)
         //    SLURM allocation from the config, so we don't pass node counts.
         def modelsRoot = env.boltModelsRoot ?: "${scratch}/llm-models"
         def trtllmSrc = "${ws}/TensorRT-LLM/src"
-        def imageEnroot = (LLM_DOCKER_IMAGE ?: "").replace("urm.nvidia.com/", "urm.nvidia.com#")
+        def imageEnroot = enrootImage(LLM_DOCKER_IMAGE)
+        // enroot's registry sign-in for the collect and merge jobs (see
+        // writeEnrootCredentials). Beside the workspace and not in it, because the
+        // jobs mount the workspace into their containers. For a branch name without
+        // a "/", the retention purge below works at this depth, so a later run that
+        // reaches it removes what a killed run left behind.
+        def enrootConfigDir = "${ws}.enroot"
         // Cluster values for the harness .conf, AUTO-DERIVED from the same resolved
         // SLURM partition the merge job uses -- so a plain `/bot run` works with
         // nothing to set by hand. `partition.name` is the SLURM partition name
@@ -676,23 +740,31 @@ def submitProfileGen(pipeline, String readHelper)
             branches["Collect: ${wl.name}"] = {
                 stage("Collect: ${wl.name}") {
                     def jid = submitHarnessWorkload(pipeline, remote, ws, fdataRoot, trtllmSrc,
-                                                    modelsRoot, imageEnroot, harnessPartition, harnessMounts, wl)
+                                                    modelsRoot, imageEnroot, enrootConfigDir,
+                                                    harnessPartition, harnessMounts, wl)
                     pipeline.echo("workload ${wl.name}: submitted perf-harness job ${jid}")
                     pollSlurm(pipeline, remote, jid, "collect:${wl.name}")
                 }
             }
         }
-        parallel(branches)
-        pipeline.echo("All ${BOLT_WORKLOADS.size()} collect job(s) COMPLETED; starting cross-workload merge.")
+        try {
+            // Inside the try, so that the finally also removes a directory whose
+            // write did not finish.
+            writeEnrootCredentials(pipeline, remote, enrootConfigDir, localScriptDir, "${ws}/builds")
+            parallel(branches)
+            pipeline.echo("All ${BOLT_WORKLOADS.size()} collect job(s) COMPLETED; starting cross-workload merge.")
 
-        // 3) Single merge job: gather every workload's .fdata -> merge -> package.
-        //    Wrapped in its own stage() so it shows as a distinct marker in
-        //    Blue Ocean after the parallel collect fan-out.
-        stage("Merge + Package") {
-            def mid = submitMerge(pipeline, remote, ws, fdataRoot, outDir, mergeArgs)
-            pipeline.echo("submitted merge job ${mid}")
-            pollSlurm(pipeline, remote, mid, "merge")
-            pipeline.echo("Merge COMPLETED. Bundle: ${bundle}")
+            // 3) Single merge job: gather every workload's .fdata -> merge -> package.
+            //    Wrapped in its own stage() so it shows as a distinct marker in
+            //    Blue Ocean after the parallel collect fan-out.
+            stage("Merge + Package") {
+                def mid = submitMerge(pipeline, remote, ws, fdataRoot, outDir, mergeArgs, enrootConfigDir)
+                pipeline.echo("submitted merge job ${mid}")
+                pollSlurm(pipeline, remote, mid, "merge")
+                pipeline.echo("Merge COMPLETED. Bundle: ${bundle}")
+            }
+        } finally {
+            removeEnrootCredentials(pipeline, remote, enrootConfigDir)
         }
         // Promote the packaged bundle. Opt-in (PROMOTE defaults false), so a
         // plain generate-and-consume run publishes nothing. Runs BEFORE the
@@ -748,8 +820,8 @@ def submitProfileGen(pipeline, String readHelper)
 // per-workload .conf, runs the harness (which sbatches), and returns the SLURM
 // job id it recorded. submit.py derives runtime mode + node count from the config.
 def submitHarnessWorkload(pipeline, remote, String ws, String fdataRoot, String trtllmSrc,
-                          String modelsRoot, String imageEnroot, String harnessPartition,
-                          String harnessMounts, Map wl)
+                          String modelsRoot, String imageEnroot, String enrootConfigDir,
+                          String harnessPartition, String harnessMounts, Map wl)
 {
     def workDir = "${ws}/harness/${wl.name}"
     def conf = "${workDir}/bolt.conf"
@@ -802,6 +874,8 @@ CONF
         # at node-local /tmp (always exists, not a broken symlink) so makedirs
         # succeeds. Cold per job -> JIT still happens in warmup (good for BOLT).
         export EXTRA_CONTAINER_EXPORTS='BOLT_FDATA_DIR=${fdataRoot}/${wl.name};BOLT_LLVM_DIR=${ws}/builds/llvm;TLLM_BOLT_CLEAR_COUNTERS=1;TLLM_BOLT_CLEAR_STRICT=1;BOLT_CLEAR_OFFSETS_FILE=/tmp/bolt_clear_offsets.txt;TRITON_CACHE_DIR=/tmp/bolt-triton-cache;CUDA_CACHE_PATH=/tmp/bolt-cuda-cache;DG_JIT_CACHE_DIR=/tmp/bolt-dg-cache;BOLT_ITER_MULT=${BOLT_ITER_MULT}'
+        # sbatch hands this on to the job, where enroot reads its registry sign-in.
+        export ENROOT_CONFIG_PATH=${enrootConfigDir}
         bash ${runDisagg} -c ${conf}
         # run_disagg records '<jobid>|<test_id>' lines; emit the (single) job id.
         cut -d'|' -f1 ${workDir}/slurm_jobs.txt | head -1
@@ -810,15 +884,16 @@ CONF
                       script: Utils.sshUserCmd(remote, b64BashRemoteCmd(script))).trim().readLines().last().trim()
 }
 
-def submitMerge(pipeline, remote, String ws, String fdataRoot, String outDir, String partArgs)
+def submitMerge(pipeline, remote, String ws, String fdataRoot, String outDir, String partArgs,
+                String enrootConfigDir)
 {
     // Match the enroot URI form used for the collect jobs (imageEnroot): pyxis
-    // expects urm.nvidia.com#<path>, not urm.nvidia.com/<path>.
-    def mergeImage = (LLM_DOCKER_IMAGE ?: "").replace("urm.nvidia.com/", "urm.nvidia.com#")
+    // expects <host>#<path>, not <host>/<path>.
+    def mergeImage = enrootImage(LLM_DOCKER_IMAGE)
     // Point TOOLKIT_HOST at the extracted tree (no separate ${ws}/toolkit copy).
     def toolkitHost = "${ws}/TensorRT-LLM/src/scripts/bolt"
     def cmd = "cd ${toolkitHost} && " +
-        "CONTAINER_IMAGE=${mergeImage} " +
+        "CONTAINER_IMAGE=${mergeImage} ENROOT_CONFIG_PATH=${enrootConfigDir} " +
         "WORKSPACE=${ws} TOOLKIT_HOST=${toolkitHost} BUILDS_HOST=${ws}/builds " +
         "BOLT_REF=${BOLT_REF} TRIPLE=${TRIPLE} TARBALL_NAME=${BOLT_TARNAME} " +
         "FDATA_ROOT=${fdataRoot} OUT_DIR=${outDir} BOLT_APPLY=${APPLY_PROFILES == 'true' ? '1' : '0'} " +

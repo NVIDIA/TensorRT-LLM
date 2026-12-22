@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 def _batch():
     batch = MagicMock(name="previous_batch")
+    batch.multistep_prefix = ()
     batch.scheduled_requests.all_requests.return_value = ["r1", "r2"]
     return batch
 
@@ -45,6 +46,7 @@ def _batch():
 class _Rank:
     """Records what the retirement helper does on one rank."""
 
+    _commit_overlap_samples = PyExecutor._commit_overlap_samples
     _retire_inflight_batch_for_control = PyExecutor._retire_inflight_batch_for_control
 
     def __init__(
@@ -54,16 +56,12 @@ class _Rank:
         pp_size=1,
         overlap=True,
         early_first_token=False,
-        drafter=None,
-        use_spec_decode=False,
     ):
         self.dist = MagicMock(pp_size=pp_size, world_size=8)
         self.disable_overlap_scheduler = not overlap
         self.previous_batch = previous_batch
         self.speculation_gate = None
         self.enable_early_first_token_response = early_first_token
-        self.drafter = drafter
-        self.use_spec_decode = use_spec_decode
         self.has_previous_draft_tokens = True
         self.perf_manager = MagicMock()
         self.iter_counter = 7

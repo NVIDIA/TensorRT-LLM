@@ -8,15 +8,19 @@ import json
 import math
 import os
 import struct
+import sys
 import time
 import uuid
+from base64 import b64decode, b64encode
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from enum import IntEnum
+from dataclasses import dataclass
+from enum import Enum, IntEnum
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread, current_thread
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import zmq
@@ -28,11 +32,13 @@ from ...contracts.engine.v1.bindings import (
     capabilities_pb2,
     common_pb2,
     control_pb2,
+    request_pb2,
     stats_pb2,
 )
 from ...logger import logger
 from ...version import __version__
 from ..utils import RequestError
+from ..worker_metrics import read_kv_capacity_proto, read_load_info_proto
 from .control_stats import iteration_stats_from_native, kv_event_from_native
 from .transport import (
     ChannelTag,
@@ -48,6 +54,112 @@ if TYPE_CHECKING:
     from ..base_worker import BaseWorker
 
 
+_METADATA_TYPE = "$trtllm_type"
+
+
+@dataclass(frozen=True)
+class RuntimeMetadataEnum:
+    """Retain an enum's identity and value if the frontend has no local definition."""
+
+    module: str
+    qualname: str
+    name: str | None
+    value: object
+
+
+def _encode_metadata_value(value: object) -> object:
+    if isinstance(value, Enum):
+        value = RuntimeMetadataEnum(
+            type(value).__module__, type(value).__qualname__, value.name, value.value
+        )
+    if isinstance(value, RuntimeMetadataEnum):
+        return {
+            _METADATA_TYPE: "enum",
+            "module": value.module,
+            "qualname": value.qualname,
+            "name": value.name,
+            "value": _encode_metadata_value(value.value),
+        }
+    if isinstance(value, bytes):
+        return {_METADATA_TYPE: "bytes", "value": b64encode(value).decode("ascii")}
+    if isinstance(value, Path):
+        return {_METADATA_TYPE: "path", "value": str(value)}
+    if isinstance(value, dict):
+        if _METADATA_TYPE in value or any(type(key) is not str for key in value):
+            return {
+                _METADATA_TYPE: "mapping",
+                "value": [
+                    [_encode_metadata_value(key), _encode_metadata_value(item)]
+                    for key, item in value.items()
+                ],
+            }
+        return {key: _encode_metadata_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return {_METADATA_TYPE: "tuple", "value": [_encode_metadata_value(i) for i in value]}
+    if isinstance(value, list):
+        return [_encode_metadata_value(item) for item in value]
+    return value
+
+
+def _decode_metadata_object(row: dict) -> object:
+    if _METADATA_TYPE not in row:
+        return row
+    kind = row[_METADATA_TYPE]
+    if kind == "bytes":
+        value = row.get("value")
+        if not isinstance(value, str):
+            raise ValueError("Tagged bytes metadata requires a string value")
+        return b64decode(value, validate=True)
+    if kind == "path":
+        value = row.get("value")
+        if not isinstance(value, str):
+            raise ValueError("Tagged path metadata requires a string value")
+        return Path(value)
+    if kind == "mapping":
+        value = row.get("value")
+        if not isinstance(value, list) or any(
+            not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in value
+        ):
+            raise ValueError("Tagged mapping metadata requires a list of [key, value] pairs")
+        try:
+            return dict(value)
+        except TypeError as exc:
+            raise ValueError("Tagged mapping metadata contains an unhashable key") from exc
+    if kind == "tuple":
+        value = row.get("value")
+        if not isinstance(value, list):
+            raise ValueError("Tagged tuple metadata requires a list value")
+        return tuple(value)
+    if kind == "enum":
+        module = row.get("module")
+        qualname = row.get("qualname")
+        name = row.get("name")
+        if (
+            not isinstance(module, str)
+            or not isinstance(qualname, str)
+            or (name is not None and not isinstance(name, str))
+            or "value" not in row
+        ):
+            raise ValueError("Tagged enum metadata is missing required fields")
+        ref = RuntimeMetadataEnum(module, qualname, name, row["value"])
+        # Resolve only definitions already loaded in the frontend. Wire data
+        # never imports a module or invokes an enum factory.
+        enum_type = sys.modules.get(ref.module)
+        for part in ref.qualname.split("."):
+            enum_type = vars(enum_type).get(part) if hasattr(enum_type, "__dict__") else None
+        if isinstance(enum_type, type) and issubclass(enum_type, Enum):
+            member = enum_type.__members__.get(ref.name) if ref.name is not None else None
+            if member is not None and member.value == ref.value:
+                return member
+        return ref
+    raise ValueError(f"Unknown tagged metadata type: {kind!r}")
+
+
+def decode_runtime_metadata(payload: bytes) -> dict | None:
+    row = json.loads(payload, object_hook=_decode_metadata_object)
+    return row if isinstance(row, dict) else None
+
+
 class ControlMethod(IntEnum):
     GET_INFO = 1
     HEALTH = 2
@@ -57,6 +169,7 @@ class ControlMethod(IntEnum):
     GET_KV_EVENTS = 6
     GET_TRANSCEIVER_STATE = 7
     ADMIN = 8
+    GET_RUNTIME_METADATA = 9
 
 
 _METHOD_TYPES = {
@@ -77,12 +190,61 @@ _METHOD_TYPES = {
         control_pb2.GetTransceiverStateResponse,
     ),
     ControlMethod.ADMIN: (control_pb2.AdminRequest, control_pb2.AdminResponse),
+    ControlMethod.GET_RUNTIME_METADATA: (
+        control_pb2.GetRuntimeMetadataRequest,
+        control_pb2.GetRuntimeMetadataResponse,
+    ),
 }
 _CALL_ID = struct.Struct("!Q")
 _OK = b"\x00"
 _ERROR = b"\x01"
 _HWM = 64
 _POLL_MS = 50
+# Matches tensorrt_llm.executor.request.PROFILE_EXPORT_FAILED without importing torch.
+_PROFILE_EXPORT_FAILED_PREFIX = "stop_profile: trace export failed"
+
+
+class _CallHandoff:
+    """Coordinate caller cancellation/timeout with the socket thread."""
+
+    def __init__(self, target_future: Future[Message] | None = None) -> None:
+        self.lock = Lock()
+        self.abandoned = False
+        self.handed_off = False
+        self._target_future = target_future
+        self._future_notified = False
+
+    def abandon(self) -> bool:
+        with self.lock:
+            self.abandoned = True
+            return self.handed_off
+
+    def try_claim(self) -> bool:
+        """Atomically claim caller delivery; return False if caller timed out or cancelled."""
+        with self.lock:
+            if self.abandoned:
+                return False
+            if self._target_future is not None and not self._future_notified:
+                self._future_notified = True
+                if not self._target_future.set_running_or_notify_cancel():
+                    self.abandoned = True
+                    return False
+            self.handed_off = True
+            return True
+
+    def notify_for_completion(self) -> bool:
+        """Notify target_future once so wait()/as_completed() always wake on cancellation."""
+        with self.lock:
+            if self._target_future is None:
+                return False
+            if not self._future_notified:
+                self._future_notified = True
+                if not self._target_future.set_running_or_notify_cancel():
+                    self.abandoned = True
+                    return False
+                self.handed_off = True
+                return True
+            return self.handed_off
 
 
 class ZmqControlError(ServeEngineZmqError):
@@ -127,6 +289,9 @@ class ZmqControlClient:
         self._completion_thread: Thread | None = None
         self._socket: zmq.Socket | None = None
         self._call_id = 0
+        self._timed_out_stop_profile_ids: set[int] = set()
+        self._timed_out_start_profile_ids: set[int] = set()
+        self._late_stop_profile_error: str | None = None
 
     def _run_completions(self) -> None:
         while (callback := self._completion_queue.get()) is not None:
@@ -144,14 +309,31 @@ class ZmqControlClient:
             )
             self._completion_thread.start()
 
-    def _enqueue(self, method: ControlMethod, request: Message, deadline: float) -> Future[Message]:
+    def _enqueue(
+        self,
+        method: ControlMethod,
+        request: Message,
+        deadline: float,
+        handoff: _CallHandoff | None = None,
+    ) -> Future[Message]:
         request_type, response_type = _METHOD_TYPES[method]
         if not isinstance(request, request_type):
             raise TypeError(f"{method.name} requires a {request_type.__name__}")
         if self._closed.is_set():
             raise RuntimeError("Control client is closed")
+        admin_command = (
+            request.WhichOneof("command")
+            if method == ControlMethod.ADMIN and isinstance(request, control_pb2.AdminRequest)
+            else None
+        )
         return self._executor.submit(
-            self._call, method, request.SerializeToString(), response_type, deadline
+            self._call,
+            method,
+            request.SerializeToString(),
+            response_type,
+            deadline,
+            admin_command,
+            handoff,
         )
 
     def _deadline(self, timeout: float | None) -> float:
@@ -162,9 +344,10 @@ class ZmqControlClient:
     ) -> Future[Message]:
         deadline = self._deadline(timeout)
         result: Future[Message] = Future()
+        handoff = _CallHandoff(target_future=result)
 
         def complete(response: Future[Message]) -> None:
-            if result.set_running_or_notify_cancel():
+            if handoff.notify_for_completion():
                 if (error := response.exception()) is not None:
                     result.set_exception(error)
                 else:
@@ -176,23 +359,50 @@ class ZmqControlClient:
             self._completion_queue.put(lambda: complete(response))
 
         with self._lock:
-            pending = self._enqueue(method, request, deadline)
+            pending = self._enqueue(method, request, deadline, handoff=handoff)
             self._ensure_completion_thread_locked()
             pending.add_done_callback(schedule_complete)
-        result.add_done_callback(lambda future: pending.cancel() if future.cancelled() else None)
+
+        def on_result_done(future: Future[Message]) -> None:
+            if future.cancelled():
+                handoff.abandon()
+                handoff.notify_for_completion()
+                pending.cancel()
+
+        result.add_done_callback(on_result_done)
         return result
 
     def call(
         self, method: ControlMethod, request: Message, *, timeout: float | None = None
     ) -> Message:
         deadline = self._deadline(timeout)
+        handoff = _CallHandoff()
         with self._lock:
-            future = self._enqueue(method, request, deadline)
+            future = self._enqueue(method, request, deadline, handoff=handoff)
         try:
             return future.result(timeout=max(0.0, deadline - time.monotonic()))
         except TimeoutError as exc:
+            if handoff.abandon():
+                return future.result()
             future.cancel()
             raise TimeoutError(f"Control RPC {method.name} timed out") from exc
+
+    def _record_stale_profile_reply(self, reply_method: int, reply_id: int, reply: bytes) -> None:
+        if reply_method != ControlMethod.ADMIN:
+            return
+        if reply_id in self._timed_out_stop_profile_ids:
+            self._timed_out_stop_profile_ids.remove(reply_id)
+            if reply[:1] == _ERROR:
+                try:
+                    error = common_pb2.ErrorInfo.FromString(reply[1:])
+                except DecodeError:
+                    return
+                if error.message.startswith(_PROFILE_EXPORT_FAILED_PREFIX):
+                    self._late_stop_profile_error = error.message
+        elif reply_id in self._timed_out_start_profile_ids:
+            self._timed_out_start_profile_ids.remove(reply_id)
+            if reply[:1] == _OK:
+                self._late_stop_profile_error = None
 
     def _poll(
         self, socket: zmq.Socket, events: int, method: ControlMethod, deadline: float
@@ -206,7 +416,13 @@ class ZmqControlClient:
         raise RuntimeError("Control client is closed")
 
     def _call(
-        self, method: ControlMethod, payload: bytes, response_type: type[Message], deadline: float
+        self,
+        method: ControlMethod,
+        payload: bytes,
+        response_type: type[Message],
+        deadline: float,
+        admin_command: str | None = None,
+        handoff: _CallHandoff | None = None,
     ) -> Message:
         if self._socket is None:
             socket = _open_socket(zmq.DEALER)
@@ -228,27 +444,59 @@ class ZmqControlClient:
         socket.send(raw, flags=zmq.DONTWAIT)
         _bump_stat("control_frames_sent")
 
-        while True:
-            self._poll(socket, zmq.POLLIN, method, deadline)
-            parts = socket.recv_multipart(flags=zmq.DONTWAIT)
-            if len(parts) != 1:
-                continue
-            try:
-                reply_method, reply_id, reply = _unpack_control(parts[0], self._hmac_key)
-            except (FrameAuthError, FrameFormatError):
-                continue
-            _bump_stat("control_frames_recv")
-            if reply_method != method or reply_id != call_id:
-                continue
-            status, body = reply[:1], reply[1:]
-            if status == _OK:
-                return response_type.FromString(body)
-            if status == _ERROR:
-                error = common_pb2.ErrorInfo.FromString(body)
-                if error.code == common_pb2.ERROR_CODE_FAILED_PRECONDITION:
-                    raise RequestError(error.message)
-                raise ZmqControlError(error)
-            raise FrameFormatError(f"Control RPC {method.name} returned an invalid status")
+        try:
+            while True:
+                self._poll(socket, zmq.POLLIN, method, deadline)
+                parts = socket.recv_multipart(flags=zmq.DONTWAIT)
+                if len(parts) != 1:
+                    continue
+                try:
+                    reply_method, reply_id, reply = _unpack_control(parts[0], self._hmac_key)
+                except (FrameAuthError, FrameFormatError):
+                    continue
+                _bump_stat("control_frames_recv")
+                if reply_method != method or reply_id != call_id:
+                    self._record_stale_profile_reply(reply_method, reply_id, reply)
+                    continue
+                status, body = reply[:1], reply[1:]
+                if status == _OK:
+                    response = response_type.FromString(body)
+                    if admin_command == "start_profile":
+                        self._timed_out_stop_profile_ids.clear()
+                        self._late_stop_profile_error = None
+                    elif (
+                        admin_command == "stop_profile"
+                        and self._late_stop_profile_error is not None
+                    ):
+                        if handoff is not None and not handoff.try_claim():
+                            raise RequestError(self._late_stop_profile_error)
+                        late_error = self._late_stop_profile_error
+                        self._late_stop_profile_error = None
+                        raise RequestError(late_error)
+                    if handoff is not None:
+                        handoff.try_claim()
+                    return response
+                if status == _ERROR:
+                    error = common_pb2.ErrorInfo.FromString(body)
+                    if (
+                        admin_command == "stop_profile"
+                        and error.message.startswith(_PROFILE_EXPORT_FAILED_PREFIX)
+                        and handoff is not None
+                    ):
+                        if not handoff.try_claim():
+                            self._late_stop_profile_error = error.message
+                    elif handoff is not None:
+                        handoff.try_claim()
+                    if error.code == common_pb2.ERROR_CODE_FAILED_PRECONDITION:
+                        raise RequestError(error.message)
+                    raise ZmqControlError(error)
+                raise FrameFormatError(f"Control RPC {method.name} returned an invalid status")
+        except TimeoutError:
+            if admin_command == "stop_profile":
+                self._timed_out_stop_profile_ids.add(call_id)
+            elif admin_command == "start_profile":
+                self._timed_out_start_profile_ids.add(call_id)
+            raise
 
     def _close_socket(self) -> None:
         if self._socket is not None:
@@ -363,6 +611,214 @@ def _read_native_kv_dropped_count(worker: object) -> int | None:
     return None
 
 
+def _local_config(directory: Path | None, name: str) -> dict:
+    if directory is None:
+        return {}
+    try:
+        data = json.loads((directory / name).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logger.warning(f"Cannot read {name} for GetInfo: {exc}")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _tokenizer_metadata(root: Path | None) -> dict:
+    """Resolve special tokens and count added tokens without loading remote code."""
+    metadata = _local_config(root, "tokenizer_config.json")
+    metadata.pop("vocab_size", None)
+    serialized = _local_config(root, "tokenizer.json")
+    model = serialized.get("model") or {}
+    vocab = model.get("vocab") if isinstance(model, dict) else None
+    if isinstance(vocab, list):
+        # Unigram vocabularies store token and score pairs in token ID order.
+        vocab = {row[0]: i for i, row in enumerate(vocab) if isinstance(row, list) and row}
+    if not isinstance(vocab, dict):
+        return metadata
+    for token in serialized.get("added_tokens") or ():
+        if isinstance(token, dict) and "content" in token and "id" in token:
+            vocab[token["content"]] = token["id"]
+    if vocab:
+        metadata["vocab_size"] = len(vocab)
+    for name in ("bos_token", "eos_token", "pad_token"):
+        text = metadata.get(name)
+        if isinstance(text, dict):
+            text = text.get("content")
+        if isinstance(text, str) and text in vocab:
+            metadata[f"{name}_id"] = vocab[text]
+    return metadata
+
+
+def _model_metadata(worker: BaseWorker, model: object, caps: capabilities_pb2.Capabilities) -> None:
+    """Read local token metadata even when MPI omits the tokenizer."""
+    from .tokenizer_fingerprint import compute_local_tokenizer_fingerprint
+
+    args = worker.llm_args
+    model_dir = getattr(worker, "_hf_model_dir", None) or getattr(worker, "hf_model_dir", None)
+    model_dir = model_dir or getattr(args, "model", None)
+    root = Path(model_dir) if isinstance(model_dir, (str, Path)) else None
+    source = getattr(args, "tokenizer", None)
+    tok_dir = (
+        getattr(worker, "_tokenizer_dir", None)
+        or getattr(worker, "tokenizer_dir", None)
+        or getattr(args, "tokenizer_dir", None)
+    )
+    if not tok_dir and isinstance(source, (str, Path)) and Path(source).is_dir():
+        tok_dir = source
+    tok_root = Path(tok_dir) if tok_dir else root
+    config = _local_config(root, "config.json")
+    generation = _local_config(root, "generation_config.json")
+    pretrained = getattr(getattr(model, "model_config", None), "pretrained_config", None)
+    if pretrained is None:
+        pretrained = getattr(model, "config", None)
+    if not caps.model.vocab_size:
+        caps.model.vocab_size = (
+            getattr(pretrained, "vocab_size", None) or config.get("vocab_size") or 0
+        )
+    tokenizer = getattr(worker, "_tokenizer", None) or getattr(worker, "tokenizer", None)
+    if tokenizer is None:
+        metadata = _tokenizer_metadata(tok_root)
+        tokenizer = SimpleNamespace(
+            vocab_size=metadata.get("vocab_size", 0),
+            bos_token_id=metadata.get(
+                "bos_token_id",
+                config.get("bos_token_id", getattr(pretrained, "bos_token_id", None)),
+            ),
+            eos_token_id=metadata.get(
+                "eos_token_id",
+                config.get("eos_token_id", getattr(pretrained, "eos_token_id", None)),
+            ),
+            pad_token_id=metadata.get("pad_token_id"),
+        )
+    hf = getattr(tokenizer, "tokenizer", None) or tokenizer
+    for name in ("bos_token_id", "pad_token_id"):
+        for value in (
+            generation.get(name),
+            config.get(name),
+            getattr(pretrained, name, None),
+            getattr(hf, name, None),
+        ):
+            if type(value) is int and 0 <= value < (1 << 31):
+                setattr(caps.model, name, value)
+                break
+    eos_ids = []
+    for source in (
+        config.get("eos_token_id"),
+        getattr(pretrained, "eos_token_id", None),
+        generation.get("eos_token_id"),
+        getattr(hf, "eos_token_id", None),
+    ):
+        values = source if isinstance(source, (list, tuple)) else [source]
+        eos_ids.extend(value for value in values if type(value) is int)
+    caps.model.eos_token_ids.extend(dict.fromkeys(eos_ids))
+    try:
+        fingerprint = compute_local_tokenizer_fingerprint(tokenizer, root, tokenizer_dir=tok_root)
+    except (OSError, ValueError) as exc:
+        logger.warning(f"Cannot read tokenizer fingerprint: {exc}")
+        fingerprint = compute_local_tokenizer_fingerprint(tokenizer)
+    caps.tokenizer.CopyFrom(fingerprint.to_proto())
+    engine = worker.engine
+    features = getattr(getattr(engine, "model_engine", None), "attn_runtime_features", None)
+    caps.model.chunked_prefill = bool(
+        getattr(features, "chunked_prefill", getattr(args, "enable_chunked_prefill", False))
+    )
+    caps.model.is_encoder_decoder = bool(
+        getattr(
+            engine,
+            "is_encoder_decoder",
+            getattr(pretrained, "is_encoder_decoder", config.get("is_encoder_decoder", False)),
+        )
+    )
+    caps.model.stream_interval = (
+        getattr(engine, "stream_interval", None) or getattr(args, "stream_interval", None) or 1
+    )
+
+
+def _generation_capabilities(worker: BaseWorker, caps: capabilities_pb2.Capabilities) -> None:
+    """Declare the parameter domains for the active sampler."""
+    from ...sampling_params import MAX_TOP_LOGPROBS
+
+    spec = getattr(worker.llm_args, "speculative_config", None)
+    mode = getattr(spec, "spec_dec_mode", None)
+    one_model = mode is not None and mode.use_one_engine()
+    sampling = caps.sampling
+    # PyExecutor admits a parent and all its children together in get_from_waiting_queue.
+    sampling.max_num_sequences = getattr(worker.engine, "max_num_active_requests", None) or 1
+    any_value = capabilities_pb2.PARAM_DOMAIN_KIND_ANY
+    for field in (
+        sampling.temperature,
+        sampling.top_k,
+        sampling.top_p,
+        sampling.min_p,
+        sampling.seed,
+        sampling.repetition_penalty,
+        sampling.presence_penalty,
+        sampling.frequency_penalty,
+        sampling.prompt_ignore_length,
+    ):
+        field.kind = any_value
+    sampling.seed_scope = capabilities_pb2.SEED_SCOPE_BATCH_DEPENDENT
+    sampling.logit_bias.supported = True
+    stop = caps.stop
+    # No sampler count limit applies. A protobuf message must fit in a signed 32-bit size.
+    # Each nonempty TokenSeq needs two envelope bytes, a field tag and at least one sfixed32.
+    stop.max_sequences = (2**31 - 1) // 7
+    stop.max_sequence_len = caps.model.max_seq_len
+    stop.bad_sequences = True
+    lp = caps.logprobs
+    lp.prompt.supported = not one_model
+    if lp.prompt.supported:
+        lp.prompt.max_top_k = MAX_TOP_LOGPROBS
+        lp.prompt.cached_prefix = capabilities_pb2.PROMPT_LOGPROBS_CACHED_PREFIX_BYPASS_REUSE
+    if one_model:
+        sampler = getattr(worker.engine, "sampler", None)
+        get_caps = getattr(sampler, "sampling_capabilities", None)
+        features = get_caps() if callable(get_caps) else None
+
+        sampling.max_num_sequences = 1
+        for field in (stop.min_tokens, sampling.no_repeat_ngram_size):
+            field.kind = capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
+            field.values.append(0)
+        if not (features and features.min_p):
+            sampling.min_p.kind = capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
+            sampling.min_p.values.append(0)
+        edits = bool(features and features.logit_edits)
+        stop.bad_sequences = sampling.logit_bias.supported = edits
+        if edits:
+            from ..._torch.speculative import logit_edits
+
+            sampling.logit_bias.max_entries = logit_edits.MAX_BIAS_TOKENS
+            stop.max_bad_sequences = logit_edits.MAX_BAD_WORDS
+            stop.max_bad_sequence_len = logit_edits.MAX_BAD_WORD_LEN
+        if not (features and features.penalties):
+            for domain, default in (
+                (sampling.repetition_penalty, 1),
+                (sampling.presence_penalty, 0),
+                (sampling.frequency_penalty, 0),
+            ):
+                domain.kind = capabilities_pb2.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY
+                domain.default_value = default
+        if features and features.raw_logprobs:
+            # PROCESSED requires temperature-only sampling without penalties or logit edits.
+            # The wire domains cannot express this combination.
+            lp.max_top_k = 0
+            lp.modes.append(request_pb2.LOGPROBS_MODE_RAW)
+        return
+    else:
+        for field in (
+            sampling.top_p_decay,
+            sampling.top_p_min,
+            sampling.top_p_reset_ids,
+            sampling.no_repeat_ngram_size,
+            stop.min_tokens,
+        ):
+            field.kind = any_value
+        lp.max_top_k = MAX_TOP_LOGPROBS
+        lp.rank = True
+    lp.modes.extend((request_pb2.LOGPROBS_MODE_RAW, request_pb2.LOGPROBS_MODE_PROCESSED))
+
+
 class ZmqControlServer:
     """Rank-zero ControlService adapter and its ROUTER socket owner."""
 
@@ -370,6 +826,7 @@ class ZmqControlServer:
         self, worker: BaseWorker, addr: str, hmac_key: bytes, *, drain_timeout: float = 60.0
     ) -> None:
         self._worker = worker
+        self._metadata = None
         self._addr = addr
         self._hmac_key = hmac_key
         self._stop = Event()
@@ -543,20 +1000,48 @@ class ZmqControlServer:
             return control_pb2.GetTransceiverStateResponse(
                 state=self._worker.get_data_transceiver_state() or b""
             )
+        if method == ControlMethod.GET_RUNTIME_METADATA:
+            return self._get_runtime_metadata(request)
         return self._admin(request)
 
+    def _get_runtime_metadata(
+        self, request: control_pb2.GetRuntimeMetadataRequest
+    ) -> control_pb2.GetRuntimeMetadataResponse:
+        worker = self._worker
+        kind = request.kind
+        if kind == control_pb2.RUNTIME_METADATA_KIND_OPENENGINE_DISCOVERY:
+            row = worker.get_openengine_discovery()
+        elif kind == control_pb2.RUNTIME_METADATA_KIND_DISAGGREGATED_PARAMS:
+            row = worker.get_disaggregated_params()
+        elif kind == control_pb2.RUNTIME_METADATA_KIND_STARTUP_METRICS:
+            row = worker.get_startup_metrics()
+        elif kind == control_pb2.RUNTIME_METADATA_KIND_ENGINE_CONFIG:
+            row = worker.get_engine_config()
+        else:
+            raise ValueError(f"Unknown runtime metadata kind {kind}")
+        response = control_pb2.GetRuntimeMetadataResponse()
+        if isinstance(row, dict):
+            response.json = json.dumps(_encode_metadata_value(row), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        return response
+
     def _get_capacity(self) -> control_pb2.KvCapacityResponse:
-        row = self._worker.get_kv_cache_capacity()
-        blocks = _number(row, "maxNumBlocks", "max_num_blocks", "max_blocks")
-        tokens_per_block = _number(row, "tokensPerBlock", "tokens_per_block")
-        return control_pb2.KvCapacityResponse(
-            max_blocks=blocks,
-            tokens_per_block=tokens_per_block,
-            max_tokens=_number(row, "maxNumTokens", "max_num_tokens", "max_tokens")
-            or blocks * tokens_per_block,
-            host_blocks=_number(row, "hostBlocks", "host_blocks", "hostNumBlocks"),
-            kv_events_enabled=bool(row.get("kvEventsEnabled", row.get("kv_events_enabled", False))),
-        )
+        return read_kv_capacity_proto(self._worker)
+
+    def prepare_metadata(self) -> None:
+        """Prepare static supervised capabilities before the control thread accepts requests."""
+        if getattr(self._worker, "supervised_config", None) is None:
+            return
+        caps = capabilities_pb2.Capabilities()
+        model = getattr(getattr(self._worker.engine, "model_engine", None), "model", None)
+        caps.model.max_seq_len = self._worker.max_seq_len or 0
+        try:
+            _model_metadata(self._worker, model, caps)
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            logger.warning(f"Cannot prepare local model metadata: {exc}")
+        _generation_capabilities(self._worker, caps)
+        self._metadata = caps
 
     def _get_info(self) -> control_pb2.GetInfoResponse:
         worker = self._worker
@@ -565,6 +1050,8 @@ class ZmqControlServer:
         model = getattr(getattr(engine, "model_engine", None), "model", None)
         capacity = self._get_capacity()
         caps = capabilities_pb2.Capabilities()
+        if self._metadata is not None:
+            caps.CopyFrom(self._metadata)
         caps.model.engine_name = "trtllm-pytorch"
         caps.model.engine_build = __version__
         caps.model.name = str(getattr(args, "model", "") or "")
@@ -572,7 +1059,7 @@ class ZmqControlServer:
             getattr(engine, "_num_embeddings", None)
             or getattr(model, "embedding_bias_vocab_size", None)
             or getattr(worker, "vocab_size", 0)
-            or 0
+            or caps.model.vocab_size
         )
         caps.model.max_seq_len = worker.max_seq_len or 0
         caps.model.max_batch_size = getattr(args, "max_batch_size", 0) or 0
@@ -655,55 +1142,7 @@ class ZmqControlServer:
         return response
 
     def _get_load(self) -> control_pb2.LoadInfo:
-        worker = self._worker
-        row = worker.get_kv_cache_load()
-        if not row:
-            return control_pb2.LoadInfo()
-        ranks = row.get("ranks", row.get("per_dp_rank", ()))
-        engine = worker.engine
-        waiting = getattr(engine, "waiting_queue", None)
-        intake = getattr(engine, "executor_request_queue", None)
-        pending = (len(waiting) if waiting is not None else 0) + (
-            intake.get_request_queue_size() if intake is not None else 0
-        )
-        running = sum(_number(rank, "runningRequests", "running_requests") for rank in ranks)
-        if (
-            running == 0
-            and "running_requests" not in row
-            and not getattr(engine, "enable_attention_dp", False)
-        ):
-            active = getattr(engine, "active_requests", None)
-            if active is not None:
-                running = len(active)
-        used = _number(row, "usedKvBlocks", "kv_blocks_used")
-        total = _number(row, "totalKvBlocks", "kv_blocks_total")
-        response = control_pb2.LoadInfo(
-            kv_blocks_used=used,
-            kv_blocks_total=total,
-            kv_blocks_free=max(0, total - used),
-            inflight_handles=row.get("inflight_handles", len(worker._client_id_to_request_id)),
-            running_requests=row.get("running_requests", running),
-            queued_requests=row.get("queued_requests", row.get("waiting_requests", pending)),
-            running_tokens=_number(row, "runningTokens", "running_tokens"),
-            waiting_tokens=_number(row, "waitingTokens", "waiting_tokens"),
-        )
-        sampled = _number(row, "timestampUnixNanos", "sampled_at_unix_nanos")
-        if sampled:
-            response.sampled_at_unix_nanos = sampled
-        for rank in ranks:
-            dp = response.per_dp_rank.add(
-                dp_rank=_number(rank, "rank", "dp_rank"),
-                running_requests=_number(rank, "runningRequests", "running_requests"),
-                queued_requests=_number(rank, "queuedRequests", "queued_requests"),
-                kv_blocks_used=_number(rank, "usedKvBlocks", "kv_blocks_used"),
-                kv_blocks_total=_number(rank, "totalKvBlocks", "kv_blocks_total"),
-                running_tokens=_number(rank, "runningTokens", "running_tokens"),
-                waiting_tokens=_number(rank, "waitingTokens", "waiting_tokens"),
-            )
-            sampled = _number(rank, "timestampUnixNanos", "sampled_at_unix_nanos")
-            if sampled:
-                dp.sampled_at_unix_nanos = sampled
-        return response
+        return read_load_info_proto(self._worker, fallback_to_engine_counts=False)
 
     def _trim_unread_stats(self, latest_batch: list[stats_pb2.IterationStats]) -> None:
         if not latest_batch or self._unread_stats_maxlen is None:
@@ -884,6 +1323,10 @@ class ZmqControlServer:
                 num_steps=cmd.num_steps if cmd.HasField("num_steps") else None,
                 start_step=cmd.start_step,
                 activities=list(cmd.activities) or None,
+                with_stack=cmd.with_stack if cmd.HasField("with_stack") else False,
+                record_shapes=cmd.record_shapes if cmd.HasField("record_shapes") else True,
+                profile_memory=cmd.profile_memory if cmd.HasField("profile_memory") else False,
+                profile_prefix=cmd.profile_prefix if cmd.HasField("profile_prefix") else None,
             )
         elif command == "stop_profile":
             worker.stop_profile()
@@ -904,10 +1347,6 @@ class ZmqControlServer:
 
 def _error(code: int, message: str, **fields: str) -> bytes:
     return _ERROR + common_pb2.ErrorInfo(code=code, message=message, **fields).SerializeToString()
-
-
-def _number(row: dict, *names: str) -> int:
-    return next((int(row[name]) for name in names if row.get(name) is not None), 0)
 
 
 def _as_dict(row: object, serializer: Callable[[object], str]) -> dict:

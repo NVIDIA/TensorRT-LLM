@@ -17,14 +17,19 @@ from typing import Any
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
 from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     MultimodalEncoderContractError,
     MultimodalModelMixin,
     _active_encoder_layout,
+    resolve_mm_encoder_embedding_dtype,
 )
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _concat_embeddings
+from tensorrt_llm._torch.models.modeling_multimodal_utils import (
+    _concat_embeddings,
+    raw_media_modalities,
+)
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.models.multimodal_encoder_data_parallel import (
     EncoderDpStatus,
@@ -40,6 +45,7 @@ from tensorrt_llm.inputs.multimodal import (
     get_multimodal_item_metadata,
     strip_mm_encoder_inputs,
 )
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
@@ -113,18 +119,36 @@ def is_multimodal(model: nn.Module, input_processor: InputProcessor) -> bool:
     return isinstance(input_processor, BaseMultimodalInputProcessor)
 
 
-def keeps_text_prefill_body(model: nn.Module, disable_mm_encoder: bool) -> bool:
+def mm_encoder_disabled(model: nn.Module) -> bool:
+    """``disable_mm_encoder`` as the built model's config holds it.
+
+    Text-only Modeling V2 targets set it on their own config, so readers after construction
+    take it from the model rather than from the LLM arguments.
+    """
+    return bool(getattr(getattr(model, "model_config", None), "disable_mm_encoder", False))
+
+
+def keeps_text_prefill_body(model: nn.Module) -> bool:
     """Whether breakable prefill graphs replay the model's text body on ``input_ids`` unchanged.
 
     True for a text LLM and for a multimodal wrapper with ``disable_mm_encoder`` and no
     local encoder. Other multimodal models stage their inputs through
     ``MultimodalModelMixin.prepare_breakable_cuda_graph_inputs``. The engine's startup check
-    and the decoder runner both decide with this, so they pick the same body.
+    and the decoder runner both decide with this, reading ``disable_mm_encoder`` from the
+    built model's config, so they pick the same body.
     """
-    return isinstance(model, DecoderModelForCausalLM) or (
-        disable_mm_encoder
-        and isinstance(getattr(model, "llm", None), DecoderModelForCausalLM)
-        and getattr(model, "mm_encoder", None) is None
+    if isinstance(model, DecoderModelForCausalLM):
+        return True
+    decoder = getattr(model, "llm", None)
+    if not mm_encoder_disabled(model) or not isinstance(decoder, DecoderModelForCausalLM):
+        return False
+    if getattr(model.model_config, "modeling_v2_target", None) is not None:
+        # A routed V2 target builds no tower with disable_mm_encoder.
+        return True
+    # Some built-in wrappers still run media projections with disable_mm_encoder.
+    # A decoder and its positional helper can replay IDs without staging embeddings.
+    return all(
+        child is decoder or isinstance(child, MRotaryEmbedding) for child in model.children()
     )
 
 
@@ -160,6 +184,39 @@ def check_layer_registries_in_language_model(model: nn.Module, language_model: n
             )
 
 
+def _validate_multimodal_input(model: nn.Module, mm_data: dict) -> None:
+    """Check prefill media and embeddings against a worker without a local encoder.
+
+    A routed Modeling V2 worker counts each media entry as encoder input. It also checks
+    embeddings when it has its encoder. Other models count only encoder inputs, because
+    attached embeddings can come with metadata such as grids.
+    """
+    model = getattr(model, "_orig_mod", model)
+    config = getattr(model, "model_config", None)
+    if config is None:
+        return
+    routed = getattr(config, "modeling_v2_target", None) is not None
+
+    if mm_encoder_disabled(model):
+        if routed:
+            media = [modality for modality in MEDIA_MODALITIES if mm_data.get(modality) is not None]
+        else:
+            media = raw_media_modalities(mm_data)
+        if media:
+            raise ValueError(
+                f"{type(model).__name__} has no local multimodal encoder for {', '.join(media)}"
+            )
+    elif not routed:
+        return
+    if mm_data.get("multimodal_embedding") is not None and not getattr(
+        model, "support_mm_disagg", False
+    ):
+        raise ValueError(
+            f"{type(model).__name__} does not accept precomputed multimodal embeddings "
+            "in this configuration"
+        )
+
+
 def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool:
     """Whether the item-scheduling wiring is engaged this run.
 
@@ -167,8 +224,8 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
     ClassVar). This is the actionable flag derived from it: the engine stores it because
     the executor and the scheduler wrap both read it back off the engine, and the setup
     below, the scheduler wrap and the executor encoder step must all agree. Both
-    ``disable_mm_encoder`` and a ``DISABLED`` policy keep the capability but run only the
-    base LLM scheduler.
+    ``disable_mm_encoder`` (read from the built model's config) and a ``DISABLED`` policy
+    keep the capability but run only the base LLM scheduler.
 
     Item scheduling does not yet support pipeline parallelism. Under PP, ``DEFAULT`` falls
     back to inline encode with a warning; ``EAGER`` stays engaged so that
@@ -182,8 +239,8 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
         else MultimodalEncoderSchedulingPolicy.DEFAULT
     )
     enabled = (
-        not llm_args.disable_mm_encoder
-        and isinstance(model, MultimodalModelMixin)
+        isinstance(model, MultimodalModelMixin)
+        and not mm_encoder_disabled(model)
         and model.supports_mm_encoder_item_scheduling
         and policy != MultimodalEncoderSchedulingPolicy.DISABLED
     )
@@ -211,6 +268,59 @@ def use_mrope(model: nn.Module) -> bool:
         pass
     logger.debug(f"Detected use_mrope: {use_mrope}")
     return use_mrope
+
+
+def validate_mrope_positions(
+    request: LlmRequest,
+    mrope_config: Mapping[str, torch.Tensor],
+    table_size: int,
+    decode_lookahead: int,
+    *,
+    can_finish_disagg_on_first_token: bool,
+) -> None:
+    """Check all prompt axes and stop decoding at the end of the rotary table."""
+    # Helix decode uses global prompt positions even when this rank owns only a slice.
+    prompt_length = request.total_input_len_cp
+    positions = mrope_config.get("mrope_position_ids")
+    delta = mrope_config.get("mrope_position_deltas")
+    # LLM API P/D generation and E/PD prefill workers get these on the device. Skip the check
+    # there: a host read on the executor thread would wait for the in-flight forward. gRPC
+    # prepared decode restores host tensors, so its decode is capped here.
+    if any(value is not None and value.device.type != "cpu" for value in (positions, delta)):
+        return
+    if positions is None or positions.numel() == 0:
+        first, last = 0, prompt_length - 1
+    else:
+        lowest, highest = torch.aminmax(positions)
+        first, last = int(lowest), int(highest)
+    if first < 0 or last >= table_size:
+        raise ValueError(
+            f"M-RoPE positions [{first}, {last}] of the prompt exceed the model's rotary table "
+            f"[0, {table_size}). Check the video source clock or shorten the prompt."
+        )
+    needs_disagg_decode_check = request.is_generation_only_request and (
+        request.py_beam_width != 1 or not can_finish_disagg_on_first_token
+    )
+    if request.max_new_tokens > 1 or needs_disagg_decode_check:
+        decode_start = prompt_length + (int(delta.item()) if delta is not None else 0)
+        # Prefill produces the first token, and the final sampled token is never forwarded.
+        # Decode forwards decode_start + max_new_tokens - 2 at most, plus the lookahead tokens.
+        fitting = table_size + 1 - decode_start - decode_lookahead
+        if request.is_generation_only_request and decode_start <= table_size:
+            # The first token came from the context worker: end there when no decode step fits.
+            fitting = max(fitting, 1)
+        if decode_start < 0 or fitting < (2 if needs_disagg_decode_check else 1):
+            raise ValueError(
+                f"M-RoPE positions from {decode_start} exceed the model's rotary table "
+                f"[0, {table_size}) for the decode steps of this request. Shorten the prompt."
+            )
+        if request.max_new_tokens > fitting:
+            # As max_tokens defaults to max_seq_len - prompt_len, stop at the table's end.
+            logger.debug(
+                f"Request {request.py_request_id}: capping max_new_tokens from "
+                f"{request.max_new_tokens} to {fitting} to fit the M-RoPE rotary table."
+            )
+            request.max_new_tokens = request.py_max_new_tokens = fitting
 
 
 def mm_encoder_cache_enabled(model: nn.Module) -> bool:
@@ -252,10 +362,63 @@ def setup_mm_encoder_cuda_graphs(
 
 def _set_mm_encoder_capacity(model: nn.Module, max_num_tokens: int, batch_size: int) -> None:
     # A local encoder may own a separate model config from its wrapper.
-    for owner in (model, getattr(model, "mm_encoder", None)):
+    towers = getattr(model, "mm_encoders", None)
+    if isinstance(towers, nn.ModuleDict):
+        encoders = towers.values()
+    else:
+        encoders = [m for m in model.children() if isinstance(m, MultimodalEncoderMixin)]
+        encoders.append(getattr(model, "mm_encoder", None))
+    for owner in (model, *encoders):
         attrs = getattr(getattr(owner, "model_config", None), "extra_attrs", None)
         if attrs is not None:
             attrs.update(encoder_max_num_tokens=max_num_tokens, encoder_batch_size=batch_size)
+
+
+def _mm_max_call_tokens(model: nn.Module) -> int:
+    """The largest single call that a Modeling V2 tower declares, or 0."""
+    towers = getattr(model, "mm_encoders", None)
+    if not isinstance(towers, nn.ModuleDict):
+        return 0
+    return max((getattr(tower, "max_call_tokens", 0) for tower in towers.values()), default=0)
+
+
+def _mm_max_tokens_per_item(
+    model: nn.Module, input_processor: BaseMultimodalDummyInputsBuilder, **budget: int | None
+) -> dict[str, int]:
+    """Combine each local tower's legal item sizes, defaulting to processor geometry."""
+    specs = getattr(model, "mm_encoder_specs", None)
+    if not specs:
+        return input_processor.get_mm_max_tokens_per_item(**budget)
+
+    sizes = {}
+    processor_sizes = None
+    towers = model.mm_encoders
+    assert isinstance(towers, nn.ModuleDict)
+    for name, tower in towers.items():
+        if hasattr(tower, "get_mm_max_tokens_per_item"):
+            bounds = tower.get_mm_max_tokens_per_item(input_processor, **budget)
+        else:
+            if processor_sizes is None:
+                processor_sizes = input_processor.get_mm_max_tokens_per_item(**budget)
+            bounds = processor_sizes
+        sizes.update({m: bounds[m] for m in specs[name].modalities if m in bounds})
+    return sizes
+
+
+def _mm_dummy_data(
+    model: nn.Module,
+    input_processor: BaseMultimodalDummyInputsBuilder,
+    modality: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Build the dummy with the same tower that supplied the item's geometry."""
+    for name, spec in getattr(model, "mm_encoder_specs", {}).items():
+        if modality in spec.modalities:
+            tower = model.mm_encoders[name]
+            if hasattr(tower, "get_dummy_mm_data"):
+                return tower.get_dummy_mm_data(input_processor, **kwargs)
+            break
+    return input_processor.get_dummy_mm_data(**kwargs)
 
 
 def setup_mm_encoder_attn_metadata(
@@ -292,7 +455,7 @@ def setup_mm_encoder_attn_metadata(
 
     max_seq_len = encoder_max_num_tokens
     if isinstance(input_processor, BaseMultimodalDummyInputsBuilder):
-        max_tokens_per_item = input_processor.get_mm_max_tokens_per_item()
+        max_tokens_per_item = _mm_max_tokens_per_item(model, input_processor)
         max_seq_len = max(max_seq_len, max(max_tokens_per_item.values(), default=0))
 
     for module in encoders:
@@ -316,25 +479,19 @@ def setup_mm_encoder_attn_metadata(
 def resolve_bytes_per_mm_encoder_embedding(model: MultimodalModelMixin) -> int:
     """Bytes occupied by one multimodal encoder output embedding.
 
-    Prefers the mixin's explicit ``embedding_dim``/``embedding_dtype`` contract, then the
-    text embedding layer's weight, then the pretrained config's hidden size with the
-    loaded weights' dtype -- both mixin properties are optional and most VLMs implement
-    neither.
+    Models can override the width and dtype for packed encoder outputs. Fall back to
+    the text width when a worker cannot expose the encoder embedding width.
     """
+    element_size = resolve_mm_encoder_embedding_dtype(model).itemsize
     embedding_dim = None
     try:
         embedding_dim = model.embedding_dim
     except (AttributeError, NotImplementedError):
         pass
     if embedding_dim is not None:
-        try:
-            embedding_dtype = model.embedding_dtype
-        except (AttributeError, NotImplementedError):
-            embedding_dtype = model.model_config.torch_dtype
-        return embedding_dim * torch.empty((), dtype=embedding_dtype).element_size()
+        return embedding_dim * element_size
     try:
-        weight = model.text_embedding_layer.weight
-        return weight.shape[-1] * weight.element_size()
+        return model.text_embedding_layer.weight.shape[-1] * element_size
     except (AttributeError, NotImplementedError):
         pass
     pretrained = model.model_config.pretrained_config
@@ -348,7 +505,6 @@ def resolve_bytes_per_mm_encoder_embedding(model: MultimodalModelMixin) -> int:
             "text_embedding_layer, and its pretrained config exposes "
             "no (text_config.)hidden_size"
         )
-    element_size = model.model_config.torch_dtype.itemsize
     return hidden_size * element_size
 
 
@@ -579,7 +735,7 @@ class MultimodalItemScheduler:
                 "MM encoder item scheduling requires a token budget; set "
                 "encoder_max_num_tokens or max_num_tokens"
             )
-        max_tokens_per_item = input_processor.get_mm_max_tokens_per_item()
+        max_tokens_per_item = _mm_max_tokens_per_item(model, input_processor)
         if not max_tokens_per_item:
             raise ValueError(
                 "A model with MM encoder item scheduling must implement "
@@ -773,6 +929,7 @@ class MultimodalItemScheduler:
             else encoder_inputs
         )
         with discard_nccl_window_tensor_outputs(scope_inputs):
+            outputs = []
             try:
                 if self._defer_encoder_input_transfer:
                     outputs = self.model._forward_multimodal_encoder_items(
@@ -841,10 +998,7 @@ class MultimodalItemScheduler:
 
     def _embedding_dtype(self) -> torch.dtype:
         """Return the dtype of one MM encoder output."""
-        try:
-            return self.model.embedding_dtype
-        except (AttributeError, NotImplementedError):
-            return self.model.model_config.torch_dtype
+        return resolve_mm_encoder_embedding_dtype(self.model)
 
     def _embedding_dtype_and_width(self) -> tuple[torch.dtype, int]:
         """Return the dtype and row width of one MM encoder output."""
