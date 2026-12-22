@@ -114,14 +114,3 @@ class RecoveryWindowPages:
             or not np.array_equal(native, bound[: native.size])
         ):
             raise ValueError("Staged base row differs from the active request's window")
-
-    def attention_row(self, current: _KVCache, width: int) -> NDArray[np.int32]:
-        """Snapshot under the owner's row-rebind exclusion; the transfer row is never patched."""
-        native = self._checked_row(current, width)
-        available = min(width, native.size)
-        first, end = self._plan.ring_first, min(self._plan.ring_end, available)
-        row = np.full(width, -1, dtype=np.int32)
-        row[:available] = native[:available]
-        if first < end:
-            row[first:end] = self._front[: end - first]
-        return row

@@ -203,6 +203,11 @@ def _validate_paged_worker(
             "no scratch reuse and no scheduler overlap"
         )
 
+    # The native V2 manager needs the target and standalone drafter in the same cache.
+    shared = "TRTLLM_DISAGG_SHARED_DRAFT_KV"
+    if (args.env_overrides or {}).get(shared, os.environ.get(shared)) not in ("1", "auto"):
+        raise NoTarget(f"Paged Ergo requires {shared}=1 or auto")
+
 
 def _speculation(spec_config: DecodingBaseConfig | None) -> Tuple[str, bool]:
     """Speculative decoding as this deployment has it, and whether the ModelCore serves it.
@@ -499,12 +504,25 @@ def route(
             or tep16
         )
     )
+    every = checkpoint.get("global_attention_every_n_layers")
+    window = checkpoint.get("local_attention_window")
+    if mixed_global or paged:
+        layers = pretrained_config.num_hidden_layers
+        if not (
+            isinstance(every, int)
+            and isinstance(layers, int)
+            and 1 <= every <= layers
+            and isinstance(window, int)
+            and window > 0
+        ):
+            raise NoTarget(
+                "Ergo global FP8 KV requires global_attention_every_n_layers between 1 and "
+                "num_hidden_layers and a positive local_attention_window"
+            )
     if mixed_global:
         cache = llm_args.kv_cache_config
-        every = checkpoint.get("global_attention_every_n_layers")
-        window = checkpoint.get("local_attention_window")
         schedule = checkpoint.get("layer_types")
-        if not (isinstance(every, int) and every > 1 and isinstance(window, int) and window > 0):
+        if every == 1:
             raise NoTarget("global FP8 KV needs a sliding/global attention schedule")
         full = [(i + 1) % every == 0 for i in range(pretrained_config.num_hidden_layers)]
         if schedule != ["full_attention" if f else "sliding_attention" for f in full]:

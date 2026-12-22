@@ -13,7 +13,7 @@ from ...kernels.paged_verify_launch import HEAD_DIM, HEADS, MAX_UNITS, QUERY_ROW
 from .context_scratch import PreparedScratchGroup, ScratchContextReader, plan_groups
 from .mixed_kv_append import MixedAppendPlan, mixed_kv_append
 from .paged_context_read import ContextReadPlan, ContextRequest, paged_context_read
-from .paged_generation_read import GenerationReadPlan
+from .paged_generation_read import GenerationReadPlan, paged_generation_read
 from .paged_global_verify import GlobalVerifyStep
 
 if TYPE_CHECKING:
@@ -188,8 +188,11 @@ def prepare_worker_paths(
     generation = GlobalVerifyStep(verify)
 
     def bind_suffix(width: int, lengths: torch.Tensor) -> GenerationRead:
-        def read(q, out, pages, table):
-            verify.bind(q, pages, out, table, lengths, HEAD_DIM**-0.5, width=width)()
+        def read(
+            q: torch.Tensor, out: torch.Tensor, pages: torch.Tensor, table: torch.Tensor
+        ) -> None:
+            # The mixed append already wrote the generation suffix.
+            paged_generation_read(verify, width, q, out, pages, table, lengths)
 
         return read
 

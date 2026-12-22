@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the TP16 decode projections with an FP32 product on one SM103 GPU."""
+"""Check the TP16 decode projections and weight prefetch against their references."""
 
 import pytest
 import torch
@@ -23,33 +23,31 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module")
-def plan():
+def plan() -> DecodeProjectionPlan:
     return DecodeProjectionPlan(torch.device("cuda"), get_env_enable_pdl())
 
 
 @pytest.mark.parametrize("cell", ergo_decode_projection.CELLS, ids=lambda cell: cell.why)
-def test_projection(cell, plan, certifying):  # noqa: F811
+def test_projection(cell, plan, certifying) -> None:  # noqa: F811
     certifying(ergo_decode_projection)
-    spec = cell.spec
+    k, n = cell.spec["k"], cell.spec["n"]
     rng = torch.Generator(device="cuda").manual_seed(cell.seed_base())
-    x = torch.randn(QUERY_ROWS, spec["k"], device="cuda", generator=rng).bfloat16()
-    weight = (0.02 * torch.randn(spec["n"], spec["k"], device="cuda", generator=rng)).bfloat16()
-    args = (x, weight.t(), spec["projection"], plan, True, get_env_enable_pdl())
+    x = torch.randn(QUERY_ROWS, k, device="cuda", generator=rng).bfloat16()
+    weight = (0.02 * torch.randn(n, k, device="cuda", generator=rng)).bfloat16()
+    args = (x, weight.t(), cell.spec["projection"], plan, True, get_env_enable_pdl())
     out = ergo_decode_projection(*args)
-    reference = ergo_decode_projection.reference(*args)
+    ref = ergo_decode_projection.reference(*args)
     # FP32 reduction order can move an output across the BF16 rounding boundary.
-    assert_within_ulp(out, reference, element_ulp=2.0, rms_ulp=0.5)
+    assert_within_ulp(out, ref, element_ulp=2.0, rms_ulp=0.5)
 
 
 @pytest.mark.parametrize("cell", ergo_prefetch_weights.CELLS, ids=lambda cell: cell.why)
-def test_prefetch_preserves_weights(cell, plan, certifying):  # noqa: F811
+def test_prefetch_preserves_weights(cell, certifying) -> None:  # noqa: F811
     certifying(ergo_prefetch_weights)
-    spec = cell.spec
-    weight = torch.arange(spec["n"] * spec["k"], device="cuda", dtype=torch.bfloat16)
-    weight = weight.reshape(spec["n"], spec["k"])
+    k, n = cell.spec["k"], cell.spec["n"]
+    weight = torch.arange(n * k, device="cuda", dtype=torch.bfloat16).reshape(n, k)
     weights = (weight.t(), weight.clone())
     expected = tuple(w.clone() for w in weights)
     ergo_prefetch_weights.reference(expected)
-    plan.prefetch(QUERY_ROWS, *weights)
-    plan.finish()
+    ergo_prefetch_weights(weights)
     torch.testing.assert_close(weights, expected, rtol=0, atol=0)

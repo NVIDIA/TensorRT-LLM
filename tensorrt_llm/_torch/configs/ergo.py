@@ -41,4 +41,9 @@ class ErgoConfig(PretrainedConfig):
                 "full_attention" if (i + 1) % every == 0 else "sliding_attention"
                 for i in range(num_layers)
             ]
+        if (
+            window
+            and getattr(self, "layer_types", None)
+            and getattr(self, "sliding_window", None) is None
+        ):
             self.sliding_window = window

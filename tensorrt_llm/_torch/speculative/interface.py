@@ -38,7 +38,7 @@ from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import (AttentionBackend, TrtllmAttention,
                                          TrtllmAttentionMetadata)
 from ..distributed import AllReduceStrategy
-from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
+from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
 from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor import device_copy, step_inputs
@@ -2547,6 +2547,7 @@ class SpecWorkerBase(nn.Module, ABC):
 
     def enable_linear_rejection_sampling(self) -> None:
         """Enable slot-based verification for one linear request at model load."""
+        self._linear_rejection_pdl = get_env_enable_pdl()
         self._linear_rejection_enabled = True
 
     #: Whether the target logits may stay in the LM head's dtype (no fp32
@@ -3686,9 +3687,13 @@ class SpecWorkerBase(nn.Module, ABC):
                         spec_metadata,
                         slot=spec_metadata.rng_accept_slot,
                         end=batch_size)
-                    result = verify_linear_rejection(logits, draft_tokens,
-                                                     spec_metadata, seed,
-                                                     offset)
+                    result = verify_linear_rejection(
+                        logits,
+                        draft_tokens,
+                        spec_metadata,
+                        seed,
+                        offset,
+                        pdl=self._linear_rejection_pdl)
                     if result is not None:
                         # The verifier owns both outputs. No context rows
                         # require separate result buffers.

@@ -292,7 +292,7 @@ def test_final_physical_slot_is_inside_attention_extent_after_resize(
             wraps=copy_per_layer_block_offsets_to_device,
         ) as copy_kernel:
             actual = _copy(manager, ids, len(ids))
-        assert copy_kernel.call_count == int(manager._use_per_layer_page_tables)
+        assert copy_kernel.call_count == int(scratch)
         saw_final_slot_with_offset = False
         for layer in range(manager.num_local_layers):
             converter = manager.impl.get_page_index_converter(layer, Role.KEY)

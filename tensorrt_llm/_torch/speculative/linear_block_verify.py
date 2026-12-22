@@ -22,6 +22,10 @@ import triton.language as tl
 
 from .block_verification import _draft_log_ratios
 
+# Keep subnormals and round each FP32 operation separately throughout the
+# target, acceptance and emission computations near probability boundaries.
+VERIFICATION_FP_OPTIONS: dict[str, bool] = {"enable_fp_fusion": False, "enable_reflect_ftz": False}
+
 
 @triton.jit
 def _mix_u32(x):
@@ -126,21 +130,24 @@ def _prepare(
     vocab = target.shape[-1]
     tile = 1024
     splits = triton.cdiv(vocab, tile)
-    options = dict(enable_fp_fusion=False, enable_reflect_ftz=False)
     ratios = _draft_log_ratios(tokens, draft, target)
     log_w = torch.empty_like(ratios)
     uniforms = ratios.new_empty((1, 8), dtype=torch.float64)
-    _prefix_draws[(1,)](ratios, seed, offset, log_w, uniforms, num_warps=1, **options)
+    _prefix_draws[(1,)](
+        ratios, seed, offset, log_w, uniforms, num_warps=1, **VERIFICATION_FP_OPTIONS
+    )
     w = log_w.exp()
     rows = target.new_empty((8, 1, vocab))
     invalid = target.new_empty((8, splits), dtype=torch.int32)
-    _residuals[(splits, 8)](target, draft, w, rows, invalid, vocab, tile, **options)
+    _residuals[(splits, 8)](target, draft, w, rows, invalid, vocab, tile, **VERIFICATION_FP_OPTIONS)
     # Each [1,V] reduction must use ATen's original sum order near an acceptance boundary.
     mass = torch.cat([r.sum(-1) for r in rows.unbind(0)])
     count = tokens.new_empty((1,))
     take = tokens.new_empty((1,))
     thresholds = torch.empty_like(w)
-    _select[(1,)](mass, invalid, w, uniforms, count, take, thresholds, splits, **options)
+    _select[(1,)](
+        mass, invalid, w, uniforms, count, take, thresholds, splits, **VERIFICATION_FP_OPTIONS
+    )
     emission = target.new_empty((1, vocab))
     _emission[(splits,)](target, rows, count, take, emission, vocab, tile)
     return count, emission, log_w, thresholds, uniforms

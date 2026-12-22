@@ -2387,6 +2387,24 @@ def _update_kv_cache_draft_token_location(
 
 
 @maybe_compile(options={"max-autotune": True})
+def _copy_per_layer_block_offsets_compiled(
+    block_offsets: torch.Tensor,
+    copy_idx: torch.Tensor,
+    pool_ids: torch.Tensor,
+    scales: torch.Tensor,
+    layer_offsets: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    base = block_offsets[pool_ids[:, :, None], copy_idx[None, None, :], 0, :]
+    converted = torch.where(
+        base == BAD_PAGE_INDEX,
+        BAD_PAGE_INDEX,
+        base * scales[:, :, None, None] + layer_offsets[:, :, None, None],
+    )
+    output.copy_(converted.permute(0, 2, 1, 3))
+
+
+@maybe_compile(options={"max-autotune": True})
 def _overlay_swa_scratch_pages_compiled(
     tables: torch.Tensor,
     pool_ids: torch.Tensor,
@@ -5771,9 +5789,17 @@ class KVCacheManagerV2(BaseResourceManager):
 
         staging_capacity = index_mapper_capacity * self.max_copy_beam_width
         device = torch.device("cuda", torch.cuda.current_device())
+        # Implicit layers with heterogeneous page strides use the fixed-shape conversion.
+        # Explicit layers and scratch slots use the native per-layer layout.
+        self._use_compiled_per_layer_copy = (
+            not self.enable_swa_scratch_reuse
+            and self.layer_specs is None
+            and not self._appended_draft_layer_specs
+        )
         if (
             self._page_table_materializer.uses_device_staging
             or self.enable_swa_scratch_reuse
+            or self._use_compiled_per_layer_copy
             or self._context_cache_policy is not None
         ):
             (
@@ -5792,7 +5818,7 @@ class KVCacheManagerV2(BaseResourceManager):
         ).to(device=device)
         self._device_attention_op_pool_lanes = pool_lanes.to(device=device)
         self._device_attention_op_pool_lane_offsets = pool_lane_offsets.to(device=device)
-        if not self.enable_swa_scratch_reuse:
+        if not self.enable_swa_scratch_reuse and not self._use_compiled_per_layer_copy:
             return
 
         self._device_attention_op_block_offsets_staging = torch.empty(
@@ -5803,10 +5829,14 @@ class KVCacheManagerV2(BaseResourceManager):
             dtype=torch.int32,
             device=device,
         )
-        self._device_num_contexts = torch.empty((), dtype=torch.int32, device=device)
         self._device_attention_op_pool_ids = pool_ids.to(device=device)
         self._device_attention_op_scales = scales.to(device=device)
         self._device_attention_op_layer_offsets = layer_offsets.to(device=device)
+        if self._use_compiled_per_layer_copy:
+            # The conversion reads every index, including the unused tail of a short batch.
+            self._device_copy_idx_int32_staging.zero_()
+            return
+        self._device_num_contexts = torch.empty((), dtype=torch.int32, device=device)
         self._device_attention_op_scratch_pages = scratch_pages.to(device=device)
         self._device_block_positions = torch.arange(
             self.max_blocks_per_seq,
@@ -5916,7 +5946,7 @@ class KVCacheManagerV2(BaseResourceManager):
         stream: torch.cuda.Stream,
     ) -> None:
         """Convert the batch's base-table rows into per-layer tables in ``dst_tensor``."""
-        if self._page_table_materializer.uses_device_staging:
+        if self._use_compiled_per_layer_copy or self._page_table_materializer.uses_device_staging:
             # The kernel cannot read the host table here, so it reads a device copy.
             with torch.cuda.stream(stream):
                 self._device_kv_cache_block_offsets_input.copy_(
@@ -5941,21 +5971,35 @@ class KVCacheManagerV2(BaseResourceManager):
         stream: torch.cuda.Stream,
     ) -> None:
         num_seqs = rows.size(0)
-        # The native kernel indexes contiguous rows; a caller may supply a strided graph view.
-        output = dst_tensor
-        if not dst_tensor.is_contiguous():
+        if self._use_compiled_per_layer_copy:
             with torch.cuda.stream(stream):
-                output = dst_tensor.new_empty((dst_tensor.size(0), num_seqs, *dst_tensor.shape[2:]))
-        copy_per_layer_block_offsets_to_device(
-            source,
-            output,
-            rows,
-            self._device_attention_op_converters,
-            self._device_attention_op_pool_lane_offsets,
-            self._device_attention_op_pool_lanes,
-            num_blocks,
-            stream.cuda_stream,
-        )
+                _copy_per_layer_block_offsets_compiled(
+                    source,
+                    self._device_copy_idx_int32_staging,
+                    self._device_attention_op_pool_ids,
+                    self._device_attention_op_scales,
+                    self._device_attention_op_layer_offsets,
+                    self._device_attention_op_block_offsets_staging,
+                )
+            output = self._device_attention_op_block_offsets_staging[:, :num_seqs]
+        else:
+            # The native kernel indexes contiguous rows. A caller may supply a strided graph view.
+            output = dst_tensor
+            if not dst_tensor.is_contiguous():
+                with torch.cuda.stream(stream):
+                    output = dst_tensor.new_empty(
+                        (dst_tensor.size(0), num_seqs, *dst_tensor.shape[2:])
+                    )
+            copy_per_layer_block_offsets_to_device(
+                source,
+                output,
+                rows,
+                self._device_attention_op_converters,
+                self._device_attention_op_pool_lane_offsets,
+                self._device_attention_op_pool_lanes,
+                num_blocks,
+                stream.cuda_stream,
+            )
         if output is not dst_tensor:
             with torch.cuda.stream(stream):
                 dst_tensor[:, :num_seqs, :, :num_blocks].copy_(output[..., :num_blocks])
@@ -6055,7 +6099,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 for request_id in request_ids[:num_contexts]
             )
         )
-        uses_device_staging = self._page_table_materializer.uses_device_staging
+        uses_device_staging = (
+            self._use_compiled_per_layer_copy or self._page_table_materializer.uses_device_staging
+        )
         if not has_scratch:
             # A staged copy stays on the current stream, where the scratch path
             # also refills the shared device input.
@@ -10125,9 +10171,10 @@ class KVCacheManagerV2(BaseResourceManager):
         # First chunk only: num_committed_tokens holds at the initial prefix
         # until context end, so reapplying later would rewind the cursor.
         if req.is_first_context_chunk and self.enable_block_reuse:
-            _settle_context_cursor(
-                req, self._first_context_position(req, reused), self.tokens_per_block
-            )
+            # Only a matched prefix can require an earlier restart to recover a sliding window.
+            if reused:
+                reused = self._first_context_position(req, reused)
+            _settle_context_cursor(req, reused, self.tokens_per_block)
         self._prepare_connector_prefix_reservation(req)
         return True
 

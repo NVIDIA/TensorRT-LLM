@@ -1079,6 +1079,8 @@ class DFlashWorker(SpecWorkerBase):
     _ctx_block_counts_host: list[int] | None = None
     _prefill_block_count: _PrefillBlockCount | None = None
     _managed_cache_bindings: dict[int, object] | None = None
+    # Only a worker bound to the target's page table shares its cache.
+    _ctx_unified_cache = False
     # Whether the bound draft pool releases pages behind a sliding window, and
     # how many tokens it keeps below each window (kv_cache_manager_v2's
     # draft_slot_trail_tokens). Set in _lazy_init_ctx_buffers.
@@ -1178,7 +1180,6 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_counts = None
         self._ctx_pool_idx = 0
         self._ctx_layer_ids = None
-        self._ctx_unified_cache = False
         self._ctx_block_offset = 0
         self._ctx_block_divisor = 1  # encoded offset -> raw pool block index
         self._ctx_kv_indptr = None
@@ -2829,7 +2830,7 @@ class DFlashWorker(SpecWorkerBase):
         spec_metadata: "DFlashSpecMetadata",
         device: torch.device,
     ) -> dict[int, DraftContextWriteSpan] | None:
-        manager = attn_metadata.kv_cache_manager
+        manager = getattr(attn_metadata, "kv_cache_manager", None)
         if self._ctx_unified_cache and self._ctx_kv_manager is not manager:
             raise ValueError("Target and unified draft cache no longer have the same owner")
         if not isinstance(manager, KVCacheManagerV2):
@@ -3962,7 +3963,7 @@ class DFlashWorker(SpecWorkerBase):
             )
             if fused_inputs is not None:
                 bonus, query_position_ids, ctx_position_ids, noise_embed_2d = fused_inputs
-                ctx_len_gen = None
+                ctx_len_gen = offsets_kp1 = None
             else:
                 offsets_kp1 = torch.arange(K_plus_1, dtype=torch.long, device="cuda")
                 bonus_idx = (gen_num_accepted - 1).clamp_min(0).long().unsqueeze(1)
@@ -4024,7 +4025,7 @@ class DFlashWorker(SpecWorkerBase):
                 if not fused_stored:
                     if gen_num_accepted_long is None:
                         gen_num_accepted_long = gen_num_accepted.long()
-                    if ctx_len_gen is None:
+                    if ctx_len_gen is None or offsets_kp1 is None:
                         ctx_len_gen = self._ctx_len[slots]
                         offsets_kp1 = torch.arange(K_plus_1, dtype=torch.long, device="cuda")
                     col_idx = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
