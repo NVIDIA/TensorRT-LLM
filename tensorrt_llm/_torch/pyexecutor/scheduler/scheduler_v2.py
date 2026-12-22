@@ -472,6 +472,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # The request currently waiting and the iterations it has waited. The
         # count restarts when another request starts waiting, and ends when the
         # request is scheduled or its KV cache is given up.
+        # Generation waiting continues while context admission is held.
+        self._recompute_pause_sched_iter = 0
         self._recompute_pause_waiter_id: int | None = None
         self._recompute_pause_wait_iters = 0
         self._recompute_pause_last_qualifying_iter: int | None = None
@@ -1208,6 +1210,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Schedule the next batch. Only single-request decode can have a pending multi-step group."""
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self.kv_cache_manager.begin_completion_admission(active_requests)
+        self._recompute_pause_sched_iter += 1
         if not self._adp_prefill_hold:
             self._sched_iter += 1
             self._oop_gate_iter += 1
@@ -4642,10 +4645,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._recompute_pause_wait_iters
             if req.py_request_id == self._recompute_pause_waiter_id
             and self._recompute_pause_last_qualifying_iter
-            in (self._sched_iter - 1, self._sched_iter)
+            in (self._recompute_pause_sched_iter - 1, self._recompute_pause_sched_iter)
             else 0
         )
-        self._recompute_pause_last_qualifying_iter = self._sched_iter
+        self._recompute_pause_last_qualifying_iter = self._recompute_pause_sched_iter
         bound = self._recompute_pause_max_wait_iters
         if bound is None:
             bound = (

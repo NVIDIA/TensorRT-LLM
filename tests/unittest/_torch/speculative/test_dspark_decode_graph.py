@@ -464,6 +464,7 @@ def test_multistep_pending_request_stays_active_on_kv_pressure():
         [],
         {4},
         0,
+        generation_scheduled=False,
         pending_multistep_request_id=4,
     ) == (ScheduleAction.STOP, 0, 1, 1)
     scheduler._suspend_request.assert_not_called()

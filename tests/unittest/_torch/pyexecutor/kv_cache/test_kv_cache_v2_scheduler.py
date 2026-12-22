@@ -1762,9 +1762,18 @@ class TestKVCacheFailuresGen:
             assert ids(out.recompute_paused_requests) == [99]
             mgr.free_resources.assert_called_once_with(reqs[2])
 
-    @pytest.mark.parametrize("gpu_only", [False, True])
-    def test_wait_restarts_after_a_token_budget_gap(self, gpu_only: bool) -> None:
-        sched, mgr, reqs = self._bounded_wait_case(1, gpu_only=gpu_only, fits={0, 7})
+    @pytest.mark.parametrize(
+        ("gpu_only", "hold_prefill"),
+        [(False, False), (True, False), pytest.param(False, True, id="attention-dp-held-prefill")],
+    )
+    def test_wait_restarts_after_a_token_budget_gap(
+        self, gpu_only: bool, hold_prefill: bool
+    ) -> None:
+        sched, mgr, reqs = self._bounded_wait_case(
+            1, gpu_only=gpu_only, fits={0, 7}, attention_dp=hold_prefill
+        )
+        if hold_prefill:
+            sched.set_adp_prefill_hold(True)
         out = sched.schedule_request(reqs, set())
         assert ids(out.generation_requests) == [0]
         assert out.recompute_paused_requests == []
