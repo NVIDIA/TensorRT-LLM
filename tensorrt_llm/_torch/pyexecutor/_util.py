@@ -90,6 +90,7 @@ from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
 from ..speculative.spec_sampler_base import (
     SpecSampler, model_target_logprobs_unsupported_reason)
+from ..utils import helix_agg_dsa_whole_prompts
 from ..virtual_memory import preserve_contents
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
@@ -6476,6 +6477,8 @@ def create_py_executor_resources(
             context_demotion_probe=(is_disagg
                                     and _disagg_role(llm_args) == "context"
                                     and not mapping.enable_attention_dp),
+            whole_prompt_context=helix_agg_dsa_whole_prompts(
+                mapping, model_engine.model, is_disagg),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):

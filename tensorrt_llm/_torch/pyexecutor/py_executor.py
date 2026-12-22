@@ -118,6 +118,8 @@ from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
                                  update_draft_len)
+from ..utils import (helix_agg_dsa_whole_prompts,
+                     helix_agg_schedule_check_requested)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -1828,12 +1830,16 @@ class PyExecutor:
             "TRTLLM_PP_MULTI_STREAM_SAMPLE", "1") == "1"
         # Debug: compare each aggregated helix CP rank's schedule every
         # iteration; see _check_helix_schedule_consistency.
-        check_requested = os.environ.get("TLLM_HELIX_AGG_CHECK_SCHEDULE",
-                                         "0") == "1"
+        check_requested = helix_agg_schedule_check_requested()
         self._check_helix_schedule = (check_requested
                                       and self.dist.mapping.has_cp_helix()
                                       and self.dist.mapping.pp_size == 1
                                       and self.kv_cache_transceiver is None)
+        # DSA under aggregated Helix runs each prompt in one context chunk; see
+        # _fail_split_helix_dsa_prompts.
+        self._helix_dsa_whole_prompts = helix_agg_dsa_whole_prompts(
+            self.dist.mapping, self.model_engine.model,
+            self.kv_cache_transceiver is not None)
         if check_requested and not self._check_helix_schedule:
             logger.warning(
                 "TLLM_HELIX_AGG_CHECK_SCHEDULE=1 is ignored: the schedule check "
@@ -7905,6 +7911,8 @@ class PyExecutor:
         if getattr(self, "_check_helix_schedule", False):
             self._check_helix_schedule_consistency(scheduled_batch)
         self._fail_scheduler_requests(scheduled_batch)
+        if getattr(self, "_helix_dsa_whole_prompts", False):
+            self._fail_split_helix_dsa_prompts(scheduled_batch)
 
         # Must run after _schedule(): the empty scheduled batch it repairs does
         # not exist until the capacity scheduler has returned its verdict.
@@ -13346,6 +13354,25 @@ class PyExecutor:
         self._scheduler_failure_sync_tick = 0
         self._scheduler_progress_since_vote = False
         self._scheduler_stall_rounds = 0
+
+    def _fail_split_helix_dsa_prompts(
+            self, scheduled_batch: ScheduledRequests) -> None:
+        """Fail, alone and before the forward, each prompt the scheduler split
+        under DSA in aggregated Helix, whose prefill cannot continue it; the
+        other requests run. Every CP rank schedules the same batch, so all
+        ranks fail the same requests."""
+        whole, split = [], []
+        for req in scheduled_batch.context_requests:
+            (whole if req.is_first_context_chunk and req.is_last_context_chunk
+             else split).append(req)
+        if not split:
+            return
+        scheduled_batch.reset_context_requests(whole)
+        self._handle_errors(
+            "DSA under aggregated Helix (TLLM_HELIX_AGG_ENABLE_DSA) cannot run "
+            "a prompt split into context chunks",
+            requests=split,
+            charge_budget=False)
 
     def _fail_scheduler_requests(self,
                                  scheduled_batch: ScheduledRequests) -> None:

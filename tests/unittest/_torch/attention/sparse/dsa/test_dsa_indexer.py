@@ -6308,3 +6308,26 @@ def test_compressed_prefill_retries_pool_oom_on_default_allocator(
     assert compute.call_count == 1 + retry
     assert pools == ({} if retry else {0: pool})
     assert use_pool.call_args_list == ([] if capturing else [call(pool, device=device)])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cached", [0, 5])
+def test_helix_context_index_keys_refuse_cached_tokens(cached):
+    """Under Helix the context rows read this pass's keys, so cached tokens are refused. With compress_ratio 1 the
+    pass's key count equals its token count even with cached tokens, so the check reads the cached count itself."""
+    num_ctx_tokens = 6
+    metadata = SimpleNamespace(
+        enable_helix=True,
+        mapping=SimpleNamespace(cp_size=2),
+        num_ctx_kv_tokens=num_ctx_tokens,
+        num_ctx_cached_tokens=cached,
+    )
+    # Two generation tokens follow the context tokens.
+    k_fp8, k_scale = torch.arange(8), torch.arange(8) * 10
+    if cached:
+        with pytest.raises(NotImplementedError, match="cached tokens"):
+            dsa_indexer._helix_context_index_keys(metadata, k_fp8, k_scale, num_ctx_tokens)
+        return
+    keys, scales = dsa_indexer._helix_context_index_keys(metadata, k_fp8, k_scale, num_ctx_tokens)
+    assert keys.tolist() == list(range(num_ctx_tokens))
+    assert scales.tolist() == [10 * i for i in range(num_ctx_tokens)]
