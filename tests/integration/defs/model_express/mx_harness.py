@@ -828,6 +828,8 @@ PEER_DIR_ENV = "MX_E2E_PEER_DIR"
 PEER_AGENT_START_TIMEOUT_S = 1800
 # The agent is lost when its heartbeat counter stays the same for this long.
 PEER_HEARTBEAT_STALE_S = 120.0
+# Where a failure of the peer node is logged.
+_PEER_LOG_HINT = "see model_express_services/peer.log in the stage results"
 # Time for the agent to stop a worker: its own grace period, and time to report the stop.
 PEER_KILL_TIMEOUT_S = TERMINATE_GRACE_S + 90.0
 # The longest time that a file written on one node can stay invisible on the other node. An NFS
@@ -862,14 +864,11 @@ def _peer_stop_reason(spool: Path) -> str | None:
     job step that runs the agent ends, also when the step fails before the agent starts.
     """
     if (spool / "agent.exit").exists():
-        return f"The mx_peer_agent.py of {spool} stopped"
+        return f"The mx_peer_agent.py of {spool} stopped; {_PEER_LOG_HINT}"
     step_exit = spool / "peer_step.exit"
     if step_exit.exists():
         status = step_exit.read_text(encoding="utf-8").strip()
-        return (
-            f"The peer job step of {spool} ended with status {status}; see "
-            "model_express_services/peer.log in the stage results"
-        )
+        return f"The peer job step of {spool} ended with status {status}; {_PEER_LOG_HINT}"
     return None
 
 
@@ -902,7 +901,7 @@ class _PeerHeartbeat:
         elif now - self.changed_at > PEER_HEARTBEAT_STALE_S:
             pytest.fail(
                 f"The mx_peer_agent.py of {self.spool} sent no heartbeat for "
-                f"{PEER_HEARTBEAT_STALE_S:.0f}s"
+                f"{PEER_HEARTBEAT_STALE_S:.0f}s; {_PEER_LOG_HINT}"
             )
 
 
@@ -1000,7 +999,7 @@ class RemoteWorker:
         if status["error"] is not None:
             pytest.fail(
                 f"The mx_peer_agent.py on {self.agent.host} reported an error for "
-                f"{self.request_id}: {status['error']}"
+                f"{self.request_id}: {status['error']}; {_PEER_LOG_HINT}"
             )
         self.returncode = int(status["returncode"])
         return self.returncode

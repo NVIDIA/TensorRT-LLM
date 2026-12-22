@@ -199,7 +199,7 @@ def test_shutdown_stops_workers_and_ends_the_agent(agent: PeerAgentInfo) -> None
         time.sleep(0.1)
     status = json.loads(_status(agent, worker, "exit").read_text(encoding="utf-8"))
     assert status["returncode"] < 0
-    with pytest.raises(pytest.fail.Exception, match="stopped"):
+    with pytest.raises(pytest.fail.Exception, match="stopped; see model_express_services/peer.log"):
         RemoteWorker(agent, "late", ["exit", "0"], {}, agent.new_run_dir("late") / "w.log").poll()
 
 
@@ -365,7 +365,7 @@ def test_stop_donor_requests_the_stop_and_the_kill_of_a_donor_whose_agent_is_los
     (spool / "status" / f"{donor.request_id}.started").write_text("123\n", encoding="utf-8")
     stop_file = spool / "donor.stop"
 
-    with pytest.raises(pytest.fail.Exception, match="sent no heartbeat"):
+    with pytest.raises(pytest.fail.Exception, match="sent no heartbeat for .*peer.log"):
         stop_donor(donor, stop_file)
 
     assert stop_file.is_file()
