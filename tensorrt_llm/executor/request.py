@@ -258,9 +258,11 @@ class GenerationRequest:
         self.prompt_embeds = prompt_embeds
         if keep_prompt_int32:
             # The caller relays the prompt as int32 bytes (a disaggregated
-            # context server's prompt_token_ids_b64). Encode it once, here:
-            # __getstate__ sends these immutable bytes to the worker, and the
-            # relay reads the same bytes through _prompt_int32_bytes.
+            # context server's prompt_token_ids_b64). Encode it once, here: on
+            # the pickle transport __getstate__ sends these immutable bytes to
+            # the worker, and the relay reads the same bytes through
+            # _prompt_int32_bytes. The proto/ZMQ codec encodes the prompt
+            # itself.
             buf = self.__dict__.get("_prompt_token_ids_i32")
             if buf is not None:
                 self._prompt_token_ids_wire = buf.tobytes()
@@ -367,8 +369,9 @@ class GenerationRequest:
                 ptids = buf.tolist()
                 self._prompt_token_ids = ptids  # cache
         # Writers assign a new list through the setter, which drops the int32
-        # buffer and the kept bytes. A caller that edits this list in place
-        # must drop both too: the worker and the relay read them first.
+        # buffer and the kept bytes, the forms the worker and the relay read
+        # first. No code edits this list in place, so neither goes stale:
+        # test_no_code_edits_a_prompt_list_in_place pins that.
         return ptids
 
     @prompt_token_ids.setter
@@ -398,8 +401,8 @@ class GenerationRequest:
 
         A disaggregated context server relays the prompt to the generation
         server as these bytes (``prompt_token_ids_b64``). A request built with
-        ``keep_prompt_int32`` returns the bytes its worker receives. A request
-        that holds its prompt as an int32 buffer returns that buffer's bytes.
+        ``keep_prompt_int32`` returns the bytes pickling sends its worker. A
+        request that holds its prompt as an int32 buffer returns its bytes.
         Any other request, and one that holds only its prompt's tail, returns
         None.
         """

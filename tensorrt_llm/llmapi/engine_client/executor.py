@@ -147,7 +147,9 @@ class GenerationExecutor(ABC):
 
         ``keep_prompt_int32`` is internal. trtllm-serve sets it for a
         context-only base64 relay. The request then holds its prompt as int32
-        bytes, 4 bytes per token, from submission until it is freed.
+        bytes, 4 bytes per token, from submission until it is freed. Like any
+        request, it keeps the caller's list too, which must not be edited in
+        place once submitted.
 
         ``prompt_adapter_request`` is deprecated. Prompt adapters are unsupported;
         omit this argument or pass None.

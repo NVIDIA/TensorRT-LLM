@@ -240,8 +240,11 @@ def _relays_prompt_token_ids_b64(
 
     The disaggregated orchestrator asks a context server for that encoding
     (``return_prompt_token_ids_b64``). Only a context-only response carries the
-    prompt, and only a non-streamed one carries it as base64. Each route decides
-    this once, for the request's keep flag and for the relay.
+    prompt, and only a non-streamed one carries it as base64. Two routes decide
+    this once each, for the request's keep flag and for the relay: chat
+    completions (but not its harmony path) and Responses. /v1/completions and
+    the harmony chat path do not read the flag; they return the prompt as a
+    ``prompt_token_ids`` list.
     """
     params = request.disaggregated_params
     return bool(
@@ -254,9 +257,13 @@ def _encode_prompt_token_ids_b64(promise: RequestOutput,
     """Base64 of the prompt as int32 bytes, for the disaggregated orchestrator.
 
     Sends the bytes the request kept when it was built with
-    ``keep_prompt_int32``. Its worker received these same bytes, so a context
-    server converts its prompt from Python ints once. Without them, or when
-    they hold a different number of ids, converts ``prompt_token_ids``.
+    ``keep_prompt_int32``. On the pickle transport its worker received these
+    same bytes, so a context server converts its prompt from Python ints once;
+    the proto/ZMQ transport encodes the prompt again, for its own wire. The kept
+    bytes stay the prompt's: a new prompt goes through the setter, which drops
+    them, and no code edits a prompt list in place (a test pins that). Without
+    them, or when they hold a different number of ids, converts
+    ``prompt_token_ids``.
     """
     gen_req = getattr(promise, "_generation_request", None)
     raw = None if gen_req is None else gen_req._prompt_int32_bytes()
