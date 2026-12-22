@@ -1443,9 +1443,11 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
     # placeholder per wrapper satisfies FlashInfer's alignment check without tying
     # multi-MiB scratch to process-wide or executor lifetime.
     _FLOAT_WORKSPACE_PLACEHOLDER_BYTES = 16
-    # Bound unprotected eager plans across paged and ragged caches so alternating
-    # two eager query counts reuse plans while preventing unbounded growth.
-    _MAX_UNPROTECTED_PLANS = 2
+    # Retain at most one unprotected eager context plan (evicted on every context miss)
+    # and up to _MAX_EAGER_GENERATION_PLANS unprotected eager generation plans per geometry
+    # across ragged and paged caches so recurring uncaptured decode batch sizes reuse plans
+    # without keeping multiple large context plans alive.
+    _MAX_EAGER_GENERATION_PLANS = 3
 
     @dataclass
     class _Plan:
@@ -1453,6 +1455,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         packed_mask: torch.Tensor
         indices: torch.Tensor | None = None
         protected: bool = False
+        context: bool = False
 
     @staticmethod
     def _allocate_float_workspace(device: torch.device) -> torch.Tensor:
@@ -1462,14 +1465,14 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
             device=device,
         )
 
-    def _evict_unprotected_plans(self, key: tuple, *, max_unprotected: int) -> None:
-        """Evict unprotected eager plans for ``key[1:]`` when exceeding ``max_unprotected``."""
+    def _evict_unprotected_plans(self, key: tuple, *, context: bool) -> None:
+        """Evict unprotected eager plans for ``key[1:]`` in the matching phase."""
         unprotected: list[tuple[dict, tuple]] = []
         for cache in (self._plans, self._paged_plans):
             for previous, cached in cache.items():
-                if previous[1:] == key[1:] and not cached.protected:
+                if previous[1:] == key[1:] and not cached.protected and cached.context == context:
                     unprotected.append((cache, previous))
-        if len(unprotected) >= max_unprotected:
+        if context or len(unprotected) >= self._MAX_EAGER_GENERATION_PLANS:
             for cache, previous in unprotected:
                 del cache[previous]
 
@@ -1630,19 +1633,24 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         width = selection.shape[1] if shared else values.shape[1]
         key = (query.shape[0], query.shape[1], width, q.device, scale)
         active_cache = self._paged_plans if shared else self._plans
-        if key not in active_cache and not metadata._csa2_graph_reserved:
+        is_context = forward_args.attention_input_type == AttentionInputType.context_only
+        missed = key not in active_cache
+        if missed and not metadata._csa2_graph_reserved:
             with torch.cuda.device(q.device):
                 capturing = torch.cuda.is_current_stream_capturing()
             if not capturing:
-                # Eager context and generation phases have variable Q. Preserve plans that
-                # CUDA graphs warm up or capture, and retain up to _MAX_UNPROTECTED_PLANS
-                # recent eager shapes so alternating sizes reuse plans without unbounded growth.
-                self._evict_unprotected_plans(key, max_unprotected=self._MAX_UNPROTECTED_PLANS)
+                # Bound unprotected eager plans per phase while preserving plans
+                # that CUDA graphs warm up or capture.
+                self._evict_unprotected_plans(key, context=is_context)
         if shared:
             with torch.cuda.device(q.device):
                 result = self.run_shared(*inputs, protect=metadata._csa2_graph_reserved).flatten(1)
         else:
             result = self(*inputs, protect=metadata._csa2_graph_reserved).flatten(1)
+        if missed:
+            new_plan = active_cache.get(key)
+            if new_plan is not None:
+                new_plan.context = is_context
         if forward_args.output is not None:
             forward_args.output.copy_(result)
             return forward_args.output
