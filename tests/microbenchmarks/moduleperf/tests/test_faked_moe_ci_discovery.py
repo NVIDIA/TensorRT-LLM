@@ -25,6 +25,8 @@ def test_ci_discovers_faked_moe_descriptors(monkeypatch):
         "deepseek_v41_moe": ("deepseek_v41", "deepseek_v4_1_flash_nvfp4__sm_103__dep2"),
         "kimi_k31_moe": ("kimi_k31", "kimi_k31_pro_nvfp4__sm_107__tep8"),
         "kimi_k31_dep16_moe": ("kimi_k31", "kimi_k31_pro_nvfp4__sm_107__dep16"),
+        "kimi_k31_dep16_gen_moe": ("kimi_k31", "kimi_k31_pro_nvfp4__sm_107__dep16"),
+        "minimax_m3_1_flash_dep16_gen_moe": ("minimax_m3", "minimax_m3_1_flash_nvfp4__sm_107__dep"),
     }
     for name, (family, target) in expected.items():
         path = harness / "recipes/faked" / f"{name}.py"

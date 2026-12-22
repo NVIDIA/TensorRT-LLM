@@ -7,7 +7,6 @@ from __future__ import annotations
 import ast
 import inspect
 import textwrap
-from dataclasses import replace
 from types import ModuleType
 from typing import Any, Callable, Sequence
 
@@ -46,20 +45,7 @@ def _chain_provenance() -> dict[str, Any]:
 
 
 def specialize(case: CaseSpec) -> CaseSpec:
-    if case.config["backend"] not in {"", RECIPE_NAME}:
-        raise ValueError(f"v2_faked backend must be empty or {RECIPE_NAME!r}")
-    paired = _paired_moe.production_case(case, production)
-    return replace(
-        case,
-        workload=paired.workload,
-        config={
-            **paired.config,
-            **{key: case.config[key] for key in _paired_moe.ROUTING_FIELDS},
-            "backend": RECIPE_NAME,
-            "op_name": RECIPE_NAME,
-        },
-        provenance={**paired.provenance, "chain": _chain_provenance()},
-    )
+    return _paired_moe.specialize_physical(case, production, RECIPE_NAME, _chain_provenance())
 
 
 def validate(case: CaseSpec) -> None:
@@ -108,32 +94,12 @@ def check_injection_boundary(modeling: ModuleType) -> None:
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     modeling = _paired_moe.import_modeling(production._MODELING, RECIPE_NAME)
     check_injection_boundary(modeling)
-    paired = _paired_moe.production_run(run, production)
-    handle = _paired_moe.build_production(production, RECIPE_NAME, paired, ctx)
-    info = handle.introspection
-    return replace(
-        handle,
-        introspection={
-            **info,
-            "actual_backend": RECIPE_NAME,
-            "op_name": RECIPE_NAME,
-            "chain": _chain_provenance(),
-            "actual_config": {
-                **info["actual_config"],
-                "backend": RECIPE_NAME,
-                "routing_mode": "forced",
-                "production_candidate_id": paired.candidate_id,
-            },
-        },
-    )
+    return _paired_moe.build_physical(run, ctx, production, _chain_provenance())
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
-    paired = _paired_moe.production_run(run, production)
-    inputs = production.make_inputs(paired, handle, ctx)
-    rows_by_src, routing = materialize_routing(run.case)
-    return _paired_moe.stage_routing(
-        inputs, handle, ctx, ids=rows_by_src[ctx.rank], routing=routing, paired=paired
+    return _paired_moe.physical_inputs(
+        run, handle, ctx, production, "production_rubin_one_sided_ep_a2a"
     )
 
 

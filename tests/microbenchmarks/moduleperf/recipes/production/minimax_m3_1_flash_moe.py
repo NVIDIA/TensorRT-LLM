@@ -153,25 +153,27 @@ def _moe_geometry() -> dict[str, Any]:
 
 
 def specialize(case: CaseSpec) -> CaseSpec:
+    return specialize_m31(case, RECIPE_NAME, chain_provenance())
+
+
+def specialize_m31(case: CaseSpec, name: str, chain_info: dict[str, Any]) -> CaseSpec:
     config = dict(case.config)
-    if config["backend"] not in {"", RECIPE_NAME}:
-        raise ValueError(
-            f"v2_module backend must be empty or {RECIPE_NAME!r}; got {config['backend']!r}"
-        )
+    if config["backend"] not in {"", name}:
+        raise ValueError(f"v2_module backend must be empty or {name!r}; got {config['backend']!r}")
     if (config["routing_mode"] or "native") != "native" or config["expert_pattern"]:
         raise ValueError(
             "the MiniMax-M3.1 Flash production MoE routes natively; "
             "use routing_mode=native and no expert_pattern"
         )
     if case.model != MODEL:
-        raise ValueError(f"{RECIPE_NAME} serves model {MODEL!r}, got {case.model!r}")
+        raise ValueError(f"{name} serves model {MODEL!r}, got {case.model!r}")
     geometry = types.SimpleNamespace(**_moe_geometry())
     _validate_parallel_geometry(config, geometry, allow_tp=True)
     cfg = PRETRAINED_CONFIG
     config.update(
         {
-            "backend": RECIPE_NAME,
-            "op_name": RECIPE_NAME,
+            "backend": name,
+            "op_name": name,
             "routing_mode": "native",
             "routed_scaling_factor": cfg["routed_scaling_factor"],
             "swiglu_alpha": cfg["swiglu_alpha"],
@@ -185,7 +187,7 @@ def specialize(case: CaseSpec) -> CaseSpec:
     workload.update(_moe_geometry())
     provenance = dict(case.provenance)
     provenance["geometry_source"] = f"{_FAMILY}/m31_weights.py:MiniMaxM31Weights.dims"
-    provenance["chain"] = chain_provenance()
+    provenance["chain"] = chain_info
     return replace(case, config=config, workload=workload, provenance=provenance)
 
 

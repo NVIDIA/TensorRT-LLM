@@ -103,16 +103,30 @@ def _check_target(modeling: Any) -> dict[str, Any]:
 
 
 def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
+    return build_dep16(run, ctx, RECIPE, chain_provenance(), _check_target, _context_workspace)
+
+
+def build_dep16(
+    run: RunSpec,
+    ctx: RunContext,
+    recipe: SubgraphRecipe,
+    provenance: dict[str, Any],
+    check_target: Callable,
+    check_workspace: Callable,
+) -> ModuleHandle:
     modeling = importlib.import_module(_MODELING)
-    geometry = _check_target(modeling)
+    geometry = check_target(modeling)
+    role = run.case.config["server_role"]
     counts = tuple(_tokens_for_rank(run.case, rank) for rank in range(WORLD_SIZE))
     local_rows = counts[ctx.rank]
     # Validate the wheel's step interface before allocating the collective workspace.
     try:
-        step = kimi._step(modeling, local_rows, all_rank_num_tokens=counts)
+        step = kimi._step(
+            modeling, local_rows, generation=role == "generation", all_rank_num_tokens=counts
+        )
     except (AttributeError, TypeError) as exc:
         raise RuntimeError(
-            f"version_incompatible:CompositionMismatch: {RECIPE_NAME}: "
+            f"version_incompatible:CompositionMismatch: {recipe.name}: "
             f"production _Step interface changed: {exc}"
         ) from exc
     weights = importlib.import_module(_WEIGHTS)
@@ -125,9 +139,14 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
         weights,
         geometry,
         mapping,
-        RECIPE_NAME,
-        runtime_config={"max_num_tokens": max_rows, "use_low_precision_moe_combine": False},
-        runtime_levers=modeling._levers(kimi.ROLE),
+        recipe.name,
+        role=role,
+        runtime_config={
+            "max_num_tokens": max_rows,
+            "moe_max_num_tokens": max_rows * WORLD_SIZE,
+            "use_low_precision_moe_combine": False,
+        },
+        runtime_levers=modeling._levers(role),
     )
     d = core.dims
     if (d.dense_inter, d.latent) != (
@@ -136,6 +155,40 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     ):
         raise ProductionGeometryMismatch("unexpected DEP16 production dense or latent width")
     rt = modeling._build_runtime(core)
+    workspace = check_workspace(rt, ctx, geometry, d, max_rows)
+    return ModuleHandle(
+        module=modeling,
+        state={"layer": layer, "rt": rt, "step": step, "weight_seed": seed},
+        introspection={
+            "actual_backend": recipe.name,
+            "op_name": recipe.name,
+            "num_chunks": 1,
+            "chain": provenance,
+            "weight_provenance": kimi.weight_provenance(
+                recipe, _WEIGHTS, f"{_TARGET_NAME}/weights.py"
+            ),
+            "parallel_mapping": _parallel_mapping(
+                config=run.case.config, world_size=ctx.world_size, ep_rank=ctx.rank, tp_rank=0
+            ),
+            "weight_shapes": {k: tuple(v.shape) for k, v in core.w.items() if k != "embed"},
+            "actual_config": {
+                "backend": recipe.name,
+                "server_role": role,
+                "moe_layer": kimi.MOE_LAYER,
+                "local_expert_offset": d.expert_offset,
+                "local_num_experts": d.local_experts,
+                "local_intermediate_size": d.moe_inter,
+                "shared_intermediate": d.shared_inter,
+                "weight_seed": seed,
+                **workspace,
+            },
+        },
+    )
+
+
+def _context_workspace(
+    rt: Any, ctx: RunContext, geometry: dict[str, Any], d: Any, max_rows: int
+) -> dict[str, Any]:
     ws = rt.a2a
     if rt.megamoe is not None or ws is None:
         raise ProductionCompositionMismatch("DEP16 runtime did not create a context all-to-all")
@@ -162,34 +215,7 @@ def build(run: RunSpec, ctx: RunContext) -> ModuleHandle:
     )
     if tuple(a2a.values()) != expected:
         raise ProductionGeometryMismatch(f"DEP16 production all-to-all geometry changed: {a2a}")
-    return ModuleHandle(
-        module=modeling,
-        state={"layer": layer, "rt": rt, "step": step, "weight_seed": seed},
-        introspection={
-            "actual_backend": RECIPE_NAME,
-            "op_name": RECIPE_NAME,
-            "num_chunks": 1,
-            "chain": chain_provenance(),
-            "weight_provenance": kimi.weight_provenance(
-                RECIPE, _WEIGHTS, f"{_TARGET_NAME}/weights.py"
-            ),
-            "parallel_mapping": _parallel_mapping(
-                config=run.case.config, world_size=ctx.world_size, ep_rank=ws.ep_rank, tp_rank=0
-            ),
-            "weight_shapes": {k: tuple(v.shape) for k, v in core.w.items() if k != "embed"},
-            "actual_config": {
-                "backend": RECIPE_NAME,
-                "server_role": kimi.ROLE,
-                "moe_layer": kimi.MOE_LAYER,
-                "local_expert_offset": d.expert_offset,
-                "local_num_experts": d.local_experts,
-                "local_intermediate_size": d.moe_inter,
-                "shared_intermediate": d.shared_inter,
-                "weight_seed": seed,
-                "a2a": a2a,
-            },
-        },
-    )
+    return {"a2a": a2a}
 
 
 def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:

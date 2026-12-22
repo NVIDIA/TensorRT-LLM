@@ -125,7 +125,7 @@ def specialize(case: CaseSpec) -> CaseSpec:
 
 
 def specialize_context(
-    case: CaseSpec, name: str, target_path: str, chain: Mapping[str, Any]
+    case: CaseSpec, name: str, target_path: str, chain: Mapping[str, Any], *, role: str = ROLE
 ) -> CaseSpec:
     config = dict(case.config)
     if config["backend"] not in {"", name}:
@@ -144,7 +144,7 @@ def specialize_context(
             "routed_scaling_factor": GEOMETRY["routed_scaling_factor"],
             "local_num_experts": GEOMETRY["num_experts"] // config["moe_ep_size"],
             "local_intermediate_size": GEOMETRY["intermediate_size"] // config["moe_tp_size"],
-            "server_role": ROLE,
+            "server_role": role,
         }
     )
     workload = dict(case.workload)
@@ -439,11 +439,12 @@ def load_context_layer(
     mapping: Any,
     name: str,
     *,
+    role: str = ROLE,
     after_kda: bool = False,
     runtime_config: Mapping[str, Any] | None = None,
     runtime_levers: Any = None,
 ) -> tuple[Any, Any, int]:
-    """Construct one Kimi context MoE from its target's production weight table."""
+    """Construct one Kimi MoE from its target's production weight table."""
     import torch
     from torch import nn
 
@@ -451,7 +452,7 @@ def load_context_layer(
 
     cfg = KimiLinearConfig(**text_config_kwargs(geometry, NUM_LAYERS))
     core = _Holder(
-        role=ROLE,
+        role=role,
         vision_config=None,
         model_config=_Holder(
             pretrained_config=cfg,
@@ -525,20 +526,21 @@ class _Holder:
         self.__dict__.update(fields)
 
 
-def _step(modeling: Any, rows: int, **extra: Any) -> Any:
-    """A context step of ``rows`` rows (one request): what ``latent_moe`` reads of ``_Step``."""
+def _step(modeling: Any, rows: int, *, generation: bool = False, **extra: Any) -> Any:
+    """Use one context request or DFlash2 verification with three draft tokens."""
+    rows_per_gen = 4 if generation else 1
     return modeling._Step(
         md=None,
         kda_md=None,
         cache=None,
         position_ids=None,
         num_tokens=rows,
-        num_contexts=1,
-        num_ctx_tokens=rows,
-        num_generations=0,
-        rows_per_gen=1,
+        num_contexts=0 if generation else 1,
+        num_ctx_tokens=0 if generation else rows,
+        num_generations=rows // rows_per_gen if generation else 0,
+        rows_per_gen=rows_per_gen,
         spec_md=None,
-        cuda_graph=False,
+        cuda_graph=generation,
         dsa=None,
         **extra,
     )
@@ -576,7 +578,17 @@ def context_inputs(
             "reference": f"{target_path}/modeling.py latent_moe",
         },
         "routing": {"mode": "native_router", "runner_weights": True},
-        "step": {"num_contexts": 1, "num_ctx_tokens": num_tokens, "cuda_graph": False},
+        "step": (
+            {
+                "num_contexts": 0,
+                "num_ctx_tokens": 0,
+                "num_generations": num_tokens // 4,
+                "rows_per_gen": 4,
+                "cuda_graph": True,
+            }
+            if run.case.config.get("server_role") == "generation"
+            else {"num_contexts": 1, "num_ctx_tokens": num_tokens, "cuda_graph": False}
+        ),
     }
     return InputPack(
         tensors={"hidden_states": hidden_states.to(ctx.device).contiguous()},

@@ -237,6 +237,9 @@ def _collect_kernel_breakdown(
         module_times: Dict[str, List[float]] = {}
         other_times: Dict[str, List[float]] = {}
         for event in profiler.events():
+            # CPU operator events also report inclusive device time.
+            if event.device_type != torch.autograd.DeviceType.CUDA:
+                continue
             device_time = float(getattr(event, "device_time", 0.0) or 0.0)
             if device_time <= 0.0:
                 continue
@@ -246,7 +249,7 @@ def _collect_kernel_breakdown(
             # The L2 flush is the only framework-owned GPU work inside the timed
             # region.  Everything else is attributed to the measured callable;
             # adapter recipes can refine this breakdown with kernel metadata.
-            bucket = other_times if "memset" in name.lower() else module_times
+            bucket = other_times if name.lower().startswith(("memset", "memcpy")) else module_times
             # PyTorch reports device_time in microseconds.
             bucket.setdefault(name, []).append(device_time / 1.0e3)
         return {

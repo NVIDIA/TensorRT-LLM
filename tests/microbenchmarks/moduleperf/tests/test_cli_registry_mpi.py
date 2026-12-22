@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,9 +27,42 @@ from moduleperf.runner.mpi import (
     torchrun_launcher_active,
     uniform_layout_for_world_size,
 )
+from moduleperf.runner.timing import _collect_kernel_breakdown
 from moduleperf.specs import MOE_CSV_COLUMNS
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_eager_kernel_times_exclude_inclusive_cpu_events():
+    events = [
+        SimpleNamespace(device_type="cpu", device_time=40, name="aten::linear"),
+        SimpleNamespace(device_type="cuda", device_time=20, name="gemm"),
+    ]
+    profiler = SimpleNamespace(
+        profile=lambda **kwargs: nullcontext(SimpleNamespace(events=lambda: events)),
+        ProfilerActivity=SimpleNamespace(CUDA="cuda", CPU="cpu"),
+        record_function=lambda name: nullcontext(),
+    )
+    torch = SimpleNamespace(
+        profiler=profiler,
+        cuda=SimpleNamespace(synchronize=lambda: None),
+        autograd=SimpleNamespace(DeviceType=profiler.ProfilerActivity),
+        inference_mode=nullcontext,
+    )
+    data = _collect_kernel_breakdown(lambda: None, torch=torch, l2_buffer=None, iters=1)
+    assert data["module_kernels"] == [{"name": "gemm", "count": 1, "_times": [0.02]}]
+
+
+def test_collect_kernels_requires_explicit_eager(capsys):
+    base = ["--case_file", "cases.csv", "--collect_kernels", "--mode"]
+    with pytest.raises(SystemExit):
+        cli.parse_args([*base, "cuda_graph"])
+    assert "requires --mode eager" in capsys.readouterr().err
+    args = cli.parse_args([*base, "eager", "--output_file", "out.json"])
+    kernel = {"name": "fmha", "_times": [0.01, 0.03]}
+    raw = {"kernel_times_ms": {"module_kernels": [kernel]}}
+    cli._emit_final_payload(args, {"results": [{"status": "success", "raw_data": raw}]})
+    assert "CUDA mean 20.000 us (2 calls): fmha" in capsys.readouterr().out
 
 
 def test_registry_routes_all_adapters():

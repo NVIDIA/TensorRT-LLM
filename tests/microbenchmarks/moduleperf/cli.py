@@ -102,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="override timing mode",
     )
     parser.add_argument(
+        "--collect_kernels",
+        action="store_true",
+        help="profile CUDA kernels separately from latency measurement; requires --mode eager",
+    )
+    parser.add_argument(
         "--no_stage_timing",
         action="store_true",
         help=(
@@ -176,7 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    return build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.collect_kernels and args.mode != "eager":
+        parser.error("--collect_kernels requires --mode eager")
+    return args
 
 
 def _row_enabled(value: str) -> bool:
@@ -279,6 +288,8 @@ def _apply_cli_overrides(case: CaseSpec, args: argparse.Namespace) -> CaseSpec:
         timing["mode"] = args.mode
         timing["cuda_graph"] = args.mode == "cuda_graph"
         config["cuda_graph"] = timing["cuda_graph"]
+    if args.collect_kernels:
+        timing["collect_kernels"] = True
     if args.isolation is not None:
         config["isolation"] = args.isolation
     return dataclasses.replace(case, timing=timing, config=config)
@@ -386,6 +397,18 @@ def _emit_final_payload(args: argparse.Namespace, payload: dict[str, Any]) -> No
         for row in payload.get("results", []):
             status = str(row.get("status"))
             counts[status] = counts.get(status, 0) + 1
+            if args.collect_kernels:
+                breakdown = (row.get("raw_data") or {}).get("kernel_times_ms") or {}
+                kernels = breakdown.get("module_kernels") or []
+                if not kernels:
+                    print("No CUDA kernels:", breakdown.get("error", status), flush=True)
+                for kernel in kernels[:10]:
+                    times = kernel["_times"]
+                    print(
+                        f"CUDA mean {1000 * sum(times) / len(times):.3f} us "
+                        f"({len(times)} calls): {kernel['name']}",
+                        flush=True,
+                    )
         print(
             json.dumps(
                 {

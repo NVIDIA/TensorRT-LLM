@@ -196,6 +196,8 @@ def test_synthetic_checkpoint_feeds_every_manifest_key():
     cfg = types.SimpleNamespace(**recipe.TEXT_CONFIG)
     cfg.vocab_size = 8
     cfg.hidden_size = 64
+    cfg.num_attention_heads = 2
+    cfg.head_dim = 8
     cfg.dense_intermediate_size = cfg.shared_intermediate_size = cfg.intermediate_size = 64
     cfg.num_local_experts = 2
     cfg.sparse_attention_config = {"sparse_num_index_heads": 1, "sparse_index_dim": 128}
@@ -225,7 +227,10 @@ def test_synthetic_checkpoint_feeds_every_manifest_key():
     assert ckpt[keys[0]].dtype == torch.float8_e4m3fn and ckpt[keys[0]].shape == (16, 64)
     assert ckpt[keys[1]].dtype == torch.uint8 and ckpt[keys[1]].shape == (16, 2)
     assert ckpt[keys[3]].dtype == torch.float8_e4m3fn and ckpt[keys[3]].shape == (64, 4)
-    assert ckpt[keys[4]].shape == () and ckpt[keys[4]].item() == recipe._INPUT_GLOBAL_SCALE
+    assert ckpt[keys[4]].shape == ()
+    assert (
+        ckpt[keys[4]].item() == torch.tensor(recipe._INPUT_GLOBAL_SCALE, dtype=torch.float32).item()
+    )
     weights_mod.MODEL_WEIGHTS.manifest = lambda core: {
         "x": [(lm + "model.unknown.weight", None, None)]
     }

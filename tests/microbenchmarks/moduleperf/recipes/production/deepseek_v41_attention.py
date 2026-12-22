@@ -411,7 +411,8 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     kv_len = cached + 1
     manager = CSA2CacheManager(
         kv_cache_config=KvCacheConfig(
-            dtype="fp8",
+            # The DEP target reads 528-byte scaled SWA records, not 512-byte E4M3 rows.
+            dtype="fp8_ds_mla",
             enable_block_reuse=False,
             enable_swa_scratch_reuse=False,
             max_gpu_total_bytes=KV_CACHE_BYTES,

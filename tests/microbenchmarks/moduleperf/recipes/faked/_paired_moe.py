@@ -51,6 +51,65 @@ def production_run(run: RunSpec, recipe: ModuleType) -> RunSpec:
     )
 
 
+def specialize_physical(
+    case: CaseSpec, production: ModuleType, name: str, chain: dict[str, Any]
+) -> CaseSpec:
+    if case.config["backend"] not in {"", name}:
+        raise ValueError(f"v2_faked backend must be empty or {name!r}")
+    paired = production_case(case, production)
+    return replace(
+        case,
+        workload=paired.workload,
+        config={
+            **paired.config,
+            **{k: case.config[k] for k in ROUTING_FIELDS},
+            "backend": name,
+            "op_name": name,
+        },
+        provenance={**paired.provenance, "chain": chain},
+    )
+
+
+def build_physical(
+    run: RunSpec,
+    ctx: RunContext,
+    production: ModuleType,
+    chain: dict[str, Any],
+    *,
+    modeling_path: str | None = None,
+) -> ModuleHandle:
+    name = run.case.recipe
+    paired = production_run(run, production)
+    handle = build_production(production, name, paired, ctx, modeling_path=modeling_path)
+    info = handle.introspection
+    return replace(
+        handle,
+        introspection={
+            **info,
+            "actual_backend": name,
+            "op_name": name,
+            "chain": chain,
+            "actual_config": {
+                **info["actual_config"],
+                "backend": name,
+                "routing_mode": "forced",
+                "production_candidate_id": paired.candidate_id,
+            },
+        },
+    )
+
+
+def physical_inputs(
+    run: RunSpec, handle: ModuleHandle, ctx: RunContext, production: ModuleType, transport: str
+) -> InputPack:
+    paired = production_run(run, production)
+    inputs = production.make_inputs(paired, handle, ctx)
+    rows_by_src, routing = physical_routing(run.case, transport)
+    return stage_routing(
+        inputs, handle, ctx, ids=rows_by_src[ctx.rank], routing=routing, paired=paired
+    )
+
+
 def validate_physical_routing(case: CaseSpec, *, allow_hotspot: bool = False) -> None:
     name, config = case.recipe, case.config
     if config["routing_mode"] != "forced":
