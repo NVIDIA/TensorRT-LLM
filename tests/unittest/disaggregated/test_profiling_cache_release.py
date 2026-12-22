@@ -372,6 +372,7 @@ def test_sleep_preserves_nixl_progress(
     agent.normalize_backend.side_effect = lambda backend: backend
     monkeypatch.setattr(transfer, "NixlTransferAgent", agent)
     monkeypatch.setenv("TRTLLM_NIXL_KVCACHE_BACKEND", backend)
+    monkeypatch.delenv("UCX_RCACHE_ENABLE", raising=False)
     if threads is None:
         monkeypatch.delenv("TRTLLM_NIXL_NUM_THREADS", raising=False)
     else:
@@ -388,6 +389,13 @@ def test_sleep_preserves_nixl_progress(
     worker._new_agent()
     assert agent.call_args.kwargs["num_threads"] == expected_threads
     assert agent.call_args.kwargs.get("enable_kv_sleep", False) is kv_enabled
+    if kv_enabled:
+        assert agent.call_args.kwargs["engine_config"] == "RCACHE_ENABLE=n"
+        monkeypatch.setenv("UCX_RCACHE_ENABLE", "try")
+        with pytest.raises(ValueError, match="UCX_RCACHE_ENABLE"):
+            worker._new_agent()
+    else:
+        assert "engine_config" not in agent.call_args.kwargs
 
 
 @pytest.mark.parametrize("budget,expires", [(0.15, True), (120.0, False)])

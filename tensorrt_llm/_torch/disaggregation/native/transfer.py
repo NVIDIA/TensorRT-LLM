@@ -7382,6 +7382,11 @@ def _create_nixl_agent(
         resolved_num_workers = num_threads + num_workers
     kwargs = {}
     if enable_kv_sleep:
+        # UCX's registration cache can retain exported VMM file descriptors after
+        # deregistration. NIXL gives environment overrides priority over engine_config.
+        if os.environ.get("UCX_RCACHE_ENABLE", "n").lower() not in ("n", "no", "off", "0"):
+            raise ValueError("enable_kv_sleep requires UCX_RCACHE_ENABLE unset or disabled")
+        kwargs["engine_config"] = "RCACHE_ENABLE=n"
         kwargs["enable_kv_sleep"] = True
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])

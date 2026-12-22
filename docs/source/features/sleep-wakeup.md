@@ -315,6 +315,11 @@ including resident peers. The sleeping worker checks its own setting at startup
 and each known context rank's progress mode before release. Weights-only sleep
 does not require this opt-in or a change to the default eight UCX threads.
 
+Leave `UCX_RCACHE_ENABLE` unset or set it to `n` on workers that release KV.
+The KV-sleep agent disables its UCX registration cache so exported CUDA file
+descriptors cannot keep the old pools allocated after deregistration. An
+environment setting that enables caching overrides the agent and is rejected.
+
 Drain both sides before calling `release(["kv_cache"])`. The worker fences
 transfers and keeps its agent, auxiliary registrations and listeners resident.
 A busy resource can refuse release before unmapping and reopen admission.
