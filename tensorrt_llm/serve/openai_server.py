@@ -4377,6 +4377,8 @@ class OpenAIServer:
 
         input_started = _start_input_processing()
         try:
+            ensure_request_chat_template_allowed(
+                request, self.allow_request_chat_template)
             if request.background:
                 logger.warning(
                     "Request.background is not supported yet, will fallback to foreground processing."

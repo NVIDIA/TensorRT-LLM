@@ -587,6 +587,7 @@ def _server_up_to_preprocess(monkeypatch):
     server.processor = None
     server.multimodal_server_config = None
     server.chat_template = None
+    server.allow_request_chat_template = False
     server.tool_parser = None
     server.metrics_collector = None
     server.generator = SimpleNamespace(
