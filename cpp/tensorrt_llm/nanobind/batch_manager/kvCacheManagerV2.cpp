@@ -39,6 +39,7 @@
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
 #include "tensorrt_llm/common/envUtils.h"
+#include "tensorrt_llm/common/logger.h"
 
 #include <algorithm>
 #include <cassert>
@@ -3836,13 +3837,27 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                             nb::gil_scoped_acquire acquire;
                             return !isCancelled.is_none() && nb::cast<bool>(isCancelled());
                         };
-                        self->prefetchReuse(
-                            std::move(reuseScope), view, kv::kHotLevel, knownNoDigest, domainId, &progress);
+                        try
+                        {
+                            self->prefetchReuse(
+                                std::move(reuseScope), view, kv::kHotLevel, knownNoDigest, domainId, &progress);
+                        }
+                        catch (kv::RemoteMemError const& error)
+                        {
+                            // A retired remote tier does not undo earlier batches. Keep their
+                            // reservation until the request claims or cancels the prefetch.
+                            if (progress.submittedPages == 0)
+                            {
+                                throw;
+                            }
+                            TLLM_LOG_WARNING("Partial KV prefetch: %s", error.what());
+                        }
                         // Only this helper waits. No GIL or manager lock is held here.
                         if (progress.completion)
                         {
                             progress.completion->synchronize();
                         }
+                        KVCM2_REJECT_IF_POISONED();
                         return progress.submittedPages;
                     });
             },
