@@ -2553,6 +2553,27 @@ class TestKvCacheManagerV2AutoResolution:
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is False
 
+        v1_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                use_kv_cache_manager_v2="auto",
+                disagg_gen_prealloc_tokens=96,
+            ),
+        )
+        with pytest.raises(ValueError,
+                           match="disagg_gen_prealloc_tokens requires"):
+            _resolve_kv_cache_manager_v2_auto(v1_args)
+
+        v2_args = TorchLlmArgs(
+            model="/tmp/dummy_model",
+            kv_cache_config=KvCacheConfig(
+                use_kv_cache_manager_v2="auto",
+                disagg_gen_prealloc_tokens=96,
+            ),
+        )
+        _resolve_kv_cache_manager_v2_auto(v2_args, self._PreferV2)
+        assert v2_args.kv_cache_config.use_kv_cache_manager_v2 is True
+
     @pytest.mark.parametrize(
         ("backend", "runtime"),
         [
@@ -2572,6 +2593,20 @@ class TestKvCacheManagerV2AutoResolution:
         _resolve_kv_cache_manager_v2_auto(llm_args, self._PreferV2)
 
         assert llm_args.kv_cache_config.use_kv_cache_manager_v2 is False
+
+        if (backend, runtime) == ("NIXL", "CPP"):
+            demoted = TorchLlmArgs(
+                model="/tmp/dummy_model",
+                kv_cache_config=KvCacheConfig(
+                    use_kv_cache_manager_v2="auto",
+                    disagg_gen_prealloc_tokens=96,
+                ),
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend=backend, transceiver_runtime=runtime),
+            )
+            with pytest.raises(ValueError,
+                               match="disagg_gen_prealloc_tokens requires"):
+                _resolve_kv_cache_manager_v2_auto(demoted, self._PreferV2)
 
     def test_auto_v2_keeps_python_nixl_preference(self):
         llm_args = TorchLlmArgs(
@@ -8460,20 +8495,31 @@ class TestDwdpLaunch:
                          skip_tokenizer_init=True,
                          dwdp_config=DwdpConfig(**_DWDP_ATTACHED))
 
-    @pytest.mark.parametrize(("dwdp", "fields"), [
-        (_DWDP_EXPERT, {}),
-        (_DWDP_EXPERT, _ATTENTION_DP),
-        (_DWDP_EXPERT, dict(disable_overlap_scheduler=False)),
-        (_DWDP_ATTACHED, {}),
-        (_DWDP_STANDALONE, _ATTENTION_DP),
-        (_DWDP_STANDALONE, dict(**_ATTENTION_DP,
-                                disable_overlap_scheduler=False)),
-    ],
-                             ids=[
-                                 "expert", "expert-attention_dp",
-                                 "expert-overlap_scheduler", "attached",
-                                 "standalone", "standalone-overlap_scheduler"
-                             ])
+    @pytest.mark.parametrize(
+        ("dwdp", "fields"), [
+            (_DWDP_EXPERT, {}),
+            (_DWDP_EXPERT, _ATTENTION_DP),
+            (_DWDP_EXPERT, dict(disable_overlap_scheduler=False)),
+            (_DWDP_ATTACHED, {}),
+            (_DWDP_STANDALONE, _ATTENTION_DP),
+            (_DWDP_STANDALONE,
+             dict(**_ATTENTION_DP, disable_overlap_scheduler=False)),
+            (_DWDP_STANDALONE,
+             dict(context_parallel_size=8,
+                  cp_config=CpConfig(cp_type=CpType.ULYSSES),
+                  disable_overlap_scheduler=False)),
+            (_DWDP_STANDALONE,
+             dict(context_parallel_size=8,
+                  cp_config=CpConfig(cp_type=CpType.ULYSSES),
+                  disable_overlap_scheduler=False,
+                  speculative_config=DSparkDecodingConfig(
+                      max_draft_len=4, context_kv_only=True))),
+        ],
+        ids=[
+            "expert", "expert-attention_dp", "expert-overlap_scheduler",
+            "attached", "standalone", "standalone-overlap_scheduler",
+            "standalone-ulysses", "standalone-ulysses-dspark-context-kv-only"
+        ])
     def test_accepted_launches(self, dwdp: dict, fields: dict) -> None:
         self._check(dwdp, **fields)
 
@@ -8526,14 +8572,46 @@ class TestDwdpLaunch:
          "requires lora_config=None, but lora_config is set"),
         (_DWDP_ATTACHED,
          dict(speculative_config=MTPDecodingConfig(max_draft_len=1)),
-         "requires speculative_config=None, but speculative_config is set"),
+         "requires speculative_config=None or a DSpark drafter with "
+         "context_kv_only=True, but speculative_config is a MTPDecodingConfig"),
+        (_DWDP_STANDALONE,
+         dict(**_ATTENTION_DP,
+              speculative_config=DSparkDecodingConfig(max_draft_len=4)),
+         "requires speculative_config=None or a DSpark drafter with "
+         "context_kv_only=True, but speculative_config is a "
+         "DSparkDecodingConfig with context_kv_only=False"),
+        (_DWDP_STANDALONE,
+         dict(**_ATTENTION_DP,
+              speculative_config=DFlashDecodingConfig(max_draft_len=4)),
+         "requires speculative_config=None or a DSpark drafter with "
+         "context_kv_only=True, but speculative_config is a "
+         "DFlashDecodingConfig"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, enable_locality_domains=True),
          "requires enable_locality_domains=False, but "
          "enable_locality_domains=True"),
         (_DWDP_STANDALONE, dict(**_ATTENTION_DP, pipeline_parallel_size=2),
          "requires pipeline_parallel_size=1, but pipeline_parallel_size=2"),
-        (_DWDP_STANDALONE, dict(**_ATTENTION_DP, context_parallel_size=2),
-         "requires context_parallel_size=1, but context_parallel_size=2"),
+        (_DWDP_STANDALONE,
+         dict(**_ATTENTION_DP,
+              context_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.ULYSSES)),
+         "requires enable_attention_dp=False with Ulysses context parallelism "
+         "(the dense group is the context-parallel group), but "
+         "enable_attention_dp=True"),
+        (_DWDP_STANDALONE, dict(context_parallel_size=2),
+         "requires cp_config.cp_type=ULYSSES with context_parallel_size > 1, "
+         "but cp_config.cp_type=None"),
+        (_DWDP_STANDALONE,
+         dict(context_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.HELIX)),
+         "requires cp_config.cp_type=ULYSSES with context_parallel_size > 1"),
+        (_DWDP_STANDALONE,
+         dict(context_parallel_size=2,
+              tensor_parallel_size=2,
+              cp_config=CpConfig(cp_type=CpType.ULYSSES)),
+         "requires tensor_parallel_size=1 with Ulysses context parallelism"),
+        (_DWDP_STANDALONE, dict(**_ATTENTION_DP, context_parallel_size=0),
+         "requires context_parallel_size >= 1, but context_parallel_size=0"),
     ],
                              ids=[
                                  "attached-tensor_parallel",
@@ -8543,8 +8621,12 @@ class TestDwdpLaunch:
                                  "cuda_graph_config", "torch_compile_config",
                                  "prefill_cuda_graph_backend", "sleep_config",
                                  "lora_config", "speculative_config",
+                                 "dspark-without-context-kv-only",
+                                 "dflash-speculative-config",
                                  "enable_locality_domains", "pipeline_parallel",
-                                 "context_parallel"
+                                 "ulysses-with-attention_dp",
+                                 "cp-without-cp_config", "non-ulysses-cp",
+                                 "ulysses-with-tp", "nonpositive-cp"
                              ])
     def test_dense_dwdp_requirements(self, dwdp: dict, fields: dict,
                                      error: str) -> None:
@@ -8599,3 +8681,38 @@ def test_auto_v1_warns_when_completion_reservation_cannot_take_effect() -> None:
     assert args.kv_cache_config.enable_disagg_completion_reservation is False
     reloaded = KvCacheConfig.model_validate(args.kv_cache_config.model_dump())
     assert reloaded.use_kv_cache_manager_v2 is False
+
+
+@pytest.mark.cpu_only
+class TestKvCacheConnectorAdmissionQuery:
+    """kv_connector_config.admission_query: admission-time connector queries."""
+
+    @staticmethod
+    def _config(**kwargs):
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+        return KvCacheConnectorConfig(connector="mooncake-store", **kwargs)
+
+    def test_off_by_default(self) -> None:
+        assert self._config().admission_query is None
+
+    def test_empty_mapping_enables_page_booking_only(self) -> None:
+        admission = self._config(admission_query={}).admission_query
+        # {} admits no chunk uncharged and has no other setting.
+        assert admission.model_dump() == {"max_uncharged_parks": 0}
+
+    def test_round_trip(self) -> None:
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+        config = self._config(admission_query={"max_uncharged_parks": 4})
+        dumped = config.model_dump()
+        assert dumped["admission_query"] == {"max_uncharged_parks": 4}
+        restored = KvCacheConnectorConfig.model_validate_json(
+            config.model_dump_json())
+        assert restored.admission_query == config.admission_query
+
+    def test_negative_parks_are_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_uncharged_parks"):
+            self._config(admission_query={"max_uncharged_parks": -1})
+
+    def test_unknown_key_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_parks"):
+            self._config(admission_query={"max_parks": 1})

@@ -258,7 +258,12 @@ and MXFP8 operands, including aliasing and non-empty `rope_table`. It then
 calls the CuTe DSL kernel (`attention/kernels/blackwell/sparse_mla/`). BF16
 fallback calls require a packed contiguous BF16 output. Calls with
 `output_mxfp8` enabled invoke CuTe with `epi="rope_mxfp8"` directly on the
-grouped MXFP8 buffers. When `module.py` enables `output_mxfp8` (eight local `o_a`
+grouped MXFP8 buffers. On SM103, the CuTe fallback uses direct stores for
+32-byte-aligned MXFP8 output. It uses the TMA kernel for 16-byte-only alignment.
+The stock backend and Modeling V2 stage the bank before each call.
+Staging clears `prepared_counter` on every replay, so dynamic attention can
+wait on the producer without a separate reset. Standalone launcher calls
+clear their own counters. When `module.py` enables `output_mxfp8` (eight local `o_a`
 groups, contiguous `int32` positions, a compatible `_o_a_mxfp8_scale`,
 non-small batch size, and non-NeoX RoPE), the core writes the grouped MXFP8
 `o_a` input directly; otherwise it writes BF16 (trading ~8–13% layer latency
@@ -871,6 +876,15 @@ complete forward, including repeated graph warmup calls.
 Set outer metadata's `is_cuda_graph` before warmup, and warm the standard
 forward before capture. Host prepare refreshes persistent device metadata
 before replay. Calls and replays sharing metadata must remain serialized.
+
+With block reuse off and `max_num_tokens <= 4096`, CSA2 eager and graph
+metadata can use the manager's SWA tables as `kv_cache_block_offsets` of
+shape `[local_layers, sequences, 1, blocks]` if all layers and rows fit.
+The largest configured decode graph bounds shared page tables, up to the
+request limit. Without a graph limit, the request limit applies.
+Shared token buffers, staging pools and scratch use this bound times the
+verification width, capped by the token budget. Larger shapes use separate storage.
+Serialize access to the manager and prepare each bucket immediately before its own replay.
 PrimTS plans live in each query tile's `fmha_plan_caches["csa2_prims_ts"]` and
 must be warmed before capture; a cold captured profile is rejected. The row
 count selects compile-time split-KV and reduction-topology kernel variants, so

@@ -1452,6 +1452,8 @@ class KvCacheCreator:
             kv_cache_config.remote_cache_config is not None,
             "defer_generation_only_release":
             kv_cache_config.defer_generation_only_release,
+            "disagg_gen_prealloc_tokens":
+            kv_cache_config.disagg_gen_prealloc_tokens > 0,
         }
         for field, is_set in used_fields.items():
             if is_set and not self._is_kv_cache_manager_v2:
@@ -1473,6 +1475,12 @@ class KvCacheCreator:
                 "without a cache transceiver: only the generation-only "
                 "requests of a disaggregated generation server are released "
                 "late.")
+        if (kv_cache_config.disagg_gen_prealloc_tokens > 0
+                and not self._is_disagg):
+            logger.warning(
+                "kv_cache_config.disagg_gen_prealloc_tokens has no effect "
+                "without a cache transceiver: only disaggregated generation "
+                "servers preallocate tokens on admission.")
 
     @property
     def _is_agg_helix(self) -> bool:
@@ -2889,6 +2897,7 @@ class KvCacheCreator:
                     f"{os.environ['TRTLLM_DISAGG_SHARED_DRAFT_KV']} resolved to a "
                     f"separate draft KV cache, because {self._dflash_unify_blocker()}."
                 )
+        hooks = runtime_hooks_of(self._model_engine.model)
         kv_cache_manager = _create_kv_cache_manager(
             model_engine=self._model_engine,
             kv_cache_manager_cls=kv_cache_manager_cls,
@@ -2898,8 +2907,8 @@ class KvCacheCreator:
             max_seq_len=self._max_seq_len,
             max_batch_size=self._max_batch_size,
             gen_preemption_headroom=self._gen_preemption_headroom,
-            gen_completion_reservation=runtime_hooks_of(
-                self._model_engine.model).disagg_gen_completion_reservation,
+            gen_completion_reservation=hooks.disagg_gen_completion_reservation,
+            numa_local_pinned_buffers=hooks.numa_local_pinned_buffers,
             spec_config=self._speculative_config,
             sparse_attention_config=self._sparse_attention_config,
             max_num_tokens=self._max_num_tokens,
@@ -4128,6 +4137,8 @@ class KvCacheCreator:
                 f"(target pool uses {self._tokens_per_block}).")
         draft_kv_cache_manager = _create_kv_cache_manager(
             model_engine=None,
+            numa_local_pinned_buffers=runtime_hooks_of(
+                self._model_engine.model).numa_local_pinned_buffers,
             max_cuda_graph_batch_size=self._model_engine.
             max_cuda_graph_batch_size,
             kv_cache_manager_cls=draft_kv_cache_manager_cls,
@@ -4876,8 +4887,17 @@ class KvCacheCreator:
             # configured cold-page provider against the unstripped config so estimation's
             # stripped offload budgets do not suppress a tier-dependent codec factory.
             if not self._cold_page_codec_provider_built:
-                self._cold_page_codec_provider = model_codec(
+                provider = model_codec(
                     getattr(self, "_kv_cache_config", None) or kv_cache_config)
+                if (isinstance(provider, KVCacheCompressionManager) and
+                        not provider.cold_page_codec_supports_disagg_generation
+                        and self._is_disagg
+                        and _disagg_role(self._llm_args) == "generation"):
+                    logger.warning(
+                        f"Skipping {provider.config.algorithm} cold-page codec on a "
+                        "disaggregated generation worker")
+                    provider = None
+                self._cold_page_codec_provider = provider
                 self._cold_page_codec_provider_built = True
             return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":
@@ -5068,6 +5088,13 @@ class KvCacheCreator:
         remote_config = self._kv_cache_config.remote_cache_config
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
+            return
+        from .kv_cache.kv_cache_manager_v2 import (_donor_ranks,
+                                                   _donor_skipped_for_rank)
+        if _donor_skipped_for_rank(self._mapping, remote_config):
+            logger.info(f"KVCM2 remote donor: skipping early donation on rank "
+                        f"{self._mapping.rank} (not in donor.ranks="
+                        f"{sorted(_donor_ranks(remote_config) or ())})")
             return
         from .kv_cache.remote_donor import start_donation
         kv_config = self._kv_cache_config
@@ -5363,6 +5390,7 @@ def _create_kv_cache_manager(
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
+        numa_local_pinned_buffers: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5544,6 +5572,8 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
         manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict
+        if numa_local_pinned_buffers:
+            manager_extra_kwargs["numa_local_pinned_buffers"] = True
         manager_extra_kwargs.update(draft_cache_kwargs)
         # Vocab size also enables multimodal event decoding and its per-block
         # digest scan. Leave it unset for text-only engines. Without an engine
@@ -6417,6 +6447,12 @@ def create_py_executor_resources(
         enable_prefix_aware_scheduling = (
             scheduler_config.enable_prefix_aware_scheduling
             if scheduler_config is not None else True)
+        # Admission-time connector queries, or None when off. The executor
+        # checks the connector, the overlap scheduler and attention DP once the
+        # connector is bound.
+        kv_connector_config = getattr(llm_args, "kv_connector_config", None)
+        admission = (kv_connector_config.admission_query
+                     if kv_connector_config is not None else None)
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
@@ -6461,6 +6497,7 @@ def create_py_executor_resources(
             context_demotion_probe=(is_disagg
                                     and _disagg_role(llm_args) == "context"
                                     and not mapping.enable_attention_dp),
+            connector_admission=admission,
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):

@@ -1597,6 +1597,286 @@ def test_beam_search_cba_insert_and_slots() -> None:
     assert not m.cba.batch_dones[0].item()
     assert (m.finished_beams[0] == FinishReason.NOT_FINISHED.value).all()
 
+    # Verify fused Triton stage-1 (vocab >= 1024) + fused Triton CBA step match
+    # the eager/compiled reference on CUDA across EOS insertion, harvest latch,
+    # diversity_rate, and length_penalty.
+    if torch.cuda.is_available():
+        K_cu, vocab_cu, end_cu = 4, 4103, 7
+        # Use distinct per-slot prompt lengths with seq_slots=[2, 0] so any
+        # batch-vs-slot indexing bug on prompt_lens diverges from reference.
+        slot_prompt_lens = {2: 6, 0: 3}
+        slot_seq_lens = {2: 10, 0: 8}
+        m_ref = _make_cba_metadata(max_batch=3,
+                                   K=K_cu,
+                                   attn_len=32,
+                                   snap_len=16,
+                                   seq_len=10,
+                                   prompt_len=6,
+                                   end_id=end_cu,
+                                   batch=2)
+        m_ref.seq_slots = torch.tensor([2, 0], dtype=torch.int64)
+        m_ref.seq_lens = torch.tensor([slot_seq_lens[2], slot_seq_lens[0]],
+                                      dtype=torch.int32)
+        for slot, p_len in slot_prompt_lens.items():
+            m_ref.cba.prompt_lens[slot] = p_len
+        for s_idx, slot in enumerate((2, 0)):
+            p_len = slot_prompt_lens[slot]
+            s_len = slot_seq_lens[slot]
+            g_len = s_len - p_len
+            for b in range(K_cu):
+                m_ref.cache_indirection[slot, b, :] = (b + s_idx) % K_cu
+                m_ref.cba.original_tokens[slot, b, p_len:s_len] = (
+                    100 * (slot + 1) + 10 * b +
+                    torch.arange(g_len, dtype=torch.int32))
+                m_ref.cba.original_log_probs[slot, b, p_len:s_len] = (
+                    -0.1 * (b + 1) - 0.01 * torch.arange(g_len))
+            m_ref.cum_log_probs[slot] = torch.tensor([-0.5, -1.0, -1.5, -2.0])
+        m_ref.pending_harvest[0, 1] = True  # exercise harvest path on slot 0
+
+        torch.manual_seed(123)
+        logits_cu = torch.randn((2 * K_cu, vocab_cu),
+                                dtype=torch.float32,
+                                device="cpu")
+        logits_cu[0, end_cu] = 12.0  # slot 2 beam 0 triggers EOS pool insertion
+
+        def _move_meta(meta, dev):
+            from dataclasses import replace
+            cba_m = replace(
+                meta.cba,
+                end_ids=meta.cba.end_ids.to(dev),
+                prompt_lens=meta.cba.prompt_lens.to(dev),
+                original_tokens=meta.cba.original_tokens.to(dev),
+                batch_dones=meta.cba.batch_dones.to(dev),
+                cba_tokens=meta.cba.cba_tokens.to(dev),
+                cba_cum_log_probs=meta.cba.cba_cum_log_probs.to(dev),
+                cba_normed_scores=meta.cba.cba_normed_scores.to(dev),
+                cba_lengths=meta.cba.cba_lengths.to(dev),
+                cba_caps=meta.cba.cba_caps.to(dev),
+                original_log_probs=meta.cba.original_log_probs.to(dev),
+                cba_log_probs=meta.cba.cba_log_probs.to(dev),
+            )
+            return replace(
+                meta,
+                cache_indirection=meta.cache_indirection.to(dev),
+                cum_log_probs=meta.cum_log_probs.to(dev),
+                new_log_probs=meta.new_log_probs.to(dev),
+                seq_slots=meta.seq_slots.to(dev),
+                seq_lens=meta.seq_lens.to(dev),
+                finished_beams=meta.finished_beams.to(dev),
+                pending_harvest=meta.pending_harvest.to(dev),
+                predecessor_beams=meta.predecessor_beams.to(dev),
+                beam_idx_arange=meta.beam_idx_arange.to(dev),
+                cba=cba_m,
+            )
+
+        m_ref = _move_meta(m_ref, "cpu")
+        m_gpu = _move_meta(m_ref, "cuda")
+        tok_ref, _ = beam_search_sampling_batch_cba(
+            logits=logits_cu,
+            beam_width_in=K_cu,
+            beam_width_out=K_cu,
+            beam_search_args=m_ref,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=0.8,
+            diversity_rate=0.25,
+            return_probs=False,
+        )
+        tok_gpu, _ = beam_search_sampling_batch_cba(
+            logits=logits_cu.cuda(),
+            beam_width_in=K_cu,
+            beam_width_out=K_cu,
+            beam_search_args=m_gpu,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=0.8,
+            diversity_rate=0.25,
+            return_probs=False,
+        )
+        torch.testing.assert_close(tok_gpu.cpu(), tok_ref, rtol=0, atol=0)
+        torch.testing.assert_close(m_gpu.predecessor_beams.cpu(),
+                                   m_ref.predecessor_beams,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cache_indirection.cpu(),
+                                   m_ref.cache_indirection,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cum_log_probs.cpu(),
+                                   m_ref.cum_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.new_log_probs.cpu(),
+                                   m_ref.new_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.pending_harvest.cpu(),
+                                   m_ref.pending_harvest,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.finished_beams.cpu(),
+                                   m_ref.finished_beams,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_normed_scores.cpu(),
+                                   m_ref.cba.cba_normed_scores,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.cba.batch_dones.cpu(),
+                                   m_ref.cba.batch_dones,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.original_log_probs.cpu(),
+                                   m_ref.cba.original_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        # Empty (-inf) pool slots tie arbitrarily in torch.topk; compare every
+        # populated (finite-score) CBA entry across both EOS and harvest slots.
+        valid_cba = torch.isfinite(m_ref.cba.cba_normed_scores)
+        assert valid_cba[0].any() and valid_cba[2].any()
+        torch.testing.assert_close(m_gpu.cba.cba_lengths.cpu()[valid_cba],
+                                   m_ref.cba.cba_lengths[valid_cba],
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_tokens.cpu()[valid_cba],
+                                   m_ref.cba.cba_tokens[valid_cba],
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_cum_log_probs.cpu()[valid_cba],
+                                   m_ref.cba.cba_cum_log_probs[valid_cba],
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.cba.cba_log_probs.cpu()[valid_cba],
+                                   m_ref.cba.cba_log_probs[valid_cba],
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+        # Verify large common logit offset (1e9) preserves normalization precision in fused stage-1.
+        from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import \
+            fused_beam_log_softmax_topk
+
+        offset_logits = torch.full((1, 1024),
+                                   1.0e9,
+                                   dtype=torch.float32,
+                                   device="cuda")
+        fused_vals, _ = fused_beam_log_softmax_topk(
+            offset_logits,
+            beam_width_in=1,
+            row_stride=1,
+            top_k=2,
+            slots=torch.zeros((1, ), dtype=torch.int64, device="cuda"),
+            cum_log_probs=torch.zeros((1, 1),
+                                      dtype=torch.float32,
+                                      device="cuda"),
+            pending_harvest=torch.zeros((1, 1), dtype=torch.bool,
+                                        device="cuda"),
+        )
+        ref_val = torch.log_softmax(offset_logits.cpu(),
+                                    dim=-1)[:, :2].unsqueeze(1)
+        torch.testing.assert_close(fused_vals.cpu(),
+                                   ref_val,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+    # Non-fp32 logits (bf16/fp16) must promote to float32 inside beam search so
+    # cum_log_probs, CBA scores, and returned softmax stay float32 and match fp32.
+    for lowp_dtype in (torch.bfloat16, torch.float16):
+        m_low = _make_cba_metadata(max_batch=1,
+                                   K=K,
+                                   attn_len=10,
+                                   snap_len=6,
+                                   seq_len=seq_len,
+                                   prompt_len=prompt,
+                                   end_id=end_id,
+                                   batch=1)
+        for b in range(K):
+            m_low.cache_indirection[0, b, :] = b
+            m_low.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        m_low.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+        low_logits = logits.to(lowp_dtype)
+        low_tokens, low_softmax = beam_search_sampling_batch_cba(
+            logits=low_logits,
+            beam_width_in=K,
+            beam_width_out=K,
+            beam_search_args=m_low,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=1.0,
+            return_probs=True,
+        )
+        assert low_softmax is not None and low_softmax.dtype == torch.float32
+        assert m_low.cum_log_probs.dtype == torch.float32
+        assert m_low.cba.cba_cum_log_probs.dtype == torch.float32
+        assert low_tokens[0].tolist() == tokens[0].tolist()
+        torch.testing.assert_close(m_low.cum_log_probs[0],
+                                   m.cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(m_low.cba.cba_cum_log_probs[0],
+                                   m.cba.cba_cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+    # Verify float16 logits promote to float32 before non-unit temperature division
+    # (dividing [60000, 59968] by 0.5 in float16 would overflow to inf/NaN).
+    fp16_overflow_logits = torch.full((K, vocab), -100.0, dtype=torch.float16)
+    fp16_overflow_logits[0, end_id] = 60000.0
+    fp16_overflow_logits[0, 1] = 59968.0
+    fp16_overflow_logits[1, 2] = 60000.0
+    m_fp16_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    m_fp32_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    for meta_t in (m_fp16_t, m_fp32_t):
+        for b in range(K):
+            meta_t.cache_indirection[0, b, :] = b
+            meta_t.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        meta_t.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+    tok_fp16_t, prob_fp16_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits,
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp16_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    tok_fp32_t, prob_fp32_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits.float(),
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp32_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    assert prob_fp16_t is not None and torch.isfinite(prob_fp16_t).all()
+    assert torch.isfinite(m_fp16_t.cum_log_probs[0]).all()
+    assert tok_fp16_t[0].tolist() == tok_fp32_t[0].tolist()
+    torch.testing.assert_close(m_fp16_t.cum_log_probs[0],
+                               m_fp32_t.cum_log_probs[0],
+                               atol=1e-4,
+                               rtol=1e-4)
+    torch.testing.assert_close(prob_fp16_t, prob_fp32_t, atol=1e-4, rtol=1e-4)
+
 
 @_kernel_test
 @pytest.mark.parametrize("early_stopping, expect_done", [(0, True), (2, False)])

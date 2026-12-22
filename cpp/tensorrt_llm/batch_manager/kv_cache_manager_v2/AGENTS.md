@@ -507,7 +507,12 @@ host memory other processes donate (`tensorrt_llm/_torch/pyexecutor/kv_cache/rem
 - `storage/remoteTransfer.h`: the backend interface; `remoteTransferAgent.*`
   (NIXL, one-sided RDMA concluded on the host) and `remoteTransferFabric.*`
   (fabric memory mapped into this process, copied on the caller's stream).
-- Pages move through the pinned page staging ring. A host-concluded transfer
+- The default codec copies hot pools directly to and from mapped fabric chunks.
+  Encoded cold pages can also move directly within one mapped client or between
+  that client and the host tier. Distinct clients use separate staged reads and
+  writes for failure isolation. NIXL and custom codecs also need the pinned
+  page staging ring. Other fabric managers can have a null `mPageStagingManager`.
+- A host-concluded transfer
   that misses its deadline fails the level, and its staging lease stays out of
   use (`mUnquiescedRemoteTransfers`) until `quiesced()`. The extra timeouts in
   `destroy()` share a start time. If a transfer still runs, the manager abandons
