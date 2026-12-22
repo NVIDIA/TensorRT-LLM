@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-#include "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/csrc/blockVerifyFastSm103.h"
+#include "minimax_m3/csrc/m31/blockVerifyFastSm103.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 #include "tensorrt_llm/modeling_v2/common/torchLibrary.h"
 
@@ -57,7 +57,7 @@ int64_t const* draftOperands(at::Tensor const& target, at::Tensor const& draft,
     batch = target.size(0);
     numDrafts = target.size(1) - 1;
     vocab = target.size(2);
-    TORCH_CHECK(numDrafts >= 1 && numDrafts <= kernels::kBlockVerifyMaxDrafts && vocab % 4 == 0,
+    TORCH_CHECK(numDrafts >= 1 && numDrafts <= kernels::minimaxM31::kBlockVerifyMaxDrafts && vocab % 4 == 0,
         "1..16 drafts and a vocabulary that is a multiple of 4");
     TORCH_CHECK(draft.scalar_type() == at::kFloat && draft.dim() == 3 && draft.stride(2) == 1
             && draft.size(1) >= numDrafts && draft.size(2) >= vocab && draft.stride(0) % 4 == 0
@@ -76,42 +76,58 @@ int64_t const* draftOperands(at::Tensor const& target, at::Tensor const& draft,
     return slotIds->data_ptr<int64_t>();
 }
 
+//! The rows' first fixed draft positions (or null: no fixed proposals) after checking them.
+int const* fixedFrom(std::optional<at::Tensor> const& probLens, int64_t batch)
+{
+    if (!probLens.has_value())
+    {
+        return nullptr;
+    }
+    TORCH_CHECK(probLens->scalar_type() == at::kInt && probLens->is_contiguous() && probLens->numel() == batch,
+        "prob_lens must be a contiguous int32 [B] tensor");
+    return probLens->data_ptr<int>();
+}
+
 } // namespace
 
-//! kernels::launchBlockResidual into `residual` [B, K - 1, V] and `flags` [B, K, chunks].
+//! kernels::minimaxM31::launchBlockResidual into `residual` [K - 1, B, V] and `flags` [B, K, chunks].
 void blockResidual(at::Tensor const& target, at::Tensor const& draft, std::optional<at::Tensor> const& slotIds,
-    at::Tensor const& tokens, at::Tensor& residual, at::Tensor& flags)
+    at::Tensor const& tokens, std::optional<at::Tensor> const& probLens, at::Tensor& residual, at::Tensor& flags)
 {
     int64_t batch = 0;
     int64_t numDrafts = 0;
     int64_t vocab = 0;
     int64_t const* slots = draftOperands(target, draft, slotIds, tokens, batch, numDrafts, vocab);
-    int64_t const chunks = (vocab + kernels::kBlockVerifyChunk - 1) / kernels::kBlockVerifyChunk;
+    int const* fixed = fixedFrom(probLens, batch);
+    int64_t const chunks
+        = (vocab + kernels::minimaxM31::kBlockVerifyChunk - 1) / kernels::minimaxM31::kBlockVerifyChunk;
     TORCH_CHECK(residual.scalar_type() == at::kFloat && residual.is_contiguous() && aligned16(residual)
             && residual.numel() == batch * (numDrafts - 1) * vocab,
-        "residual must be a contiguous, 16-byte aligned fp32 [B, K - 1, V] tensor");
+        "residual must be a contiguous, 16-byte aligned fp32 [K - 1, B, V] tensor");
     TORCH_CHECK(
         flags.scalar_type() == at::kByte && flags.is_contiguous() && flags.numel() == batch * numDrafts * chunks,
         "flags must be a contiguous uint8 [B, K, chunks] tensor");
     c10::cuda::CUDAGuard const deviceGuard{target.device()};
-    check(kernels::launchBlockResidual(target.data_ptr<float>(), draft.data_ptr<float>(), slots, draft.stride(0),
-              draft.stride(1), tokens.data_ptr<int>(), residual.data_ptr<float>(), flags.data_ptr<uint8_t>(),
-              static_cast<int>(batch), static_cast<int>(numDrafts), vocab,
+    check(kernels::minimaxM31::launchBlockResidual(target.data_ptr<float>(), draft.data_ptr<float>(), slots,
+              draft.stride(0), draft.stride(1), tokens.data_ptr<int>(), fixed, residual.data_ptr<float>(),
+              flags.data_ptr<uint8_t>(), static_cast<int>(batch), static_cast<int>(numDrafts), vocab,
               at::cuda::getCurrentCUDAStream(target.get_device())),
-        "minimax_m31_tp8_block_residual");
+        "minimax_m31_block_residual");
 }
 
-//! kernels::launchBlockEmit into `weights` [B, V] and `acceptedLen` [B].
+//! kernels::minimaxM31::launchBlockEmit into `weights` [B, V] and `acceptedLen` [B].
 void blockEmit(at::Tensor const& target, at::Tensor const& draft, std::optional<at::Tensor> const& slotIds,
-    at::Tensor const& tokens, at::Tensor const& mass, at::Tensor const& flags, at::Tensor const& seed,
-    at::Tensor const& offset, at::Tensor& weights, at::Tensor& acceptedLen)
+    at::Tensor const& tokens, std::optional<at::Tensor> const& probLens, at::Tensor const& mass,
+    at::Tensor const& flags, at::Tensor const& seed, at::Tensor const& offset, at::Tensor& weights,
+    at::Tensor& acceptedLen)
 {
     int64_t batch = 0;
     int64_t numDrafts = 0;
     int64_t vocab = 0;
     int64_t const* slots = draftOperands(target, draft, slotIds, tokens, batch, numDrafts, vocab);
+    int const* fixed = fixedFrom(probLens, batch);
     TORCH_CHECK(mass.scalar_type() == at::kFloat && mass.is_contiguous() && mass.numel() == batch * (numDrafts - 1),
-        "mass must be a contiguous fp32 [B, K - 1] tensor");
+        "mass must be a contiguous fp32 [K - 1, B] tensor");
     TORCH_CHECK(flags.scalar_type() == at::kByte && flags.is_contiguous(), "flags must be contiguous uint8");
     TORCH_CHECK(seed.scalar_type() == at::kLong && offset.scalar_type() == at::kLong && seed.numel() == batch
             && offset.numel() == batch && seed.is_contiguous() && offset.is_contiguous(),
@@ -122,15 +138,15 @@ void blockEmit(at::Tensor const& target, at::Tensor const& draft, std::optional<
     TORCH_CHECK(acceptedLen.scalar_type() == at::kInt && acceptedLen.is_contiguous() && acceptedLen.numel() == batch,
         "accepted_len must be a contiguous int32 [B] tensor");
     c10::cuda::CUDAGuard const deviceGuard{target.device()};
-    check(kernels::launchBlockEmit(target.data_ptr<float>(), draft.data_ptr<float>(), slots, draft.stride(0),
-              draft.stride(1), tokens.data_ptr<int>(), mass.data_ptr<float>(), flags.data_ptr<uint8_t>(),
-              seed.data_ptr<int64_t>(), offset.data_ptr<int64_t>(), weights.data_ptr<float>(),
-              acceptedLen.data_ptr<int>(), static_cast<int>(batch), static_cast<int>(numDrafts), vocab,
-              at::cuda::getCurrentCUDAStream(target.get_device())),
-        "minimax_m31_tp8_block_emit");
+    check(kernels::minimaxM31::launchBlockEmit(target.data_ptr<float>(), draft.data_ptr<float>(), slots,
+              draft.stride(0), draft.stride(1), tokens.data_ptr<int>(), fixed, mass.data_ptr<float>(),
+              flags.data_ptr<uint8_t>(), seed.data_ptr<int64_t>(), offset.data_ptr<int64_t>(),
+              weights.data_ptr<float>(), acceptedLen.data_ptr<int>(), static_cast<int>(batch),
+              static_cast<int>(numDrafts), vocab, at::cuda::getCurrentCUDAStream(target.get_device())),
+        "minimax_m31_block_emit");
 }
 
-//! kernels::launchBlockAssemble into `outTokens` [B, K + 1] and `outCounts` [B].
+//! kernels::minimaxM31::launchBlockAssemble into `outTokens` [B, K + 1] and `outCounts` [B].
 void blockAssemble(at::Tensor const& tokens, at::Tensor const& acceptedLen, at::Tensor const& emitted,
     at::Tensor& outTokens, at::Tensor& outCounts, int64_t vocab)
 {
@@ -148,11 +164,11 @@ void blockAssemble(at::Tensor const& tokens, at::Tensor const& acceptedLen, at::
             && outCounts.is_contiguous() && outCounts.numel() == batch,
         "out_tokens must be a contiguous int32 [B, K + 1] tensor; out_counts a contiguous int32 [B] tensor");
     c10::cuda::CUDAGuard const deviceGuard{tokens.device()};
-    check(kernels::launchBlockAssemble(tokens.data_ptr<int>(), acceptedLen.data_ptr<int>(), emitted.data_ptr(),
-              emitted.scalar_type() == at::kLong, outTokens.data_ptr<int>(), outCounts.data_ptr<int>(),
-              static_cast<int>(batch), static_cast<int>(numDrafts), vocab,
+    check(kernels::minimaxM31::launchBlockAssemble(tokens.data_ptr<int>(), acceptedLen.data_ptr<int>(),
+              emitted.data_ptr(), emitted.scalar_type() == at::kLong, outTokens.data_ptr<int>(),
+              outCounts.data_ptr<int>(), static_cast<int>(batch), static_cast<int>(numDrafts), vocab,
               at::cuda::getCurrentCUDAStream(tokens.get_device())),
-        "minimax_m31_tp8_block_assemble");
+        "minimax_m31_block_assemble");
 }
 
 } // namespace torch_ext
@@ -162,19 +178,20 @@ TRTLLM_MV2_NAMESPACE_END
 TRTLLM_MV2_LIBRARY_FRAGMENT(m)
 {
     m.def(
-        "minimax_m31_tp8_block_residual(Tensor target_probs, Tensor draft, Tensor? slot_ids, Tensor draft_tokens, "
-        "Tensor(a!) residual, Tensor(b!) flags) -> ()");
+        "minimax_m31_block_residual(Tensor target_probs, Tensor draft, Tensor? slot_ids, Tensor draft_tokens, "
+        "Tensor? prob_lens, Tensor(a!) residual, Tensor(b!) flags) -> ()");
     m.def(
-        "minimax_m31_tp8_block_emit(Tensor target_probs, Tensor draft, Tensor? slot_ids, Tensor draft_tokens, "
-        "Tensor mass, Tensor flags, Tensor seed, Tensor offset, Tensor(a!) weights, Tensor(b!) accepted_len) -> ()");
+        "minimax_m31_block_emit(Tensor target_probs, Tensor draft, Tensor? slot_ids, Tensor draft_tokens, "
+        "Tensor? prob_lens, Tensor mass, Tensor flags, Tensor seed, Tensor offset, Tensor(a!) weights, "
+        "Tensor(b!) accepted_len) -> ()");
     m.def(
-        "minimax_m31_tp8_block_assemble(Tensor draft_tokens, Tensor accepted_len, Tensor emitted, "
+        "minimax_m31_block_assemble(Tensor draft_tokens, Tensor accepted_len, Tensor emitted, "
         "Tensor(a!) out_tokens, Tensor(b!) out_counts, int vocab) -> ()");
 }
 
 TRTLLM_MV2_LIBRARY_IMPL(CUDA, m)
 {
-    m.impl("minimax_m31_tp8_block_residual", &TRTLLM_MV2_NS::torch_ext::blockResidual);
-    m.impl("minimax_m31_tp8_block_emit", &TRTLLM_MV2_NS::torch_ext::blockEmit);
-    m.impl("minimax_m31_tp8_block_assemble", &TRTLLM_MV2_NS::torch_ext::blockAssemble);
+    m.impl("minimax_m31_block_residual", &TRTLLM_MV2_NS::torch_ext::blockResidual);
+    m.impl("minimax_m31_block_emit", &TRTLLM_MV2_NS::torch_ext::blockEmit);
+    m.impl("minimax_m31_block_assemble", &TRTLLM_MV2_NS::torch_ext::blockAssemble);
 }

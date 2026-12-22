@@ -661,6 +661,9 @@ torch.library.register_fake(f"{_NS}::minimax_m31_add_rmsnorm")(_add_rmsnorm_fake
 torch.library.register_fake(f"{_NS}::minimax_m31_ctx_residual_rmsnorm_mxfp8_f32")(
     _ctx_residual_rmsnorm_mxfp8_f32_fake
 )
+_in_place("minimax_m31_block_residual")
+_in_place("minimax_m31_block_emit")
+_in_place("minimax_m31_block_assemble")
 torch.library.register_fake(f"{_NS}::minimax_m31_bf16_to_fp32")(_bf16_to_fp32_fake)
 torch.library.register_fake(f"{_NS}::minimax_m31_chain_speculative_sampling_mc")(
     _chain_spec_sampling_mc_fake

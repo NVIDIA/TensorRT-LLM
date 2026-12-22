@@ -23,6 +23,9 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/nemotron_shortcut -m "not gpu2 and not gpu4"
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
+  # MiniMax-M3.1-Flash sm_103: the family's four-launch block verification (the TP4 and TP8 ModelCores install it)
+  # against the stock one (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_block_verify_fast_gpu.py
   # MiniMax-M3.1-Flash sm_103 DEP4 context target: single-GPU kernel checks (LM head row rule, k2q, prefill scorer,
   # QKV + index producer, MoE tail, sparse prefill).
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_kernels_gpu.py

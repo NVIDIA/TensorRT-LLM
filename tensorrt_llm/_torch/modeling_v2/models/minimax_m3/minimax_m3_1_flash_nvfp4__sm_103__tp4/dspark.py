@@ -18,8 +18,9 @@ order) arms the worker's drafter hooks and sets up:
   through the engine's ancestral block override (`_draw_block`): on the vocab shard (`dspark_sharded_draw`), else
   by the family's replicated block draw;
 * the verify: both LM heads on pinned cuBLASLt configs (`ops/gemm/m31_head_pin`), the verify logits' all-gather +
-  cast in one multicast launch, the strict acceptance and the next-step input tokens in one launch each, and the
-  post-verify bookkeeping (the forced acceptance and the draft-forward KV rewind) in one launch
+  cast in one multicast launch, the strict acceptance and the next-step input tokens in one launch each, the block
+  verification in four launches (the family's `ops/m31_block_verify_fast`, which the TP8 target installs too), and
+  the post-verify bookkeeping (the forced acceptance and the draft-forward KV rewind) in one launch
   (`ops/m3_verify_bookkeep`);
 * in a captured step, the layer captures as a copy kernel.
 
@@ -44,6 +45,9 @@ from torch import nn
 from tensorrt_llm._torch.distributed import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import gumbel_draft
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import (
+    m31_block_verify_fast as _fast_block_verify,
+)
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm import (
     allgather_cast as _allgather_cast,
 )
@@ -123,6 +127,7 @@ _WORKER_HOOKS = (
     "enable_fused_qkv_norm_rope_append",
     "enable_residual_clone",
     "enable_drafter_mlp",
+    "enable_block_verify_override",
 )
 
 
@@ -444,6 +449,11 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         self.enable_fused_kv_rewind(self._n3a_kv_rewind)
         _vbk.warm_up(device)
         self._vbk_ready = True
+        verify = _fast_block_verify.install(self)
+        logger.info(
+            f"M3.1 DSpark: four-launch block verification {'on' if verify else 'off'} on rank "
+            f"{self.mapping.tp_rank}"
+        )
         m31_head_pin.install(m31_head_pin.HeadPin.build(lm_head, self.mapping.tp_rank))
         # The drafter prep: the fc shard, its gather and the side stream; the context store that takes the K / V the
         # side stream computed.

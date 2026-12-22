@@ -91,23 +91,6 @@ def _sparse_decode_lc8_fake(
     return None
 
 
-@torch.library.register_fake(f"{_NS}::minimax_m31_tp8_block_residual")
-def _block_residual_fake(target_probs, draft, slot_ids, draft_tokens, residual, flags):
-    return None
-
-
-@torch.library.register_fake(f"{_NS}::minimax_m31_tp8_block_emit")
-def _block_emit_fake(
-    target_probs, draft, slot_ids, draft_tokens, mass, flags, seed, offset, weights, accepted_len
-):
-    return None
-
-
-@torch.library.register_fake(f"{_NS}::minimax_m31_tp8_block_assemble")
-def _block_assemble_fake(draft_tokens, accepted_len, emitted, out_tokens, out_counts, vocab):
-    return None
-
-
 @torch.library.register_fake(f"{_NS}::minimax_m31_tp8_select_token_major")
 def _select_token_major_fake(scores, row_n, out, rows_per_head, heads, release_dependents):
     return None

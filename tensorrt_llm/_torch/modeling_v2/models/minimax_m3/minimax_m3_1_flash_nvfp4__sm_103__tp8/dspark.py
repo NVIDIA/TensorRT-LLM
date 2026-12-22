@@ -31,6 +31,7 @@ from tensorrt_llm._torch.speculative.interface import (
 )
 from tensorrt_llm.logger import logger
 
+from ..ops import m31_block_verify_fast as _fast_block_verify
 from ..ops.step_copy import rows_copy
 from .dspark_drafter_glue import DrafterMlp, DrafterPrep, PrepOverlap, merge_later_keys_
 from .dspark_s4 import MAX_FAST_BATCH, S4WorkerMixin
@@ -40,7 +41,6 @@ from .ops import m3_verify_bookkeep as _verify_bookkeep
 from .ops.comm import allgather_cast as _allgather_cast
 from .ops.embedding.m3_embedding import m3_embedding
 from .ops.gemm.m31_fc_shard import FcShard
-from .ops.sampling import m31_block_verify_fast as _fast_block_verify
 from .ops.spec_decode import strict_accept as _strict_accept
 from .ops.spec_decode.dspark_block_tables import enable_parallel_refresh, refresh_block_tables
 from .ops.spec_decode.dspark_ctx_advance import advance_ctx_and_read_view, enable_wide_advance
