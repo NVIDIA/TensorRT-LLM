@@ -288,9 +288,9 @@ def test_fixed_latent_parallel_vae_resolution(
             pipeline.infer(req)
         assert decoded == [fixed_width]
     else:
-        with pytest.raises(ValueError, match="Parallel VAE split extent") as error:
+        with pytest.raises(RuntimeError, match="Configured fixed latent cannot be split") as error:
             pipeline.infer(req)
-        assert pipeline.classify_request_failure(error.value) == "client"
+        assert pipeline.classify_request_failure(error.value) is None
         assert decoded == []
 
 

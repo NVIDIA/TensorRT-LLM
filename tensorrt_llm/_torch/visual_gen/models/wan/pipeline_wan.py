@@ -39,6 +39,9 @@ from tensorrt_llm._torch.visual_gen.models.wan.defaults import (
     get_wan_extra_param_specs,
 )
 from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan_utils import retrieve_latents
+from tensorrt_llm._torch.visual_gen.modules.vae.parallel_vae_interface import (
+    ParallelVAEResolutionError,
+)
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent, register_pipeline
@@ -604,6 +607,7 @@ class WanPipeline(BasePipeline):
         # Prepare Latents. Pure noise for T2V. Image-conditioned latent for Wan 2.25B I2V
         i2v_condition = None
         i2v_first_frame_mask = None
+        fixed_latent = None
         if is_i2v:
             self.validate_parallel_vae_resolution(height, width)
             latents, i2v_condition, i2v_first_frame_mask = self._prepare_latents_wan22_5B_i2v(
@@ -613,7 +617,7 @@ class WanPipeline(BasePipeline):
             latents = fixed_latent.to(device=self.device, dtype=self.dtype)
         else:
             latents = self._prepare_latents(batch_size, height, width, num_frames, generator)
-        self.validate_parallel_vae_resolution(latents.shape[-2], latents.shape[-1], latent=True)
+        self._validate_decode_latent_resolution(latents, fixed_latent=fixed_latent is not None)
         logger.debug(f"Latents shape: {latents.shape}")
 
         self.scheduler.set_timesteps(num_inference_steps, device=self.device)
@@ -822,6 +826,16 @@ class WanPipeline(BasePipeline):
                 f"shape={self._fixed_latent.shape}"
             )
         return self._fixed_latent
+
+    def _validate_decode_latent_resolution(
+        self, latents: torch.Tensor, *, fixed_latent: bool
+    ) -> None:
+        try:
+            self.validate_parallel_vae_resolution(latents.shape[-2], latents.shape[-1], latent=True)
+        except ParallelVAEResolutionError as exc:
+            if fixed_latent:
+                raise RuntimeError(f"Configured fixed latent cannot be split: {exc}") from exc
+            raise
 
     @nvtx_range("_prepare_latents", color="blue")
     def _prepare_latents(
