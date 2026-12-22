@@ -699,7 +699,19 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx(MiniMaxM3VLForConditionalGenera
     QKV + index projection, no speculative decoding, the disaggregated context role).
     """
 
-    runtime_hooks = RuntimeHooks(**_msa_ctx.runtime_hooks_fields())
+    # Besides the MSA classes: in-flight KV sends count as live work and are reaped before the transfer timeout check;
+    # the KV cache estimation probes are built without a host tier; the GPU tier is mapped in pieces of up to 512 MiB;
+    # shortest-uncached-first ordering ages a waiting context request after 128 scheduling passes without progress, and
+    # the aged requests go first, longest wait first.
+    runtime_hooks = RuntimeHooks(
+        **_msa_ctx.runtime_hooks_fields(),
+        kv_send_reap=True,
+        kv_estimation_without_host_tier=True,
+        kv_gpu_phys_piece_max_mib=512,
+        ctx_srpt_aging=True,
+        ctx_srpt_max_wait_passes=128,
+        ctx_srpt_aging_from_progress=True,
+    )
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         capability = torch.cuda.get_device_capability()

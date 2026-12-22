@@ -3491,6 +3491,9 @@ def _runtime_hooks(spec_fold: M3DSparkStepFold) -> RuntimeHooks:
     * `dspark_ancestral_override`: the drafts are drawn ancestrally through this worker's sharded draw.
     * `iteration_timing_one_event` / `perf_metrics_timing_side_stream`: the executor's timing events recorded on
       side streams, none on the stream the decode graphs run on.
+    * `kv_send_reap`: in-flight KV sends count as live work and are reaped before the transfer timeout check.
+    * `gen_first_emit_at_stream_interval`: a generation-only request's first response waits for stream_interval like
+      the later ones.
     * MSA: identity selections for short sequences, the one-launch KV-length update, unchanged block-table copies
       skipped, pool views built once.
     """
@@ -3531,6 +3534,8 @@ def _runtime_hooks(spec_fold: M3DSparkStepFold) -> RuntimeHooks:
         draft_kv_reserve_guard=True,
         iteration_timing_one_event=True,
         perf_metrics_timing_side_stream=True,
+        kv_send_reap=True,
+        gen_first_emit_at_stream_interval=True,
         msa=MsaRuntimePolicy(
             short_sequence_identity=True,
             kv_update=_msa_kv_update_kernel.msa_kv_update,

@@ -114,7 +114,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..m31_engine_features import M31_ENGINE_FEATURES, M31_GEN_WORKER
+from ..m31_engine_features import M31_ENGINE_FEATURES
 from ..msa import engine as _msa_engine
 from ..msa.cache_manager import MiniMaxM31ZeroedKVCacheManagerV2
 from ..msa.kernels import nvfp4_index_k as _nvfp4_index_k
@@ -2816,7 +2816,12 @@ def _runtime_hooks(spec_fold: Optional[M3BoundaryPackStepFold]) -> RuntimeHooks:
     * The family's MSA attention backend, its step metadata and KV cache manager (NVFP4 index-K) and its MSA warmup
       steps (`msa.engine`); MSA metadata: identity selections for short sequences, the one-launch KV-length update,
       unchanged block-table copies skipped, pool views built once.
-    * The M3.1 engine features and the disaggregated generation worker's features (`m31_engine_features`).
+    * The M3.1 engine features (`m31_engine_features`) and, of its disaggregated generation worker's features, the
+      windowed draft pool's sizing and resize fixes with the drafter's reserve guard, the drafter's index_fill one-hot
+      rows, the NIXL bounce scatter on the order stream and GPU timestamps. Not the generation-only prefetch, the
+      post-launch admission or the completion reservation, which the TP4 decode worker serves without.
+    * KV transfer: in-flight KV sends count as live work and are reaped before the transfer timeout check.
+    * Streaming: a generation-only request's first response waits for stream_interval like the later ones.
     * Step inputs, as the family's native step hooks serve them: a decode step's small input copies go out as one pack
       whose window is uploaded on a side copy stream while the previous graph runs and scattered by the decode graph's
       own prologue (one native launch, `step_hooks.step_prologue`); uploads whose values the device already holds are
@@ -2843,7 +2848,13 @@ def _runtime_hooks(spec_fold: Optional[M3BoundaryPackStepFold]) -> RuntimeHooks:
         attention_backend_cls=attention_backend_cls,
         kv_cache_manager_cls=kv_cache_manager_cls,
         **M31_ENGINE_FEATURES,
-        **M31_GEN_WORKER,
+        draft_pool_fixes=True,
+        draft_kv_reserve_guard=True,
+        context_onehot_index_fill=True,
+        bounce_scatter_on_order_stream=True,
+        gpu_timestamps=True,
+        kv_send_reap=True,
+        gen_first_emit_at_stream_interval=True,
         pack_step_inputs=True,
         pack_parallel_scatter=True,
         pack_in_graph=True,
