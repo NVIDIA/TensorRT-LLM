@@ -580,13 +580,13 @@ def _server_up_to_preprocess(monkeypatch):
     server = object.__new__(OpenAIServer)
     server.model = "test-model"
     server.enable_store = True
-    server._is_visual_gen = False
     server.use_harmony = False
     server.tokenizer = None
     server.model_config = None
     server.processor = None
     server.multimodal_server_config = None
     server.chat_template = None
+    server.allow_request_chat_template = False
     server.tool_parser = None
     server.metrics_collector = None
     server.generator = SimpleNamespace(

@@ -30,6 +30,9 @@ namespace kernels::engram
 
 constexpr int kEngramHiddenSize = 5120;
 constexpr int kEngramHcMult = 4;
+constexpr int kEngramFoldSlots = 6;
+constexpr int kEngramFoldBlockSize = 16;
+constexpr float kEngramE2m1Max = 6.F;
 constexpr int kEngramSfBlockSize = 32;
 constexpr int kEngramSfCols = kEngramHiddenSize / kEngramSfBlockSize;
 constexpr int kEp2MaxCtas = 128;
@@ -103,6 +106,11 @@ struct AdpReceiveWaitParams
 //! Parameters for SM103 1-ahead L2-prefetch fused Engram gate + mHC collapse + RMSNorm (+ MXFP8).
 struct FusedEngramGateCollapseNormParams
 {
+    // With packed rows, xPrev contains only the shared expert. Scales are BF16 block maxima.
+    uint8_t const* packed = nullptr;
+    __nv_bfloat16 const* scales = nullptr;
+    int64_t const* experts = nullptr;
+    int32_t numExperts = 0;
     __nv_bfloat16 const* xPrev = nullptr;
     __nv_bfloat16 const* hiddenIn = nullptr;
     float const* postMixPrev = nullptr;

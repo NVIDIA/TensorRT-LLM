@@ -22,7 +22,9 @@
 
 #include <atomic>
 #include <cmath>
+#include <cooperative_groups.h>
 #include <cstdint>
+#include <cuda/barrier>
 #include <cuda_fp8.h>
 
 TRTLLM_NAMESPACE_BEGIN
@@ -167,6 +169,16 @@ __device__ __forceinline__ DotTripletF2 addTritonMaskedPadChunk(DotTripletF2 c4)
     asm("add.rn.f32 %0, %1, 0f00000000;" : "=f"(dy) : "f"(c4.dot.y));
     c4.dot = make_float2(dx, dy);
     return c4;
+}
+
+__device__ __forceinline__ float collapsedSumSquares(uint4 liCur)
+{
+    float2 const b0 = detail::bf2U32ToF2(liCur.x);
+    float2 const b1 = detail::bf2U32ToF2(liCur.y);
+    float2 const b2 = detail::bf2U32ToF2(liCur.z);
+    float2 const b3 = detail::bf2U32ToF2(liCur.w);
+    return b0.x * b0.x + b0.y * b0.y + b1.x * b1.x + b1.y * b1.y + b2.x * b2.x + b2.y * b2.y + b3.x * b3.x
+        + b3.y * b3.y;
 }
 
 __device__ __forceinline__ float reduceWarp4(float const sRed[10][12], int col)
@@ -575,14 +587,78 @@ __launch_bounds__(32, 1) __global__
 //   Maintains 30-40 warps/SM occupancy while reducing Engram gate dots in Triton's exact
 //   4-warp (128-lane, stride-1024) float2 binary-tree order.
 // ============================================================================
-template <bool kHasPost, bool kStoreBf16, bool kStoreFp8>
+constexpr int kPackedBytes = kEngramFoldSlots * kEngramHiddenSize / 2;
+constexpr int kScaleBytes = kEngramFoldSlots * kEngramHiddenSize / kEngramFoldBlockSize * 2;
+constexpr int kFoldBytes = kPackedBytes + kScaleBytes + kEngramHiddenSize * 2;
+
+#if !defined(PLACEHOLDER_KERNELS) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
+using FoldBarrier = cuda::barrier<cuda::thread_scope_block>;
+
+__device__ __forceinline__ void loadFoldInputs(
+    uint8_t* dst, uint8_t const* packed, __nv_bfloat16 const* scales, __nv_bfloat16 const* shared)
+{
+    __shared__ __align__(8) uint64_t storage;
+    auto& ready = *reinterpret_cast<FoldBarrier*>(&storage);
+    // Only the issuing lane waits on the transactions. The CTA joins it at the coefficient barrier.
+    init(&ready, 1);
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    auto copy = [&](uint8_t* out, void const* in, int bytes)
+    { cuda::device::memcpy_async_tx(out, static_cast<uint8_t const*>(in), cuda::aligned_size_t<16>(bytes), ready); };
+    copy(dst, packed, kPackedBytes);
+    copy(dst + kPackedBytes, scales, kScaleBytes);
+    copy(dst + kPackedBytes + kScaleBytes, shared, kEngramHiddenSize * 2);
+    ready.wait(cuda::device::barrier_arrive_tx(ready, 1, kFoldBytes));
+}
+
+// The wire stores two E2M1 values per byte and one BF16 maximum per 16 values.
+// Round the six-slot sum to BF16 before the separate shared-expert addition.
+__device__ __forceinline__ uint4 foldExperts(uint8_t const* data, int col, unsigned valid)
+{
+    auto const* scales = reinterpret_cast<__nv_bfloat16 const*>(data + kPackedBytes);
+    auto const* shared = reinterpret_cast<__nv_bfloat16 const*>(data + kPackedBytes + kScaleBytes);
+    float2 sum[4]{};
+#pragma unroll
+    for (int slot = 0; slot < kEngramFoldSlots; ++slot)
+    {
+        int const offset = slot * kEngramHiddenSize + col;
+        uint32_t const word = *reinterpret_cast<uint32_t const*>(data + offset / 2);
+        float const scale = (valid & (1U << slot))
+            ? __fmul_rn(__bfloat162float(scales[offset / kEngramFoldBlockSize]), 1.F / kEngramE2m1Max)
+            : 0.F;
+        uint32_t pairs[4];
+        asm("{ .reg .b8 a,b,c,d; mov.b32 {a,b,c,d}, %4;"
+            "cvt.rn.bf16x2.e2m1x2 %0, a; cvt.rn.bf16x2.e2m1x2 %1, b;"
+            "cvt.rn.bf16x2.e2m1x2 %2, c; cvt.rn.bf16x2.e2m1x2 %3, d; }"
+            : "=r"(pairs[0]), "=r"(pairs[1]), "=r"(pairs[2]), "=r"(pairs[3])
+            : "r"(word));
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            float2 const x = detail::bf2U32ToF2(pairs[j]);
+            sum[j] = __fadd2_rn(sum[j], __fmul2_rn(x, make_float2(scale, scale)));
+        }
+    }
+    uint32_t out[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        float2 const routed = detail::bf2U32ToF2(detail::f2ToBf2U32(sum[j]));
+        float2 const sh = detail::bf2U32ToF2(reinterpret_cast<uint32_t const*>(shared + col)[j]);
+        out[j] = detail::f2ToBf2U32(addF2(sh, routed));
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
+#endif
+
+template <bool kHasPost, bool kStoreBf16, bool kStoreFp8, bool kFold = false>
 __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapseNorm1AheadKernel(
     __nv_bfloat16 const* __restrict__ xPrev, __nv_bfloat16 const* __restrict__ hiddenIn,
     float const* __restrict__ postMixPrev, float const* __restrict__ combMixPrev, __nv_bfloat16 const* __restrict__ kv,
     float const* __restrict__ gateNormProd, float const* __restrict__ preMix,
     __nv_bfloat16 const* __restrict__ normWeight, __nv_bfloat16* __restrict__ residualOut,
     __nv_bfloat16* __restrict__ yBf16, uint8_t* __restrict__ yFp8, uint8_t* __restrict__ yTiledSf,
-    uint8_t const* __restrict__ tokenMask, int32_t batchSize, int32_t validRows, float engramEps, float normEps)
+    uint8_t const* __restrict__ tokenMask, int32_t batchSize, int32_t validRows, float engramEps, float normEps,
+    uint8_t const* packed, __nv_bfloat16 const* scales, int64_t const* experts, int32_t numExperts)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -636,9 +712,21 @@ __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapse
             sComb[tid >> 2][tid & 3] = combMixPrev[static_cast<int64_t>(tok) * 16 + tid];
         }
     }
-    __syncthreads();
-
     int64_t const tokH = static_cast<int64_t>(tok) * kEngramHiddenSize;
+    // Use the last warp for TMA while the first warp loads the coefficients.
+    // The dot-product scratch is free until the post update completes.
+    unsigned valid = 0;
+    if constexpr (kFold)
+    {
+        if (tid == 319)
+        {
+            loadFoldInputs(sDyn + kFusedSmemHBytes, packed + static_cast<int64_t>(tok) * kPackedBytes,
+                scales + static_cast<int64_t>(tok) * (kScaleBytes / 2), xPrev + tokH);
+        }
+        int64_t const id = lane < kEngramFoldSlots ? experts[tok * kEngramFoldSlots + lane] : -1;
+        valid = __ballot_sync(0xFFFFFFFFU, id >= 0 && id < numExperts);
+    }
+    __syncthreads();
 
     // Phase 1A: Optional deferred mhcPost -> sHU4[4][640] + 1-ahead L2 prefetch of k0.
     if constexpr (kHasPost)
@@ -650,7 +738,8 @@ __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapse
         {
             int const vecIdx = vc * 320 + tid;
             int const hOff = vecIdx * 8;
-            uint4 const xRaw = detail::ldgU4L2EvictFirst(xPrev + tokH + hOff, ef);
+            uint4 const xRaw = kFold ? foldExperts(sDyn + kFusedSmemHBytes, hOff, valid)
+                                     : detail::ldgU4L2EvictFirst(xPrev + tokH + hOff, ef);
             uint4 const r0 = detail::ldgU4L2EvictFirst(rp + 0 * kEngramHiddenSize + hOff, ef);
             uint4 const r1 = detail::ldgU4L2EvictFirst(rp + 1 * kEngramHiddenSize + hOff, ef);
             uint4 const r2 = detail::ldgU4L2EvictFirst(rp + 2 * kEngramHiddenSize + hOff, ef);
@@ -836,12 +925,7 @@ __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapse
             liCur.z = detail::f2ToBf2U32(make_float2(c2x, c2y));
             liCur.w = detail::f2ToBf2U32(make_float2(c3x, c3y));
             sHU4[vecIdx] = liCur;
-            float2 const b0 = detail::bf2U32ToF2(liCur.x);
-            float2 const b1 = detail::bf2U32ToF2(liCur.y);
-            float2 const b2 = detail::bf2U32ToF2(liCur.z);
-            float2 const b3 = detail::bf2U32ToF2(liCur.w);
-            liSumSq += b0.x * b0.x + b0.y * b0.y + b1.x * b1.x + b1.y * b1.y + b2.x * b2.x + b2.y * b2.y + b3.x * b3.x
-                + b3.y * b3.y;
+            liSumSq += collapsedSumSquares(liCur);
         }
     }
 
@@ -927,14 +1011,12 @@ __launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapse
 //   Bitwise identical to Triton 3.9.0's 4-warp sm_103a PRECOMPUTED_WEIGHT specialization
 //   (add_residual=True, HC=4, DIM=5120): each thread owns 5 x 8 BF16 elements strided by 1024 cols.
 // ============================================================================
-template <bool kAddResidual, bool kUsePdl>
-__launch_bounds__(128, 5) __global__
-    void engramGateSm103Kernel(__nv_bfloat16 const* hiddenPtr, __nv_bfloat16 const* __restrict__ kvPtr,
-        float const* __restrict__ weightProdPtr, __nv_bfloat16* outputPtr, float eps, int32_t hcMult)
+#if !defined(PLACEHOLDER_KERNELS) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
+template <bool kAddResidual, bool kCluster = false, bool kPost = false, bool kUsePdl = false>
+__device__ __forceinline__ void gateHead(__nv_bfloat16 const* hiddenPtr, __nv_bfloat16 const* kvPtr,
+    float const* weightProdPtr, __nv_bfloat16* outputPtr, float eps, int32_t hcMult, uint4* gated = nullptr,
+    FusedEngramGateCollapseNormParams const* p = nullptr)
 {
-#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
-    __trap();
-#else
     int const row = blockIdx.x;
     int const token = row / hcMult;
     int const head = row - token * hcMult;
@@ -948,24 +1030,40 @@ __launch_bounds__(128, 5) __global__
     float const* const wRow = weightProdPtr + static_cast<int64_t>(head) * kEngramHiddenSize;
     __nv_bfloat16* const oRow = outputPtr + static_cast<int64_t>(row) * kEngramHiddenSize;
 
-    // Pre-load the first weight chunk before PDL wait so weight traffic overlaps producer tail
-    // without inflating register pressure across all five chunks.
     float4 const w0First = __ldg(reinterpret_cast<float4 const*>(wRow + tid * 8));
     float4 const w1First = __ldg(reinterpret_cast<float4 const*>(wRow + tid * 8 + 4));
-    uint64_t const ef = detail::makeL2EvictFirstPolicy();
-
+    // Only the constant weights can be prefetched before the producer finishes.
     if constexpr (kUsePdl)
     {
         cudaGridDependencySynchronize();
     }
+    uint64_t const ef = detail::makeL2EvictFirstPolicy();
 
-    // Issue all 5 streaming hidden loads up front to hide HBM latency and protect exact in-place
-    // (outputPtr == hiddenPtr) writes while keeping weightProd L2-resident via evict-first hints.
+    // Load the entire row before writing it. Only the non-post path supports in-place output.
     uint4 hArr[5];
 #pragma unroll
     for (int vc = 0; vc < 5; ++vc)
     {
-        hArr[vc] = detail::ldgU4L2EvictFirst(hRow + vc * 1024 + tid * 8, ef);
+        int const col = vc * 1024 + tid * 8;
+        if constexpr (kPost)
+        {
+            auto const* r = hiddenPtr + token * kEngramHcMult * kEngramHiddenSize + col;
+            uint4 const x = detail::ldgU4L2EvictFirst(p->xPrev + token * kEngramHiddenSize + col, ef);
+            uint4 const a = detail::ldgU4L2EvictFirst(r, ef);
+            uint4 const b = detail::ldgU4L2EvictFirst(r + kEngramHiddenSize, ef);
+            uint4 const c = detail::ldgU4L2EvictFirst(r + 2 * kEngramHiddenSize, ef);
+            uint4 const d = detail::ldgU4L2EvictFirst(r + 3 * kEngramHiddenSize, ef);
+            float const pm = p->postMixPrev[row];
+            auto const* cm = p->combMixPrev + token * kEngramHcMult * kEngramHcMult + head;
+            auto post = [&](uint32_t xu, uint32_t word0, uint32_t word1, uint32_t word2, uint32_t word3)
+            { return mhcPostWord(xu, word0, word1, word2, word3, pm, cm[0], cm[4], cm[8], cm[12]); };
+            hArr[vc] = make_uint4(post(x.x, a.x, b.x, c.x, d.x), post(x.y, a.y, b.y, c.y, d.y),
+                post(x.z, a.z, b.z, c.z, d.z), post(x.w, a.w, b.w, c.w, d.w));
+        }
+        else
+        {
+            hArr[vc] = detail::ldgU4L2EvictFirst(hRow + col, ef);
+        }
     }
 
     auto reduceKeyChunk = [&](int vc) -> DotTripletF2
@@ -1043,8 +1141,112 @@ __launch_bounds__(128, 5) __global__
             o4.w = detail::f2ToBf2U32(make_float2(__fmul_rn(gate, vf3.x), __fmul_rn(gate, vf3.y)));
         }
         detail::stgU4L2EvictFirst(oRow + col, o4, ef);
+        if constexpr (kCluster)
+        {
+            gated[col / 8] = o4;
+        }
     }
+}
+#endif
 
+// Each CTA computes one head. The first ten warps reproduce the two 320-vector
+// passes of the full-size kernel, including the order of the RMS reduction.
+template <bool kPost>
+__global__ void engramLlSm103Kernel(FusedEngramGateCollapseNormParams p)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+    __trap();
+#else
+    auto cluster = cooperative_groups::this_cluster();
+    __shared__ uint4 gated[640];
+    __shared__ float sums[10];
+    __shared__ float rstd;
+    gateHead<true, true, kPost>(p.hiddenIn, p.kv, p.gateNormProd, p.residualOut, p.engramEps, kEngramHcMult, gated, &p);
+    cluster.sync();
+    int const token = blockIdx.x / kEngramHcMult;
+    int const tid = cluster.block_rank() * 128 + threadIdx.x;
+    uint4 collapsed[2];
+    if (tid < 320)
+    {
+        float ss = 0.F;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            float2 acc[4]{};
+#pragma unroll
+            for (int h = 0; h < kEngramHcMult; ++h)
+            {
+                uint4 const v = cluster.map_shared_rank(gated, h)[i * 320 + tid];
+                uint32_t const words[]{v.x, v.y, v.z, v.w};
+                float const scale = p.preMix[token * kEngramHcMult + h];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    float2 const pair = detail::bf2U32ToF2(words[j]);
+                    acc[j].x = fmaf(scale, pair.x, acc[j].x);
+                    acc[j].y = fmaf(scale, pair.y, acc[j].y);
+                }
+            }
+            uint4 const v = make_uint4(detail::f2ToBf2U32(acc[0]), detail::f2ToBf2U32(acc[1]),
+                detail::f2ToBf2U32(acc[2]), detail::f2ToBf2U32(acc[3]));
+            collapsed[i] = v;
+            ss += collapsedSumSquares(v);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+        {
+            ss += __shfl_xor_sync(0xFFFFFFFFU, ss, off);
+        }
+        if ((tid & 31) == 0)
+        {
+            cluster.map_shared_rank(sums, 0)[tid / 32] = ss;
+        }
+    }
+    cluster.sync();
+    if (tid == 0)
+    {
+        float total = 0.F;
+#pragma unroll
+        for (int w = 0; w < 10; ++w)
+        {
+            total += sums[w];
+        }
+        rstd = rsqrtf(total * kInvHidden + p.normEps);
+    }
+    cluster.sync();
+    if (tid < 320)
+    {
+        float const inv = *cluster.map_shared_rank(&rstd, 0);
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            int const offset = token * 640 + i * 320 + tid;
+            uint4 const w = reinterpret_cast<uint4 const*>(p.normWeight)[i * 320 + tid];
+            uint4 const v = collapsed[i];
+            auto norm = [inv](uint32_t x, uint32_t weight)
+            {
+                float2 const a = detail::bf2U32ToF2(x);
+                float2 const b = detail::bf2U32ToF2(weight);
+                return detail::f2ToBf2U32(make_float2(a.x * inv * b.x, a.y * inv * b.y));
+            };
+            reinterpret_cast<uint4*>(p.yBf16)[offset]
+                = make_uint4(norm(v.x, w.x), norm(v.y, w.y), norm(v.z, w.z), norm(v.w, w.w));
+        }
+    }
+    // CTA 0 must keep its shared rstd alive until all peer reads finish.
+    cluster.sync();
+#endif
+}
+
+template <bool kAddResidual, bool kUsePdl>
+__launch_bounds__(128, 5) __global__
+    void engramGateSm103Kernel(__nv_bfloat16 const* hiddenPtr, __nv_bfloat16 const* __restrict__ kvPtr,
+        float const* __restrict__ weightProdPtr, __nv_bfloat16* outputPtr, float eps, int32_t hcMult)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+    __trap();
+#else
+    gateHead<kAddResidual, false, false, kUsePdl>(hiddenPtr, kvPtr, weightProdPtr, outputPtr, eps, hcMult);
     if constexpr (kUsePdl)
     {
         __syncthreads();
@@ -1053,26 +1255,26 @@ __launch_bounds__(128, 5) __global__
 #endif
 }
 
-template <bool kHasPost, bool kStoreBf16, bool kStoreFp8>
+template <bool kHasPost, bool kStoreBf16, bool kStoreFp8, bool kFold = false>
 void launchFused1Ahead(FusedEngramGateCollapseNormParams const& p, int grid, cudaStream_t stream)
 {
-    auto* const kernel = &fusedEngramGateCollapseNorm1AheadKernel<kHasPost, kStoreBf16, kStoreFp8>;
+    constexpr int kBytes = kFold ? kFusedSmemHBytes + kFoldBytes : kFusedSmemTotalBytes;
+    auto* const kernel = &fusedEngramGateCollapseNorm1AheadKernel<kHasPost, kStoreBf16, kStoreFp8, kFold>;
     static std::atomic<uint64_t> sConfiguredDevices{0};
     int device = 0;
     TLLM_CUDA_CHECK(cudaGetDevice(&device));
     uint64_t const bit = (device >= 0 && device < kMaxTrackedDevices) ? (uint64_t{1} << device) : 0ULL;
     if (bit == 0ULL || (sConfiguredDevices.load(std::memory_order_acquire) & bit) == 0ULL)
     {
-        TLLM_CUDA_CHECK(
-            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kFusedSmemTotalBytes));
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes));
         if (bit != 0ULL)
         {
             sConfiguredDevices.fetch_or(bit, std::memory_order_release);
         }
     }
-    kernel<<<grid, 320, kFusedSmemTotalBytes, stream>>>(p.xPrev, p.hiddenIn, p.postMixPrev, p.combMixPrev, p.kv,
-        p.gateNormProd, p.preMix, p.normWeight, p.residualOut, p.yBf16, p.yFp8, p.yTiledSf, p.tokenMask, p.batchSize,
-        p.validRows, p.engramEps, p.normEps);
+    kernel<<<grid, 320, kBytes, stream>>>(p.xPrev, p.hiddenIn, p.postMixPrev, p.combMixPrev, p.kv, p.gateNormProd,
+        p.preMix, p.normWeight, p.residualOut, p.yBf16, p.yFp8, p.yTiledSf, p.tokenMask, p.batchSize, p.validRows,
+        p.engramEps, p.normEps, p.packed, p.scales, p.experts, p.numExperts);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1245,6 +1447,39 @@ void runFusedEngramGateCollapseNorm(FusedEngramGateCollapseNormParams const& par
     bool const storeFp8 = params.yFp8 != nullptr;
     TLLM_CHECK_WITH_INFO(storeBf16 || storeFp8, "Fused Engram gate/collapse/norm requires yBf16 or yFp8");
     int const grid = storeFp8 ? (((params.batchSize + 127) / 128) * 128) : params.batchSize;
+
+    if (params.packed != nullptr)
+    {
+        if (storeBf16 && storeFp8)
+        {
+            launchFused1Ahead<true, true, true, true>(params, grid, stream);
+        }
+        else if (storeFp8)
+        {
+            launchFused1Ahead<true, false, true, true>(params, grid, stream);
+        }
+        else
+        {
+            launchFused1Ahead<true, true, false, true>(params, grid, stream);
+        }
+        return;
+    }
+    if (params.batchSize <= 8 && params.validRows == params.batchSize && params.kv != nullptr
+        && params.tokenMask == nullptr && !storeFp8)
+    {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeClusterDimension;
+        attr.val.clusterDim = {kEngramHcMult, 1, 1};
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(params.batchSize * kEngramHcMult);
+        cfg.blockDim = dim3(128);
+        cfg.stream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        auto* const kernel = hasPost ? engramLlSm103Kernel<true> : engramLlSm103Kernel<false>;
+        TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, params));
+        return;
+    }
 
     if (hasPost)
     {

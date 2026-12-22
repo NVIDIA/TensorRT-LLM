@@ -24,6 +24,7 @@ import traceback
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
@@ -1083,7 +1084,20 @@ class BaseWorker(GenerationExecutor):
                 if external_tensor_clients is not None:
                     external_tensor_clients.discard(client_id)
         # request_id returned from backend is necessary for the abort_request method.
-        self._client_id_to_request_id[client_id] = request_id
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        refused = getattr(self, "_refused_client_ids", None)
+        with lock:
+            if refused is not None and client_id in refused:
+                self._client_id_to_request_id[client_id] = request_id
+                try:
+                    self.abort_request(client_id)
+                except (RuntimeError, ValueError, OSError) as err:
+                    logger.warning(
+                        f"Failed aborting client_id {client_id}: {err}")
+                finally:
+                    self._pop_result(client_id)
+            elif client_id in self._results:
+                self._client_id_to_request_id[client_id] = request_id
 
         self._handle_background_error()
 
@@ -1992,7 +2006,8 @@ class BaseWorker(GenerationExecutor):
 
     def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
         """Retire the result and return it, or None if another path already retired it."""
-        with self._results_lock:
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        with lock:
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
             if origins := getattr(self, "_wire_request_origins", None):
@@ -2005,6 +2020,22 @@ class BaseWorker(GenerationExecutor):
 
             clear_client_wire_state(self, client_id)
         return result
+
+    def _retire_and_abort_client(self, client_id: int) -> bool:
+        """Atomically refuse, abort, and pop an active request under ``_results_lock``."""
+        lock = getattr(self, "_results_lock", None) or nullcontext()
+        with lock:
+            if client_id not in self._results:
+                return False
+            if (refused := getattr(self, "_refused_client_ids",
+                                   None)) is not None:
+                refused.add(client_id)
+            try:
+                self.abort_request(client_id)
+            except (RuntimeError, ValueError, OSError) as err:
+                logger.warning(f"Failed aborting client_id {client_id}: {err}")
+            self._pop_result(client_id)
+            return True
 
     def __enter__(self):
         return self
@@ -2356,9 +2387,20 @@ class AwaitResponseHelper:
                 self.worker._pop_result(client_id)
 
         if postproc_batches:
-            for wid, batch in enumerate(postproc_batches):
-                if batch:
-                    self.worker.postproc_queues[wid].put(batch)
+            pp_queues = self.worker.postproc_queues
+            relay = (getattr(pp_queues[0], "relay", None)
+                     if pp_queues else None)
+            if relay is not None:
+                relay.dispatch_batches(
+                    self.worker,
+                    postproc_batches,
+                    rsp_batch,
+                    release_response=release_undelivered_response,
+                )
+            else:
+                for wid, batch in enumerate(postproc_batches):
+                    if batch:
+                        pp_queues[wid].put(batch)
 
         if rsp_batch:
             if (lanes := self.worker.frontend_result_queues) is not None:
@@ -2527,6 +2569,7 @@ def _send_rsp_to_postproc(
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
     """Shard a raw response to the postproc workers (batched or direct put)."""
     result = worker._results.get(response.client_id, None)
+    sampling_params = None
     if result is None and isinstance(response, ErrorResponse):
         # The error of a request that registered no result, such as one its
         # submit rejected: the postproc worker passes an ErrorResponse through
@@ -2550,7 +2593,23 @@ def _send_rsp_to_postproc(
     # Bucketing is used instead of random dispatching because the
     # incremental detokenization during postprocessing relies on the
     # prior CompletionOutput of a given request.
-    pid = response.client_id % worker.postproc_config.num_postprocess_workers
+    n_workers = worker.postproc_config.num_postprocess_workers
+    pp_queues = worker.postproc_queues
+    relay = getattr(pp_queues[0], "relay", None) if pp_queues else None
+    if relay is not None:
+        if result is not None:
+            stored_lane = getattr(result, "_postproc_lane", None)
+            if stored_lane is not None:
+                pid = stored_lane
+            elif sampling_params is not None:
+                pid = relay.pick_lane(response.client_id)
+                result._postproc_lane = pid
+            else:
+                pid = response.client_id % n_workers
+        else:
+            pid = relay.pick_lane(response.client_id)
+    else:
+        pid = response.client_id % n_workers
 
     if postproc_batches is None:
         worker.postproc_queues[pid].put(inp)

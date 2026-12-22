@@ -529,6 +529,22 @@ The field name `speculative_model_dir` can also be used as an alias for `specula
       speculative_model_dir: /path/to/draft/model
 ```
 
+### Penalties, logit bias and bad words
+
+One-model speculative decoding covers MTP, EAGLE 3, PARD, DFlash, DSpark, Draft/Target and standalone SA. In these modes admission rejects a request that applies an occurrence penalty, an embedding bias or bad words unless the speculative config sets `enable_penalty: true`. An occurrence penalty applies when `repetition_penalty` is not 1.0, or `presence_penalty` or `frequency_penalty` is not 0.0. The bias is `embedding_bias` in the LLM API. In `/v1/completions` and `/v1/chat/completions` it is `logit_bias`, with each value within [-100, 100]. Bad words are `bad` and `bad_token_ids`. `/v1/responses` ignores `logit_bias` and the occurrence penalties.
+
+Dynamic trees (except EAGLE 3 with `dynamic_tree_max_topK: 1`), relaxed acceptance for thinking and standalone SA reject these requests also when the flag is on. A request can bias at most 1024 tokens and carry at most 256 bad words of at most 16 tokens each.
+
+The flag is a prototype and applies to the whole deployment. It allocates the per-slot occurrence workspace up front, so a request cannot turn it on. It also slows requests that use none of these options. Each decode step edits a float32 copy of the target logits. The flag also turns off the `temperature_only` CUDA graphs and vocabulary-sharded target sampling. A configuration whose `cuda_graph_config.sampling_variants` lists `temperature_only` is rejected when the flag is on. Remove `temperature_only` from that list before you enable the flag. If it is the only entry, omit `sampling_variants` or list another variant, because the list cannot be empty. Keep the flag off unless clients send these options. See [Sampling](sampling.md) for how each option affects acceptance.
+
+```yaml
+# MTP with penalties, logit_bias and bad words
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  enable_penalty: true
+```
+
 ### CUDA graph sampling variants
 
 One-engine speculative decoding captures its decode CUDA graphs once per sampling variant: `greedy` for
