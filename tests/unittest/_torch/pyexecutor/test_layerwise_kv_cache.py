@@ -26,6 +26,7 @@ from tensorrt_llm._torch.models.modeling_utils import (
     apply_layerwise_kv_cache_quant_config,
     get_registered_model_class,
 )
+from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.model_loader import _resolve_layerwise_kv_cache
@@ -255,6 +256,10 @@ def test_qwen3vl_layerwise_kv_uses_checkpoint_names(monkeypatch, hf_cls, arch, s
         decoder.model.layers = nn.ModuleList(
             nn.ModuleDict({"self_attn": _attention(i, QuantConfig())}) for i in range(2)
         )
+        decoder.model.layers[0].self_attn.o_proj = Linear(
+            16, 16, bias=False, dtype=torch.bfloat16, skip_create_weights_in_init=True
+        )
+        decoder.apply_layerwise_quant_config()
         apply_layerwise_kv_cache_quant_config(
             config.layerwise_kv_cache_quant_algos, decoder.named_modules()
         )
@@ -262,11 +267,13 @@ def test_qwen3vl_layerwise_kv_uses_checkpoint_names(monkeypatch, hf_cls, arch, s
 
     monkeypatch.setattr(AutoModelForCausalLM, "from_config", build_decoder)
     prefix = "model.language_model.layers"
+    projection = f"{prefix}.0.self_attn.o_proj"
     config = ModelConfig(
         pretrained_config=hf_cls.from_dict(
             {"architectures": [arch], "vision_config": {"deepstack_visual_indexes": []}}
         ),
         disable_mm_encoder=True,
+        quant_config_dict={projection: QuantConfig(quant_algo="FP8")},
         layerwise_kv_cache_quant_algos={
             f"{prefix}.0.self_attn": "FP8",
             f"{prefix}.1.self_attn.attn": "NVFP4",
@@ -277,6 +284,11 @@ def test_qwen3vl_layerwise_kv_uses_checkpoint_names(monkeypatch, hf_cls, arch, s
     model = wrapper(config, disable_fuse_rope=True)
     assert isinstance(model.llm, DecoderModelForCausalLM)
     assert f"{prefix}.0.self_attn" in config.layerwise_kv_cache_quant_algos
+    assert projection in config.quant_config_dict
+    proj = model.llm.model.layers[0].self_attn.o_proj
+    proj.create_weights()
+    proj.load_weights([{"weight_scale": torch.tensor(0.5)}], allow_partial_loading=True)
+    assert proj.weight_scale.item() == 0.5
     for i, algo in enumerate(("FP8", "NVFP4")):
         attn = model.llm.model.layers[i].self_attn
         assert attn.quant_config.kv_cache_quant_algo == algo

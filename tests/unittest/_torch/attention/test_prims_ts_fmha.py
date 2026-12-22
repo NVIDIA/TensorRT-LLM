@@ -47,9 +47,16 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
+    KVCacheManagerV2,
+    Role,
+)
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings import DataType
+from tensorrt_llm.bindings.internal.batch_manager import CacheType
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantMode
 
@@ -1329,26 +1336,48 @@ def test_kv_page_offset_uses_v2_manager_displacement() -> None:
     )
 
 
-@pytest.mark.cpu_only
-def test_kv_page_offset_uses_layer_converters_in_a_shared_group() -> None:
+def test_kv_page_offset_uses_layer_converters_in_a_shared_group(
+    request: pytest.FixtureRequest,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("V2 block tables require CUDA")
     attn = _Attention()
-    attn.local_layer_idx = 1
-
-    def converter(layer, role):
-        assert layer == 1
-        return SimpleNamespace(
-            scale=4, expansion=1, layer_offset={Role.KEY: 2, Role.VALUE: 3}[role]
-        )
-
-    metadata = SimpleNamespace(
-        kv_cache_manager=_make_v2_manager(
-            _use_per_layer_page_tables=True,
-            impl=SimpleNamespace(get_page_index_converter=converter),
-            kv_offset=torch.tensor([128]),
-        ),
-        host_kv_cache_pool_mapping=torch.tensor([[0, 0], [1, 0]], dtype=torch.int32),
+    attn.layer_idx = attn.local_layer_idx = 1
+    bf16 = KVCacheLayerSpec(
+        global_layer_id=0,
+        owner=KVCacheLayerOwner.TARGET,
+        dtype=DataType.BF16,
+        num_kv_heads=attn.num_kv_heads,
+        head_dim=attn.head_dim,
+        buffer_roles=(Role.KEY, Role.VALUE),
     )
-    assert fmha_utils.get_kv_page_offset(attn, metadata, 0) == 1
+    manager = KVCacheManagerV2(
+        KvCacheConfig(max_gpu_total_bytes=16 << 20, host_cache_size=0, enable_block_reuse=False),
+        CacheType.SELF,
+        num_layers=2,
+        num_kv_heads=attn.num_kv_heads,
+        head_dim=attn.head_dim,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=1,
+        mapping=Mapping(),
+        dtype=bf16.dtype,
+        layer_specs=[bf16, replace(bf16, global_layer_id=1, dtype=DataType.FP8)],
+    )
+    request.addfinalizer(manager.shutdown)
+    assert manager.num_pools == 1 and manager.num_attention_op_pools == 2
+    requests = manager.add_dummy_requests([0], [1])
+    assert requests
+    request.addfinalizer(lambda: manager.free_resources(requests[0]))
+    tables = torch.empty((2, 1, 2, manager.max_blocks_per_seq), dtype=torch.int32, device="cuda")
+    manager.copy_batch_block_offsets(tables, [0], beam_width=1, num_contexts=1, num_seqs=1)
+    k_page, v_page = tables[1, 0, :, 0].tolist()
+    assert 0 <= k_page < v_page
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        host_kv_cache_pool_mapping=manager.kv_cache_pool_mapping,
+    )
+    assert fmha_utils.get_kv_page_offset(attn, metadata, 0) == v_page - k_page
 
 
 def test_kv_page_offset_is_inferred_from_v1_host_tables() -> None:

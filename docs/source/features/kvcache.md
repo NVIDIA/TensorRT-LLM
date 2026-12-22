@@ -62,6 +62,7 @@ The following example shows the quantization fields for two Qwen3 layers.
 
 ```json
 {
+  "quant_method": "modelopt",
   "kv_cache_quant_algo": "MIXED_PRECISION",
   "kv_cache_schema_version": 1,
   "kv_cache_quantized_layers": {
