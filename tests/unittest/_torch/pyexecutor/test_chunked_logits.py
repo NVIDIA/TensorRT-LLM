@@ -254,15 +254,22 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
     snap = beam_res.snapshot(beam_width=2)
     beam_req.pause(16)
     assert beam_res.diff.generation_logits_list == []
-    # Snapshot still sees its pre-pause logits untouched.
-    assert snap.generation_logits is not None and snap.generation_logits.shape == (
-        2, 2, 4)
-    # Replaying max_new_tokens=3 rows after pause succeeds without overflow.
+    # Replaying max_new_tokens=3 rows after pause succeeds without overflow or overwriting snapshots.
     for i in range(3):
         beam_res.append_generation_logits(torch.full((1, 2, 4), float(i)))
     beam_res.transfer_remaining_device_logits()
+    snap_logits = snap.generation_logits
+    assert snap_logits is not None and snap_logits.shape == (2, 2, 4)
+    expected_snap = torch.cat(
+        [torch.full((1, 2, 4), 7.0),
+         torch.full((1, 2, 4), 8.0)], dim=0).transpose(0, 1)
+    torch.testing.assert_close(snap_logits, expected_snap)
     stored = beam_res.generation_logits
     assert stored is not None and stored.shape == (2, 3, 4)
+    expected_replay = torch.cat(
+        [torch.full((1, 2, 4), float(i)) for i in range(3)],
+        dim=0).transpose(0, 1)
+    torch.testing.assert_close(stored, expected_replay)
 
     # 2. Disagg PP>1: local prepend does not record into diff, so rank 0 applies last-rank diff
     # without exceeding max_tokens rows.

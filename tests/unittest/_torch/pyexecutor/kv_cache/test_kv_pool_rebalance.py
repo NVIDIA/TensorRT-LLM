@@ -1366,11 +1366,13 @@ class TestPpLoopDrainWiring:
         exe.finish_sample_event = MagicMock()
         exe.sample_stream = MagicMock()
         from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
-        from tensorrt_llm._torch.pyexecutor.model_engine import FULL_CONTEXT_LOGITS_KEY
+        from tensorrt_llm._torch.pyexecutor.context_logits_plan import FULL_CONTEXT_LOGITS_KEY
 
-        outputs = {
-            "logits": torch.arange(6).reshape(2, 3),
-            FULL_CONTEXT_LOGITS_KEY: torch.arange(12).reshape(4, 3),
+        logits = torch.arange(6).reshape(2, 3)
+        full_context_logits = torch.arange(12).reshape(4, 3)
+        outputs: dict[str, object] = {
+            "logits": logits,
+            FULL_CONTEXT_LOGITS_KEY: full_context_logits,
             "context_logits_handled": True,
         }
         exe._forward_step = MagicMock(return_value=outputs)
@@ -1393,13 +1395,10 @@ class TestPpLoopDrainWiring:
         exe._sample_async.assert_called_once()
         sampled = exe._sample_async.call_args.args[1]
         assert sampled["context_logits_handled"] is True
-        assert sampled["logits"].data_ptr() != outputs["logits"].data_ptr()
-        assert (
-            sampled[FULL_CONTEXT_LOGITS_KEY].data_ptr()
-            != outputs[FULL_CONTEXT_LOGITS_KEY].data_ptr()
-        )
-        torch.testing.assert_close(sampled["logits"], outputs["logits"])
-        outputs["logits"].zero_()
+        assert sampled["logits"].data_ptr() != logits.data_ptr()
+        assert sampled[FULL_CONTEXT_LOGITS_KEY].data_ptr() != full_context_logits.data_ptr()
+        torch.testing.assert_close(sampled["logits"], logits)
+        logits.zero_()
         torch.testing.assert_close(sampled["logits"], torch.arange(6).reshape(2, 3))
         exe.sample_stream.wait_stream.assert_called_once_with(torch.cuda.current_stream())
         record_stream_mock.assert_called_once_with(sampled, exe.sample_stream)
