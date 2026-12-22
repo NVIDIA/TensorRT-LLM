@@ -43,7 +43,9 @@ TARGET_REPO = "NVIDIA/TensorRT-LLM"
 // caller can skip adopting (and auto-committing) the suspect file.
 // requireOld=false: a missing oldPath is a new file, which has no baseline to gate on.
 // nested: count the entries of every top-level value (the stage file's tests of all families).
-def sanityCheckItemCount(String oldPath, String newPath, boolean requireOld = true, boolean nested = false) {
+// shrinkOnly: gate only on a drop in item count; growth of any size is accepted.
+def sanityCheckItemCount(String oldPath, String newPath, boolean requireOld = true, boolean nested = false,
+                         boolean shrinkOnly = false) {
     if (!requireOld && !fileExists(oldPath)) {
         echo "No existing duration file at ${oldPath}; treating as a new file, skipping sanity gate."
         return true
@@ -61,10 +63,11 @@ def sanityCheckItemCount(String oldPath, String newPath, boolean requireOld = tr
                  "not adopting ${newPath}.")
         return false
     }
-    def diffPct = Math.abs(newCount - oldCount) * 100.0 / oldCount
-    echo "Item-count difference: ${String.format('%.1f', diffPct)}%"
+    def delta = shrinkOnly ? (oldCount - newCount) : Math.abs(newCount - oldCount)
+    def diffPct = delta * 100.0 / oldCount
+    echo "Item-count ${shrinkOnly ? 'shrink' : 'difference'}: ${String.format('%.1f', diffPct)}%"
     if (diffPct >= 50.0) {
-        unstable("WARNING: item-count difference ${String.format('%.1f', diffPct)}% " +
+        unstable("WARNING: item-count ${shrinkOnly ? 'shrink' : 'difference'} ${String.format('%.1f', diffPct)}% " +
                  ">= 50% for ${newPath}; not auto-committing it. Download the archived " +
                  "new_test_durations.json, review, and upload manually.")
         return false
@@ -360,7 +363,9 @@ pipeline {
 
                                 // Same reset-then-overlay treatment for each per-cluster file that
                                 // was generated (clusters with no OpenSearch records were skipped
-                                // upstream, so there's nothing to copy for those).
+                                // upstream, so there's nothing to copy for those). The gate is
+                                // shrink-only: a first file may cover a partial week and must be
+                                // able to grow later without a manual upload.
                                 for (clusterName in SlurmConfig.activeClusterNames()) {
                                     def clusterKey = clusterName.replaceAll('[^a-zA-Z0-9]', '_')
                                     def newFile = "new_test_durations_${clusterKey}.json"
@@ -371,7 +376,9 @@ pipeline {
                                     if (!sanityCheckItemCount(
                                             "${LLM_ROOT}/${clusterDurationPath}",
                                             "${LLM_ROOT}/${newFile}",
-                                            false)) {
+                                            false,
+                                            false,
+                                            true)) {
                                         continue
                                     }
                                     sh "mkdir -p \$(dirname ${LLM_ROOT}/${clusterDurationPath}) && cp ${LLM_ROOT}/${newFile} ${LLM_ROOT}/${clusterDurationPath}"
