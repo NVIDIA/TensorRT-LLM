@@ -91,6 +91,43 @@ def test_small_vmm_buffer_with_remote_cpu(
         os.sched_setaffinity(0, original)
 
 
+def _assert_preferred_node(address: int, node: int) -> None:
+    mode = ctypes.c_int(-1)
+    mask = (ctypes.c_ulong * (max(1024, node + 1) // 64 + 1))()
+    get_mempolicy = ctypes.CDLL("libnuma.so.1").get_mempolicy
+    get_mempolicy.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    get_mempolicy.restype = ctypes.c_long
+    rc = get_mempolicy(
+        ctypes.byref(mode),
+        mask,
+        ctypes.c_ulong(len(mask) * 64),
+        ctypes.c_void_p(address),
+        _MPOL_F_ADDR,
+    )
+    if rc:
+        pytest.skip("get_mempolicy(MPOL_F_ADDR) unavailable")
+    assert mode.value == remote_donor._MPOL_PREFERRED
+    assert remote_donor._mask_node_set(mask, len(mask), 64) == {node}
+
+
+def _page_nodes(address: int, size: int) -> list[int]:
+    pages = range(address, address + size, mmap.PAGESIZE)
+    addresses = (ctypes.c_void_p * len(pages))(*pages)
+    status = (ctypes.c_int * len(pages))(*([-1] * len(pages)))
+    libnuma = ctypes.CDLL("libnuma.so.1")
+    if libnuma.numa_move_pages(0, ctypes.c_ulong(len(pages)), addresses, None, status, 0) != 0:
+        # Some containers allow mbind but block move_pages. Keep the CUDA checks active.
+        return []
+    assert min(status) >= 0, f"Failed to query page locations: {list(status)}"
+    return list(status)
+
+
 def test_registered_table_is_readable_by_block_offset_kernel(
     placement: tuple[int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -104,6 +141,18 @@ def test_registered_table_is_readable_by_block_offset_kernel(
         result, supported = driver.cuDeviceGetAttribute(attr, ordinal)
         if result != driver.CUresult.CUDA_SUCCESS or not supported:
             pytest.skip("visible GPUs do not guarantee matching host and device addresses")
+
+    # CUDA can change the shared mapping's policy during registration. Check it at first touch.
+    populate = host_memory.populate
+    populated_nodes: list[int] | None = None
+
+    def track_population(region: mmap.mmap, address: int, size: int) -> None:
+        nonlocal populated_nodes
+        _assert_preferred_node(address, node)
+        populate(region, address, size)
+        populated_nodes = _page_nodes(address, size)
+
+    monkeypatch.setattr(host_memory, "populate", track_population)
 
     # The PyTorch fallback can also return pinned memory. Keep only a weak reference to the owner.
     register = numa_pinned._registered_buffer
@@ -139,35 +188,13 @@ def test_registered_table_is_readable_by_block_offset_kernel(
         "The table does not use the registered mapping"
     )
     assert table.is_pinned() and not table.count_nonzero()
-    # Check the policy on the registered mapping after the temporary mapping closed.
-    # MPOL_PREFERRED allows individual pages to spill under memory pressure.
-    mode = ctypes.c_int(-1)
-    mask = (ctypes.c_ulong * (max(1024, node + 1) // 64 + 1))()
-    get_mempolicy = ctypes.CDLL("libnuma.so.1").get_mempolicy
-    get_mempolicy.argtypes = [
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulong),
-        ctypes.c_ulong,
-        ctypes.c_void_p,
-        ctypes.c_uint,
-    ]
-    get_mempolicy.restype = ctypes.c_long
-    rc = get_mempolicy(
-        ctypes.byref(mode),
-        mask,
-        ctypes.c_ulong(len(mask) * 64),
-        ctypes.c_void_p(table.data_ptr()),
-        _MPOL_F_ADDR,
-    )
-    if rc:
-        pytest.skip("get_mempolicy(MPOL_F_ADDR) unavailable")
-    assert mode.value == remote_donor._MPOL_PREFERRED, (
-        f"Registered mapping on GPU {device} has policy {mode.value}, "
-        f"expected MPOL_PREFERRED for node {node}"
-    )
-    assert mask[node // 64] & (1 << (node % 64)), (
-        f"Registered mapping on GPU {device} does not prefer node {node}. Node mask: {list(mask)}"
-    )
+    assert populated_nodes is not None, "The allocator did not populate the staging buffer"
+    registered_nodes = _page_nodes(table.data_ptr(), table.nbytes)
+    # MPOL_PREFERRED can spill pages under memory pressure. Check only pages that started local.
+    for page, (before, after) in enumerate(zip(populated_nodes, registered_nodes, strict=True)):
+        if before == node:
+            assert after == node, f"Page {page} moved from node {node} to {after}"
+
     table[0, 16, 0, -1] = 42
     rows = torch.tensor([16], dtype=torch.int32, device="cuda")
     scales = torch.tensor([2], dtype=torch.int32, device="cuda")
