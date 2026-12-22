@@ -1165,6 +1165,9 @@ class PyExecutor:
     _torch_mem_fraction: Optional[float] = None
     enable_batch_waiting: bool = False
     batch_wait_iter_log: str = ""
+    # Declared on the class for executors built without __init__, which the
+    # connector bring-up and shutdown paths still reach.
+    _kv_connector_config = None
 
     def __init__(
         self,
@@ -1779,7 +1782,8 @@ class PyExecutor:
 
         # Router is built after async_transfer_manager so KVCacheAwareADPRouter
         # can receive the transfer-manager reference at construction time.
-        self.adp_router: ADPRouter = self._create_adp_router(model_engine)
+        self.adp_router: ADPRouter = self._create_adp_router(
+            model_engine, kv_connector_manager=kv_connector_manager)
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
@@ -2258,8 +2262,23 @@ class PyExecutor:
         self._validate_moe_a2a_checkpoint_support()
         self._init_postlaunch_admit()
 
-    def _create_adp_router(self, model_engine: ModelEngine) -> ADPRouter:
-        """Build the attention-DP router from executor and model-engine state."""
+    def _create_adp_router(
+        self,
+        model_engine: ModelEngine,
+        kv_connector_manager: Optional[KvCacheConnectorManager] = None
+    ) -> ADPRouter:
+        """Build the attention-DP router from executor and model-engine state.
+
+        Args:
+            model_engine: The engine whose runtime hooks and padded decode
+                CUDA graph batch sizes configure the router.
+            kv_connector_manager: The KV cache connector manager being bound,
+                or None. `ADPRouter.create` builds WorkAwareADPRouter only for
+                a connector that shares prefixes across the ranks.
+
+        Returns:
+            The attention-DP router.
+        """
         router_hooks = runtime_hooks_of(model_engine.model)
         router_hook_kwargs = {}
         if router_hooks.kv_balanced_admission_planner is not None:
@@ -2302,6 +2321,7 @@ class PyExecutor:
             cuda_graph_batch_sizes=_resolve_adp_cuda_graph_batch_sizes(
                 model_engine),
             **router_hook_kwargs,
+            kv_connector_manager=kv_connector_manager,
         )
 
     def rebind_resources(self, resources: PyExecutorResources) -> None:
@@ -2633,6 +2653,8 @@ class PyExecutor:
                 is_kv_cache_manager_v2
                 and (scheduler_config is None
                      or scheduler_config.enable_prefix_aware_scheduling))
+            # After the reservation decision, which excludes admission queries.
+            self._check_admission_query_config()
 
             if is_kv_cache_manager_v2:
                 # A registered region is only a valid address while its page is
@@ -7999,6 +8021,93 @@ class PyExecutor:
         } if scheduled_batch is not None else set())
         self.kv_cache_manager.release_unused_connector_reservations(accepted)
 
+    def _check_admission_query_config(self) -> None:
+        """Check `kv_connector_config.admission_query` once the executor binds the connector.
+
+        The executor ignores the setting, with a warning, where the scheduler
+        cannot ask the connector at admission. The KVCacheV2Scheduler then
+        admits no request without a token charge. The creator rejects the
+        overlap scheduler earlier (`_validate_connector_admission_query`), so
+        this check is a backstop.
+
+        Raises:
+            NotImplementedError: With the overlap scheduler, or without the
+                KVCacheV2Scheduler.
+        """
+        config = (self._kv_connector_config.admission_query
+                  if self._kv_connector_config is not None else None)
+        if config is None:
+            return
+        connector = self.kv_connector_manager
+        reason = None
+        if connector.enable_attention_dp:
+            reason = "attention data parallelism"
+        elif connector.capacity_only:
+            reason = "a capacity-only connector role"
+        elif connector.prefix_reservations_enabled:
+            reason = "a connector that reserves its prefix during admission"
+        elif not connector.admission_query_capable:
+            reason = ("a connector scheduler that does not declare "
+                      "supports_admission_query")
+        if reason is not None:
+            logger.warning(
+                f"kv_connector_config.admission_query has no effect with {reason}."
+            )
+            return
+        if not self.disable_overlap_scheduler:
+            raise NotImplementedError(
+                "kv_connector_config.admission_query requires "
+                "disable_overlap_scheduler=True")
+        scheduler = self._find_kv_cache_v2_scheduler()
+        if scheduler is None:
+            raise NotImplementedError(
+                "kv_connector_config.admission_query requires KVCacheManagerV2 "
+                "and its KVCacheV2Scheduler, got "
+                f"{type(getattr(self, 'scheduler', None)).__name__}")
+        # Without context chunking the scheduler warns and never asks.
+        if scheduler.chunking_enabled:
+            logger.info(
+                "kv_connector_config.admission_query is on: the connector is "
+                "asked while a first context chunk is admitted, with up to "
+                f"{config.max_uncharged_parks} uncharged parks per iteration.")
+
+    def _find_kv_cache_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:
+        """The KVCacheV2Scheduler itself or under wrappers that keep it as `.scheduler`."""
+        scheduler = getattr(self, "scheduler", None)
+        # Wrappers nest one or two deep; the bound only stops a cycle.
+        for _ in range(8):
+            if scheduler is None or isinstance(scheduler, KVCacheV2Scheduler):
+                return scheduler
+            scheduler = getattr(scheduler, "scheduler", None)
+        return None
+
+    def _check_uncharged_parks_left_batch(
+            self, scheduled_batch: ScheduledRequests) -> None:
+        """Fail-stop when a request admitted with a 0-token charge did not park.
+
+        One left in the batch would run a chunk the token budget never counted,
+        so the forward pass could exceed max_num_tokens. Other parked requests'
+        asynchronous loads are already registered and may own destination
+        pages, so this fails through `_kv_connector_fail`, which retains them.
+
+        Args:
+            scheduled_batch: The batch after the connector took its parked
+                requests out.
+        """
+        if self.scheduler is None:
+            return
+        park_ids = self.scheduler.uncharged_park_ids
+        if not park_ids:
+            return
+        unparked = [
+            req.py_request_id for req in scheduled_batch.context_requests
+            if req.py_request_id in park_ids
+        ]
+        if unparked:
+            self._kv_connector_fail(
+                f"Context requests {unparked} were admitted with no token "
+                "charge for an asynchronous connector load but did not park")
+
     def _kv_connector_start_batch(
             self, scheduled_batch: ScheduledRequests) -> tuple[bool, bool]:
         """Prepare connector work and return fleet/local compute readiness."""
@@ -8184,6 +8293,7 @@ class PyExecutor:
         ] if self.enable_attention_dp else [])
         self.kv_connector_manager.take_scheduled_requests_pending_load(
             scheduled_batch)
+        self._check_uncharged_parks_left_batch(scheduled_batch)
         self._pad_attention_dp_batch_emptied_by_connector(scheduled_batch)
         self._kv_connector_start_loads(scheduled_batch)
         return loading_context
@@ -13205,19 +13315,28 @@ class PyExecutor:
         scheduled_encoder_requests = self._fit_encoder_requests_to_encoder_step(
             scheduled_encoder_requests)
 
-        scheduled_context_requests = scheduler_output.context_requests
+        # Uncharged parks (`RequestScheduler.uncharged_park_ids`) leave the
+        # batch before the forward pass. Batch waiting and the context filters
+        # below see only the charged chunks; the parks rejoin in order after them.
+        park_ids = (self.scheduler.uncharged_park_ids
+                    if scheduler_output.context_requests else frozenset())
+        context_requests = scheduler_output.context_requests
+        if park_ids:
+            context_requests = [
+                req for req in context_requests
+                if req.py_request_id not in park_ids
+            ]
+        scheduled_context_requests = context_requests
         if self.enable_attention_dp and self.attention_dp_enable_balance:
             scheduled_context_requests = self._balance_adp_requests(
-                scheduler_output.context_requests,
-                scheduler_output.generation_requests)
+                context_requests, scheduler_output.generation_requests)
 
         # If no generation requests, no need to wait, to avoid dead waiting
         decoder_batch_wait_eligible = (not self.is_encoder_decoder
                                        and not self.enable_attention_dp
                                        and self.enable_batch_waiting)
         should_check_waiting = (decoder_batch_wait_eligible
-                                and len(scheduler_output.context_requests) > 0
-                                and len(
+                                and len(context_requests) > 0 and len(
                                     scheduler_output.generation_requests) > 0)
         batch_wait_held = False
         release_without_wait_check = False
@@ -13225,11 +13344,9 @@ class PyExecutor:
             # With KV cache manager V2, scheduling has already grown context request KV cache capacity. Requests dropped
             # for batch waiting still occupy KV cache and may reduce the batch size available for generation requests.
             scheduled_context_requests = self._waiting_requests(
-                scheduler_output.context_requests,
-                scheduler_output.generation_requests)
+                context_requests, scheduler_output.generation_requests)
             batch_wait_held = not scheduled_context_requests
-        elif (decoder_batch_wait_eligible
-              and len(scheduler_output.context_requests) > 0):
+        elif decoder_batch_wait_eligible and len(context_requests) > 0:
             release_without_wait_check = True
 
         num_fitting = scheduler_output.num_fitting_requests
@@ -13246,6 +13363,14 @@ class PyExecutor:
         # headroom the estimator reserved for it (a no-op for unaffected models).
         scheduled_context_requests = self._cap_context_by_total_kv_len(
             scheduled_context_requests)
+        charged_context_requests = scheduled_context_requests
+        if park_ids:
+            # The parks still need `prepare_resources`, which commits their offers.
+            kept = {id(req) for req in charged_context_requests}
+            scheduled_context_requests = [
+                req for req in scheduler_output.context_requests
+                if req.py_request_id in park_ids or id(req) in kept
+            ]
         # Chunks the scheduler grew but that were dropped above (ADP balance, batch waiting, KV-length
         # cap) give the growth back, so a different chunk next iteration resizes from history.
         if len(scheduled_context_requests) < len(
@@ -13259,7 +13384,14 @@ class PyExecutor:
         if decoder_batch_wait_eligible:
             if release_without_wait_check:
                 # Mark only context requests surviving capacity filters.
-                self._release_batch_wait(scheduled_context_requests, "drain")
+                self._release_batch_wait(charged_context_requests, "drain")
+            if park_ids:
+                # A park skips batch waiting. Mark it released, without a
+                # counter, so batch waiting does not hold it after its load
+                # lands.
+                for req in scheduled_context_requests:
+                    if req.py_request_id in park_ids:
+                        req.py_batch_wait_iters = self.batch_wait_timeout_iters + 1
             self.batch_wait_iter_log = (
                 f"batch_wait_hold = {self.batch_wait_iters_count}, "
                 if batch_wait_held else "")
