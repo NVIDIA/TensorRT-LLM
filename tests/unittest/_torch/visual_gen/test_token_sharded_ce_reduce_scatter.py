@@ -415,24 +415,38 @@ def test_low_m_gemm_rows_keep_the_module_gemm(monkeypatch):
 
 
 def test_row_adapter_decides_on_its_padded_input(monkeypatch):
-    """``TokenShardedRow`` hands the rule the tensor its GEMM takes -- the input zero-padded
-    per sample (``B * S_pad`` rows, contiguous when the plan pads) -- not the caller's tensor,
-    so the route is the stock Linear's own: a padded plan whose padding alone crosses the range
-    takes the fused op (the module's GEMM would be DeepGEMM on ``B * S_pad`` rows), and a
-    viewable non-contiguous input the range serves once padded keeps the module's GEMM."""
+    """Use one padded input for low-M dispatch and the selected reduce-scatter path."""
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 0)
-    plan = TokenShardPlan.build(1, 5, 2, 0)  # 5 real rows, S_pad 6
-    assert plan.is_padded and plan.num_tokens == 5 and plan.padded_rows == 6
+    plan = TokenShardPlan.build(2, 5, 2, 0, row_align=2)
+    assert plan.is_padded and plan.num_tokens == 10 and plan.padded_rows == 12
     ts = simulated_helper(plan, reduce_scatter_mode="copy_engine")
     ts._rs_state = SimpleNamespace(
         effective=True, reason="", note_row_consumer=lambda k, out_features=None: None
     )
     calls = []
-    ts.ce_gemm_reduce_scatter = lambda consumer, act: (
-        calls.append(("ce_gemm_reduce_scatter", act))
-        or torch.zeros(plan.local_rows, 128, dtype=torch.bfloat16)
-    )
+    pad_row_input = ts.pad_row_input
+
+    def pad(act: torch.Tensor) -> torch.Tensor:
+        padded = pad_row_input(act)
+        calls.append(("pad", padded))
+        return padded
+
+    def quantize(act: torch.Tensor) -> token_sharded_tp.Fp8BlockScaledActivation:
+        calls.append(("quantize", act))
+        rows, width = act.shape
+        return token_sharded_tp.Fp8BlockScaledActivation(
+            act.to(torch.float8_e4m3fn),
+            torch.zeros(rows, fp8_scale_cols(width), dtype=torch.int32),
+        )
+
+    def fused(*args) -> torch.Tensor:
+        calls.append(("ce_gemm_reduce_scatter", args[0]))
+        return torch.zeros(plan.local_rows, 128, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(ts, "pad_row_input", pad)
+    monkeypatch.setattr(token_sharded_tp, "quantize_fp8_block", quantize)
+    monkeypatch.setattr(torch.ops.trtllm, "token_sharded_fp8_ce_gemm_reduce_scatter", fused)
     ts.reduce_scatter = lambda partial: (
         calls.append(("reduce_scatter", partial))
         or torch.zeros(plan.local_rows, 128, dtype=torch.bfloat16)
@@ -448,33 +462,32 @@ def test_row_adapter_decides_on_its_padded_input(monkeypatch):
     lin = _fp8_block_linear(bias=True)  # [128, 256]: K_local 256 at tp 2
     lin.tp_size, lin.tp_mode = 2, TensorParallelMode.ROW
     token_sharded_modules._convert(lin, "row", ts, "blocks.0.attn1.to_out.0")
-    x = torch.randn(1, 5, 256, dtype=torch.bfloat16)
+    x = torch.randn(2, 5, 256, dtype=torch.bfloat16)
+    wide = torch.randn(2, 5, 512, dtype=torch.bfloat16)[..., :256]
+    assert not wide.is_contiguous()
 
-    # The range serves the caller's 5 rows but not the GEMM's 6: the fused op, on the
-    # caller's tensor (it pads itself); the rule on the caller's tensor alone would say no.
-    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=5, kernel_max_m=5)
-    assert not ts.uses_ce_reduce_scatter(lin, x)
-    out = lin(x)
-    assert [c[0] for c in calls] == ["ce_gemm_reduce_scatter"] and calls[0][1] is x
-    assert out.shape == (len(plan.entry_batch), plan.rows_per_entry, 128)
-    # The range serves the 6 padded rows: the module's GEMM on the padded (contiguous) input
-    # and the NCCL reduce-scatter, for a contiguous input and for a viewable non-contiguous one
-    # alike (the rule on the latter's own strides would say the fused op).
-    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=6, kernel_max_m=6)
-    wide = torch.randn(1, 5, 512, dtype=torch.bfloat16)[..., :256]
-    assert not wide.is_contiguous() and ts.uses_ce_reduce_scatter(lin, wide)
-    for inp in (x, wide):
+    def check_forward(inp: torch.Tensor, expected_calls: list[str]) -> None:
         calls.clear()
         out = lin(inp)
-        assert [c[0] for c in calls] == ["gemm", "reduce_scatter"]
-        assert calls[0][1].shape == (6, 256) and calls[0][1].is_contiguous()
-        assert torch.equal(calls[0][1][:5], inp[0]) and not calls[0][1][5].any()
+        assert [name for name, _ in calls] == expected_calls
+        padded = calls[0][1]
+        assert padded is calls[1][1]
+        assert padded.shape == (12, 256) and padded.is_contiguous()
+        by_sample = padded.view(2, 6, 256)
+        assert torch.equal(by_sample[:, :5], inp) and not by_sample[:, 5].any()
         assert out.shape == (len(plan.entry_batch), plan.rows_per_entry, 128)
-    # Above the range on the padded rows: the fused op again.
-    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=5, kernel_max_m=5)
-    calls.clear()
-    lin(wide)
-    assert [c[0] for c in calls] == ["ce_gemm_reduce_scatter"]
+
+    # Padding puts the 12 rows above the low-M range.
+    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=10, kernel_max_m=10)
+    assert not ts.uses_ce_reduce_scatter(lin, x)
+    for inp in (x, wide):
+        check_forward(inp, ["pad", "quantize", "ce_gemm_reduce_scatter"])
+
+    # Low-M GEMM serves the padded, contiguous inputs.
+    lin.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange(max_m=12, kernel_max_m=12)
+    assert ts.uses_ce_reduce_scatter(lin, wide)
+    for inp in (x, wide):
+        check_forward(inp, ["pad", "gemm", "reduce_scatter"])
 
 
 # =============================================================================

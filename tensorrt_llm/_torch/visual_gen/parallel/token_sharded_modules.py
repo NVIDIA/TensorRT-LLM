@@ -160,7 +160,7 @@ class TokenShardedRow(TokenShardedAdapter):
         # An active LoRA (Linear.forward's lora_params) needs the module's own forward.
         padded = tp.pad_row_input(input)
         if tp.uses_ce_reduce_scatter(self, padded, kwargs.get("lora_params")):
-            return tp.local_view(tp.ce_gemm_reduce_scatter(self, input))
+            return tp.local_view(tp.ce_gemm_reduce_scatter(self, padded, input_is_padded=True))
         partial = super().forward(padded, *args, **kwargs)
         return tp.local_view(tp.reduce_scatter(partial))
 

@@ -1294,12 +1294,15 @@ class TokenShardedTP:
             return True
         return not low_m.serves(act.reshape(-1, act.shape[-1]) if act.dim() > 2 else act)
 
-    def ce_gemm_reduce_scatter(self, consumer: Linear, act: torch.Tensor) -> torch.Tensor:
+    def ce_gemm_reduce_scatter(
+        self, consumer: Linear, act: torch.Tensor, *, input_is_padded: bool = False
+    ) -> torch.Tensor:
         """``consumer`` applied to all tokens and reduce-scattered to this rank's rows, fused.
 
         ``act`` is the row projection's bf16 input for all tokens (``[B, S, K_local]`` or
-        ``[B * S, K_local]``), zero-padded per sample (:meth:`pad_row_input`) and quantized
-        here with :func:`quantize_fp8_block`; the fused op
+        ``[B * S, K_local]``). Set ``input_is_padded=True`` to reuse the output of
+        :meth:`pad_row_input` (``[B * S_pad, K_local]``). The padded input is quantized
+        with :func:`quantize_fp8_block`. The fused op
         ``trtllm::token_sharded_fp8_ce_gemm_reduce_scatter`` runs the GEMM per destination
         rank, pushes each block with copy engines and reduces the landed partials in fp32 in
         source-rank order. Returns this rank's reduced ``[m, N]`` bf16 rows (the
@@ -1309,7 +1312,8 @@ class TokenShardedTP:
         :meth:`uses_ce_reduce_scatter`.
         """
         p = self.plan
-        x = quantize_fp8_block(self.pad_row_input(act))
+        padded = act if input_is_padded else self.pad_row_input(act)
+        x = quantize_fp8_block(padded)
         fp8, scale = self._check_fp8(x, "ce_gemm_reduce_scatter", rows=p.padded_rows)
         # Every destination adds the bias once, to source 0's block, inside its reduce: the
         # NCCL path folds it into rank 0's partial before the collective, which reaches every
