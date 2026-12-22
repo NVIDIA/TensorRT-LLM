@@ -114,6 +114,7 @@ from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..cache_layout import GlobalAttention, GlobalAttentionPaths, global_e4m3_layer_specs
+from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.activation.ergo_relu2 import ergo_relu2
 from ..ops.attention.ergo_qk_norm import ergo_qk_norm
 from ..ops.comm.ergo_collective_join import (
@@ -205,8 +206,9 @@ _CALL_CONSTANTS = dict(
 # is 1.4 times faster.
 _MOE_MAX_ROWS = 16384
 
-# Each paged DEP16 graph verifies up to twelve nine-row DSpark blocks per rank.
-_DEP16_VERIFY_ROWS = range(9, 12 * 9 + 1, 9)
+# Paged decode graphs overlap the shared expert for these local verification batches.
+_TEP8_VERIFY_ROWS = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
+_DEP16_VERIFY_ROWS = range(QUERY_ROWS, 12 * QUERY_ROWS + 1, QUERY_ROWS)
 
 # A decode step is one row a request, or under speculative decoding the anchor and the draft
 # tokens of one request. The largest step each entry's kernel for such a step is certified
@@ -1016,6 +1018,9 @@ class _Target:
                 rows = sum(dp_sizes) if dp_sizes is not None else num_tokens * self._expert_ranks
                 if captured or not num_tokens or rows < _MOE_MAX_ROWS:
                     side = None
+        elif self._expert_ranks == 8:
+            if not captured or num_tokens not in _TEP8_VERIFY_ROWS:
+                side = None
         elif collective is None or num_tokens != 9:
             side = None
         if side is not None:
@@ -1068,6 +1073,12 @@ class _Target:
                 next_norm,
                 shared_stream=side,
             )
+        # Only the TP append consumes the shared rows inside the expert op.
+        run_experts = (
+            functools.partial(ergo_mxfp4_experts, append_stream=side)
+            if side is not None and append is not None
+            else ergo_mxfp4_experts
+        )
         parts = []
         for start in range(0, route_rows, _MOE_MAX_ROWS):
             stop = min(start + _MOE_MAX_ROWS, route_rows)
@@ -1078,7 +1089,7 @@ class _Target:
                 blocks = d.hidden // 32
                 chunk = (data[start:stop], scales[start * blocks : stop * blocks])
             parts.append(
-                ergo_mxfp4_experts(
+                run_experts(
                     chunk,
                     ids[start:stop],
                     weights[start:stop],
@@ -1202,6 +1213,14 @@ class _PagedGlobalTarget(_Target):
     ) -> None:
         super().__init__(core, layers, tp_sum, decode=decode)
         self._bind_attention = bind_attention
+        if (
+            decode
+            and not core.attention_dp
+            and self._expert_ranks == 8
+            and self._collective is not None
+            and self._replica_plan is None
+        ):
+            self._shared_stream = torch.cuda.Stream(device=core.w["final_norm"].device)
 
     def _step_attention(
         self, md: TrtllmAttentionMetadata, write_floors: tuple[int, ...] | None = None
@@ -1473,7 +1492,7 @@ class ModelingV2ErgoMxfp4Sm103Paged(ModelingV2ErgoMxfp4Sm103Default):
     step_targets = (_PagedPrefillTarget, _PagedGlobalTarget)
 
     def __init__(self, model_config: ModelConfig) -> None:
-        from ..kernels.paged_verify_launch import PAGE, QUERY_ROWS
+        from ..kernels.paged_verify_launch import PAGE
 
         super().__init__(model_config)
         if self.draft_model is None or self.draft_model.block_size != QUERY_ROWS - 1:
@@ -1548,8 +1567,6 @@ class ModelingV2ErgoMxfp4Sm103PagedRecovery(ModelingV2ErgoMxfp4Sm103Paged):
     runtime_hooks = DEFAULT_RUNTIME_HOOKS
 
     def __init__(self, model_config: ModelConfig) -> None:
-        from ..kernels.paged_verify_launch import QUERY_ROWS
-
         spec = model_config.spec_config
         mapping = model_config.mapping
         if (

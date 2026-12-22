@@ -127,7 +127,7 @@ def check_experts(plan, replicas):
         shared_norm = torch.linspace(0.8, 1.2, HIDDEN, device="cuda")
         args = (plan, expert_plan, xq, ids, weights)
         kw = {}
-        if plan.ranks == 16 and t == 9:
+        if (plan.ranks == 16 and t == 9) or (plan.ranks == 8 and t == 36):
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
