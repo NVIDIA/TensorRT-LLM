@@ -566,6 +566,7 @@ def test_float_workspace_is_owned_per_kv_cache_manager_and_released_with_it():
 
 
 @pytest.mark.cpu_only
+@needs_flashinfer
 def test_eager_wrapper_drops_stale_workspace_when_float_workspace_grows(monkeypatch):
     """Growing the per-manager float workspace drops eager wrappers bound to the old buffer."""
     import tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix as bsp
