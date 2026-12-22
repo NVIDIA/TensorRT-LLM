@@ -92,6 +92,10 @@ class ErgoQkNorm(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(
+            why="a local TP16 layer with a replicated KV head",
+            spec=dict(tokens=9, heads_q=4, heads_k=1, heads_v=1, head_dim=128, rotate=True),
+        ),
+        Cell(
             why="a local attention layer on a TP8 rank: normalize and rotate the verify rows",
             spec=dict(tokens=27, heads_q=8, heads_k=1, heads_v=1, head_dim=128, rotate=True),
         ),
