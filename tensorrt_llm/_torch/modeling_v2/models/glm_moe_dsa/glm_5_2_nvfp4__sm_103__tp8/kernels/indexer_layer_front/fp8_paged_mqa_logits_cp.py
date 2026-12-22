@@ -1854,8 +1854,3 @@ class FP8MQALogitsCPZ14Kernel:
 
         else:
             cute.arch.warpgroup_reg_dealloc(24)
-
-
-FP8MQALogitsCPZ14Kernel.kernel.set_name_prefix(
-    FP8MQALogitsCPZ14Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
