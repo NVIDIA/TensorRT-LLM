@@ -276,6 +276,7 @@ class ItemHolderBase(Generic[T], ABC):
     _item: T | None
 
     def __init__(self) -> None:
+        self._item = None
         self._item = self.pool.get()
 
     def close(self) -> None:
@@ -318,7 +319,11 @@ class CachedCudaEvent(ItemHolderBase[drv.CUevent]):
 
     def __init__(self, stream: CudaStream) -> None:
         super().__init__()
-        self._record(stream)
+        try:
+            self._record(stream)
+        except BaseException:
+            self.close()
+            raise
 
     def query_complete(self) -> bool:
         """Query the event. If complete, also close the event. Closed events are always considered complete."""
@@ -438,9 +443,13 @@ class TemporaryCudaStream(CachedCudaStream):
     _finish_event: CachedCudaEvent | None
 
     def __init__(self, prior_events: Sequence[CachedCudaEvent] | set[CachedCudaEvent]):
-        super().__init__()
-        self.wait_events(prior_events)
         self._finish_event = None
+        super().__init__()
+        try:
+            self.wait_events(prior_events)
+        except BaseException:
+            self.close()
+            raise
 
     def __del__(self) -> None:
         if self._finish_event is not None:
@@ -456,8 +465,11 @@ class TemporaryCudaStream(CachedCudaStream):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        if not exc_type:
-            self._finish_event = self.record_event()
+        try:
+            if not exc_type:
+                self._finish_event = self.record_event()
+        finally:
+            self.close()
 
 
 @contextmanager
