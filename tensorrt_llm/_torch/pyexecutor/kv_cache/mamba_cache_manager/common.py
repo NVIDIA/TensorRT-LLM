@@ -48,7 +48,7 @@ from tensorrt_llm._torch.recurrent_state_spec import (
     _mamba_base_planes,
     build_mamba_layer_masks,
 )
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, normalize_disagg_role
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
@@ -309,7 +309,7 @@ class _PrefixReuseDiagnostics(Protocol):
 
 def _is_disagg_context_server(is_disagg: bool) -> bool:
     """Whether this worker only serves the context phase of disagg requests."""
-    return is_disagg and os.getenv("TRTLLM_DISAGG_ROLE") == "context"
+    return is_disagg and normalize_disagg_role(os.getenv("TRTLLM_DISAGG_ROLE")) == "context"
 
 
 def _get_num_cuda_graph_padding_dummy_slots(

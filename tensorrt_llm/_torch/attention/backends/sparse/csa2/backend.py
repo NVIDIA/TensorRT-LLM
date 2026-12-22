@@ -22,7 +22,12 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream, private_stream
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_100f
+from tensorrt_llm._utils import (
+    get_sm_version,
+    is_blackwell_datacenter,
+    is_sm_100f,
+    normalize_disagg_role,
+)
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -223,7 +228,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
             full_width_decode = pruned is None and (
                 enable_cuda_graph
                 or getattr(model_config, "modeling_v2_target", None) is not None
-                or os.environ.get("TRTLLM_DISAGG_ROLE") != "context"
+                or normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE")) != "context"
             )
             if full_width_decode and 1 <= layout.index_heads <= 64:
                 # The private prefill pool can stay resident during paged decode.

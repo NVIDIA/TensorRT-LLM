@@ -28,6 +28,7 @@ from typing import List, Optional, Sequence, Tuple
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.logger import logger
 
 SOURCE, DESTINATION = "source", "destination"
@@ -36,7 +37,7 @@ SOURCE, DESTINATION = "source", "destination"
 def csa2_disagg_role() -> Optional[str]:
     """The serving role of this worker (`TRTLLM_DISAGG_ROLE`: `trtllm-serve --server_role` sets it before the model is
     built, the Python API's caller sets it by hand); a setup helper. Stock's policy reads the same variable."""
-    return os.environ.get("TRTLLM_DISAGG_ROLE")
+    return normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE"))
 
 
 def csa2_context_decoder_skipping(bounded_replay_on_generation: bool) -> bool:

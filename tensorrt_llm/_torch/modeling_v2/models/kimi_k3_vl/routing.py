@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 from tensorrt_llm._torch import kimi_k3_cache_policy as _kimi_k3_cache_policy
+from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.modelopt_config import canonicalize_quant_algo
@@ -610,16 +611,16 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
     kernels compiled for 1 + 7 verified tokens per request and at most 32 rows per step.
     """
     transceiver = llm_args.cache_transceiver_config
-    role = (_worker_env(llm_args, "TRTLLM_DISAGG_ROLE") or "").strip().lower()
+    raw_role = (_worker_env(llm_args, "TRTLLM_DISAGG_ROLE") or "").strip()
     if transceiver is None or transceiver.backend is None:
         raise NoTarget(
             "the sm107 Kimi K3 ULL target requires a disaggregated generation server "
             "with cache_transceiver_config.backend"
         )
-    if role and not role.startswith("gen"):
+    if raw_role and normalize_disagg_role(raw_role) != "generation":
         raise NoTarget(
             "the sm107 Kimi K3 ULL target requires a disaggregated generation server "
-            f"with a KV cache transceiver, got role {role!r}"
+            f"with a KV cache transceiver, got role {raw_role.lower()!r}"
         )
     if getattr(llm_args, "orchestrator_type", None) == "ray":
         raise NoTarget(
