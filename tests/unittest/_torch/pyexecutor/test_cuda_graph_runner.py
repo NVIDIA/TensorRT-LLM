@@ -814,6 +814,18 @@ def _decoder_runner(
     return CUDAGraphRunner(config)
 
 
+def test_decoder_config_preserves_positional_arguments() -> None:
+    mapping = Mapping()
+    args = (True, False, [1, 2], 2, 1, 8, None, True, 0, False, False, 4, mapping, None, {1: 2})
+    config = CUDAGraphRunnerConfig(*args, num_seq_slots=6)
+
+    assert config.spec_config is None
+    assert config.use_mrope
+    assert config.mapping is mapping
+    assert config.dynamic_draft_len_mapping == {1: 2}
+    assert config.num_seq_slots == 6
+
+
 def test_runner_can_clear_after_static_input_initialization_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

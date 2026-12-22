@@ -337,7 +337,7 @@ class CUDAGraphRunnerConfig:
     max_cuda_graph_batch_size: int
     max_beam_width: int
     max_num_tokens: int
-    num_seq_slots: int
+    num_seq_slots: int = field(kw_only=True)
     spec_config: Optional[DecodingBaseConfig]
     use_mrope: bool
     original_max_total_draft_tokens: int
