@@ -593,6 +593,24 @@ def moe_worker_args(case: MxE2ECase) -> tuple[str, ...]:
     return tuple(args)
 
 
+def comparison_worker_args(case: MxE2ECase, *, cross_node: bool) -> tuple[str, ...]:
+    """Worker flags that every role of a donor/receiver row gets.
+
+    The roles share the probe, the MoE settings, the checkpoint config overrides and the
+    exact-comparison settings. On one node, the donor and the receiver load the tactics that
+    the baseline saves in the autotuner cache (`TLLM_AUTOTUNER_CACHE_PATH` in CI). That cache is
+    local to the container of each node. So in a cross-node row no role tunes, and every
+    tunable op uses its default tactic in all three roles.
+    """
+    return (
+        "--exact-token-comparison",
+        *(("--disable-autotuner",) if cross_node else ()),
+        *probe_worker_args(case),
+        *moe_worker_args(case),
+        *model_worker_args(case),
+    )
+
+
 def mx_metadata_ports(tp_size: int) -> tuple[int, int]:
     """Return non-overlapping `(donor_port, receiver_port)` NIXL metadata base ports.
 
@@ -1703,6 +1721,7 @@ __all__ = [
     "collect_available_manifests",
     "collect_available_payloads",
     "collect_weight_manifests",
+    "comparison_worker_args",
     "connect_peer_agent",
     "donor_session",
     "first_layers_checkpoint_files",

@@ -41,14 +41,12 @@ from defs.model_express.mx_harness import (
     collect_available_manifests,
     collect_available_payloads,
     collect_weight_manifests,
+    comparison_worker_args,
     connect_peer_agent,
     donor_session,
     load_payload,
     log_tail,
-    model_worker_args,
-    moe_worker_args,
     mx_metadata_ports,
-    probe_worker_args,
     remote_donor,
     report_timings,
     require_mx_environment,
@@ -493,8 +491,9 @@ def _run_donor_receiver(
 
     Without `peer`, all three roles run on this node, and the donor gets its own
     GPUs. With `peer`, the donor runs on the peer node while the baseline runs
-    here. A fifth check then requires the donor and the receiver manifests to
-    name different hosts.
+    here, and no role tunes its kernel tactics (see `comparison_worker_args`).
+    A fifth check then requires the donor and the receiver manifests to name
+    different hosts.
     """
     required_gpus = case.tp_size if peer is not None else case.tp_size * 2
     mx_url, gpu_ids = require_mx_environment(required_gpus)
@@ -516,14 +515,7 @@ def _run_donor_receiver(
         donor_gpu_ids = peer.gpu_ids[: case.tp_size]
         receiver_gpu_ids = gpu_ids
     donor_port, receiver_port = mx_metadata_ports(case.tp_size)
-    # Every role of a row gets the same probe, MoE, checkpoint config, and exact-comparison
-    # attention settings.
-    role_args = (
-        "--exact-token-comparison",
-        *probe_worker_args(case),
-        *moe_worker_args(case),
-        *model_worker_args(case),
-    )
+    role_args = comparison_worker_args(case, cross_node=peer is not None)
     baseline_command = worker_command(
         role="baseline",
         model_path=donor_snapshot,

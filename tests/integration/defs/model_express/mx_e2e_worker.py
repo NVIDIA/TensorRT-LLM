@@ -82,6 +82,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Use deterministic attention and single-request batches for exact token comparisons",
     )
     parser.add_argument(
+        "--disable-autotuner",
+        action="store_true",
+        help="Use the default tactic of every tunable op, without tuning and without a cache",
+    )
+    parser.add_argument(
         "--probe",
         choices=_PROBES,
         default="text",
@@ -184,6 +189,8 @@ def _llm_kwargs(args: argparse.Namespace) -> dict[str, object]:
         )
     if args.model_kwargs:
         kwargs["model_kwargs"] = args.model_kwargs
+    if args.disable_autotuner:
+        kwargs["enable_autotuner"] = False
     if args.moe_ep_size != 1:
         kwargs["moe_expert_parallel_size"] = args.moe_ep_size
     # Collect every `MoeConfig` field first and build the config once, so one

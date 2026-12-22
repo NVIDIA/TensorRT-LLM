@@ -575,7 +575,9 @@ both nodes install the package in one job step, as the disaggregated stages do.
 That step deletes the Artifactory netrc after both nodes have downloaded the
 package, so no test code runs beside the netrc. The spool is `mx_peer_spool/` in the job
 workspace, outside the copied results, because the donor snapshots in it link
-the checkpoint files. Trigger it with:
+the checkpoint files. All three roles of a cross-node row run without the
+autotuner. The autotuner cache is local to each node, so the donor could
+otherwise tune other kernels than the baseline. Trigger it with:
 
 ```text
 /bot run --stage-list "GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1"
