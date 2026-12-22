@@ -1326,11 +1326,19 @@ def _validate_video_artifact(
     output_format: Optional[str],
     encoder_params: Optional[dict[str, Any]] = None,
     is_temporary: bool = False,
+    is_probe: bool = False,
     ffprobe_path: Optional[str] = None,
 ) -> None:
     """Validate a probe or warmup video file with ffprobe and optional x264 SEI checks."""
     target = f"{label}" if is_temporary else f"{label} ({path})"
-    hint = " Pass --output-media-dir to keep the artifact." if is_temporary else ""
+    if not is_temporary:
+        hint = ""
+    elif is_probe:
+        hint = (
+            " Put the request in warmup_requests and use --output-media-dir to keep the artifact."
+        )
+    else:
+        hint = " Pass --output-media-dir to keep the artifact."
     if not path.is_file() or path.stat().st_size == 0:
         raise ValueError(f"Video validation failed for {target}: file is missing or empty.{hint}")
 
@@ -1456,6 +1464,7 @@ async def _maybe_validate_video_artifact(
     label: str,
     output_format: Optional[str],
     encoder_params: Optional[dict[str, Any]] = None,
+    is_probe: bool = False,
 ) -> None:
     """Validate a locally readable non-tensor video artifact when ffprobe is on PATH."""
     if backend != VIDEO_BACKEND or (output_format or "").lower() in _TENSOR_FORMATS:
@@ -1496,6 +1505,7 @@ async def _maybe_validate_video_artifact(
                     output_format=output_format,
                     encoder_params=encoder_params,
                     is_temporary=True,
+                    is_probe=is_probe,
                     ffprobe_path=ffprobe_path,
                 )
 
@@ -1699,6 +1709,7 @@ async def run_pre_benchmark(
                 label=label,
                 output_format=output_format,
                 encoder_params=encoder_params,
+                is_probe=stem is None,
             )
         print("Initial pre-benchmark run completed. Starting main benchmark run...")
     return warmup_records

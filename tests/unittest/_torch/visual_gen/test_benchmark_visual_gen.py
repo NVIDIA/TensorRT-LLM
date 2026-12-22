@@ -1326,13 +1326,32 @@ def test_pre_benchmark_auto_validation_and_skip_conditions(
     submitted_fail = asyncio.run(_run_with_fake_video_server(content_handler, drive_fail_warmup))
     assert [p["prompt"] for p in submitted_fail] == ["warmup-0"]
 
+    probe_media_dir = tmp_path / "probe_media"
+
     async def drive_fail_probe(
         base_url: str, submitted: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        with pytest.raises(ValueError, match=r"requests\[0\].*--output-media-dir"):
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"requests\[0\].*Put the request in warmup_requests and use "
+                r"--output-media-dir to keep the artifact\."
+            ),
+        ):
             await _run_video_benchmark(
                 base_url,
                 probe_workload,
+                no_test_input=False,
+                output_media_dir=probe_media_dir,
+                encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
+            )
+        with pytest.raises(
+            ValueError,
+            match=r"warmup_requests\[0\].*Pass --output-media-dir to keep the artifact\.",
+        ):
+            await _run_video_benchmark(
+                base_url,
+                warmup_workload,
                 no_test_input=False,
                 output_media_dir=None,
                 encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
@@ -1342,7 +1361,8 @@ def test_pre_benchmark_auto_validation_and_skip_conditions(
     submitted_probe_fail = asyncio.run(
         _run_with_fake_video_server(content_handler, drive_fail_probe)
     )
-    assert [p["prompt"] for p in submitted_probe_fail] == ["p"]
+    assert [p["prompt"] for p in submitted_probe_fail] == ["p", "warmup-0"]
+    assert not probe_media_dir.exists()
 
     seen_cmds: list[list[str]] = []
     _mock_ffprobe(monkeypatch, _fake_ffprobe_payload(), seen_cmds=seen_cmds)
