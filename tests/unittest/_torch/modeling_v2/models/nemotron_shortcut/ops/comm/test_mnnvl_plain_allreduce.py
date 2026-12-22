@@ -49,8 +49,10 @@ def test_mnnvl_plain_allreduce_is_valid_contract() -> None:
     x = torch.randn((tokens, hidden), device="cuda", dtype=torch.bfloat16)
     need_elems = workspace_bytes(tokens, hidden, world, torch.bfloat16) // 2
     comm_buf = torch.empty((3, need_elems), device="cuda", dtype=torch.bfloat16)
-    flags = torch.zeros((4,), device="cuda", dtype=torch.uint32)
+    flags = torch.zeros((9,), device="cuda", dtype=torch.uint32)
     mnnvl_plain_allreduce.is_valid(x, comm_buf, flags, world)
+    with pytest.raises(AssertionError, match="buffer_flags"):
+        mnnvl_plain_allreduce.is_valid(x, comm_buf, flags[:4], world)
     with pytest.raises(AssertionError, match="contiguous"):
         mnnvl_plain_allreduce.is_valid(x, comm_buf[:, :1], flags, world)
     with pytest.raises(AssertionError, match="workspace"):
@@ -61,6 +63,7 @@ def _rank_run_mnnvl_plain(spec: dict) -> str:
     """Execute multi-rank MnnvlPlainAllreduce on one MPI worker and compare against reference."""
     from mpi4py import MPI
 
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
     from tensorrt_llm._torch.modeling_v2.catalog.comm.mnnvl_allreduce import mnnvl_workspace_args
     from tensorrt_llm.mapping import Mapping
 
@@ -71,16 +74,10 @@ def _rank_run_mnnvl_plain(spec: dict) -> str:
     dev = torch.device("cuda", rank)
     if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3)):
         return "SKIP: MnnvlPlainAllreduce requires Blackwell SM100/SM103"
+    if not all(comm.allgather(bool(MnnvlMemory.supports_mnnvl()))):
+        return "SKIP: MNNVL multicast memory is unsupported on this host"
     mapping = Mapping(world_size=world, tp_size=world, rank=rank, gpus_per_node=world)
-    ws = None
-    err = ""
-    try:
-        ws = mnnvl_workspace_args(mapping, max_rows=tokens, hidden=hidden, dtype=torch.bfloat16)
-    except (RuntimeError, ValueError, OSError) as exc:
-        err = str(exc)
-    errs = comm.allgather(err)
-    if any(errs):
-        return f"SKIP: MNNVL workspace unavailable: {next(e for e in errs if e)}"
+    ws = mnnvl_workspace_args(mapping, max_rows=tokens, hidden=hidden, dtype=torch.bfloat16)
     gen = torch.Generator().manual_seed(303 + tokens)
     parts = [
         torch.randn((tokens, hidden), dtype=torch.bfloat16, generator=gen).to(dev)

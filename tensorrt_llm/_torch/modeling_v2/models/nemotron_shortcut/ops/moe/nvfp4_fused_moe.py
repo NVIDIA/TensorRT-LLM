@@ -345,9 +345,17 @@ class Nvfp4FusedMoe(OpWrapper):
         assert up_weight.shape[0] > 0 and 0 <= ep_rank
         assert (ep_rank + 1) * up_weight.shape[0] <= num_slots <= 1024
         assert 0 < expert_ids.shape[1] <= min(num_slots, 22)
-        if expert_ids.shape[0] > 0 and expert_ids.shape[1] > 1:
-            sorted_ids = expert_ids.sort(dim=1).values
-            assert bool((sorted_ids[:, 1:] != sorted_ids[:, :-1]).all())
+        if expert_ids.shape[0] > 0:
+            is_sentinel = (expert_ids == -1) | (expert_ids == num_slots)
+            assert bool((is_sentinel | ((expert_ids >= 0) & (expert_ids < num_slots))).all())
+            if expert_ids.shape[1] > 1:
+                sorted_ids = expert_ids.sort(dim=1).values
+                dup_real = (
+                    (sorted_ids[:, 1:] == sorted_ids[:, :-1])
+                    & (sorted_ids[:, 1:] != -1)
+                    & (sorted_ids[:, 1:] != num_slots)
+                )
+                assert not bool(dup_real.any())
         assert up_weight.shape[1] % 128 == down_weight.shape[1] % 128 == 0
         assert up_weight.shape[2] * 2 % 256 == 0
         assert down_weight.shape[2] * 2 % 64 == 0

@@ -112,6 +112,11 @@ def _spec_samples_sharded_temperature(model: torch.nn.Module) -> bool:
     return _language_model_flag(model, "spec_samples_sharded_temperature")
 
 
+def _samples_greedy_from_vocab_shards(model: torch.nn.Module) -> bool:
+    """Whether the language model samples greedy target or draft tokens from vocab shards."""
+    return _language_model_flag(model, "samples_greedy_from_vocab_shards")
+
+
 # Refit only needs the compile wrapper removed before weights are loaded: the
 # wrapper inserts "_orig_mod" into every parameter path, and load_weights()
 # matches checkpoint tensors by dotted path (modeling_utils.py:1141-1160). With
@@ -639,6 +644,7 @@ class ModelEngine:
                 isinstance(self.model, (DecoderModelForCausalLM, MultimodalModelMixin))
                 and self.model.samples_from_vocab_shards
             ),
+            samples_greedy_from_vocab_shards=_samples_greedy_from_vocab_shards(self.model),
             spec_decode_fast_paths=self.spec_decode_fast_paths,
             spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,
             guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,

@@ -24,6 +24,7 @@ def test_gdp_decay_beta_cells(cell: Cell, certifying: Callable[..., None]) -> No
     heads = cell.spec["heads"]
     m = cell.spec["m"]
     clamp = cell.spec["clamp"]
+    g_lin_start = cell.spec["g_lin_start"]
     gen = torch.Generator(device="cuda").manual_seed(909 + rows)
     # Exercise strided views matching a split of the fused GDP projection.
     packed = torch.randn(
@@ -35,8 +36,9 @@ def test_gdp_decay_beta_cells(cell: Cell, certifying: Callable[..., None]) -> No
     dt_bias = torch.randn((heads,), device="cuda", dtype=torch.float32, generator=gen)
     args = (time, beta, a_log, dt_bias, clamp, m)
     certifying(gdp_decay_beta)
-    log_decay, g_lin, beta_out = gdp_decay_beta(*args)
-    ref_log, ref_lin, ref_beta = gdp_decay_beta.reference(*args)
+    log_decay, g_lin, beta_out = gdp_decay_beta(*args, g_lin_start=g_lin_start)
+    ref_log, ref_lin, ref_beta = gdp_decay_beta.reference(*args, g_lin_start=g_lin_start)
+    assert g_lin.shape == (rows - g_lin_start, heads)
     torch.testing.assert_close(log_decay, ref_log, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(g_lin, ref_lin, rtol=1e-4, atol=1e-5)
     torch.testing.assert_close(beta_out, ref_beta, rtol=0.015625, atol=0.015625)

@@ -637,6 +637,8 @@ accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::T
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::TestShortcutMxfp8Sm90::test_gsm8k[tp8]
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k[tp4]
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k[tp8]
+accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::test_mtp_greedy_matches_ordinary_decode[tp8]
+accuracy/modeling_v2/nemotron_shortcut/test_long_context.py::test_attention_dp_matches_tp_generation[nvfp4-sm90-tp8]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_decoded_video_frames[nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_video.py::test_evs_conditioned_video[evs-nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_lora.py::test_multi_adapter_generation[nvfp4]
@@ -644,7 +646,9 @@ accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_chunked_prefix
 accuracy/modeling_v2/nemotron_shortcut/test_prefix_cache.py::test_host_cache_round_trip[nvfp4]
 accuracy/modeling_v2/nemotron_shortcut/test_expert_placement.py::test_expert_placement_preserves_generation[nvfp4-static]
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k_online_eplb
+accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_10x__default/test_accuracy.py::TestShortcutMxfp8::test_gsm8k_online_eplb
 accuracy/modeling_v2/nemotron_shortcut/test_batch_invariance.py::test_deterministic_batch_invariance[nvfp4]
+accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[mxfp8] TIMEOUT (30)
 accuracy/modeling_v2/nemotron_shortcut/test_graph.py::test_decode_graph_replay_matches_eager[nvfp4] TIMEOUT (30)
 
 # Qwen3.8-Flash-Next-NVFP4 QA-only deployments (sm_103 and sm_107; single-GPU and tep4 cases run in L0):

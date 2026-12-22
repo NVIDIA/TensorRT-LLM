@@ -22,6 +22,16 @@ class IndexTopkRowsFp16(OpWrapper):
             why="ascending sorted FP16 selection for direct sparse attention",
             spec=dict(width=2813, topk=2048, lengths=(2813, 5), sorting="ascending"),
         ),
+        Cell(
+            why="nonzero row_starts short and long windows unsorted",
+            spec=dict(width=544, topk=512, lengths=(10, 540), row_starts=(8, 16), sorting=None),
+        ),
+        Cell(
+            why="nonzero row_starts short and long windows ascending",
+            spec=dict(
+                width=544, topk=512, lengths=(10, 540), row_starts=(8, 16), sorting="ascending"
+            ),
+        ),
     )
 
     def __call__(

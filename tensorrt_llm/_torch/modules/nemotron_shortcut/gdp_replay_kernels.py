@@ -28,6 +28,7 @@ def _stage(
     out_hist,
     out_bank,
     out_len,
+    out_len_one,
     tracker_stride,
     first,
     live_rows,
@@ -63,6 +64,7 @@ def _stage(
     tl.store(out_hist + row, tl.where(committed, hist, 0), mask=stored)
     tl.store(out_bank + row, tl.where(committed, bank, 0), mask=stored)
     tl.store(out_len + row, tl.where(live, TOKENS, 0), mask=stored)
+    tl.store(out_len_one + row, tl.where(live, 1, 0), mask=stored)
 
 
 @triton.jit(do_not_specialize=["tracker_stride", "count"])
@@ -223,6 +225,7 @@ def stage(state, slots, dummy, first, live_rows):
         state.hist_len,
         state.ring_bank,
         state.valid_len,
+        state.valid_len_one,
         state.trackers.stride(0),
         first,
         live_rows,

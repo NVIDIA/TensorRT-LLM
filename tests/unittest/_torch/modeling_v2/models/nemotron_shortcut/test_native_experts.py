@@ -74,7 +74,7 @@ def test_unquantized_mtp_experts_use_per_expert_tp_windows():
 
 
 @pytest.mark.cpu_only
-def test_excluded_trunk_experts_stay_bf16_while_mtp_draft_experts_quantize(
+def test_excluded_trunk_and_mtp_experts_follow_draft_moe_dtype(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -90,17 +90,42 @@ def test_excluded_trunk_experts_stay_bf16_while_mtp_draft_experts_quantize(
     ).is_module_excluded_from_quantization
 
     trunk_entries = [(f"{trunk_prefix}.up_proj", ([0, 1], slice(None), slice(None)), None, None)]
+    mtp_entries = [(f"{mtp_prefix}.up_proj", ([0, 1], slice(None), slice(None)), None, None)]
+
+    # Under draft_moe_dtype='auto' (allow_draft_quant=False), both trunk and MTP keep BF16.
+    for bank_name, entries, prefix in (
+        ("l0_experts_up", trunk_entries, trunk_prefix),
+        ("mtp_experts_up", mtp_entries, mtp_prefix),
+    ):
+        (part,) = projection_parts(
+            bank_name, (2, 16, 64), entries, {}, excluded, allow_draft_quant=False
+        )
+        assert part.algorithm == "BF16"
+        assert part.quantize_from_bf16 is False
+        ckpt = {
+            f"{prefix}.{e}.up_proj.weight": (
+                torch.arange(16 * 64, dtype=torch.bfloat16).reshape(16, 64) + e
+            )
+            for e in (0, 1)
+        }
+        target = {}
+        part.declare(target, lambda *s: torch.empty(s, dtype=torch.bfloat16))
+        _load_projection(part, target, ckpt)
+        expected = torch.stack([ckpt[f"{prefix}.{e}.up_proj.weight"] for e in (0, 1)])
+        assert part.view(target).dtype == torch.bfloat16
+        torch.testing.assert_close(part.view(target), expected, rtol=0, atol=0)
+
+    # Under draft_moe_dtype='nvfp4' (allow_draft_quant=True), only MTP converts; trunk stays BF16.
     (trunk_part,) = projection_parts(
         "l0_experts_up", (2, 16, 64), trunk_entries, {}, excluded, allow_draft_quant=True
     )
-    assert trunk_part.algo == "BF16"
+    assert trunk_part.algorithm == "BF16"
     assert trunk_part.quantize_from_bf16 is False
 
-    mtp_entries = [(f"{mtp_prefix}.up_proj", ([0, 1], slice(None), slice(None)), None, None)]
     (mtp_part,) = projection_parts(
         "mtp_experts_up", (2, 16, 64), mtp_entries, {}, excluded, allow_draft_quant=True
     )
-    assert mtp_part.algo == "NVFP4"
+    assert mtp_part.algorithm == "NVFP4"
     assert mtp_part.quantize_from_bf16 is True
 
 

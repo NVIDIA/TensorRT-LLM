@@ -16,6 +16,7 @@ from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import (
     is_missing_replay_backend,
 )
 
+from ...kernels.ssm.gdp_conv_prefill import tensors_overlap
 from ...kernels.ssm.gdp_norm import MAX_HEAD_DIM, gated_rmsnorm, supports_gated_rmsnorm
 
 _ENABLE_PDL = bool(get_env_enable_pdl())
@@ -51,6 +52,24 @@ def _is_aligned_strided_bf16(
     ):
         return False
     return all((stride * tensor.element_size()) % 16 == 0 for stride in tensor.stride()[:-1])
+
+
+def _is_exact_same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.data_ptr() != b.data_ptr() or a.numel() != b.numel():
+        return False
+    a_flat = a.flatten(1) if a.ndim == 3 else a
+    b_flat = b.flatten(1) if b.ndim == 3 else b
+    return a_flat.shape == b_flat.shape and a_flat.stride() == b_flat.stride()
+
+
+def _out_is_independent_or_in_place_x(
+    out: torch.Tensor, x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    if tensors_overlap(out, z) or tensors_overlap(out, weight):
+        return False
+    if tensors_overlap(out, x) and not _is_exact_same_view(out, x):
+        return False
+    return True
 
 
 def _supports_cute_gated_rmsnorm(
@@ -101,7 +120,34 @@ def _supports_cute_gated_rmsnorm(
             return False
         if rows > 1 and out.stride(0) < _CUTE_HEAD_DIM * heads:
             return False
+        if not _out_is_independent_or_in_place_x(out, x, z, weight):
+            return False
     return True
+
+
+def _torch_gated_rmsnorm(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Per-head PyTorch fallback preserving the 3-D head layout."""
+    if x.ndim == 3:
+        rows, heads, dv = x.shape
+        x_3d = x
+    elif x.ndim == 2 and x.shape[1] > 0 and x.shape[1] % _CUTE_HEAD_DIM == 0:
+        rows, heads, dv = x.shape[0], x.shape[1] // _CUTE_HEAD_DIM, _CUTE_HEAD_DIM
+        x_3d = x.reshape(rows, heads, dv)
+    else:
+        raise ValueError(f"Unsupported gated RMSNorm input shape {tuple(x.shape)}")
+    gated = x_3d.float() * F.silu(z.reshape(rows, heads, dv).float())
+    inv = torch.rsqrt(gated.square().mean(dim=-1, keepdim=True) + float(eps))
+    res = (gated * inv * weight.reshape(1, heads, dv).float()).to(x.dtype).reshape(rows, heads * dv)
+    if out is not None:
+        out.copy_(res.reshape_as(out))
+        return out
+    return res
 
 
 def gdp_gated_rmsnorm_fast(
@@ -111,7 +157,7 @@ def gdp_gated_rmsnorm_fast(
     eps: float,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run CuTe DSL ``gdp_gated_rmsnorm`` on sm_100/sm_103, else Triton butterfly gated RMSNorm."""
+    """Run CuTe DSL ``gdp_gated_rmsnorm`` on sm_100/sm_103, Triton, or per-head Torch fallback."""
     if _supports_cute_gated_rmsnorm(x, z, weight, eps, out):
         flat = x.flatten(1) if x.ndim == 3 else x
         z_2d = z.flatten(1) if z.ndim == 3 else z
@@ -120,21 +166,28 @@ def gdp_gated_rmsnorm_fast(
             flat, z_2d, weight, float(eps), out=out_2d, enable_pdl=_ENABLE_PDL
         )
         return out if out is not None else fast
+    if out is not None and _supports_cute_gated_rmsnorm(x, z, weight, eps, None):
+        flat = x.flatten(1) if x.ndim == 3 else x
+        z_2d = z.flatten(1) if z.ndim == 3 else z
+        fast = _FAST_GATED_RMSNORM(flat, z_2d, weight, float(eps), out=None, enable_pdl=_ENABLE_PDL)
+        out.copy_(fast.reshape_as(out))
+        return out
     x_3d = x
     if x.ndim == 2 and x.shape[1] > 0 and x.shape[1] % _CUTE_HEAD_DIM == 0:
         x_3d = (x if x.is_contiguous() else x.contiguous()).view(
             x.shape[0], x.shape[1] // _CUTE_HEAD_DIM, _CUTE_HEAD_DIM
         )
     z_2d = z.flatten(1) if z.ndim == 3 else z
-    if not supports_gated_rmsnorm(x_3d, z_2d, weight):
-        x_3d = x_3d.contiguous()
-        if z_2d.stride(-1) != 1:
-            z_2d = z_2d.contiguous()
-    res = gated_rmsnorm(x_3d, z_2d, weight, eps)
-    if out is not None:
-        out.copy_(res.view_as(out))
-        return out
-    return res
+    if x_3d.ndim == 3:
+        x_try = x_3d if x_3d.is_contiguous() else x_3d.contiguous()
+        z_try = z_2d if z_2d.stride(-1) == 1 else z_2d.contiguous()
+        if supports_gated_rmsnorm(x_try, z_try, weight):
+            res = gated_rmsnorm(x_try, z_try, weight, eps)
+            if out is not None:
+                out.copy_(res.reshape_as(out))
+                return out
+            return res
+    return _torch_gated_rmsnorm(x, z, weight, eps, out=out)
 
 
 class GdpGatedRmsnorm(OpWrapper):
@@ -144,6 +197,7 @@ class GdpGatedRmsnorm(OpWrapper):
     CELLS = (
         Cell(why="small prefill gated RMSNorm", spec=dict(rows=4, heads=8, dv=64)),
         Cell(why="strided in_proj gate slice", spec=dict(rows=32, heads=16, dv=32)),
+        Cell(why="non-power-of-two 48-wide heads", spec=dict(rows=4, heads=4, dv=48)),
     )
 
     def __call__(
@@ -152,8 +206,9 @@ class GdpGatedRmsnorm(OpWrapper):
         z: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return gdp_gated_rmsnorm_fast(x, z, weight, eps)
+        return gdp_gated_rmsnorm_fast(x, z, weight, eps, out=out)
 
     def reference(
         self,
@@ -161,11 +216,9 @@ class GdpGatedRmsnorm(OpWrapper):
         z: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        rows, heads, dv = x.shape
-        gated = x.float() * F.silu(z.view(rows, heads, dv).float())
-        inv = torch.rsqrt(gated.square().mean(dim=-1, keepdim=True) + float(eps))
-        return (gated * inv * weight.view(1, heads, dv).float()).to(x.dtype).view(rows, heads * dv)
+        return _torch_gated_rmsnorm(x, z, weight, eps, out=out)
 
     def is_valid(
         self,
@@ -173,9 +226,18 @@ class GdpGatedRmsnorm(OpWrapper):
         z: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
+        out: torch.Tensor | None = None,
     ) -> None:
-        assert supports_gated_rmsnorm(x, z, weight)
+        assert x.ndim == 3 and z.ndim == 2
+        rows, heads, dv = x.shape
+        assert heads > 0 and dv > 0
+        assert z.shape == (rows, heads * dv)
+        assert weight.shape == (heads * dv,)
+        assert z.device == weight.device == x.device
         assert eps >= 0.0
+        if out is not None:
+            assert out.device == x.device and out.dtype == x.dtype
+            assert tuple(out.shape) in ((rows, heads * dv), (rows, heads, dv))
 
 
 gdp_gated_rmsnorm = GdpGatedRmsnorm()

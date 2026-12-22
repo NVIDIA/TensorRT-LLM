@@ -96,6 +96,31 @@ def _allreduce_strategy_name(raw: Any) -> str:
     return str(raw).upper()
 
 
+def _draft_len_schedule_can_diverge(spec: Any, max_batch_size: int | None) -> bool:
+    """Return True if reachable batch sizes 1..max_batch_size map to multiple draft lengths."""
+    schedule = getattr(spec, "draft_len_schedule", None)
+    max_concurrency = getattr(spec, "max_concurrency", None)
+    limit = max_batch_size if (max_batch_size is not None and max_batch_size > 0) else None
+    if schedule is None:
+        if max_concurrency is None:
+            return False
+        return limit is None or int(max_concurrency) < limit
+    if not schedule:
+        return False
+    keys = sorted(schedule)
+    reachable: set[int] = set()
+    prev = 0
+    for key in keys:
+        if limit is not None and prev >= limit:
+            break
+        if key > prev:
+            reachable.add(int(schedule[key]))
+            prev = key
+    if limit is None or keys[-1] < limit:
+        reachable.add(0)
+    return len(reachable) > 1
+
+
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
 def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
@@ -130,8 +155,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             or not getattr(cfg, "num_nextn_predict_layers", 0)
         ):
             raise NoTarget("The checkpoint requires linear MTP with a shared prediction layer.")
-        if spec.draft_lm_head_dtype != "auto" or spec.draft_moe_dtype != "auto":
-            raise NoTarget("MTP uses the checkpoint dtypes for the shared head and draft experts.")
+        if spec.draft_lm_head_dtype != "auto" or spec.draft_moe_dtype not in ("auto", "nvfp4"):
+            raise NoTarget(
+                "MTP requires draft_lm_head_dtype='auto' and draft_moe_dtype in ('auto', 'nvfp4')."
+            )
         if spec.moe_backend not in (None, "AUTO"):
             raise NoTarget("MTP uses the decoder's expert backend.")
         if spec.use_rejection_sampling:
@@ -242,6 +269,10 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "Mamba stochastic rounding."
         )
     if ssm_dtype == torch.float16:
+        from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import (
+            gdp_replay_geometry_mismatch,
+        )
+
         tp_eff = 1 if mapping.enable_attention_dp else mapping.tp_size
         draft_len = getattr(spec, "max_draft_len", 0) or 0 if spec is not None else 0
         linear_draft = spec is not None and getattr(
@@ -250,9 +281,15 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             draft_len == (getattr(spec, "max_total_draft_tokens", 0) or 0),
         )
         tokens_per_step = int(getattr(spec, "tokens_per_gen_step", 0)) if spec is not None else 0
-        has_acceptance_cutoff = (getattr(spec, "acceptance_rate_window_size", 0) or 0) > 0 and (
-            getattr(spec, "acceptance_rate_threshold", 0) or 0
-        ) > 0
+        geom_mismatch = gdp_replay_geometry_mismatch(
+            num_heads=cfg.gdp_num_heads,
+            num_groups=cfg.gdp_num_groups,
+            tp_eff=tp_eff,
+            conv_kernel=cfg.gdp_conv_kernel,
+            head_dim=cfg.gdp_head_dim,
+            state_size=cfg.gdp_key_head_dim,
+            householder=cfg.gdp_num_householder,
+        )
         # TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY gates GDP replay decode so non-replay debugging stays
         # reachable; default is on ("1"); set to "0" or FORCE_DETERMINISTIC=1 to disable replay.
         replay_eligible = (
@@ -260,17 +297,16 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             and spec is not None
             and linear_draft
             and not getattr(spec, "draft_len_schedule", None)
-            and not has_acceptance_cutoff
             and 2 <= tokens_per_step <= 8
             and mapping.pp_size == 1
-            and cfg.gdp_num_heads % tp_eff == 0
-            and (cfg.gdp_num_heads // tp_eff) % 2 == 0
+            and geom_mismatch is None
             and os.environ.get("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "1") != "0"
             and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
         )
         if not replay_eligible:
+            detail = f" (unmet geometry: {geom_mismatch})" if geom_mismatch is not None else ""
             raise NoTarget(
-                "FP16 GDP recurrent state requires linear MTP with GDP replay decode enabled."
+                f"FP16 GDP recurrent state requires linear MTP with GDP replay decode enabled{detail}."
             )
     # MV2-EXCEPTION(routing): 2x4 BF16 TP8 uses NCCL (1x8 SM103 stays AUTO).
     is_8gpu_bf16 = (
@@ -356,6 +392,18 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget("SM90 attention-DP MTP requires a fixed draft length.")
         if spec.acceptance_rate_window_size and spec.acceptance_rate_threshold is not None:
             raise NoTarget("SM90 attention-DP MTP does not support acceptance-rate cutoffs.")
+    if spec is not None and mapping.enable_attention_dp and mapping.world_size > 1:
+        if (spec.acceptance_rate_window_size or 0) > 0 and (
+            spec.acceptance_rate_threshold or 0
+        ) > 0:
+            raise NoTarget(
+                "Attention-DP MTP does not support active acceptance-rate cutoffs that can "
+                "diverge draft widths across ranks."
+            )
+        if _draft_len_schedule_can_diverge(spec, getattr(llm_args, "max_batch_size", None)):
+            raise NoTarget(
+                "Attention-DP MTP requires a constant reachable draft length across ranks."
+            )
     num_layers = len(cfg.block_types)
     if num_layers < mapping.pp_size:
         raise NoTarget("The checkpoint has fewer layers than pipeline stages.")
@@ -425,6 +473,13 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         )
     except (ValueError, KeyError) as error:
         raise NoTarget(f"Invalid expert placement: {error}") from error
+    if spec is not None and spec.draft_moe_dtype == "nvfp4":
+        if quant != QuantAlgo.MIXED_PRECISION or compute_capability not in archs.SM10X:
+            raise NoTarget("draft_moe_dtype='nvfp4' requires the SM10x mixed-precision target.")
+        if online_eplb:
+            raise NoTarget("draft_moe_dtype='nvfp4' does not support online expert placement.")
+        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support draft_moe_dtype='nvfp4'.")
     if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
         if mapping.enable_attention_dp and mapping.world_size > 2:
             raise NoTarget(

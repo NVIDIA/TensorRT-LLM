@@ -30,7 +30,7 @@ from .ops import Fp8Projection, Nvfp4Projection
 
 
 def _nvfp4_draft_experts() -> bool:
-    """Quantize excluded BF16 MTP routed experts to NVFP4 unless FORCE_DETERMINISTIC=1."""
+    """Return True when load-time BF16->NVFP4 draft expert conversion is permitted."""
     return os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
 
 
@@ -127,7 +127,7 @@ def projection_parts(
     recipe: Mapping[str, Any],
     is_excluded: Callable[[str], bool] | None = None,
     *,
-    allow_draft_quant: bool = True,
+    allow_draft_quant: bool = False,
 ) -> list[Projection]:
     """Separate Q/K/V and index Q/K because their calibrated scales can differ."""
     sources = {}
@@ -145,12 +145,10 @@ def projection_parts(
             return []
         # The mixed export stores unquantized draft experts one tensor per expert.
         ((key, windows),) = sources.items()
-        if (
-            allow_draft_quant
-            and name.startswith("mtp_")
-            and _nvfp4_draft_experts()
-            and shape[-1] % 64 == 0
-        ):
+        # Explicit draft_moe_dtype='nvfp4' quantizes excluded BF16 MTP banks at load time:
+        # cuts draft weight traffic and enables fused NVFP4 MoE, but reuses trunk activation
+        # scales so draft logits and acceptance length can shift (target verification stays exact).
+        if allow_draft_quant and name.startswith("mtp_") and _nvfp4_draft_experts():
             return [Projection(name, key, "NVFP4", shape, windows, quantize_from_bf16=True)]
         return [Projection(name, key, "BF16", shape, windows)]
 
@@ -192,9 +190,15 @@ def plan_weights(model_config: Any) -> tuple[dict, dict, dict[str, list[Projecti
         or model_config.quant_config.is_module_excluded_from_quantization("lm_head")
     ):
         raise ValueError("The mixed-precision decoder requires a calibrated FP8 output head")
-    # Keep draft experts in checkpoint format when online EPLB manages their host copies.
+    # Keep checkpoint-native BF16 draft experts under 'auto'; convert only for explicit 'nvfp4'.
     lb = getattr(model_config, "moe_load_balancer", None)
     online_eplb = lb is not None and getattr(lb, "layer_updates_per_iter", 0) > 0
+    spec = getattr(model_config, "spec_config", None)
+    quantize_draft_moe = getattr(spec, "draft_moe_dtype", "auto") == "nvfp4"
+    if quantize_draft_moe and (online_eplb or not _nvfp4_draft_experts()):
+        raise ValueError(
+            "draft_moe_dtype='nvfp4' requires online EPLB and FORCE_DETERMINISTIC to be off"
+        )
     projections = {}
     used = {"lm_head"}
     for name, shape in shapes.items():
@@ -204,7 +208,7 @@ def plan_weights(model_config: Any) -> tuple[dict, dict, dict[str, list[Projecti
             manifest[name],
             recipe,
             model_config.quant_config.is_module_excluded_from_quantization,
-            allow_draft_quant=not online_eplb,
+            allow_draft_quant=quantize_draft_moe,
         )
         if parts:
             projections[name] = parts

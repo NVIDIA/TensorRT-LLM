@@ -191,25 +191,33 @@ class DraftLayer:
                             rag_sizes = cand
                     ev_fork.record(main_stream)
                     core._moe_stream.wait_event(ev_fork)
-                    moe_input.record_stream(core._moe_stream)
-                    with torch.cuda.stream(core._moe_stream):
-                        if use_lam:
-                            routed = core._moe_routed_dep_lamport(
-                                weights, moe_input, release_placement=False
-                            )
-                        else:
-                            routed = core._moe_routed_dep_nccl(
-                                weights, moe_input, sizes, rag_sizes, release_placement=False
-                            )
-                        routed.record_stream(main_stream)
-                        ev_join.record(core._moe_stream)
-                    shared = core._mlp(
-                        moe_input,
-                        weights["shared_up"],
-                        weights["shared_down"],
-                        core.tp_reduce,
-                        plan_down=weights.get("plan_shared_down"),
-                    )
+                    try:
+                        moe_input.record_stream(core._moe_stream)
+                        with torch.cuda.stream(core._moe_stream):
+                            if use_lam:
+                                routed = core._moe_routed_dep_lamport(
+                                    weights, moe_input, release_placement=False
+                                )
+                            else:
+                                routed = core._moe_routed_dep_nccl(
+                                    weights,
+                                    moe_input,
+                                    sizes,
+                                    rag_sizes,
+                                    release_placement=False,
+                                )
+                            routed.record_stream(main_stream)
+                            ev_join.record(core._moe_stream)
+                        shared = core._mlp(
+                            moe_input,
+                            weights["shared_up"],
+                            weights["shared_down"],
+                            core.tp_reduce,
+                            plan_down=weights.get("plan_shared_down"),
+                        )
+                    except BaseException:
+                        main_stream.wait_stream(core._moe_stream)
+                        raise
                     main_stream.wait_event(ev_join)
                 else:
                     routed, shared = core.moe(
@@ -224,26 +232,32 @@ class DraftLayer:
             else:
                 ev_fork.record(main_stream)
                 core._moe_stream.wait_event(ev_fork)
-                moe_input.record_stream(core._moe_stream)
-                with torch.cuda.stream(core._moe_stream):
-                    mixed_r = core._moe_routed_tp_local(weights, moe_input, release_placement=False)
-                    mixed_r = core.tp_reduce(mixed_r)
-                    core._ar2_evs[0].record(core._moe_stream)
-                    fc2_in, fc2_q = core._norm_rounded_q(
-                        mixed_r, weights["fc2_norm"], weights.get("plan_fc2")
+                try:
+                    moe_input.record_stream(core._moe_stream)
+                    with torch.cuda.stream(core._moe_stream):
+                        mixed_r = core._moe_routed_tp_local(
+                            weights, moe_input, release_placement=False
+                        )
+                        mixed_r = core.tp_reduce(mixed_r)
+                        core._ar2_evs[0].record(core._moe_stream)
+                        fc2_in, fc2_q = core._norm_rounded_q(
+                            mixed_r, weights["fc2_norm"], weights.get("plan_fc2")
+                        )
+                        routed = core.mm(fc2_in, weights["fc2_latent"], quantized=fc2_q)
+                        routed.record_stream(main_stream)
+                        ev_join.record(core._moe_stream)
+                    shared_raw = core._mlp(
+                        moe_input,
+                        weights["shared_up"],
+                        weights["shared_down"],
+                        lambda t: t,
+                        plan_down=weights.get("plan_shared_down"),
                     )
-                    routed = core.mm(fc2_in, weights["fc2_latent"], quantized=fc2_q)
-                    routed.record_stream(main_stream)
-                    ev_join.record(core._moe_stream)
-                shared_raw = core._mlp(
-                    moe_input,
-                    weights["shared_up"],
-                    weights["shared_down"],
-                    lambda t: t,
-                    plan_down=weights.get("plan_shared_down"),
-                )
-                main_stream.wait_event(core._ar2_evs[0])
-                shared = core.tp_reduce(shared_raw)
+                    main_stream.wait_event(core._ar2_evs[0])
+                    shared = core.tp_reduce(shared_raw)
+                except BaseException:
+                    main_stream.wait_stream(core._moe_stream)
+                    raise
                 main_stream.wait_event(ev_join)
         else:
             routed, shared = core.moe(

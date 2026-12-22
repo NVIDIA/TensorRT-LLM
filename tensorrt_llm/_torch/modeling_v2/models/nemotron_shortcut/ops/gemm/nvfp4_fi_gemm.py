@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 
@@ -14,6 +15,21 @@ try:
 except ImportError:
     _fi_mm_fp4 = None
 
+_ENABLE_PDL = bool(get_env_enable_pdl())
+_FI_DEVICE_SUPPORTED: dict[int, bool] = {}
+
+
+def nvfp4_fi_gemm_device_supported(device: torch.device) -> bool:
+    """Return True when the FlashInfer CuTe-DSL NVFP4 GEMM provider supports ``device``."""
+    if _fi_mm_fp4 is None or device.type != "cuda":
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    supported = _FI_DEVICE_SUPPORTED.get(idx)
+    if supported is None:
+        supported = torch.cuda.get_device_capability(idx) in ((10, 0), (10, 3))
+        _FI_DEVICE_SUPPORTED[idx] = supported
+    return supported
+
 
 def nvfp4_fi_gemm_supported(
     packed: torch.Tensor,
@@ -21,14 +37,16 @@ def nvfp4_fi_gemm_supported(
     scales: torch.Tensor,
     block_scales: torch.Tensor,
     out_dtype: torch.dtype,
+    *,
+    device_supported: bool | None = None,
 ) -> bool:
     """Return True when the FlashInfer CuTe-DSL NVFP4 GEMM path supports this shape."""
-    if (
-        _fi_mm_fp4 is None
-        or out_dtype != torch.bfloat16
-        or not packed.is_cuda
-        or torch.cuda.get_device_capability(packed.device) not in ((10, 0), (10, 3))
-    ):
+    if out_dtype != torch.bfloat16 or not packed.is_cuda:
+        return False
+    if device_supported is None:
+        if not nvfp4_fi_gemm_device_supported(packed.device):
+            return False
+    elif not device_supported:
         return False
     m, half_k = packed.shape
     padded_n = weight.shape[0]
@@ -62,13 +80,24 @@ class Nvfp4FiGemm(OpWrapper):
         block_scales: torch.Tensor,
         alpha: torch.Tensor,
         out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        enable_pdl: bool | None = None,
+        device_supported: bool | None = None,
     ) -> torch.Tensor:
         if packed.shape[0] == 0:
             return packed.new_empty((0, weight.shape[0]), dtype=out_dtype)
-        if nvfp4_fi_gemm_supported(packed, weight, scales, block_scales, out_dtype):
+        if nvfp4_fi_gemm_supported(
+            packed,
+            weight,
+            scales,
+            block_scales,
+            out_dtype,
+            device_supported=device_supported,
+        ):
             half_k = packed.shape[1]
             padded_n = weight.shape[0]
             sf_k = half_k // 8
+            pdl = _ENABLE_PDL if enable_pdl is None else bool(enable_pdl)
             return _fi_mm_fp4(
                 packed,
                 weight.t(),
@@ -80,7 +109,7 @@ class Nvfp4FiGemm(OpWrapper):
                 use_8x4_sf_layout=False,
                 backend="cute-dsl",
                 use_nvfp4=True,
-                enable_pdl=True,
+                enable_pdl=pdl,
             )
         return nvfp4_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
 
@@ -92,7 +121,11 @@ class Nvfp4FiGemm(OpWrapper):
         block_scales: torch.Tensor,
         alpha: torch.Tensor,
         out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        enable_pdl: bool | None = None,
+        device_supported: bool | None = None,
     ) -> torch.Tensor:
+        del enable_pdl, device_supported
         return nvfp4_gemm.reference(packed, weight, scales, block_scales, alpha, out_dtype)
 
     def is_valid(
@@ -103,7 +136,11 @@ class Nvfp4FiGemm(OpWrapper):
         block_scales: torch.Tensor,
         alpha: torch.Tensor,
         out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        enable_pdl: bool | None = None,
+        device_supported: bool | None = None,
     ) -> None:
+        del enable_pdl, device_supported
         nvfp4_gemm.is_valid(packed, weight, scales, block_scales, alpha, out_dtype)
 
 

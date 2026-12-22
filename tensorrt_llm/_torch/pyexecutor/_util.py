@@ -3994,9 +3994,7 @@ class KvCacheCreator:
             disable_overlap_scheduler=self._disable_overlap_scheduler,
             num_reserved_index_slots=0,
             has_guard_page=False,
-            gen_preemption_headroom=self._gen_preemption_headroom,
-            prefetch_headroom=disagg_gen_prefetch_leases(
-                is_disagg=self._is_disagg, mapping=self._mapping))
+            gen_preemption_headroom=self._gen_preemption_headroom)
         window = self._standalone_draft_mirror_window(kv_cache_config,
                                                       tokens_per_block)
         if window is None:
@@ -4947,10 +4945,21 @@ class KvCacheCreator:
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                self_kv_cache_config, draft_kv_cache_config = (
-                    self._split_kv_cache_budget_for_draft(
-                        "max_gpu_total_bytes", self_kv_cache_config,
-                        draft_kv_cache_config))
+                from .kv_cache.kv_cache_manager_v2 import _raise_on_every_rank
+
+                split_error: Optional[Exception] = None
+                try:
+                    self_kv_cache_config, draft_kv_cache_config = (
+                        self._split_kv_cache_budget_for_draft(
+                            "max_gpu_total_bytes", self_kv_cache_config,
+                            draft_kv_cache_config))
+                except ResourceError as error:
+                    split_error = error
+                _raise_on_every_rank(
+                    split_error,
+                    self._mapping,
+                    "Splitting the KV cache GPU budget between target and draft",
+                )
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(

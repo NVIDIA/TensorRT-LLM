@@ -138,9 +138,20 @@ def _nvfp4_gemm_dispatch(
     out_dtype: torch.dtype,
     *,
     deterministic: bool = False,
+    enable_pdl: bool | None = None,
+    fi_gemm_eligible: bool | None = None,
 ) -> torch.Tensor:
     if not deterministic:
-        return nvfp4_fi_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
+        return nvfp4_fi_gemm(
+            packed,
+            weight,
+            scales,
+            block_scales,
+            alpha,
+            out_dtype,
+            enable_pdl=enable_pdl,
+            device_supported=fi_gemm_eligible,
+        )
     return nvfp4_gemm(packed, weight, scales, block_scales, alpha, out_dtype)
 
 
@@ -176,7 +187,16 @@ def _nvfp4_low_m(
         if table is None:
             return None
     return nvfp4_low_m_gemm(
-        x, proj.weight, proj.block_scales, proj.inverse_input_scale, proj.alpha, table
+        x,
+        proj.weight,
+        proj.block_scales,
+        proj.inverse_input_scale,
+        proj.alpha,
+        table,
+        out_features=proj.out_features,
+        enable_pdl=proj.enable_pdl,
+        use_fi_gemm=not proj.deterministic
+        and (proj.fi_gemm_eligible if proj.fi_gemm_eligible is not None else True),
     )
 
 
@@ -199,6 +219,10 @@ def _nvfp4_preq_low_m(
         proj.alpha,
         table,
         allow_high_m=proj.high_m_preq,
+        out_features=proj.out_features,
+        enable_pdl=proj.enable_pdl,
+        use_fi_gemm=not proj.deterministic
+        and (proj.fi_gemm_eligible if proj.fi_gemm_eligible is not None else True),
     )
 
 
@@ -285,6 +309,8 @@ class Nvfp4Projection:
     low_m: bool = False
     high_m_preq: bool = False
     deterministic: bool = False
+    enable_pdl: bool | None = None
+    fi_gemm_eligible: bool | None = None
 
     def apply(
         self,
@@ -320,6 +346,8 @@ class Nvfp4Projection:
                 self.alpha,
                 x.dtype,
                 deterministic=self.deterministic,
+                enable_pdl=self.enable_pdl,
+                fi_gemm_eligible=self.fi_gemm_eligible,
             )
         out = out[:, : self.out_features]
         if relu2_clamp is None:

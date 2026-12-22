@@ -1,6 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Nemotron Shortcut GDP state and sparse-attention index pages for the hybrid executor."""
+"""Nemotron Shortcut GDP state and sparse-attention index pages for the hybrid executor.
+
+Storage precision controls on Blackwell (SM100/SM103):
+- Packed NVFP4 index keys: enabled by default (``TLLM_SHORTCUT_NVFP4_INDEX_KEY=1``) for
+  aggregated serving when ``index_head_dim`` is in ``(64, 128, 256)`` and ``tokens_per_block``
+  is in ``(32, 64, 128)``. Set ``TLLM_SHORTCUT_NVFP4_INDEX_KEY=0`` to store BF16 index keys.
+  Disaggregated serving, unsupported layouts, and ``FORCE_DETERMINISTIC=1`` retain BF16.
+- Automatic FP16 GDP state: enabled by default (``TLLM_SHORTCUT_GDP_STATE_FP16=1``) for
+  aggregated replay-eligible serving when ``kv_cache_config.mamba_ssm_cache_dtype`` is ``auto``
+  or ``None``. Set ``TLLM_SHORTCUT_GDP_STATE_FP16=0`` to retain FP32 native state. Explicit
+  ``mamba_ssm_cache_dtype`` settings, disaggregated serving, and ``FORCE_DETERMINISTIC=1``
+  disable automatic promotion.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +34,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHyb
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _get_local_mamba_cache_layout,
     _is_disagg_context_server,
+    _num_reserved_dummy_slots,
     resolve_mamba_base_geometry,
 )
 from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
@@ -30,7 +43,16 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
 
 from .gdp_replay_region import GDP_REPLAY_REGION, GdpReplayRegion
-from .gdp_replay_state import TRACKER_BYTES, TRACKER_ROLE, GdpReplayState, gdp_replay_spec
+from .gdp_replay_state import (
+    TRACKER_BYTES,
+    TRACKER_ROLE,
+    GdpReplayState,
+    announce_gdp_replay_spec,
+    resolve_gdp_replay_spec,
+)
+
+NVFP4_INDEX_KEY_DIMS = (64, 128, 256)
+NVFP4_INDEX_KEY_TOKENS_PER_BLOCK = (32, 64, 128)
 
 
 def _is_sm100_or_sm103() -> bool:
@@ -70,10 +92,35 @@ def auto_fp16_gdp_state_enabled() -> bool:
     )
 
 
-def index_key_bytes_per_token(index_dim: int, *, nvfp4: bool | None = None) -> int:
+def nvfp4_index_key_supported(
+    index_dim: int,
+    tokens_per_block: int,
+    *,
+    is_disagg: bool = False,
+) -> bool:
+    """Return True when packed NVFP4 index keys are enabled and supported for this layout."""
+    return (
+        not is_disagg
+        and nvfp4_index_key_enabled()
+        and index_dim in NVFP4_INDEX_KEY_DIMS
+        and tokens_per_block in NVFP4_INDEX_KEY_TOKENS_PER_BLOCK
+    )
+
+
+def index_key_bytes_per_token(
+    index_dim: int,
+    *,
+    nvfp4: bool | None = None,
+    tokens_per_block: int = 32,
+    is_disagg: bool = False,
+) -> int:
     if index_dim <= 0:
         return 0
-    use_nvfp4 = nvfp4_index_key_enabled() if nvfp4 is None else nvfp4
+    use_nvfp4 = (
+        nvfp4_index_key_supported(index_dim, tokens_per_block, is_disagg=is_disagg)
+        if nvfp4 is None
+        else nvfp4
+    )
     if use_nvfp4 and index_dim % 16 == 0:
         return index_dim // 2 + index_dim // 16
     return index_dim * torch.bfloat16.itemsize
@@ -108,7 +155,11 @@ def _extract_recurrent_geometry(
     *, state_layout: Any = None, mamba_params: Any = None
 ) -> tuple[torch.dtype, torch.dtype, int, int, int] | None:
     if state_layout is not None:
-        if not state_layout.conv_state_shape or len(state_layout.ssm_state_shape) < 3:
+        if (
+            not state_layout.conv_state_shape
+            or len(state_layout.ssm_state_shape) < 3
+            or state_layout.conv_state_dtype is None
+        ):
             return None
         return (
             state_layout.conv_state_dtype,
@@ -148,7 +199,7 @@ def _should_auto_promote_fp16_gdp_state(
     )
 
 
-def _resolve_replay_spec_for_estimate(
+def _resolve_replay_state_for_estimate(
     model_config: Any,
     mapping: Any,
     *,
@@ -157,9 +208,9 @@ def _resolve_replay_spec_for_estimate(
     is_draft: bool,
     is_disagg: bool,
     use_separate_draft_kv_cache: bool,
-) -> tuple[Any, int]:
+) -> tuple[Any, int, torch.dtype | None, torch.dtype | None]:
     if spec_config is None or kv_cache_config is None:
-        return None, 0
+        return None, 0, None, None
     source, layers, _ = _get_local_mamba_cache_layout(
         model_config,
         mapping,
@@ -168,54 +219,49 @@ def _resolve_replay_spec_for_estimate(
         use_separate_draft_kv_cache=use_separate_draft_kv_cache,
     )
     if not layers:
-        return None, 0
+        return None, 0, None, None
     if isinstance(source, RecurrentStateSpec):
         geom = resolve_mamba_base_geometry(source, mapping, is_disagg=is_disagg)
-        if not geom.conv_state_shape or len(geom.ssm_state_shape) < 3:
-            return None, 0
-        conv_dtype = geom.conv_state_dtype
-        ssm_dtype = geom.ssm_state_dtype
-        conv_kernel = int(geom.conv_state_shape[-1]) + 1
-        head_dim = int(geom.ssm_state_shape[1])
-        state_size = int(geom.ssm_state_shape[2])
+        extracted = _extract_recurrent_geometry(state_layout=geom)
     else:
-        conv_dtype = source.dtype
-        ssm_dtype = source.mamba_ssm_cache_dtype or source.dtype
-        conv_kernel = int(source.conv_kernel)
-        head_dim = int(source.head_dim)
-        state_size = int(source.state_size)
+        extracted = _extract_recurrent_geometry(mamba_params=source)
+    if extracted is None:
+        return None, 0, None, None
+    conv_dtype, declared_ssm_dtype, conv_kernel, head_dim, state_size = extracted
+    resolved_ssm_dtype = declared_ssm_dtype
     config = model_config.pretrained_config
     text_cfg = getattr(config, "text_config", None) or config
-    spec = gdp_replay_spec(
+    spec, _ = resolve_gdp_replay_spec(
         text_cfg,
         mapping=mapping,
         spec_config=spec_config,
         kv_cache_config=kv_cache_config,
         conv_dtype=conv_dtype,
-        ssm_dtype=ssm_dtype,
+        ssm_dtype=resolved_ssm_dtype,
         conv_kernel=conv_kernel,
         head_dim=head_dim,
         state_size=state_size,
         is_draft=is_draft,
         is_disagg=is_disagg,
-        announce=False,
     )
-    if _should_auto_promote_fp16_gdp_state(spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg):
-        spec = gdp_replay_spec(
+    if _should_auto_promote_fp16_gdp_state(
+        spec, resolved_ssm_dtype, kv_cache_config, is_disagg=is_disagg
+    ):
+        resolved_ssm_dtype = torch.float16
+        spec, _ = resolve_gdp_replay_spec(
             text_cfg,
             mapping=mapping,
             spec_config=spec_config,
             kv_cache_config=kv_cache_config,
             conv_dtype=conv_dtype,
-            ssm_dtype=torch.float16,
+            ssm_dtype=resolved_ssm_dtype,
             conv_kernel=conv_kernel,
             head_dim=head_dim,
             state_size=state_size,
             is_draft=is_draft,
             is_disagg=is_disagg,
-            announce=False,
         )
-    return spec, layers
+    return spec, layers, declared_ssm_dtype, resolved_ssm_dtype
 
 
 class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
@@ -242,9 +288,15 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         config = getattr(config, "text_config", None) or config
         if dtype not in (DataType.BF16, DataType.NVFP4):
             raise ValueError("Nemotron Shortcut supports BF16 and NVFP4 attention KV caches")
+        mapping = kwargs["mapping"]
+        kv_cache_config = kwargs["kv_cache_config"]
+        tokens_per_block = int(kwargs["tokens_per_block"])
+        spec_config = kwargs.get("spec_config")
+        is_draft = bool(kwargs.get("is_draft", False))
+        is_disagg = bool(kwargs.get("is_disagg", False))
         self.index_key_dim = config.index_head_dim if config.index_topk is not None else 0
-        self.nvfp4_index_key = (
-            nvfp4_index_key_enabled() and self.index_key_dim > 0 and self.index_key_dim % 16 == 0
+        self.nvfp4_index_key = nvfp4_index_key_supported(
+            self.index_key_dim, tokens_per_block, is_disagg=is_disagg
         )
         self._index_key_bpt = index_key_bytes_per_token(
             self.index_key_dim, nvfp4=self.nvfp4_index_key
@@ -253,11 +305,6 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         recurrent_geom = _extract_recurrent_geometry(
             state_layout=state_layout, mamba_params=mamba_params
         )
-        mapping = kwargs["mapping"]
-        kv_cache_config = kwargs["kv_cache_config"]
-        spec_config = kwargs.get("spec_config")
-        is_draft = bool(kwargs.get("is_draft", False))
-        is_disagg = bool(kwargs.get("is_disagg", False))
 
         if recurrent_geom is None:
             self._gdp_replay_spec = None
@@ -265,7 +312,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             conv_dtype, ssm_dtype, conv_kernel, head_dim, state_size = recurrent_geom
             # Only auto-promote FP32 -> FP16 when GDP replay is actually eligible; non-replay
             # deployments silently stay in FP32 without crashing.
-            probe_spec = gdp_replay_spec(
+            spec, off_reason = resolve_gdp_replay_spec(
                 config,
                 mapping=mapping,
                 spec_config=spec_config,
@@ -277,31 +324,30 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
                 state_size=state_size,
                 is_draft=is_draft,
                 is_disagg=is_disagg,
-                announce=False,
             )
             if _should_auto_promote_fp16_gdp_state(
-                probe_spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg
+                spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg
             ):
                 ssm_dtype = torch.float16
                 if state_layout is not None:
                     state_layout = replace(state_layout, ssm_state_dtype=torch.float16)
                 elif mamba_params is not None:
                     mamba_params = replace(mamba_params, mamba_ssm_cache_dtype=torch.float16)
-
-            self._gdp_replay_spec = gdp_replay_spec(
-                config,
-                mapping=mapping,
-                spec_config=spec_config,
-                kv_cache_config=kv_cache_config,
-                conv_dtype=conv_dtype,
-                ssm_dtype=ssm_dtype,
-                conv_kernel=conv_kernel,
-                head_dim=head_dim,
-                state_size=state_size,
-                is_draft=is_draft,
-                is_disagg=is_disagg,
-                announce=True,
-            )
+                spec, off_reason = resolve_gdp_replay_spec(
+                    config,
+                    mapping=mapping,
+                    spec_config=spec_config,
+                    kv_cache_config=kv_cache_config,
+                    conv_dtype=conv_dtype,
+                    ssm_dtype=ssm_dtype,
+                    conv_kernel=conv_kernel,
+                    head_dim=head_dim,
+                    state_size=state_size,
+                    is_draft=is_draft,
+                    is_disagg=is_disagg,
+                )
+            announce_gdp_replay_spec(spec, off_reason)
+            self._gdp_replay_spec = spec
             if (
                 ssm_dtype == torch.float16
                 and self._gdp_replay_spec is None
@@ -323,6 +369,11 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             conv_section_widths=config.gdp_conv_section_widths,
             **kwargs,
         )
+
+    @property
+    def commits_every_generation_step(self) -> bool:
+        """Commit GDP replay trackers on draft-free generation steps as well."""
+        return self._gdp_replay_spec is not None and self.local_num_mamba_layers > 0
 
     def _initialize_spec_state(self) -> Mamba2State | GdpReplayState | None:
         if self._gdp_replay_spec is not None:
@@ -464,10 +515,19 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             **kwargs,
         )
 
+    def _get_reserved_device_bytes(self) -> int:
+        reserved = super()._get_reserved_device_bytes()
+        spec = self._gdp_replay_spec
+        if spec is not None and self.local_num_mamba_layers:
+            reserved += GdpReplayState.reserved_gpu_bytes(
+                spec, self.local_num_mamba_layers, self._state_layout.state_index_capacity
+            )
+        return reserved
+
     @classmethod
     def _extra_state_bytes_per_rank(cls, model_config: Any, mapping: Any, **kwargs: Any) -> int:
         kv_cache_config = kwargs.get("kv_cache_config") or kwargs.get("_nemotron_kv_cache_config")
-        spec, layers = _resolve_replay_spec_for_estimate(
+        spec, layers, declared_ssm_dtype, resolved_ssm_dtype = _resolve_replay_state_for_estimate(
             model_config,
             mapping,
             kv_cache_config=kv_cache_config,
@@ -476,9 +536,25 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             is_disagg=bool(kwargs.get("is_disagg", False)),
             use_separate_draft_kv_cache=bool(kwargs.get("use_separate_draft_kv_cache", False)),
         )
-        if spec is None or spec.own_slots:
+        if spec is None:
             return 0
-        return layers * sum(spec.plane_bytes().values()) + TRACKER_BYTES
+        # Price native slots from the resolved dtype before branching on replay slot ownership.
+        native_delta = 0
+        if (
+            declared_ssm_dtype is not None
+            and resolved_ssm_dtype is not None
+            and resolved_ssm_dtype != declared_ssm_dtype
+        ):
+            native_delta = (
+                layers
+                * spec.heads
+                * spec.value_dim
+                * spec.key_dim
+                * (resolved_ssm_dtype.itemsize - declared_ssm_dtype.itemsize)
+            )
+        if spec.own_slots:
+            return native_delta
+        return native_delta + layers * sum(spec.plane_bytes().values()) + TRACKER_BYTES
 
     @classmethod
     def _estimate_fixed_region_bytes(
@@ -490,7 +566,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         kv_cache_config: Any,
         **kwargs: Any,
     ) -> int:
-        spec, layers = _resolve_replay_spec_for_estimate(
+        spec, layers, _, _ = _resolve_replay_state_for_estimate(
             model_config,
             mapping,
             kv_cache_config=kv_cache_config,
@@ -506,8 +582,37 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         )
 
     @classmethod
+    def _estimate_reserved_device_bytes(
+        cls,
+        model_config: Any,
+        mapping: Any,
+        *,
+        max_batch_size: int,
+        kv_cache_config: Any,
+        **kwargs: Any,
+    ) -> int:
+        spec, layers, _, _ = _resolve_replay_state_for_estimate(
+            model_config,
+            mapping,
+            kv_cache_config=kv_cache_config,
+            spec_config=kwargs.get("spec_config"),
+            is_draft=bool(kwargs.get("is_draft", False)),
+            is_disagg=bool(kwargs.get("is_disagg", False)),
+            use_separate_draft_kv_cache=bool(kwargs.get("use_separate_draft_kv_cache", False)),
+        )
+        if spec is None or not layers:
+            return 0
+        state_index_capacity = max_batch_size + _num_reserved_dummy_slots(
+            kwargs.get("spec_config"),
+            max_batch_size,
+            mapping,
+            int(kwargs.get("num_reserved_index_slots", 0)),
+        )
+        return GdpReplayState.reserved_gpu_bytes(spec, layers, state_index_capacity)
+
+    @classmethod
     def _estimate_attention_cache_cost(
-        cls, model_config: Any, mapping: Any, **kwargs: Any
+        cls, model_config: Any, mapping: Any, *, tokens_per_block: int = 32, **kwargs: Any
     ) -> tuple[int, int, int]:
         config = model_config.pretrained_config
         config = getattr(config, "text_config", None) or config
@@ -528,7 +633,12 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             kv_bytes += cls.calculate_scaling_factor_size_bytes(kv_elements, 16, DataType.FP8)
         else:
             kv_bytes = get_size_in_bytes(kv_elements, DataType.BF16)
-        return layer_count * (kv_bytes + index_key_bytes_per_token(index_dim)), 0, 0
+        idx_bpt = index_key_bytes_per_token(
+            index_dim,
+            tokens_per_block=tokens_per_block,
+            is_disagg=bool(kwargs.get("is_disagg", False)),
+        )
+        return layer_count * (kv_bytes + idx_bpt), 0, 0
 
     def get_index_k_buffer(
         self,

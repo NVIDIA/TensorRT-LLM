@@ -12,9 +12,11 @@ from typing import Any
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._utils import is_blackwell_datacenter
 
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM, bind_projection
+from ..ops.gemm.nvfp4_fi_gemm import nvfp4_fi_gemm_device_supported
 from ..ops.moe.nvfp4_fused_moe import _F32_MAX_RECIP_NORMAL, _F32_MIN_NORMAL
 from .ops import (
     Fp8Projection,
@@ -41,6 +43,7 @@ class Nvfp4Decoder(ShortcutDecoder):
         ctx_only = os.getenv("TRTLLM_DISAGG_ROLE") == "context"
         self.nvfp4_low_m = not self.batch_invariant and not ctx_only and nvfp4_low_m_available()
         self.merge_fp8_inputs = not self.batch_invariant and not ctx_only
+        self.enable_pdl = bool(get_env_enable_pdl())
 
     def _declare_matrix(
         self,
@@ -67,6 +70,8 @@ class Nvfp4Decoder(ShortcutDecoder):
                 part.low_m = self.nvfp4_low_m
                 part.high_m_preq = self.nvfp4_low_m and ("shared" not in name)
                 part.deterministic = self.batch_invariant
+                part.enable_pdl = self.enable_pdl
+                part.fi_gemm_eligible = nvfp4_fi_gemm_device_supported(part.weight.device)
         view = parts[0] if len(parts) == 1 else parts
         return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
 

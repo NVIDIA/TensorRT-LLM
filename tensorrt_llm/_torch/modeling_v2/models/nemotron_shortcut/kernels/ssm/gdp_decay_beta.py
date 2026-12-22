@@ -20,6 +20,7 @@ def _gdp_decay_beta_kernel(
     g_lin_ptr,
     beta_out_ptr,
     t_rows,
+    g_lin_start,
     time_stride,
     beta_stride,
     g_clamp,
@@ -28,9 +29,11 @@ def _gdp_decay_beta_kernel(
     BLOCK_T: tl.constexpr,
     H_PAD: tl.constexpr,
     MH_PAD: tl.constexpr,
+    COMPUTE_G_LIN: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+    pid = tl.program_id(0).to(tl.int64)
+    block_start = pid * BLOCK_T
+    t = block_start + tl.arange(0, BLOCK_T)
     t_mask = t < t_rows
     h = tl.arange(0, H_PAD)
     h_mask = h < H
@@ -46,10 +49,18 @@ def _gdp_decay_beta_kernel(
     ld = -a[None, :] * sp
     if g_clamp > 0.0:
         ld = tl.maximum(ld, -g_clamp)
-    gl = tl.exp(ld)
     out_off = t[:, None] * H + h[None, :]
     tl.store(log_decay_ptr + out_off, ld, mask=t_mask[:, None] & h_mask[None, :])
-    tl.store(g_lin_ptr + out_off, gl, mask=t_mask[:, None] & h_mask[None, :])
+    if COMPUTE_G_LIN:
+        if block_start + BLOCK_T > g_lin_start:
+            gl = tl.exp(ld)
+            g_mask = (t >= g_lin_start) & t_mask
+            g_row = tl.maximum(t - g_lin_start, 0)
+            tl.store(
+                g_lin_ptr + g_row[:, None] * H + h[None, :],
+                gl,
+                mask=g_mask[:, None] & h_mask[None, :],
+            )
     mh = tl.arange(0, MH_PAD)
     mh_mask = mh < (M * H)
     bv = tl.load(
@@ -72,12 +83,16 @@ def launch_gdp_decay_beta(
     dt_bias: torch.Tensor,
     g_clamp: float,
     m: int,
+    *,
+    g_lin_start: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute (log_decay [T, H], exp(log_decay) [T, H], sigmoid(beta) [T, M, H]) in one launch."""
+    """Compute (log_decay [T, H], exp(log_decay[g_lin_start:]) [T-S, H], sigmoid(beta) [T, M, H])."""
     t_rows, heads = time.shape
     dev = time.device
+    g_start = max(0, min(int(g_lin_start), t_rows))
+    g_rows = t_rows - g_start
     log_decay = torch.empty((t_rows, heads), dtype=torch.float32, device=dev)
-    g_lin = torch.empty((t_rows, heads), dtype=torch.float32, device=dev)
+    g_lin = torch.empty((g_rows, heads), dtype=torch.float32, device=dev)
     beta_out = torch.empty((t_rows, m * heads), dtype=beta.dtype, device=dev)
     if t_rows == 0:
         return log_decay, g_lin, beta_out.view(0, m, heads)
@@ -91,6 +106,7 @@ def launch_gdp_decay_beta(
         g_lin,
         beta_out,
         t_rows,
+        g_start,
         time.stride(0),
         beta.stride(0),
         float(g_clamp),
@@ -99,6 +115,7 @@ def launch_gdp_decay_beta(
         BLOCK_T=block_t,
         H_PAD=triton.next_power_of_2(heads),
         MH_PAD=triton.next_power_of_2(m * heads),
+        COMPUTE_G_LIN=g_rows > 0,
         num_warps=4,
     )
     return log_decay, g_lin, beta_out.view(t_rows, m, heads)

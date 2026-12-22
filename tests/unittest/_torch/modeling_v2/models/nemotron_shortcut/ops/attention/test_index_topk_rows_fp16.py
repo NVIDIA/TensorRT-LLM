@@ -26,6 +26,7 @@ def test_index_topk_rows_fp16_cells(cell: Cell, certifying: Callable[..., None])
     width = cell.spec["width"]
     topk = cell.spec["topk"]
     lengths_list = cell.spec["lengths"]
+    starts_list = cell.spec.get("row_starts")
     sorting = cell.spec["sorting"]
     rows = len(lengths_list)
     padded_width = ((width + 7) // 8) * 8
@@ -35,24 +36,34 @@ def test_index_topk_rows_fp16_cells(cell: Cell, certifying: Callable[..., None])
     ramp = torch.arange(padded_width, device="cuda", dtype=torch.float32) * 1e-4
     logits = (logits.float() + ramp).to(torch.float16)
     lengths = torch.tensor(lengths_list, device="cuda", dtype=torch.int32)
+    row_starts = (
+        None if starts_list is None else torch.tensor(starts_list, device="cuda", dtype=torch.int32)
+    )
     actual_out = torch.full((rows, topk), -2, device="cuda", dtype=torch.int32)
     ref_out = torch.full((rows, topk), -2, device="cuda", dtype=torch.int32)
     certifying(index_topk_rows_fp16)
-    actual = index_topk_rows_fp16(logits, lengths, actual_out, sorting=sorting)
-    expected = index_topk_rows_fp16.reference(logits, lengths, ref_out, sorting=sorting)
+    actual = index_topk_rows_fp16(
+        logits, lengths, actual_out, row_starts=row_starts, sorting=sorting
+    )
+    assert actual.data_ptr() == actual_out.data_ptr()
+    expected = index_topk_rows_fp16.reference(
+        logits, lengths, ref_out, row_starts=row_starts, sorting=sorting
+    )
     for r, length in enumerate(lengths_list):
-        k = min(length, topk)
-        got = actual[r, :k]
+        start = 0 if starts_list is None else starts_list[r]
+        count = max(0, length - start)
+        k = min(count, topk)
+        got = actual_out[r, :k]
         want = expected[r, :k]
         assert got.unique().numel() == k
-        assert bool(((got >= 0) & (got < length)).all())
+        assert bool(((got >= 0) & (got < count)).all())
         torch.testing.assert_close(
-            logits[r, got].sort(descending=True).values,
-            logits[r, want].sort(descending=True).values,
+            logits[r, start + got].sort(descending=True).values,
+            logits[r, start + want].sort(descending=True).values,
             rtol=0,
             atol=0,
         )
         if sorting == "ascending" and k > 1:
             assert bool((got[1:] > got[:-1]).all())
         if k < topk:
-            assert (actual[r, k:] == -1).all()
+            assert (actual_out[r, k:] == -1).all()

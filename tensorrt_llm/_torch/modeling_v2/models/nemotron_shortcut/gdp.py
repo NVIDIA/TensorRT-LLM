@@ -23,7 +23,7 @@ from .ops.ssm.gdp_chunked import (
 )
 from .ops.ssm.gdp_conv_prefill import fast_causal_conv1d_fwd
 from .ops.ssm.gdp_decay_beta import gdp_decay_beta
-from .ops.ssm.gdp_norm import gdp_gated_rmsnorm, gdp_gated_rmsnorm_fast, supports_gated_rmsnorm
+from .ops.ssm.gdp_norm import gated_rmsnorm, gdp_gated_rmsnorm, supports_gated_rmsnorm
 from .ops.ssm.gdp_recurrent import gdp_ordered_prefill, supports_ordered_prefill
 
 
@@ -62,6 +62,8 @@ def _prefill(
     slots: torch.Tensor,
     resumed: torch.Tensor,
     bounds: torch.Tensor,
+    *,
+    prepared_state: bool = False,
 ) -> torch.Tensor:
     tokens, heads, key_dim = q.shape
     steps = v.shape[1]
@@ -72,9 +74,12 @@ def _prefill(
     # epsilon offset when converting very small linear gates back to logs.
     gates = log_decay.new_zeros(tokens, steps, heads)
     gates[:, 0] = log_decay
-    initial = torch.where(resumed[:, None, None, None].bool(), pool[slots], 0.0)
     # The recurrent op reads and writes a contiguous [request, head, V, K] pool.
-    # The cache manager may expose a strided plane, so scatter the final states back.
+    # Reuse prepared FP32 scratch in place; gather and scatter unprepared pools.
+    if prepared_state:
+        initial = pool if pool.is_contiguous() else pool.contiguous()
+    else:
+        initial = torch.where(resumed[:, None, None, None].bool(), pool[slots], 0.0)
     local_slots = torch.arange(slots.numel(), device=slots.device, dtype=torch.int64)
     output = gdp_recurrent(
         q=queries.flatten(0, 1).unsqueeze(0),
@@ -87,7 +92,11 @@ def _prefill(
         slots=local_slots,
         cu_seqlens=bounds * steps,
     )
-    pool[slots] = initial
+    if prepared_state:
+        if initial.data_ptr() != pool.data_ptr():
+            pool.copy_(initial)
+    else:
+        pool[slots] = initial
     return output.squeeze(0).unflatten(0, (tokens, steps))[:, -1]
 
 
@@ -353,8 +362,15 @@ def _recurrent_rows(
         and beta.stride(-1) == 1
         and projection.shape[0] > 0
     ):
+        g_lin_start = ctx_tokens if decodes else projection.shape[0]
         log_decay, g_lin, beta = gdp_decay_beta(
-            time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m
+            time,
+            beta,
+            layer["gdp_a_log"],
+            layer["gdp_dt_bias"],
+            core.gdp_g_clamp_value,
+            m,
+            g_lin_start=g_lin_start,
         )
     else:
         log_decay = -layer["gdp_a_log"].float().exp() * F.softplus(
@@ -416,13 +432,14 @@ def _recurrent_rows(
                 meta.use_initial_states,
                 cu_seqlens_cpu=cu_cpu,
                 longest=longest,
-                g_lin=g_lin[:ctx_tokens] if g_lin is not None else None,
                 skip_zero=gathered_fp32,
                 slots_cpu=slots_cpu,
             )
         if prefilled is None:
             prefill = gdp_ordered_prefill if supports_ordered_prefill(*context) else _prefill
-            prefilled = prefill(*context, pool_slots.long(), resumed, long_bounds)
+            prefilled = prefill(
+                *context, pool_slots.long(), resumed, long_bounds, prepared_state=gathered_fp32
+            )
         if gathered_fp32:
             gdp_state_scatter(pool, cache.temporal, slots[:contexts])
         if out is None:
@@ -436,7 +453,7 @@ def _recurrent_rows(
         qd = qd.reshape(-1, h, dk)
         state = cache.temporal
         intermediate = cache.intermediate_ssm if tokens_per_decode > 1 else None
-        g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp()
+        g_dec = g_lin if g_lin is not None else log_decay[ctx_tokens:].exp()
         gdp_decode(
             qd.contiguous(),
             kd.contiguous(),
@@ -451,16 +468,16 @@ def _recurrent_rows(
             tokens_per_decode,
         )
 
-    result = None
     if not batch_invariant:
-        result = gdp_gated_rmsnorm_fast(out, gate, layer["gdp_norm"], core.gdp_eps, out=out_buf)
-    if result is None and supports_gated_rmsnorm(out, gate, layer["gdp_norm"]):
-        result = gdp_gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps)
-    if result is None:
-        gated = out.float() * F.silu(gate.float().reshape_as(out))
-        normalized = gated * torch.rsqrt(gated.square().mean(-1, keepdim=True) + core.gdp_eps)
-        result = (normalized.flatten(1) * layer["gdp_norm"].float()).to(projection.dtype)
-    if out_buf is not None and result.data_ptr() != out_buf.data_ptr():
-        out_buf.copy_(result)
-        result = out_buf
+        result = gdp_gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps, out=out_buf)
+    else:
+        if supports_gated_rmsnorm(out, gate, layer["gdp_norm"]):
+            result = gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps)
+        else:
+            gated = out.float() * F.silu(gate.float().reshape_as(out))
+            normalized = gated * torch.rsqrt(gated.square().mean(-1, keepdim=True) + core.gdp_eps)
+            result = (normalized.flatten(1) * layer["gdp_norm"].float()).to(projection.dtype)
+        if out_buf is not None and result.data_ptr() != out_buf.data_ptr():
+            out_buf.copy_(result)
+            result = out_buf
     return (result, ring_seeded) if return_ring_seeded else result

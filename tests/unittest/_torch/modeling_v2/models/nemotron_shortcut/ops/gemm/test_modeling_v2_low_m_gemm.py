@@ -96,6 +96,53 @@ def test_fp8_merged_gemm_certified_cells(cell, certifying) -> None:  # noqa: F81
         assert_within_ulp(got1, ref1, element_ulp=4.0, rms_ulp=2.0)
 
 
+def test_fp8_merged_gemm_preq_64_extreme_scales() -> None:
+    """Keep FP32 cuBLAS intermediate exact for tiny first-segment and large paired scales."""
+    rows, k = 64, 512
+    seg = (256, 128, 128)
+    split_out = 384
+    n_tot = sum(seg)
+    x = torch.ones((rows, k), device="cuda", dtype=torch.bfloat16)
+
+    # Case 1: tiny segment-0 scale would flush to zero if cast to BF16 before per-segment scaling.
+    w = torch.zeros((n_tot, k), device="cuda", dtype=torch.bfloat16)
+    w[:, 0] = 1.0
+    weight = w.to(torch.float8_e4m3fn).contiguous()
+    x_fp8 = torch.zeros((rows, k), device="cuda", dtype=torch.float8_e4m3fn)
+    x_fp8[:, 0] = 1.0
+    in_scale = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    w_scales = torch.tensor([1e-30, 1.0, 2.0], device="cuda", dtype=torch.float32)
+    ws0, scales_col = make_merged_fp8_scales(w_scales, seg)
+    res = fp8_merged_gemm(
+        x, weight, w_scales, in_scale, ws0, scales_col, split_out, seg, x_fp8=x_fp8
+    )
+    assert res is not None
+    ref = fp8_merged_gemm.reference(
+        x, weight, w_scales, in_scale, ws0, scales_col, split_out, seg, x_fp8=x_fp8
+    )
+    torch.testing.assert_close(res[0], ref[0], rtol=0, atol=0)
+    torch.testing.assert_close(res[1], ref[1], rtol=0, atol=0)
+
+    # Case 2: dot=0.25 with input_scale=2^64 and weight_scale=2^64 yields finite 2^126.
+    x_fp8.zero_()
+    x_fp8[:, 0] = 0.25
+    in_scale_big = torch.tensor([float(2**64)], device="cuda", dtype=torch.float32)
+    w_scales_big = torch.tensor(
+        [float(2**64), float(2**64), float(2**64)], device="cuda", dtype=torch.float32
+    )
+    ws0_b, scales_b = make_merged_fp8_scales(w_scales_big, seg)
+    res_b = fp8_merged_gemm(
+        x, weight, w_scales_big, in_scale_big, ws0_b, scales_b, split_out, seg, x_fp8=x_fp8
+    )
+    assert res_b is not None
+    ref_b = fp8_merged_gemm.reference(
+        x, weight, w_scales_big, in_scale_big, ws0_b, scales_b, split_out, seg, x_fp8=x_fp8
+    )
+    assert torch.isfinite(res_b[0]).all() and torch.isfinite(res_b[1]).all()
+    torch.testing.assert_close(res_b[0], ref_b[0], rtol=0, atol=0)
+    torch.testing.assert_close(res_b[1], ref_b[1], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "cell", nvfp4_low_m_gemm.CELLS, ids=[c.why[:48] for c in nvfp4_low_m_gemm.CELLS]
 )

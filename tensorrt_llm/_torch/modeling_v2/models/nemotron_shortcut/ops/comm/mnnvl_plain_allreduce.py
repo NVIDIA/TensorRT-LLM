@@ -67,7 +67,12 @@ class MnnvlPlainAllreduce(OpWrapper):
             "comm_buffer must be a contiguous 2D CUDA tensor"
         )
         assert comm_buffer.shape[0] == 3 and comm_buffer.dtype == x.dtype
-        assert buffer_flags.is_cuda and buffer_flags.is_contiguous()
+        assert (
+            buffer_flags.is_cuda
+            and buffer_flags.is_contiguous()
+            and buffer_flags.dtype in (torch.uint32, torch.int32)
+            and buffer_flags.numel() >= 9
+        ), "buffer_flags must be a contiguous CUDA uint32/int32 tensor with at least 9 elements"
         assert world >= 2
         have_bytes = comm_buffer.shape[-1] * comm_buffer.element_size()
         assert workspace_bytes(x.shape[0], x.shape[1], world, x.dtype) <= have_bytes, (

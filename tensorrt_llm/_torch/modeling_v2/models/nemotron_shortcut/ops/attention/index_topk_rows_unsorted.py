@@ -22,6 +22,10 @@ class IndexTopkRowsUnsorted(OpWrapper):
             why="checkpoint top-k with cutoff ties and nonaligned history width",
             spec=dict(width=2813, topk=2048, lengths=(2813, 5)),
         ),
+        Cell(
+            why="nonzero row_starts short and long windows",
+            spec=dict(width=544, topk=512, lengths=(10, 540), row_starts=(8, 16)),
+        ),
     )
 
     def __call__(
