@@ -384,6 +384,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling/test_modeling_qwen4_exp.py
   # qwen4_exp Qwen3.8-Flash-Next FP8 and NVFP4 at tp1, post-merge (pre-merge covers the release
   # Qwen4-35B-A3B FP8, BF16 and NVFP4 ModelCores).
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_tp1_mtp3_gsm8k_long_context TIMEOUT (60)
