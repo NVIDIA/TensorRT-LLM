@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_bf16_gemm_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -38,13 +46,25 @@ class CuteDslBf16GemmBlackwell(OpWrapper):
     and ``N % 8 == 0``.
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (BF16 row-major ``[N, K]``, ``N % 8 == 0``, ``K % 16 == 0``)."""
+        return build_bf16_gemm_weight_layout(
+            dtype=torch.bfloat16, n_align=8, k_align=16, ptr_align=16
+        )
+
     def __call__(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         output: torch.Tensor,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+        assert weight is not None, "weight (or GemmWeights bundle) is required"
         torch.ops.trtllm.cute_dsl_bf16_gemm_blackwell(
             input, weight, output, use_tvm_ffi=use_tvm_ffi
         )
@@ -53,41 +73,44 @@ class CuteDslBf16GemmBlackwell(OpWrapper):
     def reference(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         output: torch.Tensor,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """Exact FP32 matmul (TF32 off) cast to ``output.dtype``."""
+        del use_tvm_ffi
+        if weights is not None:
+            weight = weights.weight
+        assert weight is not None, "weight (or GemmWeights bundle) is required"
         with true_fp32_matmul():
             return (input.float() @ weight.float().t()).to(output.dtype)
 
     def is_valid(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         output: torch.Tensor,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
-        assert input.dim() == 2 and weight.dim() == 2 and output.dim() == 2, (
-            "input, weight, and output must be 2D"
-        )
+        del use_tvm_ffi
+        assert input.dim() == 2 and output.dim() == 2, "input and output must be 2D"
         m, k = input.shape
-        n, wk = weight.shape
-        assert wk == k, f"K mismatch: input has {k}, weight has {wk}"
-        assert output.shape == (m, n), f"output shape must be ({m}, {n}), got {tuple(output.shape)}"
-        assert input.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16, (
-            "input and weight must be bfloat16"
-        )
+        assert input.dtype == torch.bfloat16, "input must be bfloat16"
         assert output.dtype in (torch.bfloat16, torch.float32), (
             f"output must be bfloat16 or float32, got {output.dtype}"
         )
-        assert k % 16 == 0 and n % 8 == 0, f"requires K % 16 == 0 and N % 8 == 0, got K={k}, N={n}"
-        assert all(t.is_cuda and t.is_contiguous() for t in (input, weight, output)), (
-            "input, weight, and output must be contiguous CUDA tensors"
-        )
-        assert input.device == weight.device == output.device, "tensors must share CUDA device"
-        assert all(t.data_ptr() % 16 == 0 for t in (input, weight, output)), (
-            "input, weight, and output must be 16-byte aligned"
+        assert input.is_cuda and input.is_contiguous() and input.data_ptr() % 16 == 0
+        assert output.is_cuda and output.is_contiguous() and output.data_ptr() % 16 == 0
+        expected = CuteDslBf16GemmBlackwell.weight_layout()
+        assert_gemm_weights_match_layout(expected, weight=weight, hidden_size=k, weights=weights)
+        w = weights.weight if weights is not None else weight
+        assert w is not None and w.device == input.device == output.device
+        assert output.shape == (m, w.shape[0]), (
+            f"output shape must be ({m}, {w.shape[0]}), got {tuple(output.shape)}"
         )
 
 

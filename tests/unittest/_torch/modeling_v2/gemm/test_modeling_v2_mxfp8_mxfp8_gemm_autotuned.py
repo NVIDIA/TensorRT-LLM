@@ -5,14 +5,19 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.autotuner import autotune
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.mxfp8_mxfp8_gemm_autotuned import (
+    Mxfp8Mxfp8GemmAutotuned,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.mxfp8_mxfp8_gemm_autotuned import (
     mxfp8_mxfp8_gemm_autotuned as op,
 )
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeights
 from tensorrt_llm._utils import get_sm_version
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
@@ -60,6 +65,25 @@ def test_autotuned_cache_matches_fallback() -> None:
         op(*args)
     warm = op(*args)
     assert_within_ulp(warm, cold, element_ulp=4.0, rms_ulp=1.0, ulp=ULP[torch.bfloat16])
+
+    spec = op.CELLS[1].spec
+    layout = Mxfp8Mxfp8GemmAutotuned.weight_layout()
+    bundle = GemmWeights(
+        weight=args[2],
+        weight_scale=args[3],
+        alpha=args[4],
+        hidden_size=spec["k"],
+        out_features=spec["n"],
+        layout=layout,
+    )
+    with validating(op):
+        out_b = op(args[0], args[1], None, None, None, spec["output_dtype"], weights=bundle)
+    assert_within_ulp(out_b, cold, element_ulp=4.0, rms_ulp=1.0, ulp=ULP[torch.bfloat16])
+
+    bad_bundle = replace(bundle, layout=replace(layout, weight_order="col_major"))
+    with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
+        with validating(op):
+            op(args[0], args[1], None, None, None, spec["output_dtype"], weights=bad_bundle)
 
 
 def test_guards_refuse_wrong_scale_layout_and_global_scale() -> None:

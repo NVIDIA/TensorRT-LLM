@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,9 @@ import tensorrt_llm._torch.custom_ops  # noqa: F401
 from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops as G
 from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import new_state
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_nvfp4_engine import MoeNvfp4Engine
 from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_nvfp4_engine import moe_nvfp4_engine as op
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import TrtllmGenNvfp4Weights
 from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4TRTLLMGenFusedMoEMethod
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_front import (
     max_num_tiles,
@@ -255,7 +258,7 @@ def test_guards_refuse_bad_n_max_and_too_many_experts() -> None:
                 out,
                 state,
                 tile=16,
-                n_max=24,
+                n_max=48,
                 tile_k=256,
             )
     with pytest.raises(AssertionError, match="xsf.shape"):
@@ -281,4 +284,68 @@ def test_guards_refuse_bad_n_max_and_too_many_experts() -> None:
                 tile=16,
                 n_max=16,
                 tile_k=256,
+            )
+
+    layout = MoeNvfp4Engine.weight_layout(_H, _INTER)
+    bundle = TrtllmGenNvfp4Weights(
+        fc1_weight=ex.w31,
+        fc1_weight_scale=ex.w31s,
+        fc2_weight=ex.w2,
+        fc2_weight_scale=ex.w2s,
+        fc1_alpha=ex.alpha1,
+        fc1_scale_c=ex.scale_c,
+        fc2_alpha=ex.alpha2,
+        hidden_size=_H,
+        intermediate_size_per_partition=_INTER,
+        layout=layout,
+    )
+    with validating(op):
+        op(
+            xq,
+            xsf,
+            p2t,
+            z,
+            z,
+            z,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            h,
+            hsf,
+            out,
+            state,
+            tile=16,
+            n_max=16,
+            tile_k=256,
+            weights=bundle,
+        )
+    bad_bundle = replace(bundle, layout=replace(layout, fc1_half_order="gate_up"))
+    with pytest.raises(AssertionError, match="TRTLLM-Gen NVFP4 weight layout mismatch"):
+        with validating(op):
+            op(
+                xq,
+                xsf,
+                p2t,
+                z,
+                z,
+                z,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                h,
+                hsf,
+                out,
+                state,
+                tile=16,
+                n_max=16,
+                tile_k=256,
+                weights=bad_bundle,
             )

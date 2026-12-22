@@ -10,6 +10,12 @@ import torch
 import torch.nn.functional as F
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_nvfp4_gemm_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper
 from .cute_dsl_nvfp4_dense_gemm_swiglu_blackwell import _dequant_nvfp4_swizzled
@@ -41,17 +47,36 @@ class CuteDslNvfp4DenseGemmGeluBlackwell(OpWrapper):
     FP32 ``alpha``, optional BF16 ``bias [N]``, and ``output_dtype == torch.bfloat16``.
     """
 
+    @staticmethod
+    def weight_layout(*, bias_dtype: Optional[torch.dtype] = None) -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (row-major NVFP4 ``[N, K/2]`` + 128x4 scales + optional bias)."""
+        return build_nvfp4_gemm_weight_layout(
+            is_swiglu=False, bias_dtype=bias_dtype, n_align=1, k_align=128, ptr_align=16
+        )
+
     def __call__(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         input_scale: torch.Tensor,
-        weight_scale: torch.Tensor,
-        alpha: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         bias: Optional[torch.Tensor] = None,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+            if alpha is None:
+                alpha = weights.alpha
+            if bias is None:
+                bias = weights.bias
+        assert weight is not None and weight_scale is not None and alpha is not None, (
+            "weight, weight_scale, and alpha (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.cute_dsl_nvfp4_dense_gemm_gelu_blackwell(
             input,
             weight,
@@ -66,15 +91,25 @@ class CuteDslNvfp4DenseGemmGeluBlackwell(OpWrapper):
     def reference(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         input_scale: torch.Tensor,
-        weight_scale: torch.Tensor,
-        alpha: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         bias: Optional[torch.Tensor] = None,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         del use_tvm_ffi
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+            if alpha is None:
+                alpha = weights.alpha
+            if bias is None:
+                bias = weights.bias
+        assert weight is not None and weight_scale is not None and alpha is not None
         a = _dequant_nvfp4_swizzled(input, input_scale)
         b = _dequant_nvfp4_swizzled(weight, weight_scale)
         acc = (a @ b.t()) * alpha.float()
@@ -85,32 +120,44 @@ class CuteDslNvfp4DenseGemmGeluBlackwell(OpWrapper):
     def is_valid(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         input_scale: torch.Tensor,
-        weight_scale: torch.Tensor,
-        alpha: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
+        alpha: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         bias: Optional[torch.Tensor] = None,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
         del use_tvm_ffi
-        assert input.dim() == 2 and weight.dim() == 2
+        if weights is not None:
+            if alpha is None:
+                alpha = weights.alpha
+            if bias is None:
+                bias = weights.bias
+        assert input.dim() == 2, "input must be 2D"
         m, half_k = input.shape
-        n, w_half_k = weight.shape
-        assert m > 0 and half_k == w_half_k and (half_k * 2) % 128 == 0, (
-            f"requires matching K % 128 == 0, got input {tuple(input.shape)} and weight {tuple(weight.shape)}"
+        k = half_k * 2
+        assert m > 0 and k % 128 == 0, f"requires K % 128 == 0, got input {tuple(input.shape)}"
+        assert output_dtype == torch.bfloat16, (
+            f"requires bfloat16 output, got output_dtype={output_dtype}"
         )
-        assert n > 0 and output_dtype == torch.bfloat16, (
-            f"requires positive N and bfloat16 output, got n={n} output_dtype={output_dtype}"
+        assert alpha is not None and alpha.dtype == torch.float32 and alpha.numel() >= 1
+        assert input.is_cuda and input.is_contiguous() and input.data_ptr() % 16 == 0
+        assert (
+            input_scale.is_cuda and input_scale.is_contiguous() and input_scale.data_ptr() % 16 == 0
         )
-        if bias is not None:
-            assert bias.shape == (n,) and bias.dtype == torch.bfloat16 and bias.is_cuda, (
-                f"bias must be CUDA bfloat16 ({n},), got {tuple(bias.shape)} {bias.dtype}"
-            )
-        assert alpha.dtype == torch.float32 and alpha.numel() >= 1
-        assert all(
-            t.is_cuda and t.is_contiguous() and t.data_ptr() % 16 == 0
-            for t in (input, weight, input_scale, weight_scale)
+        expected_layout = CuteDslNvfp4DenseGemmGeluBlackwell.weight_layout(
+            bias_dtype=torch.bfloat16 if bias is not None else None
+        )
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            bias=bias,
+            hidden_size=k,
+            weights=weights,
         )
 
 

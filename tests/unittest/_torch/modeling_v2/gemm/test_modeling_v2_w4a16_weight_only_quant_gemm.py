@@ -5,14 +5,19 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.w4a16_weight_only_quant_gemm import (
+    W4a16WeightOnlyQuantGemm,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.w4a16_weight_only_quant_gemm import (
     w4a16_weight_only_quant_gemm as op,
 )
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeights
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import certifying, validating  # noqa: E402,F401
@@ -52,3 +57,12 @@ def test_guards_refuse_unaligned_k_and_dtype_mismatch() -> None:
     with pytest.raises(AssertionError, match="K % 64 == 0"):
         with validating(op):
             op(torch.randn((4, 96), dtype=torch.bfloat16, device="cuda"), w, s[:64].contiguous())
+
+    layout = W4a16WeightOnlyQuantGemm.weight_layout(act_dtype=torch.bfloat16)
+    bundle = GemmWeights(weight=w, weight_scale=s, hidden_size=64, out_features=128, layout=layout)
+    with validating(op):
+        op(a[:, :64].contiguous(), None, None, weights=bundle)
+    bad_bundle = replace(bundle, layout=replace(layout, weight_order="row_major"))
+    with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
+        with validating(op):
+            op(a[:, :64].contiguous(), None, None, weights=bad_bundle)

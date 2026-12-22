@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_fp8_deepgemm_ue8m0_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -49,15 +57,28 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
     MN-major ``int32`` packed UE8M0 scales (``scale.stride(-2) == 1`` when ``rows > 1``).
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (E4M3 ``[N, K]`` + MN-major packed int32 UE8M0 scales)."""
+        return build_fp8_deepgemm_ue8m0_weight_layout(n_align=128, k_align=128, ptr_align=1)
+
     def __call__(
         self,
         activation: torch.Tensor,
         activation_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         disable_ue8m0_cast: bool = False,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None, (
+            "weight and weight_scale (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
             activation,
             activation_scale,
@@ -71,12 +92,18 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         self,
         activation: torch.Tensor,
         activation_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         disable_ue8m0_cast: bool = False,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         del disable_ue8m0_cast
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None
         m, k = activation.shape
         n = weight.shape[0]
         a = activation.float() * _per_element_scale(activation_scale, m, k)
@@ -88,29 +115,33 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         self,
         activation: torch.Tensor,
         activation_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         disable_ue8m0_cast: bool = False,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
         del disable_ue8m0_cast
         assert output_dtype == torch.bfloat16, f"requires bfloat16 output, got {output_dtype}"
-        assert activation.dim() == 2 and weight.dim() == 2, "activation and weight must be 2D"
+        assert activation.dim() == 2, "activation must be 2D"
         m, k = activation.shape
-        n, wk = weight.shape
-        assert wk == k and min(m, n, k) > 0, (
-            f"shape mismatch: activation ({m}, {k}), weight ({n}, {wk})"
+        assert min(m, k) > 0 and k % 128 == 0, (
+            f"requires positive M and K % 128 == 0, got ({m}, {k})"
         )
-        assert k % 128 == 0 and n % 128 == 0, "requires K % 128 == 0 and N % 128 == 0"
-        assert activation.dtype == torch.float8_e4m3fn and weight.dtype == torch.float8_e4m3fn
-        assert activation_scale.dtype == torch.int32 and weight_scale.dtype == torch.int32, (
+        assert activation.dtype == torch.float8_e4m3fn
+        assert activation_scale.dtype == torch.int32, (
             "activation_scale and weight_scale must be packed int32 UE8M0 tensors"
         )
-        assert activation_scale.dim() == 2 and weight_scale.dim() == 2
-        assert activation.stride(-1) == 1 and weight.stride(-1) == 1
-        assert weight_scale.stride(-2) == 1 or n == 1, "weight_scale must be MN-major"
-        assert all(t.is_cuda for t in (activation, activation_scale, weight, weight_scale)), (
-            "all operands must be on CUDA"
+        assert activation_scale.dim() == 2 and activation.stride(-1) == 1
+        assert activation.is_cuda and activation_scale.is_cuda
+        expected_layout = Fp8PrequantizedSwapAbGemm.weight_layout()
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            hidden_size=k,
+            weights=weights,
         )
 
 

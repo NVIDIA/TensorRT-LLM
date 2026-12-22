@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_w4a16_weight_only_gemm_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -45,14 +53,29 @@ class W4a16WeightOnlyQuantGemm(OpWrapper):
     the unpacked INT8 weights prior to CUTLASS packing.
     """
 
+    @staticmethod
+    def weight_layout(*, act_dtype: torch.dtype = torch.bfloat16) -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (CUTLASS preprocessed W4A16 ``int8 [K, N/2]`` + ``[N]`` scales)."""
+        return build_w4a16_weight_only_gemm_weight_layout(
+            act_dtype=act_dtype, n_align=64, k_align=64
+        )
+
     def __call__(
         self,
         activation: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype | None = None,
         output_buffer_kind: int = 0,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None, (
+            "weight and weight_scale (or GemmWeights bundle) are required"
+        )
         out_dt = output_dtype if output_dtype is not None else activation.dtype
         return torch.ops.trtllm.weight_only_quant_gemm(
             activation,
@@ -67,12 +90,17 @@ class W4a16WeightOnlyQuantGemm(OpWrapper):
         self,
         activation: torch.Tensor,
         weight_unpacked: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight_scale: Optional[torch.Tensor] = None,
         output_dtype: torch.dtype | None = None,
         output_buffer_kind: int = 0,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """Documented mirroring exception: takes unpacked ``int8`` ``[K, N]`` weights before CUTLASS packing."""
         del output_buffer_kind
+        if weights is not None and weight_scale is None:
+            weight_scale = weights.weight_scale
+        assert weight_scale is not None
         out_dt = output_dtype if output_dtype is not None else activation.dtype
         with true_fp32_matmul():
             return (activation.float() @ (weight_unpacked.float() * weight_scale.float())).to(
@@ -82,30 +110,36 @@ class W4a16WeightOnlyQuantGemm(OpWrapper):
     def is_valid(
         self,
         activation: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype | None = None,
         output_buffer_kind: int = 0,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
         del output_buffer_kind
-        assert activation.dim() == 2 and weight.dim() == 2 and weight_scale.dim() == 1, (
-            "activation and weight must be 2D, weight_scale must be 1D"
-        )
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert activation.dim() == 2, "activation must be 2D"
         m, k = activation.shape
-        n = weight_scale.shape[0]
-        assert min(m, k, n) > 0, f"expected positive dimensions, got ({m}, {k}, {n})"
-        assert k % 64 == 0 and n % 64 == 0, f"requires K % 64 == 0 and N % 64 == 0, got ({k}, {n})"
+        assert min(m, k) > 0 and k % 64 == 0, f"requires K % 64 == 0 and M > 0, got ({m}, {k})"
         assert activation.dtype in (torch.bfloat16, torch.float16)
-        assert weight.dtype == torch.int8, (
-            f"preprocessed W4A16 weight must be int8, got {weight.dtype}"
-        )
+        out_dt = output_dtype if output_dtype is not None else activation.dtype
+        assert out_dt == activation.dtype, "output_dtype must match activation.dtype"
+        assert activation.is_cuda and activation.is_contiguous()
+        assert weight is not None and weight_scale is not None
         assert weight_scale.dtype == activation.dtype, (
             f"weight_scale dtype {weight_scale.dtype} must match activation {activation.dtype}"
         )
-        out_dt = output_dtype if output_dtype is not None else activation.dtype
-        assert out_dt == activation.dtype, "output_dtype must match activation.dtype"
-        assert all(t.is_cuda and t.is_contiguous() for t in (activation, weight, weight_scale)), (
-            "all operands must be contiguous CUDA tensors"
+        expected_layout = W4a16WeightOnlyQuantGemm.weight_layout(act_dtype=activation.dtype)
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            hidden_size=k,
+            out_features=weight_scale.shape[0],
+            weights=weights,
         )
 
 

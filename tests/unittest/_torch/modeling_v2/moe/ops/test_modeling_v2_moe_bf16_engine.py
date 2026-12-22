@@ -5,12 +5,17 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.kernels.blackwell.moe_bf16_engine import new_state
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_bf16_engine import (
+    MoeBf16Engine,
+    TrtllmGenBf16MoEWeights,
+)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_bf16_engine import moe_bf16_engine as op
 from tensorrt_llm._torch.moe.fused_moe.moe_op_backend import TRTLLMOpBackend
 from tensorrt_llm._torch.moe.fused_moe.quantization import BF16TRTLLMGenFusedMoEMethod
@@ -131,4 +136,45 @@ def test_guards_refuse_bad_m_and_unsupported_top_k() -> None:
                 state,
                 top_k=17,
                 local_start=0,
+            )
+
+    layout = MoeBf16Engine.weight_layout(_H, _INTER, num_local_experts=64)
+    bundle = TrtllmGenBf16MoEWeights(
+        fc1_weight=torch.zeros_like(w31),
+        fc2_weight=torch.zeros_like(w2),
+        hidden_size=_H,
+        intermediate_size_per_partition=_INTER,
+        layout=layout,
+    )
+    with validating(op):
+        op(
+            torch.zeros_like(x[:4]),
+            torch.zeros_like(lg[:4]),
+            None,
+            None,
+            h[:40],
+            out[:40],
+            wts[:4],
+            e2p[:4],
+            state,
+            top_k=10,
+            local_start=0,
+            weights=bundle,
+        )
+    bad_bundle = replace(bundle, layout=replace(layout, fc1_half_order="gate_up"))
+    with pytest.raises(AssertionError, match="TRTLLM-Gen BF16 MoE weight layout mismatch"):
+        with validating(op):
+            op(
+                x[:4],
+                lg[:4],
+                None,
+                None,
+                h[:40],
+                out[:40],
+                wts[:4],
+                e2p[:4],
+                state,
+                top_k=10,
+                local_start=0,
+                weights=bad_bundle,
             )

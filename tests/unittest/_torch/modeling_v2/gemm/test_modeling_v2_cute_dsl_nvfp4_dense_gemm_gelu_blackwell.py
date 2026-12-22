@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
@@ -12,8 +13,12 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cute_dsl_nvfp4_dense_gemm_gelu_blackwell import (
+    CuteDslNvfp4DenseGemmGeluBlackwell,
+)
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cute_dsl_nvfp4_dense_gemm_gelu_blackwell import (
     cute_dsl_nvfp4_dense_gemm_gelu_blackwell as op,
 )
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeights
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import certifying, validating  # noqa: E402,F401
@@ -43,6 +48,21 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     bias = (torch.randn(n, generator=g, device="cuda") * 0.1).bfloat16() if use_bias else None
 
     out = op(a, b, a_sf, b_sf, alpha, torch.bfloat16, bias)[..., :n]
+    layout = CuteDslNvfp4DenseGemmGeluBlackwell.weight_layout(
+        bias_dtype=torch.bfloat16 if use_bias else None
+    )
+    bundle = GemmWeights(
+        weight=b,
+        weight_scale=b_sf,
+        alpha=alpha,
+        bias=bias,
+        hidden_size=k,
+        out_features=n,
+        layout=layout,
+    )
+    with validating(op):
+        out_b = op(a, None, a_sf, None, None, torch.bfloat16, weights=bundle)[..., :n]
+    assert torch.equal(out_b, out)
     with true_fp32_matmul():
         ref = op.reference(a, b, a_sf, b_sf, alpha, torch.bfloat16, bias)
     assert out.shape == (m, n) and out.dtype == torch.bfloat16
@@ -77,3 +97,14 @@ def test_guards_refuse_bad_bias_shape_and_unaligned_k() -> None:
                 alpha,
                 torch.bfloat16,
             )
+    bad_bundle = GemmWeights(
+        weight=w,
+        weight_scale=sfw,
+        alpha=alpha,
+        hidden_size=256,
+        out_features=512,
+        layout=replace(CuteDslNvfp4DenseGemmGeluBlackwell.weight_layout(), weight_order="up_gate"),
+    )
+    with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
+        with validating(op):
+            op(a, None, sfa, None, None, torch.bfloat16, weights=bad_bundle)
