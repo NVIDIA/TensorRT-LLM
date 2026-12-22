@@ -2392,6 +2392,24 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         return outputs
 
 
+def _tp_leader_rows(values: torch.Tensor, mapping: Mapping) -> torch.Tensor:
+    """Take one TP rank's sampled rows without a host synchronization."""
+    from ..distributed.ops import allgather
+
+    gathered = allgather(values, mapping, dim=0)
+    assert isinstance(gathered, torch.Tensor)
+    return gathered[: values.shape[0]]
+
+
+def _tp_leader_accepted(
+    tokens: torch.Tensor, lengths: torch.Tensor, mapping: Mapping
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Share the token block and its lengths in a single collective."""
+    packed = torch.cat((tokens.flatten(), lengths))
+    leader = _tp_leader_rows(packed, mapping)
+    return leader[: tokens.numel()].view_as(tokens), leader[tokens.numel() :]
+
+
 class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     """Worker for a *standalone* DSpark drafter (DFlash lineage).
 
@@ -2430,6 +2448,26 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     draft K/V here, a worker-owned rolling window in
     :class:`DSv4DSparkWorker`.
     """
+
+    _tp_sample_mapping: Mapping | None = None
+
+    def enable_tp_sample_sync(self) -> None:
+        """Share sampled blocks only across ranks serving the same requests."""
+        if self.mapping.tp_size <= 1 or not self.mapping.tp_group_shares_requests:
+            raise ValueError("Sample synchronization requires a TP group with shared requests")
+        self._tp_sample_mapping = self.mapping
+
+    def _commit_accepted_tokens(
+        self,
+        accepted: tuple[torch.Tensor, torch.Tensor],
+        batch_size: int,
+        spec_metadata: SpecMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # A common seed does not guarantee identical floating-point sampling decisions.
+        # Agree before updating penalties, advancing the draft KV cache or finishing requests.
+        if self._tp_sample_mapping is not None and not spec_metadata.is_all_greedy_sample:
+            accepted = _tp_leader_accepted(*accepted, self._tp_sample_mapping)
+        return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
 
     _single_request_edit: (
         Callable[
@@ -2873,7 +2911,11 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
                 emb = torch.nn.functional.embedding(tokens, markov_w1)
         if draft_probs is not None:
             spec_metadata.draft_probs_last_dim = vocab
-        return torch.stack(drawn, dim=1).to(torch.int32), vocab
+        proposals = torch.stack(drawn, dim=1).to(torch.int32)
+        if self._tp_sample_mapping is not None:
+            # The same rank supplies the proposals and verifies them against its stored probabilities.
+            proposals = _tp_leader_rows(proposals, self._tp_sample_mapping)
+        return proposals, vocab
 
     def _refine_block_logits(
         self,
