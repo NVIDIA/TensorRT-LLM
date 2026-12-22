@@ -99,8 +99,9 @@ ROLES = ("baseline", "donor", "receiver")
 # same constant; `test_mx_accuracy_cases_have_references` pins the two together.
 SELF_CHECK_FAILED_EXIT_CODE = 3
 MX_ROLES = ("donor", "receiver")
-# NIXL binds `MX_METADATA_PORT + device_id` in every rank. The donor and the
-# receiver share one network namespace in CI, so each side gets its own range.
+# NIXL binds `MX_METADATA_PORT + device_id` in every rank. On one node, the
+# donor and the receiver share one network namespace, so each side gets its own
+# range.
 DEFAULT_MX_METADATA_PORT = 5555
 # The behavioral probe: every role must generate at least this many prompts and
 # exactly this many greedy tokens per prompt (see `mx_e2e_worker.py`).
@@ -739,18 +740,27 @@ def wait_for_donor(
         time.sleep(0.5)
 
 
+# Time that a donor gets to exit after its stop file appears.
+DONOR_STOP_TIMEOUT_S = 120.0
+
+
 def stop_donor(process: subprocess.Popen[bytes] | RemoteWorker, stop_file: Path) -> int:
     """Stop the donor through its stop file, kill it if it does not exit in time, and return its status.
 
     The stop file comes before any check of the process, because the check of a
-    remote worker can fail while the donor still runs.
+    remote worker can fail while the donor still runs. A remote donor sees its
+    stop file, and pytest sees the agent's report of its exit, through the shared
+    filesystem, so it gets `PEER_FS_DELAY_S` more for each of the two.
     """
     stop_file.write_text("stop\n", encoding="utf-8")
     returncode = process.poll()
     if returncode is not None:
         return returncode
+    timeout = DONOR_STOP_TIMEOUT_S
+    if isinstance(process, RemoteWorker):
+        timeout += 2 * PEER_FS_DELAY_S
     try:
-        return process.wait(timeout=120)
+        return process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         if isinstance(process, RemoteWorker):
             process.kill()
@@ -763,7 +773,8 @@ def stop_donor(process: subprocess.Popen[bytes] | RemoteWorker, stop_file: Path)
 class DonorHandle:
     """The running donor process; `returncode` is filled in when the session ends.
 
-    `started_at` is the `time.monotonic()` value at the donor's start.
+    `started_at` is the `time.monotonic()` value at the donor's start, or for a
+    donor on the peer node, at its request.
     """
 
     process: subprocess.Popen[bytes] | RemoteWorker
@@ -806,13 +817,15 @@ def donor_session(
 
 # Names the spool directory of the `mx_peer_agent.py` that runs on the peer node.
 PEER_DIR_ENV = "MX_E2E_PEER_DIR"
-PEER_AGENT_PATH = Path(__file__).with_name("mx_peer_agent.py")
 # The agent can start after pytest, for example while its node installs the wheel.
 PEER_AGENT_START_TIMEOUT_S = 1800
 # The agent is lost when its heartbeat counter stays the same for this long.
 PEER_HEARTBEAT_STALE_S = 120.0
 # Time for the agent to stop a worker: its own grace period, and time to report the stop.
 PEER_KILL_TIMEOUT_S = TERMINATE_GRACE_S + 90.0
+# The longest time that a file written on one node can stay invisible on the other node. An NFS
+# client can show a stale directory view for up to acdirmax seconds, 60 by default.
+PEER_FS_DELAY_S = 60.0
 _UNSAFE_REQUEST_ID_CHARACTERS = re.compile(r"[^A-Za-z0-9._-]")
 
 
@@ -863,7 +876,9 @@ class _PeerHeartbeat:
     def __init__(self, spool: Path) -> None:
         self.spool = spool
         self.value: str | None = None
-        self.changed_at = time.monotonic()
+        # The clock starts at the first check, which can come long after the request: a
+        # baseline run can come between them.
+        self.changed_at: float | None = None
 
     def check(self) -> None:
         reason = _peer_stop_reason(self.spool)
@@ -874,7 +889,7 @@ class _PeerHeartbeat:
         except OSError:
             value = None
         now = time.monotonic()
-        if value != self.value:
+        if self.changed_at is None or value != self.value:
             self.value = value
             self.changed_at = now
         elif now - self.changed_at > PEER_HEARTBEAT_STALE_S:
@@ -926,8 +941,10 @@ class RemoteWorker:
     """A worker that the `mx_peer_agent.py` of the peer node runs.
 
     It has the `subprocess.Popen` calls that the donor helpers use: `poll`,
-    `wait`, `kill` and `returncode`. A lost agent fails the test, after a
-    request to stop the worker that the agent carries out if it recovers.
+    `wait`, `kill` and `returncode`. Unlike `Popen.kill`, `kill` waits until the
+    agent reports the end of the worker, and fails the test after
+    `PEER_KILL_TIMEOUT_S`. A lost agent fails the test, after a request to stop
+    the worker that the agent carries out if it recovers.
     """
 
     def __init__(
@@ -1636,7 +1653,6 @@ __all__ = [
     "MINIMUM_MODELEXPRESS_VERSION",
     "MX_PREFLIGHT_SCRIPT",
     "MX_ROLES",
-    "PEER_AGENT_PATH",
     "PEER_DIR_ENV",
     "PROBES",
     "ROLES",

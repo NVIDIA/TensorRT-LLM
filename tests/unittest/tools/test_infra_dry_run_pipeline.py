@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 import json
 import os
 import re
@@ -214,7 +215,11 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             sbatch.index("${mxServicesLaunch}"), sbatch.index("srun --kill-on-bad-exit=1")
         )
         self.assertIn("-name 'model_express*'", sbatch)
-        self.assertEqual(services.count("env -u BASH_ENV srun --overlap "), 2)
+        # The service steps get neither the job's BASH_ENV nor its credentials, and the server
+        # makes no downloads.
+        self.assertIn("local serviceEnv=(-u BASH_ENV)", services)
+        self.assertEqual(services.count('env "${serviceEnv[@]}"'), 2)
+        self.assertIn('env "${serviceEnv[@]}" HF_HUB_OFFLINE=1', services)
         start = services.index("mx_services_start() {")
         start_body = services[start : services.index("\n}\n", start)]
         for name in (
@@ -259,7 +264,7 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn('"--ntasks-per-node=${oneTaskPerNode ? 1 : gpusPerNode}"', node_args)
         # The peer step starts after the services and before the test step, which is pinned to
         # the batch host. The spool is not a model_express* folder, which the copy-back follows.
-        two_node_start = sbatch.index("if (mxTwoNodeMode) {\n                            //")
+        two_node_start = sbatch.index('mxServicesLaunch += """')
         two_node = sbatch[two_node_start : sbatch.index("def scriptContent", two_node_start)]
         self.assertIn('export MX_E2E_PEER_DIR="${jobWorkspace}/mx_peer_spool"', two_node)
         self.assertIn('mx_peer_start ${srunArgs.join(" ")} ${scriptMxPeerPathNode}', two_node)
@@ -297,8 +302,21 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         stop = services.index("mx_services_stop() {")
         self.assertIn("    mx_peer_stop\n", services[stop : services.index("\n}\n", stop)])
         # Both steps clear the MPI and Slurm environment: each worker starts its own MPI world.
-        self.assertIn('[[ "$stageName" == *-ModelExpress-* ]]', SLURM_RUN)
-        self.assertIn("for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do", peer)
+        # Before that, both apply the cluster's UCX rules, which read SLURM_CLUSTER_NAME.
+        clear_env = SLURM_RUN.index('[ "${useRunTests:-false}" = "true" ]')
+        self.assertLess(SLURM_RUN.index("    slurm_apply_cluster_ucx_env\n"), clear_env)
+        peer_clear_env = peer.index("for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do")
+        self.assertLess(peer.index("\nslurm_apply_cluster_ucx_env\n"), peer_clear_env)
+        # A rerun would hash the large checkpoint again and hold both nodes for another timeout.
+        rerun_spec = importlib.util.spec_from_file_location(
+            "test_rerun", REPO_ROOT / "jenkins" / "scripts" / "test_rerun.py"
+        )
+        test_rerun = importlib.util.module_from_spec(rerun_spec)
+        rerun_spec.loader.exec_module(test_rerun)
+        policy, _ = test_rerun.load_rerun_policy(
+            "GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1"
+        )
+        self.assertFalse(policy["rerun_enabled"])
         self.assertIn("slurm_install_setup", peer)
         # No code of the package runs beside a copy of the Artifactory netrc. mx_peer_start
         # returns only after the peer step's download has deleted its copy. The peer step

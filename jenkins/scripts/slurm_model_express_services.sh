@@ -21,19 +21,22 @@
 #
 # The two services run as `srun --overlap` steps beside the test step, from the same images as
 # the Kubernetes sidecars, on the batch host. Redis listens on loopback only, and so does the
-# ModelExpress server unless MX_SERVER_BIND names another address. A pyxis/enroot step shares the
-# host network, so the ports are chosen per job from a range and checked to be free instead of
-# using the fixed sidecar ports. This user's jobs that share a host and its /tmp pick their ports
-# and start their services in turn, under a per-user lock, and a service counts as ready only
-# while its own step runs and, where the host can tell, a process of this job listens on its port.
+# ModelExpress server unless MX_SERVER_BIND is 0.0.0.0. The server has no authentication, so the
+# service steps get no credential of the job, and the server downloads no models. A pyxis/enroot
+# step shares the host network, so the ports are chosen per job from a range and checked to be
+# free instead of using the fixed sidecar ports. This user's jobs that share a host and its /tmp
+# pick their ports and start their services in turn, under a per-user lock, and a service counts
+# as ready only while its own step runs and, where the host can tell, a process of this job
+# listens on its port.
 #
 # Inputs (environment):
 #   jobWorkspace            job workspace on the shared filesystem; the logs go under it
 #   MX_REDIS_IMAGE          Redis image; `host#path:tag` form when MX_SERVICES_ENROOT=1
 #   MX_SERVER_IMAGE         ModelExpress server image, in the same form
-#   MX_SERVER_BIND          address that the ModelExpress server listens on; default 127.0.0.1.
-#                           With another address, MODEL_EXPRESS_URL names the IPv4 address of the
-#                           batch host's default route, so that the other node of the job reaches it
+#   MX_SERVER_BIND          127.0.0.1 (default) for a ModelExpress server on loopback, or 0.0.0.0
+#                           for one on every interface. With 0.0.0.0, MODEL_EXPRESS_URL names the
+#                           IPv4 address of the batch host's default route, so that the other node
+#                           of the job reaches it
 #   MX_E2E_PEER_DIR         spool directory of `mx_peer_agent.py` on the shared filesystem
 #                           (mx_peer_start only)
 #   MX_PEER_STOP_TIMEOUT    seconds that the peer step gets to stop its workers and exit after the
@@ -63,6 +66,15 @@ mxServerPid=""
 mxPeerPid=""
 mxPeerNetrc=""
 mxPortLockDir="${MX_PORT_LOCK_DIR:-/tmp/trtllm-model-express-$(id -u)}"
+# The credentials of the job environment. The service steps do not get them.
+mxJobSecrets=(
+    HF_TOKEN HUGGING_FACE_HUB_TOKEN GITHUB_CLONE_TOKEN S3_SECRET_KEY NGC_API_KEY NGC_CLI_API_KEY
+)
+
+# Prints the directory of the services' logs and state files.
+mx_log_dir() {
+    echo "$jobWorkspace/model_express_services"
+}
 
 # A connection to the port succeeds only while something listens on it.
 mx_port_is_free() {
@@ -286,7 +298,9 @@ mx_routable_ipv4() {
     local address
     address=$(ip -4 route get 192.0.2.1 2> /dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)
     if [ -z "$address" ]; then
-        address=$(hostname -I 2> /dev/null | awk '{print $1}')
+        # `hostname -I` can list IPv6 addresses before the IPv4 ones.
+        address=$(hostname -I 2> /dev/null | tr ' ' '\n' \
+            | grep -m 1 -E '^[0-9]+(\.[0-9]+){3}$' || true)
     fi
     if [ -z "$address" ]; then
         echo "ERROR: no routable IPv4 address found for the ModelExpress server" >&2
@@ -296,18 +310,30 @@ mx_routable_ipv4() {
 }
 
 mx_services_start() {
-    local logDir="$jobWorkspace/model_express_services"
+    local logDir
     local serverBind="${MX_SERVER_BIND:-127.0.0.1}"
     local serverHost=127.0.0.1
-    local redisImage serverImage
+    local redisImage serverImage secret
+    # The service containers do not mount the job workspace, so the job's BASH_ENV file is not
+    # there. The steps also get none of the job's credentials.
+    local serviceEnv=(-u BASH_ENV)
+    for secret in "${mxJobSecrets[@]}"; do
+        serviceEnv+=(-u "$secret")
+    done
+    logDir=$(mx_log_dir)
     # The readiness checks probe the ports of the batch host, so the service steps run there.
     local nodeArgs=()
     if [ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ]; then
         nodeArgs=(--nodelist="$SLURMD_NODENAME")
     fi
-    if [ "$serverBind" != "127.0.0.1" ]; then
-        serverHost=$(mx_routable_ipv4) || return 1
-    fi
+    case "$serverBind" in
+        127.0.0.1) ;;
+        0.0.0.0) serverHost=$(mx_routable_ipv4) || return 1 ;;
+        *)
+            echo "ERROR: MX_SERVER_BIND must be 127.0.0.1 or 0.0.0.0, not $serverBind" >&2
+            return 1
+            ;;
+    esac
     mkdir -p "$logDir"
 
     if [ "${MX_SERVICES_ENROOT:-0}" = "1" ]; then
@@ -327,7 +353,7 @@ mx_services_start() {
     mx_pick_ports || { mx_port_unlock; return 1; }
 
     echo "Starting Redis on 127.0.0.1:$mxRedisPort"
-    env -u BASH_ENV srun --overlap --nodes=1 --ntasks=1 ${nodeArgs[@]+"${nodeArgs[@]}"} \
+    env "${serviceEnv[@]}" srun --overlap --nodes=1 --ntasks=1 ${nodeArgs[@]+"${nodeArgs[@]}"} \
         --container-image="$redisImage" --no-container-mount-home \
         redis-server --bind 127.0.0.1 --port "$mxRedisPort" --save "" --appendonly no \
         > "$logDir/redis.log" 2>&1 9>&- &
@@ -336,7 +362,9 @@ mx_services_start() {
         || { mx_port_unlock; return 1; }
 
     echo "Starting the ModelExpress server on $serverBind:$mxServerPort"
-    env -u BASH_ENV srun --overlap --nodes=1 --ntasks=1 ${nodeArgs[@]+"${nodeArgs[@]}"} \
+    # The server only coordinates the transfers, so it does not need to download models.
+    env "${serviceEnv[@]}" HF_HUB_OFFLINE=1 \
+        srun --overlap --nodes=1 --ntasks=1 ${nodeArgs[@]+"${nodeArgs[@]}"} \
         --container-image="$serverImage" --container-workdir=/app --no-container-mount-home \
         /bin/bash -c 'MX_METADATA_BACKEND=redis REDIS_URL="redis://127.0.0.1:$1" exec /app/modelexpress-server --host "$2" --port "$3"' \
         _ "$mxRedisPort" "$serverBind" "$mxServerPort" \
@@ -373,7 +401,7 @@ mx_services_start() {
 # step has deleted its copy (mx_peer_wait_for_download). The peer step installs the package only
 # after the test step has deleted the job's netrc (mx_peer_hold_install_for_job_netrc).
 mx_peer_start() {
-    local logDir="$jobWorkspace/model_express_services"
+    local logDir
     local peerNode
     local peerEnv=()
     : "${MX_E2E_PEER_DIR:?MX_E2E_PEER_DIR is required}"
@@ -382,6 +410,7 @@ mx_peer_start() {
         echo "ERROR: the job has no node besides $SLURMD_NODENAME for the ModelExpress peer step"
         return 1
     fi
+    logDir=$(mx_log_dir)
     mkdir -p "$logDir"
     # A requeued job runs this script again in the same workspace. The spool of the earlier run
     # goes first. The harness then reads no state of the earlier agent, and the new agent starts
@@ -395,14 +424,21 @@ mx_peer_start() {
         peerEnv=(ARTIFACTORY_NETRC="$mxPeerNetrc" MX_JOB_NETRC="$ARTIFACTORY_NETRC")
     fi
     echo "Starting the ModelExpress peer agent on $peerNode, spool $MX_E2E_PEER_DIR"
+    # Unlike the service steps, the peer step keeps the job's BASH_ENV: it runs in the test
+    # container, which mounts the job workspace.
     (
-        env -u BASH_ENV ${peerEnv[@]+"${peerEnv[@]}"} \
+        env ${peerEnv[@]+"${peerEnv[@]}"} \
             srun --nodes=1 --ntasks=1 --nodelist="$peerNode" "$@" \
             > "$logDir/peer.log" 2>&1 &
         echo $! > "$logDir/peer_srun.pid"
         status=0
         wait $! || status=$?
         echo "$status" > "$MX_E2E_PEER_DIR/peer_step.exit"
+        if [ "$status" -ne 0 ]; then
+            echo "ERROR: the ModelExpress peer step on $peerNode ended with status $status;" \
+                "the end of $logDir/peer.log:"
+            tail -n 50 "$logDir/peer.log" || true
+        fi
     ) &
     mxPeerPid=$!
     mx_peer_wait_for_download
@@ -457,9 +493,9 @@ mx_peer_hold_install_for_job_netrc() {
 }
 
 # Stops the peer step: the agent stops its workers and exits once the spool's shutdown file
-# appears. A step that still runs after MX_PEER_STOP_TIMEOUT seconds gets SIGTERM, which srun
-# sends on to the agent, and SIGKILL after MX_STOP_TIMEOUT more seconds. The peer step's netrc
-# copy goes too, if the step ended before its download deleted it.
+# appears. When the step still runs after MX_PEER_STOP_TIMEOUT seconds, its srun gets SIGTERM,
+# and SIGKILL after MX_STOP_TIMEOUT more seconds. The peer step's netrc copy goes too, if the step
+# ended before its download deleted it.
 mx_peer_stop() {
     local deadline srunPid
     if [ -z "$mxPeerPid" ]; then
@@ -470,7 +506,7 @@ mx_peer_stop() {
     while kill -0 "$mxPeerPid" 2> /dev/null && [ "$SECONDS" -lt "$deadline" ]; do
         sleep 1
     done
-    srunPid=$(cat "$jobWorkspace/model_express_services/peer_srun.pid" 2> /dev/null || true)
+    srunPid=$(cat "$(mx_log_dir)/peer_srun.pid" 2> /dev/null || true)
     if kill -0 "$mxPeerPid" 2> /dev/null && [ -n "$srunPid" ]; then
         echo "WARNING: the ModelExpress peer step still runs after the shutdown file; stopping it"
         kill "$srunPid" 2> /dev/null || true

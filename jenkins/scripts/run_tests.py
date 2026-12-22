@@ -16,8 +16,8 @@
 
 Renders the shard, runs the regular and isolated tests, reruns eligible
 failures, and merges the results. Invoked from L0_Test.groovy (K8s pods and
-SLURM agents) and slurm_run.sh (single-node sbatch); the work is done by the
-ci_test_runner package.
+SLURM agents) and slurm_run.sh (single-node sbatch, and the test node of a
+two-node ModelExpress sbatch job); the work is done by the ci_test_runner package.
 """
 
 import argparse

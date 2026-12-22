@@ -42,9 +42,11 @@ llmSrcNode="$(realpath "$llmSrcNode")"
 
 source "$llmSrcNode/jenkins/scripts/slurm_env_setup.sh"
 slurm_setup_runtime_env
+# The donors send the weights to the other node through NIXL.
+slurm_apply_cluster_ucx_env
 
 # Each donor starts its own MPI world, so the variables of this step's MPI and Slurm environment
-# must not reach it.
+# must not reach it. Unlike slurm_run.sh, this step keeps no SLURM_PROCID: nothing here reads it.
 for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do
     unset "$v"
 done

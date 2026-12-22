@@ -16,17 +16,19 @@
 
 A two-node MX qualification job runs pytest on one node and this agent on the
 other node. Both nodes see one spool directory on a shared filesystem. pytest
-writes a launch request into the spool. The agent starts the worker that it
-was given at startup with the arguments of the request, and it reports the
-exit status of the worker through files. A request cannot change the program,
-and it can set only the environment variables that `ENVIRONMENT_KEY_PATTERN`
-admits. The agent runs one worker at a time: a request waits until the running
-worker and every process of its session have ended, so a worker that a failed
-row leaves behind cannot share the GPUs or ports of the next row's worker.
+writes a launch request into the spool. The agent starts its worker program
+with the arguments of the request. It reports the exit status of the worker
+through files. A request names no program. It can set only the environment
+variables that `ENVIRONMENT_KEY_PATTERN` admits, and some of those name
+libraries or plugins. Only the job's account writes the spool.
+
+The agent runs one worker at a time. A request waits until the running worker
+and every process of its session have ended. So a worker that a failed row
+leaves behind cannot share the GPUs or ports of the next row's worker.
 
 Spool layout:
 
-- `agent.json`: the host name, IPv4 address, visible GPU IDs and pid of the agent.
+- `agent.json`: the host name, visible GPU IDs and pid of the agent, and its worker program.
 - `agent.heartbeat`: a counter that the agent increments every heartbeat interval.
 - `requests/<id>.json`: a launch request, `{"args": [...], "env": {...}, "log": "<path>"}`.
   The log path must be in the spool.
@@ -38,9 +40,11 @@ Spool layout:
   to cancel the request before the worker starts.
 - `shutdown`: written by the job to stop every worker and the agent.
 - `agent.exit`: written when the agent stops.
+- `peer_step.exit`: the exit status of the job step that runs the agent, written by the job
+  when the step ends.
+- `runs/`: the run directories of pytest, with the logs and the output of the workers.
 
-The agent uses only the standard library, so it starts before any test
-dependency is imported.
+The agent imports only the standard library.
 """
 
 from __future__ import annotations
@@ -85,19 +89,6 @@ def write_atomic(path: Path, text: str) -> None:
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     temporary.write_text(text, encoding="utf-8")
     os.replace(temporary, path)
-
-
-def routable_ipv4() -> str | None:
-    """Return the source IPv4 address of the default route, or None if there is no route.
-
-    A UDP socket that connects sends no packet, so the probe address is never contacted.
-    """
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        try:
-            probe.connect(("192.0.2.1", 9))
-        except OSError:
-            return None
-        return probe.getsockname()[0]
 
 
 def visible_gpu_ids() -> list[str]:
@@ -184,6 +175,8 @@ class PeerAgent:
         self.status = spool / "status"
         self.running: dict[str, RunningWorker] = {}
         self.seen: set[str] = set()
+        # The requests that wait for the running worker; each is printed once.
+        self.queued: set[str] = set()
         self.heartbeat_count = 0
         self.next_heartbeat = 0.0
         self.stop_requested = False
@@ -193,15 +186,11 @@ class PeerAgent:
     def run(self) -> int:
         self.requests.mkdir(parents=True, exist_ok=True)
         self.status.mkdir(parents=True, exist_ok=True)
-        # Requests that an earlier agent of this spool started are not started again.
-        for pattern in ("*.started", "*.exit"):
-            self.seen.update(path.stem for path in self.status.glob(pattern))
         write_atomic(
             self.spool / "agent.json",
             json.dumps(
                 {
                     "host": socket.gethostname(),
-                    "address": routable_ipv4(),
                     "gpu_ids": visible_gpu_ids(),
                     "pid": os.getpid(),
                     "worker": str(self.worker),
@@ -244,30 +233,37 @@ class PeerAgent:
             if self.running:
                 # One worker at a time: the request waits for the running worker's end. The
                 # loop goes on, so that the cancellation of a later request does not wait too.
+                if request_id not in self.queued:
+                    self.queued.add(request_id)
+                    print(f"mx_peer_agent: {request_id} waits for the running worker", flush=True)
                 continue
             self.seen.add(request_id)
+            # A malformed request, or an error of the shared filesystem, rejects only this request.
             try:
-                args, environment, log_path = self.parse_request(request_path)
-            except (OSError, ValueError) as error:
+                self.start_worker(request_id, request_path)
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f"mx_peer_agent: rejected {request_id}: {error}", flush=True)
                 self.finish(request_id, REJECTED_EXIT_CODE, f"rejected request: {error}")
-                continue
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            command = [sys.executable, str(self.worker), *args]
-            try:
-                with log_path.open("wb") as log_file:
-                    process = subprocess.Popen(
-                        command,
-                        env={**os.environ, **environment},
-                        stdout=log_file,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-            except OSError as error:
-                self.finish(request_id, REJECTED_EXIT_CODE, f"could not start the worker: {error}")
-                continue
-            self.running[request_id] = RunningWorker(request_id, process)
+
+    def start_worker(self, request_id: str, request_path: Path) -> None:
+        """Start the worker of a request; raise if the request is invalid or the start fails."""
+        args, environment, log_path = self.parse_request(request_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("wb") as log_file:
+            process = subprocess.Popen(
+                [sys.executable, str(self.worker), *args],
+                env={**os.environ, **environment},
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        self.running[request_id] = RunningWorker(request_id, process)
+        print(f"mx_peer_agent: started {request_id} as pid {process.pid}", flush=True)
+        try:
             write_atomic(self.status / f"{request_id}.started", f"{process.pid}\n")
-            print(f"mx_peer_agent: started {request_id} as pid {process.pid}", flush=True)
+        except OSError as error:
+            # pytest does not read this file, and the agent still reports the worker's exit.
+            print(f"mx_peer_agent: could not record the start of {request_id}: {error}", flush=True)
 
     def parse_request(self, request_path: Path) -> tuple[list[str], dict[str, str], Path]:
         """Validate a request and return its worker arguments, environment and log path."""
@@ -374,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     spool = args.spool.resolve()
     spool.mkdir(parents=True, exist_ok=True)
+    # The workers inherit this. A worker runs in CI or in a test, so it must not report usage, as
+    # pytest's own processes do not.
+    os.environ.setdefault("TRTLLM_NO_USAGE_STATS", "1")
     agent = PeerAgent(spool, worker)
     signal.signal(signal.SIGTERM, agent.request_stop)
     signal.signal(signal.SIGINT, agent.request_stop)

@@ -1,12 +1,13 @@
 #!/bin/bash
 
 # Shared runtime-environment setup for SLURM test steps. Sourced by
-# slurm_run.sh (real test steps) AND by
+# slurm_run.sh (real test steps), by
 # jenkins/scripts/perf/disaggregated/slurm_precheck_run.sh (the cache
-# transceiver precheck), so both run with IDENTICAL library paths and
+# transceiver precheck), and by slurm_model_express_peer.sh (the peer step of a
+# two-node ModelExpress job), so they run with IDENTICAL library paths and
 # UCX/PMIx fixups -- the precheck must observe exactly the network
 # environment the real disaggregated workers will use. Keep any change here
-# valid for both callers.
+# valid for every caller.
 
 slurm_setup_runtime_env() {
     # Prepend the installed tensorrt_llm wheel's libs to LD_LIBRARY_PATH.
@@ -49,4 +50,21 @@ slurm_setup_runtime_env() {
     # See https://github.com/open-mpi/ompi/issues/6981. Setting this is a
     # no-op when PMIx isn't used.
     export PMIX_MCA_gds=hash
+}
+
+# Applies the UCX rules of tests/test_common/cluster_env.py for the job's cluster and the GPU
+# type of the stage, as the PerfSanity workers get them from get_ucx_tls_cmd(). The two steps of
+# a two-node ModelExpress job call it, so that NIXL can send the weights between the nodes.
+# Call it before SLURM_CLUSTER_NAME is cleared. Needs llmSrcNode and stageName.
+slurm_apply_cluster_ucx_env() {
+    local ucxCommand
+    ucxCommand=$(python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from test_common.cluster_env import get_ucx_tls_cmd, gpu_type_from_stage_name
+print(get_ucx_tls_cmd(sys.argv[2], gpu_type_from_stage_name(sys.argv[3])))
+' "$llmSrcNode/tests" "${SLURM_CLUSTER_NAME:-}" "${stageName:-}")
+    ucxCommand="${ucxCommand% &&}"
+    echo "UCX settings of cluster '${SLURM_CLUSTER_NAME:-}': $ucxCommand"
+    eval "$ucxCommand"
 }

@@ -114,15 +114,21 @@ env | sort | sed -E 's/^([^=]*(TOKEN|SECRET|PASSWORD|CREDENTIALS)[^=]*)=.*/\1=<r
 
 echo "Full Command: $pytestCommand"
 
-# For single-node test runs, ModelExpress runs, or disaggregated benchmark/server
-# runs, clear all environment variables related to Slurm and MPI. A two-node
-# ModelExpress job also runs pytest on one node only. This prevents test processes
-# (e.g., pytest) from incorrectly initializing MPI when running under a single-node
-# srun environment.
+# The two steps of a two-node ModelExpress job send the weights between the nodes through NIXL.
+# They apply the cluster's UCX rules while SLURM_CLUSTER_NAME is still set.
+if [ -n "${MX_E2E_PEER_DIR:-}" ]; then
+    slurm_apply_cluster_ucx_env
+fi
+
+# For single-node test runs, runs of run_tests.py, or disaggregated benchmark/server
+# runs, clear all environment variables related to Slurm and MPI. run_tests.py runs
+# pytest on one node only, also in a two-node ModelExpress job. This prevents test
+# processes (e.g., pytest) from incorrectly initializing MPI when running under a
+# single-node srun environment.
 # TODO: check if we can take advantage of --export=None arg when execute srun instead
 # of unset them in the script
 if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
-   [[ "$stageName" == *-ModelExpress-* ]] || \
+   [ "${useRunTests:-false}" = "true" ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "BENCHMARK" ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "DISAGG_SERVER" ]; then
     for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do
@@ -203,8 +209,9 @@ set +e
 pytest_exit_code=0
 
 if [ "${useRunTests:-false}" = "true" ]; then
-    # Single-node stages: run_tests.py renders the shard and runs regular,
-    # isolated and rerun pytest sessions, then merges the results.
+    # Single-node stages and two-node ModelExpress stages: run_tests.py renders
+    # the shard and runs regular, isolated and rerun pytest sessions, then merges
+    # the results.
     runTestsArgs=(
         python3 "$llmSrcNode/jenkins/scripts/run_tests.py"
         --test-db-list "$testListPathNode"

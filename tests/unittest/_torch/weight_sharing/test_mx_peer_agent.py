@@ -15,14 +15,15 @@
 """Unit tests for `mx_peer_agent.py` and the harness side of its spool protocol.
 
 A cross-node MX row runs its donor through the `mx_peer_agent.py` of the peer
-node. These tests run a real agent process on this node with a stub worker
-and check the spool protocol from the harness side: a worker's exit status
-and log, a stop request, the requests that the agent rejects, the end of the
-agent, a lost heartbeat, and the remote donor's ready/stop sequence. They also
-check that the agent runs one worker at a time and meanwhile cancels a queued
-request, that it reports a worker's end only after its whole session has ended,
-and that a donor gets its stop and kill requests even when its agent stops
-reporting.
+node. These tests run a real agent process on this node with a stub worker.
+They check the spool protocol from the harness side:
+
+- a worker's exit status, log and environment;
+- a stop request, and the requests that the agent rejects or cannot start;
+- the end of the agent, a lost heartbeat, and the remote donor's ready/stop sequence;
+- one worker at a time, and the cancellation of a queued request meanwhile;
+- the report of a worker's end only after its whole session has ended;
+- the stop and kill requests of a donor whose agent stops reporting.
 """
 
 from __future__ import annotations
@@ -54,9 +55,9 @@ from defs.trt_test_alternative import cleanup_process_tree  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
-# A stub of `mx_e2e_worker.py`. `exit <code>` prints `MX_STUB_VALUE` and exits
-# with `code`, `sleep` waits until it is stopped, and `donor <ready> <stop>`
-# follows the donor's ready/stop protocol.
+# A stub of `mx_e2e_worker.py`. `exit <code>` prints `MX_STUB_VALUE` and
+# `TRTLLM_NO_USAGE_STATS` and exits with `code`, `sleep` waits until it is
+# stopped, and `donor <ready> <stop>` follows the donor's ready/stop protocol.
 _STUB_WORKER = textwrap.dedent(
     """
     import os
@@ -67,6 +68,7 @@ _STUB_WORKER = textwrap.dedent(
     mode = sys.argv[1]
     if mode == "exit":
         print("stub value:", os.environ.get("MX_STUB_VALUE"), flush=True)
+        print("usage stats opt-out:", os.environ.get("TRTLLM_NO_USAGE_STATS"), flush=True)
         sys.exit(int(sys.argv[2]))
     if mode == "sleep":
         time.sleep(600)
@@ -81,15 +83,24 @@ _STUB_WORKER = textwrap.dedent(
 
 @pytest.fixture
 def agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[PeerAgentInfo]:
-    """Run an `mx_peer_agent.py` with the stub worker, and connect to it as pytest does."""
+    """Run an `mx_peer_agent.py` with the stub worker, and connect to it as pytest does.
+
+    The agent starts without the usage-statistics opt-out of the test process,
+    as on the peer node. An agent that does not start fails the test in a minute.
+    """
     worker = tmp_path / "stub_worker.py"
     worker.write_text(_STUB_WORKER, encoding="utf-8")
     spool = tmp_path / "spool"
+    environment = {
+        key: value for key, value in os.environ.items() if key != "TRTLLM_NO_USAGE_STATS"
+    }
     process = subprocess.Popen(
         [sys.executable, mx_peer_agent.__file__, "--spool", str(spool), "--worker", str(worker)],
-        env={**os.environ, "CUDA_VISIBLE_DEVICES": "4,5"},
+        env={**environment, "CUDA_VISIBLE_DEVICES": "4,5"},
     )
     monkeypatch.setenv(PEER_DIR_ENV, str(spool))
+    monkeypatch.setenv("TRTLLM_MX_E2E_REQUIRED", "1")
+    monkeypatch.setattr(mx_harness, "PEER_AGENT_START_TIMEOUT_S", 60)
     try:
         yield connect_peer_agent(required_gpus=2)
     finally:
@@ -122,21 +133,11 @@ def test_worker_exit_status_and_log_reach_pytest(agent: PeerAgentInfo) -> None:
     assert worker.wait(timeout=60) == 3
     assert worker.poll() == 3
     assert worker.request_id.startswith("exit_case-")
-    assert "stub value: seen" in log_path.read_text(encoding="utf-8")
+    log = log_path.read_text(encoding="utf-8")
+    assert "stub value: seen" in log
+    # Like pytest's own processes, the remote donor reports no usage statistics.
+    assert "usage stats opt-out: 1" in log
     assert _status(agent, worker, "started").is_file()
-
-
-def test_kill_stops_a_running_worker(agent: PeerAgentInfo) -> None:
-    worker = RemoteWorker(agent, "sleep", ["sleep"], {}, agent.new_run_dir("sleep") / "w.log")
-    deadline = time.monotonic() + 60
-    while not _status(agent, worker, "started").is_file():
-        assert time.monotonic() < deadline, "the agent did not start the worker"
-        time.sleep(0.1)
-    assert worker.poll() is None
-
-    worker.kill()
-
-    assert worker.returncode is not None and worker.returncode < 0
 
 
 @pytest.mark.parametrize(
@@ -158,6 +159,29 @@ def test_agent_rejects_unsafe_requests(
     status = json.loads(_status(agent, worker, "exit").read_text(encoding="utf-8"))
     assert status["returncode"] == mx_peer_agent.REJECTED_EXIT_CODE
     assert not _status(agent, worker, "started").exists()
+
+
+def test_a_request_can_set_every_variable_that_the_harness_gives_a_worker(tmp_path: Path) -> None:
+    overrides = mx_harness.worker_environment_overrides(
+        ("0", "1"), tmp_path / "transfer", tmp_path / "manifests", metadata_port=5555
+    )
+
+    refused = [key for key in overrides if not mx_peer_agent.ENVIRONMENT_KEY_PATTERN.match(key)]
+    assert not refused, f"a request cannot set {refused}"
+
+
+def test_a_request_that_cannot_start_is_rejected_and_the_agent_goes_on(
+    agent: PeerAgentInfo,
+) -> None:
+    """A start that fails on the spool, here a log under a file, rejects only its request."""
+    blocked = agent.new_run_dir("blocked") / "not-a-directory"
+    blocked.write_text("a file\n", encoding="utf-8")
+    failed = RemoteWorker(agent, "failed", ["exit", "0"], {}, blocked / "w.log")
+
+    with pytest.raises(pytest.fail.Exception, match="rejected request"):
+        failed.wait(timeout=60)
+    worker = RemoteWorker(agent, "next", ["exit", "0"], {}, agent.new_run_dir("next") / "w.log")
+    assert worker.wait(timeout=60) == 0
 
 
 def test_shutdown_stops_workers_and_ends_the_agent(agent: PeerAgentInfo) -> None:
@@ -200,16 +224,24 @@ def test_remote_donor_follows_the_ready_stop_protocol(agent: PeerAgentInfo) -> N
     assert donor.returncode == 0
 
 
-def test_lost_heartbeat_fails_the_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_heartbeat_clock_starts_at_the_first_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first check long after the request does not count the time before it.
+
+    The HF baseline runs between the request of a remote donor and the first
+    wait for it. One failed read of the heartbeat at that first check must not
+    fail the row.
+    """
     spool = tmp_path / "spool"
     (spool / "requests").mkdir(parents=True)
-    (spool / "agent.heartbeat").write_text("7\n", encoding="utf-8")
     agent = PeerAgentInfo(spool=spool, host="peer", gpu_ids=("0",))
     monkeypatch.setattr(mx_harness, "PEER_HEARTBEAT_STALE_S", 0.2)
-    worker = RemoteWorker(agent, "orphan", ["exit", "0"], {}, spool / "w.log")
+    worker = RemoteWorker(agent, "donor", ["sleep"], {}, spool / "w.log")
+    # The baseline runs: the time limit passes before the first check.
+    time.sleep(0.3)
 
-    with pytest.raises(pytest.fail.Exception, match="sent no heartbeat"):
-        worker.wait(timeout=30)
+    assert worker.poll() is None
 
 
 def test_failed_peer_step_fails_without_waiting_for_the_agent(
@@ -238,8 +270,15 @@ def test_missing_peer_spool_skips(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_peer_without_enough_gpus_fails_when_required(
-    agent: PeerAgentInfo, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "agent.json").write_text(
+        json.dumps({"host": "peer", "gpu_ids": ["4", "5"], "pid": 1}), encoding="utf-8"
+    )
+    (spool / "agent.heartbeat").write_text("1\n", encoding="utf-8")
+    monkeypatch.setenv(PEER_DIR_ENV, str(spool))
     monkeypatch.setenv("TRTLLM_MX_E2E_REQUIRED", "1")
 
     with pytest.raises(pytest.fail.Exception, match="requires 4 GPUs on the peer node"):
@@ -285,6 +324,7 @@ def test_agent_keeps_requests_queued_behind_the_running_worker_and_cancels_later
     assert not _status(agent, queued, "started").exists()
     assert first.poll() is None
     first.kill()
+    assert first.returncode is not None and first.returncode < 0
     assert queued.wait(timeout=60) == 0
 
 
@@ -308,6 +348,25 @@ def test_stop_donor_requests_the_stop_and_the_kill_of_a_donor_whose_agent_is_los
 
     assert stop_file.is_file()
     assert (spool / "status" / f"{donor.request_id}.kill").is_file()
+
+
+def test_stop_donor_gives_a_remote_donor_time_for_the_shared_filesystem(tmp_path: Path) -> None:
+    """The stop file and the exit report of a remote donor each cross the shared filesystem."""
+    timeouts = []
+
+    class _SlowRemoteDonor(RemoteWorker):
+        def __init__(self) -> None:
+            self.returncode = None
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            timeouts.append(timeout)
+            return 0
+
+    assert stop_donor(_SlowRemoteDonor(), tmp_path / "donor.stop") == 0
+    assert timeouts == [mx_harness.DONOR_STOP_TIMEOUT_S + 2 * mx_harness.PEER_FS_DELAY_S]
 
 
 def test_donor_time_limit_counts_from_the_donor_start(tmp_path: Path) -> None:

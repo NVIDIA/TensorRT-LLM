@@ -40,8 +40,10 @@ SERVICES = REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_services.sh"
 # FAKE_SIGTERM_IGNORING_SERVICE names ignores SIGTERM. A command that ends with `peer.sh` is the
 # peer step. It logs its netrc to FAKE_PEER_NETRC_LOG and, as its download does, deletes it after
 # FAKE_PEER_DOWNLOAD_SECONDS, unless FAKE_PEER_KEEPS_NETRC is set. Then it exits at once with
-# FAKE_PEER_EXITS, or runs until the spool's shutdown file appears, or, with
-# FAKE_PEER_IGNORES_SHUTDOWN, until it is killed.
+# FAKE_PEER_EXITS, with status FAKE_PEER_EXIT_CODE (default 0), or runs until the spool's shutdown
+# file appears, or, with FAKE_PEER_IGNORES_SHUTDOWN, until it is killed. With FAKE_SRUN_ENV_LOG,
+# every call also logs its step, its BASH_ENV, the names of the job credentials that it has, and
+# its HF_HUB_OFFLINE; never the credentials' values.
 _SRUN_STUB = """#!/usr/bin/env python3
 import json
 import os
@@ -55,6 +57,20 @@ with open(os.environ["FAKE_SRUN_ARGV_LOG"], "a") as log:
 args = sys.argv[1:]
 while args and args[0].startswith("--"):
     args.pop(0)
+if os.environ.get("FAKE_SRUN_ENV_LOG"):
+    credentials = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GITHUB_CLONE_TOKEN", "S3_SECRET_KEY",
+                   "NGC_API_KEY", "NGC_CLI_API_KEY")
+    if args[0].endswith("peer.sh"):
+        step = "peer"
+    else:
+        step = "redis" if args[0] == "redis-server" else "server"
+    with open(os.environ["FAKE_SRUN_ENV_LOG"], "a") as log:
+        log.write(json.dumps({
+            "step": step,
+            "BASH_ENV": os.environ.get("BASH_ENV"),
+            "credentials": sorted(name for name in credentials if name in os.environ),
+            "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE"),
+        }) + "\\n")
 if args[0].endswith("peer.sh"):
     with open(os.environ["FAKE_SERVICE_LOG"], "a") as log:
         log.write(f"peer 0 {os.getpid()}\\n")
@@ -73,7 +89,9 @@ if args[0].endswith("peer.sh"):
         time.sleep(float(os.environ.get("FAKE_PEER_DOWNLOAD_SECONDS", "0")))
         os.remove(netrc)
     if os.environ.get("FAKE_PEER_EXITS"):
-        sys.exit(0)
+        code = int(os.environ.get("FAKE_PEER_EXIT_CODE", "0"))
+        print("fake peer step: exiting with", code, flush=True)
+        sys.exit(code)
     shutdown = os.path.join(os.environ["MX_E2E_PEER_DIR"], "shutdown")
     while os.environ.get("FAKE_PEER_IGNORES_SHUTDOWN") or not os.path.exists(shutdown):
         time.sleep(0.1)
@@ -179,7 +197,7 @@ def launch(tmp_path: Path):
 
     def run(script: str = _LAUNCH, **environment: str) -> subprocess.CompletedProcess:
         env = {
-            **os.environ,
+            **{key: value for key, value in os.environ.items() if key != "BASH_ENV"},
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "SERVICES_SCRIPT": str(SERVICES),
             "jobWorkspace": str(tmp_path / "workspace"),
@@ -198,7 +216,6 @@ def launch(tmp_path: Path):
             "FAKE_PEER_NETRC_LOG": str(tmp_path / "peer-netrc.json"),
             **environment,
         }
-        env.pop("BASH_ENV", None)
         return subprocess.run(
             ["bash", "-c", script],
             env=env,
@@ -402,6 +419,107 @@ def test_peer_step_runs_on_the_other_node_and_stops_with_the_job(launch, tmp_pat
     assert (spool / "peer_step.exit").read_text().strip() == "0"
     for name, _, pid in _started_services(tmp_path):
         assert not _is_running(pid), f"the {name} step outlived the job"
+
+
+def test_service_steps_get_no_job_credentials_and_the_peer_step_keeps_bash_env(
+    launch, tmp_path: Path
+) -> None:
+    """The server has no authentication and listens on every interface of the batch host."""
+    hook = tmp_path / "bash_env.sh"
+    hook.write_text("", encoding="utf-8")
+    credentials = {
+        name: "fake-credential"
+        for name in (
+            "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
+            "GITHUB_CLONE_TOKEN",
+            "S3_SECRET_KEY",
+            "NGC_API_KEY",
+            "NGC_CLI_API_KEY",
+        )
+    }
+    environment_log = tmp_path / "srun-env.log"
+
+    result = launch(
+        _TWO_NODE_LAUNCH,
+        **_two_node_environment(
+            tmp_path,
+            BASH_ENV=str(hook),
+            HF_HUB_OFFLINE="0",
+            FAKE_SRUN_ENV_LOG=str(environment_log),
+            **credentials,
+        ),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    steps = {
+        record["step"]: record
+        for record in map(json.loads, environment_log.read_text(encoding="utf-8").splitlines())
+    }
+    assert steps["redis"] == {
+        "step": "redis",
+        "BASH_ENV": None,
+        "credentials": [],
+        "HF_HUB_OFFLINE": "0",
+    }
+    assert steps["server"] == {
+        "step": "server",
+        "BASH_ENV": None,
+        "credentials": [],
+        "HF_HUB_OFFLINE": "1",
+    }
+    # The peer step runs in the test container, as the test step does.
+    assert steps["peer"]["BASH_ENV"] == str(hook)
+    assert steps["peer"]["credentials"] == sorted(credentials)
+
+
+@pytest.mark.parametrize(
+    "addresses, server_host",
+    [
+        pytest.param("fd00::5 2001:db8::7 10.9.8.7 10.9.8.8 ", "10.9.8.7", id="ipv6-first"),
+        pytest.param("fd00::5 ", None, id="no-ipv4"),
+    ],
+)
+def test_without_a_route_source_the_server_url_names_the_first_ipv4_address(
+    launch, tmp_path: Path, addresses: str, server_host: str | None
+) -> None:
+    _write_executable(
+        tmp_path / "bin" / "ip", '#!/bin/bash\necho "192.0.2.1 via 10.1.0.1 dev eth0 uid 1000"\n'
+    )
+    _write_executable(tmp_path / "bin" / "hostname", f'#!/bin/bash\necho "{addresses}"\n')
+
+    result = launch(MX_SERVER_BIND="0.0.0.0")
+
+    if server_host is None:
+        assert result.returncode != 0
+        assert "no routable IPv4 address" in result.stdout + result.stderr
+        assert not _started_services(tmp_path)
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    (test_step,) = [line for line in result.stdout.splitlines() if line.startswith("TEST_STEP ")]
+    services = {name: port for name, port, _ in _started_services(tmp_path)}
+    assert test_step.split()[1] == f"http://{server_host}:{services['server']}"
+
+
+def test_a_server_bind_other_than_loopback_or_every_interface_fails_the_job(
+    launch, tmp_path: Path
+) -> None:
+    result = launch(MX_SERVER_BIND="10.1.2.3")
+
+    assert result.returncode != 0
+    assert "MX_SERVER_BIND must be 127.0.0.1 or 0.0.0.0" in result.stdout + result.stderr
+    assert not _started_services(tmp_path)
+
+
+def test_a_failed_peer_step_puts_the_end_of_its_log_in_the_job_log(launch, tmp_path: Path) -> None:
+    result = launch(
+        _TWO_NODE_LAUNCH,
+        **_two_node_environment(tmp_path, FAKE_PEER_EXITS="1", FAKE_PEER_EXIT_CODE="3"),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "peer step on nodeb ended with status 3" in result.stdout
+    assert "fake peer step: exiting with 3" in result.stdout
 
 
 def test_peer_step_that_ignores_the_shutdown_file_is_stopped(launch, tmp_path: Path) -> None:

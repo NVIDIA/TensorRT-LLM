@@ -1483,11 +1483,13 @@ def _mx_e2e_cases(table: str = "_MX_CASES") -> dict[str, dict[str, object]]:
             )
             for mark in marks
         }
-        # Every row names its GPU count; a row may also require device memory or SM90.
+        # Every row names its GPU count; a row may also require device memory or SM90, or set
+        # its own time limit.
         assert len(mark_args) == len(marks)
         assert set(mark_args) <= {
             "pytest.mark.skip_less_device",
             "pytest.mark.skip_less_device_memory",
+            "pytest.mark.timeout",
             "skip_no_hopper",
         }
         row["min_devices"] = ast.literal_eval(mark_args["pytest.mark.skip_less_device"][0])

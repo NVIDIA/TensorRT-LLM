@@ -456,7 +456,14 @@ _MX_CROSS_NODE_CASES = (
             worker_timeout_s=3000,
         ),
         id="qwen3_5-moe-397b-bf16-tp4",
-        marks=[pytest.mark.skip_less_device(4), pytest.mark.skip_less_device_memory(250000)],
+        # The same 150 minutes as its test-list entry: the baseline and the receiver run one
+        # after the other on this node, 3000 s each, while the donor loads on the peer node.
+        # The rest is for the identity hash of the 752 GiB checkpoint.
+        marks=[
+            pytest.mark.skip_less_device(4),
+            pytest.mark.skip_less_device_memory(250000),
+            pytest.mark.timeout(9000),
+        ],
     ),
 )
 
@@ -651,7 +658,9 @@ def test_mx_donor_receiver(case: MxE2ECase, tmp_path: Path, output_dir, request)
 
 
 @pytest.mark.parametrize("case", _MX_CROSS_NODE_CASES)
-def test_mx_donor_receiver_cross_node(case: MxE2ECase, output_dir, request) -> None:
+def test_mx_donor_receiver_cross_node(
+    case: MxE2ECase, output_dir: str | None, request: pytest.FixtureRequest
+) -> None:
     """Run the donor of a row on the peer node, and the HF baseline and the receiver here.
 
     `MX_E2E_PEER_DIR` names the spool of the `mx_peer_agent.py` of the peer

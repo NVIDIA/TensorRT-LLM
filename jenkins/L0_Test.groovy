@@ -2496,7 +2496,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             // trtllm-llmapi-launch must wrap a single pytest process on every rank,
             // perf/submit.py derives its per-role commands from pytestCommand, and
             // perf results must not be rerun. A two-node ModelExpress stage runs pytest
-            // on one node only, like a single-node stage.
+            // on one node only, like a single-node stage. jenkins/config/rerun_policy.yml
+            // turns off its reruns.
             def useRunTests = (nodeCount <= 1 || mxTwoNodeMode) && !stageName.contains("PerfSanity")
 
             stage("Initialize Test") {
@@ -2995,8 +2996,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         def mxEnroot = cluster.containerRuntime.toString() == "ENROOT"
                         // enroot addresses an image as host#path.
                         def mxImage = { String image -> mxEnroot ? image.replaceFirst("/", "#") : image }
-                        // On two nodes, the ModelExpress server listens on a routable address, so that
-                        // the donors on the other node reach it.
+                        // On two nodes, the ModelExpress server listens on every interface of the
+                        // batch host, so that the donors on the other node reach it.
                         mxServicesLaunch = """
                             export MX_REDIS_IMAGE="${mxImage(MODEL_EXPRESS_REDIS_IMAGE.toString())}"
                             export MX_SERVER_IMAGE="${mxImage(MODEL_EXPRESS_SERVER_IMAGE.toString())}"

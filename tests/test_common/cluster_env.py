@@ -9,16 +9,19 @@ on different clusters (frontend "auto:*" platforms are load-balanced across
 backend clusters in bloom's SlurmConfig), so the rules below are keyed on
 (cluster name, GPU type) instead of GPU type alone.
 
-There are two consumers:
+There are three consumers:
 
 * PerfSanity submission (jenkins/scripts/perf/submit.py and
   jenkins/scripts/perf/local/submit.py) turns the rules into a shell prefix
   with get_ucx_tls_cmd(). L0_Test.groovy passes the resolved cluster via
   --cluster-name.
+* The two steps of a two-node ModelExpress job run the get_ucx_tls_cmd()
+  commands for the cluster in SLURM_CLUSTER_NAME
+  (slurm_apply_cluster_ucx_env in jenkins/scripts/slurm_env_setup.sh).
 * Multi-node tests call apply_ucx_env() on the environment they hand to the
   servers they spawn, with the cluster taken from SLURM_CLUSTER_NAME. Local
   device detection fills in missing devices by default. The catch-all rule's
-  clear-only behavior is limited to PerfSanity.
+  clear-only behavior is limited to the get_ucx_tls_cmd() consumers.
 
 Cluster names follow SlurmPartition.clusterName in the bloom Jenkins shared
 library (src/com/nvidia/bloom/SlurmConfig.groovy), e.g. "gcp-nrt", "aws-cmh",

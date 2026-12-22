@@ -273,9 +273,10 @@ formats other than SM90 FP8 block scales on Qwen3 and GLM-5, a quantized KV
 cache, alternate attention backends, YaRN or LongRoPE scaling, tied embeddings,
 TP greater than 2, PP greater than 1, CP greater than 1, LoRA, sparse attention
 other than the GLM-5 DSA layout, attention DP, an instance that spans nodes, and
-speculative decoding require separate qualification rows. A donor and a
-receiver on different nodes, each on one node, are qualified by the cross-node
-rows (see Qualification Test). The Qwen3.5 MoE
+speculative decoding require separate qualification rows. The cross-node rows
+put the donor and the receiver on two GB300 nodes (see Qualification Test). They
+qualify the Llama TP=1 profile and the Qwen3.5 MoE vision-language profile at
+TP=4. Other profiles and GPUs have no cross-node row. The Qwen3.5 MoE
 vision-language root also qualifies TP=4. The Qwen3 FP8
 block-scale and GLM-5 profiles are pinned to SM90 because their realized weight
 and scale layouts differ on other GPU architectures. Each profile also pins its
@@ -505,7 +506,13 @@ which repeats the single-node row, and `qwen3_5-moe-397b-bf16-tp4`. The second
 row loads Qwen3.5-397B-A17B at TP=4, about 188 GiB per GPU, so each role fills
 one GB300 node. `TRTLLM_MX_QWEN3_5_397B_MODEL` overrides its default
 `Qwen3.5-397B-A17B` checkpoint. Its roles get 3000 seconds each instead of
-`TRTLLM_MX_E2E_TIMEOUT_S`.
+`TRTLLM_MX_E2E_TIMEOUT_S`. To run the rows outside CI, start
+`tests/integration/defs/model_express/mx_peer_agent.py --spool <dir> --worker
+tests/integration/defs/model_express/mx_e2e_worker.py` on the donor's node. Use
+a spool directory that both nodes share. Then run pytest on the other node with
+`MX_E2E_PEER_DIR=<dir>`. The donor gets `MODEL_EXPRESS_URL` from the agent's
+environment. In both environments, set it to an address of the server that both
+nodes can reach. With a loopback URL, the donor fails only after its load.
 
 The H100 and H200 stages run isolated Redis and ModelExpress 0.5.1 servers as
 pod sidecars; the Blackwell stages run them as Slurm job steps (below). Coverage is
@@ -557,8 +564,10 @@ images, on ports chosen per job (see
 ```
 
 The two-node GB300 stage also runs under Slurm. Its batch host runs the
-services, and the ModelExpress server listens on a routable address of that
-host. The test step runs on the batch host. The other node runs
+services. The ModelExpress server listens on every interface of that host
+(`MX_SERVER_BIND=0.0.0.0`). `MODEL_EXPRESS_URL` names the IPv4 address of the
+host's default route. The service steps get none of the job's credentials, and
+the server downloads no models. The test step runs on the batch host. The other node runs
 `mx_peer_agent.py` in the test container
 (`jenkins/scripts/slurm_model_express_peer.sh`), with its log in
 `model_express_services/peer.log`. Each node downloads the package with its own
@@ -578,8 +587,8 @@ client, or NIXL prerequisites fail instead of skipping. Do not grow pre-merge
 coverage with each new family. Put its TP=1 row in the `post_merge` block of
 `tests/integration/test_lists/test-db/l0_model_express.yml`. Put its TP=2 rows
 in the four-GPU on-demand stage. Put any TP=4 rows in the eight-GPU on-demand
-stage. Put a row that needs a node for each role in `_MX_CROSS_NODE_CASES`, and
-list it in the two-node block. Keep a single representative row in the
+stage. Put a row that needs a node for each role in `_MX_CROSS_NODE_CASES`. List
+it in the two-node block. Keep a single representative row in the
 pre-merge block.
 
 ### Accuracy Canaries (Post-Merge)
