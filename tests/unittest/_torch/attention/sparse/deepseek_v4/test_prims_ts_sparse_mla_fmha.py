@@ -291,13 +291,30 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     workspace = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
     assert planned[0][4] is workspace and workspace.numel() == 2048
 
-    # A smaller profile reuses the shared workspace; a larger one grows it.
+    # A smaller profile reuses the shared workspace; a larger one grows it and evicts
+    # uncaptured stale plans so old workspace storages are not pinned on eager metadata.
     smaller = layer_a._get_plan(**{**profile, "extra": 0})
     assert smaller is not plan_a and planned[1][4] is workspace
     larger = layer_b._get_plan(**{**profile, "extra": 512})
     grown = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
     assert larger is not plan_a and planned[2][4] is grown and grown.numel() == 3072
-    assert len(planned) == 3 and len(cache) == 3
+    assert len(planned) == 3 and list(cache.values()) == [larger]
+    # Re-requesting the smaller profile now binds it to the grown workspace too.
+    plan_a_rebuilt = layer_a._get_plan(**profile)
+    assert plan_a_rebuilt is not plan_a and planned[3][4] is grown and len(cache) == 2
+
+    # CUDA-graph metadata preserves prior plans when the workspace grows so captured
+    # graph addresses stay valid.
+    graph_meta = SimpleNamespace(fmha_plan_caches={}, is_cuda_graph=True)
+    graph_profile = {**profile, "metadata": graph_meta}
+    g_small = layer_a._get_plan(**graph_profile)
+    g_large = layer_b._get_plan(**{**graph_profile, "extra": 512})
+    graph_cache = graph_meta.fmha_plan_caches[PrimsTSSparseMlaFmha.PLAN_CACHE_KEY]
+    assert (
+        len(graph_cache) == 2
+        and g_small in graph_cache.values()
+        and g_large in graph_cache.values()
+    )
 
 
 @pytest.mark.parametrize(

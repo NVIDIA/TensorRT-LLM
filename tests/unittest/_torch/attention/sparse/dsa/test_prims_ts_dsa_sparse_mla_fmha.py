@@ -75,6 +75,49 @@ def _metadata(layout=NVFP4_MLA_RECORD_LAYOUT, beam_width=1, helix=False, helix_o
 
 
 @pytest.mark.cpu_only
+def test_dsa_get_plan_evicts_eager_plans_on_workspace_growth(monkeypatch):
+    """Growing the shared workspace on eager metadata drops older plans instead of
+    retaining stale workspace buffers; CUDA graph metadata preserves captured plans."""
+    import tensorrt_llm._torch.attention.backends.prims_ts.mla_decode as mla_decode
+
+    planned = []
+
+    class _FakeWrapper:
+        def __init__(self, workspace_buffer=None):
+            self.workspace_buffer = workspace_buffer
+
+        def plan(self, device, rows, heads, **kwargs):
+            planned.append((rows, self.workspace_buffer))
+
+    monkeypatch.setattr(mla_decode, "BatchSparseMLADecodePagedTSWrapper", _FakeWrapper)
+    monkeypatch.setattr(
+        mla_decode,
+        "get_prims_ts_sparse_mla_decode_workspace_size",
+        lambda device, rows, heads, **kwargs: rows * 1024,
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    layer = _Layer(num_heads=16)
+    lib = PrimsTSDsaSparseMlaFmha(layer)
+    meta = SimpleNamespace(fmha_plan_caches={}, is_cuda_graph=False)
+    p1 = lib._get_plan(metadata=meta, device=torch.device("cpu"), rows=2, topk=64)
+    ws1 = meta.fmha_plan_caches[PrimsTSDsaSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
+    assert p1.wrapper.workspace_buffer is ws1
+    p2 = lib._get_plan(metadata=meta, device=torch.device("cpu"), rows=8, topk=64)
+    ws2 = meta.fmha_plan_caches[PrimsTSDsaSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
+    cache = meta.fmha_plan_caches[PrimsTSDsaSparseMlaFmha.PLAN_CACHE_KEY]
+    assert ws2 is not ws1 and ws2.numel() == 8192
+    assert list(cache.values()) == [p2]
+
+    # CUDA-graph metadata retains prior plans when growing.
+    gmeta = SimpleNamespace(fmha_plan_caches={}, is_cuda_graph=True)
+    gp1 = lib._get_plan(metadata=gmeta, device=torch.device("cpu"), rows=2, topk=64)
+    gp2 = lib._get_plan(metadata=gmeta, device=torch.device("cpu"), rows=8, topk=64)
+    gcache = gmeta.fmha_plan_caches[PrimsTSDsaSparseMlaFmha.PLAN_CACHE_KEY]
+    assert len(gcache) == 2 and gp1 in gcache.values() and gp2 in gcache.values()
+
+
+@pytest.mark.cpu_only
 def test_layer_skips_the_gather_only_when_the_library_serves():
     assert prims_ts_reads_nvfp4_mla_records(_metadata(), _Layer())
     # Skip-correction and unsupported head counts keep the library out of the layer's FMHA list.
