@@ -50,6 +50,7 @@ from .interface import (
     _force_accept_params,
     _real_draft_rows,
 )
+from .spec_tail_kernels import dflash_drafter_step_inputs
 from .vocab_parallel import markov_sampled_chain, tp_pair_exchange
 
 if TYPE_CHECKING:
@@ -2369,6 +2370,67 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         return outputs
 
 
+def _masked_lookup_table(embed_tokens) -> Optional[torch.Tensor]:
+    """The table of ``embed_tokens`` when its forward is a masked lookup in that one table.
+
+    This holds for the in-tree ``Embedding`` itself (not a subclass) without tensor
+    parallelism: no parallel mode, or the column mode at TP size 1, whose vocabulary
+    range is then the whole table. Each of its forms (the masked ``F.embedding``,
+    ``embedding_gather`` and ``masked_embedding``) returns ``weight[id]`` for an id in
+    ``[0, vocab)`` and a zero row for any other id, with no collective. None otherwise.
+    """
+    from ..modules.embedding import Embedding
+
+    if type(embed_tokens) is not Embedding:
+        return None
+    weight = getattr(embed_tokens, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.dim() != 2
+        or embed_tokens.tp_size != 1
+        or embed_tokens.tp_mode not in (None, TensorParallelMode.COLUMN)
+        or embed_tokens.vocab_start_index != 0
+        or embed_tokens.vocab_end_index != weight.shape[0]
+    ):
+        return None
+    return weight
+
+
+def _fused_drafter_step_inputs(
+    embed_tokens,
+    accepted_tokens,
+    num_accepted_tokens,
+    slots,
+    ctx_len,
+    max_ctx,
+    mask_token_id,
+    trained_mask_embedding,
+    block_size,
+    tokens_per_request,
+):
+    """The in-tree DSpark worker's ``enable_fused_drafter_inputs`` hook.
+
+    One launch (:func:`dflash_drafter_step_inputs`) when the drafter's token embedding is
+    a masked lookup in one table (:func:`_masked_lookup_table`). None otherwise, and the
+    stock lines run.
+    """
+    table = _masked_lookup_table(embed_tokens)
+    if table is None:
+        return None
+    return dflash_drafter_step_inputs(
+        accepted_tokens,
+        num_accepted_tokens,
+        slots,
+        ctx_len,
+        max_ctx,
+        table,
+        trained_mask_embedding,
+        mask_token_id,
+        block_size,
+        tokens_per_request,
+    )
+
+
 class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
     """Worker for a *standalone* DSpark drafter (DFlash lineage).
 
@@ -2439,6 +2501,20 @@ class DSparkWorker(DSparkConfidenceMixin, DFlashWorker):
         # Confidence rows and the verify planner follow the context buffers.
         self._init_confidence_state()
         self._warmup_confidence: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self._install_fused_drafter_inputs()
+
+    def _install_fused_drafter_inputs(self) -> None:
+        """Run the drafter's step inputs as one launch.
+
+        Installs :func:`_fused_drafter_step_inputs` through ``enable_fused_drafter_inputs``.
+        It gives the stock lines' results bit for bit, and returns None for operands it
+        does not take, so the stock lines run. Only on this class: a subclass can embed
+        its block differently. A model that later installs its own hook, or None,
+        replaces this one.
+        """
+        if type(self) is not DSparkWorker:
+            return
+        self.enable_fused_drafter_inputs(_fused_drafter_step_inputs)
 
     def _batch_slot_buffer(self) -> Optional[torch.Tensor]:
         buffer = self._batch_to_slot_buffer

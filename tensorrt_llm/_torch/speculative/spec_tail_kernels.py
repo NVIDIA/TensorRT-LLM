@@ -25,12 +25,15 @@ produces the same values:
   DFlash generation step whose drafter context is a paged single-latent cache.
 * :func:`store_context_latents` -- the masked store of the context latents of
   every drafter layer into its page pool.
+* :func:`dflash_drafter_step_inputs` -- the bonus token, the query and context
+  positions and the noise block of a DFlash generation step, for a drafter
+  whose token embedding is a masked lookup in one whole table.
 
 Launch shapes depend only on host batch sizes, so all of them are CUDA-graph
 capturable.
 """
 
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import torch
 import triton
@@ -510,3 +513,200 @@ def store_context_latents(
         BLOCK_D=triton.next_power_of_2(head_dim),
         num_warps=4,
     )
+
+
+_INT_DTYPES = (torch.int32, torch.int64)
+_TABLE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+# Positions per request that _drafter_step_inputs_kernel writes in one vector, and
+# hidden elements per load. Both fixed, so one compiled variant serves every block
+# size and draft length up to this bound.
+_STEP_INPUTS_MAX_POSITIONS = 64
+_STEP_INPUTS_BLOCK_H = 1024
+
+
+# The accepted-token row stride, the views that start after the context rows,
+# the block size and the draft length follow the step or the config.
+# Specializing them (a value of 1 or a multiple of 16, a 16-byte-aligned
+# pointer) would compile kernel variants mid-serving. The table, its vocabulary
+# and its hidden size are fixed at load.
+@triton.jit(
+    do_not_specialize=[
+        "acc_stride",
+        "max_ctx",
+        "has_mask_row",
+        "mask_id",
+        "block_size",
+        "tokens_per_request",
+    ],
+    do_not_specialize_on_alignment=["acc_ptr", "num_accepted_ptr", "slots_ptr"],
+)
+def _drafter_step_inputs_kernel(
+    acc_ptr,
+    acc_stride,
+    num_accepted_ptr,
+    slots_ptr,
+    ctx_len_ptr,
+    max_ctx,
+    table_ptr,
+    vocab,
+    hidden,
+    mask_row_ptr,
+    has_mask_row,
+    mask_id,
+    bonus_ptr,
+    query_pos_ptr,
+    ctx_pos_ptr,
+    noise_ptr,
+    block_size,
+    tokens_per_request,
+    BLOCK_P: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    j = tl.program_id(1)
+    nacc = tl.load(num_accepted_ptr + r).to(tl.int64)
+    bonus = tl.load(acc_ptr + r * acc_stride + tl.maximum(nacc - 1, 0)).to(tl.int64)
+    if j == 0:
+        tl.store(bonus_ptr + r, bonus)
+        ctx = tl.load(ctx_len_ptr + tl.load(slots_ptr + r).to(tl.int64))
+        p = tl.arange(0, BLOCK_P)
+        # The block continues from the context length advanced by this step.
+        now = tl.minimum(ctx + nacc, max_ctx)
+        tl.store(query_pos_ptr + r * block_size + p, now + p, mask=p < block_size)
+        tl.store(ctx_pos_ptr + r * tokens_per_request + p, ctx + p, mask=p < tokens_per_request)
+
+    # Noise row j: the embedding of the bonus token (j = 0) or of the mask token
+    # (j > 0), a zero row for an id outside the table; or, for j > 0, the
+    # drafter's trained mask row.
+    tok = tl.where(j == 0, bonus, mask_id.to(tl.int64))
+    valid = (tok >= 0) & (tok < vocab)
+    from_mask_row = (j > 0) & (has_mask_row != 0)
+    src = table_ptr + tl.where(valid, tok, 0) * hidden
+    dst = noise_ptr + (r * block_size + j) * hidden
+    for h0 in range(0, hidden, BLOCK_H):
+        h = h0 + tl.arange(0, BLOCK_H)
+        hmask = h < hidden
+        if from_mask_row:
+            row = tl.load(mask_row_ptr + h, mask=hmask)
+        else:
+            row = tl.load(src + h, mask=hmask & valid, other=0.0)
+        tl.store(dst + h, row, mask=hmask)
+
+
+def dflash_drafter_step_inputs(
+    accepted_tokens: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    slots: torch.Tensor,
+    ctx_len: torch.Tensor,
+    max_ctx: int,
+    table: torch.Tensor,
+    mask_row: Optional[torch.Tensor],
+    mask_token_id: int,
+    block_size: int,
+    tokens_per_request: int,
+) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """The generation inputs of ``DFlashWorker.prepare_1st_drafter_inputs`` in one launch.
+
+    For generation request ``r`` (row ``r`` of ``accepted_tokens``, context slot
+    ``s = slots[r]``, ``a = num_accepted_tokens[r]``) returns what the eager
+    lines compute:
+
+    * ``bonus [G]`` int64: ``accepted_tokens[r, max(a - 1, 0)]``;
+    * ``query_positions [G, block_size]`` int64:
+      ``min(ctx_len[s] + a, max_ctx) + j``;
+    * ``ctx_positions [G, tokens_per_request]`` int64: ``ctx_len[s] + j``;
+    * ``noise [G, block_size, hidden]`` in the table dtype: row 0 is
+      ``table[bonus[r]]``, every other row is ``mask_row`` if given, else
+      ``table[mask_token_id]``. An id outside ``[0, vocab)`` gives a zero row.
+      This is :func:`dflash_noise_block_embedding` through a token embedding
+      whose forward is that masked lookup.
+
+    Integer arithmetic and row copies only, so the outputs equal the eager ones
+    bit for bit. ``a`` must index a column of ``accepted_tokens``, as the eager
+    gather requires.
+
+    Args:
+        accepted_tokens: ``[G, width]`` int32 or int64, unit inner stride.
+        num_accepted_tokens: ``[G]`` int32 or int64, unit stride.
+        slots: ``[G]`` int32 or int64 context slots, unit stride.
+        ctx_len: ``[slots]`` int64 context lengths, contiguous.
+        max_ctx: context length ceiling.
+        table: ``[vocab, hidden]`` float16, bfloat16 or float32 embedding
+            table, contiguous.
+        mask_row: ``[hidden]`` trained mask row of the table's dtype, or None.
+        mask_token_id: the mask token.
+        block_size: drafted block positions, 1 to 64.
+        tokens_per_request: target tokens per request (``K + 1``), 1 to 64.
+    Returns:
+        ``(bonus, query_positions, ctx_positions, noise)``, or None (nothing
+        launched) for operands the kernel does not take: no generation
+        request, tensors that are not CUDA tensors on the table's device, other
+        dtypes, layouts or ranks, a ``mask_row`` that does not match the table,
+        or a block size or ``tokens_per_request`` outside 1 to 64.
+    """
+    n = slots.shape[0] if slots.dim() == 1 else 0
+    if not (
+        n > 0
+        and isinstance(max_ctx, int)
+        and table.is_cuda
+        and table.dim() == 2
+        and table.dtype in _TABLE_DTYPES
+        and table.is_contiguous()
+        and all(
+            t.device == table.device for t in (accepted_tokens, num_accepted_tokens, slots, ctx_len)
+        )
+        and accepted_tokens.dim() == 2
+        and accepted_tokens.shape[0] == n
+        and accepted_tokens.shape[1] > 0
+        and accepted_tokens.stride(1) == 1
+        and accepted_tokens.dtype in _INT_DTYPES
+        and num_accepted_tokens.dim() == 1
+        and num_accepted_tokens.shape[0] == n
+        and num_accepted_tokens.stride(0) == 1
+        and num_accepted_tokens.dtype in _INT_DTYPES
+        and slots.stride(0) == 1
+        and slots.dtype in _INT_DTYPES
+        and ctx_len.dim() == 1
+        and ctx_len.dtype == torch.int64
+        and ctx_len.is_contiguous()
+        and 0 < block_size <= _STEP_INPUTS_MAX_POSITIONS
+        and 0 < tokens_per_request <= _STEP_INPUTS_MAX_POSITIONS
+    ):
+        return None
+    vocab, hidden = table.shape
+    if mask_row is not None and not (
+        mask_row.dtype == table.dtype
+        and mask_row.device == table.device
+        and mask_row.shape == (hidden,)
+        and mask_row.is_contiguous()
+    ):
+        return None
+    device = table.device
+    bonus = torch.empty((n,), dtype=torch.int64, device=device)
+    query_positions = torch.empty((n, block_size), dtype=torch.int64, device=device)
+    ctx_positions = torch.empty((n, tokens_per_request), dtype=torch.int64, device=device)
+    noise = torch.empty((n, block_size, hidden), dtype=table.dtype, device=device)
+    _drafter_step_inputs_kernel[(n, block_size)](
+        accepted_tokens,
+        accepted_tokens.stride(0),
+        num_accepted_tokens,
+        slots,
+        ctx_len,
+        max_ctx,
+        table,
+        vocab,
+        hidden,
+        table if mask_row is None else mask_row,
+        int(mask_row is not None),
+        int(mask_token_id),
+        bonus,
+        query_positions,
+        ctx_positions,
+        noise,
+        block_size,
+        tokens_per_request,
+        BLOCK_P=_STEP_INPUTS_MAX_POSITIONS,
+        BLOCK_H=_STEP_INPUTS_BLOCK_H,
+        num_warps=4,
+    )
+    return bonus, query_positions, ctx_positions, noise
