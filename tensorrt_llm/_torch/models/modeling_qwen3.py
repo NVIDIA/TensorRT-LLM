@@ -297,6 +297,8 @@ class Qwen3Model(DecoderModel):
 @register_auto_model("Qwen3ForCausalLM")
 class Qwen3ForCausalLM(SpecDecOneEngineForCausalLM[Qwen3Model, Qwen3Config]):
     supports_prompt_embeds = True
+    # Per-token logits use device-side item boundaries and ignore trailing items.
+    supports_multi_item_padding = True
 
     def __init__(
         self,

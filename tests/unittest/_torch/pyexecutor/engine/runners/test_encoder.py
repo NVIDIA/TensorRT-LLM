@@ -409,12 +409,16 @@ def test_encoder_runner_forwards_model_inputs_to_eager_preparation() -> None:
     )
 
 
+class _PaddingSafeScorer(torch.nn.Module):
+    supports_multi_item_padding = True
+
+
 def _graph_enabled_runner(
     *, attention_backend: type[AttentionBackend] = TrtllmAttention
 ) -> EncoderRunner:
     """An EncoderRunner whose graph runner is enabled but has no declared extra inputs."""
     runner = object.__new__(EncoderRunner)
-    runner._model = torch.nn.Module()
+    runner._model = _PaddingSafeScorer()
     runner._encoder_cuda_graph_runner = SimpleNamespace(
         enabled=True,
         extra_input_specs=[],
@@ -500,6 +504,27 @@ def test_multi_item_graph_padding_with_activation_scales(
     else:
         assert prepared.multi_item_graph_key == key
         runner._prepare_encoder_batch.assert_not_called()
+
+
+def test_multi_item_padding_requires_the_concrete_scorer_to_opt_in() -> None:
+    class CustomScorer(_PaddingSafeScorer):
+        pass
+
+    runner = _graph_enabled_runner()
+    runner._model = CustomScorer()
+    metadata = Mock()
+    key = encoder_module.MultiItemEncoderKey((8,))
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(metadata, key))
+    runner._stage_encoder_tokens = Mock()
+    batch = PackedInputs([11, 12, 13, 14], [4], [[1, 1]], gather_context_logits=True)
+
+    runner._prepare_inputs(batch)
+
+    metadata.update_multi_item_cuda_graph.assert_not_called()
+    runner._stage_encoder_tokens.assert_not_called()
+    runner._prepare_encoder_batch.assert_called_once_with(
+        batch.input_ids, [4], multi_item_part_lens=[[1, 1]], model_inputs={}, allow_cuda_graph=False
+    )
 
 
 def test_multi_item_graph_validates_declared_inputs_before_eager_fallback() -> None:

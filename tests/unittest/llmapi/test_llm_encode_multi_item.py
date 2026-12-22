@@ -339,6 +339,9 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
     if extra_dim is not None:
         extra_specs = [EncodeExtraInputSpec(name="score_bias", shape=(extra_dim,), dtype="float32")]
         forward = Qwen3ForCausalLM.forward
+        if extra_dim == "batch_size":
+            # This scoring head normalizes by request length. Padding changes its result.
+            monkeypatch.delattr(Qwen3ForCausalLM, "supports_multi_item_padding")
 
         def forward_with_bias(self, attn_metadata, *, score_bias=None, **kwargs):
             nonlocal eager_lengths
@@ -347,7 +350,9 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                 return logits
             if extra_dim == "batch_size":
                 score_bias = torch.repeat_interleave(
-                    score_bias, attn_metadata.seq_lens_cuda, output_size=logits.shape[0]
+                    score_bias / attn_metadata.seq_lens_cuda,
+                    attn_metadata.seq_lens_cuda,
+                    output_size=logits.shape[0],
                 )
             else:
                 eager_lengths = attn_metadata.seq_lens.tolist()
@@ -391,17 +396,18 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
                 {"prompt_token_ids": list(range(500, 520)), "multi_item_part_lens": [2, 6, 9]},
             ]
             cases.extend([(inputs[::-1], True), (changed, True), ([inputs[0], changed[0]], False)])
-        if extra_dim == "num_tokens":
+        if extra_dim is not None:
             cases.append((inputs, True))
+        if extra_dim == "num_tokens":
             with pytest.raises(ValueError, match="score_bias.*dtype mismatch"):
                 graph_llm.encode(
                     padded_inputs,
                     batch_indexed_model_output=False,
                     score_bias=torch.zeros(38, dtype=torch.int32),
                 )
-        cases.append((padded_inputs, extra_dim != "num_tokens"))
         if extra_dim == "batch_size":
             cases.append((inputs, True))  # Reuse the host shadow after a device-only replay.
+        cases.append((padded_inputs, extra_dim is None))
         # Finish eager host copies and device transfers before issuing back-to-back replays.
         prepared = []
         for index, (prompts, should_replay) in enumerate(cases):
