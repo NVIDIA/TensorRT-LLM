@@ -18,6 +18,7 @@
 #pragma once
 
 #include "kv_cache_manager_v2/common.h"
+#include "kv_cache_manager_v2/utils/diskIoCore.h"
 
 #include <cuda.h>
 #include <memory>
@@ -47,6 +48,15 @@ void injectDiskWriteFailuresForTesting(uint64_t count) noexcept;
 //! Testing only: the async I/O pool starts a background write piece only once it has been queued for \p seconds (0:
 //! no delay). Promoted pieces are required writes and are not delayed.
 void delayBackgroundDiskWritesForTesting(double seconds) noexcept;
+
+//! Testing only: return async disk I/O writer concurrency cap statistics; optionally reset event counters.
+[[nodiscard]] DiskIoWriteCapStats diskIoWriteCapStatsForTesting(bool reset = false) noexcept;
+
+//! Testing only: set maximum concurrent async disk write workers (0: unlimited). Returns previous cap (0: unlimited).
+size_t setDiskIoMaxWriteThreadsForTesting(size_t maxWriters) noexcept;
+
+//! Testing only: hold async disk write pieces before writing for up to \p seconds (0: release immediately).
+void holdDiskWritePiecesForTesting(double seconds) noexcept;
 
 //! Whether host <-> disk copies run on the async I/O pool (configureAsyncDiskIo started it).
 [[nodiscard]] bool asyncDiskIoEnabled() noexcept;

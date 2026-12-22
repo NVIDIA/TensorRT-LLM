@@ -391,6 +391,28 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2DiskIoCoreTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2DiskIoCoreTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  LABELS
+  "unit;batch-manager;host")
+
+add_tllm_gtest(
+  kvCacheManagerV2CopyUtilsTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2CopyUtilsTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
   kvCacheUtilsTest
   OWNER
   batch-manager

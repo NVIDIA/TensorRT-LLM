@@ -2540,6 +2540,28 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "delay_background_disk_writes_for_testing",
         [](double seconds) { kv::delayBackgroundDiskWritesForTesting(seconds); }, nb::arg("seconds"),
         "The async disk I/O pool starts a background write piece only once it has been queued for `seconds`.");
+    mIntrospection.def(
+        "disk_io_write_cap_stats_for_testing",
+        [](bool reset)
+        {
+            kv::DiskIoWriteCapStats const stats = kv::diskIoWriteCapStatsForTesting(reset);
+            nb::dict out;
+            out["threads"] = stats.threads;
+            out["max_writers"] = stats.maxWriters;
+            out["peak_writers"] = stats.peakWriters;
+            out["reads_past_capped_writes"] = stats.readsPastCappedWrites;
+            out["expired_write_holds"] = stats.expiredWriteHolds;
+            return out;
+        },
+        nb::arg("reset") = false, "Return async disk I/O writer concurrency cap statistics.");
+    mIntrospection.def(
+        "set_disk_io_max_write_threads_for_testing",
+        [](size_t maxWriters) { return kv::setDiskIoMaxWriteThreadsForTesting(maxWriters); }, nb::arg("max_writers"),
+        "Set the maximum number of concurrent async disk write workers (0: unlimited).");
+    mIntrospection.def(
+        "hold_disk_write_pieces_for_testing", [](double seconds) { kv::holdDiskWritePiecesForTesting(seconds); },
+        nb::arg("seconds"),
+        "Hold async disk write pieces before writing for up to `seconds` (0: release immediately).");
 
     nb::class_<EventManagerTestBlock>(mIntrospection, "TestBlock").def("close", &EventManagerTestBlock::close);
 
