@@ -9,6 +9,12 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_mxfp8_gemm_weight_layout,
+)
 from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear as _mxfp8_lowm_linear
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
@@ -72,11 +78,28 @@ class Mxfp8LowmLinear(OpWrapper):
     BF16 value.
     """
 
+    @staticmethod
+    def weight_layout(
+        *,
+        scale_swizzled: bool = False,
+        gated: bool = False,
+        n_tiles: int = 1,
+    ) -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (E4M3 ``[N, K]`` + linear or 128x4 swizzled UE8M0 scales)."""
+        return build_mxfp8_gemm_weight_layout(
+            swizzled=scale_swizzled,
+            weight_order="gate_up" if gated else "row_major",
+            n_align=8 * n_tiles,
+            k_align=64,
+            weight_ptr_align=16,
+            scale_ptr_align=16,
+        )
+
     def __call__(
         self,
         x: torch.Tensor,
-        weight: torch.Tensor,
-        scale_lin: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
+        scale_lin: Optional[torch.Tensor] = None,
         *,
         split_n: int = 0,
         rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
@@ -87,7 +110,14 @@ class Mxfp8LowmLinear(OpWrapper):
         swiglu_out_limit: Optional[float] = None,
         release_after_wait: bool = False,
         mma_options: tuple[bool, bool] | None = None,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
+        if weights is not None:
+            weight = weights.weight
+            scale_lin = weights.weight_scale
+        assert weight is not None and scale_lin is not None, (
+            "weight and scale_lin (or GemmWeights bundle) are required"
+        )
         return _mxfp8_lowm_linear(
             x,
             weight,
@@ -106,8 +136,8 @@ class Mxfp8LowmLinear(OpWrapper):
     def reference(
         self,
         x: torch.Tensor,
-        weight: torch.Tensor,
-        scale_lin: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
+        scale_lin: Optional[torch.Tensor] = None,
         *,
         split_n: int = 0,
         rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
@@ -118,8 +148,13 @@ class Mxfp8LowmLinear(OpWrapper):
         swiglu_out_limit: Optional[float] = None,
         release_after_wait: bool = False,
         mma_options: tuple[bool, bool] | None = None,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         del smem_carveout, release_after_wait, mma_options
+        if weights is not None:
+            weight = weights.weight
+            scale_lin = weights.weight_scale
+        assert weight is not None and scale_lin is not None
         if rope is not None:
             raise NotImplementedError("reference covers non-RoPE cells; RoPE is tested separately")
         n, k = weight.shape
@@ -148,8 +183,8 @@ class Mxfp8LowmLinear(OpWrapper):
     def is_valid(
         self,
         x: torch.Tensor,
-        weight: torch.Tensor,
-        scale_lin: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
+        scale_lin: Optional[torch.Tensor] = None,
         *,
         split_n: int = 0,
         rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
@@ -160,30 +195,39 @@ class Mxfp8LowmLinear(OpWrapper):
         swiglu_out_limit: Optional[float] = None,
         release_after_wait: bool = False,
         mma_options: tuple[bool, bool] | None = None,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
         del smem_carveout, release_after_wait, mma_options
+        if weights is not None:
+            weight = weights.weight
+            scale_lin = weights.weight_scale
+        assert weight is not None and scale_lin is not None, (
+            "weight and scale_lin (or GemmWeights bundle) are required"
+        )
         assert x.dim() == 2 and weight.dim() == 2, "x and weight must be 2D"
         m, k = x.shape
         n, wk = weight.shape
         assert wk == k, f"K mismatch: x has {k}, weight has {wk}"
         assert 0 < m <= 64, f"mxfp8_lowm_linear supports 1 <= M <= 64, got {m}"
-        assert k > 0 and k % 64 == 0, f"K must be a positive multiple of 64, got {k}"
-        assert n > 0 and n % (8 * n_tiles) == 0, f"N={n} must be divisible by {8 * n_tiles}"
-        assert x.dtype == torch.bfloat16 and weight.dtype == torch.float8_e4m3fn, (
-            "x must be bfloat16 and weight must be float8_e4m3fn"
+        assert (
+            x.dtype == torch.bfloat16 and x.is_cuda and x.is_contiguous() and x.data_ptr() % 16 == 0
         )
-        assert scale_lin.dtype in (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8)), (
-            "scale_lin must be uint8 or float8_e8m0fnu"
-        )
-        if scale_swizzled:
-            need = _pad_up(n, 128) * _pad_up(k // _BLOCK, 4)
-            assert scale_lin.numel() >= need, (
-                f"swizzled scale buffer too small: {scale_lin.numel()} < {need}"
-            )
-        else:
+        if not scale_swizzled:
             assert scale_lin.shape == (n, k // _BLOCK), (
                 f"linear scale_lin must have shape ({n}, {k // _BLOCK}), got {tuple(scale_lin.shape)}"
             )
+        expected_layout = Mxfp8LowmLinear.weight_layout(
+            scale_swizzled=scale_swizzled,
+            gated=swiglu_out_limit is not None,
+            n_tiles=n_tiles,
+        )
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=scale_lin,
+            hidden_size=k,
+            weights=weights,
+        )
         if split_n:
             assert 0 < split_n < n and split_n % 8 == 0, (
                 f"split_n must be in (0, {n}) and divisible by 8, got {split_n}"
@@ -196,12 +240,6 @@ class Mxfp8LowmLinear(OpWrapper):
             assert positions.numel() >= m and head_dim >= 64 and cos_sin.dim() == 3
         if swiglu_out_limit is not None:
             assert not split_n and rope is None and rms_norm is None and not scale_swizzled
-        assert all(t.is_cuda and t.is_contiguous() for t in (x, weight, scale_lin)), (
-            "x, weight, and scale_lin must be contiguous CUDA tensors"
-        )
-        assert all(t.data_ptr() % 16 == 0 for t in (x, weight, scale_lin)), (
-            "x, weight, and scale_lin must be 16-byte aligned"
-        )
 
 
 mxfp8_lowm_linear = Mxfp8LowmLinear()

@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_scaled_mm import CublasScaledMm
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_scaled_mm import cublas_scaled_mm as op
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeights
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import ULP, assert_within_ulp, certifying, validating  # noqa: E402,F401
@@ -76,3 +79,24 @@ def test_guards_refuse_vector_scales_and_strided_k() -> None:
     with pytest.raises(AssertionError, match="outer stride"):
         with validating(op):
             op(*bad_stride)
+
+    spec = op.CELLS[3].spec
+    layout = CublasScaledMm.weight_layout(bias_dtype=torch.bfloat16)
+    bundle = GemmWeights(
+        weight=args[1],
+        alpha=args[3],
+        bias=args[4],
+        hidden_size=spec["k"],
+        out_features=spec["n"],
+        layout=layout,
+    )
+    with validating(op):
+        out_b = op(args[0], None, args[2], None, None, spec["out_dtype"], weights=bundle)
+    assert_within_ulp(
+        out_b, op.reference(*args), element_ulp=4.0, rms_ulp=2.0, ulp=ULP[torch.bfloat16]
+    )
+
+    bad_bundle = replace(bundle, layout=replace(layout, weight_order="row_major"))
+    with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
+        with validating(op):
+            op(args[0], None, args[2], None, None, spec["out_dtype"], weights=bad_bundle)

@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.bf16_lowm_linear import Bf16LowmLinear
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bf16_lowm_linear import bf16_lowm_linear as op
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import GemmWeights
 
 __extra_import_path__ = ["~/tests/unittest/_torch/modeling_v2"]
 from _validating import ULP, assert_within_ulp, certifying, validating  # noqa: E402,F401
@@ -49,3 +52,13 @@ def test_guards_refuse_bad_rows_and_unaligned_k() -> None:
     with pytest.raises(AssertionError, match="contiguous"):
         with validating(op):
             op(x, torch.randn(16, 128, dtype=torch.bfloat16, device="cuda")[:, :64])
+
+    layout = Bf16LowmLinear.weight_layout()
+    bundle = GemmWeights(weight=w, hidden_size=64, out_features=16, layout=layout)
+    with validating(op):
+        out_b = op(x, None, weights=bundle)
+    torch.testing.assert_close(out_b, op.reference(x, None, weights=bundle), rtol=1e-4, atol=1e-4)
+    bad_bundle = replace(bundle, layout=replace(layout, weight_order="col_major"))
+    with pytest.raises(AssertionError, match="GEMM weight layout mismatch"):
+        with validating(op):
+            op(x, None, weights=bad_bundle)

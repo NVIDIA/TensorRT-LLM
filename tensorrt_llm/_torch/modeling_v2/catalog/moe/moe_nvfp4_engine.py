@@ -13,6 +13,16 @@ from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import MAX_LOCAL_EXP
 from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import (
     moe_nvfp4_engine as _moe_nvfp4_engine,
 )
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEWeightLayout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.trtllm_gen import (
+    assert_trtllm_gen_nvfp4_weights_match_layout,
+    build_trtllm_gen_nvfp4_launch_layout,
+)
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
+    TrtllmGenNvfp4Weights,
+    validate_trtllm_gen_nvfp4_packed_layout,
+)
+from tensorrt_llm._torch.utils import ActType_TrtllmGen
 
 from .._op import Arch, Cell, OpWrapper
 from .fp4_block_scale_moe_runner import quantize_nvfp4
@@ -43,11 +53,22 @@ class MoeNvfp4Engine(OpWrapper):
 
     note = """
     Wraps ``tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine.moe_nvfp4_engine``.
-    Requires ``local_num_experts <= 128``, ``n_max in (16, 32, 64)``, linear ``xsf``, and
+    Requires ``local_num_experts <= 128``, ``n_max in (16, 24, 32, 64)``, linear ``xsf``, and
     TRTLLM-Gen row-shuffled + 128x4-swizzled weights. Because the expert weights are shuffled and
     swizzled, ``reference`` raises ``NotImplementedError`` and the test computes the FP32
     reference from the unshuffled expert weights under ``true_fp32_matmul()``.
     """
+
+    @staticmethod
+    def weight_layout(hidden_size: int, intermediate_size: int) -> MoEWeightLayout:
+        """Expected ``MoEWeightLayout`` (``trtllm_gen_nvfp4`` launch layout, SwiGLU, bias-free)."""
+        return build_trtllm_gen_nvfp4_launch_layout(
+            hidden_size,
+            intermediate_size,
+            act_type=ActType_TrtllmGen.SwiGlu,
+            with_fc1_bias=False,
+            with_fc2_bias=False,
+        )
 
     def __call__(
         self,
@@ -57,13 +78,13 @@ class MoeNvfp4Engine(OpWrapper):
         cta_batch: torch.Tensor,
         cta_limit: torch.Tensor,
         num_ctas: torch.Tensor,
-        w31: torch.Tensor,
-        w31_sf: torch.Tensor,
-        w2: torch.Tensor,
-        w2_sf: torch.Tensor,
-        scale_c: torch.Tensor,
-        alpha1: torch.Tensor,
-        alpha2: torch.Tensor,
+        w31: Optional[torch.Tensor],
+        w31_sf: Optional[torch.Tensor],
+        w2: Optional[torch.Tensor],
+        w2_sf: Optional[torch.Tensor],
+        scale_c: Optional[torch.Tensor],
+        alpha1: Optional[torch.Tensor],
+        alpha2: Optional[torch.Tensor],
         h: torch.Tensor,
         hsf: torch.Tensor,
         out: torch.Tensor,
@@ -80,7 +101,25 @@ class MoeNvfp4Engine(OpWrapper):
         e2p: Optional[torch.Tensor] = None,
         num_padded: Optional[torch.Tensor] = None,
         local_start: int = 0,
+        weights: Optional[TrtllmGenNvfp4Weights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            w31 = weights.fc1_weight
+            w31_sf = weights.fc1_weight_scale.view(torch.uint8)
+            w2 = weights.fc2_weight
+            w2_sf = weights.fc2_weight_scale.view(torch.uint8)
+            scale_c = weights.fc1_scale_c
+            alpha1 = weights.fc1_alpha
+            alpha2 = weights.fc2_alpha
+        assert (
+            w31 is not None
+            and w31_sf is not None
+            and w2 is not None
+            and w2_sf is not None
+            and scale_c is not None
+            and alpha1 is not None
+            and alpha2 is not None
+        ), "NVFP4 expert weights/scales (or TrtllmGenNvfp4Weights bundle) are required"
         return _moe_nvfp4_engine(
             xq,
             xsf,
@@ -150,13 +189,13 @@ class MoeNvfp4Engine(OpWrapper):
         cta_batch: torch.Tensor,
         cta_limit: torch.Tensor,
         num_ctas: torch.Tensor,
-        w31: torch.Tensor,
-        w31_sf: torch.Tensor,
-        w2: torch.Tensor,
-        w2_sf: torch.Tensor,
-        scale_c: torch.Tensor,
-        alpha1: torch.Tensor,
-        alpha2: torch.Tensor,
+        w31: Optional[torch.Tensor],
+        w31_sf: Optional[torch.Tensor],
+        w2: Optional[torch.Tensor],
+        w2_sf: Optional[torch.Tensor],
+        scale_c: Optional[torch.Tensor],
+        alpha1: Optional[torch.Tensor],
+        alpha2: Optional[torch.Tensor],
         h: torch.Tensor,
         hsf: torch.Tensor,
         out: torch.Tensor,
@@ -173,14 +212,13 @@ class MoeNvfp4Engine(OpWrapper):
         e2p: Optional[torch.Tensor] = None,
         num_padded: Optional[torch.Tensor] = None,
         local_start: int = 0,
+        weights: Optional[TrtllmGenNvfp4Weights] = None,
     ) -> None:
         del (
             p2t,
             cta_batch,
             cta_limit,
             num_ctas,
-            w31_sf,
-            w2_sf,
             h,
             hsf,
             state,
@@ -195,17 +233,46 @@ class MoeNvfp4Engine(OpWrapper):
             num_padded,
             local_start,
         )
-        assert w31.dim() == 3 and w2.dim() == 3
-        e, two_i, half_h = w31.shape
+        if weights is not None:
+            bundle = weights
+        else:
+            assert (
+                w31 is not None
+                and w31_sf is not None
+                and w2 is not None
+                and w2_sf is not None
+                and scale_c is not None
+                and alpha1 is not None
+                and alpha2 is not None
+            ), "NVFP4 expert weights/scales (or TrtllmGenNvfp4Weights bundle) are required"
+            assert w31_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
+            assert w2_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
+            bundle = TrtllmGenNvfp4Weights(
+                fc1_weight=w31,
+                fc1_weight_scale=w31_sf.view(torch.float8_e4m3fn),
+                fc2_weight=w2,
+                fc2_weight_scale=w2_sf.view(torch.float8_e4m3fn),
+                fc1_alpha=alpha1,
+                fc1_scale_c=scale_c,
+                fc2_alpha=alpha2,
+                hidden_size=int(w31.shape[-1]) * 2,
+                intermediate_size_per_partition=int(w31.shape[1]) // 2,
+            )
+        validate_trtllm_gen_nvfp4_packed_layout(bundle, is_gated=True)
+        expected_layout = MoeNvfp4Engine.weight_layout(
+            int(bundle.fc1_weight.shape[-1]) * 2,
+            bundle.intermediate_size_per_partition,
+        )
+        assert_trtllm_gen_nvfp4_weights_match_layout(bundle, expected_layout)
+        e = bundle.local_num_experts
+        half_h = bundle.fc1_weight.shape[-1]
         assert 0 < e <= MAX_LOCAL_EXPERTS, f"local experts must be <= {MAX_LOCAL_EXPERTS}, got {e}"
         assert n_max in N_MAX, f"n_max must be one of {N_MAX}, got {n_max}"
         assert (
             xq.dim() == 2 and xq.shape[1] == half_h and xsf.shape == (xq.shape[0], half_h // 8)
         ), f"xsf.shape must be ({xq.shape[0]}, {half_h // 8}), got {tuple(xsf.shape)}"
-        assert w2.shape == (e, 2 * half_h, two_i // 4)
         assert out.dtype == torch.bfloat16 and out.shape[1] == 2 * half_h
-        assert all(s.shape == (e,) and s.dtype == torch.float32 for s in (scale_c, alpha1, alpha2))
-        assert all(t.is_cuda and t.is_contiguous() for t in (xq, xsf, w31, w2, out))
+        assert all(t.is_cuda and t.is_contiguous() for t in (xq, xsf, out))
 
 
 moe_nvfp4_engine = MoeNvfp4Engine()

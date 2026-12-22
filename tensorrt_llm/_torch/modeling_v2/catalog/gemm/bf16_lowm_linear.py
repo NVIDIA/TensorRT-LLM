@@ -4,8 +4,16 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_bf16_gemm_weight_layout,
+)
 from tensorrt_llm._torch.modules.low_m_gemm import bf16_lowm_linear as _bf16_lowm_linear
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
@@ -46,49 +54,63 @@ class Bf16LowmLinear(OpWrapper):
     contiguous 16-byte-aligned BF16 operands.
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (BF16 row-major ``[N, K]``, ``N % 8 == 0``, ``K % 64 == 0``)."""
+        return build_bf16_gemm_weight_layout(
+            dtype=torch.bfloat16, n_align=8, k_align=64, ptr_align=16
+        )
+
     def __call__(
         self,
         x: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
         out_dtype: torch.dtype = torch.float32,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+        assert weight is not None, "weight (or GemmWeights bundle) is required"
         return _bf16_lowm_linear(x, weight, out_dtype=out_dtype)
 
     def reference(
         self,
         x: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
         out_dtype: torch.dtype = torch.float32,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """Exact FP32 matmul (TF32 off) cast once to ``out_dtype``."""
+        if weights is not None:
+            weight = weights.weight
+        assert weight is not None, "weight (or GemmWeights bundle) is required"
         with true_fp32_matmul():
             return (x.float() @ weight.float().t()).to(out_dtype)
 
     def is_valid(
         self,
         x: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor] = None,
         out_dtype: torch.dtype = torch.float32,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
-        assert x.dim() == 2 and weight.dim() == 2, "x and weight must be 2D"
-        m, k = x.shape
-        n, wk = weight.shape
-        assert wk == k, f"K mismatch: x has {k}, weight has {wk}"
-        assert 0 < m <= 64, f"bf16_lowm_linear supports 1 <= M <= 64, got {m}"
-        assert n > 0 and n % 8 == 0, f"N must be a positive multiple of 8, got {n}"
-        assert k > 0 and k % 64 == 0, f"K must be a positive multiple of 64, got {k}"
-        assert x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16, (
-            "x and weight must be bfloat16"
+        assert x.dim() == 2 and x.dtype == torch.bfloat16, "x must be 2D bfloat16"
+        assert x.is_cuda and x.is_contiguous() and x.data_ptr() % 16 == 0, (
+            "x must be contiguous 16-byte-aligned CUDA tensor"
         )
+        m, k = x.shape
+        assert 0 < m <= 64, f"bf16_lowm_linear supports 1 <= M <= 64, got {m}"
         assert out_dtype in (torch.float32, torch.bfloat16), (
             f"out_dtype must be float32 or bfloat16, got {out_dtype}"
         )
-        assert x.is_cuda and weight.is_cuda and x.device == weight.device, (
-            "x and weight must be on the same CUDA device"
-        )
-        assert x.is_contiguous() and weight.is_contiguous(), "x and weight must be contiguous"
-        assert x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0, (
-            "x and weight must be 16-byte aligned"
+        expected = Bf16LowmLinear.weight_layout()
+        assert_gemm_weights_match_layout(expected, weight=weight, hidden_size=k, weights=weights)
+        w = weights.weight if weights is not None else weight
+        assert w is not None and w.device == x.device and w.shape[1] == k, (
+            f"K mismatch: x has {k}, weight has {None if w is None else w.shape[1]}"
         )
 
 

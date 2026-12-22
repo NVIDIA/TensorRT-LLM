@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_fp8_block_2d_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -43,15 +51,30 @@ class CuteDslFp8GemmBlackwell(OpWrapper):
     ``input_scale``, 16-byte alignment, and ``output_dtype == torch.bfloat16``.
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (E4M3 ``[N, K]`` + FP32 ``[ceil(N/128), ceil(K/128)]``)."""
+        return build_fp8_block_2d_weight_layout(
+            block_size=_BLOCK, n_align=8, k_align=16, ptr_align=16
+        )
+
     def __call__(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         input_scale: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None, (
+            "weight and weight_scale (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(
             input,
             weight,
@@ -64,13 +87,19 @@ class CuteDslFp8GemmBlackwell(OpWrapper):
     def reference(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         input_scale: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         del use_tvm_ffi
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None
         n, k = weight.shape
         a = input.float() * input_scale.float().t().repeat_interleave(_BLOCK, dim=1)[:, :k]
         w = (
@@ -85,33 +114,37 @@ class CuteDslFp8GemmBlackwell(OpWrapper):
     def is_valid(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
+        weight: Optional[torch.Tensor],
         input_scale: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
         use_tvm_ffi: bool = True,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
         del use_tvm_ffi
         assert output_dtype == torch.bfloat16, f"requires bfloat16 output, got {output_dtype}"
-        assert input.dim() == 2 and weight.dim() == 2, "input and weight must be 2D"
+        assert input.dim() == 2, "input must be 2D"
         m, k = input.shape
-        n, wk = weight.shape
-        assert wk == k and min(m, n, k) > 0, f"shape mismatch: input ({m}, {k}), weight ({n}, {wk})"
-        assert k % 16 == 0 and n % 8 == 0, f"requires K % 16 == 0 and N % 8 == 0, got ({n}, {k})"
-        assert input.dtype == torch.float8_e4m3fn and weight.dtype == torch.float8_e4m3fn
-        assert input_scale.dtype == torch.float32 and weight_scale.dtype == torch.float32
+        assert min(m, k) > 0 and input.dtype == torch.float8_e4m3fn
+        assert input_scale.dtype == torch.float32
         assert input_scale.shape == (_ceil_blocks(k), m), (
             f"input_scale must be ({_ceil_blocks(k)}, {m}), got {tuple(input_scale.shape)}"
         )
-        assert weight_scale.shape == (_ceil_blocks(n), _ceil_blocks(k)), (
-            f"weight_scale must be ({_ceil_blocks(n)}, {_ceil_blocks(k)}), "
-            f"got {tuple(weight_scale.shape)}"
+        assert (
+            input.is_cuda
+            and input.is_contiguous()
+            and input_scale.is_cuda
+            and input_scale.is_contiguous()
         )
-        assert all(
-            t.is_cuda and t.is_contiguous() for t in (input, weight, input_scale, weight_scale)
-        ), "all operands must be contiguous CUDA tensors"
-        assert all(t.data_ptr() % 16 == 0 for t in (input, weight, input_scale, weight_scale)), (
-            "all operands must be 16-byte aligned"
+        assert input.data_ptr() % 16 == 0 and input_scale.data_ptr() % 16 == 0
+        expected_layout = CuteDslFp8GemmBlackwell.weight_layout()
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            hidden_size=k,
+            weights=weights,
         )
 
 

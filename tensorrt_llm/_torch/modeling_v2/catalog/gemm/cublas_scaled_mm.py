@@ -10,6 +10,12 @@ import torch
 import torch.nn.functional as F
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_fp8_per_tensor_col_major_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -71,19 +77,34 @@ class CublasScaledMm(OpWrapper):
       `lda`/`ldb` instead of reading tensor strides
     """
 
+    @staticmethod
+    def weight_layout(*, bias_dtype: Optional[torch.dtype] = None) -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (column-major E4M3 ``mat_b [K, N]`` + FP32 scalar ``scale_b``)."""
+        return build_fp8_per_tensor_col_major_weight_layout(bias_dtype=bias_dtype)
+
     def __call__(
         self,
         mat_a: torch.Tensor,
-        mat_b: torch.Tensor,
+        mat_b: Optional[torch.Tensor],
         scale_a: torch.Tensor,
-        scale_b: torch.Tensor,
+        scale_b: Optional[torch.Tensor],
         bias: Optional[torch.Tensor] = None,
         out_dtype: Optional[torch.dtype] = None,
         output_buffer_kind: int = 0,
         group: Optional[list[int]] = None,
         epilogue: int = 0,
         d_scale: Optional[torch.Tensor] = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            mat_b = weights.weight
+            scale_b = weights.alpha if weights.alpha is not None else weights.weight_scale
+            if bias is None:
+                bias = weights.bias
+        assert mat_b is not None and scale_b is not None, (
+            "mat_b and scale_b (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.cublas_scaled_mm(
             mat_a,
             mat_b,
@@ -100,17 +121,26 @@ class CublasScaledMm(OpWrapper):
     def reference(
         self,
         mat_a: torch.Tensor,
-        mat_b: torch.Tensor,
+        mat_b: Optional[torch.Tensor],
         scale_a: torch.Tensor,
-        scale_b: torch.Tensor,
+        scale_b: Optional[torch.Tensor],
         bias: Optional[torch.Tensor] = None,
         out_dtype: Optional[torch.dtype] = None,
         output_buffer_kind: int = 0,
         group: Optional[list[int]] = None,
         epilogue: int = 0,
         d_scale: Optional[torch.Tensor] = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """True-fp32 scaled product, optional bias, optional tanh-GELU, optional d_scale -> out_dtype."""
+        del output_buffer_kind, group
+        if weights is not None:
+            mat_b = weights.weight
+            scale_b = weights.alpha if weights.alpha is not None else weights.weight_scale
+            if bias is None:
+                bias = weights.bias
+        assert mat_b is not None and scale_b is not None
         with true_fp32_matmul():
             acc = (mat_a.float() * scale_a.float().reshape(())) @ (
                 mat_b.float() * scale_b.float().reshape(())
@@ -128,21 +158,44 @@ class CublasScaledMm(OpWrapper):
     def is_valid(
         self,
         mat_a: torch.Tensor,
-        mat_b: torch.Tensor,
+        mat_b: Optional[torch.Tensor],
         scale_a: torch.Tensor,
-        scale_b: torch.Tensor,
+        scale_b: Optional[torch.Tensor],
         bias: Optional[torch.Tensor] = None,
         out_dtype: Optional[torch.dtype] = None,
         output_buffer_kind: int = 0,
         group: Optional[list[int]] = None,
         epilogue: int = 0,
         d_scale: Optional[torch.Tensor] = None,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
+        del output_buffer_kind, group
+        if weights is not None:
+            mat_b = weights.weight
+            scale_b = weights.alpha if weights.alpha is not None else weights.weight_scale
+            if bias is None:
+                bias = weights.bias
+        assert mat_b is not None and scale_b is not None, (
+            "mat_b and scale_b (or GemmWeights bundle) are required"
+        )
         assert scale_a.numel() == 1 and scale_b.numel() == 1, (
             "scale_a and scale_b must be scalar [1] per-tensor scales; vector scales only read [0]"
         )
         assert scale_a.dtype == torch.float32 and scale_b.dtype == torch.float32, (
             "scale_a and scale_b must have dtype torch.float32"
+        )
+        expected_layout = CublasScaledMm.weight_layout(
+            bias_dtype=bias.dtype if bias is not None else None
+        )
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=mat_b,
+            weight_scale=scale_b,
+            bias=bias,
+            hidden_size=mat_a.shape[1],
+            out_features=mat_b.shape[1],
+            weights=weights,
         )
         if epilogue == 0 and d_scale is None:
             k = mat_a.shape[1]

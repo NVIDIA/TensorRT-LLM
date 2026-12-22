@@ -9,6 +9,12 @@ from typing import Optional
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_fp8_deepgemm_ue8m0_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -54,14 +60,27 @@ class Fp8BlockScaleLowMGemm(OpWrapper):
     and MN-major ``int32`` ``weight_scale``.
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (E4M3 ``[N, K]`` + MN-major packed int32 UE8M0 scales)."""
+        return build_fp8_deepgemm_ue8m0_weight_layout(n_align=128, k_align=128, ptr_align=1)
+
     def __call__(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         gate: Optional[torch.Tensor] = None,
         sigmoid: bool = False,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None, (
+            "weight and weight_scale (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.fp8_block_scale_low_m_gemm(
             input,
             weight,
@@ -73,11 +92,17 @@ class Fp8BlockScaleLowMGemm(OpWrapper):
     def reference(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         gate: Optional[torch.Tensor] = None,
         sigmoid: bool = False,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None
         n, k = weight.shape
         x = input.float() if gate is None else (input.float() * gate.float())
         w = weight.float() * _unpack_weight_scales(weight_scale, n, k)
@@ -90,33 +115,34 @@ class Fp8BlockScaleLowMGemm(OpWrapper):
     def is_valid(
         self,
         input: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         gate: Optional[torch.Tensor] = None,
         sigmoid: bool = False,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
         del sigmoid
-        assert input.dim() == 2 and weight.dim() == 2, "input and weight must be 2D"
+        assert input.dim() == 2, "input must be 2D"
         m, k = input.shape
-        n, wk = weight.shape
-        assert wk == k and 0 < m <= _MAX_M, (
-            f"requires 1 <= M <= {_MAX_M} and matching K, got input ({m}, {k}), weight ({n}, {wk})"
-        )
-        assert n > 0 and n % 128 == 0 and k > 0 and k % 128 == 0, (
-            f"requires N % 128 == 0 and K % 128 == 0, got ({n}, {k})"
-        )
-        assert input.dtype == torch.bfloat16 and weight.dtype == torch.float8_e4m3fn
-        assert weight_scale.dtype == torch.int32 and weight_scale.dim() == 2
+        assert 0 < m <= _MAX_M, f"requires 1 <= M <= {_MAX_M}, got {m}"
+        assert k > 0 and k % 128 == 0, f"requires K % 128 == 0, got {k}"
+        assert input.dtype == torch.bfloat16
+        assert input.is_cuda and input.is_contiguous()
         if gate is not None:
             assert gate.shape == input.shape and gate.dtype == torch.bfloat16, (
                 f"gate.shape {tuple(gate.shape)} / dtype {gate.dtype} must match input "
                 f"{tuple(input.shape)} bfloat16"
             )
             assert gate.is_cuda and gate.is_contiguous()
-        assert all(t.is_cuda and t.is_contiguous() for t in (input, weight)), (
-            "input and weight must be contiguous CUDA tensors"
+        expected_layout = Fp8BlockScaleLowMGemm.weight_layout()
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            hidden_size=k,
+            weights=weights,
         )
-        assert weight_scale.is_cuda and (weight_scale.stride(-2) == 1 or n == 1)
 
 
 fp8_block_scale_low_m_gemm = Fp8BlockScaleLowMGemm()

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import zlib
+from dataclasses import replace
 
 import pytest
 import torch
@@ -13,6 +14,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp8_block_scale_moe_runner impo
     BLOCK,
     ROUTING_DEEPSEEK_V3,
     ROUTING_RENORMALIZE,
+    Fp8BlockScaleMoeRunner,
+    Fp8BlockScaleMoEWeights,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp8_block_scale_moe_runner import (
     fp8_block_scale_moe_runner as op,
@@ -143,3 +146,33 @@ def test_guard_refuses_non_contiguous_and_bad_offset() -> None:
     with pytest.raises(AssertionError, match="act_type"):
         with validating(op):
             op(**bad_act)
+
+    hidden = args["hidden_states"].shape[-1]
+    inter = args["intermediate_size"]
+    local = args["local_num_experts"]
+    layout = Fp8BlockScaleMoeRunner.weight_layout(hidden, inter, num_local_experts=local)
+    bundle = Fp8BlockScaleMoEWeights(
+        fc1_weight=args["gemm1_weights"],
+        fc1_weight_scale=args["gemm1_weights_scale"],
+        fc2_weight=args["gemm2_weights"],
+        fc2_weight_scale=args["gemm2_weights_scale"],
+        hidden_size=hidden,
+        intermediate_size_per_partition=inter,
+        layout=layout,
+    )
+    bundle_args = dict(
+        args,
+        gemm1_weights=None,
+        gemm1_weights_scale=None,
+        gemm2_weights=None,
+        gemm2_weights_scale=None,
+    )
+    with validating(op):
+        out_bundle = op(**bundle_args, weights=bundle)
+    with true_fp32_matmul():
+        _compare(out_bundle, op.reference(**bundle_args, weights=bundle))
+
+    bad_layout = replace(bundle, layout=replace(layout, fc1_half_order="gate_up"))
+    with pytest.raises(AssertionError, match="FP8 block-scale MoE weight layout mismatch"):
+        with validating(op):
+            op(**bundle_args, weights=bad_layout)

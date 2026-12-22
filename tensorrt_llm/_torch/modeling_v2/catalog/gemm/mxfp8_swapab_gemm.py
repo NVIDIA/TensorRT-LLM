@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_mxfp8_gemm_weight_layout,
+)
 from tensorrt_llm._torch.modules.mxfp8_swapab import MXFP8SwapABGemmRunner
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
@@ -62,14 +70,29 @@ class Mxfp8SwapabGemm(OpWrapper):
     Warm up before CUDA-graph capture because novel ``(tiler, cluster)`` variants JIT-compile.
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (32B-aligned E4M3 ``[N, K]`` + 1D 128x4 UE8M0 scales)."""
+        return build_mxfp8_gemm_weight_layout(
+            swizzled=True, n_align=8, k_align=32, weight_ptr_align=32, scale_ptr_align=16
+        )
+
     def __call__(
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None, (
+            "weight and weight_scale (or GemmWeights bundle) are required"
+        )
         runner = MXFP8SwapABGemmRunner(output_dtype)
         inputs = [act, act_scale, weight, weight_scale]
         _, best_tactic = AutoTuner.get().choose_one(
@@ -84,11 +107,17 @@ class Mxfp8SwapabGemm(OpWrapper):
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """Exact FP32 matmul (TF32 off) over dequantized E4M3 x UE8M0 operands."""
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None
         m, k = act.shape
         n = weight.shape[0]
         a_sf = _decode_ue8m0(_unswizzle_scales(act_scale, m, k)).repeat_interleave(_BLOCK, dim=1)
@@ -100,36 +129,33 @@ class Mxfp8SwapabGemm(OpWrapper):
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype = torch.bfloat16,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
         assert output_dtype == torch.bfloat16, f"requires bfloat16 output, got {output_dtype}"
-        assert act.dim() == 2 and weight.dim() == 2, "act and weight must be 2D"
+        assert act.dim() == 2, "act must be 2D"
         m, k = act.shape
-        n, wk = weight.shape
-        assert wk == k, f"K mismatch: act has {k}, weight has {wk}"
-        assert min(m, n, k) > 0 and k % 32 == 0 and n % 8 == 0, (
-            f"requires positive M/N/K with K % 32 == 0 and N % 8 == 0, got ({m}, {n}, {k})"
-        )
-        assert act.dtype == torch.float8_e4m3fn and weight.dtype == torch.float8_e4m3fn, (
-            "act and weight must be float8_e4m3fn"
-        )
+        assert min(m, k) > 0 and k % 32 == 0 and act.dtype == torch.float8_e4m3fn
         e8m0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
-        assert act_scale.dtype in (torch.uint8, e8m0) and weight_scale.dtype in (torch.uint8, e8m0)
-        assert all(
-            t.is_cuda and t.is_contiguous() for t in (act, act_scale, weight, weight_scale)
-        ), "all operands must be contiguous CUDA tensors"
-        assert act.data_ptr() % 32 == 0 and weight.data_ptr() % 32 == 0, (
-            "act and weight must be 32-byte aligned"
+        assert act_scale.dtype in (torch.uint8, e8m0)
+        assert (
+            act.is_cuda and act.is_contiguous() and act_scale.is_cuda and act_scale.is_contiguous()
         )
-        assert act_scale.data_ptr() % 16 == 0 and weight_scale.data_ptr() % 16 == 0, (
-            "act_scale and weight_scale must be 16-byte aligned"
-        )
+        assert act.data_ptr() % 32 == 0 and act_scale.data_ptr() % 16 == 0
         need_a = _pad_up(m, 128) * _pad_up(k // 32, 4)
-        need_w = _pad_up(n, 128) * _pad_up(k // 32, 4)
-        assert act_scale.numel() >= need_a and weight_scale.numel() >= need_w, (
+        assert act_scale.numel() >= need_a, (
             "scale buffers smaller than padded 128x4 swizzled requirement"
+        )
+        expected_layout = Mxfp8SwapabGemm.weight_layout()
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            hidden_size=k,
+            weights=weights,
         )
 
 

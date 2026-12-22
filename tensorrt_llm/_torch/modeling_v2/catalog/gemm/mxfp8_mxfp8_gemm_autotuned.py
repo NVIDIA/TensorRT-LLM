@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_mxfp8_gemm_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
@@ -89,15 +97,32 @@ class Mxfp8Mxfp8GemmAutotuned(OpWrapper):
     - data pointers off 16-byte alignment (TMA/MMA loads require 16-byte aligned pointers)
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (E4M3 ``[N, K]`` + 1D 128x4 swizzled UE8M0 scales)."""
+        return build_mxfp8_gemm_weight_layout(
+            swizzled=True, n_align=32, k_align=32, weight_ptr_align=16, scale_ptr_align=16
+        )
+
     def __call__(
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
-        global_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
+        global_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+            if global_scale is None:
+                global_scale = weights.alpha
+        assert weight is not None and weight_scale is not None and global_scale is not None, (
+            "weight, weight_scale, and global_scale (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.mxfp8_mxfp8_gemm_autotuned(
             act, act_scale, weight, weight_scale, global_scale, output_dtype
         )
@@ -106,12 +131,20 @@ class Mxfp8Mxfp8GemmAutotuned(OpWrapper):
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
-        global_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
+        global_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """Dequantize both MXFP8 operands in fp32, true-fp32 matmul, multiply `global_scale`, cast."""
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+            if global_scale is None:
+                global_scale = weights.alpha
+        assert weight is not None and weight_scale is not None and global_scale is not None
         with true_fp32_matmul():
             out = dequantize_mxfp8(act, act_scale) @ dequantize_mxfp8(weight, weight_scale).t()
         return (out * global_scale.float().reshape(())).to(output_dtype)
@@ -120,35 +153,35 @@ class Mxfp8Mxfp8GemmAutotuned(OpWrapper):
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
-        global_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
+        global_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
-        assert act.dim() == 2 and weight.dim() == 2, "act and weight must be 2-D"
+        del output_dtype
+        if weights is not None and global_scale is None:
+            global_scale = weights.alpha
+        assert act.dim() == 2, "act must be 2-D"
         m, k = act.shape
-        n, wk = weight.shape
-        assert wk == k and k % _BLOCK == 0 and n % 32 == 0
+        assert k % _BLOCK == 0
         assert act_scale.dim() == 1 and act_scale.numel() == mxfp8_swizzled_scale_size(m, k), (
             f"act_scale must be 1-D swizzled UE8M0 of size {mxfp8_swizzled_scale_size(m, k)}, "
             f"got shape {tuple(act_scale.shape)}"
         )
-        assert weight_scale.dim() == 1 and weight_scale.numel() == mxfp8_swizzled_scale_size(
-            n, k
-        ), (
-            f"weight_scale must be 1-D swizzled UE8M0 of size {mxfp8_swizzled_scale_size(n, k)}, "
-            f"got shape {tuple(weight_scale.shape)}"
+        assert global_scale is not None and global_scale.numel() == 1, (
+            f"global_scale must have 1 element, got {None if global_scale is None else global_scale.numel()}"
         )
-        assert global_scale.numel() == 1, (
-            f"global_scale must have 1 element, got {global_scale.numel()}"
+        assert act.data_ptr() % 16 == 0 and act_scale.data_ptr() % 16 == 0
+        expected_layout = Mxfp8Mxfp8GemmAutotuned.weight_layout()
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            hidden_size=k,
+            weights=weights,
         )
-        for name, tensor in (
-            ("act", act),
-            ("act_scale", act_scale),
-            ("weight", weight),
-            ("weight_scale", weight_scale),
-        ):
-            assert tensor.data_ptr() % 16 == 0, f"{name} must be 16-byte aligned"
 
 
 mxfp8_mxfp8_gemm_autotuned = Mxfp8Mxfp8GemmAutotuned()

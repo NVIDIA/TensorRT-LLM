@@ -6,13 +6,34 @@ FP8 requantization, grouped FC2 GEMM, and routing-weighted combine."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.registry import build_moe_weight_layout
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import MoEWeightLayout
 
 from .._op import Arch, Cell, OpWrapper
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class Fp8BlockScaleMoEWeights:
+    """Typed weight bundle for DeepSeek-style 128x128 FP8 block-scale MoE experts."""
+
+    fc1_weight: torch.Tensor
+    fc1_weight_scale: torch.Tensor
+    fc2_weight: torch.Tensor
+    fc2_weight_scale: torch.Tensor
+    hidden_size: int
+    intermediate_size_per_partition: int
+    layout: MoEWeightLayout | None = None
+    local_num_experts: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "local_num_experts", int(self.fc1_weight.shape[0]))
+
 
 #: Block size along the scale axes: 1x128 for activations, 128x128 for weights.
 BLOCK = 128
@@ -184,16 +205,31 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
     eager execution is unaffected.
     """
 
+    @staticmethod
+    def weight_layout(
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        num_local_experts: int = 1,
+    ) -> MoEWeightLayout:
+        """Expected ``MoEWeightLayout`` (``deepseek_fp8_block_scales``: ``[up ; gate]`` E4M3 + FP32 128x128 scales)."""
+        return build_moe_weight_layout(
+            "deepseek_fp8_block_scales",
+            hidden_size=hidden_size,
+            inter_part=intermediate_size,
+            num_experts=num_local_experts,
+        )
+
     def __call__(
         self,
         routing_logits: Optional[torch.Tensor],
         routing_bias: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor,
-        gemm1_weights: torch.Tensor,
-        gemm1_weights_scale: torch.Tensor,
-        gemm2_weights: torch.Tensor,
-        gemm2_weights_scale: torch.Tensor,
+        gemm1_weights: Optional[torch.Tensor],
+        gemm1_weights_scale: Optional[torch.Tensor],
+        gemm2_weights: Optional[torch.Tensor],
+        gemm2_weights_scale: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
         num_fused_shared_experts: Optional[int],
@@ -211,7 +247,20 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        *,
+        weights: Optional[Fp8BlockScaleMoEWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            gemm1_weights = weights.fc1_weight
+            gemm1_weights_scale = weights.fc1_weight_scale
+            gemm2_weights = weights.fc2_weight
+            gemm2_weights_scale = weights.fc2_weight_scale
+        assert (
+            gemm1_weights is not None
+            and gemm1_weights_scale is not None
+            and gemm2_weights is not None
+            and gemm2_weights_scale is not None
+        ), "FP8 block-scale MoE weight tensors (or weights bundle) are required"
         return torch.ops.trtllm.fp8_block_scale_moe_runner(
             routing_logits,
             routing_bias,
@@ -246,20 +295,20 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
         routing_bias: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor,
-        gemm1_weights: torch.Tensor,
-        gemm1_weights_scale: torch.Tensor,
-        gemm2_weights: torch.Tensor,
-        gemm2_weights_scale: torch.Tensor,
-        num_experts: int,
-        top_k: int,
-        num_fused_shared_experts: Optional[int],
-        n_group: Optional[int],
-        topk_group: Optional[int],
-        intermediate_size: int,
-        local_expert_offset: int,
-        local_num_experts: int,
-        routed_scaling_factor: Optional[float],
-        routing_method_type: int,
+        gemm1_weights: Optional[torch.Tensor] = None,
+        gemm1_weights_scale: Optional[torch.Tensor] = None,
+        gemm2_weights: Optional[torch.Tensor] = None,
+        gemm2_weights_scale: Optional[torch.Tensor] = None,
+        num_experts: int = 1,
+        top_k: int = 1,
+        num_fused_shared_experts: Optional[int] = None,
+        n_group: Optional[int] = None,
+        topk_group: Optional[int] = None,
+        intermediate_size: int = 0,
+        local_expert_offset: int = 0,
+        local_num_experts: int = 1,
+        routed_scaling_factor: Optional[float] = None,
+        routing_method_type: int = 0,
         topk_weights: Optional[torch.Tensor] = None,
         topk_ids: Optional[torch.Tensor] = None,
         act_type: int = 0,
@@ -267,12 +316,25 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        *,
+        weights: Optional[Fp8BlockScaleMoEWeights] = None,
     ) -> torch.Tensor:
         """Plain-torch reference over identical operands with 1x128 intermediate requantization.
 
         Supports pre-routed (`topk_ids`/`topk_weights`) and ungrouped DeepSeek-V3 logits
         routing. Callers should wrap calls in `true_fp32_matmul()`.
         """
+        if weights is not None:
+            gemm1_weights = weights.fc1_weight
+            gemm1_weights_scale = weights.fc1_weight_scale
+            gemm2_weights = weights.fc2_weight
+            gemm2_weights_scale = weights.fc2_weight_scale
+        assert (
+            gemm1_weights is not None
+            and gemm1_weights_scale is not None
+            and gemm2_weights is not None
+            and gemm2_weights_scale is not None
+        ), "FP8 block-scale MoE weight tensors (or weights bundle) are required"
         assert not num_fused_shared_experts, "reference does not model fused shared experts"
         if topk_ids is None:
             assert routing_logits is not None and routing_bias is not None
@@ -317,10 +379,10 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
         routing_bias: Optional[torch.Tensor],
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor,
-        gemm1_weights: torch.Tensor,
-        gemm1_weights_scale: torch.Tensor,
-        gemm2_weights: torch.Tensor,
-        gemm2_weights_scale: torch.Tensor,
+        gemm1_weights: Optional[torch.Tensor],
+        gemm1_weights_scale: Optional[torch.Tensor],
+        gemm2_weights: Optional[torch.Tensor],
+        gemm2_weights_scale: Optional[torch.Tensor],
         num_experts: int,
         top_k: int,
         num_fused_shared_experts: Optional[int],
@@ -338,6 +400,8 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        *,
+        weights: Optional[Fp8BlockScaleMoEWeights] = None,
     ) -> None:
         for name, tensor in (
             ("routing_logits", routing_logits),
@@ -357,6 +421,70 @@ class Fp8BlockScaleMoeRunner(OpWrapper):
                     f"{name} must be contiguous; a strided view is read as dense "
                     "and silently produces wrong results"
                 )
+        hidden = hidden_states.shape[-1]
+        expected_layout = Fp8BlockScaleMoeRunner.weight_layout(
+            hidden, intermediate_size, num_local_experts=local_num_experts
+        )
+        if weights is not None:
+            assert isinstance(weights, Fp8BlockScaleMoEWeights)
+            if weights.layout is not None:
+                assert isinstance(weights.layout, MoEWeightLayout)
+                if weights.layout.fingerprint() != expected_layout.fingerprint():
+                    raise AssertionError(
+                        "FP8 block-scale MoE weight layout mismatch:\n"
+                        f"{weights.layout.diff_summary(expected_layout)}"
+                    )
+            assert weights.hidden_size == hidden, (
+                f"hidden_states.shape[-1] ({hidden}) must equal weights.hidden_size ({weights.hidden_size})"
+            )
+            assert weights.intermediate_size_per_partition == intermediate_size
+            assert weights.local_num_experts == local_num_experts
+            gemm1_weights = weights.fc1_weight
+            gemm1_weights_scale = weights.fc1_weight_scale
+            gemm2_weights = weights.fc2_weight
+            gemm2_weights_scale = weights.fc2_weight_scale
+
+        assert (
+            gemm1_weights is not None
+            and gemm1_weights_scale is not None
+            and gemm2_weights is not None
+            and gemm2_weights_scale is not None
+        ), "FP8 block-scale MoE weight tensors (or weights bundle) are required"
+        assert hidden % BLOCK == 0 and intermediate_size % BLOCK == 0, (
+            f"hidden ({hidden}) and intermediate_size ({intermediate_size}) must divide by {BLOCK}"
+        )
+        for name, actual, tf, logical_shape in (
+            (
+                "gemm1_weights",
+                gemm1_weights,
+                expected_layout.fc1_weight,
+                (local_num_experts, 2 * intermediate_size, hidden),
+            ),
+            (
+                "gemm1_weights_scale",
+                gemm1_weights_scale,
+                expected_layout.fc1_scale,
+                (local_num_experts, 2 * intermediate_size // BLOCK, hidden // BLOCK),
+            ),
+            (
+                "gemm2_weights",
+                gemm2_weights,
+                expected_layout.fc2_weight,
+                (local_num_experts, hidden, intermediate_size),
+            ),
+            (
+                "gemm2_weights_scale",
+                gemm2_weights_scale,
+                expected_layout.fc2_scale,
+                (local_num_experts, hidden // BLOCK, intermediate_size // BLOCK),
+            ),
+        ):
+            assert tf is not None
+            probe = tf.apply(torch.empty(logical_shape, dtype=tf.input_dtype, device="meta"))
+            assert actual.dtype == probe.dtype and tuple(actual.shape) == tuple(probe.shape), (
+                f"{name} must be {probe.dtype} {tuple(probe.shape)}, "
+                f"got {actual.dtype} {tuple(actual.shape)}"
+            )
         assert act_type == 0, (
             f"act_type={act_type} is silently ignored -- this op always computes SwiGLU"
         )

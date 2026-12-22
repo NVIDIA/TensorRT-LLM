@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.modeling_v2.weight_layout.gemm import (
+    GemmWeightLayout,
+    GemmWeights,
+    assert_gemm_weights_match_layout,
+    build_mxfp8_gemm_weight_layout,
+)
 
 from .._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from .mxfp8_mxfp8_gemm_autotuned import dequantize_mxfp8, mxfp8_swizzled_scale_size
@@ -58,14 +66,29 @@ class FlashinferMmMxfp8(OpWrapper):
     - pointers off 16-byte alignment
     """
 
+    @staticmethod
+    def weight_layout() -> GemmWeightLayout:
+        """Expected ``GemmWeightLayout`` (E4M3 ``[N, K]`` + 1D 128x4 swizzled UE8M0 scales)."""
+        return build_mxfp8_gemm_weight_layout(
+            swizzled=True, n_align=1, k_align=32, weight_ptr_align=16, scale_ptr_align=16
+        )
+
     def __call__(
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None, (
+            "weight and weight_scale (or GemmWeights bundle) are required"
+        )
         return torch.ops.trtllm.flashinfer_mm_mxfp8(
             act, act_scale, weight, weight_scale, output_dtype
         )
@@ -74,11 +97,17 @@ class FlashinferMmMxfp8(OpWrapper):
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> torch.Tensor:
         """Dequantize both MXFP8 operands in fp32, true-fp32 matmul, cast to `output_dtype`."""
+        if weights is not None:
+            weight = weights.weight
+            weight_scale = weights.weight_scale
+        assert weight is not None and weight_scale is not None
         with true_fp32_matmul():
             out = dequantize_mxfp8(act, act_scale) @ dequantize_mxfp8(weight, weight_scale).t()
         return out.to(output_dtype)
@@ -87,28 +116,28 @@ class FlashinferMmMxfp8(OpWrapper):
         self,
         act: torch.Tensor,
         act_scale: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
+        weight: Optional[torch.Tensor],
+        weight_scale: Optional[torch.Tensor],
         output_dtype: torch.dtype,
+        *,
+        weights: Optional[GemmWeights] = None,
     ) -> None:
-        assert act.dim() == 2 and weight.dim() == 2, "act and weight must be 2-D"
+        del output_dtype
+        assert act.dim() == 2, "act must be 2-D"
         m, k = act.shape
-        n, wk = weight.shape
-        assert wk == k and k % _BLOCK == 0, f"K ({k}) must match weight K ({wk}) and divide by 32"
-        assert act.is_contiguous() and weight.is_contiguous(), "act and weight must be contiguous"
+        assert k % _BLOCK == 0 and act.is_contiguous(), "act must be contiguous with K % 32 == 0"
         assert act_scale.dim() == 1 and act_scale.numel() == mxfp8_swizzled_scale_size(m, k), (
             f"act_scale must be 1-D swizzled UE8M0 of size {mxfp8_swizzled_scale_size(m, k)}"
         )
-        assert weight_scale.dim() == 1 and weight_scale.numel() == mxfp8_swizzled_scale_size(
-            n, k
-        ), f"weight_scale must be 1-D swizzled UE8M0 of size {mxfp8_swizzled_scale_size(n, k)}"
-        for name, tensor in (
-            ("act", act),
-            ("act_scale", act_scale),
-            ("weight", weight),
-            ("weight_scale", weight_scale),
-        ):
-            assert tensor.data_ptr() % 16 == 0, f"{name} must be 16-byte aligned"
+        assert act.data_ptr() % 16 == 0 and act_scale.data_ptr() % 16 == 0
+        expected_layout = FlashinferMmMxfp8.weight_layout()
+        assert_gemm_weights_match_layout(
+            expected_layout,
+            weight=weight,
+            weight_scale=weight_scale,
+            hidden_size=k,
+            weights=weights,
+        )
 
 
 flashinfer_mm_mxfp8 = FlashinferMmMxfp8()
