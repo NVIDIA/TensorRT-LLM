@@ -449,3 +449,10 @@ ModelingV2ErgoMxfp4Sm103Default::dspark8:
   # Full gsm8k at TEP4 on four GB300 GPUs under the test's config: 6.4137. min_al is 95% of it.
   ref_al: 6.4137
   min_al: 6.0930
+
+# Read by TestMuseSparkOpen::test_nvfp4_4gpus_dflash2: GSM8K on 4x GB300 (TP4/EP4) with the
+# DFlash2 drafter of examples/musespark_open/spec_dflash.yaml (K=7), 5.0516 in each of two runs.
+# min_al is 95% of ref_al.
+TestMuseSparkOpen::test_nvfp4_4gpus_dflash2:
+  ref_al: 5.0516
+  min_al: 4.7990
