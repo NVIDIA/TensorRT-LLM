@@ -46,11 +46,12 @@ class _Record:
     """One prompt of a conversation: its first ``depth`` tokens in ``tokens`` (with room to
     extend in place), the request that wrote it and when."""
 
-    __slots__ = ("request_id", "tokens", "depth", "time", "version")
+    __slots__ = ("request_id", "owner", "tokens", "depth", "time", "version")
 
     def __init__(self) -> None:
         self.version = object()
         self.request_id = -1
+        self.owner: object | None = None
         self.tokens: Optional[np.ndarray] = None
         self.depth = 0
         self.time = 0.0
@@ -110,9 +111,10 @@ class ConversationPromptRecords:
         # The last prompt token is always recomputed.
         limit = len(prompt) - 1
         now = self._clock()
+        owner = request_lifetime(req)
         why = "left_record"
         for record in sorted(slots, key=lambda r: -r.depth):
-            if record.request_id == req.py_request_id or holds_cache(record.request_id):
+            if record.owner is owner or holds_cache(record.request_id):
                 why = "inflight"
             elif now - record.time > self.MAX_AGE_S:
                 if why != "inflight":
@@ -122,7 +124,7 @@ class ConversationPromptRecords:
             ):
                 if len(self._proofs) >= self.MAX_PROOFS:
                     self._proofs.clear()
-                self._proofs[req.py_request_id] = (request_lifetime(req), record.version)
+                self._proofs[req.py_request_id] = (owner, record.version)
                 return record.depth
         stats[why] += 1
         return None
@@ -130,15 +132,16 @@ class ConversationPromptRecords:
     def record(self, req: LlmRequest, tokens: Sequence[int], depth: int) -> None:
         """Remember the first ``depth`` tokens of a request whose prefill finished."""
         rid = req.py_request_id
+        owner = request_lifetime(req)
         saved = self._proofs.pop(rid, None)
-        proof = saved[1] if saved and saved[0] is request_lifetime(req) else None
+        proof = saved[1] if saved and saved[0] is owner else None
         key = request_conversation_key(req)
         if key is None or depth <= 0:
             return
         slots = self._records.get(key)
         if slots is None:
             slots = self._records[key] = []
-        elif any(record.request_id == rid for record in slots):
+        elif any(record.owner is owner for record in slots):
             # Scheduled before (preempted and rewound): its record stands.
             return
         record = next((r for r in slots if r.version is proof), None)
@@ -158,6 +161,7 @@ class ConversationPromptRecords:
         # A proved continuation adds its tail only; anything else is copied whole.
         record.tokens[start:depth] = prompt[start:depth]
         now = self._clock()
+        record.owner = owner
         record.version = object()
         record.request_id, record.depth, record.time = rid, depth, now
         self._records.move_to_end(key)

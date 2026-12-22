@@ -8941,11 +8941,22 @@ class TestConversationPromptRecords:
         records = self._records(now)
         records.record(self._req(0), list(range(100)), 98)
         turn2 = list(range(200))
-        assert records.proven_depth(self._req(1), turn2, lambda rid: False) == 98
-        records.record(self._req(1), turn2, 198)
+        continuation = self._req(1)
+        assert records.proven_depth(continuation, turn2, lambda rid: False) == 98
+        records.record(continuation, turn2, 198)
         (slot,) = records._records[("c0", None, None)]
         assert (slot.request_id, slot.depth) == (1, 198)
         assert list(slot.tokens[:198]) == turn2[:198]
+
+    def test_reissued_id_cannot_extend_with_a_cancelled_readers_proof(self):
+        records = self._records([0.0])
+        records.record(self._req(0), [1, 2], 2)
+        assert records.proven_depth(self._req(1), [1, 2, 3], lambda rid: False) == 2
+        replacement = self._req(1)
+        records.record(replacement, [4, 5, 6], 3)
+        records.record(replacement, [4, 5, 6], 3)  # Replayed in the same lifetime.
+        assert records.stats["records_written"] == 2
+        assert records.proven_depth(self._req(1), [4, 5, 6, 7], lambda rid: False) == 3
 
     def test_reader_proof_does_not_retain_evicted_prompt(self):
         import weakref
