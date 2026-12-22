@@ -527,6 +527,25 @@ def test_multi_item_padding_requires_the_concrete_scorer_to_opt_in() -> None:
     )
 
 
+def test_custom_scorer_requires_matching_python_item_boundaries() -> None:
+    runner = _graph_enabled_runner()
+    runner._model = torch.nn.Module()
+    metadata = Mock(multi_item_part_lens=[[1, 3]])
+    key = encoder_module.MultiItemEncoderKey((6,))
+    runner._encoder_cuda_graph_runner.multi_item_graph_metadata = Mock(return_value=(metadata, key))
+    runner._stage_encoder_tokens = Mock(return_value={})
+    tokens = list(range(6))
+
+    exact = runner._prepare_inputs(PackedInputs(tokens, [6], [[1, 3]], gather_context_logits=True))
+    assert exact.multi_item_graph_key == key
+    runner._prepare_inputs(PackedInputs(tokens, [6], [[2, 2]], gather_context_logits=True))
+
+    metadata.update_multi_item_cuda_graph.assert_called_once_with([[1, 3]])
+    runner._prepare_encoder_batch.assert_called_once_with(
+        tokens, [6], multi_item_part_lens=[[2, 2]], model_inputs={}, allow_cuda_graph=False
+    )
+
+
 def test_multi_item_graph_validates_declared_inputs_before_eager_fallback() -> None:
     runner = _graph_enabled_runner()
     graph = runner._encoder_cuda_graph_runner

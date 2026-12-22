@@ -342,13 +342,16 @@ def test_multi_item_cuda_graph_replays_and_falls_back(
         if extra_dim == "batch_size":
             # This scoring head normalizes by request length. Padding changes its result.
             monkeypatch.delattr(Qwen3ForCausalLM, "supports_multi_item_padding")
+            inputs[0]["multi_item_part_lens"] = [1, 16]
+            inputs[1]["multi_item_part_lens"] = [1, 17]
 
-        def forward_with_bias(self, attn_metadata, *, score_bias=None, **kwargs):
+        def forward_with_bias(self, attn_metadata, *, seq_lens, score_bias=None, **kwargs):
             nonlocal eager_lengths
-            logits = forward(self, attn_metadata, **kwargs)
+            logits = forward(self, attn_metadata, seq_lens=seq_lens, **kwargs)
             if score_bias is None or not kwargs.get("return_context_logits", False):
                 return logits
             if extra_dim == "batch_size":
+                assert seq_lens == attn_metadata.seq_lens.tolist()
                 score_bias = torch.repeat_interleave(
                     score_bias / attn_metadata.seq_lens_cuda,
                     attn_metadata.seq_lens_cuda,
