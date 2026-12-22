@@ -734,6 +734,37 @@ def test_multi_item_upload_waits_before_overwriting_host_shadow() -> None:
     assert shadow.item() == 2.0
 
 
+@pytest.mark.parametrize("add_single", [False, True])
+def test_multi_item_padding_uses_widths_from_all_layouts(add_single: bool) -> None:
+    layouts = ((20, 32), (19,)) if add_single else ((20, 32),)
+    runner = EncoderCUDAGraphRunner(
+        EncoderCUDAGraphRunnerConfig(
+            use_cuda_graph=False,
+            cuda_graph_padding_enabled=True,
+            cuda_graph_batch_sizes=[1, 2],
+            cuda_graph_num_tokens=[],
+            cuda_graph_seq_lens=[],
+            max_cuda_graph_batch_size=2,
+            max_cuda_graph_num_tokens=0,
+            max_num_tokens=52,
+            max_seq_len=32,
+            multi_item_seq_lens=layouts,
+        )
+    )
+    runner.enabled = True
+    for layout in layouts:
+        key = MultiItemEncoderKey(layout)
+        runner.graphs[key] = Mock()
+        runner.graph_metadata[key] = {"attn_metadata": object()}
+
+    pair = MultiItemEncoderKey((20, 32))
+    assert runner.multi_item_graph_metadata([19, 31])[1] == (None if add_single else pair)
+    assert runner.multi_item_graph_metadata([20, 32])[1] == pair
+    runner.padding_enabled = False
+    assert runner.multi_item_graph_metadata([19, 31]) == (None, None)
+    assert runner.multi_item_graph_metadata([20, 32])[1] == pair
+
+
 def test_feature_encoder_capture_keys_are_reachable() -> None:
     fixed_seq_len = 1_500
     batch_sizes = [1, 2, 4, 8]
