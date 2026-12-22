@@ -27,8 +27,12 @@ import torch
 
 import tensorrt_llm._torch.speculative as speculative
 from tensorrt_llm._torch.configs import ErgoConfig
+from tensorrt_llm._torch.distributed import ops
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import modeling
+from tensorrt_llm._torch.speculative.dspark import DSparkWorker
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -505,6 +509,100 @@ def test_a_drafter_that_declares_no_causality_is_built_causal(monkeypatch):
 def test_a_drafter_that_declares_its_causality_is_built_as_declared(monkeypatch, declared):
     built = _drafter_config_as_built(monkeypatch, **declared)
     assert built == (declared.get("is_causal"), declared.get("sliding_window_non_causal"))
+
+
+def _gather_tp_samples(values: torch.Tensor, mapping: Mapping, dim: int) -> torch.Tensor:
+    """Simulate TP ranks that disagree on both token IDs and acceptance lengths."""
+    return torch.cat([values - mapping.tp_rank + rank for rank in range(mapping.tp_size)], dim=dim)
+
+
+def _dspark_worker(mapping: Mapping) -> DSparkWorker:
+    worker = object.__new__(DSparkWorker)
+    torch.nn.Module.__init__(worker)
+    worker.mapping = mapping
+    return worker
+
+
+def test_tp_leader_supplies_the_draft_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.speculative.dspark import _tp_leader_rows
+
+    monkeypatch.setattr(ops, "allgather", _gather_tp_samples)
+    mapping = Mapping(**_TEP8, rank=3, gpus_per_node=4)
+    drafts = torch.arange(16, dtype=torch.int32).view(2, 8)
+    torch.testing.assert_close(_tp_leader_rows(drafts + 3, mapping), drafts)
+
+
+def test_dspark_commits_the_tp_leaders_tokens_and_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor.sampler import penalties
+
+    monkeypatch.setattr(ops, "allgather", _gather_tp_samples)
+    worker = _dspark_worker(Mapping(**_TEP8, rank=3, gpus_per_node=4))
+    metadata = SpecMetadata(
+        max_num_requests=2,
+        max_draft_len=8,
+        max_total_draft_tokens=8,
+        is_all_greedy_sample=False,
+        enable_penalty=True,
+        batch_slot_ids=torch.tensor([1, 0]),
+    )
+    tokens = torch.arange(18, dtype=torch.int32).view(2, 9)
+    lengths = torch.tensor([1, 2], dtype=torch.int32)
+    local = (tokens + 3, lengths + 3)
+    # The parent updates penalties before returning the accepted block to the caller.
+    committed = []
+
+    def record(
+        _metadata: SpecMetadata, _slots: torch.Tensor, ids: torch.Tensor, counts: torch.Tensor
+    ) -> None:
+        committed.append((ids.clone(), counts.clone()))
+
+    monkeypatch.setattr(penalties, "update_penalty_counts", record)
+    torch.testing.assert_close(worker._commit_accepted_tokens(local, 2, metadata), local)
+    worker.enable_tp_sample_sync()
+    torch.testing.assert_close(
+        worker._commit_accepted_tokens(local, 2, metadata), (tokens, lengths)
+    )
+    metadata.is_all_greedy_sample = True
+    torch.testing.assert_close(worker._commit_accepted_tokens(local, 2, metadata), local)
+    torch.testing.assert_close(committed, [local, (tokens, lengths), local])
+
+
+def test_dspark_sample_sync_requires_a_shared_tp_batch() -> None:
+    for mapping in (Mapping(), Mapping(**_DEP8)):
+        with pytest.raises(ValueError, match="shared requests"):
+            _dspark_worker(mapping).enable_tp_sample_sync()
+
+
+def test_paged_dspark_syncs_only_full_tep8_sampling(monkeypatch: pytest.MonkeyPatch) -> None:
+    def build(
+        shell: modeling.ModelingV2ErgoMxfp4Sm103Default, config: ModelConfig, _spec: SimpleNamespace
+    ) -> None:
+        shell.spec_worker = _dspark_worker(config.mapping)
+
+    monkeypatch.setattr(modeling.ModelingV2ErgoMxfp4Sm103Default, "_build_dspark", build)
+    monkeypatch.setattr(ops, "allgather", _gather_tp_samples)
+    metadata = SpecMetadata(1, 8, 8, is_all_greedy_sample=False)
+    local = (torch.full((1, 9), 7, dtype=torch.int32), torch.tensor([4], dtype=torch.int32))
+
+    def commit(layout: dict, mode: AdvancedSamplingMode) -> tuple[torch.Tensor, torch.Tensor]:
+        config = _model_config(dict(layout, gpus_per_node=4), rank=3)
+        cls = (
+            modeling.ModelingV2ErgoPagedAttentionDP
+            if config.mapping.enable_attention_dp
+            else modeling.ModelingV2ErgoMxfp4Sm103Paged
+        )
+        shell = object.__new__(cls)
+        torch.nn.Module.__init__(shell)
+        shell._build_dspark(config, SimpleNamespace(advanced_sampling_mode=mode))
+        assert isinstance(shell.spec_worker, DSparkWorker)
+        return shell.spec_worker._commit_accepted_tokens(local, 1, metadata)
+
+    full = AdvancedSamplingMode.FULL
+    torch.testing.assert_close(commit(_TEP8, full), (local[0] - 3, local[1] - 3))
+    torch.testing.assert_close(commit(_TEP4, full), local)
+    torch.testing.assert_close(commit(_DEP8, full), local)
+    torch.testing.assert_close(commit(_DEP16, full), local)
+    torch.testing.assert_close(commit(_TEP8, AdvancedSamplingMode.NO_TOPK), local)
 
 
 def test_global_target_uses_the_current_steps_pages(monkeypatch):

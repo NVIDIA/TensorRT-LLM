@@ -110,7 +110,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS
 from tensorrt_llm._utils import get_hf_rope_theta, mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..cache_layout import GlobalAttention, GlobalAttentionPaths, global_e4m3_layer_specs
@@ -1490,6 +1490,16 @@ class ModelingV2ErgoMxfp4Sm103Paged(ModelingV2ErgoMxfp4Sm103Default):
     """Worker with native BF16 sliding/draft pools and unit-scale paged E4M3 global KV."""
 
     step_targets = (_PagedPrefillTarget, _PagedGlobalTarget)
+
+    def _build_dspark(self, model_config: ModelConfig, spec_config) -> None:
+        super()._build_dspark(model_config, spec_config)
+        mapping = model_config.mapping
+        if (
+            mapping.tp_size == 8
+            and not mapping.enable_attention_dp
+            and spec_config.advanced_sampling_mode is AdvancedSamplingMode.FULL
+        ):
+            self.spec_worker.enable_tp_sample_sync()
 
     def __init__(self, model_config: ModelConfig) -> None:
         from ..kernels.paged_verify_launch import PAGE
