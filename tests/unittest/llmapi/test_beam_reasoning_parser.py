@@ -4,7 +4,8 @@
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import BeamHarmonyTextParser, ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning.beam_harmony_text import BeamHarmonyTextParser
 
 pytestmark = pytest.mark.cpu_only
 

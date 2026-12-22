@@ -19,7 +19,7 @@ from typing import Any, Mapping, Sequence
 
 from ..files import read_json
 from . import SPOOLCTL_PATH, steps
-from .scheduler import SpoolPaths
+from .scheduler import MPI_SETTING_PREFIXES, MPI_SETTINGS_KEPT, SpoolPaths
 from .server_runtime import MULTI_TASK_SLURM_VARS, rank_launch
 from .sessions import (
     GATE_ROLES,
@@ -34,6 +34,17 @@ from .sessions import (
 #: The wrapper that makes a pre-launched MPI world work: rank 0 runs the leader and the task,
 #: every other rank a worker.
 LLMAPI_LAUNCH = "trtllm-llmapi-launch"
+#: Run the rest of a step's words with ``TRITON_CACHE_DIR`` narrowed to the node the rank runs on.
+#: Ranks on several nodes compiling one Triton kernel into one directory on shared storage race
+#: (``OSError: [Errno 521]``) and kill the engine; on one node they share it safely.
+NODE_TRITON_CACHE = (
+    "bash -c "
+    + shlex.quote(
+        'export TRITON_CACHE_DIR="$TRITON_CACHE_DIR/${SLURMD_NODENAME:-$(hostname)}" '
+        '&& exec env "$@"'
+    )
+    + " node-cache"
+)
 
 #: Set at one rank (:attr:`RunEnvironment.launch_env`): the LLM API then runs its worker in its
 #: own process instead of spawning it over MPI.
@@ -49,19 +60,16 @@ SINGLE_PROCESS_WORKER_ENV = "TLLM_WORKER_USE_SINGLE_PROCESS"
 # declares): they bootstrap nothing, and a one-task process that starts `mpirun` itself (the
 # tree's disaggregated launcher does) needs them -- a container running as root, for one,
 # cannot start its workers without `OMPI_ALLOW_RUN_AS_ROOT`.
-MPI_SETTINGS_KEPT: tuple[str, ...] = (
-    "OMPI_ALLOW_RUN_AS_ROOT",
-    "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM",
-)
-#: The prefixes of MPI variables a run's environment may declare and keep through the scrub.
-_DECLARED_MPI_PREFIXES: tuple[str, ...] = ("OMPI_MCA_", "PMIX_MCA_", "OMPI_ALLOW_")
 
 
 def single_task_scrub(keep: Sequence[str] = ()) -> str:
     """The shell loop that unsets the MPI bootstrap environment, but ``keep`` and the settings."""
     kept = ["SLURM_PROCID", "SLURM_LOCALID", *MPI_SETTINGS_KEPT, *sorted(set(keep))]
     tests = " && ".join(f'[ "$v" != {name} ]' for name in dict.fromkeys(kept))
-    return f'for v in ${{!PMI@}} ${{!PMIX@}} ${{!MPI@}} ${{!OMPI@}} ${{!SLURM@}}; do {tests} && unset "$v"; done'
+    return (
+        "for v in ${!PMI@} ${!PMIX@} ${!PRTE@} ${!MPI@} ${!OMPI@} ${!SLURM@}; "
+        f'do {tests} && unset "$v"; done'
+    )
 
 
 SINGLE_TASK_MPI_SCRUB = single_task_scrub()
@@ -130,12 +138,20 @@ class RunEnvironment:
         parts: list[str] = []
         if self.devices:
             parts.append("CUDA_VISIBLE_DEVICES=" + ",".join(str(d) for d in self.devices))
-        parts.extend(env_assignments(self.launch_env))
-        return " ".join(parts)
+        return " ".join([*parts, *self._assignments()])
+
+    def _assignments(self) -> list[str]:
+        # The command and worker exports run after the watcher sets up its
+        # environment. Neither should put the common cache path back.
+        env = self.launch_env
+        if self.kind != "session_spool" or not env.get("TRITON_CACHE_DIR"):
+            return env_assignments(env)
+        root = shlex.quote(env.pop("TRITON_CACHE_DIR").rstrip("/"))
+        return [*env_assignments(env), f'TRITON_CACHE_DIR={root}/"${{HOSTNAME:-$(hostname)}}"']
 
     def _scrub_and_exec(self, argv: str) -> str:
         """``argv`` behind a scrub of the MPI environment, in this process."""
-        declared = [k for k in self.env if str(k).startswith(_DECLARED_MPI_PREFIXES)]
+        declared = [k for k in self.env if str(k).startswith(MPI_SETTING_PREFIXES)]
         return f"bash -c {shlex.quote(f'{single_task_scrub(declared)}; exec {argv}')}"
 
     def _mpirun_launch(self, argv: str) -> str:
@@ -166,9 +182,11 @@ class RunEnvironment:
     ) -> str:
         """``argv`` as ``ranks`` tasks of one world on ``nodes`` of the job's hosts (``steps.py``)."""
         declared = {**replace(self, world_size=ranks).launch_env, **(env or {})}
-        if declared.get("TMPDIR"):
-            # Nodes compiling one Triton kernel in one shared directory race and kill the engine.
+        if not declared.get("TRITON_CACHE_DIR") and declared.get("TMPDIR"):
             declared["TRITON_CACHE_DIR"] = os.path.join(declared["TMPDIR"], "triton-cache")
+        if declared.get("TRITON_CACHE_DIR"):
+            # One directory per node under the chosen cache root (NODE_TRITON_CACHE).
+            argv = f"{NODE_TRITON_CACHE} {argv}"
         path = [os.path.dirname(self.python)] if os.path.isabs(self.python) else []
         if declared.get("PATH"):
             path.append(declared.pop("PATH"))
@@ -270,7 +288,7 @@ class RunEnvironment:
         """The prompt block for a long-lived compute session watching a spool."""
         spool = self.spool or "<spool>"
         nodes = nodes_for_width(self.world_size, self.gpus_per_node)
-        exports = "\n".join(f"export {part}" for part in env_assignments(self.launch_env))
+        exports = "\n".join(f"export {part}" for part in self._assignments())
         if not exports:
             exports = "# no extra environment"
         submit = f"python3 {SPOOLCTL_PATH} submit"
@@ -444,20 +462,26 @@ RPC_SOCKET_BASENAME_LEN = 45
 MAX_TMPDIR_LEN = UNIX_SOCKET_PATH_MAX - RPC_SOCKET_BASENAME_LEN - len("/")
 
 
+#: The scratch variables a run that starts agents needs: ``TMPDIR`` and the agent CLI's own.
+AGENT_TMPDIRS: tuple[str, ...] = ("TMPDIR", "CLAUDE_CODE_TMPDIR")
+
+
 class EnvironmentError(ValueError):
     """A declared environment cannot safely run the workload."""
 
 
-def check_tmpdir(env: Mapping[str, str], *, require_set: bool = True) -> None:
-    """Assert ``TMPDIR`` and ``CLAUDE_CODE_TMPDIR`` are set, short, and not ``/tmp``.
+def check_tmpdir(
+    env: Mapping[str, str], *, require_set: bool = True, names: Sequence[str] = ("TMPDIR",)
+) -> None:
+    """Assert each of ``names`` (``TMPDIR``, or also ``CLAUDE_CODE_TMPDIR``) is set, short, not ``/tmp``.
 
     The length bound (:data:`MAX_TMPDIR_LEN`, a unix socket's path) applies to
-    ``TMPDIR`` alone: ``CLAUDE_CODE_TMPDIR`` binds no socket. ``env`` is the
-    environment **declared in task.yaml**; this check does *not* fall back to
-    the orchestrator's own ``os.environ``. ``require_set=False`` checks only
-    the variables that are set.
+    ``TMPDIR`` alone: ``CLAUDE_CODE_TMPDIR`` binds no socket. Only runs that start
+    agents need ``CLAUDE_CODE_TMPDIR``. ``env`` is the environment **declared in
+    task.yaml**; this check does *not* fall back to the orchestrator's own
+    ``os.environ``. ``require_set=False`` checks only the variables that are set.
     """
-    for name in ("TMPDIR", "CLAUDE_CODE_TMPDIR"):
+    for name in names:
         value = env.get(name)
         if not value:
             if not require_set:
@@ -486,6 +510,7 @@ def check_tmpdir(env: Mapping[str, str], *, require_set: bool = True) -> None:
 
 
 __all__ = [
+    "AGENT_TMPDIRS",
     "MAX_TMPDIR_LEN",
     "check_tmpdir",
     "EnvironmentError",

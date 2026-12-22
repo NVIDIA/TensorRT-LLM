@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.pipeline import _PipelineUlyssesCEContext
 
 
 class H3SharedResource(Protocol):
@@ -33,6 +36,7 @@ class H3AttentionRuntime:
         """Initialize an empty resource container with no active backend caches."""
         self._resources: dict[object, H3SharedResource] = {}
         self.denoise_step: tuple[int, int] | None = None
+        self.ulysses_ce_context: _PipelineUlyssesCEContext | None = None
 
     def get_resource(
         self,

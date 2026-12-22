@@ -46,8 +46,10 @@ from tensorrt_llm._torch.modules.mamba.cache_manager import NemotronHybridCacheM
 from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
     PLE_CONV_STATE,
     PLE_NGRAM_CONTEXT,
+    QSA_INDEX_KEY_FP8,
     QSA_INDEX_POSITION,
     QSA_SIDE_PLANES,
+    QSA_SIDE_PLANES_FP8,
     Qwen4ExpHybridCacheManager,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
@@ -395,7 +397,14 @@ def test_model_replay_state_never_moves(manager_cls, enabled):
 
 
 def test_qwen4_exp_side_caches_are_alike_on_every_rank():
-    roles = (PLE_CONV_STATE, PLE_NGRAM_CONTEXT, QSA_INDEX_POSITION, QSA_SIDE_PLANES)
+    roles = (
+        PLE_CONV_STATE,
+        PLE_NGRAM_CONTEXT,
+        QSA_INDEX_POSITION,
+        QSA_SIDE_PLANES,
+        QSA_INDEX_KEY_FP8,
+        QSA_SIDE_PLANES_FP8,
+    )
 
     spec = _spec_for(
         _hybrid(Qwen4ExpHybridCacheManager), (*KV_ROLES, *STATE_ROLES, *roles, Role.INDEX_KEY)

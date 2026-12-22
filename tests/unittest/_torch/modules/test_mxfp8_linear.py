@@ -336,7 +336,7 @@ def test_mxfp8_auto_keeps_eager_native_and_captures_flashinfer(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "flashinfer",
-        SimpleNamespace(mm_mxfp8=(mm_mxfp8), autotune=nullcontext),
+        SimpleNamespace(mm_mxfp8=mm_mxfp8, autotune=nullcontext),
     )
     _, _, _, native_gemm, native_output, autotuned_gemm, autotuned_output = _mock_mxfp8_ops(
         monkeypatch, mm_mxfp8

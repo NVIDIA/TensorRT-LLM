@@ -36,7 +36,10 @@ import time
 import types
 import uuid
 from pathlib import Path
-from typing import Callable, Literal, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Literal, Mapping, Optional, Sequence
+
+if TYPE_CHECKING:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -53,11 +56,18 @@ from .codec import (
     decode_cancel_batch,
     decode_request_proto,
     encode_step_responses_bytes,
+    external_tensor_handles_in,
     shm_locations_in,
     unlink_untracked_shm,
     unsupported_result_tensor_reason,
 )
 from .disagg_codec import DisaggNotSupportedError, unsupported_result_reason
+from .tensor_handles import (
+    VerifiedTensorHandle,
+    is_external_tensor_handle,
+    iter_verified_tensor_handles,
+    release_external_tensor_handle,
+)
 from .transport import (
     ChannelTag,
     FrameFormatError,
@@ -92,6 +102,8 @@ class _ClientStreamState:
     is_streaming: bool = False
     prompt_len: int = 0
     effective_max_tokens: int = 0
+    # The caller's own limit, counted like effective_max_tokens; 0 when it gave none.
+    requested_max_tokens: int = 0
     max_tokens_emitted: bool = False
     emitted_tokens: dict[int, int] = dataclasses.field(default_factory=dict)
 
@@ -101,6 +113,7 @@ _CLIENT_PROMPT_LP_SENT: set[tuple[int, int, int]] = set()
 _CLIENT_CTX_CHUNKS_SENT: dict[tuple[int, int], tuple[int, int, int]] = {}
 _CLIENT_STREAM_STATE: dict[tuple[int, int], _ClientStreamState] = {}
 _DUMP_REGISTERED = False
+_SEND_DELIVERED = threading.local()
 
 _RECOVERABLE_ENCODE_ERRORS = (
     ValueError,
@@ -399,6 +412,14 @@ def dump_wire_stats_if_configured() -> None:
         logger.warning("Failed to write serve_engine ZMQ wire stats to %s: %s", target, exc)
 
 
+class BoundedSendTimeoutError(RuntimeError):
+    """The result lane did not accept a frame before the deadline."""
+
+
+class FrontendPermissionError(StrictProtoWireError):
+    """The frontend requested an operation that only the owner can perform."""
+
+
 def send_raw_proto(
     queue_obj: object,
     channel_tag: int | ChannelTag,
@@ -408,6 +429,7 @@ def send_raw_proto(
     strict: bool | None = None,
     request_sender: object = None,
     on_drop: Callable[[], None] | None = None,
+    timeout_ms: int | None = None,
 ) -> int:
     """Sign ``msg`` into a serve_engine.v1 frame and send it on a ZeroMqQueue / FusedIpcQueue.
 
@@ -451,8 +473,14 @@ def send_raw_proto(
             accepted = request_sender.send(frame)
         if accepted is False:
             return 0
+    elif timeout_ms is not None:
+        if not zmq_q.send_raw_noblock(raw, timeout_ms=timeout_ms):
+            raise BoundedSendTimeoutError(f"Result lane {sub_tag} timed out after {timeout_ms} ms")
     else:
         zmq_q.send_raw(raw)
+    delivered_flag = getattr(_SEND_DELIVERED, "flag", None)
+    if delivered_flag is not None:
+        delivered_flag[0] = True
     try:
         if channel_tag in (ChannelTag.CONTROL_REQUEST, ChannelTag.CONTROL_RESPONSE):
             _bump_stat("control_frames_sent")
@@ -464,7 +492,7 @@ def send_raw_proto(
 
 
 def send_shutdown_sentinel(
-    queue_obj: object, sub_tag: int = 0, *, strict: bool | None = None
+    queue_obj: object, sub_tag: int = 0, *, strict: bool | None = None, timeout_ms: int = 500
 ) -> bool:
     """Send a SHUTDOWN_SENTINEL frame, or a pickled None in auto mode without an HMAC key.
 
@@ -485,8 +513,8 @@ def send_shutdown_sentinel(
         return True if res is None else bool(res)
     raw = pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, sub_tag, b"", hmac_key)
     # Like the pickled sentinel, never block indefinitely on a peer that has already gone away,
-    # while allowing a bounded 500ms budget for lazy connect handshakes and transient HWM pressure.
-    if zmq_q.send_raw_noblock(raw, timeout_ms=500):
+    # while allowing a bounded budget for lazy connect handshakes and transient HWM pressure.
+    if zmq_q.send_raw_noblock(raw, timeout_ms=timeout_ms):
         _bump_stat("proto_frames_sent")
         return True
     return False
@@ -705,6 +733,7 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
         sp.n = orig_n
         sp.best_of = orig_best_of
     sp._decoder_output_token_prefix = tuple(s.get("decoder_output_token_prefix", ()))
+    sp._begin_suppress_token_ids = tuple(st.get("begin_suppress_token_ids", ()))
     # The contract carries stop and bad words as token sequences only. The rank-0 worker reads
     # them through _get_stop_words / _get_bad_words, which return _stop_word_ids / _bad_word_ids
     # only while ``stop`` / ``bad`` is set, so one non-empty placeholder string per sequence is
@@ -724,6 +753,29 @@ def _build_native_sampling_params(dreq: DecodedRequest) -> object:
 _WIRE_WORD_PLACEHOLDER = "<serve_engine.v1 token sequence>"
 
 
+def _has_missing_embedding_entry(value: object, *, in_sequence: bool = False) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(
+            entry is None or _has_missing_embedding_entry(entry, in_sequence=True)
+            for entry in value
+        )
+    if isinstance(value, Mapping):
+        if isinstance(value, VerifiedTensorHandle) or is_external_tensor_handle(value):
+            return False
+        if "mm_embeddings" in value:
+            mm_embeddings = value["mm_embeddings"]
+            return mm_embeddings is None or _has_missing_embedding_entry(
+                mm_embeddings, in_sequence=True
+            )
+        if in_sequence:
+            return True
+        return any(
+            entry is None or _has_missing_embedding_entry(entry, in_sequence=True)
+            for entry in value.values()
+        )
+    return False
+
+
 def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None) -> object:
     """Rebuild a native GenerationRequest on rank0 from a decoded request."""
     from tensorrt_llm.conversation_params import ConversationParams
@@ -731,6 +783,28 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     from tensorrt_llm.scheduling_params import SchedulingParams
 
     sp = _build_native_sampling_params(dreq)
+    suppress = dreq.stop.get("suppress_token_ids", ())
+    begin_suppress = sp._begin_suppress_token_ids
+    if suppress or begin_suppress:
+        from tensorrt_llm._whisper_logits import _WhisperSuppressTokensLogitsProcessor
+
+        vocab_size = _worker_vocab_size(worker)
+        for field, tokens in (
+            ("suppress_token_ids", suppress),
+            ("begin_suppress_token_ids", begin_suppress),
+        ):
+            for token in tokens:
+                if token < 0 or (vocab_size is not None and token >= vocab_size):
+                    raise ValueError(
+                        f"{field} contains invalid token ID {token} (vocab_size={vocab_size})"
+                    )
+        sp.logits_processor = [
+            _WhisperSuppressTokensLogitsProcessor(
+                suppress_token_ids=tuple(dict.fromkeys(suppress)),
+                begin_suppress_token_ids=tuple(dict.fromkeys(begin_suppress)),
+            )
+        ]
+        sp._begin_suppress_token_ids = ()
 
     # Reconstruct sparse logit_bias as the native EmbeddingBias tuple of (token_id, bias) pairs.
     # base_worker passes sparse tuples straight to PyExecutor._validate_embedding_bias, which
@@ -855,11 +929,6 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
     # and reconstruct MultimodalInput + MultimodalItemMetadata for native PyExecutor.
     mm_params = None
     if dreq.mm:
-        if dreq.mm.get("embeddings"):
-            raise StrictProtoWireError(
-                "Precomputed MultimodalInput.embeddings cannot be reconstructed into native "
-                "MultimodalParams on the rank-0 worker"
-            )
         if dreq.mm.get("mode") == "media" or dreq.mm.get("media"):
             raise StrictProtoWireError(
                 "MULTIMODAL_MODE_MEDIA inputs cannot be reconstructed into native "
@@ -871,38 +940,73 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             MultimodalItemMetadata,
             MultimodalItemPartition,
             MultimodalParams,
+            MultimodalRuntimeData,
         )
 
         flat_inputs = dreq.mm.get("model_inputs") or {}
         nested_mm: dict[str, object] = {}
         list_buckets: dict[str, dict[int, object]] = {}
-        for k, v in flat_inputs.items():
-            if ".__list__." in k:
-                base_k, idx_s = k.rsplit(".__list__.", 1)
-                list_buckets.setdefault(base_k, {})[int(idx_s)] = v
-                continue
-            parts = k.split(".")
+
+        def set_path(path: str, value: object) -> None:
+            parts = path.split(".")
             cur = nested_mm
-            for p in parts[:-1]:
-                nxt = cur.setdefault(p, {})
-                if not isinstance(nxt, dict):
-                    raise ValueError(f"Conflicting multimodal model_input path at {k!r}")
+            for part in parts[:-1]:
+                nxt = cur.setdefault(part, {})
+                if type(nxt) is not dict:
+                    raise ValueError(f"Conflicting multimodal model_input path at {path!r}")
                 cur = nxt
-            cur[parts[-1]] = v
-        for base_k, idx_map in list_buckets.items():
-            ordered = [idx_map[i] for i in sorted(idx_map)]
-            parts = base_k.split(".")
-            cur = nested_mm
-            for p in parts[:-1]:
-                nxt = cur.setdefault(p, {})
-                if not isinstance(nxt, dict):
-                    raise ValueError(f"Conflicting multimodal model_input path at {base_k!r}")
-                cur = nxt
-            cur[parts[-1]] = ordered
+            if parts[-1] in cur:
+                raise ValueError(f"Conflicting multimodal model_input path at {path!r}")
+            cur[parts[-1]] = value
+
+        # Older peers used qualified paths with a synthetic list index.
+        for path, value in flat_inputs.items():
+            if ".__list__." in path:
+                base, index_text = path.rsplit(".__list__.", 1)
+                bucket = list_buckets.setdefault(base, {})
+                index = int(index_text)
+                if index in bucket:
+                    raise ValueError(f"Duplicate multimodal list index at {path!r}")
+                bucket[index] = value
+            else:
+                set_path(path, value)
+        for base, indexed in list_buckets.items():
+            if sorted(indexed) != list(range(len(indexed))):
+                raise ValueError(f"Non-contiguous multimodal list at {base!r}")
+            set_path(base, [indexed[i] for i in range(len(indexed))])
+        if "embeddings" in dreq.mm:
+            embeddings = dreq.mm["embeddings"]
+            if dreq.mm.get("legacy_embeddings"):
+                if not embeddings:
+                    raise ValueError("Legacy multimodal embedding list is empty")
+                ordered = sorted(embeddings, key=lambda entry: entry["item_index"])
+                items = dreq.mm.get("items") or []
+                item_refs = (dreq.mm.get("item_metadata") or {}).get("item_refs") or []
+                known_count = max(len(items), len(item_refs))
+                count = ordered[-1]["item_index"] + 1
+                if count > (known_count or len(dreq.prompt_tokens)):
+                    raise ValueError("Legacy multimodal embedding index exceeds prompt items")
+                expected_count = known_count or count
+                indices = [entry["item_index"] for entry in ordered]
+                if indices != list(range(expected_count)) or any(
+                    entry["tensor"] is None for entry in ordered
+                ):
+                    raise ValueError(
+                        "Legacy multimodal embedding list has missing items; "
+                        f"expected contiguous indices 0..{expected_count - 1}, got {indices}"
+                    )
+                embeddings = [entry["tensor"] for entry in ordered]
+            elif embeddings is None:
+                raise ValueError("Multimodal embedding list has missing items")
+            set_path("multimodal_embedding", embeddings)
+        if _has_missing_embedding_entry(nested_mm.get("multimodal_embedding")):
+            raise ValueError("Multimodal embedding list has missing items")
 
         im_dict = dreq.mm.get("item_metadata")
         if im_dict:
-            partitions_map: dict[str, dict[str, MultimodalItemPartition]] = {}
+            partitions_map: dict[str, dict[str, MultimodalItemPartition]] = {
+                modality: {} for modality in im_dict.get("empty_partition_modalities") or ()
+            }
             for p in im_dict.get("partitions") or ():
                 partitions_map.setdefault(p["modality"], {})[p["field"]] = MultimodalItemPartition(
                     item_axis=p.get("item_axis"),
@@ -910,11 +1014,14 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                         tuple(p["item_lengths"]) if p.get("item_lengths") is not None else None
                     ),
                 )
-            nested_mm[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
-                item_refs=im_dict.get("item_refs") or (),
-                encoder_token_lengths=im_dict.get("encoder_token_lengths"),
-                output_embedding_lengths=im_dict.get("output_embedding_lengths"),
-                input_partitions=partitions_map,
+            set_path(
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                MultimodalItemMetadata(
+                    item_refs=im_dict.get("item_refs") or (),
+                    encoder_token_lengths=im_dict.get("encoder_token_lengths"),
+                    output_embedding_lengths=im_dict.get("output_embedding_lengths"),
+                    input_partitions=partitions_map,
+                ),
             )
 
         mm_input_obj = None
@@ -924,6 +1031,8 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
             positions = [int(it["position"]) for it in items]
             lengths = [int(it["length"]) for it in items]
             uuids = [it.get("uuid") for it in items]
+            if not dreq.mm.get("has_null_uuids") and all(u is None for u in uuids):
+                uuids = None
             has_runs = any(it.get("run_positions") for it in items)
             if has_runs:
                 cu = [0]
@@ -937,7 +1046,7 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                     hashes,
                     positions,
                     lengths,
-                    mm_uuids=uuids if any(u is not None for u in uuids) else None,
+                    mm_uuids=uuids,
                     mm_item_run_cu_offsets=cu,
                     mm_run_positions=rpos,
                     mm_run_lengths=rlen,
@@ -947,13 +1056,67 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                     hashes,
                     positions,
                     lengths,
-                    mm_uuids=uuids if any(u is not None for u in uuids) else None,
+                    mm_uuids=uuids,
                 )
 
+        runtime = dreq.mm.get("runtime")
         mm_params = MultimodalParams(
             multimodal_input=mm_input_obj,
             multimodal_data=nested_mm,
+            multimodal_runtime=(
+                MultimodalRuntimeData(
+                    past_seen_token_num=runtime["past_seen_token_num"],
+                    chunk_end_pos=runtime["chunk_end_pos"],
+                    embed_mask_cumsum=runtime["embed_mask_cumsum"],
+                )
+                if runtime is not None
+                else None
+            ),
+            input_ids_start_offset=dreq.mm.get("input_ids_start_offset", 0),
         )
+        mm_params._require_verified_handles = True
+
+    if mm_params is not None:
+        for handle in iter_verified_tensor_handles(mm_params.multimodal_data):
+            if "method_key" not in handle:
+                raise StrictProtoWireError(
+                    f"Unsupported external tensor transport {handle.get('transport')!r} "
+                    "in multimodal model inputs on rank-0 worker"
+                )
+
+    if disagg_params is not None:
+        if disagg_params.multimodal_embedding_handles:
+            mm_embedding_handle_ids = (
+                {id(h) for h in iter_verified_tensor_handles(mm_params.embeddings)}
+                if mm_params is not None
+                else set()
+            )
+            if any(
+                id(h) not in mm_embedding_handle_ids
+                for h in disagg_params.multimodal_embedding_handles
+            ):
+                raise StrictProtoWireError(
+                    "DisaggregatedParams.multimodal_embedding_handles must also be attached "
+                    "to MultimodalParams.embeddings on rank-0 worker admission"
+                )
+        mrope_cfg = (
+            mm_params.multimodal_data.get("mrope_config")
+            if mm_params is not None and isinstance(mm_params.multimodal_data, Mapping)
+            else None
+        )
+        for dp_field, cfg_key in (
+            ("mrope_position_ids_handle", "mrope_position_ids"),
+            ("mrope_position_deltas_handle", "mrope_position_deltas"),
+        ):
+            dp_handle = getattr(disagg_params, dp_field, None)
+            if dp_handle is not None and (
+                not isinstance(mrope_cfg, Mapping) or mrope_cfg.get(cfg_key) is not dp_handle
+            ):
+                raise StrictProtoWireError(
+                    f"DisaggregatedParams.{dp_field} must also be attached to "
+                    f"MultimodalParams.multimodal_data['mrope_config'][{cfg_key!r}] "
+                    "on rank-0 worker admission"
+                )
 
     omitted = dreq.prompt_tail_omitted_tokens
     req_kwargs: dict[str, object] = {
@@ -987,6 +1150,9 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
         gen_req._prompt_trimmed_prefix = omitted
     gen_req.set_id(int(dreq.handle))
     gen_req._decoded_from_proto_wire = True
+    gen_req._accepts_external_tensor_results = bool(
+        dreq.raw_proto is not None and dreq.raw_proto.accepts_external_tensor_results
+    )
     if dreq.trace:
         gen_req.trace_headers = dict(dreq.trace)
     if worker is not None:
@@ -996,11 +1162,12 @@ def _reconstruct_generation_request(dreq: DecodedRequest, worker: object = None)
                 is_beam=bool(getattr(sp, "use_beam_search", False)),
                 is_streaming=bool(dreq.streaming),
                 prompt_len=gen_req.prompt_len,
+                requested_max_tokens=_requested_max_tokens(sp),
             )
     return gen_req
 
 
-def _reconstruct_disaggregated_params(dreq: DecodedRequest) -> object:
+def _reconstruct_disaggregated_params(dreq: DecodedRequest) -> Optional[DisaggregatedParams]:
     """Rebuild DisaggregatedParams from the decoded Request.phase / Request.disagg fields."""
     if dreq.disagg is None:
         return None
@@ -1038,18 +1205,78 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         ack_endpoint = ack_addr
 
     if isinstance(request, StartProfileRequest):
-        cmd = pb.control_pb2.StartProfileCommand(start_step=int(request.start_step or 0))
-        if request.output_dir is not None:
-            cmd.output_dir = str(request.output_dir)
-        if request.num_steps is not None:
-            cmd.num_steps = int(request.num_steps)
-        if request.activities:
-            cmd.activities.extend(str(a) for a in request.activities)
+        valid_start = (
+            isinstance(request.start_step, int)
+            and not isinstance(request.start_step, bool)
+            and 0 <= request.start_step <= 0xFFFFFFFF
+        )
+        cmd = pb.control_pb2.StartProfileCommand(
+            start_step=request.start_step if valid_start else 0
+        )
+        resolved_output_dir: str | None = None
+        valid_output_dir = request.output_dir is None
+        if request.output_dir is not None and isinstance(request.output_dir, (str, os.PathLike)):
+            try:
+                candidate_dir = os.fspath(request.output_dir)
+                if isinstance(candidate_dir, str) and candidate_dir:
+                    resolved_output_dir = candidate_dir
+                    valid_output_dir = True
+            except TypeError:
+                pass
+        if resolved_output_dir is not None:
+            cmd.output_dir = resolved_output_dir
+        valid_num = (
+            isinstance(request.num_steps, int)
+            and not isinstance(request.num_steps, bool)
+            and 0 <= request.num_steps <= 0xFFFFFFFF
+        )
+        if valid_num:
+            cmd.num_steps = request.num_steps
+        valid_activities = (
+            isinstance(request.activities, (list, tuple))
+            and len(request.activities) > 0
+            and all(isinstance(a, str) for a in request.activities)
+        )
+        if valid_activities:
+            cmd.activities.extend(request.activities)
         admin_req = pb.control_pb2.AdminRequest(start_profile=cmd)
         sub_tag = _PROFILE_SUB_TAG_START
+
+        def _json_safe_invalid(value: object, sentinel: object) -> object:
+            try:
+                json.dumps(value)
+                return value
+            except (TypeError, ValueError):
+                return sentinel
+
+        extra_fields = {
+            "with_stack": request.with_stack
+            if isinstance(request.with_stack, bool)
+            else _json_safe_invalid(request.with_stack, 0),
+            "record_shapes": request.record_shapes
+            if isinstance(request.record_shapes, bool)
+            else _json_safe_invalid(request.record_shapes, 0),
+            "profile_memory": request.profile_memory
+            if isinstance(request.profile_memory, bool)
+            else _json_safe_invalid(request.profile_memory, 0),
+            "profile_prefix": request.profile_prefix
+            if request.profile_prefix is None or isinstance(request.profile_prefix, str)
+            else _json_safe_invalid(request.profile_prefix, 0),
+            "request_id": getattr(request, "request_id", None),
+        }
+
+        if not valid_output_dir:
+            extra_fields["raw_output_dir"] = _json_safe_invalid(request.output_dir, 0)
+        if not valid_start:
+            extra_fields["raw_start_step"] = _json_safe_invalid(request.start_step, -1)
+        if request.num_steps is not None and not valid_num:
+            extra_fields["raw_num_steps"] = _json_safe_invalid(request.num_steps, 0)
+        if request.activities is not None and not valid_activities:
+            extra_fields["raw_activities"] = _json_safe_invalid(request.activities, [])
     elif isinstance(request, StopProfileRequest):
         admin_req = pb.control_pb2.AdminRequest(stop_profile=pb.control_pb2.StopProfileCommand())
         sub_tag = _PROFILE_SUB_TAG_STOP
+        extra_fields = {"request_id": getattr(request, "request_id", None)}
     else:
         raise TypeError(f"Unsupported profile control request: {type(request).__name__}")
 
@@ -1058,6 +1285,7 @@ def encode_profile_control_payload(request: object) -> tuple[int, bytes]:
         "ack_endpoint": ack_endpoint,
         "ack_hmac_hex": ack_hmac_hex,
         "ack_is_tuple": ack_is_tuple,
+        **extra_fields,
     }
     return sub_tag, json.dumps(env, separators=(",", ":")).encode("utf-8")
 
@@ -1080,35 +1308,73 @@ def decode_profile_control_payload(sub_tag: int, payload: bytes) -> object:
     cmd_kind = admin_req.WhichOneof("command")
     if cmd_kind == "start_profile" and sub_tag == _PROFILE_SUB_TAG_START:
         sp = admin_req.start_profile
-        return StartProfileRequest(
-            output_dir=sp.output_dir if sp.HasField("output_dir") else None,
-            num_steps=int(sp.num_steps) if sp.HasField("num_steps") else None,
-            start_step=int(sp.start_step),
-            activities=list(sp.activities) if sp.activities else None,
+        start_step = env["raw_start_step"] if "raw_start_step" in env else int(sp.start_step)
+        num_steps = (
+            env["raw_num_steps"]
+            if "raw_num_steps" in env
+            else (int(sp.num_steps) if sp.HasField("num_steps") else None)
+        )
+        activities = (
+            env["raw_activities"]
+            if "raw_activities" in env
+            else (list(sp.activities) if sp.activities else None)
+        )
+        output_dir = (
+            env["raw_output_dir"]
+            if "raw_output_dir" in env
+            else (sp.output_dir if sp.HasField("output_dir") else None)
+        )
+        req = StartProfileRequest(
+            output_dir=output_dir,
+            num_steps=num_steps,
+            start_step=start_step,
+            activities=activities,
+            with_stack=env.get("with_stack", False),
+            record_shapes=env.get("record_shapes", True),
+            profile_memory=env.get("profile_memory", False),
+            profile_prefix=env.get("profile_prefix"),
             ack_addr=ack_addr,
         )
+        if env.get("request_id") is not None:
+            req.request_id = str(env["request_id"])
+        return req
     if cmd_kind == "stop_profile" and sub_tag == _PROFILE_SUB_TAG_STOP:
-        return StopProfileRequest(ack_addr=ack_addr)
+        req = StopProfileRequest(ack_addr=ack_addr)
+        if env.get("request_id") is not None:
+            req.request_id = str(env["request_id"])
+        return req
     raise StrictProtoWireError(
         f"Unsupported or mismatched CONTROL_REQUEST admin command {cmd_kind!r} "
         f"with sub_tag={sub_tag}"
     )
 
 
-def encode_profile_ack_payload(kind: str, error_msg: str | None) -> tuple[int, bytes]:
-    """Encode a (kind, error_msg) profile ack into (sub_tag, JSON payload bytes)."""
+def encode_profile_ack_payload(
+    kind: str,
+    error_msg: str | ValueError | None,
+    *,
+    request_id: str | None = None,
+) -> tuple[int, bytes]:
+    """Encode a (kind, error_msg[, request_id]) profile ack into (sub_tag, JSON payload bytes)."""
     sub_tag = _PROFILE_SUB_TAG_START if kind == "start" else _PROFILE_SUB_TAG_STOP
-    admin_rsp = pb.control_pb2.AdminResponse(message=str(error_msg) if error_msg else "ok")
-    env = {
+    is_value_error = isinstance(error_msg, ValueError)
+    err_text = str(error_msg) if error_msg is not None else None
+    admin_rsp = pb.control_pb2.AdminResponse(message=err_text if err_text else "ok")
+    env: dict[str, object] = {
         "kind": str(kind),
-        "error_msg": str(error_msg) if error_msg is not None else None,
+        "error_msg": err_text,
+        "error_is_value_error": is_value_error,
         "admin_rsp_hex": admin_rsp.SerializeToString().hex(),
     }
+    if request_id is not None:
+        env["request_id"] = str(request_id)
     return sub_tag, json.dumps(env, separators=(",", ":")).encode("utf-8")
 
 
-def decode_profile_ack_payload(sub_tag: int, payload: bytes) -> tuple[str, str | None]:
-    """Decode a ChannelTag.CONTROL_RESPONSE profile ack payload into (kind, error_msg)."""
+def decode_profile_ack_payload(
+    sub_tag: int, payload: bytes
+) -> tuple[str, str | ValueError | None] | tuple[str, str | ValueError | None, str]:
+    """Decode a ChannelTag.CONTROL_RESPONSE profile ack payload."""
     env = json.loads(payload.decode("utf-8"))
     admin_rsp = pb.control_pb2.AdminResponse()
     admin_rsp.ParseFromString(bytes.fromhex(env["admin_rsp_hex"]))
@@ -1116,14 +1382,25 @@ def decode_profile_ack_payload(sub_tag: int, payload: bytes) -> tuple[str, str |
     if not kind:
         kind = "start" if sub_tag == _PROFILE_SUB_TAG_START else "stop"
     error_msg = env.get("error_msg")
-    return str(kind), (str(error_msg) if error_msg is not None else None)
+    error: str | ValueError | None
+    if error_msg is None:
+        error = None
+    elif env.get("error_is_value_error"):
+        error = ValueError(str(error_msg))
+    else:
+        error = str(error_msg)
+    request_id = env.get("request_id")
+    if request_id is not None:
+        return str(kind), error, str(request_id)
+    return str(kind), error
 
 
 def send_profile_ack_frame(
     queue_obj: object,
     kind: str,
-    error_msg: str | None,
+    error_msg: str | ValueError | None,
     *,
+    request_id: str | None = None,
     strict: bool = False,
 ) -> bool:
     """Send a profile ack as a signed CONTROL_RESPONSE frame.
@@ -1131,7 +1408,7 @@ def send_profile_ack_frame(
     Returns True when sent as a raw frame, or False when ``strict`` is False and
     the queue has no HMAC key so the caller may fall back to pickle.
     """
-    sub_tag, payload = encode_profile_ack_payload(kind, error_msg)
+    sub_tag, payload = encode_profile_ack_payload(kind, error_msg, request_id=request_id)
     sent = send_raw_proto(
         queue_obj,
         ChannelTag.CONTROL_RESPONSE,
@@ -1147,7 +1424,7 @@ def decode_profile_ack_raw_frame(
     hmac_key: bytes,
     *,
     verify_hmac: bool = True,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | ValueError | None] | tuple[str, str | ValueError | None, str]:
     """Decode a raw CONTROL_RESPONSE profile ack frame (verifying HMAC unless already verified)."""
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
     if tag != ChannelTag.CONTROL_RESPONSE:
@@ -1178,12 +1455,18 @@ def worker_decode_raw_frame(
     from tensorrt_llm.executor.request import CancellingRequest
 
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
+    config = getattr(worker, "supervised_config", None)
+    if tag == ChannelTag.SHUTDOWN_SENTINEL:
+        if config is not None:
+            raise FrontendPermissionError("Frontend shutdown is forbidden")
+        _bump_stat("proto_frames_recv")
+        return [None]
+    if config is not None and tag != ChannelTag.CLIENT_MESSAGE:
+        raise FrontendPermissionError(f"Forbidden frontend request tag {tag!r}")
     if tag == ChannelTag.CONTROL_REQUEST:
         _bump_stat("control_frames_recv")
         return [decode_profile_control_payload(sub_tag, payload)]
     _bump_stat("proto_frames_recv")
-    if tag == ChannelTag.SHUTDOWN_SENTINEL:
-        return [None]
     if tag != ChannelTag.CLIENT_MESSAGE:
         raise StrictProtoWireError(f"Worker expected CLIENT_MESSAGE frame, got {tag!r}")
 
@@ -1205,6 +1488,8 @@ def worker_decode_raw_frame(
             for req in requests
         ]
     if kind == "cancel_batch":
+        if config is not None and cmsg.cancel_batch.all:
+            raise FrontendPermissionError("Frontend cancel-all is forbidden")
         cb = decode_cancel_batch(cmsg.cancel_batch)
         handles: list[int] = []
         seen_handles: set[int] = set()
@@ -1229,6 +1514,34 @@ def worker_decode_raw_frame(
                     handles.append(ih)
         return [CancellingRequest(h) for h in handles]
     return []
+
+
+def _cleanup_failed_request_resources(req_proto: pb.request_pb2.Request) -> None:
+    """Clean up SHM segments and external tensor handles for a failed request decode."""
+    unlink_untracked_shm(shm_locations_in(req_proto))
+    released_exports: set[int] = set()
+    for tensor_handle in external_tensor_handles_in(req_proto.mm):
+        if tensor_handle.HasField("request_export_index"):
+            index = tensor_handle.request_export_index
+            if index in released_exports:
+                continue
+            released_exports.add(index)
+        release_external_tensor_handle(tensor_handle)
+
+
+def _worker_vocab_size(worker: object) -> int | None:
+    engine = getattr(worker, "engine", None)
+    model = getattr(getattr(engine, "model_engine", None), "model", None)
+    for size in (
+        getattr(engine, "_num_embeddings", None),
+        getattr(model, "embedding_bias_vocab_size", None),
+        getattr(worker, "vocab_size", None),
+        getattr(engine, "vocab_size", None),
+        getattr(model, "vocab_size", None),
+    ):
+        if size is not None:
+            return size
+    return None
 
 
 def _decode_and_reconstruct_or_error(
@@ -1287,6 +1600,7 @@ def _decode_and_reconstruct_or_error(
         RequestError,
         StrictProtoWireError,
         DecodeError,
+        AssertionError,
         ValueError,
         TypeError,
         OverflowError,
@@ -1296,18 +1610,18 @@ def _decode_and_reconstruct_or_error(
     ) as exc:
         # Clean up any SHM segments referenced by this request that were not yet unlinked before
         # decode failed (already-unlinked segments raise FileNotFoundError and are ignored).
-        unlink_untracked_shm(shm_locations_in(req_proto))
+        _cleanup_failed_request_resources(req_proto)
         logger.error("Failed to decode/rebuild serve_engine.v1 request %s: %s", handle, exc)
         if isinstance(exc, OSError):
             return ErrorResponse(handle, "Invalid request: shared memory or I/O error", handle)
         return ErrorResponse(handle, f"Invalid request: {exc}", handle)
     except BaseException:
-        unlink_untracked_shm(shm_locations_in(req_proto))
+        _cleanup_failed_request_resources(req_proto)
         raise
 
 
 def _unsupported_response_reason(worker: object, response: object) -> Optional[str]:
-    """Why a result that would be published has no serve_engine.v1 field, or None.
+    """Return a descriptor validation error for a result that will be published.
 
     Responses that are never published as results are skipped: errors, responses of refused
     clients (dropped), and every response while the worker has a background error (replaced by
@@ -1326,6 +1640,12 @@ def _unsupported_response_reason(worker: object, response: object) -> Optional[s
     res = getattr(response, "result", None)
     raw_cid = getattr(response, "client_id", None)
     cid = 0 if raw_cid is None else int(raw_cid)
+    if (
+        getattr(res, "mm_embedding_handles", None) is not None
+        or getattr(res, "mrope_position_ids_handle", None) is not None
+        or getattr(res, "mrope_position_deltas_handle", None) is not None
+    ) and cid not in getattr(worker, "_wire_external_tensor_result_clients", ()):
+        return "the frontend did not opt in to protocol v1.3 external tensor results"
     res_dict = getattr(res, "__dict__", None)
     is_ser_cpp = isinstance(res_dict, dict) and isinstance(res_dict.get("_result"), bytes)
     if is_ser_cpp:
@@ -1378,15 +1698,17 @@ def _refuse_unsupported_response(worker: object, response: object, reason: str) 
             is_req_done = bool(res_dict.get("is_request_done", res_dict.get("is_final", False)))
         else:
             is_req_done = bool(getattr(res, "is_request_done", getattr(res, "is_final", False)))
-    if not is_req_done and raw_cid is not None:
-        refused_ids = getattr(worker, "_refused_client_ids", None)
-        if refused_ids is not None:
-            refused_ids.add(raw_cid)
-        worker.abort_request(raw_cid)
-    if raw_cid is not None:
-        with _GLOBAL_LOCK:
-            _clear_client_prompt_lp_state_locked(worker_key, raw_cid)
-    helpers.release_undelivered_response(response)
+    try:
+        if not is_req_done and raw_cid is not None:
+            refused_ids = getattr(worker, "_refused_client_ids", None)
+            if refused_ids is not None:
+                refused_ids.add(raw_cid)
+            worker.abort_request(raw_cid)
+        if raw_cid is not None:
+            with _GLOBAL_LOCK:
+                _clear_client_prompt_lp_state_locked(worker_key, raw_cid)
+    finally:
+        helpers.release_undelivered_response(response)
     err_cid = 0 if raw_cid is None else int(raw_cid)
     return helpers.error_response_cls(err_cid, msg, response.request_id)
 
@@ -1448,6 +1770,14 @@ def _has_direct_prompt_logprobs(res: object) -> bool:
     return getattr(res, "prompt_logprobs", None) is not None
 
 
+def _requested_max_tokens(sampling_params: object) -> int:
+    """The caller's own generation limit, counted like the worker's; 0 when it gave none."""
+    max_tokens = getattr(sampling_params, "max_tokens", None)
+    if max_tokens is None:
+        return 0
+    return max_tokens - len(getattr(sampling_params, "_decoder_output_token_prefix", ()))
+
+
 def record_request_effective_max_tokens(
     worker: object, cid: int, effective_max_tokens: int
 ) -> None:
@@ -1488,11 +1818,13 @@ def _get_or_init_stream_state(
     is_streaming = False
     prompt_len = 0
     effective_max_tokens = 0
+    requested_max_tokens = 0
     gen_res = _lookup_worker_result(worker, cid)
     if gen_res is not _UNTRACKED and gen_res is not None:
         sp = getattr(gen_res, "sampling_params", None)
         if sp is not None:
             is_beam = bool(getattr(sp, "use_beam_search", False))
+            requested_max_tokens = _requested_max_tokens(sp)
         is_streaming = bool(getattr(gen_res, "_streaming", False))
         gen_req = getattr(gen_res, "_generation_request", None)
         if gen_req is not None:
@@ -1517,6 +1849,7 @@ def _get_or_init_stream_state(
         is_streaming=is_streaming,
         prompt_len=prompt_len,
         effective_max_tokens=effective_max_tokens,
+        requested_max_tokens=requested_max_tokens,
     )
     with _GLOBAL_LOCK:
         existing = _CLIENT_STREAM_STATE.get((worker_key, cid))
@@ -1602,6 +1935,22 @@ def _extract_frame_token_updates(
     return updates
 
 
+def _release_frame_exports(smsg_bytes: bytes) -> None:
+    """Release encoder tensor exports embedded in an unsent ServerMessage frame."""
+    if not smsg_bytes:
+        return
+    smsg = pb.session_pb2.ServerMessage()
+    try:
+        smsg.ParseFromString(smsg_bytes)
+    except DecodeError as exc:
+        logger.warning("Could not parse unsent ServerMessage frame for export release: %s", exc)
+        return
+    if smsg.WhichOneof("payload") != "frame":
+        return
+    for tensor_handle in external_tensor_handles_in(smsg.frame):
+        release_external_tensor_handle(tensor_handle)
+
+
 def _is_context_done_response(res: object) -> bool:
     """Return True when ``res`` is a context_only handoff result without decoding tokens."""
     if res is None:
@@ -1624,7 +1973,7 @@ def _encode_lane_bytes(
     beam_cids: Optional[set[int]],
     streaming_cids: Optional[set[int]],
     prompt_len_by_client: Optional[Mapping[int, int]],
-    effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
+    effective_max_tokens_by_client: Optional[Mapping[int, tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]],
     max_inline_bytes: Optional[int] = None,
 ) -> tuple[bytes, list[ProtoMessage]]:
@@ -1784,6 +2133,9 @@ def worker_publish_responses(
     HMAC key raises.
     """
     global _WORKER_ITER_COUNTER
+    config = getattr(worker, "supervised_config", None)
+    if config is not None:
+        mode = "strict"
     if mode == "off":
         return False
     strict = mode == "strict"
@@ -1879,6 +2231,7 @@ def worker_publish_responses(
     prepared_in_order: list[object] = []
     by_lane: dict[int, list[object]] = {}
     orig_by_lane: dict[int, list[object]] = {}
+    released_orig_ids: set[int] = set()
     done_cids_by_lane: dict[int, list[int]] = {}
     prompt_lp_sent_by_lane: dict[int, list[tuple[int, int]]] = {}
     suppress_ctx_chunks_by_lane: dict[int, set[int]] = {}
@@ -1890,293 +2243,337 @@ def worker_publish_responses(
     beam_cids_by_lane: dict[int, set[int]] = {}
     streaming_cids_by_lane: dict[int, set[int]] = {}
     prompt_len_by_lane: dict[int, dict[int, int]] = {}
-    effective_max_tokens_by_lane: dict[int, dict[int, int]] = {}
+    effective_max_tokens_by_lane: dict[int, dict[int, tuple[int, bool]]] = {}
     prior_tokens_by_lane: dict[int, dict[tuple[int, int], int]] = {}
     token_updates_by_lane: dict[int, list[tuple[int, int, int]]] = {}
     deferred_tok_cids_by_lane: dict[int, set[int]] = {}
     batch_emitted_tokens: dict[tuple[int, int], int] = {}
-    for rsp in responses:
-        if isinstance(rsp, ErrorResponse):
-            wrapped = rsp
-        elif _drop_refused_response(worker, rsp):
-            dropped_cid = getattr(rsp, "client_id", None)
-            if dropped_cid is not None:
+
+    def _release_remaining_responses(items: Sequence[object]) -> None:
+        for orig_item in items:
+            if id(orig_item) in released_orig_ids:
+                continue
+            released_orig_ids.add(id(orig_item))
+            try:
+                release_undelivered_response(orig_item)
+            except (KeyError, ValueError, TypeError, OSError, RuntimeError) as rel_exc:
+                logger.warning(
+                    "Could not release undelivered response during publish rollback: %s",
+                    rel_exc,
+                )
+
+    try:
+        for rsp in responses:
+            if isinstance(rsp, ErrorResponse):
+                wrapped = rsp
+            elif _drop_refused_response(worker, rsp):
+                released_orig_ids.add(id(rsp))
+                dropped_cid = getattr(rsp, "client_id", None)
+                if dropped_cid is not None:
+                    with _GLOBAL_LOCK:
+                        _clear_client_prompt_lp_state_locked(worker_key, dropped_cid)
+                continue
+            elif worker._has_background_error():
+                try:
+                    release_undelivered_response(rsp)
+                finally:
+                    released_orig_ids.add(id(rsp))
+                wrapped = worker._create_error_response(rsp)
+            elif strict and (reason := _unsupported_response_reason(worker, rsp)) is not None:
+                try:
+                    wrapped = _refuse_unsupported_response(worker, rsp, reason)
+                finally:
+                    released_orig_ids.add(id(rsp))
+            elif rsp.has_error():
+                wrapped = ErrorResponse(rsp.client_id, rsp.error_msg, rsp.request_id)
+            else:
+                wrapped = _maybe_wrap_response(worker, rsp)
+            prepared_in_order.append(wrapped)
+
+            raw_cid = getattr(wrapped, "client_id", None)
+            cid = 0 if raw_cid is None else int(raw_cid)
+            wrapper_lp = (
+                getattr(wrapped, "logprobs", None) if hasattr(wrapped, "_response") else None
+            )
+            has_wrapper_prompt_lp = (
+                getattr(wrapper_lp, "prompt", None) is not None if wrapper_lp is not None else False
+            )
+            inner_rsp = getattr(wrapped, "_response", wrapped)
+            inner_res = getattr(inner_rsp, "result", None)
+            has_direct_prompt_lp = _has_direct_prompt_logprobs(inner_res)
+            if lanes is not None:
+                fid = frontend_lane_index(cid, num_lanes)
+                if not (0 <= fid < num_lanes):
+                    raise ValueError(
+                        f"frontend lane index {fid} out of range for {num_lanes} lanes "
+                        f"(client_id={cid})"
+                    )
+            else:
+                fid = 0
+
+            stream_state = _get_or_init_stream_state(worker_key, cid, worker)
+            if stream_state.is_beam:
+                beam_cids_by_lane.setdefault(fid, set()).add(cid)
+            if stream_state.is_streaming:
+                streaming_cids_by_lane.setdefault(fid, set()).add(cid)
+            if stream_state.prompt_len > 0:
+                prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
+            if stream_state.effective_max_tokens > 0 and not stream_state.max_tokens_emitted:
+                # Admission can lower the recorded budget: the request's first response carries
+                # the limit it runs with. The limit is clamped when the caller asked for more.
+                admitted = getattr(inner_res, "admitted_max_tokens", None)
+                limit = (
+                    admitted
+                    if isinstance(admitted, int) and admitted > 0
+                    else stream_state.effective_max_tokens
+                )
+                effective_max_tokens_by_lane.setdefault(fid, {}).setdefault(
+                    cid, (limit, stream_state.requested_max_tokens > limit)
+                )
+
+            if has_wrapper_prompt_lp or has_direct_prompt_lp:
+                looked_up = _lookup_worker_result(worker, cid)
+                gen_res = None if looked_up is _UNTRACKED else looked_up
+                is_streaming = stream_state.is_streaming or bool(
+                    getattr(gen_res, "_streaming", False)
+                )
+                inspected_res: object = None
+                # For single-sequence (n <= 1, best_of <= 1) or beam search, sequence_index is always 0,
+                # so avoid deserializing LlmResult._result bytes on streaming chunks 2+ to keep C++
+                # encodeStepFast on its zero-deserialize fast path.
+                single_seq = _is_single_sequence_result(looked_up)
+                if single_seq:
+                    seq_idx = 0
+                else:
+                    if inner_res is not None:
+                        inspected_res = _inspect_result_no_mutate(inner_res)
+                    seq_idx = (
+                        int(getattr(inspected_res, "sequence_index", 0) or 0)
+                        if inspected_res is not None
+                        else 0
+                    )
                 with _GLOBAL_LOCK:
-                    _clear_client_prompt_lp_state_locked(worker_key, dropped_cid)
-            continue
-        elif worker._has_background_error():
-            release_undelivered_response(rsp)
-            wrapped = worker._create_error_response(rsp)
-        elif strict and (reason := _unsupported_response_reason(worker, rsp)) is not None:
-            wrapped = _refuse_unsupported_response(worker, rsp, reason)
-        elif rsp.has_error():
-            wrapped = ErrorResponse(rsp.client_id, rsp.error_msg, rsp.request_id)
-        else:
-            wrapped = _maybe_wrap_response(worker, rsp)
-        prepared_in_order.append(wrapped)
-
-        raw_cid = getattr(wrapped, "client_id", None)
-        cid = 0 if raw_cid is None else int(raw_cid)
-        wrapper_lp = getattr(wrapped, "logprobs", None) if hasattr(wrapped, "_response") else None
-        has_wrapper_prompt_lp = (
-            getattr(wrapper_lp, "prompt", None) is not None if wrapper_lp is not None else False
-        )
-        inner_rsp = getattr(wrapped, "_response", wrapped)
-        inner_res = getattr(inner_rsp, "result", None)
-        has_direct_prompt_lp = _has_direct_prompt_logprobs(inner_res)
-        if lanes is not None:
-            fid = frontend_lane_index(cid, num_lanes)
-            if not (0 <= fid < num_lanes):
-                raise ValueError(
-                    f"frontend lane index {fid} out of range for {num_lanes} lanes "
-                    f"(client_id={cid})"
-                )
-        else:
-            fid = 0
-
-        stream_state = _get_or_init_stream_state(worker_key, cid, worker)
-        if stream_state.is_beam:
-            beam_cids_by_lane.setdefault(fid, set()).add(cid)
-        if stream_state.is_streaming:
-            streaming_cids_by_lane.setdefault(fid, set()).add(cid)
-        if stream_state.prompt_len > 0:
-            prompt_len_by_lane.setdefault(fid, {})[cid] = stream_state.prompt_len
-        if stream_state.effective_max_tokens > 0 and not stream_state.max_tokens_emitted:
-            effective_max_tokens_by_lane.setdefault(fid, {})[cid] = (
-                stream_state.effective_max_tokens
-            )
-
-        if has_wrapper_prompt_lp or has_direct_prompt_lp:
-            looked_up = _lookup_worker_result(worker, cid)
-            gen_res = None if looked_up is _UNTRACKED else looked_up
-            is_streaming = stream_state.is_streaming or bool(getattr(gen_res, "_streaming", False))
-            inspected_res: object = None
-            # For single-sequence (n <= 1, best_of <= 1) or beam search, sequence_index is always 0,
-            # so avoid deserializing LlmResult._result bytes on streaming chunks 2+ to keep C++
-            # encodeStepFast on its zero-deserialize fast path.
-            single_seq = _is_single_sequence_result(looked_up)
-            if single_seq:
-                seq_idx = 0
-            else:
-                if inner_res is not None:
-                    inspected_res = _inspect_result_no_mutate(inner_res)
-                seq_idx = (
-                    int(getattr(inspected_res, "sequence_index", 0) or 0)
-                    if inspected_res is not None
-                    else 0
-                )
-            with _GLOBAL_LOCK:
-                already_sent = (worker_key, cid, seq_idx) in _CLIENT_PROMPT_LP_SENT
-            if is_streaming and (already_sent or (cid, seq_idx) in batch_prompt_lp_sent):
-                # Streaming prompt_logprobs are cached on base_worker and re-attached to every
-                # decode step, whereas the proxy's CompletionOutput retains prompt_logprobs after
-                # the first chunk for this sequence_index. Strip the redundant prompt logprobs
-                # (both wrapper_lp.prompt and direct res.prompt_logprobs) so chunks 2+ stay on
-                # the fast encode path without resending megabytes of prompt LPs.
-                if has_wrapper_prompt_lp:
-                    wrapper_perf = getattr(wrapped, "request_perf_metrics", None)
-                    if wrapper_perf:
-                        wrapped = ResponseWrapper(inner_rsp, None, wrapper_perf)
-                    else:
-                        wrapped = inner_rsp
-                if has_direct_prompt_lp:
-                    wrapped = _strip_direct_prompt_logprobs_view(
-                        wrapped, inner_rsp, inner_res, ResponseWrapper
-                    )
-            else:
-                if has_wrapper_prompt_lp:
-                    if gen_res is not None and cid not in prompt_token_ids_by_client:
-                        gen_req = getattr(gen_res, "_generation_request", None)
-                        if gen_req is not None:
-                            try:
-                                p_ids = getattr(gen_req, "prompt_token_ids", None)
-                            except RuntimeError:
-                                p_ids = None
-                            if p_ids is not None:
-                                prompt_token_ids_by_client[cid] = p_ids
-                    if is_streaming:
-                        # Record the exact first generated token used by
-                        # _compute_pytorch_prompt_logprobs when caching streaming prompt_logprobs
-                        # (persisting across an auto-mode pickle fallback on chunk 1), falling back
-                        # to sequence 0's first output token otherwise.
-                        gen_res_first_tok = (
-                            getattr(gen_res, "_cached_prompt_logprobs_first_token", None)
-                            if gen_res is not None
-                            else None
+                    already_sent = (worker_key, cid, seq_idx) in _CLIENT_PROMPT_LP_SENT
+                if is_streaming and (already_sent or (cid, seq_idx) in batch_prompt_lp_sent):
+                    # Streaming prompt_logprobs are cached on base_worker and re-attached to every
+                    # decode step, whereas the proxy's CompletionOutput retains prompt_logprobs after
+                    # the first chunk for this sequence_index. Strip the redundant prompt logprobs
+                    # (both wrapper_lp.prompt and direct res.prompt_logprobs) so chunks 2+ stay on
+                    # the fast encode path without resending megabytes of prompt LPs.
+                    if has_wrapper_prompt_lp:
+                        wrapper_perf = getattr(wrapped, "request_perf_metrics", None)
+                        if wrapper_perf:
+                            wrapped = ResponseWrapper(inner_rsp, None, wrapper_perf)
+                        else:
+                            wrapped = inner_rsp
+                    if has_direct_prompt_lp:
+                        wrapped = _strip_direct_prompt_logprobs_view(
+                            wrapped, inner_rsp, inner_res, ResponseWrapper
                         )
-                        if gen_res_first_tok is not None:
-                            cached_tok: int | None = int(gen_res_first_tok)
-                            with _GLOBAL_LOCK:
-                                _CLIENT_FIRST_GEN_TOKEN[(worker_key, cid)] = cached_tok
-                        else:
-                            with _GLOBAL_LOCK:
-                                cached_tok = _CLIENT_FIRST_GEN_TOKEN.get((worker_key, cid))
-                            if cached_tok is None and inner_res is not None:
-                                if inspected_res is None:
-                                    inspected_res = _inspect_result_no_mutate(inner_res)
-                                out_toks = getattr(inspected_res, "output_token_ids", None)
-                                if out_toks and out_toks[0]:
-                                    if seq_idx == 0:
-                                        cached_tok = int(out_toks[0][0])
-                                        with _GLOBAL_LOCK:
-                                            _CLIENT_FIRST_GEN_TOKEN[(worker_key, cid)] = cached_tok
-                                    else:
-                                        # When _cached_prompt_logprobs_first_token is absent and a
-                                        # non-zero sequence arrives first, seq_idx's first token may
-                                        # coincide with a top-k candidate of a seq-0-computed prompt
-                                        # logprobs tail. Only bind it as (cid, seq_idx)'s target
-                                        # when it does not contradict an unambiguous out-of-topk
-                                        # entry.
-                                        cand_tok = int(out_toks[0][0])
-                                        plp_prompt = getattr(wrapper_lp, "prompt", None)
-                                        last_entry = plp_prompt[-1] if plp_prompt else None
-                                        if isinstance(last_entry, Mapping):
-                                            if cand_tok in last_entry:
-                                                cand_entry = last_entry[cand_tok]
-                                                cand_rank = int(getattr(cand_entry, "rank", 0) or 0)
-                                                other_ranks = [
-                                                    int(getattr(v, "rank", 0) or 0)
-                                                    for k, v in last_entry.items()
-                                                    if int(k) != cand_tok
-                                                ]
-                                                other_out_of_topk = any(
-                                                    rk > len(last_entry) - 1 for rk in other_ranks
+                else:
+                    if has_wrapper_prompt_lp:
+                        if gen_res is not None and cid not in prompt_token_ids_by_client:
+                            gen_req = getattr(gen_res, "_generation_request", None)
+                            if gen_req is not None:
+                                try:
+                                    p_ids = getattr(gen_req, "prompt_token_ids", None)
+                                except RuntimeError:
+                                    p_ids = None
+                                if p_ids is not None:
+                                    prompt_token_ids_by_client[cid] = p_ids
+                        if is_streaming:
+                            # Record the exact first generated token used by
+                            # _compute_pytorch_prompt_logprobs when caching streaming prompt_logprobs
+                            # (persisting across an auto-mode pickle fallback on chunk 1), falling back
+                            # to sequence 0's first output token otherwise.
+                            gen_res_first_tok = (
+                                getattr(gen_res, "_cached_prompt_logprobs_first_token", None)
+                                if gen_res is not None
+                                else None
+                            )
+                            if gen_res_first_tok is not None:
+                                cached_tok: int | None = int(gen_res_first_tok)
+                                with _GLOBAL_LOCK:
+                                    _CLIENT_FIRST_GEN_TOKEN[(worker_key, cid)] = cached_tok
+                            else:
+                                with _GLOBAL_LOCK:
+                                    cached_tok = _CLIENT_FIRST_GEN_TOKEN.get((worker_key, cid))
+                                if cached_tok is None and inner_res is not None:
+                                    if inspected_res is None:
+                                        inspected_res = _inspect_result_no_mutate(inner_res)
+                                    out_toks = getattr(inspected_res, "output_token_ids", None)
+                                    if out_toks and out_toks[0]:
+                                        if seq_idx == 0:
+                                            cached_tok = int(out_toks[0][0])
+                                            with _GLOBAL_LOCK:
+                                                _CLIENT_FIRST_GEN_TOKEN[(worker_key, cid)] = (
+                                                    cached_tok
                                                 )
-                                                all_pos_ranks = [
-                                                    int(getattr(v, "rank", 0) or 0)
-                                                    for v in last_entry.values()
-                                                    if int(getattr(v, "rank", 0) or 0) > 0
-                                                ]
-                                                has_dup_rank = len(all_pos_ranks) != len(
-                                                    set(all_pos_ranks)
-                                                )
-                                                if not (
-                                                    cand_rank > 0
-                                                    and cand_rank <= len(last_entry) - 1
-                                                    and (other_out_of_topk or has_dup_rank)
-                                                ):
-                                                    first_gen_token_by_client[(cid, seq_idx)] = (
-                                                        cand_tok
-                                                    )
                                         else:
-                                            first_gen_token_by_client[(cid, seq_idx)] = cand_tok
-                        if cached_tok is not None:
-                            first_gen_token_by_client[cid] = cached_tok
-                    elif inner_res is not None:
-                        # Non-streaming requests do not cache prompt_logprobs across sequences: each
-                        # sequence computes its trailing prompt_logprobs entry against its own first
-                        # generated token, so record per-(cid, seq_idx) without touching the shared
-                        # streaming cache.
-                        if inspected_res is None:
-                            inspected_res = _inspect_result_no_mutate(inner_res)
-                        out_toks = getattr(inspected_res, "output_token_ids", None)
-                        if out_toks and out_toks[0]:
-                            first_gen_token_by_client[(cid, seq_idx)] = int(out_toks[0][0])
-                if is_streaming:
-                    batch_prompt_lp_sent.add((cid, seq_idx))
-                    prompt_lp_sent_by_lane.setdefault(fid, []).append((cid, seq_idx))
+                                            # When _cached_prompt_logprobs_first_token is absent and a
+                                            # non-zero sequence arrives first, seq_idx's first token may
+                                            # coincide with a top-k candidate of a seq-0-computed prompt
+                                            # logprobs tail. Only bind it as (cid, seq_idx)'s target
+                                            # when it does not contradict an unambiguous out-of-topk
+                                            # entry.
+                                            cand_tok = int(out_toks[0][0])
+                                            plp_prompt = getattr(wrapper_lp, "prompt", None)
+                                            last_entry = plp_prompt[-1] if plp_prompt else None
+                                            if isinstance(last_entry, Mapping):
+                                                if cand_tok in last_entry:
+                                                    cand_entry = last_entry[cand_tok]
+                                                    cand_rank = int(
+                                                        getattr(cand_entry, "rank", 0) or 0
+                                                    )
+                                                    other_ranks = [
+                                                        int(getattr(v, "rank", 0) or 0)
+                                                        for k, v in last_entry.items()
+                                                        if int(k) != cand_tok
+                                                    ]
+                                                    other_out_of_topk = any(
+                                                        rk > len(last_entry) - 1
+                                                        for rk in other_ranks
+                                                    )
+                                                    all_pos_ranks = [
+                                                        int(getattr(v, "rank", 0) or 0)
+                                                        for v in last_entry.values()
+                                                        if int(getattr(v, "rank", 0) or 0) > 0
+                                                    ]
+                                                    has_dup_rank = len(all_pos_ranks) != len(
+                                                        set(all_pos_ranks)
+                                                    )
+                                                    if not (
+                                                        cand_rank > 0
+                                                        and cand_rank <= len(last_entry) - 1
+                                                        and (other_out_of_topk or has_dup_rank)
+                                                    ):
+                                                        first_gen_token_by_client[
+                                                            (cid, seq_idx)
+                                                        ] = cand_tok
+                                            else:
+                                                first_gen_token_by_client[(cid, seq_idx)] = cand_tok
+                            if cached_tok is not None:
+                                first_gen_token_by_client[cid] = cached_tok
+                        elif inner_res is not None:
+                            # Non-streaming requests do not cache prompt_logprobs across sequences: each
+                            # sequence computes its trailing prompt_logprobs entry against its own first
+                            # generated token, so record per-(cid, seq_idx) without touching the shared
+                            # streaming cache.
+                            if inspected_res is None:
+                                inspected_res = _inspect_result_no_mutate(inner_res)
+                            out_toks = getattr(inspected_res, "output_token_ids", None)
+                            if out_toks and out_toks[0]:
+                                first_gen_token_by_client[(cid, seq_idx)] = int(out_toks[0][0])
+                    if is_streaming:
+                        batch_prompt_lp_sent.add((cid, seq_idx))
+                        prompt_lp_sent_by_lane.setdefault(fid, []).append((cid, seq_idx))
 
-        lane_list = by_lane.get(fid)
-        if lane_list is None:
-            by_lane[fid] = [wrapped]
-            orig_by_lane[fid] = [rsp]
-        else:
-            lane_list.append(wrapped)
-            orig_by_lane[fid].append(rsp)
-
-        # Defer dropping the worker's record until the lane's frame has been encoded and sent.
-        res_dict = getattr(inner_res, "__dict__", None) if inner_res is not None else None
-        is_serialized_cpp = isinstance(res_dict, dict) and isinstance(
-            res_dict.get("_result"), bytes
-        )
-        if inner_res is None:
-            is_final_flag = False
-            is_seq_final_flag = False
-            is_req_done = False
-        elif type(inner_res) is helpers.llm_result_cls:
-            assert isinstance(res_dict, dict)
-            is_final_flag = bool(res_dict.get("is_final", False))
-            if is_serialized_cpp:
-                is_seq_final_flag = bool(res_dict.get("is_sequence_final", False))
+            lane_list = by_lane.get(fid)
+            if lane_list is None:
+                by_lane[fid] = [wrapped]
+                orig_by_lane[fid] = [rsp]
             else:
-                inner_cpp_res = res_dict.get("_result")
-                is_seq_final_flag = bool(
-                    res_dict.get(
-                        "is_sequence_final",
-                        getattr(inner_cpp_res, "is_sequence_final", False)
-                        if inner_cpp_res is not None
-                        else False,
-                    )
-                )
-            is_req_done = bool(res_dict.get("is_request_done", is_final_flag))
-        elif is_serialized_cpp:
-            assert isinstance(res_dict, dict)
-            is_final_flag = bool(res_dict.get("is_final", False))
-            is_seq_final_flag = bool(res_dict.get("is_sequence_final", False))
-            is_req_done = bool(res_dict.get("is_request_done", is_final_flag))
-        else:
-            is_final_flag = bool(getattr(inner_res, "is_final", False))
-            is_seq_final_flag = bool(getattr(inner_res, "is_sequence_final", False))
-            is_req_done = bool(getattr(inner_res, "is_request_done", is_final_flag))
-        has_err = isinstance(wrapped, ErrorResponse) or (
-            hasattr(wrapped, "has_error") and bool(wrapped.has_error())
-        )
-        is_done = has_err or is_req_done
-        if not has_err and inner_res is not None:
-            # Record cumulative prior token counts per (cid, seq) before this chunk for
-            # streaming token_range / FinalInfo.usage accounting; committed only after send.
-            # Never deserialize serialized C++ bytes ahead of encode_step_responses_bytes so
-            # C++ encode_step_fast keeps its zero-deserialize fast path; for serialized C++
-            # streaming results, seed prior_tokens from committed state and read emitted counts
-            # back from the encoded frame columns after encode.
-            if stream_state.is_streaming and not _is_context_done_response(inner_res):
-                tok_counts = _extract_response_token_counts(inner_res)
-                lane_prior = prior_tokens_by_lane.setdefault(fid, {})
-                if tok_counts:
-                    lane_updates = token_updates_by_lane.setdefault(fid, [])
-                    for seq_num, n_toks in tok_counts:
-                        key_cs = (cid, seq_num)
-                        if key_cs in batch_emitted_tokens:
-                            prior_cnt = batch_emitted_tokens[key_cs]
-                        else:
-                            with _GLOBAL_LOCK:
-                                prior_cnt = stream_state.emitted_tokens.get(seq_num, 0)
-                        if key_cs not in lane_prior:
-                            lane_prior[key_cs] = prior_cnt
-                        new_total = n_toks if stream_state.is_beam else (prior_cnt + n_toks)
-                        batch_emitted_tokens[key_cs] = new_total
-                        lane_updates.append((cid, seq_num, new_total))
-                elif is_serialized_cpp:
-                    with _GLOBAL_LOCK:
-                        for seq_num, committed_cnt in stream_state.emitted_tokens.items():
-                            lane_prior.setdefault((cid, seq_num), committed_cnt)
-                    deferred_tok_cids_by_lane.setdefault(fid, set()).add(cid)
-            # On serialized C++ LlmResult, is_sequence_final lives inside _result bytes rather
-            # than __dict__. For multi-sequence (n > 1 or best_of > 1 non-beam) requests, an
-            # early-finishing sequence has is_final=False in __dict__ while is_sequence_final=True
-            # in _result; only apply zero-deserialize ctx_chunks suppression to serialized results
-            # when the request is known to be single-sequence or beam search.
-            may_be_seq_final = is_serialized_cpp and not _is_single_sequence_request(worker, cid)
-            is_non_final = (
-                not is_final_flag
-                and not is_seq_final_flag
-                and not is_req_done
-                and not may_be_seq_final
+                lane_list.append(wrapped)
+                orig_by_lane[fid].append(rsp)
+
+            # Defer dropping the worker's record until the lane's frame has been encoded and sent.
+            res_dict = getattr(inner_res, "__dict__", None) if inner_res is not None else None
+            is_serialized_cpp = isinstance(res_dict, dict) and isinstance(
+                res_dict.get("_result"), bytes
             )
-            if is_non_final:
-                ctx_stats = _read_ctx_chunk_stats_no_deserialize(inner_res)
-                if ctx_stats is not None:
-                    with _GLOBAL_LOCK:
-                        prev_committed = _CLIENT_CTX_CHUNKS_SENT.get((worker_key, cid))
-                    if prev_committed == ctx_stats and cid not in batch_ctx_chunks_sent:
-                        suppress_ctx_chunks_by_lane.setdefault(fid, set()).add(cid)
-                    else:
-                        if fid in suppress_ctx_chunks_by_lane:
-                            suppress_ctx_chunks_by_lane[fid].discard(cid)
-                        batch_ctx_chunks_sent[cid] = ctx_stats
-                        ctx_chunks_sent_by_lane.setdefault(fid, []).append((cid, ctx_stats))
-        if is_done:
-            done_cids_by_lane.setdefault(fid, []).append(cid)
+            if inner_res is None:
+                is_final_flag = False
+                is_seq_final_flag = False
+                is_req_done = False
+            elif type(inner_res) is helpers.llm_result_cls:
+                assert isinstance(res_dict, dict)
+                is_final_flag = bool(res_dict.get("is_final", False))
+                if is_serialized_cpp:
+                    is_seq_final_flag = bool(res_dict.get("is_sequence_final", False))
+                else:
+                    inner_cpp_res = res_dict.get("_result")
+                    is_seq_final_flag = bool(
+                        res_dict.get(
+                            "is_sequence_final",
+                            getattr(inner_cpp_res, "is_sequence_final", False)
+                            if inner_cpp_res is not None
+                            else False,
+                        )
+                    )
+                is_req_done = bool(res_dict.get("is_request_done", is_final_flag))
+            elif is_serialized_cpp:
+                assert isinstance(res_dict, dict)
+                is_final_flag = bool(res_dict.get("is_final", False))
+                is_seq_final_flag = bool(res_dict.get("is_sequence_final", False))
+                is_req_done = bool(res_dict.get("is_request_done", is_final_flag))
+            else:
+                is_final_flag = bool(getattr(inner_res, "is_final", False))
+                is_seq_final_flag = bool(getattr(inner_res, "is_sequence_final", False))
+                is_req_done = bool(getattr(inner_res, "is_request_done", is_final_flag))
+            has_err = isinstance(wrapped, ErrorResponse) or (
+                hasattr(wrapped, "has_error") and bool(wrapped.has_error())
+            )
+            is_done = has_err or is_req_done
+            if not has_err and inner_res is not None:
+                # Record cumulative prior token counts per (cid, seq) before this chunk for
+                # streaming token_range / FinalInfo.usage accounting; committed only after send.
+                # Never deserialize serialized C++ bytes ahead of encode_step_responses_bytes so
+                # C++ encode_step_fast keeps its zero-deserialize fast path; for serialized C++
+                # streaming results, seed prior_tokens from committed state and read emitted counts
+                # back from the encoded frame columns after encode.
+                if stream_state.is_streaming and not _is_context_done_response(inner_res):
+                    tok_counts = _extract_response_token_counts(inner_res)
+                    lane_prior = prior_tokens_by_lane.setdefault(fid, {})
+                    if tok_counts:
+                        lane_updates = token_updates_by_lane.setdefault(fid, [])
+                        for seq_num, n_toks in tok_counts:
+                            key_cs = (cid, seq_num)
+                            if key_cs in batch_emitted_tokens:
+                                prior_cnt = batch_emitted_tokens[key_cs]
+                            else:
+                                with _GLOBAL_LOCK:
+                                    prior_cnt = stream_state.emitted_tokens.get(seq_num, 0)
+                            if key_cs not in lane_prior:
+                                lane_prior[key_cs] = prior_cnt
+                            new_total = n_toks if stream_state.is_beam else (prior_cnt + n_toks)
+                            batch_emitted_tokens[key_cs] = new_total
+                            lane_updates.append((cid, seq_num, new_total))
+                    elif is_serialized_cpp:
+                        with _GLOBAL_LOCK:
+                            for seq_num, committed_cnt in stream_state.emitted_tokens.items():
+                                lane_prior.setdefault((cid, seq_num), committed_cnt)
+                        deferred_tok_cids_by_lane.setdefault(fid, set()).add(cid)
+                # On serialized C++ LlmResult, is_sequence_final lives inside _result bytes rather
+                # than __dict__. For multi-sequence (n > 1 or best_of > 1 non-beam) requests, an
+                # early-finishing sequence has is_final=False in __dict__ while is_sequence_final=True
+                # in _result; only apply zero-deserialize ctx_chunks suppression to serialized results
+                # when the request is known to be single-sequence or beam search.
+                may_be_seq_final = is_serialized_cpp and not _is_single_sequence_request(
+                    worker, cid
+                )
+                is_non_final = (
+                    not is_final_flag
+                    and not is_seq_final_flag
+                    and not is_req_done
+                    and not may_be_seq_final
+                )
+                if is_non_final:
+                    ctx_stats = _read_ctx_chunk_stats_no_deserialize(inner_res)
+                    if ctx_stats is not None:
+                        with _GLOBAL_LOCK:
+                            prev_committed = _CLIENT_CTX_CHUNKS_SENT.get((worker_key, cid))
+                        if prev_committed == ctx_stats and cid not in batch_ctx_chunks_sent:
+                            suppress_ctx_chunks_by_lane.setdefault(fid, set()).add(cid)
+                        else:
+                            if fid in suppress_ctx_chunks_by_lane:
+                                suppress_ctx_chunks_by_lane[fid].discard(cid)
+                            batch_ctx_chunks_sent[cid] = ctx_stats
+                            ctx_chunks_sent_by_lane.setdefault(fid, []).append((cid, ctx_stats))
+            if is_done:
+                done_cids_by_lane.setdefault(fid, []).append(cid)
+    except BaseException:
+        _release_remaining_responses(responses)
+        raise
 
     if not by_lane:
         return True
@@ -2193,9 +2590,13 @@ def worker_publish_responses(
     # Encode all touched lanes before sending any so an encoding error on a later lane
     # cleans up all written SHM segments without leaving earlier lanes half-published.
     encoded_lanes: list[tuple[int, bytes, list[ProtoMessage]]] = []
+    current_written_shm: list[ProtoMessage] = []
     emit_ts = time.monotonic_ns()
     try:
         for fid, lane_rsps in by_lane.items():
+            current_written_shm = []
+            smsg_bytes: bytes | None = None
+            written_shm: list[ProtoMessage] = []
             seq = lane_seqs[fid]
             lane_suppress = suppress_ctx_chunks_by_lane.get(fid)
             lane_beam = beam_cids_by_lane.get(fid)
@@ -2300,8 +2701,19 @@ def worker_publish_responses(
                         if fid in deferred_tok_cids_by_lane:
                             deferred_tok_cids_by_lane[fid].difference_update(bad_cids)
 
+                    lane_orig_rsps = orig_by_lane[fid]
+                    orig_by_wrapped_id = {
+                        id(wrapped_item): orig_item
+                        for wrapped_item, orig_item in zip(lane_rsps, lane_orig_rsps)
+                    }
+
                     def _isolate_item(orig_item: object, reason: str) -> object:
-                        err_rsp = _refuse_unsupported_response(worker, orig_item, reason)
+                        target_orig = orig_by_wrapped_id.get(id(orig_item), orig_item)
+                        try:
+                            err_rsp = _refuse_unsupported_response(worker, target_orig, reason)
+                        finally:
+                            released_orig_ids.add(id(orig_item))
+                            released_orig_ids.add(id(target_orig))
                         err_cid = getattr(err_rsp, "client_id", None)
                         if err_cid is not None:
                             err_cid_i = int(err_cid)
@@ -2311,7 +2723,6 @@ def worker_publish_responses(
                                 done_cids.append(err_cid_i)
                         return err_rsp
 
-                    lane_orig_rsps = orig_by_lane[fid]
                     repaired_rsps: list[object] = []
                     repaired_probe_sizes: list[int] = []
                     isolated_bad_cids: set[int] = set()
@@ -2377,6 +2788,24 @@ def worker_publish_responses(
                                 if cur_cid_i not in seen_err_cids:
                                     seen_err_cids.add(cur_cid_i)
                                     kept.append(cur_item)
+                            else:
+                                target_orig = orig_by_wrapped_id.get(id(cur_item), cur_item)
+                                if id(target_orig) not in released_orig_ids:
+                                    released_orig_ids.add(id(cur_item))
+                                    released_orig_ids.add(id(target_orig))
+                                    try:
+                                        release_undelivered_response(target_orig)
+                                    except (
+                                        KeyError,
+                                        ValueError,
+                                        TypeError,
+                                        OSError,
+                                        RuntimeError,
+                                    ) as rel_exc:
+                                        logger.warning(
+                                            "Could not release deduplicated response exports: %s",
+                                            rel_exc,
+                                        )
                         return kept
 
                     if not isolated_bad_cids and not is_os_error:
@@ -2423,6 +2852,9 @@ def worker_publish_responses(
                             victim_size = -1
                             for idx, cur_item in enumerate(repaired_rsps):
                                 if isinstance(cur_item, ErrorResponse):
+                                    continue
+                                cur_cid = getattr(cur_item, "client_id", None)
+                                if cur_cid is not None and int(cur_cid) in isolated_bad_cids:
                                     continue
                                 item_size = repaired_probe_sizes[idx]
                                 if item_size >= victim_size:
@@ -2529,6 +2961,9 @@ def worker_publish_responses(
                                     effective_max_tokens_by_client=lane_eff_max,
                                     prior_token_counts=lane_prior,
                                 )
+            current_written_shm = written_shm
+            if smsg_bytes is None:
+                raise RuntimeError(f"No response frame was encoded for lane {fid}")
             deferred_cids = deferred_tok_cids_by_lane.get(fid)
             if deferred_cids:
                 deferred_updates = _extract_frame_token_updates(
@@ -2540,6 +2975,7 @@ def worker_publish_responses(
                 if deferred_updates:
                     token_updates_by_lane.setdefault(fid, []).extend(deferred_updates)
             encoded_lanes.append((fid, smsg_bytes, written_shm))
+            current_written_shm = []
     except BaseException:
         with _GLOBAL_LOCK:
             _rollback_encode_counters_locked(lane_seqs, iter_num)
@@ -2549,18 +2985,31 @@ def worker_publish_responses(
         for _fid, _smsg_bytes, written_shm in encoded_lanes:
             if written_shm:
                 unlink_untracked_shm(written_shm)
+        if current_written_shm:
+            unlink_untracked_shm(current_written_shm)
+        for lane_orig_rsps in orig_by_lane.values():
+            _release_remaining_responses(lane_orig_rsps)
         raise
 
     any_lane_sent = False
     for idx, (fid, smsg_bytes, written_shm) in enumerate(encoded_lanes):
         sent = 0
+        delivered_flag = [False]
+        prev_delivered_flag = getattr(_SEND_DELIVERED, "flag", None)
+        _SEND_DELIVERED.flag = delivered_flag
         try:
             target_q = lanes[fid] if lanes is not None else worker.result_queue
             sent = send_raw_proto(
-                target_q, ChannelTag.SERVER_MESSAGE, fid, smsg_bytes, strict=strict
+                target_q,
+                ChannelTag.SERVER_MESSAGE,
+                fid,
+                smsg_bytes,
+                strict=strict,
+                **({"timeout_ms": config.bounded_send_timeout_ms} if config is not None else {}),
             )
         except BaseException:
-            unsent_lanes = encoded_lanes[idx:] if sent == 0 else encoded_lanes[idx + 1 :]
+            lane_delivered = sent != 0 or delivered_flag[0]
+            unsent_lanes = encoded_lanes[idx + 1 :] if lane_delivered else encoded_lanes[idx:]
             with _GLOBAL_LOCK:
                 for rem_fid, _rem_bytes, _rem_shm in unsent_lanes:
                     rem_seq = lane_seqs[rem_fid]
@@ -2569,17 +3018,18 @@ def worker_publish_responses(
                             _WORKER_FRAME_SEQ.pop(rem_fid, None)
                         else:
                             _WORKER_FRAME_SEQ[rem_fid] = rem_seq - 1
-                if not any_lane_sent and sent == 0 and _WORKER_ITER_COUNTER == iter_num:
+                if not any_lane_sent and not lane_delivered and _WORKER_ITER_COUNTER == iter_num:
                     _WORKER_ITER_COUNTER = iter_num - 1
                 for rem_fid, _rem_bytes, _rem_shm in encoded_lanes[idx:]:
                     for cid in done_cids_by_lane.get(rem_fid, ()):
                         _clear_client_prompt_lp_state_locked(worker_key, cid)
-            if sent == 0 and written_shm:
-                unlink_untracked_shm(written_shm)
-            for _rem_fid, _rem_bytes, rem_shm in encoded_lanes[idx + 1 :]:
+            for _rem_fid, rem_bytes, rem_shm in unsent_lanes:
                 if rem_shm:
                     unlink_untracked_shm(rem_shm)
+                _release_frame_exports(rem_bytes)
             raise
+        finally:
+            _SEND_DELIVERED.flag = prev_delivered_flag
         if sent == 0:
             done_cids = done_cids_by_lane.get(fid, ())
             logger.warning(
@@ -2605,6 +3055,7 @@ def worker_publish_responses(
                     _clear_client_prompt_lp_state_locked(worker_key, cid)
             if written_shm:
                 unlink_untracked_shm(written_shm)
+            _release_frame_exports(smsg_bytes)
             pop_result = getattr(worker, "_pop_result", None)
             if callable(pop_result):
                 for cid in done_cids:

@@ -43,6 +43,7 @@ from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     GenTransferStatus,
     KvCacheTransceiver,
     is_gen_only_no_context_benchmark,
+    validate_transfer_mapping,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     supports_context_first_bf16,
@@ -56,6 +57,7 @@ from tensorrt_llm._torch.disaggregation.native.retirement import (
     RetirementDeadline,
 )
 from tensorrt_llm._torch.disaggregation.native.transfer import (
+    RankInfoRegistration,
     ReceiveAdmissionFenced,
     RxSession,
     TransferWorker,
@@ -423,7 +425,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     # Helix GEN idle probe; _init_sync_policy sets the instance value.
     _gen_idle_probe: bool = False
     _gen_deferred_receives: int = 0
-    _pending_rank_info_admissions: Optional[dict[int, tuple[LlmRequest, Optional[str]]]] = None
+    _pending_rank_info_admissions: (
+        dict[int, tuple[LlmRequest, RankInfoRegistration | str | None]] | None
+    ) = None
     _rank_info_start_failures: Optional[dict[int, LlmRequest]] = None
 
     @property
@@ -943,7 +947,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._recv_sessions.clear()
         self._recv_reqs.clear()
         if self._pending_rank_info_admissions is not None:
-            self._pending_rank_info_admissions.clear()
+            for rid in list(self._pending_rank_info_admissions):
+                self._drop_rank_info_admission(rid)
         self._rank_info_start_failures = None
 
     def __enter__(self):
@@ -1808,6 +1813,28 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Whether any send session, including a partial one, awaits retirement."""
         return bool(self._send_sessions)
 
+    def is_forward_hot_reload_idle(self) -> bool:
+        """Whether every local transfer and cancelled admission has retired.
+
+        A forward hot reload retires CUDA graphs and may scrub KV pages, so no
+        transfer session, cancelled receive (and its fence) or pending
+        cancellation intent may still own pool memory or await a peer.
+        """
+        return not (
+            self._send_sessions
+            or self._recv_sessions
+            or self._send_reqs
+            or self._recv_reqs
+            or self._wait_reqs
+            or self._gen_deferred_receives
+            or getattr(self, "_cancelled_receive_fences", None)
+            or self._cancelled_gen_receives
+            or self._fatal_gen_admissions
+            or self._receive_cancellation_intents
+            or self._pending_rank_info_admissions
+            or self._rank_info_start_failures
+        )
+
     def has_inflight_transfer(self, req: LlmRequest) -> bool:
         """Whether a transfer session or cancelled admission fence retains resources."""
         rid = get_unique_rid(req)
@@ -2076,8 +2103,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     "resources remain active"
                 )
 
+    def _drain_rank_info_replies(self) -> None:
+        # CTX can still reply after the last receive has left the coordinator.
+        worker = getattr(self, "_transfer_worker", None)
+        if worker is not None:
+            worker.drain_rank_info_replies()
+
     def reap_sync_receives(self) -> bool:
         """Retry close for synchronous receives left open by the blocking call."""
+        self._drain_rank_info_replies()
         retired = False
         for rid, session in list(self._recv_sessions.items()):
             if self._retirement_blocked(session) or session.close() is False:
@@ -2152,14 +2186,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         pending = self._pending_rank_info_admissions
         if pending is not None:
             if rid not in pending:
-                error = None
-                try:
-                    self._transfer_worker.prepare_rank_info(req)
-                except Exception as exc:
-                    # Network/decoding failures must also reach the symmetric
-                    # poll instead of skipping a collective on this rank.
-                    error = str(exc)
-                pending[rid] = (req, error)
+                pending[rid] = (req, self._begin_rank_info_admission(req))
                 req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
             return
         try:
@@ -2174,13 +2201,48 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._rank_info_start_failures[rid] = req
         req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
 
+    def _begin_rank_info_admission(self, req: LlmRequest) -> RankInfoRegistration | str | None:
+        try:
+            return self._transfer_worker.begin_rank_info(req)
+        except Exception as exc:
+            return str(exc)
+
+    def _drop_rank_info_admission(self, rid: int) -> tuple[LlmRequest, str | None] | None:
+        pending = self._pending_rank_info_admissions
+        if pending is None or rid not in pending:
+            return None
+        req, admission = pending.pop(rid)
+        if isinstance(admission, RankInfoRegistration):
+            admission.release()
+            return req, admission.error
+        return req, admission
+
     def _poll_rank_info_admissions(self, local_done: list[int]) -> tuple[list[int], list[int]]:
         pending = self._pending_rank_info_admissions
         if pending is None:
             return self._gen_consensus(local_done), []
+        # Advance each CTX handshake once. A missing vote defers only its own requests.
+        finished: dict[RankInfoRegistration, bool] = {}
+        local_admissions: dict[int, str | None] = {}
+        recovery = getattr(self, "_agent_recovery", False)
+        for rid, (req, admission) in pending.items():
+            if recovery and admission is None:
+                # Recovery can invalidate a local success while a remote rank is still voting.
+                admission = self._begin_rank_info_admission(req)
+                if admission is not None:
+                    pending[rid] = (req, admission)
+            if isinstance(admission, RankInfoRegistration):
+                if admission not in finished:
+                    finished[admission] = admission.poll()
+                if not finished[admission]:
+                    continue
+                admission.release()
+                admission = admission.error
+                pending[rid] = (req, admission)
+            local_admissions[rid] = admission
         # Piggyback on the existing status collective, including ranks whose
         # CUDA fence has not admitted any local receive yet.
-        local = (local_done, {rid: error for rid, (_, error) in pending.items()})
+        local = (local_done, local_admissions)
         group_cancel = self.supports_group_receive_cancellation()
         if group_cancel:
             local += (self._cancelled_gen_receive_snapshot(),)
@@ -2425,6 +2487,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
+        self._drain_rank_info_replies()
         if not self._ever_had_recv_session and not self._gen_need_sync:
             return GenTransferStatus([], [], [])
         if self._gen_idle_agreed:
@@ -2862,9 +2925,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         local_id = req.py_request_id
         record = None
         if group_cancel:
-            admission = None
-            if self._pending_rank_info_admissions is not None:
-                admission = self._pending_rank_info_admissions.pop(rid, None)
+            admission = self._drop_rank_info_admission(rid)
             records = self._cancelled_gen_receives
             if rid not in records:
                 session = self._recv_sessions.get(rid)
@@ -3172,8 +3233,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             return req.py_kv_receive_cancel_outcome is not None
 
         # A pending admission has not published any destination.
-        if self._pending_rank_info_admissions is not None:
-            self._pending_rank_info_admissions.pop(rid, None)
+        self._drop_rank_info_admission(rid)
 
         # Not yet started (generation-first wait queue).
         self._wait_reqs.pop(rid, None)
@@ -3342,12 +3402,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     def _check_compatible(self):
         m = self._mapping
-        if m.cp_size != 1 and not m.has_cp_helix():
-            raise ValueError(
-                f"KvCacheTransceiverV2: _check_compatible: unsupported context parallelism "
-                f"(cp_size={m.cp_size}, cp_type={m.cp_config.get('cp_type')}); "
-                f"only cp_size == 1 or helix CP is supported"
-            )
+        validate_transfer_mapping(m)
         # Under attention-DP the gen-side completion consensus spans the helix CP
         # ranks of a DP group, so they must admit the same gen-init requests in
         # the same iteration. The pp=1 executor loops align that admission

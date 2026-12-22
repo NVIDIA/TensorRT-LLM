@@ -128,11 +128,33 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.fused_sigmo
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.silu_and_mul_rows import (
     silu_and_mul_rows,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.draft_continue_rows__decode import (
+    draft_continue_select,
+    draft_rows_gather,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_canonical_selection import (
     qsa_canonical_selection,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_expand_block_indices import (
     qsa_expand_block_indices,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_fp8_pages_to_bf16__prefill import (
+    qsa_fp8_pages_to_bf16,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_cute__prefill import (
+    qsa_index_scores_prefill,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_cute__prefill import (
+    supports as _index_scores_cute_supports,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_groups_cute__decode import (
+    index_scores_groups as index_scores_groups_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_groups_cute__decode import (
+    serves as _index_groups_cute_serves,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_split_plan__decode import (
+    index_split_plan,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_mtp_reuse_topk import (
     qsa_mtp_reuse_topk,
@@ -144,8 +166,17 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_in
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_scores import (
     _takes_visible_split as _scores_take_visible_split,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_index_store__stable_jit import (
+    qsa_paged_index_store,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_kv_store__stable_jit import (
+    qsa_paged_kv_store,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa__stable_jit import (
+    qsa_paged_sparse_gqa,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sparse_gqa_nvfp4 import (
     qsa_paged_sparse_gqa_nvfp4,
@@ -163,6 +194,25 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_rollback
     qsa_rollback_gather,
     qsa_rollback_restore,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_grouped_cute__decode import (
+    qsa_sparse_gqa_grouped_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_rowtile__prefill import (
+    qsa_sparse_gqa_rowtile,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_sparse_gqa_splitk_cute__decode import (
+    qsa_sparse_gqa_splitk_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_spec_step_metadata__decode import (
+    SpecStepMetadataPrologue,
+    take_step_positions,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_cluster__decode import (
+    qsa_topk_expand_cluster,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_cluster__decode import (
+    supports as _topk_expand_cluster_supports,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (
     orders_rows as _topk_expand_orders_rows,
 )
@@ -172,12 +222,62 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_exp
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_expand_decode import (
     supports as _topk_expand_supports,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_rows_cute__prefill import (
+    qsa_topk_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_rows_cute__prefill import (
+    supports as _topk_rows_supports,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_topk_select import (
     qsa_topk_select,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_triton_kernels__stable_jit import (
+    splitk_launch_config as _gqa_splitk_config,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_triton_kernels__stable_jit import (
+    warm_decode_buckets,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qwen4_exp_attn_decode_prologue__decode import (
+    qwen4_exp_attn_decode_prologue,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.spec_rollback_begin__verify import (
+    spec_rollback_begin,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.spec_rollback_commit import (
     spec_rollback_commit,
     spec_rollback_stage,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.lamport_allgather__index_split import (
+    build as _selection_lamport_build,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.lamport_allgather__index_split import (
+    lamport_allgather,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.mnnvl_allreduce__tp_sum import (
+    mnnvl_tp_sum,
+    mnnvl_workspace_args,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.embedding.embed_rows__decode import (
+    embed_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm__decode import (
+    low_m_bf16_mm,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
+    MAX_ROWS as _HC_ROWS_TC_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
+    qwen4_exp_hc_decode_rows_first,
+    qwen4_exp_hc_decode_rows_mix,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_tc_first__decode import (
+    MAX_ROWS as _HC_TC_FIRST_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_tc_first__decode import (
+    precompile as hc_tc_first_precompile,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_tc_first__decode import (
+    qwen4_exp_hc_decode_tc_first,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_rescale_tc import (
     BK as _HC_RESCALE_BK,
@@ -209,8 +309,37 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gat
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_post_inject import (
     qwen4_exp_post_inject,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_block_scale_moe_runner__cached_dispatch import (  # noqa: E501
+    fp8_block_scale_moe_runner,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fused_sigmoid_gate_mul_add import (
     fused_sigmoid_gate_mul_add,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_front_router_quant__decode import (
+    MAX_ROWS as _MOE_FRONT_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_front_router_quant__decode import (
+    moe_front_router_quant,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_prefill_grouped__prefill import (
+    moe_prefill_grouped,
+    prefill_grouped_ready,
+    warm_prefill_grouped,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    MAX_ROWS as _MOE_TPB_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    BlockExperts as _BlockExperts,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    SharedBlocks as _TpbShared,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_tpb_decode__decode import (
+    moe_tpb_decode,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.mtp_moe_combine_inject__decode import (
+    mtp_moe_combine_inject,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.renorm_moe_routing_op import (
     renorm_moe_routing_op,
@@ -231,20 +360,58 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.bf16_to_f
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.fp8_quantize_1x128 import (
     fp8_quantize_1x128,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_token_major__verify import (
+    causal_conv1d_token_major,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_update import (
     causal_conv1d_update,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.cu_seqlens_from_seq_lens import (
     cu_seqlens_from_seq_lens,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    INPLACE_MAX_TOKENS as _GDN_INPLACE_MAX_TOKENS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    _chunk_carried as _gdn_chunk_carried,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    _chunk_cp_inplace as _gdn_chunk_cp_inplace,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    _reaches_cp as _gdn_reaches_cp,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.flashinfer_chunk_gated_delta_rule__inplace import (
+    chunk_split_first_pass,
+    cp_chunk_len_for,
+    flashinfer_chunk_gated_delta_rule,
+    split_takes_cp,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    GEOMETRIES as _GDN_REPLAY_CUTE_GEOMETRIES,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    conv_fold_supported as gdn_conv_fold_supported,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    gdn_cached_replay_cute,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify import (
+    precompile as gdn_replay_precompile,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_decode_rows_gated_norm import (
     gdn_decode_rows,
     gdn_decode_rows_gated_norm,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_inforward_tail import (
+    gdn_inforward_conv_swap,
+    gdn_inforward_tail,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (
     gdn_prefill_conv_post,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
@@ -271,86 +438,15 @@ from .._vision import QwenMultimodalModel, QwenTokenEmbedding
 from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
-from .ops.attention.draft_continue_rows__decode import draft_continue_select, draft_rows_gather
-from .ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
-from .ops.attention.qsa_index_scores_cute__prefill import qsa_index_scores_prefill
-from .ops.attention.qsa_index_scores_cute__prefill import supports as _index_scores_cute_supports
-from .ops.attention.qsa_index_scores_groups_cute__decode import (
-    index_scores_groups as index_scores_groups_cute,
-)
-from .ops.attention.qsa_index_scores_groups_cute__decode import serves as _index_groups_cute_serves
-from .ops.attention.qsa_index_split_plan__decode import index_split_plan
-from .ops.attention.qsa_paged_index_store import qsa_paged_index_store
-from .ops.attention.qsa_paged_kv_store import qsa_paged_kv_store
-from .ops.attention.qsa_paged_sparse_gqa import qsa_paged_sparse_gqa
-from .ops.attention.qsa_sparse_gqa_grouped_cute__decode import qsa_sparse_gqa_grouped_cute
-from .ops.attention.qsa_sparse_gqa_rowtile__prefill import qsa_sparse_gqa_rowtile
-from .ops.attention.qsa_sparse_gqa_splitk_cute__decode import qsa_sparse_gqa_splitk_cute
-from .ops.attention.qsa_spec_step_metadata__decode import (
-    SpecStepMetadataPrologue,
-    take_step_positions,
-)
-from .ops.attention.qsa_topk_expand_cluster__decode import qsa_topk_expand_cluster
-from .ops.attention.qsa_topk_expand_cluster__decode import supports as _topk_expand_cluster_supports
-from .ops.attention.qsa_topk_rows_cute__prefill import qsa_topk_rows
-from .ops.attention.qsa_topk_rows_cute__prefill import supports as _topk_rows_supports
-from .ops.attention.qsa_triton_kernels__stable_jit import splitk_launch_config as _gqa_splitk_config
-from .ops.attention.qsa_triton_kernels__stable_jit import warm_decode_buckets
-from .ops.attention.qwen4_exp_attn_decode_prologue__decode import qwen4_exp_attn_decode_prologue
-from .ops.attention.spec_rollback_begin__verify import spec_rollback_begin
 from .ops.comm.hc_allreduce_inject_norm__tp_sum import fits as _hc_ar_inject_operands_fit
 from .ops.comm.hc_allreduce_inject_norm__tp_sum import hc_allreduce_inject_norm
-from .ops.comm.lamport_allgather__index_split import build as _selection_lamport_build
-from .ops.comm.lamport_allgather__index_split import lamport_allgather
-from .ops.comm.mnnvl_allreduce__tp_sum import mnnvl_tp_sum, mnnvl_workspace_args
 from .ops.comm.moe_a2a__dp_dispatch_combine import build_strategy as _build_moe_a2a
 from .ops.comm.moe_a2a__dp_dispatch_combine import moe_a2a_combine, moe_a2a_dispatch
-from .ops.embedding.embed_rows__decode import embed_rows
-from .ops.gemm.low_m_bf16_mm__decode import low_m_bf16_mm
-from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import MAX_ROWS as _HC_ROWS_TC_ROWS
-from .ops.hc.qwen4_exp_hc_decode_rows_tc__decode import (
-    qwen4_exp_hc_decode_rows_first,
-    qwen4_exp_hc_decode_rows_mix,
-)
-from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import MAX_ROWS as _HC_TC_FIRST_ROWS
-from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import precompile as hc_tc_first_precompile
-from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import qwen4_exp_hc_decode_tc_first
-from .ops.moe.fp8_block_scale_moe_runner import (
-    fp8_block_scale_moe_front,
-    fp8_block_scale_moe_runner,
-)
-from .ops.moe.moe_front_router_quant__decode import MAX_ROWS as _MOE_FRONT_ROWS
-from .ops.moe.moe_front_router_quant__decode import moe_front_router_quant
-from .ops.moe.moe_prefill_grouped__prefill import (
-    moe_prefill_grouped,
-    prefill_grouped_ready,
-    warm_prefill_grouped,
-)
-from .ops.moe.moe_tpb_decode__decode import MAX_ROWS as _MOE_TPB_ROWS
-from .ops.moe.moe_tpb_decode__decode import BlockExperts as _BlockExperts
-from .ops.moe.moe_tpb_decode__decode import SharedBlocks as _TpbShared
-from .ops.moe.moe_tpb_decode__decode import moe_tpb_decode
-from .ops.moe.mtp_moe_combine_inject__decode import mtp_moe_combine_inject
-from .ops.ssm.causal_conv1d_token_major__verify import causal_conv1d_token_major
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import INPLACE_MAX_TOKENS as _GDN_INPLACE_MAX_TOKENS
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import _chunk_carried as _gdn_chunk_carried
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import _chunk_cp_inplace as _gdn_chunk_cp_inplace
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import _reaches_cp as _gdn_reaches_cp
-from .ops.ssm.flashinfer_chunk_gated_delta_rule import (
-    chunk_split_first_pass,
-    cp_chunk_len_for,
-    flashinfer_chunk_gated_delta_rule,
-    split_takes_cp,
-)
-from .ops.ssm.gdn_cached_replay_cute__verify import GEOMETRIES as _GDN_REPLAY_CUTE_GEOMETRIES
-from .ops.ssm.gdn_cached_replay_cute__verify import conv_fold_supported as gdn_conv_fold_supported
-from .ops.ssm.gdn_cached_replay_cute__verify import gdn_cached_replay_cute
-from .ops.ssm.gdn_cached_replay_cute__verify import precompile as gdn_replay_precompile
+from .ops.moe.fp8_block_scale_moe_front import fp8_block_scale_moe_front
 from .ops.ssm.gdn_in_proj_conv__verify import CONV_DIM as _GDN_IN_PROJ_CONV_DIM
 from .ops.ssm.gdn_in_proj_conv__verify import N_OUT as _GDN_IN_PROJ_N_OUT
 from .ops.ssm.gdn_in_proj_conv__verify import fused_tactic as _gdn_in_proj_conv_fused_tactic
 from .ops.ssm.gdn_in_proj_conv__verify import gdn_in_proj_conv
-from .ops.ssm.gdn_inforward_tail import gdn_inforward_conv_swap, gdn_inforward_tail
 
 # `moe_config.backend` requests served by the trunk's routed experts (`fp8_block_scale_moe_runner`).
 _TRUNK_MOE_BACKENDS = ("AUTO", "TRTLLM")
@@ -516,7 +612,7 @@ _GDN_CONV_PDL_WAIT = get_env_enable_pdl()
 #: Whether a decode step's QSA index scoring (`_decode_index_selection`) launches with PDL: its
 #: kernels wait before their first read and the decode prologue triggers at its start.
 _INDEX_SCORES_PDL = get_env_enable_pdl()
-#: Request groups (this rank's share) from which verify index scoring takes this target's CuTe
+#: Request groups (this rank's share) from which verify index scoring takes the CuTe
 #: kernel (`qsa_index_scores_groups_cute__decode`) over the family's Triton one. It sums in another
 #: order (~7e-8 relative), so a row's top-k can differ only at a near-tie.
 _INDEX_SCORES_CUTE_MIN_GROUPS = 8
@@ -1543,7 +1639,12 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         Per-row conv windows feed `update_mamba_states`; the recurrent state uses cached replay."""
         _pool.require(
             cm,
-            ("is_speculative", "mamba_layer_cache", "get_replay_state_update_metadata"),
+            (
+                "is_speculative",
+                "mamba_layer_cache",
+                "get_replay_state_update_metadata",
+                "gdn_verify_mode",
+            ),
             "binds the verify step's per-step state buffers and replay metadata",
         )
         assert cm.is_speculative(), (
@@ -1562,7 +1663,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
                 "(TRTLLM_USE_GDN_REPLAY=0), which this target does not assemble; leave "
                 "TRTLLM_USE_GDN_REPLAY unset for the cached replay"
             )
-        assert not getattr(cm, "use_gdn_flashinfer_ring_replay", False), (
+        assert cm.gdn_verify_mode is not GDNVerifyMode.FLASHINFER_RING_REPLAY, (
             "the manager laid its replay history out for the FlashInfer ring kernel; this "
             "target runs the double-buffered Triton cached replay"
         )
@@ -4194,7 +4295,7 @@ class PrefillTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._step: _PrefillStep | None = None
-        # `_attn_dispatch` by (rows, score-table width).
+        # `_attn_dispatch` by (rows, score-table width, pool dtype).
         self._attn_dispatch_memo: dict = {}
         self._coords_buf: torch.Tensor | None = None
         # Keyed CUDA graphs on short buckets; a key without a graph runs the eager core.
@@ -4245,7 +4346,9 @@ class PrefillTarget:
             and self._sequence_parallel[1] == 2
             and _own_ipc(core)
         ):
-            from .ops.comm.ce_exchange__sp_pair import CopyEngineExchange
+            from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.comm.ce_exchange__sp_pair import (
+                CopyEngineExchange,
+            )
 
             rows = -(-core.max_num_tokens // 2)
             self._ce_exchange = CopyEngineExchange.create(core.mapping, rows * core.hidden * 2)
@@ -4415,12 +4518,12 @@ class PrefillTarget:
             return self._reduce_overlapped(attn_out, L.o)
         return self._block_sum(cublas_mm(attn_out, L.o))
 
-    def _attn_dispatch(self, rows: int, width: int) -> tuple:
+    def _attn_dispatch(self, rows: int, width: int, kv_dtype: torch.dtype) -> tuple:
         """The sparse context path's launch choices that depend on its row count.
 
         A `T`-row graph is bitwise the eager break only where these match the `n` rows'."""
         memo = self._attn_dispatch_memo
-        hit = memo.get((rows, width))
+        hit = memo.get((rows, width, kv_dtype))
         if hit is not None:
             return hit
         core = self.core
@@ -4428,7 +4531,7 @@ class PrefillTarget:
         q = torch.empty((rows, core.index_heads, core.index_head_dim), device="meta")
         scores = torch.empty((rows, width), device="meta")
         heads_kv = core.heads_kv
-        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel)
+        gqa = "pair" if rows * heads_kv > 512 else _gqa_splitk_config(rows, heads_kv, sel, kv_dtype)
         topk = torch.empty((rows, core.block_topk), dtype=torch.int32, device="meta")
         hit = (
             _scores_take_visible_split(q, True, False),
@@ -4437,7 +4540,7 @@ class PrefillTarget:
             _topk_expand_supports(scores),
             gqa,
         )
-        memo[(rows, width)] = hit
+        memo[(rows, width, kv_dtype)] = hit
         return hit
 
     def _attn_graph_key(self, proj, proj_qkv, index_scratch, attn_out, i):
@@ -4462,8 +4565,8 @@ class PrefillTarget:
             return None
         block_table = step.qsa[6]
         width = block_table.shape[1] * step.qsa[7] // core.compress_ratio
-        dispatch = self._attn_dispatch(n, width)
-        if dispatch != self._attn_dispatch(rows, width):
+        dispatch = self._attn_dispatch(n, width, kv.k.dtype)
+        if dispatch != self._attn_dispatch(rows, width, kv.k.dtype):
             return None
         pools = core._bound.pools
         return (
@@ -5814,6 +5917,8 @@ class DecodeTarget:
         self._layers = _layer_views(core)
         self._stack = _stack_views(core)
         self._index_split = _index_split_group(core)
+        # `rows_per_request` values whose draft-extend grouped geometry the draft step compiled.
+        self._draft_extend_warmed: set[int] = set()
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -6504,6 +6609,18 @@ class DecodeTarget:
                 ),
                 [n, core.q_width],
             )
+            if cont is not None and p not in self._draft_extend_warmed:
+                # A draft-extend step sends its generation rows to the grouped kernel ungated,
+                # `p` a request, over this pool and with this packed q's strides, while this step
+                # attends one row a request: compile that geometry here, where warm-up runs.
+                q_rows = _packed_q(core, qkv)
+                sel_rows = selected.new_empty([rows, selected.shape[1]])
+                if _grouped_takes(kv, q_rows, sel_rows, p):
+                    qsa_sparse_gqa_grouped_cute.warm(
+                        q_rows, kv.k, kv.v, block_table, sel_rows, req_idx, tokens_per_block,
+                        core.softmax_scale, p,
+                    )  # fmt: skip
+                    self._draft_extend_warmed.add(p)
         else:
             attn = thop_attention(
                 q=qkv,
@@ -6942,6 +7059,8 @@ class ModelingV2Qwen38FlashNextFp8Sm10xDefault(
 
         `route` calls it once the GPU, `layout` (routing's `_LAYOUTS`) and draft path match,
         so `auto` falls back to the built-in implementation instead of failing later."""
+        if layout in ("tep8", "dep16", "dep32"):
+            raise NoTarget(f"{layout} is served by the NVFP4 target only")
         cfg = model_config.pretrained_config
         text = getattr(cfg, "text_config", None)
         vision = getattr(cfg, "vision_config", None)

@@ -512,7 +512,9 @@ def test_sleep_keeps_selected_sparse_v2_manager(algorithm: str) -> None:
         sparse_attention_config=SimpleNamespace(algorithm=algorithm),
     )
 
-    manager = util_module.get_sparse_attn_kv_cache_manager(
+    from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
+
+    manager = get_sparse_attn_kv_cache_manager(
         model_config.sparse_attention_config, use_kv_cache_manager_v2=True
     )
     assert issubclass(manager, KVCacheManagerV2)
@@ -877,7 +879,9 @@ def _make_kv_cache_creator(disable_overlap_scheduler: bool, is_v2: bool = True) 
     )
     # Short-circuit the post-construction max_seq_len fixup.
     c._skip_est = True
-    c._get_model_kv_cache_manager_cls = Mock(return_value=Mock())
+    c._get_model_kv_cache_manager_cls = Mock(
+        return_value=KVCacheManagerV2 if is_v2 else KVCacheManager
+    )
     c._should_create_separate_draft_kv_cache = Mock(return_value=False)
     c._enable_kv_cache_stats = Mock(return_value=False)
     return c
@@ -1173,18 +1177,19 @@ def test_resource_factory_rejects_live_slots_before_rebinding(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "is_disagg, role, enable_adp, expected_probe",
+    "is_disagg, role, enable_adp, expected_probe, native_admission",
     [
-        (True, "context", False, True),
-        (True, "generation", False, False),
-        (True, "context", True, False),
-        (False, "context", False, False),
+        (True, "context", False, True, False),
+        (True, "generation", False, False, True),
+        (True, "context", True, False, False),
+        (False, "context", False, False, True),
     ],
 )
 def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
-    monkeypatch, is_disagg, role, enable_adp, expected_probe
+    monkeypatch, is_disagg, role, enable_adp, expected_probe, native_admission
 ):
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, ContextChunkCapConfig
 
     captured = {}
@@ -1213,6 +1218,8 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
             )
         ),
     )
+    if native_admission:
+        engine.model.runtime_hooks = RuntimeHooks(native_generation_admission=True)
     cap = ContextChunkCapConfig(max_tokens_per_request=4096, min_waiting_requests=12)
     scheduler_config = SchedulerConfig(
         use_python_scheduler=True,
@@ -1242,3 +1249,67 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
     )
     assert captured["context_chunk_cap"] == cap
     assert captured["context_demotion_probe"] is expected_probe
+    assert captured["native_generation_admission"] is native_admission
+
+
+@pytest.mark.parametrize(
+    "connector_config",
+    [
+        None,
+        {"connector": "mooncake-store"},
+        {"connector": "mooncake-store", "admission_query": {}},
+        {"connector": "mooncake-store", "admission_query": {"max_uncharged_parks": 2}},
+    ],
+    ids=["no_connector", "unset", "booking_only", "parks"],
+)
+def test_v2_scheduler_wiring_admission_query(monkeypatch, connector_config):
+    """kv_connector_config.admission_query reaches the V2 scheduler through the resource factory."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import KvCacheConnectorAdmissionConfig, KvCacheConnectorConfig
+
+    captured = {}
+
+    class _FakeScheduler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    kv_mgr = object.__new__(KVCacheManagerV2)
+    kv_mgr.enable_block_reuse = False
+    kv_mgr.enable_joint_kv_cache_reuse = False
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", _FakeScheduler)
+    monkeypatch.setattr(util_module, "create_kv_cache_transceiver", Mock(return_value=None))
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+    llm_args = SimpleNamespace(
+        extra_resource_managers={},
+        env_overrides={},
+        cache_transceiver_config=None,
+        # The real config class, so a renamed field fails here.
+        kv_connector_config=(
+            None if connector_config is None else KvCacheConnectorConfig(**connector_config)
+        ),
+    )
+    util_module.create_py_executor_resources(
+        dist=SimpleNamespace(),
+        resources={ResourceManagerType.KV_CACHE_MANAGER: kv_mgr},
+        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+        llm_args=llm_args,
+        ctx_chunk_config=(None, 64),
+        model_engine=engine,
+        max_batch_size=2,
+        max_num_tokens=128,
+        max_num_sequences=4,
+        scheduler_config=SchedulerConfig(use_python_scheduler=True),
+        cache_transceiver_config=None,
+    )
+
+    admission = None if connector_config is None else connector_config.get("admission_query")
+    expected = None if admission is None else KvCacheConnectorAdmissionConfig(**admission)
+    assert captured["connector_admission"] == expected

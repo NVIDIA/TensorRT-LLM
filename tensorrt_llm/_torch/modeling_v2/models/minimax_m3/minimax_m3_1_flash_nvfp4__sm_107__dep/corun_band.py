@@ -17,8 +17,6 @@ from typing import Iterable, Tuple
 
 import torch
 
-from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
-
 #: ``(LO, HI)`` rows per rank of the band the target defaults to.
 DEFAULT_BAND = (32, 64)
 #: The expert-parallel size whose MegaMoE backends take the default.
@@ -31,14 +29,10 @@ def install(layers: Iterable[torch.nn.Module], band: Tuple[int, int] = DEFAULT_B
     does not disable it; returns how many of those backends run ``band`` afterwards."""
     count = 0
     for layer in layers:
-        experts = getattr(getattr(layer, "block_sparse_moe", None), "experts", None)
-        backend = getattr(experts, "backend", experts)
-        if not isinstance(backend, TrtllmCutedslMegaMoeNvfp4Impl) or backend.ep_size != EP_SIZE:
+        moe = getattr(layer, "block_sparse_moe", None)
+        if moe is None or not moe.local or moe.ep_size != EP_SIZE:
             continue
-        if not hasattr(backend, "default_shared_corun_band"):
-            # The backend has no co-run band on this runtime: every bucket keeps its serial scope.
-            continue
-        backend.default_shared_corun_band(band)
-        if backend.shared_corun_band() == band:
+        moe.default_shared_corun_band(band)
+        if moe.shared_corun_band() == band:
             count += 1
     return count

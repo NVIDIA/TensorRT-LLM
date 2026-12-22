@@ -52,6 +52,7 @@ from ...accuracy_core import (
     assert_acceptance_length,
 )
 from .._env import scoped_env_overrides
+from .._peer_memory import skip_unsupported_peer_placement
 from . import llguidance_panel, multimodal
 
 # Certification is per GPU architecture, and a receipt from another one says nothing here:
@@ -71,6 +72,7 @@ REASONING_PARSER = "mistral_large_4"
 
 # Count launched ranks when each tray only sees its four local GPUs.
 _EIGHT_RANKS = pytest.mark.skip_less_mpi_world_size(8)
+_SIXTEEN_RANKS = pytest.mark.skip_less_mpi_world_size(16)
 
 # The engine bounds every target serves (per rank under attention DP): 16 sequences, unchunked
 # steps of up to 32768 tokens (a whole 32K prompt in one step), CUDA graphs padded over batches
@@ -104,18 +106,21 @@ PROFILES_WITHOUT_DSPARK = ["full"]
 def pytest_generate_tests(metafunc):
     """Run each gate test at every deployment its target serves.
 
-    A deployment is the target's layout on four ranks of one node or on eight over two nodes of
-    four, at the 32K recipe or at the 1M envelope: ``tep4``, ``tep8``, ``tep4_1m``, ``tep8_1m``.
+    A deployment is the target's layout on four, eight or sixteen ranks, at the 32K recipe or
+    at the 1M envelope: e.g. ``tp4``, ``tp8``, ``tp16``, ``tp4_1m``, ``tp8_1m``, ``tp16_1m``.
     """
     if "deployment" not in metafunc.fixturenames:
         return
-    metafunc.parametrize(
-        "deployment",
-        [
-            pytest.param(name, marks=_EIGHT_RANKS) if name.split("_")[0].endswith("8") else name
-            for name in metafunc.cls.deployments()
-        ],
-    )
+    params = []
+    for name in metafunc.cls.deployments():
+        base = name.split("_")[0]
+        if base.endswith("16"):
+            params.append(pytest.param(name, marks=_SIXTEEN_RANKS))
+        elif base.endswith("8"):
+            params.append(pytest.param(name, marks=_EIGHT_RANKS))
+        else:
+            params.append(name)
+    metafunc.parametrize("deployment", params)
 
 
 @contextlib.contextmanager
@@ -123,7 +128,7 @@ def _iteration_coverage(llm: LLM, path: Path, coverage: dict):
     """One stats consumer for raw evidence, rank coverage and this workload's AL."""
     stop = threading.Event()
     errors, spec_stats = [], []
-    llm.get_stats(timeout=0.1)
+    llm.get_stats(timeout=5.0)
 
     def drain(stream):
         for item in llm.get_stats(timeout=0.1):
@@ -169,31 +174,6 @@ def _phase_timing(timings: dict, phase: str):
         print(f"Accuracy phase {phase}: {timings[phase]:.3f} s", flush=True)
 
 
-def _skip_unsupported_lamport_placement() -> None:
-    from test_common.cluster_env import gpu_type_from_stage_name
-
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport_topology import (
-        probe_worker_lamport_placement,
-    )
-    from tensorrt_llm.executor.mpi_session import get_mpi_world_size
-    from tensorrt_llm.executor.utils import create_mpi_comm_session, get_spawn_proxy_process_env
-
-    # The launcher runs pytest in a separate single-process proxy. Only its workers know
-    # where the eight ranks were placed. A locally spawned single-host run needs no gate.
-    if get_spawn_proxy_process_env() and get_mpi_world_size() == 8:
-        placement = create_mpi_comm_session(8).submit_sync(probe_worker_lamport_placement)
-        if isinstance(placement, BaseException):
-            raise placement
-        hosts = {host for host, _, _ in placement}
-        if len(hosts) > 1 and all(
-            gpu_type_from_stage_name(device_name) == "B300" and not fabric_supported
-            for _, device_name, fabric_supported in placement
-        ):
-            pytest.skip(
-                "Cross-host HGX B300 has no CUDA fabric handles for Mistral Large 4 Lamport"
-            )
-
-
 class _Nvfp4Target(LlmapiAccuracyTestHarness):
     """The gate of one target: every test runs at each deployment the target serves.
 
@@ -228,7 +208,7 @@ class _Nvfp4Target(LlmapiAccuracyTestHarness):
         name, _, ctx = deployment.partition("_")
         ranks = int(name.removeprefix(cls.LAYOUT))
         if ranks == 8 and cls.LAYOUT in ("tp", "tep"):
-            _skip_unsupported_lamport_placement()
+            skip_unsupported_peer_placement(ranks, "Mistral Large 4 Lamport")
         layout = cls.LAYOUTS[ranks]
         return layout, (_BOUNDS_1M if ctx == "1m" else _BOUNDS)
 

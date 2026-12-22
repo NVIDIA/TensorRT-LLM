@@ -164,7 +164,6 @@ SPEC_DEC_REAL_DATASET_MODELS = {
     "nemotron_3_super_120b_nvfp4_mtp": "cnn_dailymail",
     "nemotron_3.5_lightning_30b_nvfp4_mtp": "cnn_dailymail",
     "nemotron_3.5_lightning_30b_bf16_mtp": "cnn_dailymail",
-    "gpt_oss_120b_eagle3": "cnn_dailymail",
     "qwen3.6_35b_a3b_fp4_mtp": "cnn_dailymail",
 }
 
@@ -178,8 +177,6 @@ SPEC_DEC_MODELS = {
     *QWEN38_MTP_MODELS,
     "qwen3_4b_eagle3",
     "qwen3_235b_a22b_fp4_eagle3",
-    "gpt_oss_120b_eagle3",
-    "gpt_oss_120b_eagle3_throughput",
     "qwen3.6_35b_a3b_fp4_mtp",
     *SPEC_DEC_REAL_DATASET_MODELS,
 }

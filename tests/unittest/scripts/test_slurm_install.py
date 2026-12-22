@@ -955,6 +955,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         "fatArtifactoryNetrcPathNode",
         "s3SecretKeyPathNode",
         '"${enrootConfigDirNode}/.credentials"',
+        '"${mxEnrootConfigDirNode}/.credentials"',
     }
     assert {
         remote for remote, found in entries.items() if any('mode: "600"' in e for e in found)
@@ -1281,6 +1282,14 @@ def test_l0_takes_checkpoints_from_a_watcher_beside_the_tests() -> None:
         assert f'"{name}=${{WORKSPACE}}/${{stageName}}/results.xml",' in batch
 
 
+def test_l0_require_final_slurm_results_accepts_empty_cbts_xml() -> None:
+    """Empty CBTS Slurm shards emit results-cbts-empty.xml instead of results.xml."""
+    body = _groovy_function_body(_l0_test_code_lines(), "requireFinalSlurmResults")
+    assert "!fileExists(finalXmlMarker)" in body
+    assert 'fileExists("${stageName}/results.xml")' in body
+    assert 'fileExists("${stageName}/results-cbts-empty.xml")' in body
+
+
 def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
     """A netrc that cannot be written leaves the watcher without a target, and the stage goes on."""
     prepare = _groovy_function_body(_l0_test_code_lines(), "prepareCheckpointWatcher")
@@ -1308,17 +1317,27 @@ def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
     assert "throw" not in on_failure
 
 
+# A call of a shared-library helper that signs in to the index of TensorRT's internal packages,
+# such as trt-test-db: the install, the download, and any other whose name ends as theirs do.
+_INDEX_SIGN_IN = re.compile(r"\btrtllm_utils\.\w*FromTensorrtPypi\(")
+# What else puts an Artifactory credential on the node: the library's netrc writer, a credential
+# binding, and the read helper's callers.
+_OTHER_SIGN_INS = ("writeArtifactoryNetrc(", "withCredentials(", "fetchBuildArtifact(")
+
+
 def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
     """The "Run LLMAPI Test" step's sanity tests run code from the wheel without a credential."""
     lines = _l0_test_code_lines()
     code = "\n".join(lines)
 
     # The step names its attempt before it starts the sanity tests, and no other step does.
-    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)"
+    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)"
+    sanity_tests = 'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"'
     assert code.count("CHECKPOINT_NETRC_WITHHELD <<") == 1
-    code.index(
-        'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"', code.index(withheld)
-    )
+    run_call_start = code.index(sanity_tests, code.index(withheld))
+    run_call = code[run_call_start : code.index("\n", run_call_start)]
+    assert "toStageName(values[0], key)" in run_call
+    assert "sanityPostTag" in run_call
 
     # For such an attempt, the watcher gets no netrc and no target, so it uploads no checkpoint.
     prepare = _groovy_function_body(lines, "prepareCheckpointWatcher")
@@ -1331,6 +1350,72 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
         "CHECKPOINT_NETRC_FILE",
     ):
         assert prepare.index(later) > returned, later
+
+    # The pipelines sign in to the index that serves trt-test-db. The step downloads the package
+    # signed in with its other reads, and records the copy among them, before the block that runs
+    # code from the wheel and may run it again. From that block to the sanity tests, nothing
+    # signs in.
+    download = "trtllm_utils.downloadFromTensorrtPypi("
+    assert code.count(download) == 1
+    downloaded = code.index(download, code.index("def sanityReads = prefetchTestlistReads("))
+    wheel_runs = code.index('trtllm_utils.llmRetry(1, "checkPipInstall", {', downloaded)
+    assert "sanityReads[testDbRequirement] = " in code[downloaded:wheel_runs]
+    tests_start = code.index(sanity_tests, wheel_runs)
+    after_wheel = code[wheel_runs:tests_start]
+    assert "checkPipInstall(pipeline, wheelFile)" in after_wheel
+    assert not _INDEX_SIGN_IN.search(after_wheel)
+    for other in _OTHER_SIGN_INS:
+        assert other not in after_wheel, other
+
+    # The sanity tests hand those reads on, and they reach renderTestDB.
+    assert code[tests_start:].split("\n", 1)[0].rstrip().endswith(", packageFile, sanityReads)")
+    wrapper = _groovy_function_body(lines, "runLLMTestlistOnPlatform")
+    assert "retryContext, prefetchedPackage, prefetchedReads)" in wrapper
+    tests = _groovy_function_body(lines, "runLLMTestlistOnPlatformImpl")
+    assert re.search(r"\brenderTestDB\([^\n]*, prefetchedReads\)", tests)
+
+    # renderTestDB signs in to the index once, for a caller that hands over no reads, and binds
+    # no Artifactory credential itself: its read of the CBTS archive goes through
+    # fetchOrUsePrefetched, which binds none when it is given reads. Given reads, it installs
+    # the wheel that the step downloaded, by its path, and names no index and no requirement.
+    render = _groovy_function_body(lines, "renderTestDB").splitlines()
+    sign_ins = [index for index, line in enumerate(render) if _INDEX_SIGN_IN.search(line)]
+    assert len(sign_ins) == 1, "renderTestDB signs in to the index in one place"
+    sign_in = sign_ins[0]
+    assert "trtllm_utils.installFromTensorrtPypi(" in render[sign_in]
+    assert _enclosing_blocks(render, sign_in)[0] == "if (prefetched == null) {"
+    for other in _OTHER_SIGN_INS:
+        assert other not in "\n".join(render), other
+    offline_installs = [index for index, line in enumerate(render) if "testDb.file" in line]
+    assert len(offline_installs) == 1, "renderTestDB installs the downloaded copy in one place"
+    offline = offline_installs[0]
+    # Between the two installs, the else of that check alone is outside the check's first branch.
+    depth = len(render[sign_in]) - len(render[sign_in].lstrip())
+    outside = [
+        line.strip()
+        for line in render[sign_in + 1 : offline]
+        if line.strip() and len(line) - len(line.lstrip()) < depth
+    ]
+    assert outside == ["} else {"]
+    assert "pip3 install" in render[offline]
+    assert "--ignore-installed" in render[offline]
+    assert "'${testDb.file}/'*.whl" in render[offline]
+    assert not re.search(r"index-url|api/pypi|find-links|testDbRequirement", render[offline])
+
+
+def test_l0_pip_signs_in_to_the_internal_index_with_one_credential_setting() -> None:
+    """Every sign-in to the index of internal packages takes its credential from one setting."""
+    code = _groovy_code(L0_TEST)
+
+    # Every sign-in to the index names one setting as its credential, the second argument.
+    sign_ins = list(_INDEX_SIGN_IN.finditer(code))
+    assert sign_ins
+    for call in sign_ins:
+        arguments = code[call.end() :]
+        assert re.match(r"\s*[^,]+?,\s*TENSORRT_PYPI_CREDENTIALS_ID\s*[,)]", arguments), (
+            "a sign-in to the internal index names TENSORRT_PYPI_CREDENTIALS_ID as its "
+            f"credential, the second argument: {call[0]}{arguments.splitlines()[0]}"
+        )
 
 
 # A netrc entry that a pipeline writes with printf, which keeps the secret off the command line.
@@ -1378,6 +1463,8 @@ _LIBRARY_HELPERS = (
     "llmArtifactsHost",
     "llmArtifactsBrowseUrl",
     "writeArtifactoryNetrc",
+    "installFromTensorrtPypi",
+    "downloadFromTensorrtPypi",
 )
 
 

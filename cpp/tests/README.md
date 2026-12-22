@@ -86,3 +86,21 @@ ctest --test-dir "${CPP_BUILD_DIR}" --output-on-failure --output-junit "cpp-test
 Avoid scanning a CTest directory whose executables were only partially built.
 For a single-target build, run that executable directly, as the compression and
 FMHA head-104 wrappers do.
+
+### Kernel components and Torch operator families
+
+Kernel declarations use `ON_DEMAND` when only referenced archive members should
+be selected. Components without it retain their exports in `libtensorrt_llm.so`.
+File placement does not select the retention policy. Consumers of an on-demand
+component must declare its `tllm::kernel_*` target directly.
+
+`kernels_src` packages specialized backend objects and on-demand components for
+aggregate consumers. Retiring it requires moving the remaining backend-object
+packaging and aggregate calls to explicit consumers; this series keeps that
+compatibility contract intact. Whole-archiving all remaining components would
+retain unused CUDA payloads and is not an equivalent replacement.
+
+When adding or moving a Torch operator, update its family dependencies and
+`unit_tests/thop/torch<Family>RegistrationTest.cpp`. These inventories intentionally
+check schemas, dispatch keys, and the absence of unrelated family registrations.
+The MoE, attention, and VisualGen tables are co-owned with their domain teams.

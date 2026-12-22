@@ -90,9 +90,6 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
-from tensorrt_llm._torch.attention.backends.prims_ts import (
-    _worktile_scope as _prims_ts_worktile_scope,
-)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
@@ -525,11 +522,6 @@ FULLCTX_DECODE_MAX_KV_LEN = 1 << 21  # capacity: fixed: the full-context plans' 
 # RoPE + FP8 K/V append, then the pinned PrimTS recipe) instead of thop.attention's in-tree runner, which caps its
 # split at 8 CTAs per (request, KV head) on SM 10.7.
 DRAFTER_FULLCTX_ENABLED = True
-# The standalone DSpark drafter's attention on FlashInfer's trtllm-gen library (kernels/m3_drafter_attn
-# M3DrafterSlidingFiFmha): its SM100f Q8 SwapsAb decode kernel instead of thop.attention's in-tree SM107a Q64 KeepsAb
-# one. A different kernel, so not bitwise the in-tree output.
-# Kill switch: TRTLLM_M31_DISABLE_SM107_DRAFT_FMHA_SM100F=1 (the in-tree runner), read at import.
-VR_DRAFT_FMHA_SM100F = not m31_disabled("SM107_DRAFT_FMHA_SM100F")
 # On those passes the drafter's RoPE, FP8 query and FP8 K/V append run as one launch (the op
 # minimax_m3_sm107tp8_drafter_rope_fp8_kv: the in-tree preprocess's GPT-NeoX rotation and unit-scale E4M3 store, and
 # the torch E4M3 cast of its BF16 query) instead of thop.trtllm_gen_generation_preprocess and the cast. Kill constant.
@@ -6819,13 +6811,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
-        # PrimTS (the full-context decode) and FA4 trace in one process: scope task scheduling's WorkTileInfo rebind to
-        # the PrimTS traces (attention/backends/prims_ts/_worktile_scope.py; kill switch
-        # TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0), before any kernel of this model traces.
-        # MV2-EXCEPTION(kernel): arm the PrimTS WorkTileInfo scope at load; a CUTLASS task-scheduling import rebinds
-        # WorkTileInfo process-wide, and only this scope keeps FA4 tracing in the same process (no generated-code
-        # change).
-        _prims_ts_worktile_scope.arm()
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.
@@ -6931,12 +6916,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
                 on_missed=lambda rows, reason: missed(path, rows, reason),
             )
             logger.info(f"[M3 prebuild] {path} installed on {installed} drafter attention layer(s)")
-        if self.draft_model is not None and self._standalone_dspark and VR_DRAFT_FMHA_SM100F:
-            installed = m3_drafter_attn.install_sliding_fi(self.draft_model)
-            logger.info(
-                f"[M3 prebuild] VR_DRAFT_FMHA_SM100F: FlashInfer trtllm-gen FMHA installed on {installed} drafter "
-                "attention layer(s)"
-            )
         if self.spec_worker is not None:
             self.spec_worker.prebuild(self.lm_head, self.draft_model)
         # Bundled name-keyed tactic pins (m31_pins, topology tp8; without a bundle file nothing is loaded) and the M3.1

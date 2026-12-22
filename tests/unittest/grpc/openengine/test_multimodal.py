@@ -958,9 +958,9 @@ def test_embedded_audio_reserves_chunks_and_concatenation(outcome, monkeypatch):
 
 
 def test_video_retained_limit_does_not_reject_1080p_conversion_peak():
-    budget = request_mapping._DecodedMediaBudget(512 * 1024 * 1024)
+    budget = request_mapping._DecodedMediaBudget(256 * 1024 * 1024)
     values = 10 * 1080 * 1920 * 3
-    reservation = budget.reserve(values * 9, values * 4)
+    reservation = budget.reserve(values * 5, values * 4)
     reservation.commit(values * 4)
 
 
@@ -970,7 +970,7 @@ def test_three_720p_videos_fit_independently_of_load_concurrency(workers):
     values = 10 * 720 * 1280 * 3
 
     def decode(_index):
-        reservation = budget.reserve(values * 9, values * 4)
+        reservation = budget.reserve(values * 5, values * 4)
         reservation.commit(values * 4)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1326,6 +1326,23 @@ def test_media_io_rejects_representation_overrides(image_llm, monkeypatch, sourc
                 llm.input_processor, "get_preferred_media_io_kwargs", lambda: options
             )
             request_mapping._media_io_for_model(llm, "image", media_io.ImageMediaIO)
+
+
+@pytest.mark.parametrize("source", ["request", "model"])
+def test_only_the_server_can_enable_fast_seek(image_llm, monkeypatch, source):
+    """A request or a model's input processor cannot turn the video seek on."""
+    llm, _ = image_llm
+    options = {"video": {"enable_fast_seek": True}}
+    request = generation_pb2.GenerateRequest(prompt="hello")
+    with pytest.raises(ValueError, match="enable_fast_seek can only be set by the server"):
+        if source == "request":
+            request.extra.update({"media_io_kwargs": options})
+            request_mapping._prepare_input_from_request(request, llm)
+        else:
+            monkeypatch.setattr(
+                llm.input_processor, "get_preferred_media_io_kwargs", lambda: options
+            )
+            request_mapping._media_io_for_model(llm, "video", media_io.VideoMediaIO)
 
 
 @pytest.mark.asyncio

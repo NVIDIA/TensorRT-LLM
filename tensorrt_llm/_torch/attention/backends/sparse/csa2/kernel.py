@@ -472,17 +472,22 @@ def _glue_kernels():
                         value = slot * scale + (total % scale + offset) % scale
                 dst[dst_base + Int64(column)] = value
 
+    PageTableConvertKernel.kernel.set_name_prefix(
+        PageTableConvertKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
     class TableCopyKernel:
         """Copy many int32 ``[rows, columns]`` tables in one launch: one CTA per (row,
         table) of an int64 ``[tables, 6]`` descriptor table of (source, destination,
         rows, columns, source row stride, destination row stride), at most
         ``max_columns`` columns of each, and with ``with_row_columns`` at most
-        ``row_columns[row]`` columns of row ``row``."""
+        ``row_columns[i]`` columns of row ``row_indices[i]`` (default ``i``)."""
 
         threads = 128
 
-        def __init__(self, with_row_columns: bool = False):
+        def __init__(self, with_row_columns: bool = False, with_row_indices: bool = False) -> None:
             self.with_row_columns = with_row_columns
+            self.with_row_indices = with_row_indices
 
         @cute.jit
         def __call__(
@@ -492,11 +497,12 @@ def _glue_kernels():
             max_rows: Int32,
             max_columns: Int32,
             row_columns: cute.Pointer,  # int32 [max_rows]
+            row_indices: cute.Pointer,  # int32 [max_rows]
             stream: cuda.CUstream,
         ):
-            self.kernel(descriptors, tables, max_rows, max_columns, row_columns).launch(
-                grid=[max_rows, tables, 1], block=[self.threads, 1, 1], stream=stream
-            )
+            self.kernel(
+                descriptors, tables, max_rows, max_columns, row_columns, row_indices
+            ).launch(grid=[max_rows, tables, 1], block=[self.threads, 1, 1], stream=stream)
 
         @cute.kernel
         def kernel(
@@ -506,16 +512,20 @@ def _glue_kernels():
             max_rows: Int32,
             max_columns: Int32,
             row_columns: cute.Pointer,
+            row_indices: cute.Pointer,
         ):
             tid, _, _ = cute.arch.thread_idx()
-            row, table, _ = cute.arch.block_idx()
+            index, table, _ = cute.arch.block_idx()
+            row = index
+            if cutlass.const_expr(self.with_row_indices):
+                row = Int32(tensor1d(row_indices, Int64(max_rows))[index])
             desc = tensor2d(descriptors, Int64(tables), Int64(6), Int64(6))
-            if Int64(row) < Int64(desc[table, 2]):
+            if 0 <= row and Int64(row) < Int64(desc[table, 2]):
                 columns = Int32(desc[table, 3])
                 if max_columns < columns:
                     columns = max_columns
                 if cutlass.const_expr(self.with_row_columns):
-                    bound = Int32(tensor1d(row_columns, Int64(max_rows))[row])
+                    bound = Int32(tensor1d(row_columns, Int64(max_rows))[index])
                     if bound < columns:
                         columns = bound
                 src = tensor1d(_int32_ptr(desc[table, 0]), Int64(2**62))
@@ -524,6 +534,10 @@ def _glue_kernels():
                 dst_base = Int64(row) * Int64(desc[table, 5])
                 for column in cutlass.range(tid, columns, self.threads):
                     dst[dst_base + Int64(column)] = src[src_base + Int64(column)]
+
+    TableCopyKernel.kernel.set_name_prefix(
+        TableCopyKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     # ------------------------------------------------------ K2: owner slots
 
@@ -1333,6 +1347,10 @@ def _glue_kernels():
                 if key == Int32(_INT32_MAX):
                     key = Int32(-1)
                 indices_t[q, k] = key
+
+    FinalizeSelectionKernel.kernel.set_name_prefix(
+        FinalizeSelectionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     class FinalizeShuffleSelectionKernel:
         """``FinalizeSelectionKernel``'s paged sort (same output) with the bitonic network in
@@ -2596,10 +2614,12 @@ def copy_tables_(
     max_rows: int,
     max_columns: int,
     row_columns: torch.Tensor | None = None,
+    row_indices: torch.Tensor | None = None,
 ) -> None:
     """Copy the leading ``max_columns`` columns (at most) of every table of the device int64
-    ``[tables, 6]`` ``table_copy_descriptor`` rows, none of them taller than ``max_rows``, in
-    one launch; ``row_columns`` (int32 ``[max_rows]``) caps row ``r`` at ``row_columns[r]``."""
+    ``[tables, 6]`` descriptors in one launch. For each of ``max_rows`` entries, copy the
+    corresponding ``row_indices`` row (default sequential), capped by ``row_columns``.
+    Both optional vectors are contiguous int32 ``[max_rows]``."""
     tables = int(descriptors.shape[0])
     if tables == 0 or max_rows == 0 or max_columns == 0:
         return
@@ -2617,15 +2637,25 @@ def copy_tables_(
             and row_columns.is_contiguous(),
             "CSA2 table copy row columns",
         )
+    with_row_indices = row_indices is not None
+    if with_row_indices:
+        _check(
+            row_indices.dtype == torch.int32
+            and row_indices.shape == (max_rows,)
+            and row_indices.device == descriptors.device
+            and row_indices.is_contiguous(),
+            "CSA2 table copy row indices",
+        )
     ns = _glue_kernels()
     _launch(
-        ("table_copy", with_row_columns, descriptors.device.index),
-        lambda: ns.TableCopyKernel(with_row_columns),
+        ("table_copy", with_row_columns, with_row_indices, descriptors.device.index),
+        lambda: ns.TableCopyKernel(with_row_columns, with_row_indices),
         _ptr(descriptors, align=8),
         tables,
         int(max_rows),
         int(max_columns),
         _ptr(row_columns if with_row_columns else descriptors, dtype=torch.int32),
+        _ptr(row_indices if with_row_indices else descriptors, dtype=torch.int32),
         _stream(descriptors.device),
     )
 
@@ -3193,7 +3223,7 @@ def map_selection_(
 
 # Tag written to metadata._csa2_shared_format when SM103 worklist staging owns the bank.
 _SM103_SHARED_FORMAT = "sm103_worklist"
-# GB300 crossover where 4-lane/key SM103 prefix gather beats 1-lane/key CuTe DSL.
+# Above this GB300 crossover, CuTe beats the narrow gather. Aligned buffers can still use 256-bit transfers.
 _SM103_PREFIX_GATHER_MAX_KEYS = 65536
 # GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
 _SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
@@ -3302,7 +3332,13 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
-    ok_sm103 = int(descriptors.shape[0]) > 0 and total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS
+    # The launcher owns the wide kernel's minimum size. Only larger gathers require alignment here.
+    wide_aligned = (
+        pages.data_ptr() % 32 == 0 and keys.data_ptr() % 32 == 0 and valid.data_ptr() % 4 == 0
+    )
+    ok_sm103 = int(descriptors.shape[0]) > 0 and (
+        total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS or wide_aligned
+    )
     if ok_sm103 and page_size > 0 and sm103_aux_supported(pages.device.index):
         args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
         torch.ops.trtllm.csa2_prefix_gather_sm103(*args, int(page_size), int(max_positions))
@@ -5689,7 +5725,8 @@ def _cache_kernels():
         Each CTA decodes ``rows_per_cta`` destination rows of one query. CTA ``(q, 0)``
         also publishes the query's ``lengths`` entry (``max(counts[q], 1)``) and native
         ``indices``; CTA ``(0, 0)`` resets the scheduler counter and derives the
-        FP8 BMM scales. Each warp stages ``rows_per_cta // 4`` rows and issues all
+        FP8 BMM scales. Dynamic gen_fmha uses this reset on each replay.
+        Each warp stages ``rows_per_cta // 4`` rows and issues all
         their loads before converting any; each lane reads its sixteen channels with
         one payload and one scale load. With ``dedup``, rows
         whose ``refs`` entry names an anchor row are not staged and their indices
@@ -6667,6 +6704,7 @@ def _cache_kernels():
         scale; every launch records its scale in ``main_scales[1 - parity]``. CTA 0 also
         resets the scheduler counter and derives the FP8 BMM scales from the staging
         scales, which are final by the time this launch runs.
+        Dynamic attention can reuse this reset on each replay.
         """
 
         THREADS = 256
@@ -7490,6 +7528,10 @@ def _cache_kernels():
                     # a redundant atomic, while most row blocks find their bit set.
                     if (bitmap_t[word] & bit) == 0:
                         cute.arch.atomic_or(bitmap_t.iterator + word, bit)
+
+    StageScalesKernel.kernel.set_name_prefix(
+        StageScalesKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     class StageScaleFinalizeKernel:
         """Turn the observed group-scale bitmaps into one power-of-two staging scale.
@@ -8647,7 +8689,6 @@ def stage_selected_rows(
         staged = metadata._csa2_staged_scales
         slot = metadata.__dict__.get("_csa2_staged_slot", 0)
         use_pdl = _pdl()
-        early = bank_extra != 0
         fixup_q = fixup_scale = None
         if q_fixup is not None:
             fixup_q, fixup_scale = q_fixup
@@ -8713,10 +8754,10 @@ def stage_selected_rows(
             int(slot),
             float(softmax_scale),
             not need_compact,
-            bool(early),
-            bool(use_pdl),
-            fixup_q,
-            fixup_scale,
+            early_trigger=False,  # CUDA triggers the dependent when all CTAs exit.
+            pdl_wait=use_pdl,
+            q_fixup_target=fixup_q,
+            q_fixup_scale=fixup_scale,
         )
         metadata._csa2_staged_slot = 1 - slot
         metadata._csa2_staged_group = token
