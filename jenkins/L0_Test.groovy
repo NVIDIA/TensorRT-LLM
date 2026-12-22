@@ -1050,9 +1050,8 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
             // removes it after the retention period and reads these paths, so keep both
             // in sync. Drop the S3 spool and anything holding credentials right away: the launch
             // script embeds HF/GitHub tokens and OpenSearch credentials, and the
-            // netrc files hold the Artifactory credentials. artifactory-netrc.peer is the copy that
-            // mx_peer_start (slurm_model_express_services.sh) makes for a two-node ModelExpress job.
-            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/artifactory-netrc.peer ${jobWorkspace}/fat-artifactory-netrc || true",
+            // netrc files hold the Artifactory credentials.
+            "rm -rf ${s3SpoolRoot} ${jobWorkspace}/s3_secret_key ${jobWorkspace}/enroot-config ${jobWorkspace}/mx-enroot-config ${jobWorkspace}/${jobUID}-slurm_launch.sh ${jobWorkspace}/artifactory-netrc ${jobWorkspace}/fat-artifactory-netrc || true",
         ].join(" ; ")
         Utils.exec(
             pipeline,
@@ -3010,10 +3009,14 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         """
                         if (mxTwoNodeMode) {
                             // The test step and the services share the batch host. The peer step
-                            // runs mx_peer_agent.py in the test container on the other node. The
-                            // spool must not match the model_express* copy-back pattern: scp -r
-                            // would follow the checkpoint links of the donor snapshots in it.
+                            // runs mx_peer_agent.py in the test container on the other node. Both
+                            // nodes install the package in one step first, as the disaggregated
+                            // stages do, so slurm_install.sh deletes the netrc once both have
+                            // downloaded, before any test code runs. The spool must not match the
+                            // model_express* copy-back pattern: scp -r would follow the checkpoint
+                            // links of the donor snapshots in it.
                             mxServicesLaunch += """
+                                srun --kill-on-bad-exit=1 --nodes=2 --ntasks-per-node=1 ${srunArgs.join(" ")} ${scriptInstallPathNode}
                                 export MX_E2E_PEER_DIR="${jobWorkspace}/mx_peer_spool"
                                 mx_peer_start ${srunArgs.join(" ")} ${scriptMxPeerPathNode}
                             """

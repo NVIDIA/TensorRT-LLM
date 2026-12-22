@@ -39,12 +39,11 @@ SERVICES = REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_services.sh"
 # `<service> <port> <pid>` to FAKE_SERVICE_LOG. Then it listens on the service's port until it
 # is killed, or exits at once when FAKE_FAILING_SERVICE names it. The service that
 # FAKE_SIGTERM_IGNORING_SERVICE names ignores SIGTERM. A command that ends with `peer.sh` is the
-# peer step. It logs its netrc to FAKE_PEER_NETRC_LOG and, as its download does, deletes it after
-# FAKE_PEER_DOWNLOAD_SECONDS, unless FAKE_PEER_KEEPS_NETRC is set. Then it exits at once with
-# FAKE_PEER_EXITS, with status FAKE_PEER_EXIT_CODE (default 0), or runs until the spool's shutdown
-# file appears, or, with FAKE_PEER_IGNORES_SHUTDOWN, until it is killed. With FAKE_SRUN_ENV_LOG,
-# every call also logs its step, its BASH_ENV, the names of the job credentials that it has, and
-# its HF_HUB_OFFLINE; never the credentials' values.
+# peer step. It exits at once with FAKE_PEER_EXITS, with status FAKE_PEER_EXIT_CODE (default 0),
+# or runs until the spool's shutdown file appears, or, with FAKE_PEER_IGNORES_SHUTDOWN, until it
+# is killed. With FAKE_SRUN_ENV_LOG,
+# every call also logs its step, its BASH_ENV, the names of the job credentials that it has, its
+# HF_HUB_OFFLINE and its GOOGLE_APPLICATION_CREDENTIALS; never the credentials' values.
 _SRUN_STUB = """#!/usr/bin/env python3
 import json
 import os
@@ -71,24 +70,11 @@ if os.environ.get("FAKE_SRUN_ENV_LOG"):
             "BASH_ENV": os.environ.get("BASH_ENV"),
             "credentials": sorted(name for name in credentials if name in os.environ),
             "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE"),
+            "GOOGLE_APPLICATION_CREDENTIALS": os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"),
         }) + "\\n")
 if args[0].endswith("peer.sh"):
     with open(os.environ["FAKE_SERVICE_LOG"], "a") as log:
         log.write(f"peer 0 {os.getpid()}\\n")
-    netrc = os.environ.get("ARTIFACTORY_NETRC") or None
-    with open(os.environ["FAKE_PEER_NETRC_LOG"], "w") as log:
-        json.dump(
-            {
-                "path": netrc,
-                "content": open(netrc).read() if netrc else None,
-                "mode": os.stat(netrc).st_mode & 0o777 if netrc else None,
-                "job_netrc": os.environ.get("MX_JOB_NETRC"),
-            },
-            log,
-        )
-    if netrc and not os.environ.get("FAKE_PEER_KEEPS_NETRC"):
-        time.sleep(float(os.environ.get("FAKE_PEER_DOWNLOAD_SECONDS", "0")))
-        os.remove(netrc)
     if os.environ.get("FAKE_PEER_EXITS"):
         code = int(os.environ.get("FAKE_PEER_EXIT_CODE", "0"))
         print("fake peer step: exiting with", code, flush=True)
@@ -218,7 +204,6 @@ def launch(tmp_path: Path) -> Iterator[_Launch]:
             "MX_READY_SETTLE_SECONDS": "0.5",
             "FAKE_SERVICE_LOG": str(tmp_path / "services.log"),
             "FAKE_SRUN_ARGV_LOG": str(tmp_path / "srun-argv.log"),
-            "FAKE_PEER_NETRC_LOG": str(tmp_path / "peer-netrc.json"),
             **environment,
         }
         return subprocess.run(
@@ -348,14 +333,12 @@ def test_an_imported_image_that_cannot_be_cached_fails_the_job(
 
 
 # A two-node launch script: the services, then the peer step, then a stand-in for the test step.
-# The stand-in reports whether the peer step's copy of the netrc is left.
 _TWO_NODE_LAUNCH = """set -xEeuo pipefail
 trap 'rc=$?; echo "Error on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
 source "$SERVICES_SCRIPT"
 mx_services_start
 mx_peer_start --container-name=test-container "$PEER_SCRIPT"
-if [ -n "$ARTIFACTORY_NETRC" ] && [ -e "$ARTIFACTORY_NETRC.peer" ]; then copy=left; else copy=gone; fi
-echo "TEST_STEP $MODEL_EXPRESS_URL netrc-copy=$copy"
+echo "TEST_STEP $MODEL_EXPRESS_URL"
 """
 
 
@@ -374,7 +357,6 @@ def _two_node_environment(tmp_path: Path, **environment: str) -> dict[str, str]:
         "MX_SERVER_BIND": "0.0.0.0",
         "MX_E2E_PEER_DIR": str(tmp_path / "workspace" / "mx_peer_spool"),
         "PEER_SCRIPT": str(tmp_path / "slurm_model_express_peer.sh"),
-        "ARTIFACTORY_NETRC": "",
         **environment,
     }
 
@@ -457,6 +439,7 @@ def test_service_steps_get_no_job_credentials_and_the_peer_step_keeps_bash_env(
             tmp_path,
             BASH_ENV=str(hook),
             HF_HUB_OFFLINE="0",
+            GOOGLE_APPLICATION_CREDENTIALS=str(hook),
             FAKE_SRUN_ENV_LOG=str(environment_log),
             **credentials,
         ),
@@ -472,7 +455,12 @@ def test_service_steps_get_no_job_credentials_and_the_peer_step_keeps_bash_env(
         "BASH_ENV": None,
         "credentials": [],
         "HF_HUB_OFFLINE": "0",
+        "GOOGLE_APPLICATION_CREDENTIALS": str(hook),
     }
+    # Neither Hugging Face nor GCS can authenticate a download of the server. A credentials file
+    # that does not exist keeps GCS from asking the metadata server of a cloud VM.
+    server_gcs_credentials = steps["server"].pop("GOOGLE_APPLICATION_CREDENTIALS")
+    assert server_gcs_credentials and not Path(server_gcs_credentials).exists()
     assert steps["server"] == {
         "step": "server",
         "BASH_ENV": None,
@@ -581,124 +569,3 @@ def test_peer_start_without_another_node_fails_the_job(launch: _Launch, tmp_path
     assert "no node besides nodea" in result.stdout + result.stderr
     for name, _, pid in _started_services(tmp_path):
         assert not _is_running(pid), f"the {name} step outlived the job"
-
-
-def _job_netrc(tmp_path: Path) -> Path:
-    netrc = tmp_path / "workspace" / "artifactory.netrc"
-    netrc.parent.mkdir(parents=True, exist_ok=True)
-    netrc.write_text("machine artifactory login user password secret\n", encoding="utf-8")
-    netrc.chmod(0o600)
-    return netrc
-
-
-def test_test_step_starts_after_the_peer_step_deletes_its_netrc_copy(
-    launch: _Launch, tmp_path: Path
-) -> None:
-    """Each step downloads with its own netrc, and no copy is left when the test step starts."""
-    netrc = _job_netrc(tmp_path)
-
-    result = launch(
-        _TWO_NODE_LAUNCH,
-        **_two_node_environment(
-            tmp_path, ARTIFACTORY_NETRC=str(netrc), FAKE_PEER_DOWNLOAD_SECONDS="1"
-        ),
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    peer_netrc = json.loads((tmp_path / "peer-netrc.json").read_text())
-    assert peer_netrc["path"] == f"{netrc}.peer"
-    assert peer_netrc["content"] == netrc.read_text(encoding="utf-8")
-    assert peer_netrc["mode"] == 0o600
-    # The peer step waits for the test step to delete this one before it starts the agent.
-    assert peer_netrc["job_netrc"] == str(netrc)
-    assert "netrc-copy=gone" in result.stdout
-    # The test step's download deletes the job's netrc itself.
-    assert netrc.is_file()
-
-
-@pytest.mark.parametrize(
-    "peer_environment",
-    [
-        pytest.param({"MX_PEER_DOWNLOAD_TIMEOUT": "1"}, id="download-timeout"),
-        pytest.param({"FAKE_PEER_EXITS": "1"}, id="peer-step-ended"),
-    ],
-)
-def test_a_netrc_copy_that_the_peer_step_keeps_is_deleted_before_the_test_step(
-    launch: _Launch, tmp_path: Path, peer_environment: dict[str, str]
-) -> None:
-    netrc = _job_netrc(tmp_path)
-
-    result = launch(
-        _TWO_NODE_LAUNCH,
-        **_two_node_environment(
-            tmp_path,
-            ARTIFACTORY_NETRC=str(netrc),
-            FAKE_PEER_KEEPS_NETRC="1",
-            **peer_environment,
-        ),
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "kept its netrc copy; deleting it before the test step" in result.stdout
-    assert "netrc-copy=gone" in result.stdout
-
-
-# The peer step's install in short. A stand-in for the netrc deletion of slurm_install.sh gets the
-# hold, and the download calls it. Then the install starts.
-_PEER_INSTALL = """remove_artifactory_netrc() { rm -f "$ARTIFACTORY_NETRC"; }
-source "$SERVICES_SCRIPT"
-declare -F mx_peer_hold_install_for_job_netrc > /dev/null || exit 9
-mx_peer_hold_install_for_job_netrc
-remove_artifactory_netrc
-if [ -e "$MX_JOB_NETRC" ]; then echo "INSTALL job-netrc=left"; else echo "INSTALL job-netrc=gone"; fi
-"""
-
-
-def _peer_install_environment(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, str]]:
-    job_netrc = _job_netrc(tmp_path)
-    copy = Path(f"{job_netrc}.peer")
-    copy.write_text(job_netrc.read_text(encoding="utf-8"), encoding="utf-8")
-    spool = tmp_path / "workspace" / "mx_peer_spool"
-    spool.mkdir(parents=True)
-    environment = {
-        "ARTIFACTORY_NETRC": str(copy),
-        "MX_JOB_NETRC": str(job_netrc),
-        "MX_E2E_PEER_DIR": str(spool),
-    }
-    return job_netrc, copy, spool, environment
-
-
-# The test step's download ends while the peer step waits for it. The first pause of the wait
-# reports whether the peer step's copy is already gone, and deletes the job's netrc.
-_TEST_STEP_DOWNLOAD_DURING_THE_WAIT = """sleep() {
-    if [ -e "$ARTIFACTORY_NETRC" ]; then echo "WAIT copy=left"; else echo "WAIT copy=gone"; fi
-    rm -f "$MX_JOB_NETRC"
-}
-"""
-
-
-def test_peer_step_installs_only_after_the_test_step_deletes_the_job_netrc(
-    launch: _Launch, tmp_path: Path
-) -> None:
-    """The peer step deletes its copy at once, and then waits for the test step's download."""
-    _job_netrc_path, _copy, _spool, environment = _peer_install_environment(tmp_path)
-
-    result = launch(_TEST_STEP_DOWNLOAD_DURING_THE_WAIT + _PEER_INSTALL, **environment)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.splitlines() == ["WAIT copy=gone", "INSTALL job-netrc=gone"]
-
-
-def test_peer_step_stops_before_the_install_when_the_job_ends_first(
-    launch: _Launch, tmp_path: Path
-) -> None:
-    job_netrc, copy, spool, environment = _peer_install_environment(tmp_path)
-    (spool / "shutdown").write_text("shutdown\n", encoding="utf-8")
-
-    result = launch(_PEER_INSTALL, **environment)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "the peer step stops" in result.stdout
-    assert "INSTALL" not in result.stdout
-    assert not copy.exists()
-    assert job_netrc.exists()

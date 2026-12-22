@@ -15,10 +15,10 @@
 # limitations under the License.
 
 # The peer step of a two-node ModelExpress stage. It runs in the test container on the node
-# without the test step. It installs TensorRT-LLM as slurm_run.sh does. Then it runs
-# mx_peer_agent.py, which starts the donors that the cross-node tests request through the spool
-# MX_E2E_PEER_DIR. mx_peer_start (slurm_model_express_services.sh) starts this step, and
-# mx_peer_stop ends it.
+# without the test step. The job installs TensorRT-LLM in that container on both nodes in one
+# step before this step starts. This step runs mx_peer_agent.py, which starts the donors that
+# the cross-node tests request through the spool MX_E2E_PEER_DIR. mx_peer_start
+# (slurm_model_express_services.sh) starts this step, and mx_peer_stop ends it.
 
 set -xEeuo pipefail
 trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
@@ -26,19 +26,7 @@ trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAN
 : "${MX_E2E_PEER_DIR:?MX_E2E_PEER_DIR is required}"
 
 cd "$resourcePathNode"
-llmSrcNode=$resourcePathNode/TensorRT-LLM/src
-
-# The job uploads the scripts with one name prefix, so slurm_install.sh and
-# slurm_model_express_services.sh are beside this script.
-installScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_model_express_peer\.sh/slurm_install.sh/')"
-servicesScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_model_express_peer\.sh/slurm_model_express_services.sh/')"
-source "$installScriptPath"
-source "$servicesScriptPath"
-# No code of the package may run while a copy of the Artifactory netrc is left. So after its
-# download, this step waits until the test step has deleted the job's netrc, and then installs.
-mx_peer_hold_install_for_job_netrc
-slurm_install_setup
-llmSrcNode="$(realpath "$llmSrcNode")"
+llmSrcNode="$(realpath "$resourcePathNode/TensorRT-LLM/src")"
 
 source "$llmSrcNode/jenkins/scripts/slurm_env_setup.sh"
 slurm_setup_runtime_env

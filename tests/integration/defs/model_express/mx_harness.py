@@ -824,8 +824,9 @@ def donor_session(
 
 # Names the spool directory of the `mx_peer_agent.py` that runs on the peer node.
 PEER_DIR_ENV = "MX_E2E_PEER_DIR"
-# The agent can start after pytest, for example while its node installs the wheel.
-PEER_AGENT_START_TIMEOUT_S = 1800
+# The job starts the agent before pytest, after the install on both nodes. The time covers the
+# start of the peer step and the delay of the shared filesystem.
+PEER_AGENT_START_TIMEOUT_S = 300
 # The agent is lost when its heartbeat counter stays the same for this long.
 PEER_HEARTBEAT_STALE_S = 120.0
 # Where a failure of the peer node is logged.
@@ -934,6 +935,13 @@ def connect_peer_agent(required_gpus: int) -> PeerAgentInfo:
         gpu_ids=tuple(str(gpu_id) for gpu_id in agent["gpu_ids"]),
     )
     _PeerHeartbeat(spool).check()
+    # Only a new connection reads this file. A running request ends with its own exit status.
+    failed_path = spool / "agent.failed"
+    if failed_path.exists():
+        skip_or_fail(
+            f"The mx_peer_agent.py of {spool} rejects new requests: "
+            f"{failed_path.read_text(encoding='utf-8').strip()}; {_PEER_LOG_HINT}"
+        )
     # A pytest process that a time limit ended can leave a request behind. Its donor would hold
     # the GPUs of the peer node, so the agent stops it or cancels it now.
     for request_path in (spool / "requests").glob("*.json"):
@@ -1020,7 +1028,11 @@ class RemoteWorker:
             print(f"MX E2E could not request the end of {self.request_id}: {error}")
 
     def kill(self) -> None:
-        """Stop every process of the worker's session, and wait until the agent reports it."""
+        """Ask the agent to stop the worker's session, and wait until it reports the worker's end.
+
+        Processes of the session that survive SIGKILL do not change that report; the agent
+        rejects the later requests instead.
+        """
         self._request_kill()
         try:
             self.wait(timeout=PEER_KILL_TIMEOUT_S)

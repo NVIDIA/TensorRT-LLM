@@ -22,7 +22,8 @@ They check the spool protocol from the harness side:
 - a stop request, and the requests that the agent rejects or cannot start;
 - the end of the agent, a lost heartbeat, and the remote donor's ready/stop sequence;
 - one worker at a time, and the cancellation of a queued request meanwhile;
-- the report of a worker's end only after its whole session has ended;
+- the report of a worker's end only after its whole session has ended, and the
+  rejection of later requests when a process of the session survives SIGKILL;
 - the stop and kill requests of a donor whose agent stops reporting.
 """
 
@@ -261,6 +262,24 @@ def test_failed_peer_step_fails_without_waiting_for_the_agent(
     assert time.monotonic() - started < 30
 
 
+def test_connecting_to_an_agent_that_rejects_requests_fails_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row fails at connect, before its snapshot and baseline, when the agent rejects requests."""
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    (spool / "agent.json").write_text(
+        json.dumps({"host": "peer", "gpu_ids": ["4", "5"], "pid": 1}), encoding="utf-8"
+    )
+    (spool / "agent.heartbeat").write_text("1\n", encoding="utf-8")
+    (spool / "agent.failed").write_text("processes [4243] survived SIGKILL\n", encoding="utf-8")
+    monkeypatch.setenv(PEER_DIR_ENV, str(spool))
+    monkeypatch.setenv("TRTLLM_MX_E2E_REQUIRED", "1")
+
+    with pytest.raises(pytest.fail.Exception, match=r"rejects new requests: processes \[4243\]"):
+        connect_peer_agent(required_gpus=1)
+
+
 def test_missing_peer_spool_skips(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(PEER_DIR_ENV, raising=False)
     monkeypatch.delenv("TRTLLM_MX_E2E_REQUIRED", raising=False)
@@ -432,16 +451,18 @@ class _EndedWorker:
 @pytest.mark.parametrize(
     "leftover_survives", [False, True], ids=["leftover-ends", "leftover-survives"]
 )
-def test_agent_reports_a_worker_end_only_after_its_session_has_ended(
+def test_agent_waits_for_the_session_of_a_finished_worker_before_later_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leftover_survives: bool
 ) -> None:
     """A leftover process of the session gets SIGKILL, and the agent waits until it has gone.
 
-    A leftover that survives SIGKILL fails the request and stops the agent, so that no
-    later worker shares its GPUs.
+    A leftover that survives SIGKILL does not fail the finished request, whose row can still
+    pass its checks. The agent then rejects every later request, so that no later worker
+    shares the leftover's GPUs.
     """
     agent = mx_peer_agent.PeerAgent(tmp_path / "spool", tmp_path / "worker.py")
     agent.status.mkdir(parents=True)
+    agent.requests.mkdir(parents=True)
     worker = mx_peer_agent.RunningWorker("donor-0123abcd", _EndedWorker())
     agent.running[worker.request_id] = worker
     signals: list[tuple[int, int]] = []
@@ -463,17 +484,32 @@ def test_agent_reports_a_worker_end_only_after_its_session_has_ended(
     )
 
     agent.reap(worker, 0)
+    (agent.requests / "next-0123abcd.json").write_text(
+        json.dumps({"args": ["exit", "0"], "env": {}, "log": str(agent.spool / "next.log")}),
+        encoding="utf-8",
+    )
+    if leftover_survives:
+        agent.start_new_requests()
 
     assert signals == [(4242, signal.SIGKILL)]
     assert worker.request_id not in agent.running
     status = json.loads((agent.status / f"{worker.request_id}.exit").read_text())
+    assert status == {"returncode": 0, "error": None}
+    assert not agent.stop_requested
     if leftover_survives:
-        assert "processes [4243] of the worker's session survived SIGKILL" in status["error"]
-        assert agent.failed and agent.stop_requested
+        survivors = "processes [4243] of the session of donor-0123abcd survived SIGKILL"
+        assert agent.failed == survivors
+        assert (agent.spool / "agent.failed").read_text(encoding="utf-8").strip() == survivors
+        rejected = json.loads((agent.status / "next-0123abcd.exit").read_text())
+        assert rejected == {
+            "returncode": mx_peer_agent.REJECTED_EXIT_CODE,
+            "error": f"rejected request: {survivors}",
+        }
+        assert not agent.running
     else:
-        assert status == {"returncode": 0, "error": None}
         assert len(looks_after_kill) == 3
-        assert not agent.failed and not agent.stop_requested
+        assert agent.failed is None
+        assert not (agent.spool / "agent.failed").exists()
 
 
 def test_session_pids_lists_live_processes_only() -> None:

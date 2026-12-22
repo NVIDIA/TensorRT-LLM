@@ -44,6 +44,20 @@ def _function_body(source: str, name: str, next_name: str) -> str:
     return source[start : source.index(f"def {next_name}", start + len(name))]
 
 
+def _slurm_run_installs(**env: str) -> bool:
+    """Run the condition of the install block of slurm_run.sh in bash, with only `env` set."""
+    start = SLURM_RUN.index('if [ -z "${MX_E2E_PEER_DIR:-}" ]')
+    condition = SLURM_RUN[start : SLURM_RUN.index("; then\n", start)]
+    result = subprocess.run(
+        ["bash", "-c", f"{condition}; then echo install; fi"],
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **env},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip() == "install"
+
+
 def _extract_groovy_sh_steps(body: str) -> list[str]:
     """Extract literal sh triple-quoted and double-quoted scripts in order."""
     steps: list[str] = []
@@ -160,9 +174,12 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         self.assertIn("pytestCommandParts += infraDryRunTargets", sbatch)
         self.assertIn('export pytestTargets="$pytestTargets"', sbatch)
         self.assertIn('runTestsArgs+=(--pytest-target "$target")', SLURM_RUN)
-        self.assertIn(
-            'if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]',
-            SLURM_RUN,
+        # A dry run installs in slurm_run.sh, also on a disaggregated stage, whose real runs
+        # install in a step of their own.
+        self.assertTrue(_slurm_run_installs(stageName="DGX_H100-PyTorch-1"))
+        self.assertFalse(_slurm_run_installs(stageName="GB200-Disagg-PerfSanity-1"))
+        self.assertTrue(
+            _slurm_run_installs(stageName="GB200-Disagg-PerfSanity-1", infraDryRun="true")
         )
 
     def test_model_express_sbatch_stage_starts_the_services_before_the_tests(self) -> None:
@@ -198,22 +215,19 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         # Only the service steps overlap: the test step stays a normal step, so it gets every
         # GPU of the job. No code from the test step's argument list to its srun line adds the
         # option.
+        test_step_srun = 'srun --kill-on-bad-exit=1 ${testStepArgs.join(" ")} '
+        self.assertIn(test_step_srun, sbatch)
         test_step = sbatch[sbatch.index("def srunArgs = [") :]
-        test_step = test_step[: test_step.index("\n", test_step.index("srun --kill-on-bad-exit=1"))]
+        test_step = test_step[: test_step.index("\n", test_step.index(test_step_srun))]
         test_step_code = re.sub(r"//[^\n]*", "", test_step)
         self.assertIn("def testStepArgs = srunArgs", test_step_code)
-        self.assertRegex(
-            test_step_code, r'srun --kill-on-bad-exit=1 \$\{testStepArgs\.join\(" "\)\} '
-        )
         self.assertNotIn("--overlap", test_step_code)
         launch_definition = 'mxServicesLaunch = """'
         launch_start = sbatch.index(launch_definition) + len(launch_definition)
         launch = sbatch[launch_start : sbatch.index('"""', launch_start)]
         # A bare call, so a failed start fails the job before the test step.
         self.assertRegex(launch, r"(?m)^\s*mx_services_start\s*$")
-        self.assertLess(
-            sbatch.index("${mxServicesLaunch}"), sbatch.index("srun --kill-on-bad-exit=1")
-        )
+        self.assertLess(sbatch.index("${mxServicesLaunch}"), sbatch.index(test_step_srun))
         self.assertIn("-name 'model_express*'", sbatch)
         # The service steps get neither the job's BASH_ENV nor its credentials, and the server
         # makes no downloads.
@@ -268,13 +282,19 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         two_node = sbatch[two_node_start : sbatch.index("def scriptContent", two_node_start)]
         self.assertIn('export MX_E2E_PEER_DIR="${jobWorkspace}/mx_peer_spool"', two_node)
         self.assertIn('mx_peer_start ${srunArgs.join(" ")} ${scriptMxPeerPathNode}', two_node)
-        # The emitted script runs the services, then the peer step, then pytest. The peer
-        # launch follows the services launch, and the script runs both before the test step.
+        # The emitted script runs the services, then the install on both nodes, then the peer
+        # step, then pytest. The install and the peer launch follow the services launch, and
+        # the script runs all of them before the test step.
+        install_step = (
+            'srun --kill-on-bad-exit=1 --nodes=2 --ntasks-per-node=1 ${srunArgs.join(" ")} '
+            "${scriptInstallPathNode}"
+        )
         services_launch = sbatch.index('mxServicesLaunch = """')
         launch_order = [
             services_launch,
             sbatch.index("mx_services_start", services_launch),
             sbatch.index('mxServicesLaunch += """', services_launch),
+            sbatch.index(install_step, services_launch),
             sbatch.index("mx_peer_start ${srunArgs", services_launch),
             sbatch.index('def scriptContent = """', services_launch),
         ]
@@ -317,25 +337,26 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             "GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1"
         )
         self.assertFalse(policy["rerun_enabled"])
-        self.assertIn("slurm_install_setup", peer)
-        # No code of the package runs beside a copy of the Artifactory netrc. mx_peer_start
-        # returns only after the peer step's download has deleted its copy. The peer step
-        # installs the package only after the test step's download has deleted the job's netrc.
-        peer_start = services[services.index("mx_peer_start() {") :]
-        peer_start = peer_start[: peer_start.index("\n}\n")]
-        self.assertTrue(peer_start.rstrip().endswith("mx_peer_wait_for_download"))
+        # Only the install step on both nodes installs the package, as on the disaggregated
+        # stages. slurm_install.sh deletes the job's netrc once both nodes have downloaded, so
+        # the netrc is gone before the peer step or the test step starts. A dry run does the same.
+        for infra_dry_run in ("false", "true"):
+            self.assertFalse(
+                _slurm_run_installs(
+                    stageName="GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1",
+                    infraDryRun=infra_dry_run,
+                    MX_E2E_PEER_DIR="/job/mx_peer_spool",
+                )
+            )
+        self.assertNotIn("slurm_install", peer)
+        self.assertNotIn("netrc", peer)
+        self.assertNotIn("netrc", services)
         peer_order = [
-            peer.index('source "$installScriptPath"'),
-            peer.index('source "$servicesScriptPath"'),
-            peer.index("mx_peer_hold_install_for_job_netrc\n"),
-            peer.index("slurm_install_setup\n"),
+            peer.index('llmSrcNode="$(realpath "$resourcePathNode/TensorRT-LLM/src")"'),
             peer.index('source "$llmSrcNode/jenkins/scripts/slurm_env_setup.sh"'),
             peer.index('exec python3 "$modelExpressDefs/mx_peer_agent.py"'),
         ]
         self.assertEqual(peer_order, sorted(peer_order))
-        # An interrupted job can leave the peer step's copy; the job cleanup deletes it.
-        cleanup = _function_body(L0_TEST, "cleanUpSlurmResources", "cleanUpNodeResources")
-        self.assertIn("${jobWorkspace}/artifactory-netrc.peer", cleanup)
         self.assertRegex(
             peer,
             r'exec python3 "\$modelExpressDefs/mx_peer_agent\.py" \\\n\s*--spool "\$MX_E2E_PEER_DIR"'

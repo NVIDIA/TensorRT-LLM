@@ -24,7 +24,9 @@ libraries or plugins. Only the job's account writes the spool.
 
 The agent runs one worker at a time. A request waits until the running worker
 and every process of its session have ended. So a worker that a failed row
-leaves behind cannot share the GPUs or ports of the next row's worker.
+leaves behind cannot share the GPUs or ports of the next row's worker. When a
+process of the session survives SIGKILL, the finished request keeps its own
+exit status, and the agent rejects every later request.
 
 Spool layout:
 
@@ -34,12 +36,13 @@ Spool layout:
   The log path must be in the spool.
 - `status/<id>.started`: the pid of the worker.
 - `status/<id>.exit`: `{"returncode": <int>, "error": <str or null>}`, written when the worker
-  ends or the agent rejects or cancels the request. The error also names the processes of the
-  worker's session that survive SIGKILL; the agent then stops.
+  ends or the agent rejects or cancels the request.
 - `status/<id>.kill`: written by pytest to stop the worker and every process of its session, or
   to cancel the request before the worker starts.
 - `shutdown`: written by the job to stop every worker and the agent.
 - `agent.exit`: written when the agent stops.
+- `agent.failed`: written when processes of a worker's session survive SIGKILL. It names them,
+  and the agent rejects every later request.
 - `peer_step.exit`: the exit status of the job step that runs the agent, written by the job
   when the step ends.
 - `runs/`: the run directories of pytest, with the logs and the output of the workers.
@@ -180,8 +183,9 @@ class PeerAgent:
         self.heartbeat_count = 0
         self.next_heartbeat = 0.0
         self.stop_requested = False
-        # Set when a worker's session survives SIGKILL; the agent then stops and exits with 1.
-        self.failed = False
+        # The error of a worker session that survived SIGKILL. The agent then rejects every later
+        # request, so that no later worker shares that session's GPUs, and exits with 1.
+        self.failed: str | None = None
 
     def run(self) -> int:
         self.requests.mkdir(parents=True, exist_ok=True)
@@ -210,7 +214,7 @@ class PeerAgent:
             self.stop_all_workers()
             write_atomic(self.spool / "agent.exit", "stopped\n")
             print("mx_peer_agent: stopped", flush=True)
-        return 1 if self.failed else 0
+        return 1 if self.failed is not None else 0
 
     def beat(self) -> None:
         now = time.monotonic()
@@ -229,6 +233,11 @@ class PeerAgent:
                 self.seen.add(request_id)
                 self.finish(request_id, CANCELLED_EXIT_CODE, None)
                 print(f"mx_peer_agent: cancelled {request_id} before its start", flush=True)
+                continue
+            if self.failed is not None:
+                self.seen.add(request_id)
+                print(f"mx_peer_agent: rejected {request_id}: {self.failed}", flush=True)
+                self.finish(request_id, REJECTED_EXIT_CODE, f"rejected request: {self.failed}")
                 continue
             if self.running:
                 # One worker at a time: the request waits for the running worker's end. The
@@ -309,11 +318,10 @@ class PeerAgent:
 
         The next request starts only after this, because a process of the session can still
         hold GPU memory or a port. When processes survive LEFTOVER_KILL_TIMEOUT_S after
-        SIGKILL, the agent reports an error for the request and stops, so no later worker
-        shares their GPUs.
+        SIGKILL, the request still gets the worker's exit status. The agent then writes
+        `agent.failed` and rejects every later request, so no later worker shares their GPUs.
         """
         session = worker.process.pid
-        error = None
         if session_pids(session):
             time.sleep(LEFTOVER_GRACE_S)
             signal_session(session, signal.SIGKILL)
@@ -322,12 +330,17 @@ class PeerAgent:
                 self.beat()
                 time.sleep(POLL_INTERVAL_S)
             if survivors:
-                error = f"processes {survivors} of the worker's session survived SIGKILL"
-                print(f"mx_peer_agent: {worker.request_id}: {error}; stopping", flush=True)
-                self.failed = True
-                self.stop_requested = True
+                self.failed = (
+                    f"processes {survivors} of the session of {worker.request_id} survived SIGKILL"
+                )
+                print(f"mx_peer_agent: {self.failed}; rejecting later requests", flush=True)
+                try:
+                    write_atomic(self.spool / "agent.failed", self.failed + "\n")
+                except OSError as error:
+                    # The rejections of later requests still report the survivors.
+                    print(f"mx_peer_agent: could not write agent.failed: {error}", flush=True)
         del self.running[worker.request_id]
-        self.finish(worker.request_id, returncode, error)
+        self.finish(worker.request_id, returncode, None)
         print(f"mx_peer_agent: {worker.request_id} exited with {returncode}", flush=True)
 
     def finish(self, request_id: str, returncode: int, error: str | None) -> None:

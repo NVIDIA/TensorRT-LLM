@@ -50,8 +50,10 @@ if [ $SLURM_PROCID -eq 0 ]; then
 fi
 
 # Aggregated mode and infrastructure dry runs install in slurm_run.sh.
-# Disaggregated mode will run install separately in slurm_install.sh
-if [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]; then
+# Disaggregated mode will run install separately in slurm_install.sh, and so does
+# a two-node ModelExpress job, which installs on both nodes in one step.
+if [ -z "${MX_E2E_PEER_DIR:-}" ] && \
+   [[ "${infraDryRun:-false}" == "true" || "$stageName" != *Disagg* ]]; then
     installScriptPath="$(dirname "${BASH_SOURCE[0]}")/$(basename "${BASH_SOURCE[0]}" | sed 's/slurm_run\.sh/slurm_install.sh/')"
     source "$installScriptPath"
     slurm_install_setup

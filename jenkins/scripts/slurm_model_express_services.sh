@@ -41,8 +41,6 @@
 #                           (mx_peer_start only)
 #   MX_PEER_STOP_TIMEOUT    seconds that the peer step gets to stop its workers and exit after the
 #                           spool's shutdown file appears, before it gets SIGTERM; default 90
-#   MX_PEER_DOWNLOAD_TIMEOUT seconds that mx_peer_start waits for the peer step to delete its copy
-#                           of the netrc after its download; default 3600
 #   MX_SERVICES_ENROOT      1 to import both images to squashfs files first, 0 to let pyxis pull
 #   MX_CONTAINER_DIR        directory of the cached squashfs files (MX_SERVICES_ENROOT=1)
 #   MX_ENROOT_CONFIG_PATH   enroot config directory with the registry credentials, if the job
@@ -64,7 +62,6 @@
 mxRedisPid=""
 mxServerPid=""
 mxPeerPid=""
-mxPeerNetrc=""
 mxPortLockDir="${MX_PORT_LOCK_DIR:-/tmp/trtllm-model-express-$(id -u)}"
 # The credentials of the job environment. The service steps do not get them.
 mxJobSecrets=(
@@ -362,8 +359,12 @@ mx_services_start() {
         || { mx_port_unlock; return 1; }
 
     echo "Starting the ModelExpress server on $serverBind:$mxServerPort"
-    # The server only coordinates the transfers, so it does not need to download models.
+    # The server only coordinates the transfers. When a client asks, modelexpress 0.5.1 downloads
+    # from Hugging Face, NGC or GCS. serviceEnv removes the tokens, and HF_HUB_OFFLINE=1 stops
+    # Hugging Face. A credentials file that does not exist stops the GCS lookup before it asks
+    # the metadata server of a cloud VM.
     env "${serviceEnv[@]}" HF_HUB_OFFLINE=1 \
+        GOOGLE_APPLICATION_CREDENTIALS=/nonexistent/gcp-credentials.json \
         srun --overlap --nodes=1 --ntasks=1 ${nodeArgs[@]+"${nodeArgs[@]}"} \
         --container-image="$serverImage" --container-workdir=/app --no-container-mount-home \
         /bin/bash -c 'MX_METADATA_BACKEND=redis REDIS_URL="redis://127.0.0.1:$1" exec /app/modelexpress-server --host "$2" --port "$3"' \
@@ -391,19 +392,11 @@ mx_services_start() {
 # slurm_model_express_peer.sh, which runs `mx_peer_agent.py`. The step inherits the exports of
 # mx_services_start and MX_E2E_PEER_DIR. Call it after mx_services_start, whose EXIT trap stops
 # the step with mx_peer_stop. When the step ends, `peer_step.exit` in the spool holds its exit
-# status, so that pytest stops waiting for an agent that cannot start.
-#
-# The peer step and the test step both download the package. slurm_install.sh deletes the netrc
-# of a one-node step after its download. So the peer step gets its own copy of the netrc, which
-# this function makes before the test step starts. No code of the package may run while a copy
-# of the credential is left in the job workspace. So both downloads end, and both copies are
-# deleted, before either step installs the package. This function returns only after the peer
-# step has deleted its copy (mx_peer_wait_for_download). The peer step installs the package only
-# after the test step has deleted the job's netrc (mx_peer_hold_install_for_job_netrc).
+# status, so that pytest stops waiting for an agent that cannot start. The job installs the
+# package on both nodes in one step before this function, so the peer step only starts the agent.
 mx_peer_start() {
     local logDir
     local peerNode
-    local peerEnv=()
     : "${MX_E2E_PEER_DIR:?MX_E2E_PEER_DIR is required}"
     peerNode=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | { grep -vxF "$SLURMD_NODENAME" || true; } | head -n 1)
     if [ -z "$peerNode" ]; then
@@ -418,18 +411,11 @@ mx_peer_start() {
     rm -rf -- "$MX_E2E_PEER_DIR"
     mkdir -p "$MX_E2E_PEER_DIR"
     rm -f "$logDir/peer_srun.pid"
-    if [ -n "${ARTIFACTORY_NETRC:-}" ] && [ -f "$ARTIFACTORY_NETRC" ]; then
-        mxPeerNetrc="$ARTIFACTORY_NETRC.peer"
-        (umask 077 && cp "$ARTIFACTORY_NETRC" "$mxPeerNetrc") || return 1
-        peerEnv=(ARTIFACTORY_NETRC="$mxPeerNetrc" MX_JOB_NETRC="$ARTIFACTORY_NETRC")
-    fi
     echo "Starting the ModelExpress peer agent on $peerNode, spool $MX_E2E_PEER_DIR"
     # Unlike the service steps, the peer step keeps the job's BASH_ENV: it runs in the test
     # container, which mounts the job workspace.
     (
-        env ${peerEnv[@]+"${peerEnv[@]}"} \
-            srun --nodes=1 --ntasks=1 --nodelist="$peerNode" "$@" \
-            > "$logDir/peer.log" 2>&1 &
+        srun --nodes=1 --ntasks=1 --nodelist="$peerNode" "$@" > "$logDir/peer.log" 2>&1 &
         echo $! > "$logDir/peer_srun.pid"
         status=0
         wait $! || status=$?
@@ -441,61 +427,11 @@ mx_peer_start() {
         fi
     ) &
     mxPeerPid=$!
-    mx_peer_wait_for_download
-}
-
-# Waits until the peer step has deleted its copy of the netrc. slurm_install.sh deletes it when the
-# download ends, also when the download fails. When the peer step ends first, or keeps the copy for
-# MX_PEER_DOWNLOAD_TIMEOUT seconds, this function deletes the copy. A download that still runs
-# then fails, and pytest fails the cross-node tests through `peer_step.exit`.
-mx_peer_wait_for_download() {
-    local deadline
-    if [ -z "$mxPeerNetrc" ]; then
-        return 0
-    fi
-    deadline=$((SECONDS + ${MX_PEER_DOWNLOAD_TIMEOUT:-3600}))
-    while [ -e "$mxPeerNetrc" ] && kill -0 "$mxPeerPid" 2> /dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-        sleep 1
-    done
-    if [ -e "$mxPeerNetrc" ]; then
-        echo "WARNING: the ModelExpress peer step kept its netrc copy; deleting it before the test step"
-        rm -f "$mxPeerNetrc"
-    fi
-}
-
-# Runs in the peer step: waits until the test step has deleted the job's netrc (MX_JOB_NETRC) after
-# its own download. Returns 1 when the spool's shutdown file appears first, as it does when the job
-# ends before the test step's download.
-mx_peer_wait_for_job_netrc() {
-    : "${MX_E2E_PEER_DIR:?MX_E2E_PEER_DIR is required}"
-    while [ -n "${MX_JOB_NETRC:-}" ] && [ -e "$MX_JOB_NETRC" ]; do
-        if [ -e "$MX_E2E_PEER_DIR/shutdown" ]; then
-            return 1
-        fi
-        sleep 1
-    done
-}
-
-# Runs in the peer step, after it sources slurm_install.sh. slurm_install.sh deletes the step's
-# netrc right after the download, and then installs the requirements of the package. This
-# function makes that deletion wait until the test step's download has deleted the job's netrc
-# too. No code of the package then runs while either netrc is left. When the job ends first, the
-# step exits without the install.
-mx_peer_hold_install_for_job_netrc() {
-    eval "_mx_remove_peer_netrc() $(declare -f remove_artifactory_netrc | tail -n +2)"
-    remove_artifactory_netrc() {
-        _mx_remove_peer_netrc
-        if ! mx_peer_wait_for_job_netrc; then
-            echo "The job ended before the test step downloaded the package; the peer step stops"
-            exit 0
-        fi
-    }
 }
 
 # Stops the peer step: the agent stops its workers and exits once the spool's shutdown file
 # appears. When the step still runs after MX_PEER_STOP_TIMEOUT seconds, its srun gets SIGTERM,
-# and SIGKILL after MX_STOP_TIMEOUT more seconds. The peer step's netrc copy goes too, if the step
-# ended before its download deleted it.
+# and SIGKILL after MX_STOP_TIMEOUT more seconds.
 mx_peer_stop() {
     local deadline srunPid
     if [ -z "$mxPeerPid" ]; then
@@ -518,7 +454,4 @@ mx_peer_stop() {
     fi
     wait "$mxPeerPid" 2> /dev/null || true
     mxPeerPid=""
-    if [ -n "$mxPeerNetrc" ]; then
-        rm -f "$mxPeerNetrc"
-    fi
 }
