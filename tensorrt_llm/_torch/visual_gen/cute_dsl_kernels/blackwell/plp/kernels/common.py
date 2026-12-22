@@ -226,3 +226,61 @@ def _flat(pairs):
 def _times(values, factor: Float32):
     """Every value times `factor`."""
     return _flat([cute.arch.mul_packed_f32x2(pair, (factor, factor)) for pair in _pairs(values)])
+
+
+def _cvt_rn_f32_to_e4m3(x: Float32) -> Int32:
+    """Convert an FP32 value to E4M3 with the `cvt.rn.satfinite` instruction.
+
+    `x` is the value. The result is an Int32 whose lowest byte is the bit pattern of the E4M3
+    value. The other bytes are zero. The conversion rounds to the nearest E4M3 value, ties to
+    even. A magnitude above the largest E4M3 value gives the largest E4M3 value with the sign
+    of `x`.
+    """
+    packed = cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 a;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 a, {$r0}, {$r0};\n"
+        "  cvt.u32.u16 {$w0}, a;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[x],
+    )
+    return packed & 0xFF
+
+
+def _cvt_rn_f32x2_to_e4m3x2(low: Float32, high: Float32) -> Int32:
+    """Convert two FP32 values to E4M3 with the `cvt.rn.satfinite` instruction.
+
+    The result is an Int32 that holds the bit patterns of the two E4M3 values, `low` in the
+    lowest byte and `high` in the second byte. The other bytes are zero. The conversion rounds
+    and saturates as `_cvt_rn_f32_to_e4m3` does.
+    """
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 packed;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 packed, {$r1}, {$r0};\n"
+        "  cvt.u32.u16 {$w0}, packed;\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[low, high],
+    )
+
+
+def _cvt_rn_f32x4_to_e4m3x4(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Int32:
+    """Convert four FP32 values to E4M3 with the `cvt.rn.satfinite` instruction.
+
+    The result is an Int32 that holds the bit patterns of the four E4M3 values, `v0` in the
+    lowest byte and `v3` in the highest byte. The conversion rounds to the nearest E4M3 value,
+    ties to even. A magnitude above the largest E4M3 value gives the largest E4M3 value with
+    the sign of the input.
+    """
+    return cute.arch.inline_ptx(
+        "{\n"
+        "  .reg .b16 lo, hi;\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 lo, {$r1}, {$r0};\n"
+        "  cvt.rn.satfinite.e4m3x2.f32 hi, {$r3}, {$r2};\n"
+        "  mov.b32 {$w0}, {lo, hi};\n"
+        "}",
+        write_only_types=[Int32],
+        read_only_args=[v0, v1, v2, v3],
+    )

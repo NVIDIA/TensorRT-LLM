@@ -62,7 +62,15 @@ from ..constants import (
     V8_SCALE,
     VALUE_ROWS,
 )
-from .common import _flat, _pairs, _times, make_aligned_tensor
+from .common import (
+    _cvt_rn_f32_to_e4m3,
+    _cvt_rn_f32x2_to_e4m3x2,
+    _cvt_rn_f32x4_to_e4m3x4,
+    _flat,
+    _pairs,
+    _times,
+    make_aligned_tensor,
+)
 from .hadamard import hadamard_row_part, hadamard_warp
 
 ROWS_PER_CTA = TILE
@@ -401,34 +409,6 @@ class PlpPrepareBalancedQueries(_HeadStatistics):
 PlpPrepareBalancedQueries.kernel.set_name_prefix(
     PlpPrepareBalancedQueries.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
-
-
-def _e4m3_byte(x: Float32) -> Int32:
-    """E4M3 encoding of x (round to nearest even, saturating)."""
-    packed = cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b16 a;\n"
-        "  cvt.rn.satfinite.e4m3x2.f32 a, {$r0}, {$r0};\n"
-        "  cvt.u32.u16 {$w0}, a;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[x],
-    )
-    return packed & 0xFF
-
-
-def _e4m3_word(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Int32:
-    """E4M3 encodings (round to nearest even, saturating) of four values, v0 in the low byte."""
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b16 lo, hi;\n"
-        "  cvt.rn.satfinite.e4m3x2.f32 lo, {$r1}, {$r0};\n"
-        "  cvt.rn.satfinite.e4m3x2.f32 hi, {$r3}, {$r2};\n"
-        "  mov.b32 {$w0}, {lo, hi};\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[v0, v1, v2, v3],
-    )
 
 
 def _load_row(pointer):
@@ -1525,7 +1505,7 @@ def _fit_query_values(values, largest, encoders, decoders):
     the largest magnitude of `values`; `encoders` and `decoders` hold, per E4M3 scale byte,
     SF_UNIT / scale and scale / SF_UNIT."""
     lo, hi = _key_scale_pair(largest, *QUERY_SCALE_FITS)
-    bytes_pair = _e4m3_word(lo, hi, lo, hi)
+    bytes_pair = _cvt_rn_f32x4_to_e4m3x4(lo, hi, lo, hi)
     choices = (bytes_pair & 255, (bytes_pair >> 8) & 255)
     best = None
     for byte in choices:
@@ -2141,7 +2121,7 @@ def _key_scale_candidates(largest: Float32, fits):
     hi0, hi1 = _key_scale_pair(largest, fits[3], fits[4])
     # The E4M3 conversion saturates at 448, the upper bound of `_scale_of`; the lower bound
     # also replaces a NaN.
-    return _e4m3_byte(first), _e4m3_word(lo0, lo1, hi0, hi1)
+    return _cvt_rn_f32_to_e4m3(first), _cvt_rn_f32x4_to_e4m3x4(lo0, lo1, hi0, hi1)
 
 
 def _e2m1_word_code(values):
@@ -2192,19 +2172,6 @@ def _fit_block_codes(values, fits, scale_table, largest, decode: cutlass.Constex
         low = _e2m1_word_code(numbers[:8])
         high = _e2m1_word_code(numbers[8:])
     return low, high, scale, decoded
-
-
-def _e4m3_pair(low: Float32, high: Float32) -> Int32:
-    """Two values as E4M3 bytes (`_e4m3_byte` of each), the first in the low byte."""
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b16 packed;\n"
-        "  cvt.rn.satfinite.e4m3x2.f32 packed, {$r1}, {$r0};\n"
-        "  cvt.u32.u16 {$w0}, packed;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[low, high],
-    )
 
 
 def _scale_magnitude(byte: Int32) -> Int32:
@@ -2380,7 +2347,7 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
             )
             codes0 += [low0, high0]
             codes1 += [low1, high1]
-            stored_scales = _e4m3_pair(scale0 * to_stored, scale1 * to_stored)
+            stored_scales = _cvt_rn_f32x2_to_e4m3x2(scale0 * to_stored, scale1 * to_stored)
             bytes0.append(stored_scales & 255)
             bytes1.append(stored_scales >> 8)
         tiles = (num_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
@@ -2800,7 +2767,7 @@ class PlpPrepareValueTiles:
             _store_words(
                 dst,
                 [
-                    _e4m3_word(units[j], units[j + 1], units[j + 2], units[j + 3])
+                    _cvt_rn_f32x4_to_e4m3x4(units[j], units[j + 1], units[j + 2], units[j + 3])
                     for j in range(0, share, 4)
                 ],
             )
@@ -2853,7 +2820,7 @@ def _value_fragment(low_rows, high_rows, gain0, gain1, scale0, scale1):
     high = cute.arch.mul_packed_f32x2(_bf16_pair_values(high_rows), (gain1, gain1))
     first = cute.arch.mul_packed_f32x2(low, (scale0, scale1))
     second = cute.arch.mul_packed_f32x2(high, (scale0, scale1))
-    return _zero_e4m3_nans(_e4m3_word(first[0], first[1], second[0], second[1]))
+    return _zero_e4m3_nans(_cvt_rn_f32x4_to_e4m3x4(first[0], first[1], second[0], second[1]))
 
 
 class PlpPreparePackedValueTiles:

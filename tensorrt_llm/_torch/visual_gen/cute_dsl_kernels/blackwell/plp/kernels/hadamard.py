@@ -15,8 +15,16 @@
 """Walsh-Hadamard transform of a row that the threads of a warp hold in registers.
 
 The transform of 2^n values is n rounds. Round b adds and subtracts the pairs of values whose
-indices differ in bit b. Each thread of a row holds a part of the row. A function does the
-rounds between the values of a thread, the rounds between the threads, or the two.
+indices differ in bit b. Each thread of a row holds a part of the row.
+
+`single_thread_butterflies` does the rounds between the values of one thread. The thread works
+on its part of the row independently. `lane_butterflies` does the rounds between the threads
+of a row. The threads cooperate: each one exchanges its values with a partner thread.
+
+Example: a row of 128 channels in 8 threads with 16 channels each has 7 rounds. The first 4
+rounds are `single_thread_butterflies`. The last 3 rounds are `lane_butterflies`.
+
+`hadamard_row_part` and `hadamard_warp` do the two types of rounds for their layout of a row.
 """
 
 import math
@@ -29,7 +37,7 @@ from ..constants import HEAD_DIM
 from .common import _flat, _pairs, _times
 
 
-def thread_butterflies(values, count=None, packed: bool = True):
+def single_thread_butterflies(values, count=None, packed: bool = True):
     """Unnormalized Walsh-Hadamard transform of the `count` values that one thread holds in
     registers. `count` is a power of two and is the length of `values` by default.
 

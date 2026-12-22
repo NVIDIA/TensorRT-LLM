@@ -140,6 +140,8 @@ from ..constants import (
 )
 from . import tile_scheduler
 from .common import (
+    _cvt_rn_f32_to_e4m3,
+    _cvt_rn_f32x4_to_e4m3x4,
     select_ternary,
     cp_async_bulk_1d_global2shared,
     _pack_float8_codes,
@@ -291,34 +293,6 @@ def _max_tree(values) -> Float32:
         return values[0]
     half = len(values) // 2
     return cute.arch.fmax(_max_tree(values[:half]), _max_tree(values[half:]))
-
-
-def _e4m3_byte(x: Float32) -> Int32:
-    """E4M3 encoding of x (round to nearest even, saturating)."""
-    packed = cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b16 a;\n"
-        "  cvt.rn.satfinite.e4m3x2.f32 a, {$r0}, {$r0};\n"
-        "  cvt.u32.u16 {$w0}, a;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[x],
-    )
-    return packed & 0xFF
-
-
-def _e4m3_word(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Int32:
-    """E4M3 encodings (round to nearest even, saturating) of four values, v0 in the low byte."""
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .b16 lo, hi;\n"
-        "  cvt.rn.satfinite.e4m3x2.f32 lo, {$r1}, {$r0};\n"
-        "  cvt.rn.satfinite.e4m3x2.f32 hi, {$r3}, {$r2};\n"
-        "  mov.b32 {$w0}, {lo, hi};\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[v0, v1, v2, v3],
-    )
 
 
 def _f16_pair_of_code(z0: Float32, z1: Float32) -> Int32:
@@ -742,7 +716,7 @@ def _e4m3_word_of_f16(low: Int32, high: Int32) -> Int32:
 
 def _scale_byte(magnitude: Float32) -> Int32:
     """Stored E4M3 scale of an NVFP4 block whose largest magnitude is `magnitude`."""
-    return _e4m3_byte(
+    return _cvt_rn_f32_to_e4m3(
         cute.arch.fmin(cute.arch.fmax(magnitude * E4M3_MAX, Float32(2.0**-9)), Float32(E4M3_MAX))
     )
 
@@ -3962,7 +3936,7 @@ class BlackwellPlpAttentionForward:
                         cute.math.exp2((rS[index + 3] - row_max) * octave_mult, fastmath=True)
                         * scale
                     )
-                    rP_i32[index // 4] = _e4m3_word(w0, w1, w2, w3)
+                    rP_i32[index // 4] = _cvt_rn_f32x4_to_e4m3x4(w0, w1, w2, w3)
             elif cutlass.const_expr(self.direct_p_bytes and not range_path):
                 for index in range(0, TILE, 4):
                     low = cute.arch.fma_packed_f32x2(
@@ -4164,7 +4138,7 @@ class BlackwellPlpAttentionForward:
                     rS[j] = cute.math.exp2(rS[j], fastmath=True)
                     rS[j + 1] = cute.math.exp2(rS[j + 1], fastmath=True)
                 total = cute.arch.add_packed_f32x2(total, (rS[j], rS[j + 1]))
-            rP_i32[e // 4] = _e4m3_word(rS[e], rS[e + 1], rS[e + 2], rS[e + 3])
+            rP_i32[e // 4] = _cvt_rn_f32x4_to_e4m3x4(rS[e], rS[e + 1], rS[e + 2], rS[e + 3])
         return row_sum + (total[0] + total[1]) * Float32(1.0 / P8_SCALE)
 
     def pack_groups(self, rS, shifts, finish, mult):

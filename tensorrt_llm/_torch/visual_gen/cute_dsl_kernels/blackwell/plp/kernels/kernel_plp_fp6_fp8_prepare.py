@@ -31,8 +31,8 @@ from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64
 
 from ..constants import E4M3_MAX, HEAD_DIM, SCORE_STEPS, VALUE_ROWS
-from .common import select_ternary
-from .hadamard import lane_butterflies, thread_butterflies
+from .common import _cvt_rn_f32x4_to_e4m3x4, select_ternary
+from .hadamard import lane_butterflies, single_thread_butterflies
 from .kernel_plp_fp6_fp8 import BlackwellRotatedFp6Attention, BlackwellRotatedFp8Attention
 
 SCAN_ROWS = 256
@@ -50,17 +50,6 @@ def vector(ptr, length):
     return cute.make_tensor(ptr, cute.make_layout(length))
 
 
-def round_fp8_word(a, b, c, d):
-    return cute.arch.inline_ptx(
-        "{ .reg .b16 lo, hi;\n"
-        "cvt.rn.satfinite.e4m3x2.f32 lo, {$r1}, {$r0};\n"
-        "cvt.rn.satfinite.e4m3x2.f32 hi, {$r3}, {$r2};\n"
-        "mov.b32 {$w0}, {lo, hi}; }",
-        write_only_types=[Int32],
-        read_only_args=[a, b, c, d],
-    )
-
-
 ROTATION = BlackwellRotatedFp8Attention.rotation
 ROW_THREADS = DIM // ROTATION
 
@@ -73,7 +62,7 @@ def store_group_e4m3_r2g(dst, values, gain):
         i = 4 * word
         low = cute.arch.mul_packed_f32x2((values[i], values[i + 1]), (gain, gain))
         high = cute.arch.mul_packed_f32x2((values[i + 2], values[i + 3]), (gain, gain))
-        words[word] = round_fp8_word(low[0], low[1], high[0], high[1])
+        words[word] = _cvt_rn_f32x4_to_e4m3x4(low[0], low[1], high[0], high[1])
     vector(dst, ROTATION // 4).store(words.load())
 
 
@@ -252,7 +241,7 @@ def scan_peaks(
             # The keys are scaled by their largest element after the same 128-channel Walsh
             # transform the packing applies (8 channels per lane, 16 lanes per row).
             rotated = lane_butterflies(
-                thread_butterflies([keys[c] - kc[c] for c in range(8)], packed=False),
+                single_thread_butterflies([keys[c] - kc[c] for c in range(8)], packed=False),
                 tid % 16,
                 4,
             )
@@ -345,9 +334,9 @@ def pack_query(
         offset = row_head * DIM + group * ROTATION
         vals = vector(q.iterator + cute.assume(offset, divby=8), ROTATION).load().to(Float32)
         if cutlass.const_expr(fp6):
-            rotated = lane_butterflies(thread_butterflies(vals, ROTATION), group, 3)
+            rotated = lane_butterflies(single_thread_butterflies(vals, ROTATION), group, 3)
         else:
-            rotated = thread_butterflies(vals, ROTATION)
+            rotated = single_thread_butterflies(vals, ROTATION)
         top = fragment_max(rotated)
         for shift in cutlass.range_constexpr(3):
             top = cute.arch.fmax(top, cute.arch.shuffle_sync_bfly(top, offset=1 << shift))
@@ -484,7 +473,10 @@ def pack_value_tile(
                 if cutlass.const_expr(v_center is not None):
                     pair = cute.arch.add_packed_f32x2(pair, (-centers[c], -centers[c + 1]))
                 normalized.extend(cute.arch.mul_packed_f32x2(pair, (gain, gain)))
-            p0, p1 = round_fp8_word(*normalized[:4]), round_fp8_word(*normalized[4:])
+            p0, p1 = (
+                _cvt_rn_f32x4_to_e4m3x4(*normalized[:4]),
+                _cvt_rn_f32x4_to_e4m3x4(*normalized[4:]),
+            )
             if cutlass.const_expr(check_range):
                 peak0 = cute.arch.fmax(
                     cute.arch.fmax(abs(normalized[0]), abs(normalized[1])),
@@ -554,7 +546,7 @@ def _rotated_key_group(raw_keys, band, k_zero):
         .load()
         .to(Float32)
     )
-    return thread_butterflies([x[i] - k_zero[i] for i in range(ROTATION)])
+    return single_thread_butterflies([x[i] - k_zero[i] for i in range(ROTATION)])
 
 
 @cute.jit
