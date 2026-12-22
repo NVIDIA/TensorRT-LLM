@@ -46,5 +46,5 @@ vendors:
     - sol_attn/preprocess.py
     - sol_attn/sm100/*
     patch: 3rdparty/vendor_patches/sana-sol-attn.patch
-    patch_digest: sha256:0d66669021683773aff34533abaf8f200abd09e3af93d19eed0e2a2e04f2f980
-    digest: sha256-tree-v1:383f6085ca1bc2438e8d7d4796036af3a816dbfd396313704f7f4be2c06ac55b
+    patch_digest: sha256:39128c7c393021dc8ce5331d297aab4bb3731cf280f8c84b7f72520cca3bb148
+    digest: sha256-tree-v1:ed926739571225009c45f7fa551bfb781c47d93589d9771c676f9bcbd3a7b9c7

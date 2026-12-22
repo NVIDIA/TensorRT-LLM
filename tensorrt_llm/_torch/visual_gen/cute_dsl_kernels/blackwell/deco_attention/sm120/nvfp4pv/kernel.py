@@ -48,6 +48,7 @@ import math
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
+from cutlass.experimental import primitives as prims
 
 from ...common.expmath import bf16x2, f2u, subnormal_scale, u2f
 from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
@@ -306,9 +307,9 @@ def iter_step(st, kt, masked: cutlass.Constexpr, cur_odd: cutlass.Constexpr, sta
     (while the partner warp runs its burst). cur_odd: the parity of kt, None: the run-time parity st.odd."""
     mbar_wait(st.bar + 8 * stage, Int32(phase))
     pre = preload(st, True, True, stage)
-    cute.arch.barrier(barrier_id=st.turn_wait, number_of_threads=64)
+    prims.barrier_cta_sync(st.turn_wait, thread_count=64)
     Sacc = burst(st, masked, True, True, None if cur_odd is None else not cur_odd, pre)
-    cute.arch.barrier_arrive(barrier_id=st.turn_post, number_of_threads=64)
+    cute.arch.barrier_arrive(barrier_id=st.turn_post, number_of_threads=64, aligned=False)
     wrapped = int(stage == 0) if isinstance(stage, int) else Int32(stage == 0)
     release_tile(st, kt - 1, (stage + NST - 1) & (NST - 1), phase ^ wrapped)
     softmax_phase(st, Sacc, masked, cur_odd)
@@ -339,7 +340,7 @@ def first_iteration(st, k0, n):
     pre0 = preload(st, True, False, 0)
     barrier_turn(st.turn_wait, st.isB, "sync")
     Sacc = burst(st, True, True, False, False, pre0)
-    cute.arch.barrier_arrive(barrier_id=st.turn_post, number_of_threads=64)
+    cute.arch.barrier_arrive(barrier_id=st.turn_post, number_of_threads=64, aligned=False)
     softmax_phase(st, Sacc, True, False)
 
 
@@ -372,7 +373,7 @@ def last_burst(st, stage):
     """The last burst of a range (last tile, of parity st.odd, in the stage before `stage`): PV, means; warp w + 4
     hands no turn over."""
     pre1 = preload(st, False, True, stage)
-    cute.arch.barrier(barrier_id=st.turn_wait, number_of_threads=64)
+    prims.barrier_cta_sync(st.turn_wait, thread_count=64)
     burst(st, False, False, True, "last", pre1)
     barrier_turn(st.turn_post, Int32(1) - st.isB, "arrive")
 

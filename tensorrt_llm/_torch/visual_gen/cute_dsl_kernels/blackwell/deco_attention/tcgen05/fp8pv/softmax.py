@@ -491,7 +491,7 @@ class SoftmaxRole:
             cute.arch.fence_view_async_tmem_store()
             tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.barrier_arrive(
-                barrier_id=self.vs_bar_id + wg, number_of_threads=self.vs_bar_threads
+                barrier_id=self.vs_bar_id + wg, number_of_threads=self.vs_bar_threads, aligned=False
             )
             # final stats for the epilogue
             vec_i_handle = si_epi_producer.acquire_and_advance()
@@ -500,7 +500,9 @@ class SoftmaxRole:
                 sVecRow[0, vec_i_handle.index] = row_max
             vec_i_handle.commit()
             cute.arch.barrier_arrive(
-                barrier_id=self.stats_bar_id + wg, number_of_threads=self.stats_bar_threads
+                barrier_id=self.stats_bar_id + wg,
+                number_of_threads=self.stats_bar_threads,
+                aligned=False,
             )
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()

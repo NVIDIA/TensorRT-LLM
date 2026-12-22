@@ -25,6 +25,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cute.typing import Float8E4M3FN
+from cutlass.experimental import primitives as prims
 from cutlass.utils import SmemAllocator
 
 from ...common.dsl import FPRoundingMode, SaturationMode, cvt_f32x2_to_f8x2
@@ -198,7 +199,7 @@ def _encode_tile(img_p, i4, stg, sfs, half, wv, sv, tile, tt, cnt, nk, tid_h):
     mean_at = mean_off(grp, cq >> 1) + (cq & 1) * 8
     store_means(img, tt, key_tiles(nk) - 1, mean_at, mean_words)
     stage_codes(stg, sfs, wv, mf, cnt, i4, cq, grp, NC=4)
-    cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
+    prims.barrier_cta_sync(1 + half, thread_count=256)
     store_codes(stg, img, tid_h, NT=256, NC=4)
     if tid_h < 128:
         s2 = load_vector(sptr(Uint32, sfs + tid_h * 8, 8), 2)

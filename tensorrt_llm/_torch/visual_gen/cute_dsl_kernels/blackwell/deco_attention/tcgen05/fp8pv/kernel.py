@@ -53,6 +53,8 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import min as dsl_min
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.mem import load_invariant
@@ -171,12 +173,12 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.warps_per_wg = 4
         self.threads_per_wg = self.warps_per_wg * self.threads_per_warp
         self.threads_per_cta = self.threads_per_warp * 16
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp + 3 * self.threads_per_wg,
         )
-        self.split_barrier = pipeline.NamedBarrier(barrier_id=9, num_threads=self.threads_per_wg)
-        self.tmem_dealloc_barrier = pipeline.NamedBarrier(
+        self.split_barrier = SubsetNamedBarrier(barrier_id=9, num_threads=self.threads_per_wg)
+        self.tmem_dealloc_barrier = SubsetNamedBarrier(
             barrier_id=7, num_threads=self.threads_per_wg
         )
         # Long waits block on named barriers instead of polling mbarriers:

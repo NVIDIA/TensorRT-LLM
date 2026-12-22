@@ -49,6 +49,8 @@ from cutlass.cute.typing import Int8, Int32, Int64, Float16, Float32
 from cutlass import Arch
 from cutlass.cutlass_dsl import BaseDSL
 
+from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
+
 from ...helpers import fmha_helpers as fmha_utils
 
 """
@@ -322,7 +324,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                 self.empty_warp_id,
             )
         )
-        self.tmem_alloc_barrier = pipeline.NamedBarrier(
+        self.tmem_alloc_barrier = SubsetNamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp
             * sum(
@@ -346,7 +348,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         self.softmax_warpgroup_barrier_num_threads = self.threads_per_warp * len(
             self.softmax0_warp_ids
         )
-        self.tmem_dealloc_barrier = pipeline.NamedBarrier(
+        self.tmem_dealloc_barrier = SubsetNamedBarrier(
             barrier_id=7,
             num_threads=self.threads_per_warp * len(self.correction_warp_ids),
         )
@@ -397,14 +399,14 @@ class BlackwellFusedMultiHeadAttentionForward:
         The stage-k softmax group waits on ID ``base + k`` and signals the
         other group's barrier via ``_sequence_barrier(1 - k)``.
         """
-        return pipeline.NamedBarrier(
+        return SubsetNamedBarrier(
             barrier_id=self.sequence_barrier_base_id + waiting_stage,
             num_threads=self.sequence_barrier_num_threads,
         )
 
     def _softmax_warpgroup_barrier(self, stage):
         """Skip-softmax vote barrier of the given (possibly runtime) stage."""
-        return pipeline.NamedBarrier(
+        return SubsetNamedBarrier(
             barrier_id=self.softmax_warpgroup_barrier_base_id + stage,
             num_threads=self.softmax_warpgroup_barrier_num_threads,
         )
@@ -2275,7 +2277,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         # ///////////////////////////////////////////////////////////////////////////////
         if warp_idx == self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
                 self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
@@ -2651,7 +2653,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                 softmax_warp_sel = (warp_idx >= softmax_warp_lo) and (warp_idx < softmax_warp_hi)
             if softmax_warp_sel:
                 cute.arch.setmaxregister_increase(self.num_regs_softmax)
-                tmem.wait_for_alloc()
+                self.tmem_alloc_barrier.arrive_and_wait()
                 tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
                 tStS, _, _, _, _, _, _ = make_tmem_tensors(
                     self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
@@ -2715,7 +2717,7 @@ class BlackwellFusedMultiHeadAttentionForward:
         if warp_idx >= self.correction_warp_ids[0] and warp_idx < self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_correction)
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            self.tmem_alloc_barrier.arrive_and_wait()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             tStS, tStS0, tStS1, tOtO0, tOtO1, tOrP0, tOrP1 = make_tmem_tensors(
                 self, qk_thr_mma, pv_thr_mma, p_tmem_layout_staged, tmem_ptr
@@ -4726,3 +4728,10 @@ class BlackwellFusedMultiHeadAttentionForward:
         except testing.CantImplementError:
             return False
         return True
+
+
+BlackwellFusedMultiHeadAttentionForward.kernel.set_name_prefix(
+    BlackwellFusedMultiHeadAttentionForward.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

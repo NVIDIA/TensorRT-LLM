@@ -25,6 +25,7 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
+from cutlass.experimental import primitives as prims
 
 from ...common.mem import gptr, load_vector, sptr, store_vector
 from ...common.state import State
@@ -153,13 +154,11 @@ class EpilogueRole:
         eps = [self._epi_copy(thr_mma, tOtO0), self._epi_copy(thr_mma, tOtO1)]
         thread_idx = eps[0].thread_idx
         # final anchors of both tiles (published by the softmax warpgroups at the end of the piece)
-        cute.arch.barrier(barrier_id=self.stats_bar_id, number_of_threads=self.stats_bar_threads)
+        prims.barrier_cta_sync(self.stats_bar_id, thread_count=self.stats_bar_threads)
         h0 = s0_epi_consumer.wait_and_advance()
         rm0 = vec0[0, h0.index]
         h0.release()
-        cute.arch.barrier(
-            barrier_id=self.stats_bar_id + 1, number_of_threads=self.stats_bar_threads
-        )
+        prims.barrier_cta_sync(self.stats_bar_id + 1, thread_count=self.stats_bar_threads)
         h1 = s1_epi_consumer.wait_and_advance()
         rm1 = vec1[0, h1.index]
         h1.release()
@@ -275,9 +274,11 @@ class EpilogueRole:
         o1_handle.release()
         e0_handle.commit()
         e1_handle.commit()
-        cute.arch.barrier_arrive(barrier_id=self.epi_bar_id, number_of_threads=self.epi_bar_threads)
         cute.arch.barrier_arrive(
-            barrier_id=self.epi_bar_id + 1, number_of_threads=self.epi_bar_threads
+            barrier_id=self.epi_bar_id, number_of_threads=self.epi_bar_threads, aligned=False
+        )
+        cute.arch.barrier_arrive(
+            barrier_id=self.epi_bar_id + 1, number_of_threads=self.epi_bar_threads, aligned=False
         )
         return s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer
 
@@ -314,9 +315,7 @@ class EpilogueRole:
         # v_scale, read in each tile
         scale_output = cute.arch.load(gptr(Float32, v_scale_addr), Float32)
 
-        cute.arch.barrier(
-            barrier_id=self.stats_bar_id + stage, number_of_threads=self.stats_bar_threads
-        )
+        prims.barrier_cta_sync(self.stats_bar_id + stage, thread_count=self.stats_bar_threads)
         vec_i_handle = si_epi_consumer.wait_and_advance()
         vec_i_handle.release()
 
@@ -336,7 +335,9 @@ class EpilogueRole:
         oi_handle.release()
         oi_final_handle.commit()
         cute.arch.barrier_arrive(
-            barrier_id=self.epi_bar_id + stage, number_of_threads=self.epi_bar_threads
+            barrier_id=self.epi_bar_id + stage,
+            number_of_threads=self.epi_bar_threads,
+            aligned=False,
         )
         return si_epi_consumer, mma_epi_consumer, epi_store_producer
 
@@ -360,9 +361,7 @@ class EpilogueRole:
             )
             if cutlass.const_expr(self.epi_stage == 1):
                 for j in cutlass.range_constexpr(2):
-                    cute.arch.barrier(
-                        barrier_id=self.epi_bar_id + j, number_of_threads=self.epi_bar_threads
-                    )
+                    prims.barrier_cta_sync(self.epi_bar_id + j, thread_count=self.epi_bar_threads)
                     handle = epi_store_consumer.wait_and_advance()
                     cute.copy(tma_atom_o, tOsO[None, 0], tOgO[None, o_coords[j]])
                     cute.arch.cp_async_bulk_commit_group()
@@ -371,9 +370,7 @@ class EpilogueRole:
             else:
                 handles = []
                 for j in cutlass.range_constexpr(2):
-                    cute.arch.barrier(
-                        barrier_id=self.epi_bar_id + j, number_of_threads=self.epi_bar_threads
-                    )
+                    prims.barrier_cta_sync(self.epi_bar_id + j, thread_count=self.epi_bar_threads)
                     handles.append(epi_store_consumer.wait_and_advance())
                     if cutlass.const_expr(self.split):
                         if cute.arch.load(sptr(Int32, last_addr + j * 4), Int32) != 0:
