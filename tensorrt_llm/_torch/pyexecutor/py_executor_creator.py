@@ -1076,7 +1076,17 @@ def _init_peer_offload_session(
     model_supported = bool(
         getattr(inner, "_supports_csa2_peer_offload", False)
         or getattr(lm, "_supports_csa2_peer_offload", False))
-    with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
+    scope_cm = allocation_scope(ExecutorMemoryType.MODEL_EXTRA)
+    scope_entered = False
+    preflight_error: Optional[BaseException] = None
+    try:
+        scope_cm.__enter__()
+        scope_entered = True
+    except BaseException as exc:
+        preflight_error = exc
+    peer_offload_session = None
+    create_exc: Optional[BaseException] = None
+    try:
         peer_offload_session = PeerOffloadV2Session.create_collective(
             mapping,
             sparse_attention_config=sparse_attention_config,
@@ -1084,13 +1094,48 @@ def _init_peer_offload_session(
             layout=csa2_layout,
             sleep_config=sleep_config,
             model_supported=model_supported,
+            preflight_error=preflight_error,
         )
-        # Register startup rollback inside allocation_scope before post-stage
-        # memory queries or attribute mutations so any failure quarantines IPC safely.
+        # Register startup rollback before post-stage memory queries or attribute
+        # mutations so any failure quarantines IPC safely without blocking on streams.
         if peer_offload_session is not None:
-            startup_cleanup.callback(
-                lambda s=peer_offload_session: (not peer_offload_transferred[
-                    0]) and s.close_collective(collective_safe=False))
+            startup_cleanup.callback(lambda s=peer_offload_session: (
+                not peer_offload_transferred[0]) and s.quarantine())
+    except BaseException as exc:
+        create_exc = exc
+        raise
+    finally:
+        if scope_entered:
+            if create_exc is not None:
+                try:
+                    scope_cm.__exit__(type(create_exc), create_exc,
+                                      create_exc.__traceback__)
+                except BaseException:
+                    pass
+            else:
+                scope_exit_err: Optional[BaseException] = None
+                try:
+                    scope_cm.__exit__(None, None, None)
+                except BaseException as exc:
+                    scope_exit_err = exc
+                from tensorrt_llm._torch.distributed.communicator import \
+                    Distributed
+                from tensorrt_llm._torch.distributed.peer_buffers import \
+                    tp_allgather_host
+
+                dist = Distributed.get(mapping)
+                exit_errors = tp_allgather_host(
+                    dist,
+                    None
+                    if scope_exit_err is None else _describe(scope_exit_err),
+                )
+                if scope_exit_err is not None:
+                    raise scope_exit_err
+                peer_exit_errors = [e for e in exit_errors if e is not None]
+                if peer_exit_errors:
+                    raise RuntimeError(
+                        "PeerOffload V2 allocation_scope exit failed on peer rank: "
+                        + peer_exit_errors[0])
     setattr(lm, "_peer_offload_negotiated", True)
     if mc is not None:
         setattr(mc, "_peer_offload_negotiated", True)
@@ -2253,16 +2298,19 @@ def _check_peer_offload_startup_fault(
     dist: Distributed,
 ) -> None:
     """Agree across TP ranks that the PeerOffload V2 session is fault-free before worker start."""
+    from tensorrt_llm._torch.distributed.peer_buffers import tp_allgather_host
+
     fault_error: Optional[BaseException] = None
     try:
         peer_offload_session.check_fault(sync=True)
     except BaseException as exc:  # noqa: BLE001 - re-raised after the vote
         fault_error = exc
     failures = [
-        failure for failure in dist.tp_allgather(
+        failure for failure in tp_allgather_host(
+            dist,
             None if fault_error is
-            None else f"rank {dist.rank}: {_describe(fault_error)}")
-        if failure is not None
+            None else f"rank {dist.rank}: {_describe(fault_error)}",
+        ) if failure is not None
     ]
     if fault_error is not None:
         raise fault_error

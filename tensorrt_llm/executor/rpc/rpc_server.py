@@ -413,24 +413,30 @@ class RPCServer:
                     logger_debug(
                         f"[server] RPC Server sending response for request {req}, pending: {self._num_pending_requests}"
                     )
-                    if await self._send_response(req, response):
+                    sent = await self._send_response(req, response)
+                    if sent:
                         logger_debug(
                             f"[server] RPC Server sent response for request {req}"
                         )
-                        # Worker cleanup and server exit use a two-phase
-                        # handshake. Wake RpcWorker.main_task only after the
-                        # successful commit response is on the wire; otherwise
-                        # main_task could cancel this coroutine before the client
-                        # receives its acknowledgement.
-                        if (req.method_name == "commit_shutdown"
-                                and response.error is None):
-                            complete_commit = getattr(
-                                self._instance,
-                                "_complete_shutdown_commit",
-                                None,
-                            )
-                            if callable(complete_commit):
-                                complete_commit()
+                    # Notify the worker after terminal responses are on the wire
+                    # (commit_shutdown ack or failed setup_engine) so main_task
+                    # wakes without cancelling the response send.
+                    post_send = getattr(
+                        self._instance,
+                        "_on_rpc_response_sent",
+                        None,
+                    )
+                    if callable(post_send):
+                        post_send(req.method_name, sent, response.error)
+                    elif (sent and req.method_name == "commit_shutdown"
+                          and response.error is None):
+                        complete_commit = getattr(
+                            self._instance,
+                            "_complete_shutdown_commit",
+                            None,
+                        )
+                        if callable(complete_commit):
+                            complete_commit()
 
             # Decrement pending count
             if req.method_name not in ["_rpc_shutdown", "shutdown"]:

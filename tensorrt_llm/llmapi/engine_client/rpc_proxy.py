@@ -84,6 +84,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         self.launch_workers()
 
+        self._setup_error: Optional[BaseException] = None
         try:
             # Invoke model creation on the remote
             # TBD: Move model creation to the mpi task, or left in RPC?
@@ -91,8 +92,9 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
             # Setup main loop after engine is ready
             self._setup_mainloop_with_tasks()
-        except BaseException:
+        except BaseException as error:
             self._setup_failed = True
+            self._setup_error = error
             self._collective_shutdown = False
             self.shutdown()
             raise
@@ -349,13 +351,40 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         try:
             if hasattr(call, "remote_future") and has_worker_monitor:
                 import concurrent.futures
+                import time
 
                 setup_future = call.remote_future(need_response=True)
-                watch = [setup_future, *worker_futures]
+                active_workers = list(worker_futures)
+                exited_without_reply_since: Optional[float] = None
                 while not setup_future.done():
                     worker_error = self._check_setup_worker_error()
                     if worker_error is not None:
                         raise worker_error
+                    active_workers = [f for f in active_workers if not f.done()]
+                    if worker_futures and not active_workers:
+                        # All worker tasks completed without raising yet setup_future still has
+                        # no reply (e.g. lost response on server shutdown); wait briefly for an
+                        # in-flight reply packet, then fail rather than hanging forever.
+                        now = time.monotonic()
+                        if exited_without_reply_since is None:
+                            exited_without_reply_since = now
+                        elif now - exited_without_reply_since >= 2.0:
+                            raise RuntimeError(
+                                "All RPC worker tasks exited before setup_engine response arrived"
+                            )
+                    elif worker_futures and len(active_workers) < len(
+                            worker_futures):
+                        # A worker exited cleanly during setup without delivering a response
+                        # (e.g. rank 0 exited after a lost setup_engine error response while a
+                        # follower remains blocked): wait briefly for a reply, then fail.
+                        now = time.monotonic()
+                        if exited_without_reply_since is None:
+                            exited_without_reply_since = now
+                        elif now - exited_without_reply_since >= 2.0:
+                            raise RuntimeError(
+                                "An RPC worker task exited prematurely before setup_engine completed"
+                            )
+                    watch = [setup_future, *active_workers]
                     concurrent.futures.wait(
                         watch,
                         timeout=0.2,
@@ -440,11 +469,22 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         # Keep the server, MPI workers, and retry gate live until every rank has
         # acknowledged cleanup. RpcWorker resets its engine shutdown guard on a
-        # failed attempt, so the caller may invoke shutdown() again explicitly.
+        # converged failed attempt, so the caller may invoke shutdown() again.
+        # On a timeout, the first synchronous shutdown may still be running in
+        # the worker thread pool: do not re-open the retry gate to an overlapping
+        # _RPC_SHUTDOWN_RETRY broadcast.
         try:
             self.shutdown_remote()
-        except BaseException:
-            self._shutdown_event.clear()
+        except BaseException as exc:
+            is_timeout = isinstance(exc, TimeoutError) or (type(exc).__name__
+                                                           == "RPCTimeout")
+            if not is_timeout:
+                self._shutdown_event.clear()
+            else:
+                self._shutdown_timed_out = True
+                logger.warning(
+                    f"Collective RPC shutdown timed out ({exc}); keeping "
+                    "shutdown gate closed to prevent overlapping retries")
             raise
 
         # Stop the response loop only after cleanup and commit are acknowledged.
@@ -572,6 +612,11 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         mpi_session = getattr(self, "mpi_session", None)
         if mpi_session is not None:
             if getattr(self, "_owns_mpi_session", False):
+                setup_error = getattr(self, "_setup_error", None)
+                if setup_error is not None:
+                    from tensorrt_llm._startup_errors import log_startup_error
+
+                    log_startup_error(setup_error, "LLM initialization failed")
                 shutdown_abort = getattr(mpi_session, "shutdown_abort", None)
                 if callable(shutdown_abort):
                     shutdown_abort(reason="RPC worker setup_engine failed")

@@ -4073,7 +4073,19 @@ class PyExecutor:
                 # enter model collectives on a broken rank set.
                 self._pp_mpi_progress_stop.set()
                 self._stop_mpi_progress_thread()
+                self._shutdown_abandoned = True
                 self._terminal_model_engines = ()
+                peer_offload_session = getattr(self, "_peer_offload_session",
+                                               None)
+                if peer_offload_session is not None:
+                    quarantine = getattr(peer_offload_session, "quarantine",
+                                         None)
+                    if callable(quarantine):
+                        quarantine()
+                    else:
+                        peer_offload_session.close_collective(
+                            collective_safe=False)
+                    self._peer_offload_session = None
                 return False
             if self.worker_started:
                 self.worker_thread.join()
@@ -4299,11 +4311,19 @@ class PyExecutor:
         """
         engines = getattr(self, "_terminal_model_engines", ())
         peer_offload_session = getattr(self, "_peer_offload_session", None)
-        retained_peer_error = getattr(self, "_peer_offload_quarantined_error",
-                                      None)
+        if getattr(self, "_shutdown_abandoned", False):
+            if peer_offload_session is not None:
+                quarantine = getattr(peer_offload_session, "quarantine", None)
+                if callable(quarantine):
+                    quarantine()
+                else:
+                    peer_offload_session.close_collective(collective_safe=False)
+                self._peer_offload_session = None
+            self._terminal_model_engines = ()
+            raise RuntimeError(
+                "PyExecutor shutdown abandoned hung worker threads; "
+                "collective cleanup skipped and process termination required")
         if not engines and peer_offload_session is None:
-            if retained_peer_error is not None:
-                raise retained_peer_error
             return
         # A failed or undrained KV connector may still DMA into memory the
         # graphs and pools use: vote unsafe, but still join the collectives so
@@ -4332,34 +4352,39 @@ class PyExecutor:
                 collective_safe = collective_safe and manager_safe
 
         if peer_offload_session is not None:
-            # Vote collective_safe across the TP group first: a rank-local
-            # prepare_cleanup() failure on one rank must prevent its peer from
+            # Vote collective_safe across the TP group over a host-only
+            # collective first: a rank-local prepare_cleanup() failure or
+            # poisoned CUDA context on one rank must prevent its peer from
             # entering the collective IPC close vote alone.
             peer_safe = collective_safe
             try:
                 from tensorrt_llm._torch.distributed.communicator import \
                     Distributed
+                from tensorrt_llm._torch.distributed.peer_buffers import \
+                    tp_allgather_host
+
                 peer_safe = all(
-                    Distributed.get(peer_offload_session.mapping).tp_allgather(
-                        bool(collective_safe)))
+                    tp_allgather_host(
+                        Distributed.get(peer_offload_session.mapping),
+                        bool(collective_safe),
+                    ))
             except BaseException as error:
                 collective_errors.append(error)
                 peer_safe = False
             try:
-                peer_offload_session.close_collective(collective_safe=peer_safe)
+                if peer_safe:
+                    peer_offload_session.close_collective(collective_safe=True)
+                else:
+                    quarantine = getattr(peer_offload_session, "quarantine",
+                                         None)
+                    if callable(quarantine):
+                        quarantine()
+                    else:
+                        peer_offload_session.close_collective(
+                            collective_safe=False)
             except BaseException as error:
                 collective_errors.append(error)
                 peer_safe = False
-                self._peer_offload_quarantined_error = RuntimeError(
-                    "PeerOffload V2 buffers were retained for process lifetime "
-                    f"after failed teardown ({error}); restart worker processes "
-                    "to reclaim GPU memory")
-            else:
-                if not peer_safe:
-                    self._peer_offload_quarantined_error = RuntimeError(
-                        "PeerOffload V2 buffers were retained for process lifetime "
-                        "because collective teardown was unsafe; restart worker "
-                        "processes to reclaim GPU memory")
             collective_safe = collective_safe and peer_safe
             self._peer_offload_session = None
 
@@ -4388,8 +4413,6 @@ class PyExecutor:
         if local_errors:
             raise local_errors[0]
         self._terminal_model_engines = ()
-        if retained_peer_error is not None:
-            raise retained_peer_error
 
     def local_cleanup(self) -> None:
         """Rank-local teardown for executors without collective EP resources.
@@ -4400,7 +4423,14 @@ class PyExecutor:
         peer_offload_session = getattr(self, "_peer_offload_session", None)
         if peer_offload_session is not None:
             # Non-collective path cannot barrier peers: retain IPC exports safely until exit.
-            peer_offload_session.close_collective(collective_safe=False)
+            if getattr(self, "_shutdown_abandoned", False):
+                quarantine = getattr(peer_offload_session, "quarantine", None)
+                if callable(quarantine):
+                    quarantine()
+                else:
+                    peer_offload_session.close_collective(collective_safe=False)
+            else:
+                peer_offload_session.close_collective(collective_safe=False)
             self._peer_offload_session = None
         try:
             self.release_rank_local_caches()

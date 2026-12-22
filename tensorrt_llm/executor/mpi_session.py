@@ -723,6 +723,7 @@ class _Rank0Dispatcher:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.executor = _Rank0Executor(thread_name_prefix="MpiCommSessionRank0")
+        self.abandoned = False
 
 
 def _worker_identity() -> tuple[int, Optional[bytes]]:
@@ -827,7 +828,9 @@ class MpiPoolSession(MpiSession):
             One future per worker, in arbitrary order.
         """
         with MpiPoolSession._get_submit_lock(self):
-            if getattr(self, '_shutting_down', False) or self.mpi_pool is None:
+            if (getattr(self, '_shutting_down', False)
+                    or getattr(self, '_pool_dead', False)
+                    or self.mpi_pool is None):
                 raise RuntimeError("MpiPoolSession is already shut down")
             pool = self.mpi_pool
             try:
@@ -1227,11 +1230,15 @@ class MpiCommSession(MpiSession):
             One future per rank, in arbitrary order.
         """
         dispatcher = self._rank0_dispatcher
-        if dispatcher is None or getattr(self, '_shutting_down', False):
+        if (dispatcher is None or getattr(self, '_shutting_down', False)
+                or getattr(self, '_abandoned', False)
+                or getattr(dispatcher, 'abandoned', False)):
             raise RuntimeError("MpiCommSession is already shut down")
         with dispatcher.lock:
             pool = self.mpi_pool
-            if (getattr(self, '_shutting_down', False) or pool is None
+            if (getattr(self, '_shutting_down', False)
+                    or getattr(self, '_abandoned', False)
+                    or getattr(dispatcher, 'abandoned', False) or pool is None
                     or self._rank0_dispatcher is not dispatcher):
                 raise RuntimeError("MpiCommSession is already shut down")
             try:
@@ -1320,9 +1327,12 @@ class MpiCommSession(MpiSession):
         owns_pool = getattr(self, 'owns_mpi_pool', False)
         dispatcher = (getattr(self, '_rank0_dispatcher', None)
                       or getattr(self, '_shutdown_dispatcher', None))
-        if dispatcher is not None and (owns_pool
-                                       or self._has_pending_rank0_futures()):
-            _abandon_thread_pool_threads(getattr(dispatcher, 'executor', None))
+        if dispatcher is not None:
+            with dispatcher.lock:
+                dispatcher.abandoned = True
+            if owns_pool or self._has_pending_rank0_futures():
+                _abandon_thread_pool_threads(
+                    getattr(dispatcher, 'executor', None))
         done = getattr(self, '_shutdown_done', None)
         if done is not None:
             done.set()
@@ -1567,6 +1577,7 @@ class RemoteMpiCommSessionClient(MpiSession):
     _global_instance_lock = threading.Lock()
     _worker_death: Optional[RemoteWorkerDeath] = None
     _worker_death_unreported: bool = False
+    _abandoned: bool = False
 
     def __new__(cls, addr: str, hmac_key: bytes):
         # Implement singleton pattern to reuse the same client connection
@@ -1602,6 +1613,7 @@ class RemoteMpiCommSessionClient(MpiSession):
                                      socket_type=zmq.PAIR,
                                      use_hmac_encryption=True)
             self._is_shutdown = False
+            self._abandoned = False
             # Non-error messages consumed by check_worker_error() while scanning
             # for RemoteWorkerDeath are buffered here for poll() (submit_sync).
             self._pending_responses: list = []
@@ -1634,6 +1646,13 @@ class RemoteMpiCommSessionClient(MpiSession):
             logger_debug("RemoteMpiCommSessionClient is already shut down\n",
                          "yellow")
             return []
+        with self._io_lock:
+            if getattr(self, '_abandoned', False):
+                raise RuntimeError(
+                    "RemoteMpiCommSessionClient was abandoned after worker failure "
+                    "and cannot be reused")
+            if self._worker_death is not None:
+                raise self._worker_death.to_exception()
         logger_debug(
             f"RemoteMpiCommSessionClient [rank{global_mpi_rank()}] sending task {task} to {self.addr}\n",
             "yellow")
@@ -1647,11 +1666,12 @@ class RemoteMpiCommSessionClient(MpiSession):
                                  kwargs,
                                  sync=sync,
                                  sys_path=client_sys_path)
-        with self._io_lock:
-            if self._worker_death is not None:
-                raise self._worker_death.to_exception()
         frame = self.queue._prepare_data(remote_task)
         with self._io_lock:
+            if getattr(self, '_abandoned', False):
+                raise RuntimeError(
+                    "RemoteMpiCommSessionClient was abandoned after worker failure "
+                    "and cannot be reused")
             if self._worker_death is not None:
                 raise self._worker_death.to_exception()
             self.queue.send_raw(frame)
@@ -1741,7 +1761,16 @@ class RemoteMpiCommSessionClient(MpiSession):
             "RemoteMpiCommSessionClient.shutdown() called (no-op for singleton)\n",
             "grey")
 
+    def release_exit_joins(self):
+        io_lock = getattr(self, '_io_lock', None)
+        if io_lock is not None:
+            with io_lock:
+                self._abandoned = True
+        else:
+            self._abandoned = True
+
     def shutdown_abort(self, grace: float = 60, reason=None):
+        self.release_exit_joins()
         self.shutdown()
 
 

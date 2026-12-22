@@ -87,23 +87,6 @@ _BATCHED_DECODE_NEXT_N = range(2, 9)
 _OFFLOAD_MAX_PIECES, _OFFLOAD_MAX_PARTS = 24, 8
 _PEER_OFFLOAD_FIELDS = 2 + 4 * _OFFLOAD_MAX_PIECES
 _OFFLOAD_GROUP_FIXED_US = 90.4
-_OFFLOAD_NUM_SMS: list[int] = []
-
-
-def _logits_num_sms() -> int:
-    if not _OFFLOAD_NUM_SMS:
-        try:
-            from tensorrt_llm.deep_gemm import get_num_sms
-
-            _OFFLOAD_NUM_SMS.append(int(get_num_sms()))
-        except ImportError:
-            n = (
-                torch.cuda.get_device_properties(0).multi_processor_count
-                if torch.cuda.is_available()
-                else 132
-            )
-            _OFFLOAD_NUM_SMS.append(n)
-    return _OFFLOAD_NUM_SMS[0]
 
 
 def _offload_splits(
