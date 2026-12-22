@@ -4485,7 +4485,7 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
-        # The MTP and draft layers share the target's MegaMoE launch workspaces. A DSpark draft
+        # MegaMoE shares workspaces only for matching layouts and combine formats. A DSpark draft
         # decided for its stages at its own load, which comes first; the target follows it.
         draft = getattr(self, "draft_model", None)
         draft_layers = getattr(draft, "mtp_layers", None) or []

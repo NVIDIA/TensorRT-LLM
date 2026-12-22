@@ -27,6 +27,7 @@
     "mistral_large_4": ["raw", "raw", "raw", "raw", "raw"],
     "musespark": ["musespark", "musespark", "musespark", "musespark", "musespark"],
     "inkling": ["inkling", "inkling", "inkling", "inkling", "inkling"],
+    "ergo": ["ergo", "ergo", "raw", "ergo", "raw"],
     "gpt_oss": ["gpt_oss", "gpt_oss", "gpt_oss", "gpt_oss", "gpt_oss"],
     "null": ["raw", "raw", "raw", "raw", "raw"]
   },
@@ -175,6 +176,24 @@
               "excludes": []
             },
             "end": "<|end_message|><|message_model|><|content_text|>"
+          },
+          "$content"
+        ]
+      }
+    },
+    "ergo": {
+      "type": "structural_tag",
+      "format": {
+        "type": "sequence",
+        "elements": [
+          {
+            "type": "tag",
+            "begin": "",
+            "content": {
+              "type": "any_text",
+              "excludes": []
+            },
+            "end": "<ctrl2>"
           },
           "$content"
         ]

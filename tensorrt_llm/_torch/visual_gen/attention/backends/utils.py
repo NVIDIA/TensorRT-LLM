@@ -20,7 +20,8 @@ Uses diffusion-specific wrappers (TrtllmAttention, VanillaAttention)
 that handle metadata preparation internally for simplified usage.
 """
 
-from typing import TYPE_CHECKING, NamedTuple, Optional, Type
+from collections.abc import Container
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Type
 
 import torch
 
@@ -50,6 +51,13 @@ if TYPE_CHECKING:
     )
 else:
     _SelectableBackend = AttentionBackend
+
+
+def evict_lru_unpinned(cache: dict[Any, Any], max_unpinned: int, pinned: Container[Any]) -> None:
+    """Evict oldest unpinned entries in insertion order until at most ``max_unpinned`` remain."""
+    unpinned = [k for k in cache if k not in pinned]
+    for k in unpinned[: max(0, len(unpinned) - max_unpinned)]:
+        del cache[k]
 
 
 def get_quant_algorithm(

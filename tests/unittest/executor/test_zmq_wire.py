@@ -1749,6 +1749,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1860,6 +1861,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -1929,7 +1931,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
     if not include_stop:
         # 2. prompt_ignore_length > original prompt length clamps to original prompt length on
         # phase-two continuation; non-empty handoff DisaggregatedParams is still rejected.
-        with pytest.raises(StrictProtoWireError, match="aggregated decoder-only"):
+        with pytest.raises(StrictProtoWireError, match="disaggregated handoff state"):
             proxy.submit(
                 GenerationRequest(
                     [1, 28],
@@ -2129,6 +2131,7 @@ def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
         submit = GenerationExecutorProxy.submit
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
+        _fail_results_once = GenerationExecutorProxy._fail_results_once
         _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
 
         def __init__(self) -> None:
@@ -6622,6 +6625,7 @@ def test_worker_main_postproc_auto_keeps_response_helper_off_wire(
 
     key = os.urandom(32)
     created_workers: list[object] = []
+    pool_start_methods: list[str | None] = []
 
     class _FakeIpcQueue:
         def __init__(self, *args: object, name: str = "", **kwargs: object) -> None:
@@ -6642,8 +6646,11 @@ def test_worker_main_postproc_auto_keeps_response_helper_off_wire(
             return True
 
     class _FakePool:
-        def __init__(self, max_workers: int) -> None:
+        def __init__(self, max_workers: int, mp_context: object = None) -> None:
             self.max_workers = max_workers
+            pool_start_methods.append(
+                mp_context.get_start_method() if mp_context is not None else None
+            )
 
         def submit(self, *_args: object, **_kwargs: object) -> object:
             return types.SimpleNamespace()
@@ -6706,6 +6713,8 @@ def test_worker_main_postproc_auto_keeps_response_helper_off_wire(
             assert len(created_workers) == 1
             assert created_workers[0]._await_response_helper.serve_engine_wire_mode == "off"
             assert worker_bridge.get_global_wire_stats()["pickle_fallbacks"] == 1
+            # The postprocess workers must be forked copies of the worker process.
+            assert pool_start_methods == ["fork"]
 
             # Under strict mode, worker_main now fails fast with StrictProtoWireError before
             # spawning postprocess workers or constructing the worker instance.

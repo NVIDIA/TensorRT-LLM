@@ -1017,6 +1017,50 @@ def test_h3_pipeline_owns_shared_attention_runtime_and_cleans_up_in_order() -> N
 
 
 @pytest.mark.cpu_only
+def test_h3_pipeline_cleanup_releases_async_ulysses_group_after_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+        MiniMaxH3Pipeline,
+    )
+
+    events: list[str] = []
+    boxed_group = object()
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline._device = torch.device("cuda", 0)
+    pipeline._profiler = SimpleNamespace(close_window=lambda: events.append("profiler"))
+    pipeline.offloader = SimpleNamespace(cleanup=lambda: events.append("offloader"))
+    pipeline._cuda_graph_runners = {}
+    pipeline._ulysses_ce_context = None
+    pipeline.attention_runtime = H3AttentionRuntime()
+    pipeline.transformer = None
+    pipeline.pipeline_config = SimpleNamespace(
+        visual_gen_mapping=SimpleNamespace(
+            ulysses_size=2,
+            ulysses_group=SimpleNamespace(boxed=lambda: boxed_group),
+        ),
+        parallel=SimpleNamespace(async_ulysses=True),
+    )
+
+    released: list[object] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev=None: events.append("sync"))
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "ulysses_a2a_async_release",
+        lambda pg: (events.append("release"), released.append(pg)),
+        raising=False,
+    )
+
+    pipeline.cleanup()
+    assert released == [boxed_group]
+    assert events.index("sync") < events.index("release")
+
+
+@pytest.mark.cpu_only
 def test_h3_ulysses_attention_delegates_stream_to_runtime_and_releases_on_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

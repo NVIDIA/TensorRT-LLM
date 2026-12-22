@@ -9,7 +9,7 @@ import unittest
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -34,7 +34,7 @@ from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import step_inputs
+from tensorrt_llm._torch.pyexecutor import numa_pinned, steady_spec_prepare, step_inputs
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
@@ -52,6 +52,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInpu
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateTensorsSpec
@@ -154,6 +155,40 @@ def test_bulk_verifying_prefix_matches_per_request_packing(extend_as_context: bo
 
 def _input_preparer(**config_changes: Any) -> DecoderInputPreparer:
     return input_preparer(decoder_config(is_spec_decode=False, **config_changes), model=None)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enabled", [False, True])
+def test_numa_hook_covers_steady_mtp_inputs_and_rng(enabled: bool) -> None:
+    config = decoder_config(
+        spec_config=MTPDecodingConfig(max_draft_len=1),
+        max_batch_size=2,
+        max_num_tokens=4,
+        steady_decode_prepare=True,
+        enable_attention_dp=True,
+    )
+    hooks = RuntimeHooks(numa_local_pinned_buffers=enabled, pack_spec_rng_uploads=True)
+    inputs = input_preparer(
+        config,
+        model=SimpleNamespace(runtime_hooks=hooks),
+        buffers=Mock(gather_ids_cuda=torch.empty(4, dtype=torch.int32)),
+    )
+    with (
+        patch.object(steady_spec_prepare, "prefer_pinned", return_value=True),
+        patch.object(steady_spec_prepare.SteadyMtpPrepare, "_warm_stage_kernel"),
+        patch.object(torch, "zeros") as native,
+        patch.object(numa_pinned, "numa_pinned_zeros") as numa,
+    ):
+        inputs.attach_cuda_graph_runners(Mock(enabled=True), None)
+
+    assert inputs._steady_mtp is not None
+    selected, unused = (numa, native) if enabled else (native, numa)
+    unused.assert_not_called()
+    options = {"enabled": True} if enabled else {}
+    slab = call(inputs._steady_mtp.slab_capacity, dtype=torch.int32, pin_memory=True, **options)
+    rng = call(2 * config.max_batch_size, dtype=torch.int64, pin_memory=True, **options)
+    depth = steady_spec_prepare._RING
+    assert selected.call_args_list == [slab] * depth + [rng] * depth
 
 
 @pytest.mark.cpu_only
@@ -636,8 +671,10 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                         is_dummy=True,
                     )
 
+                    self.assertIsNot(result, fast_inputs)
                     self.assertIs(result.kwargs, fast_inputs.kwargs)
                     self.assertEqual(result.runtime_draft_len, 3)
+                    self.assertEqual(fast_inputs.runtime_draft_len, 0)
                     inputs.guided_decoder.add_batch.assert_called_once_with(
                         batch, new_tokens=new_tokens, runtime_draft_len=3, is_cuda_graph=maybe_graph
                     )
@@ -665,7 +702,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                     is_dummy=True,
                 )
 
-                self.assertIs(result.kwargs, fast_inputs.kwargs)
+                self.assertIs(result, fast_inputs)
 
     def test_prepare_inputs_rejects_unsupported_cp_type_with_context_parallelism(self) -> None:
         inputs = _input_preparer()
