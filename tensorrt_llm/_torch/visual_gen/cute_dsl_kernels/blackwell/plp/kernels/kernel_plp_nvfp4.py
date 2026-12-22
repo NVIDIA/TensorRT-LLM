@@ -117,8 +117,10 @@ from cutlass.cute.typing import Int32, Int64, Float32
 from ....helpers import fmha_helpers as fmha_utils
 from ..constants import (
     E4M3_CODES_PER_OCTAVE,
+    E2M1_MAX,
     E4M3_EXPONENT_BIAS,
     E4M3_MAX,
+    HEAD_DIM,
     ORIG_PITCH,
     PACKED_K_BYTES,
     PACKED_K_SCALES_BYTES,
@@ -352,27 +354,34 @@ def _carry_octaves(old_steps: Float32, new_steps: Float32):
 
 
 def _scale_word_sum(word):
+    """Sum of the magnitudes of the four E4M3 bytes of `word` as FP32. A NaN byte counts as zero."""
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .b32 mag, bad, lower, upper;\n"
         "  .reg .b16 lo, hi, a, b, c, d;\n"
         "  .reg .f32 u, v, x, y;\n"
+        # Remove the sign bit of each byte.
         "  and.b32 mag, {$r0}, 0x7f7f7f7f;\n"
+        # A NaN has the magnitude 0x7f. Only that magnitude plus 1 sets bit 7 of its byte.
         "  add.u32 bad, mag, 0x01010101;\n"
         "  and.b32 bad, bad, 0x80808080;\n"
+        # Make each NaN byte 0xff and each other byte 0x00, then set the NaN bytes to zero.
         "  shr.u32 bad, bad, 7;\n"
         "  mul.lo.u32 bad, bad, 255;\n"
         "  not.b32 bad, bad;\n"
         "  and.b32 mag, mag, bad;\n"
+        # Decode the four E4M3 bytes to FP16, two bytes for each instruction.
         "  mov.b32 {lo, hi}, mag;\n"
         "  cvt.rn.f16x2.e4m3x2 lower, lo;\n"
         "  cvt.rn.f16x2.e4m3x2 upper, hi;\n"
+        # Change the four FP16 values to FP32.
         "  mov.b32 {a, b}, lower;\n"
         "  mov.b32 {c, d}, upper;\n"
         "  cvt.f32.f16 u, a;\n"
         "  cvt.f32.f16 v, b;\n"
         "  cvt.f32.f16 x, c;\n"
         "  cvt.f32.f16 y, d;\n"
+        # Add the four values.
         "  add.f32 u, u, v;\n"
         "  add.f32 x, x, y;\n"
         "  add.f32 {$w0}, u, x;\n"
@@ -384,21 +393,42 @@ def _scale_word_sum(word):
 
 @cute.jit
 def _bounded_logits(q_sf, ksf_bounds, query_head, kv_head, row, num_queries, row_mult):
+    """Tell if no score of the rows of this warp can be larger than a fixed limit.
+
+    The bound of a row is the sum of its query scales times the largest key scale of the KV
+    head times the largest sum of code products of a block, in factors of two of the
+    probability. The warp votes, thus its threads get one answer.
+    """
+    # A row has two blocks of HEAD_DIM codes and one scale byte for each SF_VEC codes, thus 4
+    # words of scales. The scales of a query tile are 4 groups, each with 32 slots of 16 bytes.
+    # Row r of the tile has one word in each group, in slot r % 32 at word r // 32.
+    groups = 2 * HEAD_DIM // SF_VEC // 4
+    tile_bytes = PACKED_K_SCALES_BYTES
+    group_words = tile_bytes // groups // 4
+    # The largest sum of the products of the E2M1 codes of one block of SF_VEC codes.
+    block_peak = SF_VEC * E2M1_MAX * E2M1_MAX
+    # The largest score, in factors of two of the probability, of the bounded path.
+    octave_limit = 4000.0
     atoms = (num_queries + TILE - 1) // TILE
     first_word = (
-        (Int64(query_head) * atoms + row // TILE) * 2048 + (row & 31) * 16 + ((row >> 5) & 3) * 4
+        (Int64(query_head) * atoms + row // TILE) * tile_bytes
+        + (row & 31) * 16
+        + ((row >> 5) & 3) * 4
     )
     byte_ptr = cute.recast_ptr(q_sf.iterator, dtype=cutlass.Uint8)
     words = cute.make_tensor(
         cute.recast_ptr(byte_ptr + cute.assume(first_word, divby=4), dtype=cutlass.Uint32),
-        cute.make_layout(4, stride=128),
+        cute.make_layout(groups, stride=group_words),
     )
     q_sum = Float32(0.0)
-    for group_index in cutlass.range_constexpr(4):
+    for group_index in cutlass.range_constexpr(groups):
         q_sum = q_sum + _scale_word_sum(words[group_index])
+    # The top byte of the bound word of a KV head is its largest key scale.
     k_max = _scale_word_sum(cutlass.Uint32(ksf_bounds[kv_head]) >> 24)
-    score_bound = (q_sum * k_max) * (row_mult * Float32(576.0 / SCORE_STEPS))
-    return cute.arch.vote_ballot_sync(score_bound <= Float32(4000.0)) == cutlass.Uint32(0xFFFFFFFF)
+    score_bound = (q_sum * k_max) * (row_mult * Float32(block_peak / SCORE_STEPS))
+    return cute.arch.vote_ballot_sync(score_bound <= Float32(octave_limit)) == cutlass.Uint32(
+        0xFFFFFFFF
+    )
 
 
 def _f16_pair_raw(z0: Float32, z1: Float32) -> Int32:
@@ -416,11 +446,22 @@ def _f16_pair_raw(z0: Float32, z1: Float32) -> Int32:
     )
 
 
-def _pack_fp8_high_bytes(first: Int32, second: Int32) -> Int32:
+def _pack_upper_bytes_of_f16x4(pair1: Int32, pair2: Int32) -> Int32:
+    """The upper bytes of four 16-bit values in one word. `pair1` and `pair2` hold two 16-bit
+    values each. The low value of `pair1` goes to the lowest byte.
+
+    The softmax uses this to make the probabilities 2^score directly as bit patterns, without
+    an exponential. Each 16-bit value is the base-2 logarithm of a probability in steps of
+    1 / 2048 of a factor of two: 4 bits of exponent above 11 bits of fraction, as from
+    `_f16_pair_raw`. The upper byte of such a value is a zero sign bit, the 4 exponent bits and
+    the top 3 fraction bits. That is exactly the E4M3 byte of the probability. The function
+    drops the lower byte.
+    """
     return cute.arch.inline_ptx(
+        # Bytes 1 and 3 of the first operand, then bytes 1 and 3 of the second operand.
         "prmt.b32 {$w0}, {$r0}, {$r1}, 0x7531;",
         write_only_types=[Int32],
-        read_only_args=[first, second],
+        read_only_args=[pair1, pair2],
     )
 
 
@@ -4045,7 +4086,7 @@ class BlackwellPlpAttentionForward:
             high = cute.arch.fma_packed_f32x2(
                 (rS[index + 2], rS[index + 3]), (mult, mult), (offset, offset)
             )
-            rP_i32[(index - first_key) // 4] = _pack_fp8_high_bytes(
+            rP_i32[(index - first_key) // 4] = _pack_upper_bytes_of_f16x4(
                 _f16_pair_raw(*low), _f16_pair_raw(*high)
             )
 
@@ -4079,7 +4120,7 @@ class BlackwellPlpAttentionForward:
                     low = _f16_pair_raw(z0[0], z0[1])
                     high = _f16_pair_raw(z1[0], z1[1])
                     if cutlass.const_expr(self.affine_p):
-                        rP_i32[e // 4] = _pack_fp8_high_bytes(low, high)
+                        rP_i32[e // 4] = _pack_upper_bytes_of_f16x4(low, high)
                     else:
                         rP_i32[e // 4] = _e4m3_word_of_f16(low, high)
                 return row_sum
