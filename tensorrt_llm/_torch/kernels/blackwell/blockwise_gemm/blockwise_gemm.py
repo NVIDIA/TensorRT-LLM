@@ -58,6 +58,7 @@ from cutlass.experimental import primitives as prims
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier, cluster_pipeline
+from tensorrt_llm._torch.kernels.tmem_pipeline import release_accumulator, release_accumulator_warp
 
 from ..utils import wait_for_tmem_alloc
 
@@ -1457,9 +1458,8 @@ class Sm100BlockwiseGemmKernel:
                     if is_leader_cta:
                         # Conditionally wait for AB buffer full
                         ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-                        if cutlass.const_expr(self.use_2cta_instrs):
-                            # Order both the accumulator and the input stages after successful probes.
-                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+                        # Order both the accumulator and the input stages after successful probes.
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         # tCtAcc += tCrA * tCrB
                         num_kblocks = cute.size(tCrA, mode=[2])
@@ -1662,9 +1662,8 @@ class Sm100BlockwiseGemmKernel:
                     #
 
                     acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
-                    if cutlass.const_expr(self.use_2cta_instrs):
-                        # A successful probe skips the blocking wait and its TMEM fence.
-                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+                    # A successful probe skips the blocking wait and its TMEM fence.
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
@@ -1708,8 +1707,7 @@ class Sm100BlockwiseGemmKernel:
                     #
                     # Async arrive accumulator buffer empty
                     #
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                     peek_acc_full_status = cutlass.Boolean(1)
@@ -1723,10 +1721,12 @@ class Sm100BlockwiseGemmKernel:
                 # Wait for epilogue buffer empty
                 #
                 epi_pipeline.producer_acquire(epi_producer_state)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 # copy the accumulator to tensor memory buffer
                 cute.copy(tiled_copy_r2t, tTR_rAcc_final, tRT_tAcc)
                 cute.arch.fence_view_async_tmem_store()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
                 #
                 # Async arrive epilogue buffer full
@@ -1897,6 +1897,7 @@ class Sm100BlockwiseGemmKernel:
                 # Wait for accumulator buffer full
                 #
                 epi_pipeline.consumer_wait(epi_consumer_state)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -1970,7 +1971,7 @@ class Sm100BlockwiseGemmKernel:
                 #
                 # Async arrive accumulator buffer empty
                 #
-                epi_pipeline.consumer_release(epi_consumer_state)
+                release_accumulator(epi_pipeline, epi_consumer_state)
                 epi_consumer_state.advance()
 
                 #

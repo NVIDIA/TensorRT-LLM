@@ -48,8 +48,16 @@ from typing import Optional
 
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Boolean, if_generate
-from cutlass.pipeline import (Agent, CooperativeGroup, PipelineAsync,
-                              PipelineOp, PipelineState, agent_sync)
+from cutlass.pipeline import (
+    Agent,
+    CooperativeGroup,
+    PipelineAsync,
+    PipelineOp,
+    PipelineState,
+    agent_sync,
+)
+
+from tensorrt_llm._torch.kernels.tmem_pipeline import AccumulatorPipeline, make_accumulator_pipeline
 
 _SM100_SYNC_FACTORY_ERROR = (
     "Custom UMMA pipelines require "
@@ -91,8 +99,6 @@ def pipeline_init_wait(cta_layout_vmnk: Optional[cute.Layout] = None):
 @dataclass(frozen=True)
 class PipelineTmaUmma(PipelineAsync):
     """PipelineTmaUmma is used for TMA producers and UMMA consumers.
-
-    This class is typically used in scenarios such as Blackwell mainloops, where TMA (Tensor Memory Access) producers interact with UMMA (Universal Matrix Multiply Accumulate) consumers.
 
     Attributes:
         is_leader_cta (bool): Indicates if the current CTA is the leader.
@@ -182,7 +188,7 @@ class PipelineTmaUmma(PipelineAsync):
             consumer_group (CooperativeGroup): `CooperativeGroup` for the consumer agent.
             tx_count (int): Number of bytes expected to be written to the transaction barrier for one stage.
             cta_layout_vmnk (cute.Layout | None): Layout of the cluster shape.
-            mcast_mode_mn (tuple[int, int]): Tuple of two integers, specifying whether mcast is enabled for the m and n modes. At least one of the two integers must be 1.
+            mcast_mode_mn (tuple[int, int]): Multicast flags for M and N. At least one must be 1.
 
         Returns:
             PipelineTmaUmma: An instance of PipelineTmaUmma with all necessary attributes computed.
@@ -259,9 +265,6 @@ class PipelineTmaUmma(PipelineAsync):
         """
         Conditionally waits on buffer empty and sets the transaction barrier for leader threadblocks.
 
-        Google style:
-        This method is used by the TMA producer to conditionally wait for the buffer to be empty and, for leader threadblocks, to set the transaction barrier.
-
         Args:
             state (PipelineState): The current pipeline state.
             try_acquire_token (Optional[Boolean]): Optional token to control conditional acquire.
@@ -299,26 +302,8 @@ class PipelineTmaUmma(PipelineAsync):
         """
 
 
-@dataclass(frozen=True)
-class PipelineUmmaAsync(PipelineAsync):
-
-    cta_group: cute.nvgpu.tcgen05.CtaGroup
-
-    @staticmethod
-    def _compute_tmem_sync_mask(cta_layout_vmnk: cute.Layout):
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster())
-        cta_in_cluster_coord_vmnk = cta_layout_vmnk.get_flat_coord(
-            cta_rank_in_cluster)
-        return cute.make_layout_image_mask(cta_layout_vmnk,
-                                           cta_in_cluster_coord_vmnk,
-                                           mode=0)
-
-    @staticmethod
-    def _compute_peer_cta_rank():
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster())
-        return cta_rank_in_cluster // 2 * 2
+class PipelineUmmaAsync(AccumulatorPipeline):
+    """Use the caller's pipeline initialization barrier for dense GEMMs."""
 
     @staticmethod
     def create(
@@ -326,87 +311,20 @@ class PipelineUmmaAsync(PipelineAsync):
         num_stages: int,
         producer_group: CooperativeGroup,
         consumer_group: CooperativeGroup,
-        barrier_storage: cute.Pointer = None,
+        barrier_storage: Optional[cute.Pointer] = None,
         cta_layout_vmnk: Optional[cute.Layout] = None,
-    ):
-        """
-        This helper function computes any necessary attributes and returns an instance of PipelineUmmaAsync.
-
-        Args:
-            barrier_storage (cute.Pointer): Pointer to the smem address for this pipeline's mbarriers.
-            num_stages (int): Number of buffer stages for this pipeline.
-            producer_group (CooperativeGroup): CooperativeGroup for the producer agent.
-            consumer_group (CooperativeGroup): CooperativeGroup for the consumer agent.
-            cta_layout_vmnk (cute.Layout or None): Layout of the cluster shape.
-
-        Returns:
-            PipelineUmmaAsync: An instance of PipelineUmmaAsync.
-        """
-        if not isinstance(barrier_storage, cute.Pointer):
-            raise ValueError(
-                f"Expected barrier_storage to be a cute.Pointer, but got {type(barrier_storage)}"
-            )
-
-        producer_type = PipelineOp.TCGen05Mma
-        consumer_type = PipelineOp.AsyncThread
-
-        producer = (producer_type, producer_group)
-        consumer = (consumer_type, consumer_group)
-
-        sync_object_full = _sm100_make_sync(barrier_storage.align(min_align=8),
-                                            num_stages, producer)
-        sync_object_empty = _sm100_make_sync(
-            barrier_storage.align(min_align=8) + num_stages, num_stages,
-            consumer)
-
-        if cta_layout_vmnk is None or cute.size(cta_layout_vmnk) == 1:
-            # Set mask to None if not using clusters (i.e. 1CTA kernels)
-            producer_mask = None
-        else:
-            producer_mask = PipelineUmmaAsync._compute_tmem_sync_mask(
-                cta_layout_vmnk)
-
-        if cta_layout_vmnk is None or cute.size(cta_layout_vmnk, mode=[0]) == 1:
-            # Set mask to None if not using 2CTA instructions
-            consumer_mask = None
-        else:
-            consumer_mask = PipelineUmmaAsync._compute_peer_cta_rank()
-
-        cta_group = (cute.nvgpu.tcgen05.CtaGroup.ONE if cta_layout_vmnk is None
-                     or cute.size(cta_layout_vmnk, mode=[0]) == 1 else
-                     cute.nvgpu.tcgen05.CtaGroup.TWO)
-
-        pipeline_init_wait(cta_layout_vmnk)
-
-        return PipelineUmmaAsync(
-            sync_object_full,
-            sync_object_empty,
-            num_stages,
-            producer_mask,
-            consumer_mask,
-            cta_group,
+    ) -> AccumulatorPipeline:
+        """Fence the stage barriers before the caller synchronizes the cluster."""
+        pipe = make_accumulator_pipeline(
+            barrier_storage=barrier_storage,
+            num_stages=num_stages,
+            producer_group=producer_group,
+            consumer_group=consumer_group,
+            cta_layout_vmnk=cta_layout_vmnk,
+            defer_sync=True,
         )
-
-    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
-        self.sync_object_full.arrive(state.index,
-                                     self.producer_mask,
-                                     self.cta_group,
-                                     loc=loc,
-                                     ip=ip)
-
-    def producer_tail(self, state: PipelineState, *, loc=None, ip=None):
-        cta_rank_in_cluster = cute.arch.make_warp_uniform(
-            cute.arch.block_idx_in_cluster(loc=loc, ip=ip), loc=loc, ip=ip)
-        is_leader_cta = cta_rank_in_cluster % 2 == 0
-
-        def then_body():
-            # Assume state contains that next useful buffer
-            # So we only need to advance to num_stages - 1 times to last used buffer
-            for i in range(self.num_stages - 1):
-                state.advance(loc=loc, ip=ip)
-            self.producer_acquire(state, loc=loc, ip=ip)
-
-        if_generate(is_leader_cta, then_body, loc=loc, ip=ip)
+        pipeline_init_wait(cta_layout_vmnk)
+        return pipe
 
 
 @dataclass(frozen=True)

@@ -34,6 +34,7 @@ from cutlass._mlir.dialects import llvm as _llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op as _dsl_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
@@ -1937,6 +1938,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
             if g < u1:
                 kts = self.k1_tiles
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             tCtAcc = cute.make_tensor(tmem_ptr + acc_st.index * self.n_max, tCtAcc_fake.layout)
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for _kt in cutlass.range(kts, unroll=1):
@@ -2040,6 +2042,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
             r0 = s_seg_r0[seg]
             buf = k % NUM_ACC
             cute.arch.mbarrier_wait(acc_full + buf, (k // NUM_ACC) & 1)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             nch = (rows + 7) // 8
             if is1 != 0:
                 a = s_a1[ex]
@@ -2124,6 +2127,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                                         )
                                         _st_global_u8(saddr, sfb)
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, True)
             else:
@@ -2166,6 +2170,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                                         op,
                                     )
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, False)
             k = k + EPI_GROUPS

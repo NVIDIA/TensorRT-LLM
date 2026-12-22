@@ -23,6 +23,7 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Int32, Int64
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
@@ -825,6 +826,7 @@ class MoeBf16Engine(PersistentMoeEngine):
             if g < u1:
                 kts = self.k1_tiles
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             tCtAcc = cute.make_tensor(tmem_ptr + acc_st.index * self.n_max, tCtAcc_fake.layout)
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for _kt in cutlass.range(kts, unroll=1):
@@ -887,6 +889,7 @@ class MoeBf16Engine(PersistentMoeEngine):
             r0 = s_seg_r0[seg]
             buf = k % NUM_ACC
             cute.arch.mbarrier_wait(acc_full + buf, (k // NUM_ACC) & 1)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             nch = (rows + 7) // 8
             if is1 != 0:
                 # up lanes q in [0, 8) and [16, 24) (gate partner q ^ 8); lane j < 8 stores the pair of intermediate
@@ -917,6 +920,7 @@ class MoeBf16Engine(PersistentMoeEngine):
                                     _pack_bf16x2_rn(hv, hi),
                                 )
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, True)
             else:
@@ -938,10 +942,18 @@ class MoeBf16Engine(PersistentMoeEngine):
                                     op,
                                 )
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, False)
             k = k + EPI_GROUPS
             g, slot = self.unit(s_q, q_full, k)
+
+
+MoeBf16Engine.kernel.set_name_prefix(
+    MoeBf16Engine.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ----------------------------------------------------------------------------------------------------------------
