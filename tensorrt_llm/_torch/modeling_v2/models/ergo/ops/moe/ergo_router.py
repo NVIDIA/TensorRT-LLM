@@ -10,7 +10,7 @@ The bias chooses the experts and never reaches the weights: the weights are gath
 unbiased scores. Every rank that holds the same `x` computes the same ids, which is what lets
 each rank run only its own experts on them.
 
-The router has three entries.
+The router has four entries.
 
 * `ergo_router` starts at the logits and is one kernel a step: a program sorts one token's
   biased scores and writes its ids and weights.
@@ -20,6 +20,7 @@ The router has three entries.
   fp32 output, an fp32 accumulation of the bf16 operands: at 16384 rows it is within 1.7e-5
   of an fp64 product, relative to a row's largest logit. A plain torch fp32 product is TF32
   on this hardware, about 1e-3 relative, enough to swap two experts whose scores are close.
+* `ergo_prefill_router` combines routing and the shared expert's squared ReLU on TP16.
 * `ergo_verify_logits` uses a CTA cluster for a nine-row TP16 verification block.
   It calls `ergo_router_logits` for all other row counts.
 """
@@ -34,6 +35,9 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+
+from ..activation.ergo_relu2 import _relu2_kernel, ergo_relu2
+from ..residual.ergo_gated_residual import _start_row
 
 if TYPE_CHECKING:
     from ...kernels.router_projection import RouterProjectionPlan
@@ -52,13 +56,15 @@ def _router_kernel(
     scale,
     EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
+    STABLE: tl.constexpr = False,
 ):
     """Top-k of `sigmoid(logits) + bias`, weighted by the unbiased scores renormalized to sum
     to `scale`. Picks come out in descending order; an exact tie goes to the lowest id."""
     tl.static_assert(EXPERTS <= 256)
     row = tl.program_id(0)
     expert = tl.arange(0, EXPERTS)
-    scores = tl.sigmoid(tl.load(logits_ptr + row * EXPERTS + expert))
+    logits = tl.load(logits_ptr + row * EXPERTS + expert)
+    scores = tl.sigmoid(logits)
     ranked = scores + tl.load(bias_ptr + expert)
     # Both signed zeros must sort as one value before the id breaks the tie.
     ranked = tl.where(ranked == 0.0, 0.0, ranked)
@@ -69,7 +75,16 @@ def _router_kernel(
     ids = 255 - (sorted_keys & 0xFFFFFFFF).to(tl.int32)
     picked = tl.gather(scores, ids, axis=0)
     picked = tl.where(expert < TOP_K, picked, 0.0)
-    weights = tl.div_rn(picked, tl.sum(picked, axis=0)) * scale
+    total = tl.sum(picked, axis=0)
+    weights = tl.div_rn(picked, total) * scale
+    if STABLE:
+        # Normalize in log space when all selected sigmoid scores underflow.
+        selected = tl.gather(logits, ids, axis=0)
+        log_scores = tl.minimum(selected, 0.0) - tl.log(1.0 + tl.exp(-tl.abs(selected)))
+        log_scores = tl.where(expert < TOP_K, log_scores, float("-inf"))
+        relative = tl.exp(log_scores - tl.max(log_scores, axis=0))
+        stable = tl.div_rn(relative, tl.sum(relative, axis=0)) * scale
+        weights = tl.where(total >= 1.1754943508222875e-38, weights, stable)
     tl.store(ids_ptr + row * TOP_K + expert, ids, expert < TOP_K)
     tl.store(weights_ptr + row * TOP_K + expert, weights, expert < TOP_K)
 
@@ -299,3 +314,107 @@ class ErgoVerifyLogits(OpWrapper):
 
 
 ergo_verify_logits = ErgoVerifyLogits()
+
+
+@triton.jit
+def _prefill_router_kernel(
+    logits,
+    bias,
+    ids,
+    weights,
+    scale,
+    up,
+    stride,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    _start_row(USE_PDL)
+    if tl.program_id(1) == 0:
+        _router_kernel(logits, bias, ids, weights, scale, 256, 8, STABLE=True)
+    else:
+        _relu2_kernel(up, stride, WIDTH, BLOCK)
+
+
+class ErgoPrefillRouter(OpWrapper):
+    """Route BF16 rows and activate the TP16 shared projection in place.
+
+    The input has shape [T, 8192]. Router rows have shape [256, 8192].
+    The FP32 bias has one entry per expert. The shared BF16 rows have shape [T, W].
+    Return [T, 8] int32 IDs, [T, 8] FP32 weights and the activated shared rows.
+    """
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = (
+        Cell(why="two rows use dot products", spec=dict(tokens=2, pdl=True)),
+        Cell(why="three rows use the FP32-output GEMM", spec=dict(tokens=3, pdl=True)),
+        Cell(why="a prefill chunk without dependent launch", spec=dict(tokens=513, pdl=False)),
+    )
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        router: torch.Tensor,
+        bias: torch.Tensor,
+        scale: float,
+        shared_up: torch.Tensor,
+        *,
+        enable_pdl: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits = ergo_router_logits(x, router, 2)
+        tokens, width = shared_up.shape
+        ids = torch.empty((tokens, 8), dtype=torch.int32, device=x.device)
+        weights = torch.empty_like(ids, dtype=torch.float32)
+        _prefill_router_kernel[(tokens, 2)](
+            logits,
+            bias,
+            ids,
+            weights,
+            scale,
+            shared_up,
+            shared_up.stride(0),
+            WIDTH=width,
+            BLOCK=triton.next_power_of_2(width),
+            USE_PDL=enable_pdl,
+            launch_pdl=enable_pdl,
+            num_warps=_ROUTER_WARPS,
+        )
+        return ids, weights, shared_up
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        router: torch.Tensor,
+        bias: torch.Tensor,
+        scale: float,
+        shared_up: torch.Tensor,
+        *,
+        enable_pdl: bool,
+    ) -> None:
+        ergo_router_logits.is_valid(x, router, 2)
+        ergo_relu2.is_valid(shared_up)
+        assert x.ndim == 2 and x.shape[0] > 0 and x.shape[1] == 8192
+        assert router.shape == (256, 8192)
+        assert bias.is_contiguous() and bias.shape == (256,) and bias.dtype == torch.float32
+        assert shared_up.shape[0] == x.shape[0] and shared_up.shape[1] > 0
+        assert x.dtype == shared_up.dtype == torch.bfloat16
+        assert x.device == router.device == bias.device == shared_up.device
+
+    def reference(
+        self,
+        x: torch.Tensor,
+        router: torch.Tensor,
+        bias: torch.Tensor,
+        scale: float,
+        shared_up: torch.Tensor,
+        *,
+        enable_pdl: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits = ergo_router_logits.reference(x, router, 2).double()
+        ids = torch.argsort(logits.sigmoid() + bias.double(), descending=True, stable=True)[:, :8]
+        selected = torch.nn.functional.logsigmoid(logits.gather(1, ids))
+        weights = torch.softmax(selected, dim=1) * scale
+        return ids.int(), weights.float(), ergo_relu2.reference(shared_up)
+
+
+ergo_prefill_router = ErgoPrefillRouter()

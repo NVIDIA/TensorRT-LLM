@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -140,6 +141,7 @@ class ErgoCollectiveExperts(OpWrapper):
         next_weight,
         *,
         shared_stream: torch.cuda.Stream | None = None,
+        prefetch: Callable[[], None] | None = None,
     ):
         tokens, hidden = residual.shape
         counters = plan.routed_counters if tokens == QUERY_ROWS else None
@@ -162,6 +164,9 @@ class ErgoCollectiveExperts(OpWrapper):
                 append=None,
             )
             fold = None
+        # Issue the next layer's prefetch before the main stream waits for the shared expert.
+        if prefetch is not None:
+            prefetch()
         if shared_stream is not None:
             torch.cuda.current_stream(shared.device).wait_stream(shared_stream)
         return plan.moe(
@@ -193,10 +198,12 @@ class ErgoCollectiveExperts(OpWrapper):
         next_weight,
         *,
         shared_stream: torch.cuda.Stream | None = None,
+        prefetch: Callable[[], None] | None = None,
     ):
         _join_operands(plan, residual, norm, branch, residual_coeff, next_weight)
         t, h = residual.shape
         dev = residual.device
+        assert prefetch is None or callable(prefetch)
         if shared_stream is not None:
             assert shared_stream.device == dev
         e = experts.local_experts
@@ -233,6 +240,7 @@ class ErgoCollectiveExperts(OpWrapper):
         next_weight,
         *,
         shared_stream: torch.cuda.Stream | None = None,
+        prefetch: Callable[[], None] | None = None,
     ):
         """Use each rank's checkpoint-layout weights; gather its two BF16 partials before summing."""
         import torch.distributed as dist

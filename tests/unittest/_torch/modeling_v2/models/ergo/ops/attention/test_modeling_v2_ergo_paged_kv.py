@@ -11,6 +11,10 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_paged_kv imp
     ergo_append_kv,
     ergo_stage_kv,
 )
+from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_sliding_attention import (
+    SlidingAttention,
+    ergo_sliding_attention,
+)
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
@@ -99,3 +103,43 @@ def test_stage(cell, certifying):  # noqa: F811
     for x, y in zip(actual, expected, strict=True):
         torch.testing.assert_close(x, y, rtol=0, atol=0)
     assert torch.equal(pool.view(torch.uint8), original.view(torch.uint8))
+
+
+@pytest.fixture(scope="module")
+def sliding_plan() -> SlidingAttention:
+    return SlidingAttention(torch.device("cuda", torch.cuda.current_device()), enable_pdl=True)
+
+
+@pytest.mark.parametrize(
+    "cell", ergo_sliding_attention.CELLS, ids=[c.why for c in ergo_sliding_attention.CELLS]
+)
+def test_sliding_verify(cell, sliding_plan: SlidingAttention, certifying) -> None:  # noqa: F811
+    """The pool must match byte for byte, including all slots outside this append."""
+    op = ergo_sliding_attention
+    certifying(op)
+    length = cell.spec["length"]
+    start = max(0, length - 512 - 8) // 32
+    end = (length + 31) // 32
+    live = end - start
+    g = torch.Generator(device="cuda").manual_seed(cell.seed_base())
+    # Keep the table stride larger than the active width. Evicted pages have invalid IDs.
+    table = torch.full((1, 2, end + 3), -1, device="cuda", dtype=torch.int32)
+    table[0, :, start:end] = torch.randperm(
+        2 * live, device="cuda", dtype=torch.int32, generator=g
+    ).view(2, live)
+    pool = torch.randn((2 * live + 2, 1, 32, 128), device="cuda", generator=g).bfloat16()
+    if length % 32:
+        # Unwritten values must never enter the product, even with zero probability.
+        pool[table[0, 1, end - 1], 0, length % 32 :].fill_(torch.nan)
+    qkv = torch.randn((9, 776), device="cuda", generator=g).bfloat16()[:, :768]
+    qkv[:, -1] = -0.0
+    original = qkv.clone()
+    storage = torch.full((9, 520), torch.nan, dtype=torch.bfloat16, device="cuda")
+    args = sliding_plan, qkv, pool, table, _i32([length]), storage[:, :512]
+    expected, pages = op.reference(*args)
+    with validating(op):
+        actual, written = op(*args)
+    assert torch.equal(written.view(torch.uint8), pages.view(torch.uint8))
+    assert torch.equal(qkv, original) and storage[:, 512:].isnan().all()
+    # Match the BF16 probability rounding tolerance of the paged verification op.
+    torch.testing.assert_close(actual, expected, atol=0.012, rtol=0.017)

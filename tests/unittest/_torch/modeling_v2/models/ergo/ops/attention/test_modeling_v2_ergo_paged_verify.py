@@ -64,3 +64,45 @@ def test_certified_cells(cell: Cell, certifying) -> None:  # noqa: F811
     if b == 1 and r == 1:
         rounded = op.reference(q.to(pool.dtype).to(q.dtype), *args[1:])
         assert (actual - rounded).abs().min() > 0.25
+
+
+def test_tep16_verification_reuses_projected_kv_across_splits() -> None:
+    """Change the number of page splits without overwriting KV from the fused projection."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default.paged_attention import (
+        GlobalAttention,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    g = torch.Generator(device=device).manual_seed(920)
+    plan = PagedVerifyPlan.build(device, 9, 1, 4, single_tep16=True)
+    attention = object.__new__(GlobalAttention)
+    attention.query_heads = 4
+    attention.verify_plans = {9: plan}
+    pages = 1025
+    pool = torch.randn((2 * pages, 1, 32, 128), generator=g, device=device).to(torch.float8_e4m3fn)
+    stored = pool.view(torch.uint8).clone()
+    table = torch.randperm(2 * pages, device=device, generator=g, dtype=torch.int32).view(1, 2, -1)
+    lengths = torch.empty(1, dtype=torch.int32, device=device)
+    step = SimpleNamespace(
+        pools={0: (pool, 0)},
+        tables=table.unsqueeze(0),
+        lengths=lengths,
+        context=SimpleNamespace(q=lengths[:0], rows=0, groups=()),
+    )
+    qkv = torch.randn((9, 768), generator=g, device=device, dtype=torch.bfloat16)
+    qkv[:, 512:] = torch.nan
+    q = qkv[:, :512].view(9, 4, 128)
+    out = torch.empty_like(q, memory_format=torch.contiguous_format)
+    # Eight pages fit one CTA. The ninth page requires a merge. Padding has no live CTA.
+    for length in (256, 257, 32777, 0, 9):
+        lengths.fill_(length)
+        expected = op.reference(q, pool, table, lengths, out, plan)
+        out.fill_(torch.nan)
+        with validating(op):
+            attention.attend(step, qkv, out, 0, 9, skip_append=True)
+        torch.testing.assert_close(out, expected, atol=0.012, rtol=0.017)
+    assert torch.equal(pool.view(torch.uint8), stored)

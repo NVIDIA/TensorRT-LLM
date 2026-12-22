@@ -72,18 +72,30 @@ class PagedGlobalAttentionKernel:
     """One resident CTA per SM: E4M3 pages widened to BF16 for QK/PV, with FP32 split accumulation and merge."""
 
     def __init__(
-        self, query_rows: int, kv_heads: int, ctas: int, *, pdl: bool, compensate_pv: bool = False
+        self,
+        query_rows: int,
+        kv_heads: int,
+        ctas: int,
+        *,
+        pdl: bool,
+        compensate_pv: bool = False,
+        heads_per_kv: int = HEADS,
     ):
         if ctas < 1 or kv_heads not in (1, 2) or not 1 <= query_rows <= MAX_QT:
             raise ValueError("Unsupported attention geometry")
         if kv_heads == 1 and (not pdl or query_rows not in (1, 9)):
             raise ValueError("Unsupported E4M3 grouped attention geometry")
+        if heads_per_kv != HEADS and (heads_per_kv, kv_heads, query_rows) != (4, 1, 9):
+            raise ValueError("Four query heads require a single KV head and nine verification rows")
         self.q_len = query_rows
         self.kv_heads = kv_heads
         self.ctas = ctas
         self.pdl = pdl
         self.compensate_pv = compensate_pv
-        self.decode_merge = kv_heads == 1
+        # TP16 keeps the eight MMA row slots per token. Only four slots read Q or write results.
+        # A second grid merges the partials without inter-CTA polling or persistent counters.
+        self.four_heads = heads_per_kv == 4
+        self.decode_merge = kv_heads == 1 and not self.four_heads
         self.q_rows = query_rows * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
         self.softmax_threads = 32 * self.softmax_warps
@@ -140,6 +152,10 @@ class PagedGlobalAttentionKernel:
             use_pdl=self.pdl,
             min_blocks_per_mp=1,
         )
+        if const_expr(self.four_heads):
+            self.merge(out, out_s_tok, seq, batch, ws, min_pages).launch(
+                grid=(self.ctas, 1, 1), block=(MERGE_THREADS, 1, 1), stream=stream, use_pdl=self.pdl
+            )
 
     @cute.jit
     def _schedule(self, seq: Int64, batch: Int32, table, meta, cta: Int32, min_pages: Int32):
@@ -156,7 +172,9 @@ class PagedGlobalAttentionKernel:
                 L = P.ld_g_s32_nc(seq + Int64(4) * Int64(u // self.kv_heads))
             n = (L + PAGE - 1) // PAGE
             # Charge nonempty ranges for the per-unit setup before balancing flat pages.
-            ov = cutlass.select_(n > Int32(0), Int32(24), Int32(0))
+            ov = Int32(0)
+            if const_expr(not self.four_heads):
+                ov = cutlass.select_(n > Int32(0), Int32(24), Int32(0))
             nv = n + ov
             incl = nv
             for k in cutlass.range_constexpr(5):
@@ -230,7 +248,7 @@ class PagedGlobalAttentionKernel:
         scale_log2: Float32,
         min_pages: Int32,
     ):
-        """Partition pages, widen K/V, run QK/PV, and merge FP32 partials inside one resident grid."""
+        """Partition pages, widen K/V and compute the attention partials."""
         thread_idx, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -455,11 +473,12 @@ class PagedGlobalAttentionKernel:
             nn = Int32(0)
             if s0 + 64 + lane < s1:
                 nn = P.ld_g_s32_nc(row_tab + Int64(4) * Int64(s0 + 64 + lane))
-            for t in cutlass.range_constexpr(1, 6):
-                for p in cutlass.range_constexpr(PPT):
-                    pb0 = cute.arch.shuffle_sync(cur, PPT * t + p)
-                    if s0 + PPT * t + p < s1:
-                        self._prefetch_page(tmap_addr, pb0, hk)
+            if const_expr(not self.four_heads):
+                for t in cutlass.range_constexpr(1, 6):
+                    for p in cutlass.range_constexpr(PPT):
+                        pb0 = cute.arch.shuffle_sync(cur, PPT * t + p)
+                        if s0 + PPT * t + p < s1:
+                            self._prefetch_page(tmap_addr, pb0, hk)
             for i in range(ntiles):
                 p0 = s0 + PPT * i
                 off = PPT * i & 31
@@ -469,13 +488,14 @@ class PagedGlobalAttentionKernel:
                     nn = Int32(0)
                     if p0 + 64 + lane < s1:
                         nn = P.ld_g_s32_nc(row_tab + Int64(4) * Int64(p0 + 64 + lane))
-                for p in cutlass.range_constexpr(PPT):
-                    idx = off + PPT * 6 + p
-                    b_lo = cute.arch.shuffle_sync(cur, idx & 31)
-                    b_hi = cute.arch.shuffle_sync(nxt, idx & 31)
-                    pb1 = cutlass.select_(idx < Int32(32), b_lo, b_hi)
-                    if p0 + PPT * 6 + p < s1:
-                        self._prefetch_page(tmap_addr, pb1, hk)
+                if const_expr(not self.four_heads):
+                    for p in cutlass.range_constexpr(PPT):
+                        idx = off + PPT * 6 + p
+                        b_lo = cute.arch.shuffle_sync(cur, idx & 31)
+                        b_hi = cute.arch.shuffle_sync(nxt, idx & 31)
+                        pb1 = cutlass.select_(idx < Int32(32), b_lo, b_hi)
+                        if p0 + PPT * 6 + p < s1:
+                            self._prefetch_page(tmap_addr, pb1, hk)
                 npg = cutlass.min(Int32(PPT), s1 - p0)
                 if waited == Int32(0):
                     if (p0 + npg) * PAGE > new_from:
@@ -810,7 +830,11 @@ class PagedGlobalAttentionKernel:
         rr = cutlass.min(r, Int32(self.q_rows - 1))
         token = rr // HEADS
         head = rr % HEADS
-        if warp == Int32(0):
+        live_head = valid_row
+        if const_expr(self.four_heads):
+            # Keep inactive query slots at zero for the warp-wide softmax decisions.
+            live_head = valid_row & (head < Int32(4))
+        elif warp == Int32(0):
             for uz in range(cta, units, na):
                 if table[2 * uz + 1] == Int32(0):
                     rq = uz // self.kv_heads
@@ -847,7 +871,7 @@ class PagedGlobalAttentionKernel:
                         w1 = Uint32(0)
                         w2 = Uint32(0)
                         w3 = Uint32(0)
-                        if valid_row:
+                        if live_head:
                             w0, w1, w2, w3 = P.ld_g_v4b32_cg(q_row + Int64(64 * c + 16 * k4))
                         qbuf[16 * c + 4 * k4] = w0
                         qbuf[16 * c + 4 * k4 + 1] = w1
@@ -933,7 +957,7 @@ class PagedGlobalAttentionKernel:
                     cute.local_tile(output_tile, (64,), (c,)).store(ovs[c] * inv)
                 c0, nc = self._contrib(first, n, pt, na)
                 if nc == Int32(1):
-                    if valid_row:
+                    if live_head:
                         dst = out + Int64(2) * (
                             Int64(req * self.q_len + token) * Int64(out_s_tok)
                             + Int64((hk * HEADS + head) * HEAD_DIM)
@@ -948,7 +972,7 @@ class PagedGlobalAttentionKernel:
                                 P.pack_bf16x2(output_tile[k + 6], output_tile[k + 7]),
                             )
                 else:
-                    if valid_row:
+                    if live_head:
                         slot = cta + u
                         dst = (
                             ws + Int64(slot) * Int64(self.slot_bytes) + Int64(r) * Int64(ROW_BYTES)
@@ -968,11 +992,12 @@ class PagedGlobalAttentionKernel:
                             Float32(NEG_BIG),
                         )
                         P.st_g_f32(dst + Int64(LSE_OFF), lse)
-                    P.bar_sync(BAR_SOFTMAX, self.softmax_threads)
-                    if thread_idx == Int32(0):
-                        if const_expr(not self.decode_merge):
-                            P.fence_acq_rel_gpu()
-                        P.red_release_add_u32(cnt + Int64(8) * Int64(u), Uint32(1))
+                    if const_expr(not self.four_heads):
+                        P.bar_sync(BAR_SOFTMAX, self.softmax_threads)
+                        if thread_idx == Int32(0):
+                            if const_expr(not self.decode_merge):
+                                P.fence_acq_rel_gpu()
+                            P.red_release_add_u32(cnt + Int64(8) * Int64(u), Uint32(1))
                 e = e + 1
 
     @cute.jit
@@ -997,13 +1022,26 @@ class PagedGlobalAttentionKernel:
         thread_idx,
     ) -> None:
         """Only the two boundary units of a CTA can need contributions from another CTA."""
-        scratch = Int32(ring.iterator.toint())
-        P.bar_sync(BAR_MERGE, MERGE_THREADS)
-        for u in range(u0, u1 + 1):
-            if u == u0 or u == u1:
-                self._merge_unit(
-                    table, u, pt, na, out, out_s_tok, ws, cnt, cta, warp, lane, thread_idx, scratch
-                )
+        if const_expr(not self.four_heads):
+            scratch = Int32(ring.iterator.toint())
+            P.bar_sync(BAR_MERGE, MERGE_THREADS)
+            for u in range(u0, u1 + 1):
+                if u == u0 or u == u1:
+                    self._merge_unit(
+                        table,
+                        u,
+                        pt,
+                        na,
+                        out,
+                        out_s_tok,
+                        ws,
+                        cnt,
+                        cta,
+                        warp,
+                        lane,
+                        thread_idx,
+                        scratch,
+                    )
 
     @cute.jit
     def _merge_unit(
@@ -1023,12 +1061,13 @@ class PagedGlobalAttentionKernel:
             req = u // self.kv_heads
             hk = u % self.kv_heads
             if nrows > Int32(0):
-                if thread_idx == Int32(0):
-                    cur = P.ld_acquire_u32(cnt + Int64(8) * Int64(u))
-                    while cur < Uint32(nc):
-                        P.nanosleep(64)
+                if const_expr(not self.four_heads):
+                    if thread_idx == Int32(0):
                         cur = P.ld_acquire_u32(cnt + Int64(8) * Int64(u))
-                P.bar_sync(BAR_MERGE, MERGE_THREADS)
+                        while cur < Uint32(nc):
+                            P.nanosleep(64)
+                            cur = P.ld_acquire_u32(cnt + Int64(8) * Int64(u))
+                    P.bar_sync(BAR_MERGE, MERGE_THREADS)
                 wpr = cutlass.max(Int32(1), Int32(MERGE_WARPS) // nrows)
                 rpr = Int32(MERGE_WARPS) // wpr
                 rounds = (nrows + rpr - 1) // rpr
@@ -1037,6 +1076,8 @@ class PagedGlobalAttentionKernel:
                 for rd in range(rounds):
                     row = r0 + rd * rpr + wr
                     active = (wr < rpr) & (row < r1)
+                    if const_expr(self.four_heads):
+                        active = active & (row % HEADS < Int32(4))
                     m = Float32(NEG_BIG)
                     ssum = Float32(0.0)
                     acc0 = Float32(0.0)
@@ -1125,16 +1166,72 @@ class PagedGlobalAttentionKernel:
                             P.pack_bf16x2(r2_ * inv, r3_ * inv),
                         )
                     P.bar_sync(BAR_MERGE, MERGE_THREADS)
-            if thread_idx == Int32(0):
-                if const_expr(self.decode_merge):
-                    old = P.atom_relaxed_add_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1))
-                else:
-                    old = P.atom_acq_rel_add_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1))
-                if old == Uint32(nc - 1):
-                    P.st_g_u32(cnt + Int64(8) * Int64(u), Uint32(0))
-                    P.st_g_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(0))
+            if const_expr(not self.four_heads):
+                if thread_idx == Int32(0):
+                    if const_expr(self.decode_merge):
+                        old = P.atom_relaxed_add_u32(
+                            cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1)
+                        )
+                    else:
+                        old = P.atom_acq_rel_add_u32(
+                            cnt + Int64(8) * Int64(u) + Int64(4), Uint32(1)
+                        )
+                    if old == Uint32(nc - 1):
+                        P.st_g_u32(cnt + Int64(8) * Int64(u), Uint32(0))
+                        P.st_g_u32(cnt + Int64(8) * Int64(u) + Int64(4), Uint32(0))
+
+    @cute.kernel
+    def merge(
+        self, out: Int64, out_s_tok: Int32, seq: Int64, batch: Int32, ws: Int64, min_pages: Int32
+    ):
+        """Merge one TP16 request. Recompute the page partition before waiting for the partials."""
+        tid, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+        alloc = cutlass.memory.SmemAllocator()
+        table = alloc.allocate_tensor(Int32, cute.make_layout(2 * MAX_UNITS), byte_alignment=16)
+        meta = alloc.allocate_tensor(Int32, cute.make_layout(META_N), byte_alignment=16)
+        scratch = alloc.allocate_tensor(
+            Float32, cute.make_layout(MERGE_WARPS * ROW_F), byte_alignment=16
+        )
+        if warp == Int32(0):
+            self._schedule(seq, batch, table, meta, cta, min_pages)
+        cute.arch.barrier()
+        if meta[0] < meta[1]:
+            if const_expr(self.pdl):
+                cute.arch.griddepcontrol_wait()
+            self._merge_unit(
+                table,
+                Int32(0),
+                meta[4],
+                meta[5],
+                out,
+                out_s_tok,
+                ws,
+                Int64(0),
+                cta,
+                warp,
+                lane,
+                tid,
+                Int32(scratch.iterator.toint()),
+            )
+        # A padding request owns no pages, so all CTAs of the first grid exit without stores.
+        elif (cta == Int32(0)) & (meta[4] == Int32(0)):
+            if const_expr(self.pdl):
+                cute.arch.griddepcontrol_wait()
+            for row in range(warp, self.q_len * 4, MERGE_WARPS):
+                dst = out + Int64(2) * (
+                    Int64(row // 4) * Int64(out_s_tok) + Int64((row % 4) * HEAD_DIM + 4 * lane)
+                )
+                P.st_g_v2b32(dst, Uint32(0), Uint32(0))
 
 
 PagedGlobalAttentionKernel.kernel.set_name_prefix(
+    PagedGlobalAttentionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+PagedGlobalAttentionKernel.merge.set_name_prefix(
     PagedGlobalAttentionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )

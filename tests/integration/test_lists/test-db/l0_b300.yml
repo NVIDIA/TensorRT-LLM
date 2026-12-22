@@ -152,6 +152,11 @@ l0_b300:
   - unittest/_torch/modeling_v2/quantization TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/ergo/ops TIMEOUT (30)
+  - unittest/_torch/speculative/test_dspark_filtered_markov.py
+  - unittest/_torch/speculative/test_ergo_ctxkv.py
+  - unittest/_torch/speculative/test_ergo_draft_book.py
+  - unittest/_torch/speculative/test_linear_logit_history.py
+  - unittest/_torch/speculative/test_linear_rejection.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4 TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4 TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_draft_front.py

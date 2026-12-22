@@ -33,15 +33,14 @@ about 55B are active per token (hidden 8192, 256 routed experts, top 8, one shar
 ```text
 ergo/
 ├── routing.py              # route(): the layouts below, or NoTarget with the reason
+├── kernels/                # kernels and launch plans for the model's ops
 ├── ops/
 │   ├── residual/           # the pre-norm, and the gated residual join with the next pre-norm
-│   ├── attention/          # the per-head q and k norm, in place on the qkv projection
+│   ├── attention/          # QKV projection, per-head q and k norm, and sliding attention
 │   ├── activation/         # relu(x)^2, squared in fp32, in place
-│   ├── gemm/               # FlashInfer's small-batch bf16 GEMM, for a captured decode step
-│   ├── comm/               # the plain sum over multi-node NVLink
-│   └── moe/                # router (logits of a few rows; scores -> ids, weights); MXFP4
-│                           # experts on FlashInfer's trtllm-gen fused MoE, with the
-│                           # per-expert output norm and the sum over a token's routes
+│   ├── gemm/               # BF16 projections and decode weight prefetch
+│   ├── comm/               # multi-node NVLink sums and fused residual joins
+│   └── moe/                # router, MXFP4 experts, per-expert output norm and route sum
 └── ergo_mxfp4__sm_103__default/
     ├── weights.py          # weight table: TP heads, EP experts, kernel layouts
     └── modeling.py         # the 64-layer forward, and the shell that builds DSpark
@@ -86,21 +85,19 @@ their intermediate dimension and every rank holds every token. Under attention D
 whole on every rank, and the routed experts run as an all-gather of the ranks' tokens, the
 experts, and a reduce-scatter.
 
-* The routed experts run FlashInfer's `trtllm_fp4_block_scale_routed_moe` with MXFP8
-  activations and the ReLU2 activation, without the kernel's finalize step: the op
-  normalizes each route's output and sums the routes itself. A step's rows go to the kernel
-  in one call, up to 16384: the expert GEMM pads each expert's rows to a 128-row tile, so a
-  call of 2048 rows, about 64 an expert on an EP4 rank, spends half of every tile on padding.
-* Each chain of elementwise and reduction steps is one Triton kernel of `ops/`, in fp32 and
-  rounded where the plain composition rounds. A residual join writes the stream and the
-  pre-norm the next sublayer reads, so a layer makes two passes over the fp32 stream.
-* A step of at most 16 rows that runs from a CUDA graph projects them with FlashInfer's
-  small-batch GEMM; an eager step and a larger one use cuBLAS. A step of at most 15 rows
-  computes its router logits as dot products, from a CUDA graph or not; a larger one uses
-  cuBLAS.
-* Under attention TP a layer has two collectives, both plain sums over the TP group: after
-  the attention output projection, and after the feed-forward, where the routed experts'
-  partial sums and the shared expert's partial output travel as one message of `2 T` rows.
+* The routed experts use MXFP8 activations and squared ReLU. Each call handles up to
+  16384 rows. Small steps can use a dedicated expert plan. Otherwise FlashInfer runs
+  the expert GEMMs without finalization. The op normalizes each route's output before
+  summing the routes.
+* A residual join writes the FP32 stream and the pre-norm the next sublayer reads.
+  Each layer makes two passes over the stream.
+* By default, captured steps of at most 16 rows use FlashInfer's small-batch GEMM.
+  Eager steps and larger steps use cuBLAS. The router uses dot products through
+  15 rows and cuBLAS above that. See [single-request TP16](#single-request-tp16)
+  for the prefill and verification paths.
+* Under attention TP a layer sums across ranks after the attention output projection
+  and after the feed-forward. The routed and shared partial outputs travel together.
+  Small decode steps can fuse the sums with the residual joins.
 * The LM head writes fp32 logits by default (`get_model_defaults`). In bf16 the logits of
   distinct tokens tie exactly.
 * With `kv_cache_config.dtype: fp8` the pool holds K and V as E4M3 at scale 1.0. A decode
@@ -211,7 +208,7 @@ with the same draft length (no confidence scheduling). The drafter checkpoint de
 * Set `max_batch_size` below the default of 2048. The KV cache manager sizes the scratch
   memory of the drafter's sliding-window layers by it, and at 2048 that scratch needs 69 GiB.
   The tested setting is `max_batch_size` 32 with attention TP 4 on one GB300 tray, an FP8 KV
-  cache and `free_gpu_memory_fraction` 0.7. Other layouts are not measured.
+  cache and `free_gpu_memory_fraction` 0.7.
 
 ```yaml
 max_batch_size: 32
@@ -292,3 +289,31 @@ On four-GPU trays, the 64 query heads and eight KV heads map as follows.
 
 At TP16, each rank loads its own copy of the complete KV head. Ranks `2r` and
 `2r + 1` serve the first and second four queries for KV head `r`, respectively.
+
+### Single-request TP16
+
+These paths use the four-tray aggregate DSpark layout above with attention TP16,
+EP16 and `max_batch_size: 1`. A single active request in a larger batch does
+not select them.
+
+* **Prefill.** The router uses dot products for one or two rows and cuBLAS from
+  three rows up. One kernel selects the eight experts, normalizes their weights
+  and applies squared ReLU to the shared projection in place. The residual join
+  also writes MXFP8 inputs for the routed experts.
+* **Experts.** Prefill calls through 144 rows reuse the decode expert plan.
+  Larger calls use FlashInfer. At 256 rows and above, the expected rows per
+  expert determine the token tile. With `TRTLLM_ENABLE_PDL` enabled, eligible
+  prefill joins, routing and FlashInfer calls use programmatic dependent launch
+  (PDL) through 512 rows. Larger steps use stream ordering for these calls.
+* **Decode.** For a captured nine-row verification block, a separate stream
+  prefetches the router and shared expert weights, then the next layer's QKV
+  and output weights. The QKV projection fuses Q/K normalization with local
+  RoPE or a global E4M3 KV append. Sliding attention writes BF16 KV for the
+  512-token window. Eager steps and other row counts use the regular projections
+  and attention. Unsupported projection layouts fall back independently.
+* **DSpark.** The worker binds draft projections and KV updates for the eight-token
+  drafter. With penalties enabled, it can fuse logit edits and gather FP32 logits
+  through peer memory. The gather falls back to NCCL without peer access.
+  Fused verification requires a fixed linear block, block rejection sampling and
+  `advanced_sampling_mode: full`. Other sampling modes use the regular verifier.
+  Fused ancestral drafting also requires a Markov head.

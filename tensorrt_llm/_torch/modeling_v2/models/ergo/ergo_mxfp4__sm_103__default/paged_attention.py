@@ -9,6 +9,7 @@ from weakref import WeakKeyDictionary
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
@@ -201,8 +202,15 @@ class GlobalAttention:
         )
         self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=device)
         self.counter = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
+        single_tep16 = self.query_heads == 4 and config.max_batch_size == 1 and get_env_enable_pdl()
         self.verify_plans = {
-            r: PagedVerifyPlan.build(device, r, kv_heads, self.query_heads // kv_heads)
+            r: PagedVerifyPlan.build(
+                device,
+                r,
+                kv_heads,
+                self.query_heads // kv_heads,
+                single_tep16=single_tep16 and r == 9,
+            )
             for r in (1, 9)
         }
         empty = torch.zeros(1, dtype=torch.int32, device=device)
@@ -275,7 +283,14 @@ class GlobalAttention:
         return PageStep(manager, pools, tables, md.kv_lens_cuda_runtime[: md.num_seqs], ctx)
 
     def attend(
-        self, step: PageStep, qkv: torch.Tensor, out: torch.Tensor, layer: int, gen_rows: int
+        self,
+        step: PageStep,
+        qkv: torch.Tensor,
+        out: torch.Tensor,
+        layer: int,
+        gen_rows: int,
+        *,
+        skip_append: bool = False,
     ) -> None:
         pages, index = step.pools[layer]
         lengths = step.lengths
@@ -286,19 +301,25 @@ class GlobalAttention:
             raise ValueError(
                 "global FP8 KV generation needs a single token or an eight-token verification block"
             )
-        max_q = max(ctx.max_q, gen_rows if n < lengths.numel() else 0)
-        ergo_append_kv(
-            qkv,
-            pages,
-            table,
-            lengths,
-            ctx.cu_q,
-            ctx.q,
-            ctx.kv,
-            context_rows=ctx.rows,
-            gen_q=gen_rows,
-            max_q=max_q,
-        )
+        if skip_append:
+            if n or self.query_heads != 4 or lengths.numel() != 1 or gen_rows != 9:
+                raise ValueError(
+                    "Only the TP16 projection for one verify block can append global KV"
+                )
+        else:
+            max_q = max(ctx.max_q, gen_rows if n < lengths.numel() else 0)
+            ergo_append_kv(
+                qkv,
+                pages,
+                table,
+                lengths,
+                ctx.cu_q,
+                ctx.q,
+                ctx.kv,
+                context_rows=ctx.rows,
+                gen_q=gen_rows,
+                max_q=max_q,
+            )
         q = qkv[:, : self.query_heads * 128].unflatten(1, (self.query_heads, 128))
         o = out.view(-1, self.query_heads, 128)
         for group in ctx.groups:
