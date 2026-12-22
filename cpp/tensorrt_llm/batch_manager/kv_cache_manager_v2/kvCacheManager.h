@@ -219,6 +219,9 @@ public:
     //! Restore expired, unreferenced pages to the default retention priority.
     void refreshRetention();
 
+    //! Anonymous storage in a single-domain manager. Never matches or publishes request history.
+    std::shared_ptr<KvCache> createScratchCache();
+
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 
