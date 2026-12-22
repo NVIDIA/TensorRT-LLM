@@ -804,7 +804,8 @@ def test_kimi_k3_leaves_out_its_channel_opener_on_both_routes(tmp_path, text_onl
             (True, False, "generation_only"),  # no prompt to relay
         )
     ]
-    + [("/v1/chat/completions", True, False, "CONTEXT_ONLY")],  # any letter case
+    # Any letter case, on both routes: the engine reads request_type so.
+    + [(route, True, False, "CONTEXT_ONLY") for route in ("/v1/chat/completions", "/v1/responses")],
 )
 def test_the_engine_keeps_the_int32_prompt_only_for_a_relayed_context_response(
     serve: Callable[..., tuple[Any, list[list[int]]]],

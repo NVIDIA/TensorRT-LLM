@@ -4268,9 +4268,7 @@ class OpenAIServer:
             # A postprocessing worker's result has no prompt token ids, and the
             # context-only handoff needs them, so take them from the promise as
             # the chat path does.
-            if (request.disaggregated_params is not None
-                    and request.disaggregated_params.request_type
-                    == "context_only"):
+            if is_context_only_disagg_params(request.disaggregated_params):
                 response.prompt_token_ids = promise.prompt_token_ids
             if not is_context_only_disagg_params(request.disaggregated_params):
                 response = redact_response_opaque_state(response)

@@ -74,7 +74,8 @@ from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
-from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.disagg_auth import (is_context_only_disagg_params,
+                                            sanitize_opaque_state_text)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
     InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
@@ -143,10 +144,11 @@ def _is_context_only(request: ResponsesRequest) -> bool:
     """Whether this request is the context half of a disaggregated split.
 
     Such a request comes from the orchestrator rather than a client, and its
-    response is consumed by the orchestrator alone.
+    response is consumed by the orchestrator alone. This is the serve routes'
+    shared test, which reads ``request_type`` in any letter case, as the engine
+    does.
     """
-    params = request.disaggregated_params
-    return params is not None and params.request_type == "context_only"
+    return is_context_only_disagg_params(request.disaggregated_params)
 
 
 _harmony_encoding = None
