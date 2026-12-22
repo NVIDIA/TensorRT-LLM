@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the Kimi K3.1 dep16 target's adaptive EPLB bridge (``adaptive_eplb.py``).
 
-The functions and the backend class are read from the source by name and run on stand-in objects, so
-the tests need neither a GPU nor the compiled extensions. They cover which balancer the target
-follows (through the catalog's EPLB entry, whose adaptive functions are read from its source the
-same way) and the capacity check under ``balance`` off, the weight slots per rank, the layer
+The tests run the bridge and shared adaptive EPLB helpers on stand-in objects.
+They cover the active balancer, the capacity check under ``balance`` off, the weight slots per rank, the layer
 registration, the layer's slot planes, the three hand-offs to the dispatch router (the route of a
 launch, the count of the generation rows of a mixed step and the route op for a launch without
 the adaptive route) and the MoE chunk of ``modeling.py`` that makes them, staged or in its bucket.
@@ -31,8 +29,7 @@ TARGET = ROOT / "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nv
 BRIDGE = TARGET / "adaptive_eplb.py"
 MODELING = TARGET / "modeling.py"
 KERNEL = TARGET / "kernels/moe/rubin_megamoe.py"
-CATALOG_EPLB = ROOT / "tensorrt_llm/_torch/modeling_v2/catalog/moe/eplb.py"
-CATALOG_MODULE = "tensorrt_llm._torch.modeling_v2.catalog.moe.eplb"
+ADAPTIVE_EPLB = ROOT / "tensorrt_llm/_torch/modeling_v2/eplb/adaptive_eplb.py"
 
 
 def _load(names: list, namespace: dict, path: Path = BRIDGE) -> dict:
@@ -69,8 +66,8 @@ class _Logger:
         pass
 
 
-def _catalog_backend_base() -> type:
-    """Catalog ``AdaptiveEplbBackendModule`` read from source over ``AdaptiveEplbModule``."""
+def _transport_base() -> type:
+    """Load the engine's backend base without importing the compiled extensions."""
     transport = ROOT / "tensorrt_llm/_torch/moe/fused_moe/adaptive_eplb/transport.py"
     base_ns = {
         "torch": SimpleNamespace(nn=SimpleNamespace(Module=object), Tensor=object, device=object),
@@ -78,14 +75,7 @@ def _catalog_backend_base() -> type:
         "Callable": object,
         "Sequence": object,
     }
-    eplb_module = _load(["AdaptiveEplbModule"], base_ns, transport)["AdaptiveEplbModule"]
-    namespace = {
-        "AdaptiveEplbModule": eplb_module,
-        "MoEStaticCapability": lambda **kw: SimpleNamespace(**kw),
-    }
-    return _load(["AdaptiveEplbBackendModule"], namespace, CATALOG_EPLB)[
-        "AdaptiveEplbBackendModule"
-    ]
+    return _load(["AdaptiveEplbModule"], base_ns, transport)["AdaptiveEplbModule"]
 
 
 def _route_staging_type() -> type:
@@ -98,7 +88,7 @@ def _route_staging_type() -> type:
     return _load(["MegaMoeRouteStaging"], namespace, KERNEL)["MegaMoeRouteStaging"]
 
 
-def _bridge(_register_names=False, **extra):
+def _bridge(*, balancer=None, _register_names=False, **extra):
     namespace = {
         "logger": _Logger(),
         "Any": object,
@@ -110,7 +100,9 @@ def _bridge(_register_names=False, **extra):
         "weakref": weakref,
         "nn": SimpleNamespace(Parameter=object, ModuleList=list),
         "torch": SimpleNamespace(Tensor=object, dtype=object, device=object),
-        "AdaptiveEplbBackendModule": _catalog_backend_base(),
+        "AdaptiveEplbModule": _transport_base(),
+        "MoEStaticCapability": SimpleNamespace,
+        "get_moe_load_balancer": lambda: balancer,
         "MegaMoeRouteStaging": _route_staging_type(),
         "MegaMoeBucket": object,
         "TOPK_DTYPE": "int32",
@@ -118,10 +110,20 @@ def _bridge(_register_names=False, **extra):
         "NamedTuple": typing.NamedTuple,
     }
     namespace.update(extra)
+    _load(
+        [
+            "AdaptiveEplbBackendModule",
+            "adaptive_eplb_balancer",
+            "adaptive_eplb_add_layer",
+            "AdaptiveRoute",
+            "adaptive_route",
+        ],
+        namespace,
+        ADAPTIVE_EPLB,
+    )
     names = [
         "SLOT_PLANES",
         "TOP_K",
-        "adaptive_balancer",
         "local_slots",
         "K31Dep16AdaptiveBackend",
         "router_kwargs",
@@ -133,35 +135,6 @@ def _bridge(_register_names=False, **extra):
     if _register_names:
         names.append("register_layers")
     return _load(names, namespace)
-
-
-def _engine_balancer(monkeypatch, balancer):
-    """The catalog's EPLB entry, its adaptive functions read from its source, over ``balancer`` as the
-    engine's load balancer: the only way the bridge reaches it."""
-    module = types.ModuleType(CATALOG_MODULE)
-    module.__dict__.update(
-        {
-            "get_moe_load_balancer": lambda: balancer,
-            "Any": object,
-            "Optional": object,
-            "NamedTuple": typing.NamedTuple,
-            "torch": SimpleNamespace(Tensor=object),
-        }
-    )
-    _load(
-        ["adaptive_eplb_balancer", "adaptive_eplb_add_layer", "AdaptiveRoute", "adaptive_route"],
-        module.__dict__,
-        CATALOG_EPLB,
-    )
-    monkeypatch.setitem(sys.modules, CATALOG_MODULE, module)
-    return module
-
-
-@pytest.fixture(autouse=True)
-def _catalog_without_a_balancer(monkeypatch):
-    """Every test reaches the catalog's EPLB entry read from its source, never the compiled stack; a
-    test that needs a balancer installs it with ``_engine_balancer``."""
-    _engine_balancer(monkeypatch, None)
 
 
 class _Config(SimpleNamespace):
@@ -186,39 +159,35 @@ def _balancer(mode="adaptive", balance="on", slots=60, num_slots=960):
     + [(_balancer(balance="off"), False)],
     ids=["adaptive", "none", "other-mode", "balance-off"],
 )
-def test_the_target_follows_only_an_adaptive_balancer_that_balances(
-    monkeypatch, balancer, followed
-):
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["adaptive_balancer"](896) is (balancer if followed else None)
+def test_the_target_follows_only_an_adaptive_balancer_that_balances(balancer, followed):
+    assert _bridge(balancer=balancer)["adaptive_eplb_balancer"](896) is (
+        balancer if followed else None
+    )
 
 
 @pytest.mark.parametrize("balance", ["on", "off"])
-def test_the_capacity_is_checked_also_when_balancing_is_off(monkeypatch, balance):
+def test_the_capacity_is_checked_also_when_balancing_is_off(balance):
     """``balance: off`` builds as without a balancer, but not on a configuration that cannot hold
     every expert: 512 slots for 896 experts is refused either way, as the generic stack refuses it
     when it registers a layer."""
     balancer = _balancer(balance=balance, num_slots=512)
-    _engine_balancer(monkeypatch, balancer)
-    ns = _bridge()
+    ns = _bridge(balancer=balancer)
     with pytest.raises(ValueError, match="at least `num_experts`"):
-        ns["adaptive_balancer"](896)
+        ns["adaptive_eplb_balancer"](896)
     with pytest.raises(ValueError, match="at least `num_experts`"):
         ns["local_slots"]("generation", 56, 896)
     assert balancer.config.checked == 896
 
 
-def test_balancing_off_with_room_for_every_expert_holds_the_home_slots(monkeypatch):
+def test_balancing_off_with_room_for_every_expert_holds_the_home_slots():
     balancer = _balancer(balance="off", slots=60, num_slots=960)
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["local_slots"]("generation", 56, 896) == 56
+    assert _bridge(balancer=balancer)["local_slots"]("generation", 56, 896) == 56
     assert balancer.config.checked == 896
 
 
-def test_another_mode_is_not_checked_for_adaptive_capacity(monkeypatch):
+def test_another_mode_is_not_checked_for_adaptive_capacity():
     balancer = _balancer(mode="standard", num_slots=512)
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["adaptive_balancer"](896) is None
+    assert _bridge(balancer=balancer)["adaptive_eplb_balancer"](896) is None
     assert not hasattr(balancer.config, "checked")
 
 
@@ -228,15 +197,13 @@ def test_another_mode_is_not_checked_for_adaptive_capacity(monkeypatch):
     + [(None, "generation", 56)],
     ids=["generation", "context", "no-balancer"],
 )
-def test_the_weight_slots_per_rank(monkeypatch, balancer, role, slots):
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["local_slots"](role, 56, 896) == slots
+def test_the_weight_slots_per_rank(balancer, role, slots):
+    assert _bridge(balancer=balancer)["local_slots"](role, 56, 896) == slots
 
 
-def test_a_balancer_with_fewer_slots_than_home_experts_is_refused(monkeypatch):
-    _engine_balancer(monkeypatch, _balancer(slots=48))
+def test_a_balancer_with_fewer_slots_than_home_experts_is_refused():
     with pytest.raises(ValueError, match="fewer than the 56 home experts"):
-        _bridge()["local_slots"]("generation", 56, 896)
+        _bridge(balancer=_balancer(slots=48))["local_slots"]("generation", 56, 896)
 
 
 class _AddLayerBalancer(SimpleNamespace):
@@ -259,24 +226,22 @@ def _registering_core(local_slots=60):
     return _RegisteringCore(local_slots)
 
 
-def test_every_moe_layer_registers_through_the_catalog_in_layer_order(monkeypatch):
+def test_every_moe_layer_registers_in_layer_order():
     balancer = _AddLayerBalancer(
         config=_Config(mode="adaptive", balance="on", num_slots=960), num_local_slots=60, added=[]
     )
-    _engine_balancer(monkeypatch, balancer)
-    ns = _bridge(_register_names=True)
+    ns = _bridge(balancer=balancer, _register_names=True)
     backends, handles = ns["register_layers"](_registering_core())
     assert balancer.added == [(896, 16, 60)] * 3
     assert sorted(handles) == [1, 2, 5] and [b.global_layer_idx for b in backends] == [1, 2, 5]
     assert [h.layer_idx for h in handles.values()] == [0, 1, 2]
 
 
-def test_balancing_off_registers_no_layer(monkeypatch):
+def test_balancing_off_registers_no_layer():
     balancer = _AddLayerBalancer(
         config=_Config(mode="adaptive", balance="off", num_slots=960), num_local_slots=60, added=[]
     )
-    _engine_balancer(monkeypatch, balancer)
-    ns = _bridge(_register_names=True)
+    ns = _bridge(balancer=balancer, _register_names=True)
     assert ns["register_layers"](_registering_core(local_slots=0)) == (None, {})
     assert balancer.added == [] and balancer.config.checked == 896
 
@@ -966,9 +931,8 @@ def test_rubin_megamoe_prime_warms_both_variants_and_precompiles_routing(monkeyp
 # ---- the target reaches the balancer and its own kernels, not the engine's MoE backends -----------------------------
 
 
-def test_the_backend_is_the_catalogs_adaptive_eplb_backend_module():
-    """The layer's backend derives from the catalog's base, whose capabilities declare adaptive EPLB (the balancer's
-    ``find_backends`` takes it): the target imports no balancer or MoE backend type itself."""
+def test_the_backend_inherits_adaptive_eplb_support():
+    """The balancer finds the layer through the shared backend's capabilities."""
     ns = _bridge()
     backend_cls = ns["K31Dep16AdaptiveBackend"]
     assert issubclass(backend_cls, ns["AdaptiveEplbBackendModule"])
@@ -1001,7 +965,7 @@ def test_a_calibration_step_gets_the_buckets_staging_with_the_fields_the_balance
 # Where the target may import from ``tensorrt_llm._torch.moe``: the MegaMoE kernel library and the CuTe DSL
 # MegaMoE op module its launcher binds (workspace provider, kernel properties, tactic tables), the engine's
 # live-row word, and the MoE A2A timeout guard, as on main. No fused MoE backend, quant method, MoE contract
-# or balancer module: the balancer through ``catalog/moe/eplb.py`` only.
+# or balancer module: the target uses ``eplb/adaptive_eplb.py``.
 _MOE_IMPORTS_ALLOWED = (
     "tensorrt_llm._torch.moe.kernels.",
     "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op",
@@ -1030,8 +994,7 @@ def _moe_imports(path: Path) -> list:
 
 
 def test_the_target_imports_no_engine_moe_backend_or_balancer_module():
-    """modeling_v2/README.md: a ModelCore does not import Modeling V1 fused MoE code, and reaches the balancer
-    through the catalog only. Every ``_torch.moe`` import of the dep16 target is on the allowed list."""
+    """The target accesses the balancer through V2's EPLB helpers, not a V1 backend."""
     imports = {
         f"{path.relative_to(TARGET)}:{line}": module
         for path in sorted(TARGET.rglob("*.py"))

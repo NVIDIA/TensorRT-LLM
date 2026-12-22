@@ -563,10 +563,8 @@ def mock_runtime() -> Iterator[MagicMock]:
 
 _EP4 = dict(world_size=4, rank=1, tp_size=4, moe_ep_size=4)
 
-# (architecture, mapping kwargs, load-balancer config, the mode the engine
-# runs). The standard-mode and no-balancer cases, which
-# maybe_create_moe_load_balancer can build here with the runtime mocked.
-_STANDARD_MODE_CASES = [
+# (architecture, mapping kwargs, load-balancer config, mode the engine runs)
+_MODE_CASES = [
     pytest.param("DeepseekV3ForCausalLM",
                  _EP4,
                  MoeLoadBalancerConfig(num_slots=288),
@@ -577,6 +575,11 @@ _STANDARD_MODE_CASES = [
                  MoeLoadBalancerConfig(num_slots=288, layer_updates_per_iter=2),
                  "online",
                  id="online"),
+    pytest.param("DeepseekV3ForCausalLM",
+                 _EP4,
+                 MoePerLayerDynamicLoadBalancerConfig(num_slots=288),
+                 "per_layer_dynamic",
+                 id="per-layer-dynamic"),
     pytest.param("DeepseekV3ForCausalLM",
                  _EP4,
                  None,
@@ -608,14 +611,8 @@ def _balancer_model_config(arch, mapping, load_balancer):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "arch, mapping_kwargs, load_balancer, expected", _STANDARD_MODE_CASES + [
-        pytest.param("DeepseekV3ForCausalLM",
-                     _EP4,
-                     MoePerLayerDynamicLoadBalancerConfig(num_slots=288),
-                     "per_layer_dynamic",
-                     id="per-layer-dynamic"),
-    ])
+@pytest.mark.parametrize("arch, mapping_kwargs, load_balancer, expected",
+                         _MODE_CASES)
 def test_moe_load_balancer_mode(arch, mapping_kwargs, load_balancer,
                                 expected) -> None:
     mapping = Mapping(**mapping_kwargs)
@@ -627,24 +624,158 @@ def test_moe_load_balancer_mode(arch, mapping_kwargs, load_balancer,
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("arch, mapping_kwargs, load_balancer, expected",
-                         _STANDARD_MODE_CASES)
+                         _MODE_CASES)
 def test_maybe_create_moe_load_balancer_follows_the_mode(
         arch, mapping_kwargs, load_balancer, expected,
         mock_runtime: MagicMock) -> None:
-    """The loader creates a balancer exactly where the mode says EPLB runs."""
+    """Exercise the loader through model construction, before it allocates CUDA weights."""
+    from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayers, EplbSlots
+    from tensorrt_llm._torch.moe.core import eplb, moe_load_balancer
+    from tensorrt_llm._torch.moe.fused_moe import per_layer_dynamic_eplb
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
     mapping = Mapping(**mapping_kwargs)
     model_config = _balancer_model_config(arch, mapping, load_balancer)
+    loader = model_loader.ModelLoader(
+        llm_args=SimpleNamespace(load_format=model_loader.LoadFormat.DUMMY),
+        mapping=mapping,
+        spec_config=None,
+        sparse_attention_config=None,
+        max_num_tokens=1,
+        max_seq_len=1,
+    )
+    dynamic = per_layer_dynamic_eplb.PerLayerDynamicMoeLoadBalancer
 
-    with maybe_create_moe_load_balancer(model_config, mapping) as balancer:
+    class ConstructionComplete(Exception):
+        pass
+
+    def build(config: ModelConfig) -> None:
+        balancer = get_moe_load_balancer()
+        assert eplb.get_moe_load_balancer() is balancer
+        assert moe_load_balancer.get_moe_load_balancer() is balancer
         if expected is None:
             assert balancer is None
-        else:
-            try:
+            raise ConstructionComplete
+        assert balancer is not None
+        assert config.moe_load_balancer is not None
+        try:
+            if expected == "per_layer_dynamic":
+                assert isinstance(balancer, dynamic)
+                handles = [
+                    moe_load_balancer_add_single_layer(
+                        256, 8, config.moe_load_balancer.num_local_slots)
+                    for _ in range(2)
+                ]
+            else:
                 assert isinstance(balancer, MoeLoadBalancer)
-                assert balancer.is_static_routing() == (expected == "static")
-            finally:
-                balancer.shutdown()
+                layers = EplbLayers()
+                for index in (3, 4):
+                    slots = EplbSlots.from_config(config.moe_load_balancer,
+                                                  index, 256,
+                                                  mapping.moe_ep_size,
+                                                  mapping.moe_ep_rank)
+                    layers.register(slots, top_k=8)
+                handles = [layer.balancer_layer for layer in layers]
+                assert handles[0].aux_stream is handles[1].aux_stream
+                assert (handles[0].aux_stream
+                        is not None) == (expected == "online")
+            assert balancer.is_static_routing() == (expected == "static")
+            assert handles[0] is not handles[1]
+            assert balancer.single_layer_load_balancers == handles
+        finally:
+            balancer.shutdown()
+        raise ConstructionComplete
+
+    with (
+            patch.object(loader,
+                         "_load_and_validate_config",
+                         return_value=model_config),
+            patch.object(model_loader.memory_init,
+                         "create_model_with_meta_tensors",
+                         side_effect=build),
+            patch.object(per_layer_dynamic_eplb,
+                         "PerLayerDynamicMoeLoadBalancer",
+                         wraps=dynamic) as create_dynamic,
+            patch.object(torch.cuda, "Stream") as stream,
+            patch.object(torch.cuda, "Event"),
+            pytest.raises(ConstructionComplete),
+    ):
+        loader.load("", MagicMock())
+
+    assert create_dynamic.call_count == int(expected == "per_layer_dynamic")
+    assert stream.call_count == int(expected == "online")
+    if expected in ("static", "online"):
+        mock_runtime.assert_called_once_with(
+            mapping.moe_ep_rank, mapping.moe_ep_size,
+            load_balancer.layer_updates_per_iter)
+        assert mock_runtime.return_value.add_layer.call_count == 2
+    else:
+        mock_runtime.assert_not_called()
     assert get_moe_load_balancer() is None
+
+
+@pytest.mark.cpu_only
+def test_eplb_imports_share_the_active_manager_and_types(
+        mock_runtime: MagicMock) -> None:
+    from tensorrt_llm._torch.moe.core import eplb, moe_load_balancer
+    from tensorrt_llm._torch.moe.core.eplb import context, standard
+    from tensorrt_llm._torch.moe.fused_moe import moe_load_balancer as legacy
+
+    for module in (moe_load_balancer, legacy):
+        assert module._current_moe_load_balancer is context._current_moe_load_balancer
+        assert module.BaseMoeLoadBalancer is eplb.BaseMoeLoadBalancer
+        assert module.MoeLayerLoadBalancer is eplb.MoeLayerLoadBalancer
+        assert module.MoeLoadBalancerIterContext is eplb.MoeLoadBalancerIterContext
+        assert module.get_moe_load_balancer is eplb.get_moe_load_balancer
+        assert module.MoeLoadBalancer is standard.MoeLoadBalancer
+        assert module.SingleLayerMoeLoadBalancer is standard.SingleLayerMoeLoadBalancer
+        assert module.HostMoeTensorSharer is standard.HostMoeTensorSharer
+    assert legacy.moe_model_arch_list is moe_load_balancer.moe_model_arch_list
+    with standard.MoeLoadBalancer(0, 4, 0) as outer:
+        try:
+            with outer.unbalanced_layer():
+                assert legacy.get_moe_load_balancer() is None
+            assert legacy.get_moe_load_balancer() is outer
+        finally:
+            outer.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_negative_update_budget_is_rejected_before_allocation(
+        mock_runtime: MagicMock) -> None:
+    with pytest.raises(ValueError, match="layer_updates_per_iter"):
+        MoeLoadBalancerConfig(num_slots=288, layer_updates_per_iter=-1)
+    with pytest.raises(ValueError, match="layer_updates_per_iter"):
+        MoeLoadBalancer(0, 4, -1)
+    mapping = Mapping(**_EP4)
+    invalid = SimpleNamespace(mode="standard", layer_updates_per_iter=-1)
+    config = SimpleNamespace(mapping=mapping,
+                             moe_load_balancer=invalid,
+                             pretrained_config=SimpleNamespace(
+                                 architectures=["DeepseekV3ForCausalLM"]))
+    with pytest.raises(ValueError, match="layer_updates_per_iter"):
+        maybe_create_moe_load_balancer(config, mapping)
+    mock_runtime.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_native_balancer_rejects_negative_budget_before_cuda() -> None:
+    import tensorrt_llm.bindings.internal.runtime as runtime
+
+    with pytest.raises(RuntimeError, match="layer_updates_per_iter"):
+        runtime.MoeLoadBalancer(0, 4, -1)
+
+
+@pytest.mark.cpu_only
+def test_dynamic_eplb_refuses_unsupported_architecture(
+        mock_runtime: MagicMock) -> None:
+    mapping = Mapping(**_EP4)
+    config = _balancer_model_config(
+        "LlamaForCausalLM", mapping,
+        MoePerLayerDynamicLoadBalancerConfig(num_slots=288))
+    with pytest.raises(ValueError, match="does not support model architecture"):
+        maybe_create_moe_load_balancer(config, mapping)
+    mock_runtime.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -717,7 +848,7 @@ def test_statistic_allreduce_event_orders_changed_data_on_replay(
     layer.event_dict = {EventType.Main: torch.cuda.Event()}
     layer.statistic_allreduce_event = torch.cuda.Event()
     monkeypatch.setattr(
-        "tensorrt_llm._torch.moe.fused_moe.moe_load_balancer.do_multi_stream",
+        "tensorrt_llm._torch.moe.core.eplb.standard.layer.do_multi_stream",
         lambda: True)
     # Replace only statistic/distributed endpoints; stream/event ordering is real.
     monkeypatch.setattr(torch.ops.trtllm,

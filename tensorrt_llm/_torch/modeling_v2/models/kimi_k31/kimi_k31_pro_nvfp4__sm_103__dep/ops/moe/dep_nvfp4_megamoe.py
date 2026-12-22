@@ -598,7 +598,7 @@ class K31DepNvfp4MegaMoeExperts(nn.Module):
             count = per_rank + (self.ep_rank < remainder)
             self.initial_local_expert_ids = list(range(first, first + count))
         else:
-            from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbSlots
+            from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbSlots
 
             if (
                 config.mode != "standard"

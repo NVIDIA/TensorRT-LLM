@@ -8,7 +8,7 @@ from collections.abc import Collection, Iterable, Sequence
 from typing import Any
 
 from ..._router_index import moe_eplb_mode
-from ...catalog.moe.eplb import EplbLayer, EplbLayers, EplbSlots
+from ...eplb.eplb import EplbLayer, EplbLayers, EplbSlots
 
 
 def _mtp_enabled(model_config: Any) -> bool:

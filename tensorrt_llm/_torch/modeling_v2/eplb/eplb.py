@@ -1,12 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Expert-parallel load balancing (EPLB): slot layouts, layer registration, routing and,
 under online EPLB, the layer's share of moving experts between slots.
 
 The engine owns the load balancer: the model loader creates it around the model
 (`maybe_create_moe_load_balancer`) and finalizes it after the weights load, and
-the executor drives it on every forward. A target takes part in three steps,
-and this module is what they share:
+the executor drives it on every forward. A target takes part in three steps:
 
 1. `eplb_slots`: the slots of one MoE layer on this rank, that is which expert
    each local slot holds. The target allocates and loads its expert weights by
@@ -50,40 +62,29 @@ four more steps:
 mode. A target declares the modes it implements with `@MoeLoadBalancer.supported`
 (`_features.py`), and the resolver declines EPLB deployments in any other mode (see
 the Modeling V2 README).
-
-Adaptive EPLB (mode ``adaptive``) replicates hot experts while decoding, and a
-target that launches MegaMoE itself is the layer's backend. It reaches the
-balancer through `adaptive_eplb_balancer` (also the capacity check of the
-configuration), `adaptive_eplb_add_layer` (registration) and `adaptive_route`
-(a launch's route and statistics operands, by name). Its per-layer backend
-module derives from `AdaptiveEplbBackendModule`.
 """
 
 from __future__ import annotations
 
 import contextlib
 import enum
+import sys
 import weakref
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Callable, Iterator, Literal, Mapping, Optional, Sequence
 
 import torch
 from torch import nn
 
-import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2._router_index import moe_eplb_mode
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.transport import AdaptiveEplbModule
-from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEStaticCapability
-from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
-    SingleLayerMoeLoadBalancer,
-    get_moe_load_balancer,
-)
+from tensorrt_llm._torch.modeling_v2.eplb.eplb_route import eplb_route
+from tensorrt_llm._torch.moe.core.eplb import get_moe_load_balancer
+from tensorrt_llm._torch.moe.core.eplb.standard import SingleLayerMoeLoadBalancer
 
 
 def eplb_mode(model_config) -> Optional[str]:
     """The EPLB mode the engine runs this deployment with: ``static``, ``online``,
-    ``per_layer_dynamic``, or None when it creates no load balancer."""
+    ``per_layer_dynamic``, ``adaptive``, or None when it creates no load balancer."""
     if getattr(model_config, "moe_load_balancer", None) is None:
         return None
     return moe_eplb_mode(model_config)
@@ -185,90 +186,6 @@ def eplb_slots(model_config, layer_idx: int, num_experts: int) -> EplbSlots:
     )
 
 
-class EplbRoute(OpWrapper):
-    """Map each token's expert ids to the global slots that hold those experts.
-
-    `token_selected_experts` is `[T, top_k]` int32 global expert ids, and
-    `balancer_layer` the layer's handle in the engine's load balancer. The
-    result is `[T, top_k]` int32 global slot ids under the layer's current
-    placement.
-
-    An expert held by one slot always maps to it. An expert with replicas maps
-    to one of them: the kernel spreads an expert's occurrences over its
-    replicas, and which replica it picks depends only on the input and, with
-    `offset_by_ep_rank`, on the rank. Ranks that route the same gathered tokens
-    with `offset_by_ep_rank=False` therefore agree on every slot, which a target
-    that gathers its tokens before routing needs. An id outside
-    `[0, num_experts)` maps to `num_slots`, a slot no rank holds.
-    """
-
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
-
-    CELLS: tuple[Cell, ...] = (
-        Cell(
-            why="no replica: every expert held once, the kernel's direct lookup",
-            spec=dict(experts=256, slots=256, ep_size=4, top_k=8, tokens=64),
-        ),
-        Cell(
-            why="replicas: 288 slots over 256 experts at EP 4, 72 slots a rank",
-            spec=dict(experts=256, slots=288, ep_size=4, top_k=8, tokens=256),
-        ),
-        Cell(
-            why="more ids than one kernel block arbitrates (1024), so replicas are "
-            "spread per block",
-            spec=dict(experts=256, slots=288, ep_size=8, top_k=8, tokens=2048),
-        ),
-        Cell(
-            why="an expert held twice on the same rank, and a hot expert held four times",
-            spec=dict(experts=16, slots=32, ep_size=4, top_k=4, tokens=96, hot_replicas=4),
-        ),
-    )
-
-    def __call__(
-        self,
-        token_selected_experts: torch.Tensor,
-        balancer_layer: SingleLayerMoeLoadBalancer,
-        offset_by_ep_rank: bool = False,
-    ) -> torch.Tensor:
-        """Route `token_selected_experts` `[T, top_k]` to global slot ids `[T, top_k]`."""
-        return torch.ops.trtllm.moe_load_balance_routing(
-            token_selected_experts,
-            offset_by_ep_rank,
-            balancer_layer.single_layer_load_balancer_ptr,
-        )
-
-    def reference(
-        self,
-        token_selected_experts: torch.Tensor,
-        balancer_layer: SingleLayerMoeLoadBalancer,
-        offset_by_ep_rank: bool = False,
-    ) -> torch.Tensor:
-        """The first slot that holds each expert, under the layer's current placement.
-
-        Which replica the kernel picks is its own business (see the class
-        docstring), so the test holds the op to the reference's *expert*, and
-        holds the slot itself exactly only where an expert has one slot.
-        `offset_by_ep_rank` changes only the replica, so it is ignored here.
-        """
-        placement = balancer_layer.single_layer_load_balancer_impl.get_old_rank_expert_ids()
-        slot_expert = torch.tensor(
-            [expert for rank in placement for expert in rank], dtype=torch.int64
-        )
-        num_slots = slot_expert.numel()
-        num_experts = balancer_layer.expert_count
-        first_slot = torch.full((num_experts,), num_slots, dtype=torch.int64)
-        for slot in range(num_slots - 1, -1, -1):
-            first_slot[slot_expert[slot]] = slot
-        ids = token_selected_experts.cpu().to(torch.int64)
-        out = torch.full_like(ids, num_slots)
-        valid = (ids >= 0) & (ids < num_experts)
-        out[valid] = first_slot[ids[valid]]
-        return out.to(torch.int32).to(token_selected_experts.device)
-
-
-eplb_route = EplbRoute()
-
-
 #: Row ranges `(start, stop)` of a routed batch; see `EplbLayer.call`.
 Rows = Sequence[tuple[int, int]]
 
@@ -324,9 +241,8 @@ class EplbLayers:
       forward raised -- an error the engine recovers from, as a first out-of-memory,
       then leaves no layer waiting -- and joins the balancer's stream back into the
       forward's.
-    * A forward whose scope cannot hand every layer back, because a hand-back itself
-      failed, leaves the balancer waiting for that layer: every later scope then fails
-      at once, naming that cause, instead of running a forward the balancer cannot.
+    * If a statistic, hand-back or stream join fails, later scopes reject the
+      forward because the balancer state is uncertain.
 
     The layers share one stream for the balancer's side of each forward, as the
     built-in MoE's layers share theirs: each layer's wait and hand-back run on it in
@@ -343,7 +259,7 @@ class EplbLayers:
         # the outermost ends the forward.
         self._next = 0
         self._depth = 0
-        # Set while a forward ends; still set after it only if handing back failed.
+        # Keep later scopes out until statistics, hand-back and stream joins succeed.
         self._failed = False
 
     def register(
@@ -413,9 +329,8 @@ class EplbLayers:
     def _scope(self) -> Iterator[None]:
         if self._failed:
             raise RuntimeError(
-                "an earlier forward could not hand every EPLB layer back to the load "
-                "balancer, which now waits for that layer, so no further forward can run "
-                "under online EPLB; the error that forward raised names the cause"
+                "an earlier forward failed during online EPLB statistics, layer hand-back "
+                "or stream join. The load balancer cannot safely run another forward."
             )
         self._depth += 1
         try:
@@ -435,21 +350,41 @@ class EplbLayers:
     def _handed_back(self, index: int) -> None:
         self._next = max(self._next, index + 1)
 
-    def _end_forward(self) -> None:
-        """Hand back every layer still open, join the balancer's stream, and forget the
-        forward. When a hand-back fails, the layers already handed back are still joined
-        and the forward is forgotten, and the registry refuses every later forward."""
-        self._failed = True
+    def _hand_back_and_join(self) -> None:
         try:
             self._hand_back_before(len(self._layers))
         finally:
+            for layer in self._layers:
+                layer._join()
+
+    def _end_forward(self) -> None:
+        """Hand back unused layers and join released layers even if the final count fails."""
+        self._failed = True
+        # Only the next layer can still have an open statistic.
+        current = self._layers[self._next] if self._next < len(self._layers) else None
+        try:
+            if current is not None and not current.alltoall:
+                current._finish_global_statistic()
+        finally:
+            count_failed = current is not None and current._count_state == "failed"
+            statistic_error = sys.exc_info()[1] if count_failed else None
             try:
-                for layer in self._layers:
-                    layer._join()
+                self._hand_back_and_join()
+            except (RuntimeError, AssertionError, MemoryError) as cleanup_error:
+                if statistic_error is None:
+                    raise
+                # The executor checks only the outer message for fatal errors.
+                raise RuntimeError(
+                    f"Online EPLB statistic failed: {statistic_error}; cleanup failed: {cleanup_error}"
+                ) from cleanup_error
             finally:
-                for layer in self._layers:
-                    layer._reset()
-                self._next = 0
+                # The traceback can reference this frame and keep the expert IDs alive.
+                del statistic_error
+        for layer in self._layers:
+            if layer._count_state == "failed":
+                return
+            layer._reset()
+        self._next = 0
         self._failed = False
 
 
@@ -521,6 +456,7 @@ class EplbLayer:
         self._top_k = top_k
         # The registry and this layer's place in it, set by `EplbLayers.register`.
         self._order: Optional[tuple[weakref.ReferenceType[EplbLayers], int]] = None
+        self._slot_layout: Optional[dict[str, tuple[torch.Size, torch.dtype]]] = None
         self._bound: Optional[dict[str, int]] = None
         # Alltoall: every rank's histogram of a forward that ran no tokens, made once.
         self._no_statistic: Optional[torch.Tensor] = None
@@ -529,9 +465,8 @@ class EplbLayer:
     def _reset(self) -> None:
         """Forget the forward: the next one takes the layer again."""
         self._prepared = self._taken = self._released = self._joined = False
-        # Set when the CPU stage is issued: a hand-back that raised is not issued again.
         self._releasing = False
-        self._count_closed = False
+        self._count_state: Literal["idle", "open", "closed", "failed"] = "idle"
         # Alltoall: calls of this forward that ended a pass over its tokens, whether a
         # dispatch was handed this rank's histogram, and whether the balancer has the
         # forward's gathered histogram.
@@ -670,8 +605,8 @@ class EplbLayer:
         Raises:
             ValueError: If `offset_by_ep_rank` is set on a layer registered with
                 `TokenView.GATHERED`: ranks would pick different slots for the same token.
-            RuntimeError: Under online EPLB, if this forward has released the layer:
-                the balancer may be rewriting its slots.
+            RuntimeError: If this forward has released the online EPLB layer or a
+                previous statistic failed in this forward.
         """
         if offset_by_ep_rank and not self.alltoall:
             raise ValueError(
@@ -684,16 +619,15 @@ class EplbLayer:
                     "an expert call after the layer was released this forward: the "
                     "balancer may be rewriting its slots, so release after the last call"
                 )
+            if self._count_state == "failed":
+                raise RuntimeError("an earlier EPLB statistic failed in this forward")
             self._take()
             if self.alltoall:
                 self._count_own(token_selected_experts, rows, last)
             else:
                 ids = _token_rows(token_selected_experts, rows)
                 if ids is not None:
-                    first = not self._counted_ids
-                    self.balancer_layer.update_statistic_with_global_ids(ids, first, last)
-                    self._counted_ids.append(ids)
-                    self._count_closed = last
+                    self._update_global_statistic(ids, last)
         if token_selected_experts.shape[0] == 0:
             # No tokens this call (a rank with none this round under an alltoall): nothing to route.
             yield token_selected_experts, None
@@ -712,7 +646,7 @@ class EplbLayer:
         final = last and self._passes + 1 == self.repeat_count
         self.balancer_layer.update_local_statistic(ids, not self._counted_ids, final)
         self._counted_ids.append(ids)
-        self._count_closed = final
+        self._count_state = "closed" if final else "open"
         self._passes += int(last)
 
     def local_statistic(self) -> Optional[torch.Tensor]:
@@ -724,7 +658,7 @@ class EplbLayer:
         layer refuses to go back to the balancer without it.
 
         Every rank routes every round, so every rank gets it on the same call."""
-        if not (self.online and self.alltoall and self._count_closed and not self._gathered):
+        if not (self.online and self.alltoall and self._count_state == "closed" and not self._gathered):
             return None
         self._handed = True
         return self.balancer_layer.get_local_statistic_tensor()
@@ -734,12 +668,24 @@ class EplbLayer:
         the dispatch that carried `local_statistic` returns it. The balancer places by
         their sum. The layer keeps `statistic` until it is closed, as the balancer may sum it
         on its own stream after the caller drops it."""
-        assert self.alltoall and self._count_closed and not self._gathered, (
+        assert self.alltoall and self._count_state == "closed" and not self._gathered, (
             "gathered() takes the histogram local_statistic() handed the dispatch, once"
         )
         self.balancer_layer.update_statistic_with_gathered_statistic(statistic)
         self._gathered_statistic = statistic
         self._gathered = True
+
+    def _update_global_statistic(self, ids: torch.Tensor, last: bool) -> None:
+        first = self._count_state == "idle"
+        # The device may have accepted the operation even if submission raises.
+        self._count_state = "failed"
+        self._counted_ids.append(ids)
+        self.balancer_layer.update_statistic_with_global_ids(ids, first, last)
+        self._count_state = "closed" if last else "open"
+
+    def _finish_global_statistic(self) -> None:
+        if self._count_state == "open":
+            self._update_global_statistic(self._no_rows(), last=True)
 
     def release(self) -> None:
         """Hand the layer back to the balancer for this forward, under online EPLB, after
@@ -764,7 +710,7 @@ class EplbLayer:
         if self._releasing:
             raise RuntimeError(
                 "handing this EPLB layer back to the load balancer failed earlier in this "
-                "forward, and the balancer waits for it: the forward cannot hand it back"
+                "forward. The forward cannot retry the hand-back."
             )
         self._take()
         if self.alltoall:
@@ -776,17 +722,15 @@ class EplbLayer:
                     "slots unlike theirs"
                 )
             if not self._gathered:
-                if not self._count_closed:
+                if self._count_state != "closed":
                     first = not self._counted_ids
                     self.balancer_layer.update_local_statistic(self._no_rows(), first, True)
                 self.balancer_layer.get_local_statistic_tensor()
                 self.balancer_layer.update_statistic_with_gathered_statistic(
                     self._empty_statistic()
                 )
-        elif self._counted_ids and not self._count_closed:
-            # No rows count nothing; the call only completes the statistic.
-            no_tokens = self._counted_ids[-1][:0]
-            self.balancer_layer.update_statistic_with_global_ids(no_tokens, False, True)
+        else:
+            self._finish_global_statistic()
         self._releasing = True
         self.balancer_layer.start_set_cpu_stage()
         self._released = True
@@ -804,7 +748,7 @@ class EplbLayer:
             return
         self.release()
         self._join()
-        if self._in_scope() is None:
+        if self._in_scope() is None and self._count_state != "failed":
             self._reset()
 
     @property
@@ -818,6 +762,7 @@ class EplbLayer:
         if self._released and not self._joined:
             self.balancer_layer.done_set_cpu_stage()
             self._joined = True
+            self._counted_ids.clear()
 
     def _no_rows(self) -> torch.Tensor:
         """No rows of expert ids, `[0, top_k]`, on the device the layer counts on: counted,
@@ -883,6 +828,7 @@ class EplbLayer:
                 )
                 sharer.share_host_tensor_with_shape(expert, name, t)
         sharer.finalize_layer_weights()
+        self._slot_layout = {name: (w.shape, w.dtype) for name, w in slot_weights.items()}
 
     def bind_slots(self, slot_weights: Mapping[str, torch.Tensor]) -> None:
         """Move the layer's per-slot weights to memory the balancer can write and register
@@ -903,27 +849,53 @@ class EplbLayer:
         """
         if not self.online:
             return
-        if self._bound is not None:
-            assert {name: w.data_ptr() for name, w in slot_weights.items()} == self._bound, (
-                "the layer's slot weights moved after the balancer registered them"
+        # Check every plane before migration changes any storage or registers a pointer.
+        layout = {name: (w.shape, w.dtype) for name, w in slot_weights.items()}
+        if not layout:
+            raise ValueError("online EPLB needs at least one slot weight")
+        if self._slot_layout is not None and layout != self._slot_layout:
+            raise ValueError(
+                f"slot weights {layout} do not match the expert layout {self._slot_layout}"
             )
+        addresses = {}
+        for name, weight in slot_weights.items():
+            if weight.is_meta:
+                raise ValueError(f"{name} has no storage on the device")
+            if (
+                weight.ndim == 0
+                or weight.shape[0] != self.slots.local_slots
+                or weight.numel() == 0
+                or not weight.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{name} {tuple(weight.shape)} is not {self.slots.local_slots} contiguous slots"
+                )
+            storage_bytes = weight.untyped_storage().nbytes()
+            if weight.storage_offset() or weight.nbytes != storage_bytes:
+                raise AssertionError(
+                    f"{name} is {weight.nbytes} bytes of a {storage_bytes}-byte storage: "
+                    "each slot weight must own its entire storage"
+                )
+            addresses[name] = weight.data_ptr()
+        if len({w.device for w in slot_weights.values()}) != 1:
+            raise ValueError("all slot weights of a layer must be on the same device")
+        if len(set(addresses.values())) != len(addresses):
+            raise ValueError("online EPLB slot weights must have distinct storage")
+        if self._bound is not None:
+            if addresses != self._bound:
+                raise AssertionError(
+                    "the layer's slot weights moved after the balancer registered them"
+                )
             return
+
         for name, weight in slot_weights.items():
             data = weight.detach() if isinstance(weight, nn.Parameter) else weight
-            assert data.is_contiguous() and data.shape[0] == self.slots.local_slots, (
-                f"{name} {tuple(data.shape)} is not {self.slots.local_slots} contiguous slots"
-            )
-            own_bytes = data.numel() * data.element_size()
-            assert own_bytes == data.untyped_storage().nbytes(), (
-                f"{name} is {own_bytes} bytes of a {data.untyped_storage().nbytes()}-byte "
-                "storage: binding moves only this tensor, and the storage's other views "
-                "would keep reading the old copy"
-            )
             self.balancer_layer.make_tensor_host_accessible(data)
             if isinstance(weight, nn.Parameter):
                 weight.data = data
             for local in range(self.slots.local_slots):
                 self.balancer_layer.register_weight_slot(local, name, data[local])
+        self._slot_layout = layout
         self._bound = {name: w.data_ptr() for name, w in slot_weights.items()}
 
 
@@ -936,18 +908,16 @@ def eplb_call(
     last: bool = False,
     offset_by_ep_rank: bool = False,
 ) -> Iterator[tuple[torch.Tensor, None]]:
-    """The routing of one expert call, with or without EPLB.
+    """Yield the slot IDs and plan for one expert call.
 
-    A context that yields `(slot_ids, plan)` for the expert kernels run inside it:
-    `token_selected_experts`, the router's `[T, top_k]` int32 expert ids, routed to
-    the global slot ids `[T, top_k]` int32 the kernels take, and the call's plan.
-    Without EPLB (`eplb` None) every expert has one slot, so the slot ids are the
-    expert ids. The plan is None: static and online EPLB change slots only between
-    forwards. Enqueue the call's expert kernels inside the context (see the module
-    docstring); under an alltoall that is the dispatch, the expert GEMMs and the
-    combine. `rows` and `last` feed online EPLB's statistic, and
-    `offset_by_ep_rank` picks how an expert's tokens spread over its replicas
-    (`EplbLayer.call`).
+    The router supplies int32 expert IDs of shape `[T, top_k]`. The kernels take
+    int32 slot IDs of the same shape. Without EPLB, each expert has one slot
+    and the IDs stay the same. Static and online EPLB use no per-call plan.
+
+    Enqueue the expert kernels inside the context. For all-to-all, include
+    dispatch and combine in the same context. `rows` and `last` control
+    online statistics. `offset_by_ep_rank` controls how ranks share replicas
+    (see `EplbLayer.call`).
     """
     if eplb is None:
         yield token_selected_experts, None
@@ -956,73 +926,3 @@ def eplb_call(
         token_selected_experts, rows=rows, last=last, offset_by_ep_rank=offset_by_ep_rank
     ) as routed:
         yield routed
-
-
-def adaptive_eplb_balancer(num_experts: int) -> Optional[Any]:
-    """The engine's adaptive EPLB balancer (mode ``adaptive``) when it balances, else None.
-
-    Checks the configuration's capacity for ``num_experts`` first, also under ``balance: off``,
-    as the balancer checks every layer it registers: ``off`` then needs only ``num_slots`` of at
-    least ``num_experts`` (no replica is installed) and returns None, so the target builds as
-    without a load balancer. Raises ``ValueError`` for a capacity the configuration cannot serve.
-    """
-    balancer = get_moe_load_balancer()
-    config = getattr(balancer, "config", None)
-    if balancer is None or getattr(config, "mode", None) != "adaptive":
-        return None
-    config.validate_expert_capacity(int(num_experts))
-    if getattr(config, "balance", "on") == "off":
-        return None
-    return balancer
-
-
-class AdaptiveEplbBackendModule(AdaptiveEplbModule):
-    """Base of a target's adaptive EPLB backend: the module of one balanced MoE layer of a target that
-    launches its MoE kernels itself and holds the layer's slot planes in its own weight table.
-
-    The balancer finds it among the model's modules by the layer handle it keeps in
-    ``layer_load_balancer`` (the one ``adaptive_eplb_add_layer`` returns); its capabilities declare
-    adaptive EPLB. A subclass provides the methods of the balancer's backend protocol
-    (``adaptive_eplb.transport.AdaptiveEplbBackend``): the slot planes, their slot id dtype, the
-    movability check, the decode time model and the calibration's timed decode steps.
-    """
-
-    capabilities = MoEStaticCapability(supports_adaptive_eplb=True)
-
-
-def adaptive_eplb_add_layer(balancer: Any, num_experts: int, top_k: int, local_slots: int) -> Any:
-    """Register one MoE layer with the adaptive balancer, in the order the layers run, and return
-    its handle. ``local_slots`` is ``num_slots / ep_size``: the home experts, then the replica slots."""
-    return balancer.add_layer(
-        expert_count=int(num_experts), top_k=int(top_k), slot_count_per_rank=int(local_slots)
-    )
-
-
-class AdaptiveRoute(NamedTuple):
-    """One launch's adaptive route: the operands a dispatch router maps and counts expert ids with.
-
-    Attributes:
-        table: The layer's packed route table row.
-        stats: Its statistics rows.
-        forwards: Its forward count.
-        stats_enabled: The flag under which the router keeps the routes.
-        first_call: Whether the launch is the layer's first call in the forward (it counts the forward).
-    """
-
-    table: torch.Tensor
-    stats: torch.Tensor
-    forwards: torch.Tensor
-    stats_enabled: Any
-    first_call: bool
-
-
-def adaptive_route(handle: Any, first: bool) -> Optional[AdaptiveRoute]:
-    """The adaptive route of a launch on layer ``handle`` whose dispatch router maps the expert ids,
-    or None: a batch with context requests on a balancer that does not record routed rows, which
-    the route op then maps and counts. On a balancer that records routed rows the caller passes the
-    launch's expert ids to ``handle.record_routed_rows`` exactly once."""
-    if getattr(handle, "records_routed_rows", False):
-        route = handle.router_route(first, records_rows=True)
-    else:
-        route = handle.router_route(first)
-    return None if route is None else AdaptiveRoute(*route)

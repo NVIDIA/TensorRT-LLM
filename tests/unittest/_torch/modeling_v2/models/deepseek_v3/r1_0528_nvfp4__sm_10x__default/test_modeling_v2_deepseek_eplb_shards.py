@@ -35,14 +35,9 @@ from test_modeling_v2_deepseek_default_shards import (
 from torch import nn
 
 from tensorrt_llm._torch.distributed import communicator
-from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_module
 from tensorrt_llm._torch.modeling_v2.catalog.moe import trtllm_gen_nvfp4_moe as nvfp4_op
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
-    EplbLayer,
-    EplbLayers,
-    EplbSlots,
-    TokenView,
-)
+from tensorrt_llm._torch.modeling_v2.eplb import eplb as eplb_runtime
+from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbLayers, EplbSlots, TokenView
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
     modeling as M,
@@ -320,7 +315,9 @@ class _Recording:
         self.events.append(f"waited {self.name}")
 
     def update_statistic_with_global_ids(self, ids, is_first_stage, is_last_stage) -> None:
-        self.events.append(f"count {self.name}")
+        self.events.append(
+            (f"count {self.name}", ids.flatten().tolist(), is_first_stage, is_last_stage)
+        )
 
     def start_set_cpu_stage(self) -> None:
         self.events.append(f"release {self.name}")
@@ -350,16 +347,43 @@ class _Core:
         return torch.zeros(4, 8)
 
 
-def _shell_forward(events: list, draft_steps: int, fail: bool = False):
-    """The target shell's forward over a `_Core`, with a spec worker that starts the MTP
-    layer's expert call `draft_steps` times and then returns, or raises when `fail`."""
-    core = _Core(events)
+@pytest.fixture
+def draft_core(monkeypatch: pytest.MonkeyPatch) -> _Core:
+    """Run the R1 MTP chunk loop on CPU, recording the slot IDs read by each expert call."""
+    core = _Core([])
+    core.model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            n_group=1, topk_group=1, num_experts_per_tok=1, routed_scaling_factor=1.0
+        )
+    )
+    core.dims = SimpleNamespace(moe_tp=1, moe_tp_rank=0, moe_ep=2, moe_ep_rank=0)
+    monkeypatch.setattr(M, "_MOE_MAX_T", 2)
+    monkeypatch.setattr(M, "cublas_mm", lambda chunk, *args: chunk)
+    monkeypatch.setattr(M, "noaux_tc_op", lambda logits, *args: (logits, logits.int()))
+    monkeypatch.setattr(eplb_runtime, "eplb_route", lambda ids, layer, offset: ids + 1)
 
-    def worker(**kwargs):
+    def experts(
+        input: torch.Tensor, token_selected_experts: torch.Tensor, **kwargs: object
+    ) -> tuple[torch.Tensor]:
+        core.events.append(("slots", token_selected_experts.flatten().tolist()))
+        return (input,)
+
+    monkeypatch.setattr(M, "fused_moe", experts)
+    return core
+
+
+def _shell_forward(core: _Core, draft_steps: int, fail: bool = False) -> str:
+    """Run the production shell and MTP expert calls on the same registered layers each step."""
+    weights = SimpleNamespace(eplb=core.mtp, router=None, router_bias=None, moe=None)
+
+    def worker(**kwargs: object) -> str:
         for _ in range(draft_steps):
-            # `_mtp_experts` starts each draft step with this; only the first one waits.
-            core.mtp.prepare()
-            events.append("draft")
+            if draft_steps == 2:
+                # Rank 0 pads its second row. Route expert 6 but exclude it from the count.
+                rows = _DpRows.of([1, 2], 1)
+                M._mtp_experts(core, weights, torch.tensor([[0], [6], [1], [2]]), rows.tokens)
+            else:
+                M._mtp_experts(core, weights, torch.arange(3).view(3, 1))
         if fail:
             raise MemoryError("the draft steps ran out of memory")
         return "outputs"
@@ -367,7 +391,7 @@ def _shell_forward(events: list, draft_steps: int, fail: bool = False):
     shell = SimpleNamespace(
         spec_worker=worker,
         model=core,
-        logits_processor=SimpleNamespace(forward=lambda *a: events.append("logits")),
+        logits_processor=SimpleNamespace(forward=lambda *a: core.events.append("logits")),
         lm_head=object(),
         draft_model=object(),
     )
@@ -380,27 +404,43 @@ def _shell_forward(events: list, draft_steps: int, fail: bool = False):
     )
 
 
-@pytest.mark.parametrize("draft_steps", [0, 3], ids=["no_draft", "three_drafts"])
-def test_the_shell_hands_the_mtp_layer_back_once_after_the_worker(draft_steps):
-    """The shell runs the step in one EPLB forward scope around the core's: the trunk layer
-    goes back after its experts, the MTP layer once, after the worker returns -- also when
-    the worker drafts nothing, and never between draft steps -- and the forward's stream
-    joins the balancer's at the very end. A layer left open stalls the balancer and the
-    next forward under online EPLB."""
-    events: list = []
-    assert _shell_forward(events, draft_steps) == "outputs"
+@pytest.mark.parametrize(
+    "draft_steps", [0, 1, 2], ids=["no_draft", "early_stop", "two_drafts_two_chunks"]
+)
+def test_the_shell_hands_the_mtp_layer_back_once_after_the_worker(
+    draft_core: _Core, draft_steps: int
+) -> None:
+    assert _shell_forward(draft_core, draft_steps) == "outputs"
     trunk = ["trunk", "wait 60", "waited 60", "release 60", "logits"]
-    mtp = ["wait 61", *["draft"] * draft_steps] if draft_steps else ["wait 61"]
-    assert events == [*trunk, *mtp, "waited 61", "release 61", "join 60", "join 61"]
+    mtp = ["wait 61", "waited 61"]
+    if draft_steps == 1:
+        mtp.extend([("count 61", [0, 1], True, False), ("slots", [1, 2])])
+        mtp.extend([("count 61", [2], False, False), ("slots", [3])])
+    elif draft_steps == 2:
+        for step in range(draft_steps):
+            mtp.extend([("count 61", [0], step == 0, False), ("slots", [1, 7])])
+            mtp.extend([("count 61", [1, 2], False, False), ("slots", [2, 3])])
+    if draft_steps:
+        mtp.append(("count 61", [], False, True))
+    assert draft_core.events == [*trunk, *mtp, "release 61", "join 60", "join 61"]
 
 
-def test_the_shell_hands_every_layer_back_when_the_worker_raises():
-    """An error the engine recovers from, raised in the draft steps, still leaves every layer
-    handed back and joined, so the balancer does not wait forever on the MTP layer."""
-    events: list = []
+def test_the_shell_hands_every_layer_back_when_the_worker_raises(draft_core: _Core) -> None:
     with pytest.raises(MemoryError):
-        _shell_forward(events, 2, fail=True)
-    assert events[-4:] == ["waited 61", "release 61", "join 60", "join 61"]
+        _shell_forward(draft_core, 1, fail=True)
+    assert draft_core.events[-4:] == [
+        ("count 61", [], False, True),
+        "release 61",
+        "join 60",
+        "join 61",
+    ]
+
+    draft_core.events.clear()
+    assert _shell_forward(draft_core, 1) == "outputs"
+    assert draft_core.events.count("wait 61") == draft_core.events.count("release 61") == 1
+    assert ("count 61", [0, 1], True, False) in draft_core.events
+    assert draft_core.events.count(("slots", [3])) == 1
+    assert draft_core.events[-1] == "join 61"
 
 
 @pytest.mark.parametrize(
@@ -422,14 +462,16 @@ def test_dp_rows_pad_to_the_largest_rank_and_name_the_token_rows(counts, rows, w
 
 
 @pytest.fixture
-def nvfp4_layer():
+def nvfp4_layer(
+    request: pytest.FixtureRequest,
+) -> tuple[SimpleNamespace, int, list[M._LayerWeights]]:
     """A routed R1 layer whose first rank holds an expert twice in a shuffled placement. Its
     per-slot output scales are read through the weight table, as `load` reads them, from
     expert scalars whose gate and up `weight_scale_2` differ."""
     cfg = SimpleNamespace(
         **_TINY, num_experts_per_tok=2, n_group=2, topk_group=1, routed_scaling_factor=2.5
     )
-    core, _ = _eplb_core(_EPLB_LAYOUTS[0], 0, cfg, mtp=True)
+    core, _ = _eplb_core(_EPLB_LAYOUTS[0], 0, cfg, mtp=True, updates=getattr(request, "param", 0))
     i = cfg.first_k_dense_replace
     core.w = D.MODEL_WEIGHTS.declare(core.dims)
     for j in range(cfg.num_hidden_layers):
@@ -456,6 +498,63 @@ def nvfp4_layer():
             for key, index, cut, transform in manifest[f"l{j}_{name}"]:
                 param.data[index].copy_(D.MODEL_WEIGHTS.read(ckpt, key, cut, transform, core))
     return core, i, M._layer_views(core)
+
+
+@pytest.mark.parametrize("nvfp4_layer", [1], indirect=True, ids=["online"])
+def test_online_post_load_builds_views_on_the_registered_storage(
+    nvfp4_layer: tuple[SimpleNamespace, int, list[M._LayerWeights]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, i, old_layers = nvfp4_layer
+    assert core.dims.eplb == "online"
+    registered: dict[tuple[int, str], torch.Tensor] = {}
+
+    class MovingHandle(_OnlineHandle):
+        def make_tensor_host_accessible(self, t: torch.Tensor) -> None:
+            t.set_(t.clone())
+
+        def register_weight_slot(self, local: int, name: str, t: torch.Tensor) -> None:
+            registered[local, name] = t
+
+    slots = core.dims.slots[i]
+    handle = MovingHandle([slots.slot_experts[0]])
+    core.eplb_layers[i] = EplbLayer(handle, slots)
+    slot_weights = D.MODEL_WEIGHTS.slot_weights(core, i)
+    core.eplb_layers[i].share_experts(
+        slot_weights,
+        lambda name, expert: slot_weights[name][slots.slot_experts.index(expert)].clone(),
+    )
+    assert handle.host_tensor_sharer.finalized == 1
+    core.model_config.pretrained_config.max_position_embeddings = 1
+    core._rope_tables = lambda *args: None
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: None)
+    monkeypatch.setattr(M, "_residual_norm", lambda core: None)
+    monkeypatch.setattr(M, "PrefillTarget", lambda core, layers: layers)
+    monkeypatch.setattr(M, "DecodeTarget", lambda core, layers: layers)
+
+    M.DeepseekV3DefaultModelingV2.post_load_weights(core)
+    names = _slot_names(i, core.model_config.pretrained_config)
+    assert set(registered) == {
+        (local, name) for local in range(core.dims.local_slots) for name in names
+    }
+    for value, name in enumerate(names, start=7):
+        registered[0, name].fill_(value)
+    old_weights = old_layers[i].moe
+    assert old_weights is not None
+    for target in (core._prefill, core._decode):
+        weights = target[i].moe
+        assert weights.fc1_weight_scale.data_ptr() != old_weights.fc1_weight_scale.data_ptr()
+        for name, operand in (
+            ("fc1_w", weights.fc1_weight),
+            ("fc2_w", weights.fc2_weight),
+            ("fc1_s", weights.fc1_weight_scale),
+            ("fc2_s", weights.fc2_weight_scale),
+            ("out1_gate_scale", weights.fc1_alpha),
+            ("out1_scale", weights.fc1_scale_c),
+            ("out2_scale", weights.fc2_alpha),
+        ):
+            slot = registered[0, name]
+            assert operand[0].data_ptr() == slot.data_ptr()
+            assert torch.equal(operand[0].view(slot.dtype), slot)
 
 
 def test_nvfp4_layer_binds_final_slot_scales_and_uses_shared_launcher(nvfp4_layer, monkeypatch):
@@ -605,7 +704,7 @@ def test_the_alltoall_trunk_hands_its_histogram_to_the_last_rounds_dispatch(rank
             torch.zeros(n * hidden // 16, dtype=torch.uint8),
         )
 
-    monkeypatch.setattr(eplb_module, "eplb_route", lambda ids, layer, offset: ids)
+    monkeypatch.setattr(eplb_runtime, "eplb_route", lambda ids, layer, offset: ids)
     monkeypatch.setattr(M, "cublas_mm", lambda chunk, router: chunk)
     monkeypatch.setattr(M, "noaux_tc_op", route)
     monkeypatch.setattr(M, "fp4_quantize", quantize)
@@ -661,7 +760,7 @@ def test_a_forward_no_rank_holds_a_row_of_skips_the_exchange(monkeypatch):
     def no_call(*args):
         dispatched.append(args)
 
-    monkeypatch.setattr(eplb_module, "eplb_route", lambda ids, layer, offset: ids)
+    monkeypatch.setattr(eplb_runtime, "eplb_route", lambda ids, layer, offset: ids)
     monkeypatch.setattr(M, "moe_alltoall_dispatch", no_call)
     monkeypatch.setattr(M, "moe_alltoall_combine", no_call)
     handle = _AlltoallHandle(torch.zeros(experts, dtype=torch.int32))

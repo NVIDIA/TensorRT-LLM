@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The eplb catalog entry: slot layouts, layer registration, each expert call's routing,
+"""Modeling V2 EPLB: slot layouts, layer registration, each expert call's routing,
 the routing op and, under online EPLB, the layer's part in moving experts between slots.
 
 Slot layouts, registration, the routing of an expert call (`eplb_call`) and the online
@@ -24,8 +24,8 @@ from torch import nn
 
 import tensorrt_llm.bindings.internal.runtime as _tbr
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
-from tensorrt_llm._torch.modeling_v2.catalog.moe import eplb as eplb_module
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
+from tensorrt_llm._torch.modeling_v2.eplb import eplb as eplb_runtime
+from tensorrt_llm._torch.modeling_v2.eplb.eplb import (
     EplbLayer,
     EplbLayers,
     EplbSlots,
@@ -33,7 +33,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import (
     eplb_call,
     rows_within,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_route as op
+from tensorrt_llm._torch.modeling_v2.eplb.eplb_route import eplb_route as op
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
@@ -144,6 +144,7 @@ def test_registering_adds_the_layer_with_its_placement(mocked_runtime):
     balancer = MoeLoadBalancer(ep_rank=1, ep_size=4, layer_updates_per_iter=0)
     try:
         with balancer:
+            assert eplb_runtime.get_moe_load_balancer() is balancer
             layer = EplbLayer.register(slots, top_k=8, repeat_count=3)
         impl = mocked_runtime.return_value
         impl.add_layer.assert_called_once_with(256, 8, 72)
@@ -231,7 +232,7 @@ def no_route(monkeypatch) -> list:
         offsets.append(offset)
         return ids
 
-    monkeypatch.setattr(eplb_module, "eplb_route", route)
+    monkeypatch.setattr(eplb_runtime, "eplb_route", route)
     return offsets
 
 
@@ -531,7 +532,7 @@ def test_a_hand_back_that_failed_refuses_every_later_forward(no_route):
         (0, "done"),
     ]
     log.clear()
-    with pytest.raises(RuntimeError, match="could not hand every EPLB layer back"):
+    with pytest.raises(RuntimeError, match="earlier forward"):
         with layers.forward_scope():
             pass
     assert log == []
@@ -551,9 +552,175 @@ def test_a_release_that_raised_is_not_issued_again(no_route):
             layer.release()
     assert "set failed" in str(raised.value.__context__)
     assert log == [(0, "wait"), (0, "waited"), (0, "count"), (0, "set")]
-    with pytest.raises(RuntimeError, match="could not hand every EPLB layer back"):
+    with pytest.raises(RuntimeError, match="earlier forward"):
         with layers.forward_scope():
             pass
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure", ["first", "first-last", "second", "tail", "scope-tail"])
+def test_failed_statistic_hands_back_without_retry(no_route: list[bool], failure: str) -> None:
+    from tensorrt_llm._torch.pyexecutor.error_classification import classify_error
+
+    error = RuntimeError("illegal memory access while counting experts")
+    attempts = []
+
+    class FailingCount(_Layer):
+        def update_statistic_with_global_ids(
+            self, ids: torch.Tensor, is_first_stage: bool, is_last_stage: bool
+        ) -> None:
+            super().update_statistic_with_global_ids(ids, is_first_stage, is_last_stage)
+            attempts.append((ids.tolist(), is_first_stage, is_last_stage))
+            if len(attempts) == (1 if failure.startswith("first") else 2):
+                raise error
+
+    layers = EplbLayers()
+    log = []
+    layer = layers.add(EplbLayer(FailingCount(True, log=log, name=0), _slots()))
+    layers.add(EplbLayer(_Layer(True, log=log, name=1), _slots()))
+    with pytest.raises(RuntimeError) as raised:
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]), last=failure == "first-last")
+            if failure == "second":
+                _route(layer, _ids([2, 3]), last=True)
+            if failure == "tail":
+                _route(layer, _ids([7, 7]), rows=(), last=True)
+                layer.release()
+
+    assert raised.value is error
+    assert classify_error(str(raised.value)) == "immediate_fatal"
+    expected = [([[0, 1]], True, failure == "first-last")]
+    if failure == "second":
+        expected.append(([[2, 3]], False, True))
+    elif failure in ("tail", "scope-tail"):
+        expected.append(([], False, True))
+    assert attempts == expected
+    assert log == [
+        (0, "wait"),
+        (0, "waited"),
+        *[(0, "count") for _ in expected],
+        (0, "set"),
+        (1, "wait"),
+        (1, "waited"),
+        (1, "set"),
+        (0, "done"),
+        (1, "done"),
+    ]
+    with pytest.raises(RuntimeError, match="earlier forward"):
+        with layers.forward_scope():
+            pass
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("fail", "statistic_message", "cleanup_message"),
+    [
+        ("set", "illegal memory access while closing statistic", "set failed"),
+        ("done", "illegal memory access while closing statistic", "join failed"),
+        ("set", "statistic failed", "illegal memory access during hand-back"),
+    ],
+)
+def test_cleanup_failure_preserves_both_errors(
+    no_route: list[bool], fail: str, statistic_message: str, cleanup_message: str
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.error_classification import classify_error
+
+    class FailingTail(_Layer):
+        def _record(self, call: str | tuple) -> None:
+            super()._record(call)
+            if call == fail:
+                raise RuntimeError(cleanup_message)
+
+        def update_statistic_with_global_ids(
+            self, ids: torch.Tensor, is_first_stage: bool, is_last_stage: bool
+        ) -> None:
+            super().update_statistic_with_global_ids(ids, is_first_stage, is_last_stage)
+            if is_last_stage:
+                raise RuntimeError(statistic_message)
+
+    layers = EplbLayers()
+    handle = FailingTail(True)
+    layer = layers.add(EplbLayer(handle, _slots()))
+    with pytest.raises(RuntimeError) as raised:
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]))
+            layer.release()
+    message = str(raised.value)
+    assert statistic_message in message and cleanup_message in message
+    assert classify_error(message) == "immediate_fatal"
+    assert str(raised.value.__cause__) == cleanup_message
+    assert handle.calls.count(("count", [], False, True)) == 1
+    with pytest.raises(RuntimeError, match="earlier forward"):
+        with layers.forward_scope():
+            pass
+
+
+@pytest.mark.cpu_only
+def test_scope_tail_failure_releases_ids_without_cycle_collection(no_route: list[bool]) -> None:
+    class FailingTail(_Layer):
+        def update_statistic_with_global_ids(
+            self, ids: torch.Tensor, is_first_stage: bool, is_last_stage: bool
+        ) -> None:
+            if is_last_stage:
+                self.tail = weakref.ref(ids)
+                raise RuntimeError("tail statistic failed")
+
+    layers = EplbLayers()
+    handle = FailingTail(True)
+    layer = layers.add(EplbLayer(handle, _slots()))
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(RuntimeError, match="tail statistic failed"):
+            with layers.forward_scope():
+                _route(layer, _ids([0, 1]))
+        assert handle.tail() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail", [None, "set", "join"])
+def test_counted_ids_stay_alive_until_the_stream_joins(
+    no_route: list[bool], fail: str | None
+) -> None:
+    class Reader(_Layer):
+        def update_statistic_with_global_ids(
+            self, ids: torch.Tensor, is_first_stage: bool, is_last_stage: bool
+        ) -> None:
+            self.ids = weakref.ref(ids)
+
+        def start_set_cpu_stage(self) -> None:
+            if self.name == 1 and fail == "set":
+                raise RuntimeError("set failed")
+
+        def done_set_cpu_stage(self) -> None:
+            assert self.ids() is not None
+            if self.name == 1 and fail == "join":
+                raise RuntimeError("join failed")
+
+    layers = EplbLayers()
+    first, second = Reader(True, name=0), Reader(True, name=1)
+    for reader in (first, second):
+        layers.add(EplbLayer(reader, _slots()))
+
+    def forward() -> None:
+        with layers.forward_scope():
+            for layer in layers:
+                _route(layer, _ids([0, 1], [7, 7], [2, 3]), rows=((0, 1), (2, 3)), last=True)
+
+    if fail:
+        with pytest.raises(RuntimeError, match=f"{fail} failed"):
+            forward()
+        gc.collect()
+        assert second.ids() is not None
+        with pytest.raises(RuntimeError, match="earlier forward"):
+            forward()
+    else:
+        forward()
+        assert second.ids() is None
+    assert first.ids() is None
 
 
 @pytest.mark.cpu_only
@@ -814,7 +981,7 @@ def test_binding_moves_every_slot_weight_and_registers_each_slot():
     scale = torch.arange(4.0)
     old = param.data_ptr(), scale.data_ptr()
     eplb.bind_slots({"w": param, "s": scale})
-    assert (param.data_ptr(), scale.data_ptr()) != old
+    assert param.data_ptr() != old[0] and scale.data_ptr() != old[1]
     assert [c[1] for c in layer.calls] == [param.data_ptr(), scale.data_ptr()]
     assert torch.equal(param, torch.arange(24.0).reshape(4, 6))
     assert torch.equal(scale, torch.arange(4.0))
@@ -831,19 +998,60 @@ def test_binding_moves_every_slot_weight_and_registers_each_slot():
         eplb.bind_slots({"w": param, "s": torch.arange(4.0)})
 
 
-# --- the routing of one expert call (CPU) ---------------------------------------------------
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "bad_scale, error, message",
+    [
+        (torch.zeros(8, 3)[:4], AssertionError, "storage"),
+        (torch.zeros(3, 4).T, ValueError, "contiguous slots"),
+        (torch.zeros(3), ValueError, "contiguous slots"),
+        (torch.tensor(1.0), ValueError, "contiguous slots"),
+        (torch.empty(4, device="meta"), ValueError, "no storage"),
+    ],
+    ids=["partial-storage", "strided", "slot-count", "scalar", "meta"],
+)
+def test_binding_checks_every_slot_before_moving_any_weight(
+    bad_scale: torch.Tensor, error: type[Exception], message: str
+) -> None:
+    eplb, layer = _online()
+    weight = nn.Parameter(torch.arange(12.0).view(4, 3), requires_grad=False)
+    before = weight.data_ptr()
+    with pytest.raises(error, match=message):
+        eplb.bind_slots({"weight": weight, "scale": bad_scale})
+    assert weight.data_ptr() == before
+    assert not eplb.bound and not layer.slots and not layer.calls
 
 
 @pytest.mark.cpu_only
-def test_binding_a_view_of_a_larger_storage_is_refused():
-    """Binding gives the tensor bound new storage. A slice of a shared buffer would leave the
-    buffer's other views reading the old copy after a move, so each slot weight has to own its
-    whole storage."""
+def test_binding_rejects_two_names_for_the_same_storage() -> None:
     eplb, layer = _online()
-    shared = torch.zeros(8, 3)
-    with pytest.raises(AssertionError, match="storage"):
-        eplb.bind_slots({"w": shared[:4]})
-    assert layer.slots == {} and not layer.calls
+    scale = torch.ones(4)
+    with pytest.raises(ValueError, match="distinct storage"):
+        eplb.bind_slots({"gate": scale, "up": scale.view(4)})
+    assert not eplb.bound and not layer.slots and not layer.calls
+
+
+@pytest.mark.cpu_only
+def test_binding_matches_the_shared_expert_layout_before_migration() -> None:
+    eplb, layer = _online()
+    weight, scale = torch.zeros(4, 3), torch.zeros(4)
+    slots = {"weight": weight, "scale": scale}
+    eplb.share_experts(slots, lambda name, expert: slots[name][0])
+    for wrong in (
+        {"weight": weight},
+        {**slots, "scale": scale.view(4, 1)},
+        {**slots, "scale": scale.half()},
+    ):
+        with pytest.raises(ValueError, match="expert layout"):
+            eplb.bind_slots(wrong)
+    assert not eplb.bound and not layer.slots and not layer.calls
+    eplb.bind_slots(slots)
+    assert eplb.bound and len(layer.slots) == 8
+    with pytest.raises(ValueError, match="expert layout"):
+        eplb.bind_slots({**slots, "scale": scale.view(4, 1)})
+
+
+# --- the routing of one expert call (CPU) ---------------------------------------------------
 
 
 @pytest.mark.cpu_only
@@ -858,13 +1066,14 @@ def test_without_eplb_a_call_routes_to_the_expert_ids():
 def test_a_registered_layer_routes_each_call_through_its_balancer(mocked_runtime, monkeypatch):
     """Each call routes its own ids with the layer's balancer handle and the same slot on
     every rank (`offset_by_ep_rank=False`), and static EPLB has no plan to hold."""
+    assert eplb_runtime.eplb_route is op
     routed = []
 
     def route(ids, balancer_layer, offset_by_ep_rank):
         routed.append((ids, balancer_layer, offset_by_ep_rank))
         return ids + 100
 
-    monkeypatch.setattr(eplb_module, "eplb_route", route)
+    monkeypatch.setattr(eplb_runtime, "eplb_route", route)
     slots = EplbSlots.from_config(MoeLoadBalancerConfig(num_slots=288), 3, 256, 4, 1)
     balancer = MoeLoadBalancer(ep_rank=1, ep_size=4, layer_updates_per_iter=0)
     try:
@@ -1178,7 +1387,8 @@ def test_an_online_balancer_moves_experts_into_slots() -> None:
 
 
 @requires_host_accessible
-def test_scoped_layers_on_one_stream_move_experts_under_multi_stream() -> None:
+@pytest.mark.parametrize("serving", [False, True], ids=["warmup", "serving"])
+def test_scoped_layers_on_one_stream_move_experts_under_multi_stream(serving: bool) -> None:
     """Two layers registered through `EplbLayers` share one balancer stream. Under multi-stream
     -- as in a captured forward -- each forward runs in a scope: the first layer prepares before
     its router stand-in, routes and releases; the second only routes, and the scope hands it
@@ -1209,6 +1419,44 @@ def test_scoped_layers_on_one_stream_move_experts_under_multi_stream() -> None:
         balancer.finalize_model()
 
         hot = torch.tensor([[6, 7]] * 64, dtype=torch.int32, device="cuda")
+        hot_cpu = hot.cpu()
+
+        def assert_routed_weights(
+            layer: EplbLayer, weight: torch.Tensor, routed: torch.Tensor
+        ) -> list[int]:
+            # Wait for this forward's route before reading the host placement it used.
+            slot_ids = routed.cpu().long()
+            placement = layer.balancer_layer.get_old_rank_expert_ids()
+            slot_experts = torch.tensor(sum(placement, []), dtype=hot.dtype)
+            assert torch.all((slot_ids >= 0) & (slot_ids < len(slot_experts)))
+            assert torch.equal(slot_experts[slot_ids], hot_cpu)
+            for local, expert in enumerate(placement[0]):
+                assert torch.equal(weight[local], expert_weight("w", expert)), (local, expert)
+            return torch.bincount(slot_experts, minlength=experts).tolist()
+
+        # Abort before the second layer runs. The following forwards must still
+        # take both layers, including the one the failed forward never used.
+        with pytest.raises(MemoryError, match="interrupted forward"):
+            with MoeLoadBalancerIterContext(
+                balancer, enable_statistic=serving, enable_updates=serving
+            ):
+                with with_multi_stream(True), layers.forward_scope():
+                    _route(first, hot)
+                    raise MemoryError("interrupted forward")
+
+        if serving:
+            # The interrupted iteration consumed the two-layer update group. The next
+            # group is empty. Check each layer while the recovered forward owns its slots.
+            with MoeLoadBalancerIterContext(balancer, enable_statistic=True, enable_updates=True):
+                with with_multi_stream(True), layers.forward_scope():
+                    hot_counts = [1, 1, 1, 1, 1, 1, 3, 3]
+                    for layer, w in zip(layers, weights):
+                        counts = assert_routed_weights(layer, w["w"], _route(layer, hot, last=True))
+                        if layer is first:
+                            assert counts == hot_counts
+                        else:
+                            assert counts != hot_counts
+
         routed = {}
         for updates in (True, False):
             balancer.set_iter_info(enable_statistic=True, enable_update_weights=updates)
@@ -1224,10 +1472,7 @@ def test_scoped_layers_on_one_stream_move_experts_under_multi_stream() -> None:
         for i, (eplb, w) in enumerate(zip((first, second), weights)):
             placement = eplb.balancer_layer.get_old_rank_expert_ids()
             assert {6, 7} & set(placement[0]), (i, placement)
-            for local, expert in enumerate(placement[0]):
-                assert torch.equal(w["w"][local], expert_weight("w", expert)), (i, local, expert)
-            slot_expert = torch.tensor(sum(placement, []), dtype=torch.int32, device="cuda")
-            assert torch.equal(slot_expert[routed[i].long()], hot), i
+            assert_routed_weights(eplb, w["w"], routed[i])
     finally:
         balancer.shutdown()
 

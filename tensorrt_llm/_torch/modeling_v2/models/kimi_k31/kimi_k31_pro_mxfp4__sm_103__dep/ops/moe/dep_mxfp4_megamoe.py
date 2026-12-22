@@ -296,7 +296,7 @@ class K31DepMxfp4MegaMoeExperts(nn.Module):
             if remainder:
                 self._padded_ep_size = self.ep_size
         else:
-            from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbSlots
+            from tensorrt_llm._torch.modeling_v2.eplb.eplb import EplbLayer, EplbSlots
 
             from ....ops.moe.fabric_host_weights import FabricHostWeights
 

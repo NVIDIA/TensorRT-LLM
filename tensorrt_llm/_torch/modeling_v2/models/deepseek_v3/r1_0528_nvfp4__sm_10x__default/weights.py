@@ -97,7 +97,7 @@ from tensorrt_llm._torch.attention.weights.mla import (
     bind_mla_attention_weights,
     pack_mla_kv_b_proj,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_mode, eplb_slots
+from tensorrt_llm._torch.modeling_v2.eplb.eplb import eplb_mode, eplb_slots
 from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
     assert_mla_attention_weights_match_layout,
     build_mla_attention_weight_layout,
