@@ -48,6 +48,17 @@ from .request_mapping import conversation_affinity_enabled, token_ids_input_supp
 
 __all__ = ["OpenEngineControlServicer"]
 
+
+_MAX_UINT32 = (1 << 32) - 1
+_MAX_UINT64 = (1 << 64) - 1
+
+
+def _nonneg_int(value: object, *, max_value: int = _MAX_UINT32) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= max_value:
+        return value
+    return None
+
+
 _ENGINE_NAME = "tensorrt_llm"
 
 # OpenEngine also defines choice, which the GuidedDecodingParams adapter cannot map.
@@ -412,18 +423,45 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                 grpc.StatusCode.UNAVAILABLE,
                 "KV occupancy is enabled but no load snapshot is available",
             )
+        try:
+            facts_for_load = resolve_engine_facts(self._llm)
+            is_remote = facts_for_load.remote is not None
+            logical_dp_size = facts_for_load.routable_dp_size or data_parallel_size(self._llm)
+        except RemoteCapabilitiesUnavailable:
+            is_remote = True
+            logical_dp_size = 0
+
         if self._frontend is None:
-            running_requests = self._inference.active_request_count()
+            frontend_running = self._inference.active_request_count()
         else:
             try:
                 status = await self._frontend.request("status")
             except CoordinationError as error:
                 await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
-            running_requests = status["count"]
+            frontend_running = status["count"]
+
+        snapshot_ranks = snapshot.get("ranks") or []
+        remote_running = _nonneg_int(snapshot.get("runningRequests")) if is_remote else None
+        if remote_running is None and is_remote and snapshot_ranks:
+            rank_runs = [_nonneg_int(rank.get("runningRequests")) for rank in snapshot_ranks]
+            if all(count is not None for count in rank_runs):
+                remote_running = min(
+                    sum(count for count in rank_runs if count is not None), _MAX_UINT32
+                )
+        running_requests = remote_running if remote_running is not None else frontend_running
+        queued_requests = _nonneg_int(snapshot.get("queuedRequests")) if is_remote else None
+        if queued_requests is None and is_remote and snapshot_ranks:
+            rank_queued_counts = [
+                _nonneg_int(rank.get("queuedRequests")) for rank in snapshot_ranks
+            ]
+            if all(count is not None for count in rank_queued_counts):
+                queued_requests = min(
+                    sum(count for count in rank_queued_counts if count is not None), _MAX_UINT32
+                )
         sample_time = snapshot.get("timestampUnixNanos", 0)
         if (
             self._load_reporting_enabled
-            and running_requests
+            and (running_requests or queued_requests or frontend_running)
             and (
                 not sample_time
                 or time.time_ns() - sample_time > _MAX_ACTIVE_LOAD_AGE_SECONDS * 1_000_000_000
@@ -436,35 +474,32 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         load = server_pb2.LoadInfo(instance_id=self._instance_id)
         load.timestamp_unix_nanos = time.time_ns()
         load.running_requests = running_requests
-        used_blocks = snapshot.get("usedKvBlocks")
-        total_blocks = snapshot.get("totalKvBlocks")
-        if isinstance(used_blocks, int) and used_blocks >= 0:
+        if queued_requests is not None:
+            load.queued_requests = queued_requests
+        used_blocks = _nonneg_int(snapshot.get("usedKvBlocks"), max_value=_MAX_UINT64)
+        total_blocks = _nonneg_int(snapshot.get("totalKvBlocks"), max_value=_MAX_UINT64)
+        if used_blocks is not None:
             load.used_kv_blocks = used_blocks
-        if isinstance(total_blocks, int) and total_blocks > 0:
+        if total_blocks is not None and total_blocks > 0:
             load.total_kv_blocks = total_blocks
         if request.include_per_rank:
-            is_remote = False
-            try:
-                facts_for_load = resolve_engine_facts(self._llm)
-                is_remote = facts_for_load.remote is not None
-                logical_dp_size = facts_for_load.routable_dp_size or data_parallel_size(self._llm)
-            except RemoteCapabilitiesUnavailable:
-                is_remote = True
-                logical_dp_size = data_parallel_size(self._llm)
-            for rank in snapshot.get("ranks", []):
+            for rank in snapshot_ranks:
                 rank_load = load.ranks.add()
                 rank_load.data_parallel_rank = int(rank["rank"])
-                rank_used = rank.get("usedKvBlocks")
-                rank_total = rank.get("totalKvBlocks")
-                rank_running = rank.get("runningRequests")
+                rank_used = _nonneg_int(rank.get("usedKvBlocks"), max_value=_MAX_UINT64)
+                rank_total = _nonneg_int(rank.get("totalKvBlocks"), max_value=_MAX_UINT64)
+                rank_running = _nonneg_int(rank.get("runningRequests"))
+                rank_queued = _nonneg_int(rank.get("queuedRequests")) if is_remote else None
                 if not is_remote and logical_dp_size == 1:
                     rank_running = load.running_requests
-                if isinstance(rank_used, int) and rank_used >= 0:
+                if rank_used is not None:
                     rank_load.used_kv_blocks = rank_used
-                if isinstance(rank_total, int) and rank_total > 0:
+                if rank_total is not None and rank_total > 0:
                     rank_load.total_kv_blocks = rank_total
-                if isinstance(rank_running, int) and rank_running >= 0:
+                if rank_running is not None:
                     rank_load.running_requests = rank_running
+                if rank_queued is not None:
+                    rank_load.queued_requests = rank_queued
         return load
 
     # -- Health and lifecycle ----------------------------------------------

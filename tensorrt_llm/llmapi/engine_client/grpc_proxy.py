@@ -4100,6 +4100,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         "usedKvBlocks": max(0, int(item.kv_blocks_used)),
                         "totalKvBlocks": max(0, int(item.kv_blocks_total)),
                         "runningRequests": max(0, int(item.running_requests)),
+                        "queuedRequests": max(0, int(item.queued_requests)),
                     }
                     for item in per_rank
                 ]
@@ -4110,6 +4111,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         "usedKvBlocks": used_blocks,
                         "totalKvBlocks": total_blocks,
                         "runningRequests": running,
+                        "queuedRequests": queued,
                     }
                 ]
             return {

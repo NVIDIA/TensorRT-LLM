@@ -111,6 +111,7 @@ class _MockEngineState:
     kv_blocks_total: int = 64
     running_requests: int = 3
     queued_requests: int = 1
+    per_dp_rank: list[pb.control_pb2.DpRankLoad] = dataclasses.field(default_factory=list)
     want_iteration_stats_seen: list[bool] = dataclasses.field(default_factory=list)
     cancel_reasons: list[int] = dataclasses.field(default_factory=list)
 
@@ -188,6 +189,7 @@ class _MockEngineServer:
                     queued_requests=st.queued_requests,
                     kv_blocks_used=st.kv_blocks_used,
                     kv_blocks_total=st.kv_blocks_total,
+                    per_dp_rank=st.per_dp_rank,
                 )
 
         class _Sess(grpc_stubs.SessionServiceServicer):
@@ -397,9 +399,9 @@ def test_monotonic_clock_calibrator_min_rtt_local_reconnect_and_missing() -> Non
     assert s2.sample_count == 2
 
     # Tighter RTT (2ms) replaces offset and error bound.
-    s3 = cal.record_sample(1_000_000_000, 1_002_000_000, 2_001_000_000, now_monotonic_s=102.0)
+    s3 = cal.record_sample(1_000_000_000, 1_002_000_000, 2_101_000_000, now_monotonic_s=102.0)
     assert s3 is not None
-    assert s3.offset_ns == -1_000_000_000
+    assert s3.offset_ns == -1_100_000_000
     assert s3.error_bound_ns == 1_000_000
 
     # Periodic recalibration triggers after drift interval.
@@ -446,7 +448,62 @@ def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibra
             assert load["usedKvBlocks"] == 12
             assert load["totalKvBlocks"] == 64
             assert load["runningRequests"] == 3
+            assert load["queuedRequests"] == 1
+            assert load["ranks"] == [
+                {
+                    "rank": 0,
+                    "usedKvBlocks": 12,
+                    "totalKvBlocks": 64,
+                    "runningRequests": 3,
+                    "queuedRequests": 1,
+                }
+            ]
             assert now_ns_before <= int(load["timestampUnixNanos"]) <= now_ns_after
+
+            # Multi-rank per_dp_rank conversion preserves queuedRequests for every rank.
+            st.per_dp_rank = [
+                pb.control_pb2.DpRankLoad(
+                    dp_rank=0,
+                    running_requests=2,
+                    queued_requests=4,
+                    kv_blocks_used=5,
+                    kv_blocks_total=32,
+                ),
+                pb.control_pb2.DpRankLoad(
+                    dp_rank=1,
+                    running_requests=1,
+                    queued_requests=3,
+                    kv_blocks_used=7,
+                    kv_blocks_total=32,
+                ),
+            ]
+            prev_caps = pb.capabilities_pb2.Capabilities()
+            prev_caps.CopyFrom(proxy._capabilities.capabilities)
+            dp_caps = pb.capabilities_pb2.Capabilities()
+            dp_caps.CopyFrom(prev_caps)
+            dp_caps.sched.dp_targeting = True
+            proxy._capabilities.update(dp_caps)
+            try:
+                dp_load = proxy.get_kv_cache_load()
+                assert dp_load["ranks"] == [
+                    {
+                        "rank": 0,
+                        "usedKvBlocks": 5,
+                        "totalKvBlocks": 32,
+                        "runningRequests": 2,
+                        "queuedRequests": 4,
+                    },
+                    {
+                        "rank": 1,
+                        "usedKvBlocks": 7,
+                        "totalKvBlocks": 32,
+                        "runningRequests": 1,
+                        "queuedRequests": 3,
+                    },
+                ]
+            finally:
+                proxy._capabilities.update(prev_caps)
+                st.per_dp_rank = []
 
             # Empty LoadInfo (kv_blocks_total <= 0) must return {} instead of fabricating zeros.
             st.kv_blocks_total = 0

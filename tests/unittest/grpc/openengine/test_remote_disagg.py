@@ -184,16 +184,35 @@ async def test_remote_openengine_server_info_health_and_load_for_dsv4_disagg() -
         "timestampUnixNanos": time.time_ns(),
         "usedKvBlocks": 40,
         "totalKvBlocks": 256,
-        "ranks": [{"rank": 0, "usedKvBlocks": 40, "totalKvBlocks": 256, "runningRequests": 5}],
+        "runningRequests": 5,
+        "queuedRequests": 3,
+        "ranks": [
+            {
+                "rank": 0,
+                "usedKvBlocks": 40,
+                "totalKvBlocks": 256,
+                "runningRequests": 5,
+                "queuedRequests": 3,
+            }
+        ],
     }
     llm = _FakeRemoteLlm(caps, kv_load=load_snap, enable_routing_load=True)
     assert _kv_transfer_backend(llm) == "nvlink_fabric"
+
+    class _DisagreeingFrontend:
+        async def request(self, operation: str, **_kwargs: object) -> dict[str, object]:
+            assert operation == "status"
+            return {"count": 99, "ready": True, "stopping": False}
 
     inference = OpenEngineInferenceServicer(
         llm, model="deepseek-v4.1-flash", subagent_affinity_auth_key="secret"
     )
     control = OpenEngineControlServicer(
-        llm, "deepseek-v4.1-flash", inference, kv_transfer_backend=_kv_transfer_backend(llm)
+        llm,
+        "deepseek-v4.1-flash",
+        inference,
+        frontend=_DisagreeingFrontend(),
+        kv_transfer_backend=_kv_transfer_backend(llm),
     )
 
     info = await control.GetServerInfo(server_pb2.GetServerInfoRequest(), FakeServicerContext())
@@ -214,15 +233,72 @@ async def test_remote_openengine_server_info_health_and_load_for_dsv4_disagg() -
     assert checks["kv_connector"].message == "nvlink_fabric"
     assert "not applicable" in checks["inference_probe"].message
 
+    agg_load = await control.GetLoad(
+        server_pb2.GetLoadRequest(include_per_rank=False), FakeServicerContext()
+    )
+    assert agg_load.running_requests == 5
+    assert agg_load.queued_requests == 3
+    assert list(agg_load.ranks) == []
+
     load = await control.GetLoad(
         server_pb2.GetLoadRequest(include_per_rank=True), FakeServicerContext()
     )
     assert load.used_kv_blocks == 40
     assert load.total_kv_blocks == 256
+    # Remote GetLoad uses engine snapshot counts (running=5, queued=3), not frontend count (99).
+    assert load.running_requests == 5
+    assert load.queued_requests == 3
     assert len(load.ranks) == 1
     assert load.ranks[0].used_kv_blocks == 40
-    # Remote single-rank GetLoad keeps engine's per-rank running_requests (5), not frontend count (0).
     assert load.ranks[0].running_requests == 5
+    assert load.ranks[0].queued_requests == 3
+
+    # Multi-rank remote GetLoad populates per-rank running_requests and queued_requests.
+    dp_caps = _remote_caps(
+        phases=[_C.PHASE_CONTEXT_ONLY],
+        transfer_backend="nvlink_fabric",
+        dp_size=2,
+        dp_targeting=True,
+    )
+    dp_snap: dict[str, object] = {
+        "timestampUnixNanos": time.time_ns(),
+        "usedKvBlocks": 40,
+        "totalKvBlocks": 256,
+        "runningRequests": 7,
+        "queuedRequests": 6,
+        "ranks": [
+            {
+                "rank": 0,
+                "usedKvBlocks": 15,
+                "totalKvBlocks": 128,
+                "runningRequests": 3,
+                "queuedRequests": 2,
+            },
+            {
+                "rank": 1,
+                "usedKvBlocks": 25,
+                "totalKvBlocks": 128,
+                "runningRequests": 4,
+                "queuedRequests": 4,
+            },
+        ],
+    }
+    dp_llm = _FakeRemoteLlm(dp_caps, kv_load=dp_snap, enable_routing_load=True)
+    dp_inf = OpenEngineInferenceServicer(dp_llm, model="deepseek-v4.1-flash")
+    dp_ctrl = OpenEngineControlServicer(
+        dp_llm, "deepseek-v4.1-flash", dp_inf, frontend=_DisagreeingFrontend()
+    )
+    dp_load = await dp_ctrl.GetLoad(
+        server_pb2.GetLoadRequest(include_per_rank=True), FakeServicerContext()
+    )
+    assert dp_load.running_requests == 7
+    assert dp_load.queued_requests == 6
+    assert [
+        (r.data_parallel_rank, r.running_requests, r.queued_requests) for r in dp_load.ranks
+    ] == [
+        (0, 3, 2),
+        (1, 4, 4),
+    ]
 
     # Subagent affinity requires both sched.subagent_affinity and sched.conversation_id.
     import hashlib
