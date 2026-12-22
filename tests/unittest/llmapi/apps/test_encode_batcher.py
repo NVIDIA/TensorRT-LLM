@@ -82,6 +82,40 @@ async def test_concurrent_submissions_coalesce_into_one_call():
         await batcher.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("max_num_tokens", "expected_batch_sizes"),
+    [(None, [4, 1]), (5, [2, 2, 1])],
+)
+async def test_zero_delay_batches_queued_inputs(
+    max_num_tokens: int | None, expected_batch_sizes: list[int]
+) -> None:
+    """Zero delay batches queued inputs within count and token limits."""
+    import asyncio
+
+    batch_sizes = []
+
+    def encode_fn(batch: list[list[int]]) -> list[int]:
+        batch_sizes.append(len(batch))
+        return [sum(tokens) for tokens in batch]
+
+    batcher = EncodeBatcher(
+        encode_fn,
+        max_batch_size=4,
+        max_queue_delay=0,
+        max_queue_size=8,
+        max_num_tokens=max_num_tokens,
+    )
+    await batcher.start()
+    try:
+        results = await asyncio.wait_for(
+            batcher.submit_many([[i, i] for i in range(1, 6)]), timeout=5.0
+        )
+        assert results == [2, 4, 6, 8, 10]
+        assert batch_sizes == expected_batch_sizes
+    finally:
+        await batcher.shutdown()
+
+
 async def test_flush_when_token_budget_would_be_exceeded():
     """A batch never exceeds max_num_tokens.
 
