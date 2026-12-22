@@ -3122,12 +3122,11 @@ class KVCacheCompressionManager(BaseResourceManager):
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
         if self._binding_state != "binding":
-            self._binding_state = "bound"
             self._set_history_ownership(self.config.changes_physical_kv_length)
 
     # A plugin can bind private buffers without retaining a KVCM reference.
-    _binding_state: Literal["binding", "bound", "detached",
-                            "closed"] = "detached"
+    _binding_state: Optional[Literal["binding", "bound", "detached",
+                                     "failed"]] = None
     _pending_prefills: Optional[Dict[int, int]] = None
 
     def _set_history_ownership(self, enabled: bool) -> None:
@@ -3138,13 +3137,12 @@ class KVCacheCompressionManager(BaseResourceManager):
     def unbind_kv_cache_managers(self) -> None:
         """Release this phase's pools without closing a caller-owned observer."""
         self._pending_prefills = None
-        if self._binding_state == "bound":
+        if self._binding_state != "binding":
             self._set_history_ownership(False)
-            self._binding_state = "detached"
         self.kv_cache_manager = self.draft_kv_cache_manager = None
 
     def shutdown(self) -> None:
-        if self._binding_state == "bound":
+        if self._binding_state != "detached":
             self.unbind_kv_cache_managers()
 
     @property

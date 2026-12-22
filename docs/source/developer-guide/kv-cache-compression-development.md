@@ -166,8 +166,9 @@ exceptions propagate to the execution loop like other resource callback failures
 Register the same manager on every participating rank. All ranks confirm binding once per
 resource setup, even if only some stages exchange data during inference. Profiling borrows
 an injected manager. Release its temporary cache views in `unbind_kv_cache_managers()`
-and call the base implementation. Unbinding must also release private buffers after a
-partial bind. Reserve `shutdown()` for final cleanup, including a failed startup.
+and call the base implementation. On a partial bind, wait for the plugin's own work
+before releasing its buffers. The executor decides when teardown is safe.
+Reserve `shutdown()` for final cleanup, including a failed startup.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the

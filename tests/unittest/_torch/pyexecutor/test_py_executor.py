@@ -226,6 +226,11 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     engine.release_executor_resources.assert_called_once_with(
         release_model_owned_graphs=releases_model_owned_graphs
     )
+    if not releases_model_owned_graphs:
+        # Failure between profiling and the next bind still ends the observer's lifetime.
+        executor.shutdown()
+        observer.shutdown.assert_called_once_with()
+        observer.unbind_kv_cache_managers.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

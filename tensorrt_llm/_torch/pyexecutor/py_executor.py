@@ -3904,6 +3904,14 @@ class PyExecutor:
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+            # Sizing finished, but serving did not acquire the borrowed observer.
+            args = getattr(self, "llm_args", None)
+            observer = getattr(args, "extra_resource_managers", {}).get(
+                ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+            if observer is not None:
+                from ..kv_cache_compression.runtime import \
+                    release_compression_manager
+                release_compression_manager(observer)
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True

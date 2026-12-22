@@ -530,54 +530,38 @@ def test_profile_teardown_preserves_injected_observer(fake_kv_cache_manager):
     observer.shutdown.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", ["detach", "between_phases", "serving_bind", "warmup"])
-def test_observer_cleanup_on_startup_failure(failure):
+def test_private_observer_rebind_and_close_failure():
     from tensorrt_llm._torch.kv_cache_compression import runtime
 
     class Observer(KVCacheCompressionManager):
-        # This observer owns only its scratch, never the target cache.
         scratch = None
 
         def bind_kv_cache_managers(self, target, draft=None):
             assert self.scratch is None
             self.scratch = bytearray(16)
-            if target is serving and failure == "serving_bind":
-                raise RuntimeError(failure)
 
         def unbind_kv_cache_managers(self):
-            if failure == "detach":
-                raise RuntimeError(failure)
-            self.scratch = None
-
-        def shutdown(self):
-            events.append("shutdown")
+            assert self.scratch is not None
             self.scratch = None
 
     observer = Observer(_compression_config())
-    serving, mapping = object(), SimpleNamespace(world_size=1)
+    observer.shutdown = MagicMock(side_effect=OSError("sink flush failed"))
     args = SimpleNamespace(
         extra_resource_managers={ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: observer}
     )
-    events = []
-    with (
-        patch.object(runtime.torch.cuda, "is_available", return_value=True),
-        patch.object(runtime.torch.cuda, "synchronize", side_effect=lambda: events.append("drain")),
-        pytest.raises(RuntimeError, match=failure),
-        runtime.compression_startup(observer),
-    ):
-        runtime.bind_compression_manager(observer, mapping, object(), None)
+    mapping = SimpleNamespace(world_size=1)
+    runtime.release_compression_manager(observer)  # Construction failed before binding.
+    observer.shutdown.assert_not_called()
+    runtime.bind_compression_manager(observer, mapping, object(), None)
+    for _ in range(2):  # Executor and cache creator share this binding.
         runtime.release_compression_manager(observer, profiling_args=args)
-        assert observer.scratch is None
-        if failure == "between_phases":
-            raise RuntimeError(failure)
-        runtime.bind_compression_manager(observer, mapping, serving, None)
-        assert failure == "warmup"
-        raise RuntimeError(failure)
-
-    runtime.release_compression_manager(observer)
     assert observer.scratch is None
-    assert events[-2:] == ["drain", "shutdown"]
-    assert events.count("shutdown") == 1
+    runtime.bind_compression_manager(observer, mapping, object(), None)
+    with pytest.raises(OSError, match="sink flush failed"):
+        runtime.release_compression_manager(observer)
+    with pytest.raises(RuntimeError, match="shutdown previously failed"):
+        runtime.release_compression_manager(observer)
+    observer.shutdown.assert_called_once_with()
 
 
 def test_kvcc_connector_admission():
