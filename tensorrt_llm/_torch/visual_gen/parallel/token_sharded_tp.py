@@ -1165,13 +1165,21 @@ class TokenShardedTP:
         try:
             yield
         except BaseException as exc:
-            if not self.copy_engine_requested:
+            # Warmup can initialize CE before capture fails. Inspect the states on exit.
+            states = tuple(
+                state
+                for mode, state in (
+                    (self.gather_mode, self._ce_state),
+                    (self.reduce_scatter_mode, self._rs_state),
+                )
+                if mode != "nccl"
+            )
+            if not any(state is None or state.may_have_live_transport for state in states):
                 raise
             from .token_sharded_ce_workspace import CeRestartRequiredError
 
-            # Warmup may create the workspaces, so resolve them when unwinding.
             with ExitStack() as stack:
-                for state in (self._ce_state, self._rs_state):
+                for state in states:
                     if state is not None and state.transport is not None:
                         stack.enter_context(state.transport.graph_capture())
                 raise CeRestartRequiredError(

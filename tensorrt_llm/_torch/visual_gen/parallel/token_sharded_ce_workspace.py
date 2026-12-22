@@ -17,7 +17,7 @@
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
-from typing import NamedTuple, NoReturn, TypeVar, cast
+from typing import Literal, NamedTuple, NoReturn, TypeVar, cast
 
 import torch
 import torch.distributed as dist
@@ -437,7 +437,7 @@ class CeState:
         self.pool: SymmMemPool | None = None
         self.ce: CeTransport | None = None
         self.transport: CeWorkspace | None = None
-        self._probed = False
+        self._probe_status: Literal["pending", "failed", "complete"] = "pending"
         self._available = False
         self._closed = False
         self._warned = False  # the one fallback warning of this state
@@ -472,6 +472,14 @@ class CeState:
 
     # --- probe --------------------------------------------------------------------------------
 
+    @property
+    def may_have_live_transport(self) -> bool:
+        """Return whether any rank could hold a CE transport.
+
+        A local probe failure can leave a live transport on a peer.
+        """
+        return self.transport is not None or self._probe_status != "complete"
+
     def probe_once(self, *, min_channels: int, what: str) -> bool:
         """Probe availability once; shape-specific fallback does not change this verdict.
 
@@ -479,7 +487,7 @@ class CeState:
         and prepares optional fused waits. Every rank must call eagerly in matching order.
         """
         self.require_open()
-        if self._probed:
+        if self._probe_status != "pending":
             return self._available
         self._what = what
         if _is_capturing():
@@ -507,7 +515,7 @@ class CeState:
                     self.ce = None
                     self._warn(f"{what} unavailable for group {self.group_name!r}: {self.reason}.")
             except Exception as exc:
-                self._probed = True
+                self._probe_status = "failed"
                 self.reason = f"{what} setup failed: {type(exc).__name__}: {exc}"
                 if self.ce is not None:
                     self.ce.close()
@@ -516,7 +524,7 @@ class CeState:
                 raise
         ok = self.ce is not None
         self._available = self.effective = ok
-        self._probed = True
+        self._probe_status = "complete"
         return ok
 
     def _make_transport(self) -> None:

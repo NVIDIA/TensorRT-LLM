@@ -217,7 +217,8 @@ def _tp_with_workspace(monkeypatch: pytest.MonkeyPatch, protocol: str, workspace
     state_type = CeGatherState if protocol == "gather" else CeReduceScatterState
     state = state_type(object(), "workspace-test")
     state.transport, state.ce, state.pool = workspace, workspace.ce, workspace.pool
-    state._probed = state._available = state.effective = True
+    state._probe_status = "complete"
+    state._available = state.effective = True
     monkeypatch.setattr(state_type, "_registry", {state.group_name: state})
     tp = tp_module.TokenShardedTP.__new__(tp_module.TokenShardedTP)
     tp.group_name = state.group_name
@@ -482,6 +483,7 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
     tp, _ = _tp_with_workspace(monkeypatch, "gather", workspace)
     rs_workspace, _ = _workspace()
     rs_tp, _ = _tp_with_workspace(monkeypatch, "reduce_scatter", rs_workspace)
+    tp.reduce_scatter_mode = rs_tp.reduce_scatter_mode
     tp._rs_state = rs_tp._rs_state
     if blockwise:
         model = torch.nn.Module()
@@ -498,7 +500,10 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
         )
     first_capture = failure_at.startswith("capture_") or failure_at == "first_submit"
     if failure_at in ("capture_init", "capture_uninitialized"):
-        tp._ce_state.transport = tp._rs_state.transport = None
+        for state in (tp._ce_state, tp._rs_state):
+            state.transport = None
+            state._probe_status = "pending"
+            state._available = state.effective = False
     failing = first_capture
     error = (
         KeyboardInterrupt("submission interrupted")
@@ -565,6 +570,51 @@ def test_graph_submission_failure_requires_restart(monkeypatch, blockwise, failu
         with pytest.raises(ws.CeRestartRequiredError):
             current.drain()
     assert workspace._replays == submitted
+
+
+@pytest.mark.parametrize(
+    "gather,reduce_scatter",
+    [
+        ("declined", "nccl"),
+        ("nccl", "declined"),
+        ("declined", "declined"),
+        ("pending", "declined"),
+        ("declined", "pending"),
+    ],
+)
+def test_graph_capture_failure_after_ce_probe_declines(
+    monkeypatch: pytest.MonkeyPatch, gather: str, reduce_scatter: str
+) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import TokenShardedTP
+
+    monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(ws.CeTransport, "create", lambda *args: None)
+    group = SimpleNamespace(group_name="capture-fallback-test")
+    tp = TokenShardedTP(
+        group,
+        gather_mode="nccl" if gather == "nccl" else "auto",
+        reduce_scatter_mode="nccl" if reduce_scatter == "nccl" else "auto",
+    )
+    error = RuntimeError("injected capture failure")
+    try:
+        for outcome, ensure_state in (
+            (gather, tp._ensure_ce_state),
+            (reduce_scatter, tp._ensure_rs_state),
+        ):
+            if outcome == "declined":
+                assert not ensure_state().probe_once(min_channels=3, what="test")
+        if "pending" in (gather, reduce_scatter):
+            with pytest.raises(ws.CeRestartRequiredError) as caught, tp.graph_capture():
+                raise error
+            assert caught.value.__cause__ is error
+        else:
+            with pytest.raises(RuntimeError) as caught, tp.graph_capture():
+                raise error
+            assert caught.value is error
+    finally:
+        tp.close()
 
 
 @pytest.mark.parametrize("state_exists", [False, True])
@@ -868,13 +918,15 @@ def test_workspace_growth_discards_views():
     assert new is not old
 
 
-@pytest.mark.parametrize("case", ["normal", "eager", "capture", "unsupported_peer"])
+@pytest.mark.parametrize("case", ["normal", "eager", "capture", "unsupported_peer", "setup_failed"])
 def test_state_uses_collective_transport_factory(monkeypatch, case):
     ce = _Transport()
     calls = []
 
     class State(ws.CeState):
         def _make_transport(self):
+            if case == "setup_failed":
+                raise RuntimeError("injected local setup failure")
             self.transport = ws.CeWorkspace(self.ce, 2, 0, torch.device("cpu"), slots=2)
 
     def create(group, device, min_channels):
@@ -896,9 +948,18 @@ def test_state_uses_collective_transport_factory(monkeypatch, case):
     supported = case != "unsupported_peer"
     with monkeypatch.context() as probe:
         probe.setattr(ws.dist, "all_gather_object", agree_capability)
+        if case == "setup_failed":
+            with pytest.raises(RuntimeError, match="injected local setup failure"):
+                state.probe_once(min_channels=3, what="gather")
+            assert state.may_have_live_transport
+            assert not state.probe_once(min_channels=3, what="gather")
+            assert ce.pool.released and state.transport is state.ce is state.pool is None
+            assert len(calls) == 1
+            return
         assert state.probe_once(min_channels=3, what="gather") is supported
         assert state.probe_once(min_channels=3, what="gather") is supported
     assert calls == [(group, torch.device("cpu"), 3)]
+    assert state.may_have_live_transport is supported
     if not supported:
         assert "SM100-family GPUs" in state.reason
         assert ce.pool.released and state.transport is state.ce is state.pool is None
