@@ -1118,8 +1118,16 @@ class KVCacheManager(BaseResourceManager):
 
         extra_tokens = (self.num_extra_kv_tokens +
                         self._kv_reserve_draft_tokens)
+        prompt_len = request.orig_prompt_len
+        if self.mapping.has_cp_helix():
+            # A Helix rank holds only its slice of the prompt. Every rank budgets
+            # the largest slice, so the CP ranks admit or reject a request alike.
+            from .request_utils import helix_max_slice_len
+            prompt_len = helix_max_slice_len(request.total_input_len_cp,
+                                             self.mapping.cp_size,
+                                             self.tokens_per_block)
         required_blocks = self._num_blocks_to_completion(
-            request.orig_prompt_len, request.max_new_tokens + extra_tokens,
+            prompt_len, request.max_new_tokens + extra_tokens,
             request.py_beam_width)
         # Use GPU-primary capacity only. Secondary/offloaded blocks cannot make
         # an otherwise impossible request schedulable on the GPU.

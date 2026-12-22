@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+    from tensorrt_llm.mapping import Mapping
 
 from ..pyexecutor.config_utils import is_glm5_next, match_nemotron_h_layer_types
 from ..pyexecutor.sampler import TorchSampler
@@ -557,8 +558,38 @@ def seat_pool_or_none(model_engine) -> Optional[int]:
     return getattr(model_engine, "max_num_seq_slots", None)
 
 
-def get_spec_resource_manager(model_engine):
+def suffix_automaton_max_seq_len(max_seq_len: int, max_draft_len: int) -> int:
+    """The history length a suffix automaton holds.
+
+    A request holds at most max_seq_len tokens. The device appends up to
+    max_draft_len + 1 accepted tokens a step before the host stops the request,
+    for two steps under the overlap scheduler.
+    """
+    return max_seq_len + 2 * (max_draft_len + 1)
+
+
+def check_speculation_kv_cache_manager(mapping: "Mapping",
+                                       kv_cache_v2: bool) -> None:
+    """Reject speculative decoding on a Helix rank of KV cache manager V1.
+
+    There a rank that holds no KV for a decode step allocates nothing for it,
+    yet still rewinds the step's rejected draft tokens, which removes KV it
+    holds.
+    """
+    if mapping.has_cp_helix() and not kv_cache_v2:
+        raise ValueError(
+            "Speculative decoding on KV cache manager V1 (speculative_config) "
+            "is not supported with Helix context parallelism, where a CP rank "
+            "that holds no KV for a decode step still rewinds its rejected "
+            "draft tokens. Set kv_cache_config.use_kv_cache_manager_v2=True "
+            "or drop speculative_config.")
+
+
+def get_spec_resource_manager(
+        model_engine: "ModelEngine",
+        kv_cache_manager: Optional[object] = None) -> object:
     from ..models.modeling_utils import model_class_of
+    from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     spec_config = model_engine.spec_config
     if spec_config is None:
@@ -570,13 +601,21 @@ def get_spec_resource_manager(model_engine):
     max_num_tokens = model_engine.max_num_tokens
     num_seq_slots = seat_pool_or_none(model_engine)
     spec_dec_mode = spec_config.spec_dec_mode
+
+    check_speculation_kv_cache_manager(
+        model_engine.mapping, isinstance(kv_cache_manager, KVCacheManagerV2))
+
+    def sa_max_seq_len() -> int:
+        return suffix_automaton_max_seq_len(max_seq_len,
+                                            spec_config.max_draft_len)
+
     if spec_dec_mode.is_mtp_eagle_one_model():
         sa_manager = None
         sa_cfg = getattr(spec_config, 'sa_config', None)
         if sa_cfg is not None:
             sa_manager = SuffixAutomatonManager(sa_cfg,
                                                 max_num_requests,
-                                                max_seq_len,
+                                                sa_max_seq_len(),
                                                 num_seq_slots=num_seq_slots)
         # Dynamic tree combines SpecTreeManager with MTP hidden-state slots.
         if getattr(spec_config, 'use_dynamic_tree', False):
@@ -610,7 +649,7 @@ def get_spec_resource_manager(model_engine):
         if sa_cfg is not None:
             sa_manager = SuffixAutomatonManager(sa_cfg,
                                                 max_num_requests,
-                                                max_seq_len,
+                                                sa_max_seq_len(),
                                                 num_seq_slots=num_seq_slots)
         return MTPHiddenStatesManager(
             spec_config,
@@ -630,7 +669,7 @@ def get_spec_resource_manager(model_engine):
         if sa_cfg is not None:
             sa_manager = SuffixAutomatonManager(sa_cfg,
                                                 max_num_requests,
-                                                max_seq_len,
+                                                sa_max_seq_len(),
                                                 num_seq_slots=num_seq_slots)
         return Eagle3ResourceManager(
             spec_config,
@@ -655,7 +694,7 @@ def get_spec_resource_manager(model_engine):
         if sa_cfg is not None:
             return SuffixAutomatonManager(sa_cfg,
                                           max_num_requests,
-                                          max_seq_len,
+                                          sa_max_seq_len(),
                                           num_seq_slots=num_seq_slots)
         return None
     if spec_dec_mode.is_ngram():
@@ -663,7 +702,7 @@ def get_spec_resource_manager(model_engine):
     if spec_dec_mode.is_sa():
         return SuffixAutomatonManager(spec_config,
                                       max_num_requests,
-                                      max_seq_len,
+                                      sa_max_seq_len(),
                                       num_seq_slots=num_seq_slots)
     if spec_dec_mode.is_user_provided():
         return spec_config.resource_manager

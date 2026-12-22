@@ -2735,6 +2735,429 @@
           }
         },
         {
+          "not": {
+            "allOf": [
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              },
+              {
+                "properties": {
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              },
+              {
+                "properties": {
+                  "cache_transceiver_config": {
+                    "properties": {
+                      "backend": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "backend"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cache_transceiver_config"
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "speculative_config": {
+                        "properties": {
+                          "max_concurrency": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "max_concurrency"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "speculative_config": {
+                        "properties": {
+                          "draft_len_schedule": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "draft_len_schedule"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "speculative_config": {
+                        "properties": {
+                          "acceptance_rate_threshold": {
+                            "type": "number"
+                          },
+                          "acceptance_rate_window_size": {
+                            "minimum": 1
+                          }
+                        },
+                        "required": [
+                          "acceptance_rate_window_size",
+                          "acceptance_rate_threshold"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "not": {
+            "allOf": [
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              },
+              {
+                "properties": {
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              },
+              {
+                "properties": {
+                  "cache_transceiver_config": {
+                    "properties": {
+                      "backend": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "backend"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cache_transceiver_config"
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "speculative_config": {
+                        "properties": {
+                          "decoding_type": {
+                            "enum": [
+                              "SaveState"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "decoding_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "enable_return_routed_experts": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "enable_return_routed_experts"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "kv_cache_config": {
+                        "properties": {
+                          "enable_block_reuse": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "enable_block_reuse"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "kv_connector_config": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_connector_config"
+                    ]
+                  },
+                  {
+                    "allOf": [
+                      {
+                        "properties": {
+                          "kv_cache_config": {
+                            "properties": {
+                              "use_kv_cache_manager_v2": {
+                                "const": false
+                              }
+                            },
+                            "required": [
+                              "use_kv_cache_manager_v2"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_cache_config"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "scheduler_config": {
+                            "properties": {
+                              "capacity_scheduler_policy": {
+                                "const": "MAX_UTILIZATION"
+                              }
+                            },
+                            "required": [
+                              "capacity_scheduler_policy"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "scheduler_config"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "kv_cache_config": {
+                        "anyOf": [
+                          {
+                            "properties": {
+                              "block_reuse_config": {
+                                "properties": {
+                                  "swa_endpoint_rewind_tokens": {
+                                    "minimum": 1
+                                  }
+                                },
+                                "required": [
+                                  "swa_endpoint_rewind_tokens"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "block_reuse_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "block_reuse_config": {
+                                "properties": {
+                                  "enable_branch_snapshot": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "enable_branch_snapshot"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "block_reuse_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "mamba_state_config": {
+                                "properties": {
+                                  "enable_branch_snapshot": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "enable_branch_snapshot"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mamba_state_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "disk_keep_copy_after_restore": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "disk_keep_copy_after_restore"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "disk_write_through": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "disk_write_through"
+                            ]
+                          }
+                        ],
+                        "not": {
+                          "properties": {
+                            "enable_block_reuse": {
+                              "const": false
+                            }
+                          },
+                          "required": [
+                            "enable_block_reuse"
+                          ]
+                        },
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "not": {
+            "allOf": [
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              },
+              {
+                "properties": {
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              },
+              {
+                "properties": {
+                  "kv_cache_config": {
+                    "properties": {
+                      "use_kv_cache_manager_v2": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "use_kv_cache_manager_v2"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kv_cache_config"
+                ]
+              },
+              {
+                "properties": {
+                  "speculative_config": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              }
+            ]
+          }
+        },
+        {
           "if": {
             "properties": {
               "kv_cache_config": {
@@ -12642,6 +13065,429 @@
       }
     },
     {
+      "not": {
+        "allOf": [
+          {
+            "properties": {
+              "context_parallel_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "context_parallel_size"
+            ]
+          },
+          {
+            "properties": {
+              "cp_config": {
+                "properties": {
+                  "cp_type": {
+                    "const": "HELIX"
+                  }
+                },
+                "required": [
+                  "cp_type"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "cp_config"
+            ]
+          },
+          {
+            "properties": {
+              "cache_transceiver_config": {
+                "properties": {
+                  "backend": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "backend"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "cache_transceiver_config"
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "speculative_config": {
+                    "properties": {
+                      "max_concurrency": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "max_concurrency"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              },
+              {
+                "properties": {
+                  "speculative_config": {
+                    "properties": {
+                      "draft_len_schedule": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "draft_len_schedule"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              },
+              {
+                "properties": {
+                  "speculative_config": {
+                    "properties": {
+                      "acceptance_rate_threshold": {
+                        "type": "number"
+                      },
+                      "acceptance_rate_window_size": {
+                        "minimum": 1
+                      }
+                    },
+                    "required": [
+                      "acceptance_rate_window_size",
+                      "acceptance_rate_threshold"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "properties": {
+              "context_parallel_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "context_parallel_size"
+            ]
+          },
+          {
+            "properties": {
+              "cp_config": {
+                "properties": {
+                  "cp_type": {
+                    "const": "HELIX"
+                  }
+                },
+                "required": [
+                  "cp_type"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "cp_config"
+            ]
+          },
+          {
+            "properties": {
+              "cache_transceiver_config": {
+                "properties": {
+                  "backend": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "backend"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "cache_transceiver_config"
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "speculative_config": {
+                    "properties": {
+                      "decoding_type": {
+                        "enum": [
+                          "SaveState"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "decoding_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              },
+              {
+                "properties": {
+                  "enable_return_routed_experts": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enable_return_routed_experts"
+                ]
+              },
+              {
+                "properties": {
+                  "kv_cache_config": {
+                    "properties": {
+                      "enable_block_reuse": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "enable_block_reuse"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kv_cache_config"
+                ]
+              },
+              {
+                "properties": {
+                  "kv_connector_config": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kv_connector_config"
+                ]
+              },
+              {
+                "allOf": [
+                  {
+                    "properties": {
+                      "kv_cache_config": {
+                        "properties": {
+                          "use_kv_cache_manager_v2": {
+                            "const": false
+                          }
+                        },
+                        "required": [
+                          "use_kv_cache_manager_v2"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "scheduler_config": {
+                        "properties": {
+                          "capacity_scheduler_policy": {
+                            "const": "MAX_UTILIZATION"
+                          }
+                        },
+                        "required": [
+                          "capacity_scheduler_policy"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "scheduler_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "properties": {
+                  "kv_cache_config": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "block_reuse_config": {
+                            "properties": {
+                              "swa_endpoint_rewind_tokens": {
+                                "minimum": 1
+                              }
+                            },
+                            "required": [
+                              "swa_endpoint_rewind_tokens"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "block_reuse_config"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "block_reuse_config": {
+                            "properties": {
+                              "enable_branch_snapshot": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "enable_branch_snapshot"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "block_reuse_config"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "mamba_state_config": {
+                            "properties": {
+                              "enable_branch_snapshot": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "enable_branch_snapshot"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mamba_state_config"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "disk_keep_copy_after_restore": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "disk_keep_copy_after_restore"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "disk_write_through": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "disk_write_through"
+                        ]
+                      }
+                    ],
+                    "not": {
+                      "properties": {
+                        "enable_block_reuse": {
+                          "const": false
+                        }
+                      },
+                      "required": [
+                        "enable_block_reuse"
+                      ]
+                    },
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kv_cache_config"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "properties": {
+              "context_parallel_size": {
+                "minimum": 2
+              }
+            },
+            "required": [
+              "context_parallel_size"
+            ]
+          },
+          {
+            "properties": {
+              "cp_config": {
+                "properties": {
+                  "cp_type": {
+                    "const": "HELIX"
+                  }
+                },
+                "required": [
+                  "cp_type"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "cp_config"
+            ]
+          },
+          {
+            "properties": {
+              "kv_cache_config": {
+                "properties": {
+                  "use_kv_cache_manager_v2": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "use_kv_cache_manager_v2"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kv_cache_config"
+            ]
+          },
+          {
+            "properties": {
+              "speculative_config": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "speculative_config"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "if": {
         "properties": {
           "kv_cache_config": {
@@ -12695,6 +13541,2438 @@
             }
           }
         }
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "context_parallel_size": {
+                        "minimum": 2
+                      }
+                    },
+                    "required": [
+                      "context_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  },
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "context_parallel_size"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "cp_config": {
+                        "properties": {
+                          "cp_type": {
+                            "const": "HELIX"
+                          }
+                        },
+                        "required": [
+                          "cp_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cp_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "cp_config"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "cache_transceiver_config": {
+                        "properties": {
+                          "backend": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "backend"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cache_transceiver_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "cache_transceiver_config": {
+                    "properties": {
+                      "backend": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "backend"
+                    ],
+                    "type": "object"
+                  },
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "cache_transceiver_config"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cache_transceiver_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "max_concurrency": {
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "max_concurrency"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "max_concurrency": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "max_concurrency"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "draft_len_schedule": {
+                                "type": "object"
+                              }
+                            },
+                            "required": [
+                              "draft_len_schedule"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "draft_len_schedule": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "draft_len_schedule"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "acceptance_rate_threshold": {
+                                "type": "number"
+                              },
+                              "acceptance_rate_window_size": {
+                                "minimum": 1
+                              }
+                            },
+                            "required": [
+                              "acceptance_rate_window_size",
+                              "acceptance_rate_threshold"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "acceptance_rate_threshold": {
+                            "type": "number"
+                          },
+                          "acceptance_rate_window_size": {
+                            "minimum": 1
+                          }
+                        },
+                        "required": [
+                          "acceptance_rate_window_size",
+                          "acceptance_rate_threshold"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "context_parallel_size": {
+                        "minimum": 2
+                      }
+                    },
+                    "required": [
+                      "context_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  },
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "context_parallel_size"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "cp_config": {
+                        "properties": {
+                          "cp_type": {
+                            "const": "HELIX"
+                          }
+                        },
+                        "required": [
+                          "cp_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cp_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "cp_config"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "cache_transceiver_config": {
+                        "properties": {
+                          "backend": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "backend"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cache_transceiver_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "cache_transceiver_config": {
+                    "properties": {
+                      "backend": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "backend"
+                    ],
+                    "type": "object"
+                  },
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "cache_transceiver_config"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cache_transceiver_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "decoding_type": {
+                                "enum": [
+                                  "SaveState"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "decoding_type"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "decoding_type": {
+                            "enum": [
+                              "SaveState"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "decoding_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "enable_return_routed_experts": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "enable_return_routed_experts"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "enable_return_routed_experts"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "enable_return_routed_experts": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "enable_return_routed_experts"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "kv_cache_config": {
+                            "properties": {
+                              "enable_block_reuse": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "enable_block_reuse"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_cache_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "kv_cache_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "kv_cache_config": {
+                        "properties": {
+                          "enable_block_reuse": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "enable_block_reuse"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "kv_connector_config": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_connector_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "kv_connector_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "kv_connector_config": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_connector_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "allOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "context_servers": {
+                            "properties": {
+                              "kv_cache_config": {
+                                "properties": {
+                                  "use_kv_cache_manager_v2": {
+                                    "const": false
+                                  }
+                                },
+                                "required": [
+                                  "use_kv_cache_manager_v2"
+                                ],
+                                "type": "object"
+                              }
+                            },
+                            "required": [
+                              "kv_cache_config"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "context_servers"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "context_servers": {
+                            "not": {
+                              "required": [
+                                "kv_cache_config"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "kv_cache_config": {
+                            "properties": {
+                              "use_kv_cache_manager_v2": {
+                                "const": false
+                              }
+                            },
+                            "required": [
+                              "use_kv_cache_manager_v2"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_cache_config"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "context_servers": {
+                            "properties": {
+                              "scheduler_config": {
+                                "properties": {
+                                  "capacity_scheduler_policy": {
+                                    "const": "MAX_UTILIZATION"
+                                  }
+                                },
+                                "required": [
+                                  "capacity_scheduler_policy"
+                                ],
+                                "type": "object"
+                              }
+                            },
+                            "required": [
+                              "scheduler_config"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "context_servers"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "context_servers": {
+                            "not": {
+                              "required": [
+                                "scheduler_config"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "scheduler_config": {
+                            "properties": {
+                              "capacity_scheduler_policy": {
+                                "const": "MAX_UTILIZATION"
+                              }
+                            },
+                            "required": [
+                              "capacity_scheduler_policy"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "scheduler_config"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "properties": {
+                          "kv_cache_config": {
+                            "anyOf": [
+                              {
+                                "properties": {
+                                  "block_reuse_config": {
+                                    "properties": {
+                                      "swa_endpoint_rewind_tokens": {
+                                        "minimum": 1
+                                      }
+                                    },
+                                    "required": [
+                                      "swa_endpoint_rewind_tokens"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "block_reuse_config"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "block_reuse_config": {
+                                    "properties": {
+                                      "enable_branch_snapshot": {
+                                        "const": true
+                                      }
+                                    },
+                                    "required": [
+                                      "enable_branch_snapshot"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "block_reuse_config"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "mamba_state_config": {
+                                    "properties": {
+                                      "enable_branch_snapshot": {
+                                        "const": true
+                                      }
+                                    },
+                                    "required": [
+                                      "enable_branch_snapshot"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "mamba_state_config"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "disk_keep_copy_after_restore": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "disk_keep_copy_after_restore"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "disk_write_through": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "disk_write_through"
+                                ]
+                              }
+                            ],
+                            "not": {
+                              "properties": {
+                                "enable_block_reuse": {
+                                  "const": false
+                                }
+                              },
+                              "required": [
+                                "enable_block_reuse"
+                              ]
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_cache_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "context_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "context_servers": {
+                        "not": {
+                          "required": [
+                            "kv_cache_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "kv_cache_config": {
+                        "anyOf": [
+                          {
+                            "properties": {
+                              "block_reuse_config": {
+                                "properties": {
+                                  "swa_endpoint_rewind_tokens": {
+                                    "minimum": 1
+                                  }
+                                },
+                                "required": [
+                                  "swa_endpoint_rewind_tokens"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "block_reuse_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "block_reuse_config": {
+                                "properties": {
+                                  "enable_branch_snapshot": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "enable_branch_snapshot"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "block_reuse_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "mamba_state_config": {
+                                "properties": {
+                                  "enable_branch_snapshot": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "enable_branch_snapshot"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mamba_state_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "disk_keep_copy_after_restore": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "disk_keep_copy_after_restore"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "disk_write_through": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "disk_write_through"
+                            ]
+                          }
+                        ],
+                        "not": {
+                          "properties": {
+                            "enable_block_reuse": {
+                              "const": false
+                            }
+                          },
+                          "required": [
+                            "enable_block_reuse"
+                          ]
+                        },
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "context_parallel_size": {
+                        "minimum": 2
+                      }
+                    },
+                    "required": [
+                      "context_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  },
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "context_parallel_size"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "cp_config": {
+                        "properties": {
+                          "cp_type": {
+                            "const": "HELIX"
+                          }
+                        },
+                        "required": [
+                          "cp_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cp_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "cp_config"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "kv_cache_config": {
+                        "properties": {
+                          "use_kv_cache_manager_v2": {
+                            "const": false
+                          }
+                        },
+                        "required": [
+                          "use_kv_cache_manager_v2"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "kv_cache_config"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "kv_cache_config": {
+                    "properties": {
+                      "use_kv_cache_manager_v2": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "use_kv_cache_manager_v2"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kv_cache_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "speculative_config": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_servers": {
+                    "not": {
+                      "required": [
+                        "speculative_config"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "speculative_config": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "context_parallel_size": {
+                        "minimum": 2
+                      }
+                    },
+                    "required": [
+                      "context_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "context_parallel_size"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "cp_config": {
+                        "properties": {
+                          "cp_type": {
+                            "const": "HELIX"
+                          }
+                        },
+                        "required": [
+                          "cp_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cp_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "cp_config"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "cache_transceiver_config": {
+                        "properties": {
+                          "backend": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "backend"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cache_transceiver_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "cache_transceiver_config": {
+                    "properties": {
+                      "backend": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "backend"
+                    ],
+                    "type": "object"
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "cache_transceiver_config"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cache_transceiver_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "max_concurrency": {
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "max_concurrency"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "max_concurrency": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "max_concurrency"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "draft_len_schedule": {
+                                "type": "object"
+                              }
+                            },
+                            "required": [
+                              "draft_len_schedule"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "draft_len_schedule": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "draft_len_schedule"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "acceptance_rate_threshold": {
+                                "type": "number"
+                              },
+                              "acceptance_rate_window_size": {
+                                "minimum": 1
+                              }
+                            },
+                            "required": [
+                              "acceptance_rate_window_size",
+                              "acceptance_rate_threshold"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "acceptance_rate_threshold": {
+                            "type": "number"
+                          },
+                          "acceptance_rate_window_size": {
+                            "minimum": 1
+                          }
+                        },
+                        "required": [
+                          "acceptance_rate_window_size",
+                          "acceptance_rate_threshold"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "context_parallel_size": {
+                        "minimum": 2
+                      }
+                    },
+                    "required": [
+                      "context_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "context_parallel_size"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "cp_config": {
+                        "properties": {
+                          "cp_type": {
+                            "const": "HELIX"
+                          }
+                        },
+                        "required": [
+                          "cp_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cp_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "cp_config"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "cache_transceiver_config": {
+                        "properties": {
+                          "backend": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "backend"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cache_transceiver_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "cache_transceiver_config": {
+                    "properties": {
+                      "backend": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "backend"
+                    ],
+                    "type": "object"
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "cache_transceiver_config"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cache_transceiver_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "speculative_config": {
+                            "properties": {
+                              "decoding_type": {
+                                "enum": [
+                                  "SaveState"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "decoding_type"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "speculative_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "speculative_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "speculative_config": {
+                        "properties": {
+                          "decoding_type": {
+                            "enum": [
+                              "SaveState"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "decoding_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "enable_return_routed_experts": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "enable_return_routed_experts"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "enable_return_routed_experts": {
+                        "const": true
+                      },
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "enable_return_routed_experts"
+                          ],
+                          "type": "object"
+                        }
+                      }
+                    },
+                    "required": [
+                      "enable_return_routed_experts"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "kv_cache_config": {
+                            "properties": {
+                              "enable_block_reuse": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "enable_block_reuse"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_cache_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "kv_cache_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "kv_cache_config": {
+                        "properties": {
+                          "enable_block_reuse": {
+                            "const": true
+                          }
+                        },
+                        "required": [
+                          "enable_block_reuse"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "kv_connector_config": {
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_connector_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "kv_connector_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "kv_connector_config": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_connector_config"
+                    ]
+                  }
+                ]
+              },
+              {
+                "allOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "generation_servers": {
+                            "properties": {
+                              "kv_cache_config": {
+                                "properties": {
+                                  "use_kv_cache_manager_v2": {
+                                    "const": false
+                                  }
+                                },
+                                "required": [
+                                  "use_kv_cache_manager_v2"
+                                ],
+                                "type": "object"
+                              }
+                            },
+                            "required": [
+                              "kv_cache_config"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "generation_servers"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "generation_servers": {
+                            "not": {
+                              "required": [
+                                "kv_cache_config"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "kv_cache_config": {
+                            "properties": {
+                              "use_kv_cache_manager_v2": {
+                                "const": false
+                              }
+                            },
+                            "required": [
+                              "use_kv_cache_manager_v2"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_cache_config"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "generation_servers": {
+                            "properties": {
+                              "scheduler_config": {
+                                "properties": {
+                                  "capacity_scheduler_policy": {
+                                    "const": "MAX_UTILIZATION"
+                                  }
+                                },
+                                "required": [
+                                  "capacity_scheduler_policy"
+                                ],
+                                "type": "object"
+                              }
+                            },
+                            "required": [
+                              "scheduler_config"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "generation_servers"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "generation_servers": {
+                            "not": {
+                              "required": [
+                                "scheduler_config"
+                              ],
+                              "type": "object"
+                            }
+                          },
+                          "scheduler_config": {
+                            "properties": {
+                              "capacity_scheduler_policy": {
+                                "const": "MAX_UTILIZATION"
+                              }
+                            },
+                            "required": [
+                              "capacity_scheduler_policy"
+                            ],
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "scheduler_config"
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "properties": {
+                          "kv_cache_config": {
+                            "anyOf": [
+                              {
+                                "properties": {
+                                  "block_reuse_config": {
+                                    "properties": {
+                                      "swa_endpoint_rewind_tokens": {
+                                        "minimum": 1
+                                      }
+                                    },
+                                    "required": [
+                                      "swa_endpoint_rewind_tokens"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "block_reuse_config"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "block_reuse_config": {
+                                    "properties": {
+                                      "enable_branch_snapshot": {
+                                        "const": true
+                                      }
+                                    },
+                                    "required": [
+                                      "enable_branch_snapshot"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "block_reuse_config"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "mamba_state_config": {
+                                    "properties": {
+                                      "enable_branch_snapshot": {
+                                        "const": true
+                                      }
+                                    },
+                                    "required": [
+                                      "enable_branch_snapshot"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "mamba_state_config"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "disk_keep_copy_after_restore": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "disk_keep_copy_after_restore"
+                                ]
+                              },
+                              {
+                                "properties": {
+                                  "disk_write_through": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "disk_write_through"
+                                ]
+                              }
+                            ],
+                            "not": {
+                              "properties": {
+                                "enable_block_reuse": {
+                                  "const": false
+                                }
+                              },
+                              "required": [
+                                "enable_block_reuse"
+                              ]
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "kv_cache_config"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "generation_servers"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "generation_servers": {
+                        "not": {
+                          "required": [
+                            "kv_cache_config"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "kv_cache_config": {
+                        "anyOf": [
+                          {
+                            "properties": {
+                              "block_reuse_config": {
+                                "properties": {
+                                  "swa_endpoint_rewind_tokens": {
+                                    "minimum": 1
+                                  }
+                                },
+                                "required": [
+                                  "swa_endpoint_rewind_tokens"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "block_reuse_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "block_reuse_config": {
+                                "properties": {
+                                  "enable_branch_snapshot": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "enable_branch_snapshot"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "block_reuse_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "mamba_state_config": {
+                                "properties": {
+                                  "enable_branch_snapshot": {
+                                    "const": true
+                                  }
+                                },
+                                "required": [
+                                  "enable_branch_snapshot"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mamba_state_config"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "disk_keep_copy_after_restore": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "disk_keep_copy_after_restore"
+                            ]
+                          },
+                          {
+                            "properties": {
+                              "disk_write_through": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "disk_write_through"
+                            ]
+                          }
+                        ],
+                        "not": {
+                          "properties": {
+                            "enable_block_reuse": {
+                              "const": false
+                            }
+                          },
+                          "required": [
+                            "enable_block_reuse"
+                          ]
+                        },
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "not": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "context_parallel_size": {
+                        "minimum": 2
+                      }
+                    },
+                    "required": [
+                      "context_parallel_size"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "context_parallel_size": {
+                    "minimum": 2
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "context_parallel_size"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "context_parallel_size"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "cp_config": {
+                        "properties": {
+                          "cp_type": {
+                            "const": "HELIX"
+                          }
+                        },
+                        "required": [
+                          "cp_type"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "cp_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "cp_config": {
+                    "properties": {
+                      "cp_type": {
+                        "const": "HELIX"
+                      }
+                    },
+                    "required": [
+                      "cp_type"
+                    ],
+                    "type": "object"
+                  },
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "cp_config"
+                      ],
+                      "type": "object"
+                    }
+                  }
+                },
+                "required": [
+                  "cp_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "kv_cache_config": {
+                        "properties": {
+                          "use_kv_cache_manager_v2": {
+                            "const": false
+                          }
+                        },
+                        "required": [
+                          "use_kv_cache_manager_v2"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kv_cache_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "kv_cache_config"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "kv_cache_config": {
+                    "properties": {
+                      "use_kv_cache_manager_v2": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "use_kv_cache_manager_v2"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kv_cache_config"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "speculative_config": {
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "speculative_config"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "generation_servers": {
+                    "not": {
+                      "required": [
+                        "speculative_config"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "speculative_config": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "speculative_config"
+                ]
+              }
+            ]
+          }
+        ]
       }
     }
   ],

@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequest,
     get_draft_token_length,
     get_request_tokens_per_gen_step,
+    whole_token_history,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
@@ -1805,7 +1806,10 @@ class DecoderInputPreparer:
             if sa_manager is not None:
                 for request in scheduled_requests.all_requests():
                     if request.py_request_id not in sa_manager._initialized_requests:
-                        sa_manager.add_request(request.py_request_id, request.get_tokens(0))
+                        # The whole prompt on a disaggregated Helix rank, not its slice.
+                        sa_manager.add_request(
+                            request.py_request_id, whole_token_history(request, 0)
+                        )
                         sa_manager._initialized_requests.add(request.py_request_id)
 
     def _pack_context_requests(

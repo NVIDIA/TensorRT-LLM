@@ -501,6 +501,20 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         enable_async_worker: bool = False
         enable_speculative_beam_history_d2h: bool = False
         watermark_config: "Optional[WatermarkConfig]" = None
+        # The longest sequence the watermark history covers: max_seq_len when None.
+        watermark_max_seq_len: Optional[int] = None
+
+    @staticmethod
+    def create_watermark_handler(args: Args, device: str) -> WatermarkHandler | None:
+        """The per-slot watermark state ``args`` asks for, or None without a watermark."""
+        if args.watermark_config is None:
+            return None
+        return WatermarkHandler(
+            args.watermark_config,
+            max_num_sequences=args.max_num_sequences,
+            max_seq_len=args.watermark_max_seq_len or args.max_seq_len,
+            device=device,
+        )
 
     def __init__(self, args: Args):
         self.max_seq_len = args.max_seq_len
@@ -599,16 +613,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             self.store = self._create_store()
             # One row per sequence slot plus the scratch row (dummy_slot_row).
             self._slot_params = SlotSamplingParams(self.max_num_sequences + 1, device="cuda")
-            self._watermark: WatermarkHandler | None = (
-                WatermarkHandler(
-                    args.watermark_config,
-                    max_num_sequences=self.max_num_sequences,
-                    max_seq_len=self.max_seq_len,
-                    device="cuda",
-                )
-                if args.watermark_config is not None
-                else None
-            )
+            self._watermark = self.create_watermark_handler(args, device="cuda")
             self._finish_reasons_handler = FinishReasonsHandler(
                 max_num_sequences=self.max_num_sequences,
                 max_beam_width=self.max_beam_width,

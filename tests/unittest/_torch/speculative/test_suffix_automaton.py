@@ -5,6 +5,8 @@
 Tests the native CUDA kernel implementation.
 """
 
+from typing import Callable
+
 import pytest
 import torch
 
@@ -12,6 +14,8 @@ from tensorrt_llm._torch.speculative.suffix_automaton import (
     SAConfig,
     SuffixAutomatonManager,
 )  # noqa: I001
+from tensorrt_llm._torch.speculative.utils import suffix_automaton_max_seq_len
+from tensorrt_llm.llmapi import SADecodingConfig
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="suffix automaton tests require a CUDA device"
@@ -107,6 +111,38 @@ class TestSuffixAutomatonManager:
         assert match_len_val == 0, f"Expected no match for unseen token, got {match_len_val}"
         draft_list = draft_tokens[0, :max_draft_len].cpu().tolist()
         assert draft_list == [0, 0, 0, 0], f"Expected zeroed draft, got {draft_list}"
+
+    def test_manager_holds_the_steps_after_the_last_admitted_token(
+        self, make_manager: Callable[..., SuffixAutomatonManager]
+    ) -> None:
+        """The suffix automaton holds a history of max_seq_len tokens and the accepted tokens
+        of the two steps the device runs before the host stops the request."""
+        max_seq_len, max_draft_len = 34, 3
+        capacity = suffix_automaton_max_seq_len(max_seq_len, max_draft_len)
+        manager = make_manager(
+            SADecodingConfig(max_draft_len=max_draft_len), max_num_requests=1, max_seq_len=capacity
+        )
+        steps = [[201, 202, 203, 204], [205, 206, 207, 208]]
+        continuation = [209, 210, 211]
+        history_len = max_seq_len
+        # Both steps and their continuation appear once early in the history, so each step's
+        # draft follows only if every accepted token reached the automaton.
+        planted = steps[0] + steps[1] + continuation
+        history = planted + list(range(1000, 1000 + history_len - len(planted)))
+        manager.add_request(0, history)
+        manager.prepare([0], max_draft_len)
+        expected_drafts = [steps[1][:max_draft_len], continuation]
+        # The matched suffix is every token accepted so far: 4, then 8.
+        for step, (accepted, expected) in enumerate(zip(steps, expected_drafts)):
+            match_len, draft_tokens = manager.extend(
+                [0],
+                torch.tensor([accepted], dtype=torch.int32, device="cuda"),
+                torch.tensor([len(accepted)], dtype=torch.int32, device="cuda"),
+                max_draft_len,
+            )
+            assert match_len[0].item() == len(accepted) * (step + 1)
+            assert draft_tokens[0, :max_draft_len].tolist() == expected
+        assert history_len + sum(map(len, steps)) == capacity
 
     def test_global_pool_size_below_max_requests_rejected(self, make_manager):
         """global_pool_size smaller than max_num_requests must be rejected."""

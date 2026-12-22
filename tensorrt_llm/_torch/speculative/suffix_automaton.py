@@ -30,7 +30,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings.internal import suffix_automaton as _sa_native
 from tensorrt_llm.logger import logger as trtllm_logger
 
-from ..pyexecutor.llm_request import LlmRequest
+from ..pyexecutor.llm_request import LlmRequest, whole_token_history
 from ..pyexecutor.resource_manager import BaseResourceManager
 from ..pyexecutor.scheduler import ScheduledRequests
 
@@ -647,7 +647,8 @@ class SuffixAutomatonManager(BaseResourceManager):
                 and not req.is_dummy
                 and req.request_id not in self._initialized_requests
             ):
-                history = req.get_tokens(0)
+                # The whole prompt on a disaggregated Helix rank, not its slice.
+                history = whole_token_history(req, 0)
                 self.add_request(req.request_id, history)
                 self._initialized_requests.add(req.request_id)
                 # Observability marker for disagg SA:

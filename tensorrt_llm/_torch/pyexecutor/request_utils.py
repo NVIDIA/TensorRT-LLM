@@ -10,6 +10,8 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
+    from tensorrt_llm.watermark.config import WatermarkConfig
+
     from .executor_request_queue import ExecutorRequestQueue, RequestQueueItem
     from .scheduler import WaitingQueue
     from .scheduler.adp_router import ADPRouter
@@ -26,6 +28,7 @@ from ..distributed import Distributed
 from .hang_detector import HangDetector
 from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_request
 from .sampler.penalties import has_occurrence_penalty
+from .sampler.watermark import request_carries_watermark
 
 
 def queued_prompt_length(item: "RequestQueueItem") -> int:
@@ -264,6 +267,17 @@ def _helix_context_positions(
     return positions, padding_len
 
 
+def helix_max_slice_len(input_len: int, cp_size: int, tokens_per_block: int) -> int:
+    """The length of the largest prompt slice a CP rank holds, as ``_helix_context_positions`` splits it."""
+    num_blocks = -(-input_len // tokens_per_block)
+    padding_len = -input_len % tokens_per_block
+    return max(
+        len(range(rank, num_blocks, cp_size)) * tokens_per_block
+        - (padding_len if (num_blocks - 1) % cp_size == rank else 0)
+        for rank in range(cp_size)
+    )
+
+
 def _helix_context_arrays(
     input_token_ids: np.ndarray, cp_rank: int, cp_size: int, tokens_per_block: int
 ) -> tuple[np.ndarray, np.ndarray, int, int]:
@@ -315,6 +329,8 @@ def merge_helix_requests(
     exclude_last_generation_logits: bool,
     *,
     vocab_size: int | None = None,
+    watermark_config: Optional["WatermarkConfig"] = None,
+    drafter_reads_prompt: bool = False,
 ) -> list[LlmRequest]:
     """Merge requests for Helix CP.
 
@@ -328,6 +344,8 @@ def merge_helix_requests(
         cp_size: Total number of CP ranks.
         tokens_per_block: Number of tokens per block.
         exclude_last_generation_logits: Whether to exclude last generation logits.
+        watermark_config: The engine's watermark configuration, if any.
+        drafter_reads_prompt: Whether the drafter reads the prompt ids.
 
     Returns:
         List of LlmRequest objects including child requests.
@@ -363,22 +381,48 @@ def merge_helix_requests(
             vocab_size=vocab_size,
         )
         req.seqlen_this_rank_cp = len(input_ids_this_rank)
-        # The prompt tokens a multi-token stop word ending at the first
-        # generated token can span, which this rank's slice may not hold.
-        tail_len = max((len(word) - 1 for word in req.py_stop_words_list or ()), default=0)
+        # The prompt tokens a multi-token stop or bad word can span, which this
+        # rank's slice may not hold.
+        words = (*(req.py_stop_words_list or ()), *(req.py_bad_words or ()))
+        tail_len = max((len(word) - 1 for word in words), default=0)
         if input_token_ids is None or tail_len == 0:
             prompt_tail: list[int] = []
         else:
             prompt_tail = input_token_ids[max(0, len(input_token_ids) - tail_len) :].tolist()
+        # The whole prompt of a request whose occurrence penalties, no-repeat n-grams,
+        # watermark or drafter read it: every rank reads the same prompt, though each
+        # holds only its slice.
+        helix_prompt = (
+            np.array(input_token_ids, dtype=np.int32)
+            if input_token_ids is not None
+            and (
+                has_occurrence_penalty(req)
+                or req.py_no_repeat_ngram_size
+                or drafter_reads_prompt
+                or request_carries_watermark(watermark_config, req)
+            )
+            else None
+        )
         # The children hold this rank's slice too; give them the whole length.
         for request in (req, *req.child_requests):
             request.total_input_len_cp = input_len
             request.py_helix_prompt_tail = prompt_tail
+            if helix_prompt is not None:
+                request.py_helix_prompt = helix_prompt
         req_with_children.append(req)
         if req.child_requests:
             req_with_children.extend(req.child_requests)
 
     return req_with_children
+
+
+def helix_shards_prompt(cp_config: dict, is_disagg: bool) -> bool:
+    """Whether ``merge_requests`` slices the prompt of every request across the CP ranks.
+
+    Disaggregated Helix does, whatever the request type. Aggregated Helix keeps the
+    full prompt on every rank.
+    """
+    return cp_config.get("cp_type") == CpType.HELIX and is_disagg
 
 
 @nvtx_range("merge_requests")
@@ -392,6 +436,8 @@ def merge_requests(
     track_unique_tokens: bool = True,
     *,
     vocab_size: int | None = None,
+    watermark_config: Optional["WatermarkConfig"] = None,
+    drafter_reads_prompt: bool = False,
 ) -> list[LlmRequest]:
     """Merge RequestQueueItems to LlmRequests based on CP configuration.
 
@@ -411,6 +457,8 @@ def merge_requests(
             disaggregated Helix slices the prompt per rank; aggregated Helix
             keeps the full prompt on every rank.
         track_unique_tokens: Whether the requests keep the unique tokens block reuse keys on.
+        watermark_config: The engine's watermark configuration, if any.
+        drafter_reads_prompt: Whether the drafter reads the prompt ids.
 
     Returns:
         List of LlmRequest objects.
@@ -421,7 +469,7 @@ def merge_requests(
     if "cp_type" in cp_config:
         cp_type = cp_config["cp_type"]
         if cp_type == CpType.HELIX:
-            if is_disagg:
+            if helix_shards_prompt(cp_config, is_disagg):
                 return merge_helix_requests(
                     new_requests,
                     cp_rank=cp_rank,
@@ -429,6 +477,8 @@ def merge_requests(
                     tokens_per_block=cp_config["tokens_per_block"],
                     exclude_last_generation_logits=exclude_last_generation_logits,
                     vocab_size=vocab_size,
+                    watermark_config=watermark_config,
+                    drafter_reads_prompt=drafter_reads_prompt,
                 )
             return merge_requests_to_llm_requests(
                 new_requests, exclude_last_generation_logits, vocab_size=vocab_size

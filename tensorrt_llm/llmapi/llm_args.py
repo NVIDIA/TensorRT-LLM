@@ -9734,6 +9734,15 @@ _TORCH_LLMARGS_REMOVED_ARG_CHECKS: Dict[str, Callable[[Any], None]] = {
 TORCH_LLMARGS_REMOVED_ARGS = frozenset(_TORCH_LLMARGS_REMOVED_ARG_CHECKS)
 
 
+def speculation_reads_prompt(spec: object) -> bool:
+    """Whether the drafter of ``spec`` reads the prompt ids during generation."""
+    # AUTO resolves to the SA drafter when the executor is created.
+    return isinstance(
+        spec,
+        (SADecodingConfig, NGramDecodingConfig, SaveHiddenStatesDecodingConfig,
+         AutoDecodingConfig)) or getattr(spec, "sa_config", None) is not None
+
+
 def generation_prompt_readers(
         args: 'TorchLlmArgs',
         *,
@@ -9755,11 +9764,8 @@ def generation_prompt_readers(
         args.enable_return_routed_experts,
         "context parallelism":
         not allow_context_parallelism and args.context_parallel_size > 1,
-        # AUTO resolves to the SA drafter when the executor is created.
         "the SA / NGram / AUTO drafters":
-        isinstance(spec, (SADecodingConfig, NGramDecodingConfig,
-                          SaveHiddenStatesDecodingConfig, AutoDecodingConfig))
-        or getattr(spec, "sa_config", None) is not None,
+        speculation_reads_prompt(spec),
         # V1 can replay a paused request's prefill from its prompt ids.
         "KV cache manager V1":
         args.kv_cache_config.use_kv_cache_manager_v2 is False,
@@ -10642,6 +10648,103 @@ class TorchLlmArgs(BaseLlmArgs):
                 "kv_cache_config.enable_kv_pool_rebalance=True because CSA2 pool "
                 "views and captured decode descriptors are fixed at cache-manager "
                 "construction time.")
+        return self
+
+    def serves_disaggregated_helix(self) -> bool:
+        """Whether each CP rank holds only a slice of the prompt of every request."""
+        return (self.context_parallel_size > 1 and self.cp_config is not None
+                and self.cp_config.cp_type == CpType.HELIX
+                and self.cache_transceiver_config is not None
+                and self.cache_transceiver_config.backend is not None)
+
+    @model_validator(mode="after")
+    def reject_speculation_switches_on_disaggregated_helix(
+            self) -> 'TorchLlmArgs':
+        """Refuse the settings that turn speculation off within a request there.
+
+        A Helix rank then places the next token by its decode steps alone, which
+        skips the draft tokens it accepted.
+        """
+        spec = self.speculative_config
+        if spec is None or not self.serves_disaggregated_helix():
+            return self
+        switches = {
+            "speculative_config.max_concurrency":
+            spec.max_concurrency is not None,
+            "speculative_config.draft_len_schedule":
+            spec.draft_len_schedule is not None,
+            "speculative_config.acceptance_rate_threshold":
+            bool(spec.acceptance_rate_window_size)
+            and spec.acceptance_rate_threshold is not None,
+        }
+        for switch, enabled in switches.items():
+            if enabled:
+                raise ValueError(
+                    f"{switch} is not supported on a disaggregated Helix "
+                    "server, because turning speculation off within a request "
+                    "misplaces its next token there.")
+        # The executor refuses it when "auto" resolves to V1.
+        if self.kv_cache_config.use_kv_cache_manager_v2 is False:
+            raise ValueError(
+                "Speculative decoding on KV cache manager V1 "
+                "(speculative_config) is not supported on a disaggregated "
+                "Helix server, where a CP rank that holds no KV for a decode "
+                "step still rewinds its rejected draft tokens.")
+        return self
+
+    @model_validator(mode="after")
+    def reject_prompt_readers_on_disaggregated_helix(self) -> 'TorchLlmArgs':
+        """Refuse the features that read a prompt on a disaggregated Helix server.
+
+        Each CP rank there holds only its slice of the prompt of every request.
+        """
+        if not self.serves_disaggregated_helix():
+            return self
+        kv = self.kv_cache_config
+        if kv.enable_block_reuse and "enable_block_reuse" not in kv.model_fields_set:
+            reuse_options = {
+                "kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens":
+                kv.block_reuse_config.swa_endpoint_rewind_tokens > 0,
+                "kv_cache_config.block_reuse_config.enable_branch_snapshot":
+                kv.block_reuse_config.enable_branch_snapshot,
+                "kv_cache_config.disk_keep_copy_after_restore":
+                kv.disk_keep_copy_after_restore,
+                "kv_cache_config.disk_write_through":
+                kv.disk_write_through,
+            }
+            for option, enabled in reuse_options.items():
+                if enabled:
+                    raise ValueError(
+                        f"{option} is not supported on a disaggregated Helix "
+                        "server, because it needs KV cache block reuse, which "
+                        "such a server turns off.")
+            logger.warning(
+                "Disabling KV cache block reuse on a disaggregated Helix "
+                "server, where each CP rank holds only a slice of the prompt.")
+            self.kv_cache_config.enable_block_reuse = False
+        features = {
+            "Saving hidden states (SaveHiddenStatesDecodingConfig)":
+            isinstance(self.speculative_config, SaveHiddenStatesDecodingConfig),
+            "Routed-expert capture (enable_return_routed_experts)":
+            self.enable_return_routed_experts,
+            "KV cache block reuse (kv_cache_config.enable_block_reuse)":
+            self.kv_cache_config.enable_block_reuse,
+            "A KV cache connector (kv_connector_config)":
+            self.kv_connector_config is not None,
+            # V1 evicts a generation request back to its prefill, which a rank
+            # would run over its slice.
+            "Evicting requests on KV cache manager V1 "
+            "(scheduler_config.capacity_scheduler_policy MAX_UTILIZATION)":
+            self.kv_cache_config.use_kv_cache_manager_v2 is False
+            and self.scheduler_config.capacity_scheduler_policy
+            == CapacitySchedulerPolicy.MAX_UTILIZATION,
+        }
+        for feature, enabled in features.items():
+            if enabled:
+                raise ValueError(
+                    f"{feature} is not supported on a disaggregated Helix "
+                    "server, where each CP rank holds only a slice of the "
+                    "prompt.")
         return self
 
     @model_validator(mode="after")

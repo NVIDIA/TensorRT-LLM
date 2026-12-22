@@ -5516,6 +5516,7 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
     seen = {}
     stub._cancel_queued_requests = types.MethodType(PyExecutor._cancel_queued_requests, stub)
     stub._stage_postlaunch_items = types.MethodType(PyExecutor._stage_postlaunch_items, stub)
+    stub._helix_prompt_readers = types.MethodType(PyExecutor._helix_prompt_readers, stub)
     stub._fetch_and_enqueue_requests = lambda waiting_queue, live, **kw: seen.update(live=live)
 
     def _pop(waiting_queue, total_num_active_requests, all_ranks_num_active_requests):
@@ -5611,6 +5612,7 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         "_pop_from_waiting_queue",
         "_cancel_queued_requests",
         "_stage_postlaunch_items",
+        "_helix_prompt_readers",
     ):
         setattr(stub, name, types.MethodType(getattr(PyExecutor, name), stub))
     live = []

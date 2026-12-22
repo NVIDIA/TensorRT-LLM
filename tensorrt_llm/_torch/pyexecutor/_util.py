@@ -127,6 +127,7 @@ from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
 from .runtime_hooks import runtime_hooks_of
 from .sampler import TorchSampler
 from .sampler.penalties import PenaltyStore
+from .sampler.watermark import watermark_history_len
 from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
                         KVCacheV2Scheduler, MultimodalEagerEncoderScheduler,
                         MultimodalScheduler, SimpleScheduler,
@@ -531,6 +532,14 @@ def get_kv_cache_manager_cls(
                 "kv_cache_config.use_kv_cache_manager_v2=True; the V1-family "
                 "hybrid managers do not implement per-token verify-group "
                 "bookkeeping.")
+        # A disaggregated Helix rank holds only its slice of each prompt, and
+        # the V1-family hybrid managers index recurrent state by that slice.
+        if (model_config.mapping is not None
+                and model_config.mapping.has_cp_helix() and is_disagg
+                and not use_v2):
+            raise ValueError(
+                "Disaggregated Helix with a hybrid Mamba / linear-attention "
+                "model requires kv_cache_config.use_kv_cache_manager_v2=True.")
 
         # Kimi uses KimiK3HybridCacheManager with or without reuse when
         # use_kv_cache_manager_v2=True, the KvCacheConfig default. V1 can
@@ -6436,6 +6445,16 @@ def create_py_executor_resources(
         logger.warning(
             "scheduler_config.context_chunk_cap applies only to the KV cache "
             "manager V2 scheduler; it is ignored.")
+    if (not isinstance(kv_cache_manager, KVCacheManagerV2) and is_disagg
+            and mapping.has_cp_helix() and scheduler_config is not None
+            and scheduler_config.capacity_scheduler_policy
+            == CapacitySchedulerPolicy.MAX_UTILIZATION):
+        # TorchLlmArgs refuses it when V1 is set explicitly; this covers "auto".
+        raise ValueError(
+            "Evicting requests on KV cache manager V1 (scheduler_config."
+            "capacity_scheduler_policy MAX_UTILIZATION) is not supported on a "
+            "disaggregated Helix server, where each CP rank holds only a slice "
+            "of the prompt.")
     if isinstance(kv_cache_manager, KVCacheManagerV2):
         # V2: interleaved scheduler handles both capacity and budget
         draft_kv_cache_manager = resources.get(
@@ -6762,6 +6781,7 @@ def create_torch_sampler_args(
     enable_speculative_beam_history_d2h: bool,
     max_num_sequences: int,
     watermark_config=None,
+    watermark_max_seq_len: Optional[int] = None,
 ):
     # The sampler's per-slot state is indexed by sequence slots, so it must
     # be sized identically to the executor's slot pool.
@@ -6780,6 +6800,7 @@ def create_torch_sampler_args(
         enable_async_worker=enable_async_worker,
         enable_speculative_beam_history_d2h=enable_speculative_beam_history_d2h,
         watermark_config=watermark_config,
+        watermark_max_seq_len=watermark_max_seq_len,
     )
 
 
@@ -6813,6 +6834,10 @@ def instantiate_sampler(
         enable_speculative_beam_history_d2h,
         max_num_sequences=max_num_sequences,
         watermark_config=getattr(llm_args, "watermark_config", None),
+        watermark_max_seq_len=watermark_history_len(
+            engine.max_seq_len, mapping,
+            is_disagg_enabled(
+                getattr(llm_args, "cache_transceiver_config", None))),
     )
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):

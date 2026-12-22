@@ -336,6 +336,10 @@ def _run_create_py_executor(
     ctx_chunk_configs: list | None = None,
     kv_cache_creator_cls: type[_DummyKvCacheCreator] = _DummyKvCacheCreator,
     is_mla_model: bool = True,
+    spec_factory_calls: list | None = None,
+    speculative_config: object | None = None,
+    disaggregated_helix: bool = False,
+    spec_configs: list | None = None,
 ) -> tuple[bool, bool, bool]:
     """Execute create_py_executor with mocked dependencies and return MLA runtime flags.
 
@@ -357,6 +361,10 @@ def _run_create_py_executor(
         ctx_chunk_configs: Optional list that receives the executor chunk config.
         kv_cache_creator_cls: Mock cache creator, including optional capacity estimation.
         is_mla_model: Whether the model uses MLA.
+        spec_factory_calls: Optional list that receives the speculative resource factory's calls.
+        speculative_config: Optional speculative config the deployment sets.
+        disaggregated_helix: Whether the server is a disaggregated Helix server.
+        spec_configs: Optional list that receives the speculative config the model engine gets.
 
     Returns:
         Tuple of (kv_cache_reuse_flag, runtime_cache_reuse_flag,
@@ -366,6 +374,8 @@ def _run_create_py_executor(
     llm_args.attn_backend = attn_backend
     llm_args.cache_transceiver_config = cache_transceiver_config
     llm_args.enable_chunked_prefill = enable_chunked_prefill
+    llm_args.speculative_config = speculative_config
+    llm_args.serves_disaggregated_helix = lambda: disaggregated_helix
     fake_mapping = SimpleNamespace(
         rank=0,
         world_size=1,
@@ -390,8 +400,13 @@ def _run_create_py_executor(
     monkeypatch.setattr(
         py_executor_creator, "instantiate_sampler", lambda *args, **kwargs: SimpleNamespace()
     )
+
+    def _get_spec_resource_manager(*args: object, **kwargs: object) -> None:
+        if spec_factory_calls is not None:
+            spec_factory_calls.append((args, kwargs))
+
     monkeypatch.setattr(
-        py_executor_creator, "get_spec_resource_manager", lambda *args, **kwargs: None
+        py_executor_creator, "get_spec_resource_manager", _get_spec_resource_manager
     )
     monkeypatch.setattr(py_executor_creator, "get_spec_drafter", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -414,6 +429,8 @@ def _run_create_py_executor(
     )
 
     def _create_model_engine(**kwargs):
+        if spec_configs is not None:
+            spec_configs.append(kwargs["spec_config"])
         return _DummyModelEngine(
             attn_runtime_features=kwargs["attn_runtime_features"],
             kv_cache_quant_algo=kv_cache_quant_algo,
@@ -467,6 +484,52 @@ def _run_create_py_executor(
         py_executor.model_engine.attn_runtime_features.cache_reuse,
         py_executor.model_engine.attn_runtime_features.chunked_prefill,
     )
+
+
+def test_spec_resource_manager_receives_the_kv_cache_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The speculative resources are sized for the KV cache manager the executor holds."""
+    built = []
+
+    class _RecordingKvCacheCreator(_DummyKvCacheCreator):
+        def build_managers(self, resources: dict, estimating_kv_cache: bool) -> None:
+            super().build_managers(resources, estimating_kv_cache)
+            built.append(resources[ResourceManagerType.KV_CACHE_MANAGER])
+
+    calls = []
+    _run_create_py_executor(
+        monkeypatch,
+        sm_version=90,
+        kv_cache_quant_algo=QuantAlgo.NO_QUANT,
+        is_mla_model=False,
+        kv_cache_creator_cls=_RecordingKvCacheCreator,
+        spec_factory_calls=calls,
+    )
+    assert len(calls) == 1
+    assert calls[0][1]["kv_cache_manager"] is built[-1]
+
+
+@pytest.mark.parametrize("disaggregated_helix", [False, True])
+def test_auto_speculation_keeps_speculation_on_on_a_disaggregated_helix_server(
+    monkeypatch: pytest.MonkeyPatch, disaggregated_helix: bool
+) -> None:
+    """AUTO caps the batch size that speculates, except on a disaggregated Helix server, where
+    turning speculation off within a request misplaces its next token."""
+    from tensorrt_llm.llmapi.llm_args import AutoDecodingConfig
+
+    spec_configs = []
+    _run_create_py_executor(
+        monkeypatch,
+        sm_version=90,
+        kv_cache_quant_algo=QuantAlgo.NO_QUANT,
+        is_mla_model=False,
+        speculative_config=AutoDecodingConfig(),
+        disaggregated_helix=disaggregated_helix,
+        spec_configs=spec_configs,
+    )
+    assert spec_configs[-1].decoding_type == "SA"
+    assert spec_configs[-1].max_concurrency == (None if disaggregated_helix else 32)
 
 
 @pytest.mark.parametrize("requires_encoder_features", [False, True])

@@ -29,7 +29,7 @@ import torch
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.executor import FinishReason
 
-from ..llm_request import LlmRequest
+from ..llm_request import LlmRequest, prompt_tail_history
 from .ops.triton import (
     MAX_FUSED_ELEMENTS_PER_REQUEST,
     compact_stop_words,
@@ -43,6 +43,23 @@ __all__ = ["FinishReasonsHandler"]
 class _StopWordAllocation(NamedTuple):
     request: LlmRequest
     tensor: torch.Tensor
+
+
+def _pending_first_gen_tokens(request: LlmRequest, beam: int) -> list[int]:
+    """The context server's first token of ``beam`` when ``request`` does not hold it yet.
+
+    The executor admits a generation-only request to the sampler before it appends
+    that token, and the token reaches the stop-word history only through this.
+    """
+    if not request.is_generation_only_request or request.get_num_tokens(beam) != (
+        request.py_orig_prompt_len
+    ):
+        return []
+    params = request.context_phase_params
+    first_gen_tokens = params.first_gen_tokens if params is not None else None
+    if not first_gen_tokens or beam >= len(first_gen_tokens):
+        return []
+    return [first_gen_tokens[beam]]
 
 
 class FinishReasonsHandler:
@@ -265,6 +282,8 @@ class FinishReasonsHandler:
             )
             # The first sampling step shifts by one before appending new tokens.
             for beam, tokens in enumerate(request.get_tokens()[: self._max_beam_width]):
+                tokens = prompt_tail_history(request, beam, tokens)
+                tokens = [*tokens, *_pending_first_gen_tokens(request, beam)]
                 count = min(max_length - 1, len(tokens))
                 if count:
                     history[max_length - count : max_length, beam] = torch.tensor(

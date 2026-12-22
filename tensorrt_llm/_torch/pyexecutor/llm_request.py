@@ -1026,6 +1026,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
     if TYPE_CHECKING:
         py_first_gen_tokens: list[int]
+        py_helix_prompt: np.ndarray
         py_helix_prompt_tail: list[int]
         py_kv_reuse_poisoned: bool
         py_mrope_delta_cache_slot: int | None
@@ -2348,6 +2349,47 @@ def rewind_context_after_cache_drop(request: LlmRequest,
     request.estimated_reusable_tokens = 0
     request.py_ctx_pre_resize_cap = None
     request.py_draft_ctx_pre_resize_cap = None
+
+
+def prompt_tail_history(request: LlmRequest,
+                        beam_idx: int,
+                        tokens: Optional[List[int]] = None) -> List[int]:
+    """The tokens of ``beam_idx`` that a multi-token stop or bad word is matched against.
+
+    A disaggregated Helix rank holds only its slice of the prompt, so the prompt
+    part is the tail ``merge_helix_requests`` keeps, the same on every rank.
+    ``tokens`` is ``request.get_tokens(beam_idx)`` when the caller holds it.
+    """
+    if tokens is None:
+        tokens = request.get_tokens(beam_idx)
+    helix_tail = getattr(request, "py_helix_prompt_tail", None)
+    if helix_tail is None:
+        return tokens
+    return [*helix_tail, *tokens[request.py_orig_prompt_len:]]
+
+
+def whole_token_history(request: LlmRequest, beam_idx: int) -> List[int]:
+    """The tokens of ``beam_idx``, the whole prompt plus the generated tokens.
+
+    A disaggregated Helix rank holds only its slice of the prompt, so the prompt
+    part is the one ``merge_helix_requests`` keeps (``py_helix_prompt``).
+    """
+    tokens = request.get_tokens(beam_idx)
+    helix_prompt = getattr(request, "py_helix_prompt", None)
+    if helix_prompt is None:
+        return tokens
+    history = helix_prompt.tolist()
+    history += tokens[request.py_orig_prompt_len:]
+    return history
+
+
+def whole_token_count(request: LlmRequest, beam_idx: int) -> int:
+    """The length of ``whole_token_history(request, beam_idx)``."""
+    num_tokens = request.get_num_tokens(beam_idx)
+    helix_prompt = getattr(request, "py_helix_prompt", None)
+    if helix_prompt is None:
+        return num_tokens
+    return num_tokens + len(helix_prompt) - request.py_orig_prompt_len
 
 
 def get_draft_token_length(request: LlmRequest) -> int:

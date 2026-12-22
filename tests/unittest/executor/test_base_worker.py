@@ -50,7 +50,8 @@ from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig, TorchLlmArgs,
+                                          UserProvidedDecodingConfig)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
 
@@ -465,6 +466,48 @@ def cp_worker(monkeypatch: pytest.MonkeyPatch) -> BaseWorker:
     return worker
 
 
+def _generation_only_params() -> Any:
+    """The parameters of a generation-only request, the one type a Helix generation server admits."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    return DisaggregatedParams(request_type="generation_only",
+                               first_gen_tokens=[1],
+                               ctx_request_id=5)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "prompt_len,expected", [(20, 4), (27, 0)],
+    ids=["largest_slice_sets_the_budget", "largest_slice_fills_max_seq_len"])
+def test_helix_v1_budget_counts_the_largest_slice(cp_worker: BaseWorker,
+                                                  prompt_len: int,
+                                                  expected: int) -> None:
+    """The Helix V1 budget leaves max_seq_len room on the rank with the most prompt.
+
+    Helix hands out whole blocks of 8, so one of 2 ranks holds 12 of 20 prompt
+    tokens, or 16 of 27.
+    """
+    worker = cp_worker
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={
+                                 "cp_type": "HELIX",
+                                 "tokens_per_block": 8
+                             })
+    worker.engine.kv_cache_manager = None
+    request = GenerationRequest(prompt_token_ids=[1] * prompt_len,
+                                sampling_params=SamplingParams(),
+                                disaggregated_params=_generation_only_params())
+    if expected == 0:
+        with pytest.raises(RequestRejectedError, match="context length"):
+            worker.submit(request)
+        worker.engine.enqueue_request.assert_not_called()
+        return
+    worker.submit(request)
+    assert worker.engine.enqueue_request.call_args.args[
+        0].max_tokens == expected
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "cp_type,use_v2,prompt_len,max_tokens,expected",
@@ -490,7 +533,9 @@ def test_cp_generation_budget_at_sequence_limit(cp_worker: BaseWorker,
         spec=KVCacheManagerV2) if use_v2 else None
     request = GenerationRequest(
         prompt_token_ids=[1] * prompt_len,
-        sampling_params=SamplingParams(max_tokens=max_tokens))
+        sampling_params=SamplingParams(max_tokens=max_tokens),
+        disaggregated_params=_generation_only_params()
+        if cp_type == "HELIX" else None)
     if expected == 0:
         with pytest.raises(RequestRejectedError) as error:
             worker.submit(request)
@@ -2120,3 +2165,158 @@ def test_enqueue_wraps_invalid_disaggregated_params_as_request_error() -> None:
     assert gen_item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
     assert gen_item.request.context_phase_params is not None
     assert gen_item.request.context_phase_params.req_id == 7
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "request_type",
+    [None, "context_and_generation", "context_only", "generation_only"],
+    ids=[
+        "no_disaggregated_params", "context_and_generation", "context_only",
+        "generation_only"
+    ])
+def test_disaggregated_helix_worker_serves_only_generation_only_requests(
+        request_type: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Helix worker with a cache transceiver slices the prompt of every request.
+
+    The request passes BaseWorker.submit and then the executor's merge. A slice
+    cannot be prefilled, so only a generation-only request is admitted.
+    """
+    from tensorrt_llm._torch.pyexecutor.request_utils import (
+        helix_shards_prompt, merge_requests)
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, queue = _make_disagg_worker(kv_cache_transceiver=object())
+    worker.llm_args = None
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={
+                                 "cp_type": "HELIX",
+                                 "tokens_per_block": 2
+                             })
+    generation_only = request_type == "generation_only"
+    prompt = [1, 2, 3, 4, 5, 6, 7, 8]
+    params = None if request_type is None else DisaggregatedParams(
+        request_type=request_type,
+        first_gen_tokens=[9] if generation_only else None,
+        ctx_request_id=5 if generation_only else None)
+    request = GenerationRequest(prompt,
+                                SamplingParams(max_tokens=2, end_id=0),
+                                disaggregated_params=params)
+    if not generation_only:
+        with pytest.raises(RequestRejectedError, match="only generation_only"):
+            worker.submit(request)
+        assert queue.get_request_queue_size() == 0
+        # Admitted anyway, the request would be sliced like the others.
+        monkeypatch.setattr(worker, "_check_disaggregated_helix_generation",
+                            lambda request: None)
+    worker.submit(request)
+    item = queue.request_queue.get_nowait()
+    cp_config = worker.mapping.cp_config
+    assert helix_shards_prompt(cp_config, is_disagg=True)
+    slices = [
+        merge_requests([item],
+                       cp_config=cp_config,
+                       cp_rank=cp_rank,
+                       cp_size=2,
+                       exclude_last_generation_logits=False,
+                       is_disagg=True)[0].get_tokens(0) for cp_rank in range(2)
+    ]
+    assert slices == [[1, 2, 5, 6], [3, 4, 7, 8]]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "sampling, request_type, helix, rejected",
+    [
+        ({}, "generation_only", True, None),
+        ({
+            "logits_processor": lambda *args: None
+        }, "generation_only", True, "Logits post-processors"),
+        ({
+            "apply_batched_logits_processor": True
+        }, "generation_only", True, "Logits post-processors"),
+        ({
+            "exclude_input_from_output": False
+        }, "generation_only", True, "exclude_input_from_output=False"),
+        ({
+            "use_beam_search": True,
+            "best_of": 2,
+            "n": 2
+        }, "generation_only", True, "Beam search"),
+        # The schedule raises the beam width above best_of.
+        ({
+            "use_beam_search": True,
+            "beam_width_array": [1, 2]
+        }, "generation_only", True, "Beam search"),
+        ("user_provided_drafter", "generation_only", True,
+         "A user-provided drafter"),
+        # The native sampling config rejects it with a RuntimeError.
+        ({
+            "length_penalty": -1.0
+        }, "generation_only", True, ""),
+        # The merger slices these too, and a slice cannot be prefilled.
+        ({}, "context_only", True, "A disaggregated Helix server serves only"),
+        ({}, "context_and_generation", True,
+         "A disaggregated Helix server serves only"),
+        ({}, None, True, "A disaggregated Helix server serves only"),
+        # Without a cache transceiver Helix runs aggregated and keeps the prompt.
+        ({
+            "logits_processor": lambda *args: None
+        }, None, "aggregated", None),
+        ({
+            "logits_processor": lambda *args: None
+        }, "generation_only", False, None),
+    ],
+    ids=[
+        "plain", "logits_processor", "batched_logits_processor",
+        "include_input", "beam_search", "beam_width_array",
+        "user_provided_drafter", "invalid_length_penalty", "helix_context_only",
+        "helix_context_and_generation", "helix_no_disaggregated_params",
+        "aggregated_helix", "generation_only_without_helix"
+    ],
+)
+def test_disaggregated_helix_generation_rejects_whole_prompt_readers(
+        cp_worker: BaseWorker, sampling: dict | str, request_type: str | None,
+        helix: bool | str, rejected: str | None) -> None:
+    """A disaggregated Helix server rejects whole-prompt readers.
+
+    It slices the prompt of every request, so none of its CP ranks holds the
+    whole prompt. A request it cannot build fails as a RequestError, which
+    leaves the worker serving.
+    """
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker = cp_worker
+    worker.mapping = (Mapping(
+        world_size=2, cp_size=2, cp_config={"cp_type": "HELIX"})
+                      if helix else Mapping(world_size=1))
+    worker.engine.kv_cache_manager = None
+    worker.engine.kv_cache_transceiver = (None if helix == "aggregated" else
+                                          object())
+    if sampling == "user_provided_drafter":
+        worker.llm_args = SimpleNamespace(
+            speculative_config=UserProvidedDecodingConfig(max_draft_len=3,
+                                                          drafter=object()))
+        sampling = {}
+    generation_only = request_type == "generation_only"
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2, **sampling),
+        disaggregated_params=None if request_type is None else
+        DisaggregatedParams(request_type=request_type,
+                            first_gen_tokens=[4] if generation_only else None,
+                            ctx_request_id=5 if generation_only else None,
+                            disagg_request_id=5),
+    ).set_id(11)
+    if rejected is None:
+        worker._enqueue_request(request)
+        worker.engine.enqueue_request.assert_called_once()
+        return
+    # A refused feature is a client error. A value the native config rejects is
+    # wrapped as a plain RequestError, as every native construction error is.
+    error = RequestRejectedError if rejected else RequestError
+    with pytest.raises(error, match=f"^{rejected}") as raised:
+        worker._enqueue_request(request)
+    assert isinstance(raised.value, RequestRejectedError) == bool(rejected)
+    worker.engine.enqueue_request.assert_not_called()

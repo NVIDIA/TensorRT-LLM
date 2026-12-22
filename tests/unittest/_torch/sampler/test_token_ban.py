@@ -17,16 +17,25 @@
 min-length EOS suppression) in
 tensorrt_llm/_torch/pyexecutor/sampler/token_ban.py."""
 
+import dataclasses
 from typing import cast
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.request_utils import (
+    merge_helix_requests,
+    merge_requests_to_llm_requests,
+)
 from tensorrt_llm._torch.pyexecutor.sampler.token_ban import (
     OverlappedTokenBanHandler,
     SynchronousTokenBanHandler,
 )
+from tensorrt_llm._torch.speculative.logit_edits import LogitEditState, apply_bad_words
+from tensorrt_llm.bindings import executor as tllme
+from tensorrt_llm.sampling_params import SamplingParams
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -581,3 +590,125 @@ class TestAddMinLengthBans:
         logits = self._run_overlapped([lagging, fresh], pending_steps=[0, 1])
         assert self._banned_cols(logits[0]) == {self.END_ID}
         assert self._banned_cols(logits[1]) == set()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("feature", ["bad_words", "no_repeat_ngram", "no_repeat_trigram"])
+def test_disaggregated_helix_ranks_ban_what_the_whole_prompt_bans(feature: str) -> None:
+    """Each CP rank of a disaggregated Helix generation server holds its own slice of the
+    prompt. A bad word spanning the prompt end is matched against the prompt tail
+    merge_helix_requests keeps, and repeated n-grams against the whole prompt it keeps, so
+    every rank and child bans what the request without Helix bans: on the first step, on
+    the overlap scheduler's stale step, and on later steps of the incremental n-gram index."""
+    vocab_size, cp_size, slot = 16, 4, 1
+    # 7 blocks of 2 tokens over 4 ranks: the slices differ in length and content.
+    prompt = [3, 3, 4, 5, 9, 9, 9, 1, 2, 3, 15, 0, 6]
+    generated = [7, 3]  # received from the context server
+    if feature == "bad_words":
+        # The first word spans the prompt end; the second ends a rank's slice instead. The
+        # fourth spans it on the overlap scheduler's stale step, with 4 still on the device.
+        extra = {"bad_words": [[0, 6, 7, 3, 11], [9, 1, 7, 3, 12], [5], [6, 7, 3, 4, 13]]}
+        sampling = SamplingParams(temperature=1.0, top_k=8, n=2)
+        # (TorchSampler, one-model) bans; the one-model path rejects no_repeat_ngram_size.
+        expected = ({11, 5}, {11, 5})
+        tail = prompt[-4:]
+    elif feature == "no_repeat_ngram":
+        extra = {}
+        sampling = SamplingParams(temperature=1.0, top_k=8, n=2, no_repeat_ngram_size=2)
+        # After the last token 3, the whole sequence holds 3 3, 3 4 and 3 15.
+        expected = ({3, 4, 15}, None)
+        tail = []
+    else:
+        extra = {}
+        sampling = SamplingParams(temperature=1.0, top_k=8, n=2, no_repeat_ngram_size=3)
+        # 7 3 occurs only at the end; the stale and later steps compare with the request.
+        expected = (set(), None)
+        tail = []
+    item = RequestQueueItem(
+        id=1,
+        request=tllme.Request(
+            input_token_ids=prompt,
+            max_tokens=8,
+            sampling_config=sampling._get_sampling_config(),
+            # The generation server admits only generation-only requests.
+            type=tllme.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+            context_phase_params=tllme.ContextPhaseParams(generated[:1], 1, None, None, None, None),
+            **extra,
+        ),
+        child_req_ids=[2],
+    )
+
+    def banned(request: LlmRequest) -> tuple[set[int], set[int] | None]:
+        """The tokens each sampler bans at the request's next step."""
+        for token in generated:
+            request.add_new_token(token, 0)
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.py_seq_slot = slot
+
+        ngram_size = request.py_no_repeat_ngram_size
+        bans = SynchronousTokenBanHandler().generate_ban_list([request], [1], [1], [ngram_size])
+        torch_sampler = set(bans.cols)
+        if ngram_size:
+            return torch_sampler, None
+
+        state = LogitEditState.create(slot_capacity=2, vocab_size=vocab_size, device="cpu")
+        state.observe([request])
+        logits = torch.zeros(1, vocab_size)
+        apply_bad_words(
+            logits,
+            state,
+            torch.tensor([slot]),
+            torch.zeros((1, 0), dtype=torch.int64),
+            torch.zeros((1, 0), dtype=torch.bool),
+        )
+        one_model = set(torch.nonzero(torch.isneginf(logits[0])).flatten().tolist())
+        return torch_sampler, one_model
+
+    def later(request: LlmRequest) -> list[dict]:
+        """The overlap scheduler's stale bans, then the bans of two later decode steps."""
+        ngram_sizes = [request.py_no_repeat_ngram_size]
+        bans = [
+            OverlappedTokenBanHandler().generate_ban_list(
+                [request], [1], [1], ngram_sizes, stale_by_one=[True]
+            )
+        ]
+        handler = SynchronousTokenBanHandler()
+        handler.generate_ban_list([request], [1], [1], ngram_sizes)
+        # One new token, then several at once (accepted drafts).
+        for new_tokens in ([3], [4, 9, 9]):
+            index = handler._ngram_index_caches.get(request)
+            for token in new_tokens:
+                request.add_new_token(token, 0)
+            bans.append(handler.generate_ban_list([request], [1], [1], ngram_sizes))
+            if ngram_sizes[0] and len(new_tokens) == 1:
+                # One new token extends the n-gram index in place instead of rebuilding it.
+                assert index is not None
+                assert handler._ngram_index_caches[request].tokens is index.tokens
+        # A speculative rollback retracts generated tokens only, so the index is rebuilt
+        # from the whole prompt without the retracted windows.
+        request.set_generated_tokens([[*generated, 3, 4]])
+        bans.append(handler.generate_ban_list([request], [1], [1], ngram_sizes))
+        return [dataclasses.asdict(ban) for ban in bans]
+
+    (unsliced, _) = merge_requests_to_llm_requests([item], exclude_last_generation_logits=False)
+    assert banned(unsliced) == expected
+    expected_later = later(unsliced)
+    # After the rollback to ... 7 3 3 4 the prompt's 4 5 (and 3 4 5) still bans 5; the
+    # retracted 4 9 does not ban 9.
+    assert set(expected_later[-1]["cols"]) == {5}
+
+    slices = set()
+    for cp_rank in range(cp_size):
+        requests = merge_helix_requests(
+            [item],
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            tokens_per_block=2,
+            exclude_last_generation_logits=False,
+        )
+        slices.add(tuple(requests[0].get_tokens(0)))
+        for request in requests:
+            assert request.py_helix_prompt_tail == tail
+            assert banned(request) == expected
+            assert later(request) == expected_later
+    assert len(slices) == cp_size

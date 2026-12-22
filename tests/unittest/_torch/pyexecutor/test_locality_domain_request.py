@@ -206,8 +206,14 @@ def test_fetch_new_requests_avoids_input_token_ids_list_materialization():
         stub._fetch_and_enqueue_requests = lambda _wq, _live, **kw: None
         stub._pop_from_waiting_queue = lambda _wq, _active, _states: ([item], {})
         stub._stage_postlaunch_items = lambda items: items
-        with patch("tensorrt_llm._torch.pyexecutor.py_executor.merge_requests", return_value=[]):
+        readers = {"watermark_config": object(), "drafter_reads_prompt": True}
+        stub._helix_prompt_readers = lambda: readers
+        with patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.merge_requests", return_value=[]
+        ) as merge:
             PyExecutor._fetch_new_requests(stub, SimpleNamespace(), [])
+        # The engine features that read the whole prompt reach the Helix merge.
+        assert readers.items() <= merge.call_args.kwargs.items()
         return req, item, picked
 
     req1, item1, picked1 = _run(num_domains=1)

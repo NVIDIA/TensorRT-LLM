@@ -1217,7 +1217,12 @@ def _create_py_executor(
     spec_config = llm_args.speculative_config
     if spec_config is not None and spec_config.decoding_type == "AUTO":
         from tensorrt_llm._torch.speculative import suggest_spec_config
-        spec_config = suggest_spec_config(max_batch_size)
+
+        # Turning speculation off within a request misplaces its next token on
+        # a disaggregated Helix rank, so AUTO keeps it on at every batch size.
+        spec_config = suggest_spec_config(
+            max_batch_size,
+            cap_concurrency=not llm_args.serves_disaggregated_helix())
 
     if not llm_args.disable_overlap_scheduler and spec_config is not None:
         if not spec_config.spec_dec_mode.support_overlap_scheduler():
@@ -1946,7 +1951,10 @@ def _create_py_executor(
     # to provide a resource manager if required.
 
     with allocation_scope(ExecutorMemoryType.SPEC_RESOURCES):
-        spec_resource_manager = get_spec_resource_manager(model_engine)
+        spec_resource_manager = get_spec_resource_manager(
+            model_engine,
+            kv_cache_manager=resources.get(
+                ResourceManagerType.KV_CACHE_MANAGER))
     if spec_resource_manager is not None:
         resources[
             ResourceManagerType.SPEC_RESOURCE_MANAGER] = spec_resource_manager
