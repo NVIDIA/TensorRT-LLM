@@ -15,10 +15,12 @@
 import os
 import pickle
 import sys
+import tempfile
 import traceback
 from unittest.mock import patch
 
 import cloudpickle
+import pynvml
 import pytest
 import torch
 from mpi4py import MPI
@@ -42,6 +44,7 @@ from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.nccl_window_tensor_scope import \
     discard_nccl_window_tensor_outputs
+from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -53,6 +56,76 @@ MPI.pickle.__init__(
 
 # needed since we reuse the mpi executor pool, first test running will leak a thread
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+
+def _run_twoshot_fallback_warning(_):
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(world_size=2, tp_size=2, rank=rank)
+    x = torch.full((1, 128), rank + 1, device="cuda", dtype=torch.bfloat16)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with tempfile.TemporaryFile() as log_file:
+        stdout_fd, stderr_fd = os.dup(1), os.dup(2)
+        try:
+            os.dup2(log_file.fileno(), 1)
+            os.dup2(log_file.fileno(), 2)
+            for _ in range(2):
+                allreduce = AllReduce(mapping,
+                                      strategy=AllReduceStrategy.TWOSHOT,
+                                      dtype=x.dtype)
+                outputs = [allreduce(x) for _ in range(4)]
+                torch.cuda.synchronize()
+                for output in outputs:
+                    torch.testing.assert_close(output,
+                                               torch.full_like(x, 3),
+                                               rtol=0,
+                                               atol=0)
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(stdout_fd, 1)
+            os.dup2(stderr_fd, 2)
+            os.close(stdout_fd)
+            os.close(stderr_fd)
+        log_file.seek(0)
+        return log_file.read().decode()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2,
+                    reason="Requires at least 2 GPUs for this test")
+@pytest.mark.timeout(180)
+def test_twoshot_fallback_warning_once():
+    if not (torch.cuda.can_device_access_peer(0, 1)
+            and torch.cuda.can_device_access_peer(1, 0)):
+        pytest.skip("Requires peer access between CUDA devices 0 and 1")
+    pynvml.nvmlInit()
+    try:
+        handles = [
+            pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(device))
+            for device in (0, 1)
+        ]
+        for source, destination in ((0, 1), (1, 0)):
+            status = pynvml.nvmlDeviceGetP2PStatus(
+                handles[source], handles[destination],
+                pynvml.NVML_P2P_CAPS_INDEX_NVLINK)
+            if status != pynvml.NVML_P2P_STATUS_OK:
+                pytest.skip("Requires NVLink between CUDA devices 0 and 1")
+    except pynvml.NVMLError_NotSupported:
+        pytest.skip("Requires NVLink topology query support")
+    finally:
+        pynvml.nvmlShutdown()
+
+    worker_env = {
+        "TLLM_LOG_LEVEL": "WARNING",
+        "TLLM_LOG_LEVEL_BY_MODULE": "warning:thop",
+    }
+    # Fresh workers give this test its own process-wide warning state.
+    with MPIPoolExecutor(max_workers=2, env=worker_env) as executor:
+        logs = list(executor.map(_run_twoshot_fallback_warning, range(2)))
+    assert len(logs) == 2
+    for log in logs:
+        assert log.count("TWOSHOT strategy requires seq_len") == 1, log
 
 
 def fp8_quant(input, scale):
