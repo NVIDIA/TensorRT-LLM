@@ -12,9 +12,9 @@ node never share cores, and the plan is reused when the executor loop is entered
 ``TRTLLM_EXECUTOR_THREAD_PIN_RESERVE_TAIL=<k>`` (default 8) leaves the last k physical cores of each NUMA node to
 other processes (e.g. a frontend).
 
-At loop entry, where this module does not pin the executor thread, :func:`executor_thread_has_own_cores` checks once
-whether the thread runs on cores of its own anyway, pinned by the model's hooks before the loop. The answer is
-recorded for the executor's result host waits (``host_completion.set_executor_thread_pinned``).
+At loop entry the executor thread records whether it runs on cores of its own, for its own result host waits
+(``host_completion.set_current_thread_pinned``): yes where this module pins it; where it does not,
+:func:`executor_thread_has_own_cores` checks once whether a pin by the model's hooks before the loop gives it some.
 """
 
 import os
@@ -413,30 +413,6 @@ def _model_pin_opted_out() -> bool:
     return not os.environ.get(PIN_CORES_ENV, "").strip() and not worker_affinity_managed()
 
 
-def will_pin_executor_thread(hooks: object) -> bool:
-    """Whether :func:`arm_executor_thread` will pin the executor thread to cores of its own, before the thread
-    exists: a positive core count (TRTLLM_EXECUTOR_THREAD_PIN_CORES, else the model's
-    ``RuntimeHooks.executor_thread_pin_cores``) that the affinity opt-out does not drop, and a plan that finds this
-    rank free cores. The plan is made here, from the mask the executor thread will start with, and kept, so the loop
-    entry pins the same cores. A plan that raises (an invalid TRTLLM_EXECUTOR_THREAD_PIN_RESERVE_TAIL, say) or finds
-    no free core pins nothing; the loop entry then fails or skips the same way, and logs it."""
-    from .runtime_hooks import RuntimeHooks
-
-    try:
-        ncores = pin_cores(
-            hooks.executor_thread_pin_cores if isinstance(hooks, RuntimeHooks) else 0
-        )
-    except ValueError:
-        return False  # arm_executor_thread warns and pins nothing
-    if ncores <= 0 or _model_pin_opted_out():
-        return False
-    try:
-        dedicated = _plan_executor_pin(ncores, pin_reserve_tail())[0]
-    except (OSError, RuntimeError, ValueError):
-        return False  # arm_executor_thread's pin fails the same way, and warns
-    return bool(dedicated)
-
-
 def _smt_siblings(cpu: int) -> Set[int]:
     """``cpu`` and its SMT siblings (just ``cpu`` when sysfs does not say)."""
     try:
@@ -481,23 +457,22 @@ def executor_thread_has_own_cores() -> bool:
 
 def arm_executor_thread(executor) -> None:
     """Called once on the executor thread at loop entry: pins it to ``pin_cores`` cores (the model's
-    ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set).
-    :func:`will_pin_executor_thread` answers ahead whether it will. Where this pin does not happen (none is asked
-    for, or it fails or pins nothing), the thread may still run on cores of its own, pinned by the model's hooks
-    before the loop. That is checked once (:func:`executor_thread_has_own_cores`) and recorded
-    (host_completion.set_executor_thread_pinned), so the executor's later result waits spin only there."""
-    if not _pin_at_loop_entry(executor):
-        _record_cores_of_its_own()
+    ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set). Then records, for
+    this thread alone (host_completion.set_current_thread_pinned), whether it runs on cores of its own, so its result
+    waits spin only there: yes where this pin happens; where it does not (none is asked for, or it fails or pins
+    nothing), whether a pin by the model's hooks before the loop gives it some (:func:`executor_thread_has_own_cores`,
+    checked once)."""
+    _record_cores_of_its_own(_pin_at_loop_entry(executor))
 
 
-def _record_cores_of_its_own() -> None:
-    """Record whether the executor thread runs on cores of its own where :func:`arm_executor_thread` did not pin it.
-    The check runs only where result waits would sleep (TLLM_HOST_COMPLETION_EVENTS=auto); with 0 they spin anyway,
-    and nothing is read."""
-    from ..host_completion import host_completion_policy, set_executor_thread_pinned
+def _record_cores_of_its_own(pinned: bool) -> None:
+    """Record whether the calling executor thread runs on cores of its own: ``pinned`` where
+    :func:`arm_executor_thread` pinned it, else :func:`executor_thread_has_own_cores`. The check runs only where
+    result waits would sleep (TLLM_HOST_COMPLETION_EVENTS=auto); with 0 they spin anyway, and nothing is read."""
+    from ..host_completion import host_completion_policy, set_current_thread_pinned
 
-    set_executor_thread_pinned(
-        host_completion_policy()["result"] and executor_thread_has_own_cores()
+    set_current_thread_pinned(
+        host_completion_policy()["result"] and (pinned or executor_thread_has_own_cores())
     )
 
 

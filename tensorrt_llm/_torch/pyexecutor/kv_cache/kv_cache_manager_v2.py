@@ -144,7 +144,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager as KVCacheMa
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 from tensorrt_llm.sampling_params import SamplingParams
 
-from ...host_completion import host_completion_blocking, host_completion_event, synchronize_stream
+from ...host_completion import host_completion_event, host_completion_policy, synchronize_stream
 from ..config_utils import (
     get_layer_attention_window,
     kv_cache_head_widths,
@@ -7854,13 +7854,14 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         # Loads wait for this point (wait_allocation_fences) while the allocation stream may still
         # wait on a forward in flight: the executor's own loads in a result wait, as the fallback's
-        # stream wait is, and a connector's load thread in a background wait. An event keeps the
-        # flags it is created with, so where the two differ (a pinned executor thread's result waits
-        # spin), the background waits get their own event, recorded at the same point.
+        # stream wait is, and a connector's load thread in a background wait. Each waiting thread
+        # sleeps or spins on the event as it decides, so one event serves both unless the mode
+        # blocks the two kinds differently; then the background waits get their own event, recorded
+        # at the same point.
         result = host_completion_event("result")
         result.record(self._allocation_stream)
         background = result
-        if host_completion_blocking("background") != host_completion_blocking("result"):
+        if host_completion_policy()["background"] != host_completion_policy()["result"]:
             background = host_completion_event("background")
             background.record(self._allocation_stream)
         ready = {"result": result, "background": background}

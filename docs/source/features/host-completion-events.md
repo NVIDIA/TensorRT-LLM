@@ -52,20 +52,19 @@ during setup.
 Under `auto`, the executor's `result` waits spin where its thread runs on cores
 of its own: no other thread of the process may run on the executor thread's
 CPUs or on their SMT siblings. A sleeping wait there would free no CPU time for
-the process, and spinning keeps the driver's wake out of each step. Whoever
-pinned the thread does not matter:
+the process, and spinning keeps the driver's wake out of each step. Each thread
+chooses when it waits: `result` events are created blocking, the executor
+thread spins on them, and any other thread that waits on one, such as an encoder
+launch thread, sleeps.
 
-- For a pin that `TRTLLM_EXECUTOR_THREAD_PIN_CORES` or a model's
-  `RuntimeHooks.executor_thread_pin_cores` asks for, the pin's plan decides,
-  when the model is loaded.
-- Otherwise, the executor checks each time it enters its loop, after the
-  model's hooks have run. That covers a pin that the model's own hooks make
-  before the loop. The check runs once per loop entry and costs nothing per
-  step.
-
-The check reads this process's threads only, and only once. It cannot see a
-thread created after loop entry. A `result` event created before loop entry
-keeps the flags it was created with.
+The executor thread records whether it runs on cores of its own each time it
+enters its loop, after the model's hooks have run. Whoever pinned it does not
+matter: a pin that `TRTLLM_EXECUTOR_THREAD_PIN_CORES` or a model's
+`RuntimeHooks.executor_thread_pin_cores` asks for, or one that the model's own
+hooks make before the loop. The record is that thread's alone, so each engine in
+a process records its own executor thread. The check runs once per loop entry
+and costs nothing per step. It reads this process's threads only, and only
+once, so it cannot see a thread created after loop entry.
 
 ## Scope
 

@@ -28,10 +28,12 @@ serves:
 ``auto`` (default)
     ``result`` and ``background`` waits block. ``fence`` waits spin, because
     a driver wake can take longer than a short spin. ``result`` waits also spin
-    where the executor thread runs on cores of its own
-    (:func:`set_executor_thread_pinned`): no other thread of the process may
-    use those cores or their SMT siblings, whoever pinned the thread, so a
-    sleeping wait there frees no CPU time for the process.
+    on a thread that runs on cores of its own (:func:`set_current_thread_pinned`):
+    no other thread of the process may use those cores or their SMT siblings,
+    whoever pinned the thread, so a sleeping wait there frees no CPU time for
+    the process. Each thread decides when it waits: an event of a kind that may
+    block is created blocking (:class:`HostCompletionEvent`), and only such a
+    thread spins on it.
 ``0``
     No kind blocks: every event is a default ``torch.cuda.Event``, and
     :func:`synchronize_stream` calls ``Stream.synchronize()``.
@@ -40,9 +42,10 @@ serves:
 import functools
 import os
 import threading
+import time
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Literal, get_args
+from typing import Literal, cast, get_args
 
 import torch
 
@@ -56,8 +59,8 @@ _MODES = {
 }
 
 _tail_events = threading.local()
-# Whether the executor thread runs on cores of its own (set_executor_thread_pinned).
-_executor_thread_pinned = False
+# Whether the calling thread runs on cores of its own (set_current_thread_pinned).
+_this_thread = threading.local()
 
 
 @functools.cache
@@ -72,56 +75,70 @@ def host_completion_policy() -> Mapping[str, bool]:
     return MappingProxyType({kind: kind in blocking for kind in HOST_COMPLETION_KINDS})
 
 
-def set_executor_thread_pinned(pinned: bool) -> None:
-    """Record whether the executor thread runs on cores of its own.
+def set_current_thread_pinned(pinned: bool) -> None:
+    """Record whether the calling thread runs on cores of its own.
 
-    One value serves the process, as the pin does: ``host_stall`` plans one
-    executor-thread pin per process and device, and keeps every other thread of
-    the process off its cores.
+    The record is the calling thread's alone: ``host_stall.arm_executor_thread``
+    makes it on the executor thread at loop entry, and no other thread's waits
+    read it, so a second engine in the process records its own executor thread.
 
-    In ``auto``, the executor's ``result`` waits then spin, as with ``0``:
-    no other thread of the process may use its cores, so a sleeping wait frees
-    no CPU time there. ``background`` waits run on helper threads, which a pin
-    keeps off those cores, so they still sleep. The model engine sets it once
-    the model is loaded, from ``host_stall``'s pin plan
-    (``host_stall.will_pin_executor_thread``), before it creates any ``result``
-    event: an event keeps the flags it is created with. At loop entry,
-    ``host_stall.arm_executor_thread`` sets it again where its own pin does not
-    happen (none is asked for, or it fails or pins nothing): to whether the
-    thread runs on cores of its own anyway, pinned by the model's hooks before
-    the loop (``host_stall.executor_thread_has_own_cores``). Later events and
-    stream waits follow the new value; events created before then keep their
-    flags. A change is logged.
+    In ``auto``, the thread's ``result`` waits then spin, as with ``0``: no other
+    thread of the process may use its cores, so a sleeping wait frees no CPU time
+    there. Its ``background`` waits still sleep, and every other thread keeps the
+    mode's choice. Each wait reads the record, so events created before it follow
+    it too. A change is logged.
 
     Args:
-        pinned: Whether the executor thread runs, or will run, on cores of its own.
+        pinned: Whether the calling thread runs on cores of its own.
     """
-    global _executor_thread_pinned
-    changed = _executor_thread_pinned != bool(pinned)
-    _executor_thread_pinned = bool(pinned)
+    changed = getattr(_this_thread, "pinned", False) != bool(pinned)
+    _this_thread.pinned = bool(pinned)
     if changed and host_completion_policy()["result"]:
         logger.info(
-            "Host-completion events: the executor thread runs on cores of its own, so its "
-            "result waits spin"
-            if _executor_thread_pinned
-            else "Host-completion events: the executor thread has no cores of its own, so its "
-            "result waits sleep"
+            "Host-completion events: this thread runs on cores of its own, so its result waits spin"
+            if pinned
+            else "Host-completion events: this thread has no cores of its own, so its result waits "
+            "sleep"
         )
 
 
 def host_completion_blocking(kind: HostCompletionKind) -> bool:
-    """Return whether host waits of ``kind`` sleep instead of spinning.
+    """Return whether the calling thread's host waits of ``kind`` sleep instead of spinning.
 
     The selected mode decides (:func:`host_completion_policy`), except that
-    ``result`` waits spin where the executor thread runs on cores of its own
-    (:func:`set_executor_thread_pinned`).
+    ``result`` waits spin on a thread that runs on cores of its own
+    (:func:`set_current_thread_pinned`).
 
     Args:
         kind: One of ``"result"``, ``"background"`` or ``"fence"``.
     """
     if kind not in HOST_COMPLETION_KINDS:
         raise ValueError(f"Unknown host-completion kind: {kind!r}")
-    return host_completion_policy()[kind] and not (kind == "result" and _executor_thread_pinned)
+    return host_completion_policy()[kind] and not (
+        kind == "result" and getattr(_this_thread, "pinned", False)
+    )
+
+
+class HostCompletionEvent(torch.cuda.Event):
+    """A blocking CUDA event whose host wait each waiting thread chooses.
+
+    :func:`host_completion_event` makes it from a blocking event
+    (``cudaEventBlockingSync``), so ``synchronize()`` sleeps in the driver,
+    except on a thread whose waits of the event's kind spin
+    (:func:`host_completion_blocking`): there it polls ``query()``, and lets
+    other threads take the GIL between polls. Recording, ``query()``,
+    ``Stream.wait_event()`` and timing are a default event's.
+    """
+
+    _kind: HostCompletionKind
+
+    def synchronize(self) -> None:
+        """Wait on the host until the event completes: sleep, or spin where this thread spins."""
+        if host_completion_blocking(self._kind):
+            super().synchronize()
+            return
+        while not self.query():
+            time.sleep(0)
 
 
 def host_completion_event(
@@ -129,20 +146,35 @@ def host_completion_event(
 ) -> torch.cuda.Event:
     """Create a CUDA event that a host thread will ``synchronize()`` on.
 
+    An event of a kind that may block in the selected mode is a
+    :class:`HostCompletionEvent`, which each thread that waits on it sleeps or
+    spins on as that thread decides. Any other is a default event, which spins.
+
     Args:
         kind: One of ``"result"``, ``"background"`` or ``"fence"``.
         enable_timing: Whether the event also records timing.
         external: Whether the event is recorded inside a captured CUDA graph
             (``torch.cuda.Event(external=True)``).
     """
+    if kind not in HOST_COMPLETION_KINDS:
+        raise ValueError(f"Unknown host-completion kind: {kind!r}")
     flags = {}
     if enable_timing:
         flags["enable_timing"] = True
     if external:
         flags["external"] = True
-    if host_completion_blocking(kind):
-        return torch.cuda.Event(**flags, blocking=True)
-    return torch.cuda.Event(**flags)
+    if not host_completion_policy()[kind]:
+        return torch.cuda.Event(**flags)
+    event = torch.cuda.Event(blocking=True, **flags)
+    # torch.cuda.Event is looked up at each call, so a stand-in for it, such as
+    # a test's, is returned as it is. A CUDA event becomes a HostCompletionEvent,
+    # whose host wait each waiting thread chooses.
+    if type(event) is not HostCompletionEvent.__base__:
+        return event
+    event.__class__ = HostCompletionEvent
+    host_event = cast(HostCompletionEvent, event)
+    host_event._kind = kind
+    return host_event
 
 
 def synchronize_stream(

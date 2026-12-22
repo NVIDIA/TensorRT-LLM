@@ -138,19 +138,20 @@ def test_mode_selects_blocking_kinds(
     ],
     ids=["auto", "auto_pinned", "0_pinned"],
 )
-def test_a_pinned_executor_thread_keeps_its_result_waits_spinning(
+def test_a_pinned_thread_spins_its_result_waits(
     monkeypatch: pytest.MonkeyPatch,
     cuda_event_calls: list[tuple[dict, Mock]],
     mode: str,
     pinned: bool,
     blocking_kinds: set[str],
 ) -> None:
-    """Where the executor thread runs on cores of its own, no other thread may use them, so a
-    sleeping result wait frees no CPU time there: under auto, its result events and stream waits
-    spin, as with the opt-out 0. Helper threads are kept off those cores, so background waits
-    still sleep. Fail-before: every result wait slept under auto, pinned or not."""
+    """Where a thread runs on cores of its own, no other thread may use them, so a sleeping result
+    wait frees no CPU time there: under auto, its result stream waits spin, as with the opt-out 0.
+    Its background waits still sleep. Events are created blocking whatever the creating thread:
+    each waiting thread chooses (the next tests). Fail-before: a pinned executor's result events
+    were created spinning, and a helper thread then spun on them."""
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
-    host_completion.set_executor_thread_pinned(pinned)
+    host_completion.set_current_thread_pinned(pinned)
     assert {kind for kind in HOST_COMPLETION_KINDS if host_completion_blocking(kind)} == (
         blocking_kinds
     )
@@ -159,12 +160,75 @@ def test_a_pinned_executor_thread_keeps_its_result_waits_spinning(
     stream = _stream(7)
     synchronize_stream(stream, "result")
     result_sleeps = "result" in blocking_kinds
+    created_blocking = {"blocking": True} if mode == "auto" else {}
     assert [flags for flags, _ in cuda_event_calls] == [
-        {"blocking": True} if result_sleeps else {},
-        {"blocking": True} if "background" in blocking_kinds else {},
+        created_blocking,
+        created_blocking,
         *([{"blocking": True}] if result_sleeps else []),  # the stream wait's tail event
     ]
     assert stream.synchronize.call_count == int(not result_sleeps)
+
+
+def _on_thread(fn: Callable[[], Any]) -> Any:
+    """Run ``fn`` on a new thread, and return its result or raise its error."""
+    out: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            out["value"] = fn()
+        except BaseException as error:  # noqa: BLE001
+            out["error"] = error
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(timeout=10)
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def test_two_engines_in_one_process_keep_their_own_pins() -> None:
+    """Each executor thread records its own pin at loop entry: a second engine's thread that
+    records no cores of its own leaves the first one's result waits spinning, and the threads
+    that recorded nothing keep sleeping. Fail-before: one flag served the process, and the second
+    engine reset it."""
+
+    def first() -> tuple[bool, bool]:
+        host_completion.set_current_thread_pinned(True)
+        second_blocks = _on_thread(_second_engine)
+        return host_completion_blocking("result"), second_blocks
+
+    def _second_engine() -> bool:
+        host_completion.set_current_thread_pinned(False)
+        return host_completion_blocking("result")
+
+    first_blocks, second_blocks = _on_thread(first)
+    assert (first_blocks, second_blocks) == (False, True)
+    assert host_completion_blocking("result")  # this thread recorded nothing
+
+
+@pytest.mark.parametrize("before_the_pin", [False, True], ids=["after_the_pin", "before_the_pin"])
+def test_the_waiting_thread_chooses_to_spin_or_sleep(
+    monkeypatch: pytest.MonkeyPatch, before_the_pin: bool
+) -> None:
+    """A result event is created blocking, and each thread that waits on it chooses: the executor
+    thread, on cores of its own, polls it, while a helper thread sleeps in the driver. That holds
+    for an event created before the executor thread recorded its pin too. Fail-before: an event
+    kept the flags it was created with, so a helper spun on a pinned executor's event, and the
+    executor slept on one it had created before its pin."""
+    sleep = Mock(name="driver_sleep")
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", sleep)
+    monkeypatch.setattr(torch.cuda.Event, "query", Mock(side_effect=[False, False, True]))
+    event = host_completion_event("result") if before_the_pin else None
+    host_completion.set_current_thread_pinned(True)
+    if event is None:
+        event = host_completion_event("result")
+    assert isinstance(event, host_completion.HostCompletionEvent)
+
+    event.synchronize()  # the executor thread polls: twice not done, then done
+    assert torch.cuda.Event.query.call_count == 3 and sleep.call_count == 0
+    _on_thread(event.synchronize)  # a helper thread sleeps
+    assert torch.cuda.Event.query.call_count == 3 and sleep.call_count == 1
 
 
 def test_unknown_kind_is_rejected() -> None:
@@ -405,7 +469,7 @@ def test_a_sync_debug_run_sees_every_stream_wait(
 
 @pytest.mark.parametrize(
     ("mode", "pinned", "num_events"),
-    [("auto", False, 1), ("auto", True, 2), ("0", True, 1)],
+    [("auto", False, 1), ("auto", True, 1), ("0", True, 1)],
     ids=["auto", "auto_pinned", "0_pinned"],
 )
 def test_allocation_ready_events_follow_the_waiting_thread(
@@ -414,12 +478,11 @@ def test_allocation_ready_events_follow_the_waiting_thread(
     """A context request whose cache was allocated on the side stream gets a ready event there,
     and its loads wait on it while the allocation stream may still wait on a forward in flight. The
     executor's own loads wait in a result wait, as the fallback's stream wait is; a connector's load
-    thread waits off the executor thread, in a background wait. An event keeps the flags it is
-    created with, so where a pinned executor thread's result waits spin, the background waits get
-    their own event, recorded at the same point, and sleep. Fail-before: one result event, which a
-    load thread spun on beside a pinned executor thread."""
+    thread waits off the executor thread, in a background wait. Each waiting thread sleeps or spins
+    on the event as it chooses, so one event serves both, pinned executor or not (no mode blocks
+    the two kinds differently)."""
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
-    host_completion.set_executor_thread_pinned(pinned)
+    host_completion.set_current_thread_pinned(pinned)
     made = []
     monkeypatch.setattr(kv_cache_manager_v2, "host_completion_event", _event_factory(made))
     manager = SimpleNamespace(
@@ -443,11 +506,8 @@ def test_allocation_ready_events_follow_the_waiting_thread(
     result, background = made[0][2], made[-1][2]
     assert manager._allocation_ready == {5: {"result": result, "background": background}}
     recorded = call.record(manager._allocation_stream)
-    if num_events == 2:
-        assert result.mock_calls == [recorded, call.synchronize()]
-        assert background.mock_calls == [recorded, call.synchronize()]
-    else:
-        assert result.mock_calls == [recorded, call.synchronize(), call.synchronize()]
+    assert result is background
+    assert result.mock_calls == [recorded, call.synchronize(), call.synchronize()]
 
 
 def test_the_host_function_drain_waits_on_a_result_event(monkeypatch: pytest.MonkeyPatch) -> None:

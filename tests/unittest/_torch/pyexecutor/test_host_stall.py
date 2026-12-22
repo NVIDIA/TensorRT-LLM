@@ -83,7 +83,7 @@ def test_one_visible_gpu_under_a_shared_mask_skips_the_pin(monkeypatch, _no_nvml
     ],
 )
 @pytest.mark.usefixtures("host_completion_mode")
-def test_the_executor_pin_is_known_before_its_thread_exists(
+def test_the_loop_entry_records_its_own_pin_for_its_result_waits(
     monkeypatch: pytest.MonkeyPatch,
     _no_nvml: None,
     variable: str | None,
@@ -91,12 +91,12 @@ def test_the_executor_pin_is_known_before_its_thread_exists(
     managed: bool,
     pinned: bool,
 ) -> None:
-    """Once the model is loaded, the engine asks whether the executor thread will be pinned, so that
-    its result host waits spin there (host_completion.set_executor_thread_pinned). The answer comes
-    from what arm_executor_thread reads at loop entry, the settings and the pin's plan (here a mask
-    with free cores), and the two agree in every case: a model's request, under the affinity
-    opt-out too, the variable either way, and an invalid variable, which pins nothing.
-    Fail-before: nothing answered before the thread pinned itself."""
+    """At loop entry, arm_executor_thread pins the executor thread as the settings and the pin's plan
+    (here a mask with free cores) say: a model's request, under the affinity opt-out too, the
+    variable either way, and an invalid variable, which pins nothing. Where it pins the thread, it
+    records that for this thread alone (host_completion.set_current_thread_pinned), so its result
+    waits spin."""
+    from tensorrt_llm._torch import host_completion
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
     from tensorrt_llm.llmapi import utils as llmapi_utils
 
@@ -107,41 +107,19 @@ def test_the_executor_pin_is_known_before_its_thread_exists(
         monkeypatch.setenv(host_stall.PIN_CORES_ENV, variable)
     monkeypatch.setattr(llmapi_utils, "worker_affinity_managed", lambda: managed)
     hooks = RuntimeHooks(executor_thread_pin_cores=model_cores)
-    assert host_stall.will_pin_executor_thread(hooks) is pinned
-
     pins: list[int] = []
 
     def pin_executor_thread(
         ncores: int, reserve_tail: int | None = None, stop: threading.Event | None = None
     ) -> tuple:
         pins.append(ncores)
-        return "cpus=0", None
+        return "cpus=0", threading.Thread(target=lambda: None)  # its remask thread, never started
 
     monkeypatch.setattr(host_stall, "pin_executor_thread", pin_executor_thread)
     host_stall.arm_executor_thread(_executor(hooks))
     assert bool(pins) is pinned
-
-
-@pytest.mark.parametrize(
-    ("allowed", "reserve_tail"),
-    [({0, 1}, "8"), ({0, 1, 2, 3}, "eight")],
-    ids=["no_free_core", "invalid_reserve_tail"],
-)
-def test_a_pin_whose_plan_pins_nothing_is_not_predicted(
-    monkeypatch: pytest.MonkeyPatch, _no_nvml: None, allowed: set[int], reserve_tail: str
-) -> None:
-    """The engine's answer is the pin's plan, not its request: a mask of two cores, both in the
-    reserved tail, leaves no core free, and an invalid TRTLLM_EXECUTOR_THREAD_PIN_RESERVE_TAIL
-    fails the plan. Either way the executor thread will not have cores of its own, so the answer
-    is no and its result waits keep sleeping; no plan is kept. Fail-before: any positive core
-    count answered yes, and result waits spun on a thread with no cores of its own."""
-    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-
-    _own_mask(monkeypatch, allowed, reserve_tail)
-    monkeypatch.setenv(host_stall.PIN_CORES_ENV, "2")
-
-    assert host_stall.will_pin_executor_thread(RuntimeHooks()) is False
-    assert host_stall._PIN_STATE == {}
+    if pinned:
+        assert not host_completion.host_completion_blocking("result")
 
 
 @pytest.mark.parametrize("pin", ["fails", "pins_nothing"])
@@ -149,19 +127,14 @@ def test_a_pin_whose_plan_pins_nothing_is_not_predicted(
 def test_a_pin_that_does_not_happen_at_loop_entry_lets_result_waits_sleep(
     monkeypatch: pytest.MonkeyPatch, _no_nvml: None, pin: str
 ) -> None:
-    """The plan found cores, so the engine recorded that the executor thread will be pinned, and
-    its result waits spin under auto. If the pin then fails at loop entry, or finds no core after
-    all, the thread has no cores of its own: arm_executor_thread records that, so result waits
-    from then on sleep. Fail-before: the record stayed, and result waits spun on an unpinned
-    thread."""
+    """If the pin fails at loop entry, or finds no core after all, the thread has no cores of its
+    own: arm_executor_thread records that, so its result waits sleep."""
     from tensorrt_llm._torch import host_completion
     from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 
     _own_mask(monkeypatch, {0, 1, 2, 3})
     monkeypatch.setenv(host_stall.PIN_CORES_ENV, "1")
     hooks = RuntimeHooks()
-    host_completion.set_executor_thread_pinned(host_stall.will_pin_executor_thread(hooks))
-    assert not host_completion.host_completion_blocking("result")
 
     def pin_executor_thread(
         ncores: int, reserve_tail: int | None = None, stop: threading.Event | None = None
@@ -174,46 +147,6 @@ def test_a_pin_that_does_not_happen_at_loop_entry_lets_result_waits_sleep(
     host_stall.arm_executor_thread(_executor(hooks))
 
     assert host_completion.host_completion_blocking("result")
-
-
-def test_the_loop_entry_pins_the_cores_the_prediction_planned(
-    monkeypatch: pytest.MonkeyPatch, _no_nvml: None
-) -> None:
-    """The prediction makes the plan, from the mask the executor thread starts with, and keeps it.
-    The loop entry pins those same cores without planning again, so the two cannot disagree.
-    Fail-before: the prediction made no plan; the loop entry made the first one."""
-    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-
-    reads: list[int] = []
-    pinned: list[set[int]] = []
-
-    def sched_getaffinity(pid: int) -> set[int]:
-        reads.append(pid)
-        return {0, 1, 2, 3}
-
-    _own_mask(monkeypatch, {0, 1, 2, 3})
-    monkeypatch.setattr(host_stall.os, "sched_getaffinity", sched_getaffinity, raising=False)
-    monkeypatch.setattr(
-        host_stall.os,
-        "sched_setaffinity",
-        lambda pid, cpus: pinned.append(set(cpus)),
-        raising=False,
-    )
-    # The remask thread would change the masks of this process's other threads: it returns at once.
-    monkeypatch.setattr(host_stall, "_remask_loop", lambda *args: None)
-    monkeypatch.setenv(host_stall.PIN_CORES_ENV, "2")
-    hooks = RuntimeHooks()
-
-    assert host_stall.will_pin_executor_thread(hooks)
-    assert len(reads) == 1
-    ((planned, *_),) = host_stall._PIN_STATE.values()
-
-    executor = _executor(hooks)
-    host_stall.arm_executor_thread(executor)
-    executor._pin_remask_thread.join(timeout=5)
-
-    assert pinned == [planned] == [{2, 3}]
-    assert len(reads) == 1
 
 
 # The executor thread's TID, and eight CPUs in SMT pairs (0, 1), (2, 3), (4, 5), (6, 7).

@@ -33,15 +33,15 @@ def host_completion_mode(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin ``TLLM_HOST_COMPLETION_EVENTS`` to ``auto`` for one test, whatever the environment says.
 
     The mode is read once per process, so the cache is cleared at setup and again at teardown. A
-    test that wants ``0`` sets the variable before its first read. The executor thread counts as
-    not pinned, whatever a model engine built earlier in the process recorded, and stream waits
+    test that wants ``0`` sets the variable before its first read. Every thread counts as not
+    pinned, whatever an executor loop entered earlier in the process recorded, and stream waits
     start with no tail events from earlier tests.
     """
     from tensorrt_llm._torch import host_completion
     from tensorrt_llm._torch.host_completion import host_completion_policy
 
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "auto")
-    monkeypatch.setattr(host_completion, "_executor_thread_pinned", False)
+    monkeypatch.setattr(host_completion, "_this_thread", threading.local())
     monkeypatch.setattr(host_completion, "_tail_events", threading.local())
     host_completion_policy.cache_clear()
     yield
