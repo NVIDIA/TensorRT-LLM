@@ -49,6 +49,9 @@ class ErgoReasoningParser(BaseReasoningParser):
     removes the text of `<ctrl100>` and `<eos>` outside frames, but keeps
     any text that follows. If the request sets `ignore_eos`, the parser
     stops at the first of these markers outside a frame.
+    This cutoff is applied during response parsing. Generation still
+    follows the engine's stopping criteria, and completion token counts
+    include tokens whose text the parser suppresses.
 
     `needs_raw_special_tokens` makes the serving layer decode with
     `skip_special_tokens=False`: the markers are special tokens and decode
