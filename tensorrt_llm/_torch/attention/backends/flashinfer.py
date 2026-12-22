@@ -228,6 +228,17 @@ def decode_tensor_cores_override() -> Optional[bool]:
     return _TENSOR_CORE_OVERRIDES[value]
 
 
+def _multi_item_position_stride(raw_lens: list[int],
+                                graph_stride: int | None) -> int:
+    stride = int(max(raw_lens) if graph_stride is None else graph_stride)
+    # FA2 and FA3 compute each row's offset in elements with uint32 arithmetic.
+    if (len(raw_lens) - 1) * stride > 0xFFFFFFFF:
+        raise ValueError(
+            "FlashInfer multi-item mask row offset exceeds uint32 for "
+            f"{len(raw_lens)} requests with stride {stride}.")
+    return stride
+
+
 @dataclass(kw_only=True, frozen=True)
 class FlashInferMultiItemParams:
     """Multi-item scoring related parameters for FlashInfer APIs.
@@ -1740,10 +1751,9 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             sum(req_part_lens[1:]) + len(req_part_lens)
             for req_part_lens in multi_item_part_lens
         ]
-        token_pos_in_items_len = self._multi_item_cuda_graph_stride
-        if token_pos_in_items_len is None:
-            token_pos_in_items_len = max(token_pos_in_items_raw_lens)
-        else:
+        token_pos_in_items_len = _multi_item_position_stride(
+            token_pos_in_items_raw_lens, self._multi_item_cuda_graph_stride)
+        if self._multi_item_cuda_graph_stride is not None:
             assert self.seq_lens is not None
             padded_seq_lens = [
                 parts[0] + raw_len
