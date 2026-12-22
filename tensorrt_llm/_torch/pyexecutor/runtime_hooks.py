@@ -645,11 +645,6 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - lean_request_admission: admission's token-range check; request
     # admission is the executor's.
     lean_request_admission: bool = False
-    # Every AUTO-strategy AllReduce takes the native size and world-size heuristic instead of the autotuned tactic
-    # (see distributed.ops.set_allreduce_size_heuristic). Set process-wide by every executor from its model's hooks.
-    # MV2-EXCEPTION(modelcore): engine communication - allreduce_size_heuristic: the AllReduce strategy choice of
-    # shared layers; armed by the executor before warmup.
-    allreduce_size_heuristic: bool = False
     # Never mix context chunks and generation rows in one step: a step that would carry both runs the context chunks
     # alone (with the whole token budget) and the generation rows run in the next step, which is decode-only. Passed
     # to the KV cache manager V2 scheduler. Refused with a KV cache connector that moves KV under attention DP.

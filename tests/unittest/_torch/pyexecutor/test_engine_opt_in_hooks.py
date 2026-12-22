@@ -12,7 +12,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.distributed import ops as distributed_ops
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor._util import validate_no_mix_steps
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
@@ -22,8 +21,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     PyExecutor,
-    _arm_runtime_opt_ins,
-    _disarm_allreduce_size_heuristic,
     _num_inflight_kv_sends,
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -359,25 +356,6 @@ def test_the_dspark_next_input_override_gets_the_rows_or_declines():
     stock = worker._prepare_next_new_tokens(*args)
     # Row 0 is batch row 1 with 3 accepted (its last 23), row 1 is batch row 0 with 2 accepted (its last 12).
     assert stock.tolist() == torch.cat([torch.tensor([[23], [12]]), drafts], dim=1).tolist()
-
-
-# ---- allreduce_size_heuristic --------------------------------------------------------------------
-
-
-def test_the_allreduce_heuristic_is_armed_only_by_the_opt_in(monkeypatch):
-    monkeypatch.setattr(distributed_ops, "_ALLREDUCE_SIZE_HEURISTIC", False)
-
-    _arm_runtime_opt_ins(RuntimeHooks())
-    assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
-    _arm_runtime_opt_ins(RuntimeHooks(allreduce_size_heuristic=True))
-    assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is True
-    # A later executor whose model does not opt in turns it back off.
-    _arm_runtime_opt_ins(RuntimeHooks())
-    assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
-    # An executor whose model arms none of the runtime opt-ins disarms it too.
-    _arm_runtime_opt_ins(RuntimeHooks(allreduce_size_heuristic=True))
-    _disarm_allreduce_size_heuristic()
-    assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
 
 
 # ---- lean_request_admission ----------------------------------------------------------------------

@@ -925,29 +925,15 @@ def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
     """Arm the process-wide features ``hooks`` opt into; return whether to arm
     the late-compile detector after warmup.
 
-    All are off for a model that declares none: the SM107 MXFP8 GEMM
+    Both are off for a model that declares neither: the SM107 MXFP8 GEMM
     tactic table (the GEMM runner does not know the model, so it is armed
-    here), the AllReduce size heuristic (the AllReduce modules of shared
-    layers do not know the model either) and the late-compile detector.
+    here) and the late-compile detector.
     """
     if hooks.mxfp8_pinned_tactics:
         # Imported on use: only an opted-in model needs the table.
         from tensorrt_llm._torch.custom_ops import mxfp8_cute_pinned_tactics
         mxfp8_cute_pinned_tactics.arm()
-    # Process-wide; see distributed.ops.set_allreduce_size_heuristic.
-    from tensorrt_llm._torch.distributed import ops as distributed_ops
-    distributed_ops.set_allreduce_size_heuristic(hooks.allreduce_size_heuristic)
     return hooks.late_compile_detect
-
-
-def _disarm_allreduce_size_heuristic() -> None:
-    """Turn the process-wide AllReduce size heuristic off, for an executor whose
-    model opts into none of `_arm_runtime_opt_ins`'s features.
-
-    CUDA graphs already captured keep the strategy they captured.
-    """
-    from tensorrt_llm._torch.distributed import ops as distributed_ops
-    distributed_ops.set_allreduce_size_heuristic(False)
 
 
 def _request_flag(request, name: str) -> bool:
@@ -1561,11 +1547,8 @@ class PyExecutor:
                 f"<= {self.first_content_emit_iters} (stream_interval "
                 f"{self.stream_interval}), rank {self.dist.rank}")
         self._late_compile_detect = False
-        if (model_hooks.mxfp8_pinned_tactics or model_hooks.late_compile_detect
-                or model_hooks.allreduce_size_heuristic):
+        if model_hooks.mxfp8_pinned_tactics or model_hooks.late_compile_detect:
             self._late_compile_detect = _arm_runtime_opt_ins(model_hooks)
-        else:
-            _disarm_allreduce_size_heuristic()
         if model_hooks.ctx_batch_wait_skip:
             self._ctx_batch_wait_skip = _ctx_batch_wait_skip_enabled(
                 model_hooks)
