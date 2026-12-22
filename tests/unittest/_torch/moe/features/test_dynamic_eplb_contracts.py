@@ -865,10 +865,26 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
     assert executor._terminal_model_engines == ()
 
     # When another open executor exists in the process, process-wide shared buffers stay live.
+    # Staggered multi-device close: GPU 0 closes while GPU 1 is still live (skipping process-wide
+    # release), then GPU 1 closes last and must clear CSA2FlashInfer workspaces across all devices
+    # (device_index=None) rather than only GPU 1.
     events.clear()
     live_executors[0] = True
-    executor.release_rank_local_caches()
-    assert events == [("cache", 3, 99), ("o_a", 3, None)]
+    executor_dev0 = executor_cls()
+    executor_dev0.execution_stream = SimpleNamespace(
+        device=SimpleNamespace(index=0), cuda_stream=11
+    )
+    executor_dev0.release_rank_local_caches()
+    assert events == [("cache", 0, 11), ("o_a", 0, None)]
+
+    events.clear()
+    live_executors[0] = False
+    executor_dev1 = executor_cls()
+    executor_dev1.execution_stream = SimpleNamespace(
+        device=SimpleNamespace(index=1), cuda_stream=22
+    )
+    executor_dev1.release_rank_local_caches()
+    assert events == [("cache", 1, 22), ("o_a", 1, None), ("shared_act",), ("csa2_fi", None)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):

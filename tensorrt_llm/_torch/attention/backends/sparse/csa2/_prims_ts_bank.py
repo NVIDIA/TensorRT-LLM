@@ -562,8 +562,27 @@ _RESERVED_OWNER_BYTES = 256 << 20
 
 
 def clear_retired_main_arenas(arenas: dict) -> None:
-    """Release retired selection-bank and owner-slot allocations after CUDA graphs are cleared."""
+    """Release retired selection-bank and owner-slot allocations after CUDA graphs are cleared.
+
+    Synchronizes each CUDA device with non-empty retired arenas before dropping references so
+    asynchronously queued graph replays finish before PyTorch's caching allocator reuses them.
+    """
     from tensorrt_llm._torch.memory_buffer_utils import release_guard
+
+    retired_devices: set[torch.device] = set()
+    for key, value in list(arenas.items()):
+        if (
+            isinstance(key, tuple)
+            and len(key) >= 2
+            and key[0] in (_RETIRED_RECORDS_CACHE_KEY, _RETIRED_OWNERS_CACHE_KEY)
+            and value
+        ):
+            device = key[1]
+            if isinstance(device, torch.device) and device.type == "cuda":
+                retired_devices.add(device)
+
+    for device in retired_devices:
+        torch.cuda.synchronize(device)
 
     with release_guard():
         for key in list(arenas.keys()):
