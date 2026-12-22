@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Split-boundary coefficients of up to 8 rows in one CUDA-core launch.
+"""Split-boundary coefficients of up to 8 rows in one launch.
 
 Use TF32-rounded weights to match DeepGEMM's TF32 mixer, or the original FP32 weights to match
 an FP32 FMA mixer. With TF32 weights, BF16 products are exact in FP32; accumulation order can
@@ -31,7 +31,8 @@ Int32, Int64, Uint32, Float32 = cutlass.Int32, cutlass.Int64, cutlass.Uint32, cu
 MULT = 4
 MIXES = 24  # pre (4) + post (4) + comb (16)
 PART = MIXES + 1  # floats per token and CTA partial: the mixes, then the sum of squares
-COLUMNS = 256  # residual columns per CTA
+COLUMNS = 256  # residual columns per FMA CTA
+TF32_COLUMNS = 640  # 32 CTAs at 4 x 5120, each warp consumes 80 columns
 WARPS = 8
 MAX_ROWS = 8
 NEG_LOG2E = "0fBFB8AA3B"
@@ -258,16 +259,83 @@ def _ticket(addr, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _weight4(addr, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>"),
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.v4.f32 {$0,$1,$2,$3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def _residual4(addr, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(i32, i32)>"),
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.ca.v2.u32 {$0,$1}, [$2];",
+        "=r,=r,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    words = [Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip)) for i in range(2)]
+    parts = [v for word in words for v in (word << 16, word & Uint32(0xFFFF0000))]
+    return tuple(
+        Float32(llvm.bitcast(T.f32(), v.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)) for v in parts
+    )
+
+
+@dsl_user_op
+def _mma8(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, *, loc=None, ip=None):
+    inputs = [
+        llvm.bitcast(T.i32(), v.ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+        for v in (a0, a1, a2, a3, b0, b1)
+    ]
+    acc = [v.ir_value(loc=loc, ip=ip) for v in (c0, c1, c2, c3)]
+    result = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(f32, f32, f32, f32)>"),
+        inputs + acc,
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};",
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
 class MhcCoefficientFmaKernel:
-    """``(pre, post, comb)`` of ``rows`` tokens from the residual ``[rows, 4 * hidden]``: a CTA per
-    256 columns; the last CTA to arrive sums the partials in CTA order and runs bigfuse's tail.
+    """``(pre, post, comb)`` of ``rows`` tokens from the residual ``[rows, 4 * hidden]``: the last CTA
+    sums the partials in CTA order and computes the coefficients.
     With ``release`` set, dependents may launch once every CTA has passed the dependency wait."""
 
-    def __init__(self, rows: int, hidden: int, sinkhorn_iters: int, use_pdl: bool):
+    def __init__(
+        self,
+        rows: int,
+        hidden: int,
+        sinkhorn_iters: int,
+        use_pdl: bool,
+        columns: int = COLUMNS,
+    ):
         assert 1 <= rows <= MAX_ROWS and self.supports(hidden) and sinkhorn_iters >= 1
         self.rows = rows
         self.k = MULT * hidden
-        self.ctas = self.k // COLUMNS
+        assert columns == COLUMNS or (columns == TF32_COLUMNS and rows == 6 and hidden == 5120)
+        self.columns = columns
+        self.ctas = self.k // columns
         self.sums = rows * PART  # (token, value) sums of the last CTA, one thread each
         self.sinkhorn_iters = sinkhorn_iters
         self.use_pdl = use_pdl
@@ -336,14 +404,11 @@ class MhcCoefficientFmaKernel:
         post_mult: Float32,
         release: Int32,
     ):
-        M = self.rows
-        K = self.k
         NS = self.sums
         tid = cute.arch.thread_idx()[0]
         cta = cute.arch.block_idx()[0]
         warp = tid // 32
         lane = tid % 32
-        k0 = cta * COLUMNS + lane
         res_addr = residual.iterator.toint()
         part_addr = partials.iterator.toint()
         counter_addr = counter.iterator.toint()
@@ -353,51 +418,19 @@ class MhcCoefficientFmaKernel:
         s_sum = smem.allocate_tensor(Float32, cute.make_layout(MAX_ROWS * PART), 16)
         s_ticket = smem.allocate_tensor(Int32, cute.make_layout(1), 16)
 
-        w = cute.make_rmem_tensor(cute.make_layout((3, 8), stride=(8, 1)), Float32)
-        x = cute.make_rmem_tensor(cute.make_layout((M, 8), stride=(8, 1)), Float32)
         v = cute.make_rmem_tensor(cute.make_layout(self.ctas), Float32)
-        # Weights are read after the wait: read before it, they slow the producer they overlap.
-        if cutlass.const_expr(self.use_pdl):
-            griddepcontrol_wait()
-            if release != Int32(0):
-                # The dependents' griddepcontrol.wait covers every prerequisite grid, this one too.
-                griddepcontrol_launch_dependents()
-        w_addr = weight.iterator.toint()
-        for j in cutlass.range_constexpr(3):
-            for i in cutlass.range_constexpr(8):
-                w[j, i] = _ld_weight(w_addr + Int64(4) * (Int64(3 * warp + j) * K + k0 + 32 * i))
         if tid < MIXES:
             s_hc[tid] = _ld_weight(base.iterator.toint() + Int64(4) * Int64(tid))
         if (tid >= MIXES) & (tid < MIXES + 3):
             s_hc[tid] = _ld_weight(scale.iterator.toint() + Int64(4) * Int64(tid - MIXES))
 
-        for r in cutlass.range_constexpr(M):
-            for i in cutlass.range_constexpr(8):
-                x[r, i] = _ld_bf16(res_addr + Int64(2) * (Int64(r) * K + k0 + 32 * i))
-        for r in cutlass.range_constexpr(M):
-            zero = _zero()
-            a0 = zero
-            a1 = zero
-            a2 = zero
-            sq = zero
-            for i in cutlass.range_constexpr(8):
-                xi = x[r, i]
-                a0 = _fma(xi, w[0, i], a0)
-                a1 = _fma(xi, w[1, i], a1)
-                a2 = _fma(xi, w[2, i], a2)
-                sq = _fma(xi, xi, sq)
-            for o in cutlass.range_constexpr(5):
-                a0 = _add(a0, _shfl_xor(a0, 16 >> o))
-                a1 = _add(a1, _shfl_xor(a1, 16 >> o))
-                a2 = _add(a2, _shfl_xor(a2, 16 >> o))
-                sq = _add(sq, _shfl_xor(sq, 16 >> o))
-            if lane == 0:
-                p = part_addr + Int64(4) * ((Int64(cta) * M + r) * PART + 3 * warp)
-                _st_f32(p, a0)
-                _st_f32(p + Int64(4), a1)
-                _st_f32(p + Int64(8), a2)
-                if warp == 0:
-                    _st_f32(p + Int64(4 * MIXES), sq)
+        if cutlass.const_expr(self.columns == TF32_COLUMNS):
+            s_mix = smem.allocate_tensor(Float32, cute.make_layout(WARPS * NS), 16)
+            self.tf32_partials(
+                cta, tid, warp, lane, weight.iterator.toint(), res_addr, part_addr, release, s_mix
+            )
+        else:
+            self.fma_partials(cta, warp, lane, weight, res_addr, part_addr, release)
 
         cute.arch.sync_threads()
         if tid == 0:
@@ -427,6 +460,114 @@ class MhcCoefficientFmaKernel:
                 )
             if tid == 0:
                 _st_s32(counter_addr, Int32(0))  # the next launch's ticket
+
+    @cute.jit
+    def fma_partials(self, cta, warp, lane, weight, res_addr, part_addr, release):
+        M = self.rows
+        K = self.k
+        k0 = cta * COLUMNS + lane
+        w = cute.make_rmem_tensor(cute.make_layout((3, 8), stride=(8, 1)), Float32)
+        x = cute.make_rmem_tensor(cute.make_layout((M, 8), stride=(8, 1)), Float32)
+        # Weights are read after the wait: read before it, they slow the producer they overlap.
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_wait()
+            if release != Int32(0):
+                # The dependents' griddepcontrol.wait covers every prerequisite grid, this one too.
+                griddepcontrol_launch_dependents()
+        w_addr = weight.iterator.toint()
+        for j in cutlass.range_constexpr(3):
+            for i in cutlass.range_constexpr(8):
+                w[j, i] = _ld_weight(w_addr + Int64(4) * (Int64(3 * warp + j) * K + k0 + 32 * i))
+        for r in cutlass.range_constexpr(M):
+            for i in cutlass.range_constexpr(8):
+                x[r, i] = _ld_bf16(res_addr + Int64(2) * (Int64(r) * K + k0 + 32 * i))
+        for r in cutlass.range_constexpr(M):
+            zero = _zero()
+            a0 = zero
+            a1 = zero
+            a2 = zero
+            sq = zero
+            for i in cutlass.range_constexpr(8):
+                xi = x[r, i]
+                a0 = _fma(xi, w[0, i], a0)
+                a1 = _fma(xi, w[1, i], a1)
+                a2 = _fma(xi, w[2, i], a2)
+                sq = _fma(xi, xi, sq)
+            for o in cutlass.range_constexpr(5):
+                a0 = _add(a0, _shfl_xor(a0, 16 >> o))
+                a1 = _add(a1, _shfl_xor(a1, 16 >> o))
+                a2 = _add(a2, _shfl_xor(a2, 16 >> o))
+                sq = _add(sq, _shfl_xor(sq, 16 >> o))
+            if lane == 0:
+                p = part_addr + Int64(4) * ((Int64(cta) * M + r) * PART + 3 * warp)
+                _st_f32(p, a0)
+                _st_f32(p + Int64(4), a1)
+                _st_f32(p + Int64(8), a2)
+                if warp == 0:
+                    _st_f32(p + Int64(4 * MIXES), sq)
+
+    @cute.jit
+    def tf32_partials(self, cta, tid, warp, lane, weight_addr, res_addr, part_addr, release, s_mix):
+        """Two 16x8x8 TF32 MMAs per K step. Only constant weights can load before the PDL wait."""
+        M = self.rows
+        K = self.k
+        NS = self.sums
+        group = lane // 4
+        token = (lane % 4) * 2
+        row = group % M
+        start = cta * TF32_COLUMNS + warp * (TF32_COLUMNS // WARPS) + (lane % 4) * 4
+        w_addr = weight_addr + Int64(4) * (Int64(group) * K + start)
+        x_addr = res_addr + Int64(2) * (Int64(row) * K + start)
+        a0, a1, a2, a3 = _zero(), _zero(), _zero(), _zero()
+        b0, b1, b2, b3 = _zero(), _zero(), _zero(), _zero()
+        # Each lane loads four adjacent K values. Apply the same permutation to both
+        # operands so each pair of MMA operations covers all 16 columns.
+        for j in cutlass.range_constexpr(TF32_COLUMNS // (WARPS * 16)):
+            lo = _weight4(w_addr + Int64(4 * 16 * j))
+            mid = _weight4(w_addr + Int64(4 * (16 * j + K * 8)))
+            hi = _weight4(w_addr + Int64(4 * (16 * j + K * 16)))
+            if cutlass.const_expr(j == 0 and self.use_pdl):
+                griddepcontrol_wait()
+                if release != Int32(0):
+                    griddepcontrol_launch_dependents()
+            values = _residual4(x_addr + Int64(2 * 16 * j))
+            for t in cutlass.range_constexpr(2):
+                k = t * 2
+                a0, a1, a2, a3 = _mma8(
+                    lo[k], mid[k], lo[k + 1], mid[k + 1], values[k], values[k + 1], a0, a1, a2, a3
+                )
+                b0, b1, b2, b3 = _mma8(
+                    hi[k],
+                    values[k],
+                    hi[k + 1],
+                    values[k + 1],
+                    values[k],
+                    values[k + 1],
+                    b0,
+                    b1,
+                    b2,
+                    b3,
+                )
+        # The second MMA computes eight mixer rows and X @ X.T. Keep only the
+        # diagonal of the Gram matrix for the six sums of squares.
+        idx = warp * NS + token * PART + group
+        if token < M:
+            s_mix[idx] = a0
+            s_mix[idx + PART] = a1
+            s_mix[idx + 8] = a2
+            s_mix[idx + 8 + PART] = a3
+            s_mix[idx + 16] = b0
+            s_mix[idx + 16 + PART] = b1
+            if group == token:
+                s_mix[warp * NS + token * PART + MIXES] = b2
+            if group == token + 1:
+                s_mix[warp * NS + (token + 1) * PART + MIXES] = b3
+        cute.arch.sync_threads()
+        if tid < NS:
+            tot = s_mix[tid]
+            for w in cutlass.range_constexpr(1, WARPS):
+                tot = _add(tot, s_mix[w * NS + tid])
+            _st_f32(part_addr + Int64(4) * (Int64(cta) * NS + tid), tot)
 
     @cute.jit
     def token_tail(
@@ -517,6 +658,12 @@ def fma_counter(device) -> torch.Tensor:
     return torch.zeros(1, dtype=torch.int32, device=device)
 
 
+MhcCoefficientFmaKernel.kernel.set_name_prefix(
+    MhcCoefficientFmaKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
 _COMPILED = set()
 
 
@@ -562,8 +709,8 @@ def _carveout_at_load():
 
 
 @functools.cache
-def _compile(rows: int, hidden: int, sinkhorn_iters: int, use_pdl: bool):
-    kernel = MhcCoefficientFmaKernel(rows, hidden, sinkhorn_iters, use_pdl)
+def _compile(rows: int, hidden: int, sinkhorn_iters: int, use_pdl: bool, columns: int):
+    kernel = MhcCoefficientFmaKernel(rows, hidden, sinkhorn_iters, use_pdl, columns)
     with _carveout_at_load():
         fn = cute.compile(
             kernel,
@@ -584,18 +731,37 @@ def _compile(rows: int, hidden: int, sinkhorn_iters: int, use_pdl: bool):
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--opt-level 2 --enable-tvm-ffi",
         )
-    _COMPILED.add((rows, hidden, sinkhorn_iters, use_pdl))
+    _COMPILED.add((rows, hidden, sinkhorn_iters, use_pdl, columns))
     return fn
 
 
-def compile_all(hidden: int, sinkhorn_iters: int) -> None:
+def _columns(rows: int, hidden: int, sinkhorn_iters: int, tf32_device: torch.device | None) -> int:
+    if (
+        tf32_device is not None
+        and rows == 6
+        and hidden == 5120
+        and sinkhorn_iters == 20
+        and torch.cuda.get_device_capability(tf32_device) == (10, 3)
+    ):
+        return TF32_COLUMNS
+    return COLUMNS
+
+
+def compile_all(
+    hidden: int, sinkhorn_iters: int, *, tf32_device: torch.device | None = None
+) -> None:
+    """Pass the weight device only when the caller prepares TF32 weights."""
     for rows in range(1, MAX_ROWS + 1):
-        _compile(rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL)
+        columns = _columns(rows, hidden, sinkhorn_iters, tf32_device)
+        _compile(rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL, columns)
 
 
-def compiled(rows: int, hidden: int, sinkhorn_iters: int) -> bool:
-    """Whether ``mhc_coefficients_fma`` is compiled for this variant (not allowed in capture)."""
-    return (rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL) in _COMPILED
+def compiled(
+    rows: int, hidden: int, sinkhorn_iters: int, *, tf32_device: torch.device | None = None
+) -> bool:
+    """Both release points use the same compiled kernel."""
+    columns = _columns(rows, hidden, sinkhorn_iters, tf32_device)
+    return (rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL, columns) in _COMPILED
 
 
 def mhc_coefficients_fma(
@@ -610,18 +776,22 @@ def mhc_coefficients_fma(
     sinkhorn_iters,
     counter,
     release_after_wait: bool = False,
+    *,
+    tf32_weight: bool = False,
 ):
     """``(pre, post, comb)`` of a boundary from its BF16 residual ``[M, 4 * hidden]`` (``M <= 8``);
     ``weight`` is FP32 with the reference mixer's precision (``prepare_fma_weight`` for TF32),
     and ``counter`` is ``fma_counter``'s. ``release_after_wait``
     lets dependents launch from the dependency wait on, for consumers that read the coefficients
-    after their own wait."""
+    after their own wait. Set tf32_weight only for weights from prepare_fma_weight."""
     rows, k = residual.shape
     dev = residual.device
-    kernel = _compile(rows, k // MULT, sinkhorn_iters, TRTLLM_ENABLE_PDL)
+    hidden = k // MULT
+    columns = _columns(rows, hidden, sinkhorn_iters, dev if tf32_weight else None)
+    kernel = _compile(rows, hidden, sinkhorn_iters, TRTLLM_ENABLE_PDL, columns)
     pre, post = torch.empty(2, rows, MULT, dtype=torch.float32, device=dev)
     comb = torch.empty(rows, MULT * MULT, dtype=torch.float32, device=dev)
-    partials = torch.empty(k // COLUMNS, rows, PART, dtype=torch.float32, device=dev)
+    partials = torch.empty(k // columns, rows, PART, dtype=torch.float32, device=dev)
     kernel(
         residual,
         weight,

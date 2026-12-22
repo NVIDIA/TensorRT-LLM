@@ -4476,6 +4476,79 @@ def test_sm103_mhc_coef_exact_and_cuda_graph(num_tokens: int):
 
 
 @requires_cuda
+def test_sm103_mhc_tf32_cuda_graph() -> None:
+    """Replay a split boundary with new inputs and check both coefficient release points."""
+    from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_coefficient_fma import mhc_coefficients_fma
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_coefficients import (
+        hc_coefficients_fma,
+        hc_fma_state,
+    )
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("The six-row TF32 kernel requires an SM103 GPU")
+    hidden = V41_REAL_HIDDEN_SIZE
+    rows = 6
+    module = _build_mhc(hidden, seed=11)
+    x, residual, post, comb, pre, norm = _split_inputs(rows)
+    weight, counter = hc_fma_state(module.fn, hidden, module.sinkhorn_iters)
+
+    def v2(res: torch.Tensor, release: bool) -> tuple[torch.Tensor, ...]:
+        return hc_coefficients_fma(
+            res,
+            weight,
+            counter,
+            module.scale,
+            module.base,
+            module.mult,
+            module.sinkhorn_iters,
+            module.norm_eps,
+            module.eps,
+            module.post_mult_value,
+            release_after_wait=release,
+        )
+
+    def produce() -> torch.Tensor:
+        return mhc_post_collapse_norm(x, residual, post, comb, pre, norm, module.norm_eps)[0]
+
+    def consume(res: torch.Tensor, coeffs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        gates, update, matrix = coeffs
+        return mhc_post_collapse_norm(x, res, update, matrix, gates, norm, module.norm_eps)
+
+    # Warm up the boundary kernels before capture.
+    current = produce()
+    consume(current, v2(current, False))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        current = produce()
+        attn = v2(current, True)
+        boundary = consume(current, attn)
+        ffn = v2(current, False)
+
+    for seed in (19, 23):
+        residual.copy_(_residual(rows, hidden, seed=seed))
+        graph.replay()
+        assert counter.item() == 0
+        eager = produce()
+        baseline = mhc_coefficients_fma(
+            eager.flatten(1),
+            weight,
+            module.scale,
+            module.base,
+            module.norm_eps,
+            module.eps,
+            module.eps,
+            module.post_mult_value,
+            module.sinkhorn_iters,
+            counter,
+        )
+        for got, other, want in zip(ffn, attn, baseline, strict=True):
+            torch.testing.assert_close(got, want.view_as(got), rtol=5e-5, atol=1e-6)
+            assert torch.equal(got, other)
+        for got, want in zip(boundary, consume(eager, ffn), strict=True):
+            assert torch.equal(got, want)
+
+
+@requires_cuda
 @pytest.mark.parametrize("num_tokens", [1, 6, 24, 48])
 @pytest.mark.parametrize("fold_kind", ["plain", "shared_add", "bf16"])
 def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
