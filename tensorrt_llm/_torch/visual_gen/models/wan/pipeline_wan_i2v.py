@@ -527,6 +527,7 @@ class WanImageToVideoPipeline(BasePipeline):
             guidance_scale_2 = None
 
         self.validate_resolution(height, width, num_frames)
+        self.validate_parallel_vae_resolution(height, width)
 
         if num_frames % self.vae_scale_factor_temporal != 1:
             logger.warning(
