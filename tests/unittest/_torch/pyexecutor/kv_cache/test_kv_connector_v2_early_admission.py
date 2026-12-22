@@ -27,7 +27,6 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
-from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2
 from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy
 
 pytestmark = pytest.mark.cpu_only
@@ -158,15 +157,41 @@ def test_early_admission_has_a_kill_switch(monkeypatch):
     assert not sched._resolve_early_admission()
 
 
-def test_a_pass_parks_at_most_its_bound(monkeypatch):
-    monkeypatch.setattr(scheduler_v2, "_MAX_PARKS_PER_PASS", 1)
-    mgr, sched = _scheduler(parks={0, 1})
-    first, second = make_ctx_request(0, 400), make_ctx_request(1, 400)
-    out = sched.schedule_request([first, second], set())
-    # The hit past the bound takes the final-batch path, with a slot and tokens.
-    assert first.state_value == LOADING
+def test_a_known_hit_waits_while_parked_loads_fill_the_slots():
+    # Two slots: one parked load plus one scheduled request leave none for a third.
+    mgr, sched = _scheduler(parks={0, 2})
+    sched._store_probes.update({0: 256, 2: 256})
+    parked, cold, held = (
+        make_ctx_request(0, 400),
+        make_ctx_request(1, 400),
+        make_ctx_request(2, 400),
+    )
+    out = sched.schedule_request([parked, cold, held], set())
+    assert parked.state_value == LOADING
     assert ids(out.context_requests) == [1]
-    assert mgr.park_for_async_connector_load.call_count == 1
+    assert held.state_value == CONTEXT_INIT
+    assert all(c.args[0] is not held for c in mgr.park_for_async_connector_load.call_args_list)
+
+
+@pytest.mark.parametrize(("pool_blocks", "parks_second"), [(10, False), (20, True)])
+def test_parked_loads_hold_at_most_their_share_of_the_pool(pool_blocks, parks_second):
+    # The first load holds 4 blocks; the second would add 4 more. 0.6 x 10 = 6 blocks refuses it.
+    mgr, sched = _scheduler(parks={0, 1})
+    mgr.num_gpu_pool_blocks.return_value = pool_blocks
+    mgr.kv_cache_map[0] = MagicMock(num_blocks=4, is_active=True)
+    sched._store_probes.update({0: 4 * UNIT, 1: 4 * UNIT})
+    first, second = make_ctx_request(0, 400), make_ctx_request(1, 400)
+    sched.schedule_request([first, second], set())
+    assert first.state_value == LOADING
+    assert (second.state_value == LOADING) is parks_second
+
+
+def test_a_known_store_miss_takes_the_final_batch_query():
+    mgr, sched = _scheduler(parks={0})
+    sched._store_probes[0] = None
+    req = make_ctx_request(0, 400)
+    assert ids(sched.schedule_request([req], set()).context_requests) == [0]
+    mgr.park_for_async_connector_load.assert_not_called()
 
 
 # ---- KV cache manager against a real connector manager ----

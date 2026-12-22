@@ -370,6 +370,13 @@ class MooncakeStoreConnectorConfig:
     #: own CUDA stream and, under `stage_through_host`, an equal share of
     #: `staging_buffer_bytes`.
     async_load_workers: int = 1
+    #: Copy threads one asynchronous load over EGM is spread over. Mooncake
+    #: issues a caller's NVLink copies on that thread's own stream, and one
+    #: stream does not reach the link's bandwidth.
+    egm_load_streams: int = 2
+    #: Pages per store call on the load threads over EGM, or `None` for
+    #: `transfer_batch_size`.
+    egm_direct_batch: Optional[int] = None
     #: Soft-pin every page this server writes for this many milliseconds, or
     #: `None` to leave pages unpinned. Mooncake's first eviction pass refills a
     #: shortfall in shard order rather than by age, which punches holes into
@@ -398,6 +405,10 @@ class MooncakeStoreConnectorConfig:
             raise ValueError("staging_buffer_bytes must be > 0")
         if self.async_load_workers < 1:
             raise ValueError("async_load_workers must be >= 1")
+        if self.egm_load_streams < 1:
+            raise ValueError("egm_load_streams must be >= 1")
+        if self.egm_direct_batch is not None and self.egm_direct_batch <= 0:
+            raise ValueError("egm_direct_batch must be > 0, or absent for transfer_batch_size")
         if self.soft_pin_ttl_ms is not None and self.soft_pin_ttl_ms <= 0:
             raise ValueError(
                 f"soft_pin_ttl_ms must be > 0, or absent to leave pages unpinned; "
@@ -451,6 +462,8 @@ class MooncakeStoreConnectorConfig:
             ),
             async_load=_json_bool(raw, "async_load", False, path),
             async_load_workers=_json_int(raw, "async_load_workers", 1, path),
+            egm_load_streams=_json_int(raw, "egm_load_streams", 2, path),
+            egm_direct_batch=_json_int(raw, "egm_direct_batch", None, path, optional=True),
             soft_pin_ttl_ms=_json_int(raw, "soft_pin_ttl_ms", None, path, optional=True),
             group_blocks=_json_bool(raw, "group_blocks", False, path),
             stats_interval=_json_number(raw, "stats_interval", path),

@@ -3467,6 +3467,14 @@
             }
           ]
         },
+        "iter_perf_stats_gpu_mem_refresh_iters": {
+          "default": 0,
+          "description": "How the gpuMemUsage of the iteration statistics is refreshed. 0 reads the device at most once every 2 seconds. N > 0 reads it on the iterations that are a multiple of N, so that attention-DP ranks read it on the same iteration; use a multiple of iter_perf_stats_interval. -1 never reads it and reports 0.",
+          "minimum": -1,
+          "status": "prototype",
+          "title": "Iter Perf Stats Gpu Mem Refresh Iters",
+          "type": "integer"
+        },
         "iter_perf_stats_interval": {
           "default": 1,
           "description": "Build an iteration statistics record only every N executor iterations when enable_iter_perf_stats is true, which reduces the host overhead of collecting the statistics (including the per-request statistics of enable_iter_req_stats). A value of 1 builds a record every iteration. With N > 1, numCompletedRequests, numNewActiveRequests and the KV cache iteration deltas of skipped iterations are carried into a later record, so their totals stay exact but can be reported late. Without attention DP, one extra record is emitted when the last active request finishes in a skipped iteration; with attention DP, what is left after the last record of a busy period is reported when the executor resumes. All other fields describe only the sampled iteration, except gpuMemUsage, which is refreshed at most once every 2 seconds (so it can lag by up to 2 seconds and miss brief memory spikes that start and end between reads, even when N = 1). Prometheus counters built from sampled fields (e.g. speculative decoding draft and accepted token totals) reach only about 1/N of the true totals, and gauges such as KV cache utilization refresh every N iterations. With enable_iter_req_stats, requests that finish in a skipped iteration get no requestStats entry. With print_iter_log, the iteration log likewise prints only on every Nth iteration, and a printed line's num_fetched counts the requests fetched since the previous line.",
@@ -4701,6 +4709,13 @@
           "description": "Pruning rate for video frames in multimodal models for Efficient Video Sampling (EVS). NOTE: this is currently only implemented in nemotron multimodal models. None (default) disables EVS, values in [0, 1) enable pruning.",
           "status": "prototype",
           "title": "Video Pruning Rate"
+        },
+        "wait_device_before_request_release": {
+          "default": false,
+          "description": "Under the overlap scheduler without attention DP, wait for the device before a finished request's KV cache, sampler and drafter state are freed, because the next step may still be running on the GPU. Turn it on when a tensor-parallel rank stalls in an all-reduce after requests finish. It costs one device synchronization per finished request; the tokens are unchanged.",
+          "status": "prototype",
+          "title": "Wait Device Before Request Release",
+          "type": "boolean"
         },
         "watermark_config": {
           "anyOf": [
@@ -6424,6 +6439,22 @@
           "default": null,
           "description": "Minimum priority for offloading unreferenced blocks from the hot tier to cold tiers. Blocks with priority at or above this value can be offloaded. Defaults to 30 when unset.",
           "title": "Cold Tier Offload Min Priority"
+        },
+        "context_server_free_gpu_memory_bytes": {
+          "default": 0,
+          "description": "On a disaggregated context server, the GPU memory in bytes that stays free after the KV cache is allocated: the KV cache is made smaller when free_gpu_memory_fraction would leave less. The transfer and store libraries allocate device memory outside PyTorch after setup. 0 applies no floor. PyTorch backend with KV cache manager V2 only.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Context Server Free Gpu Memory Bytes",
+          "type": "integer"
+        },
+        "context_server_torch_memory_margin_bytes": {
+          "default": 0,
+          "description": "On a disaggregated context server, the smallest margin in bytes that the PyTorch memory cap keeps below the memory free after setup. 0 keeps the model's margin (1 GiB by default). PyTorch backend only.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Context Server Torch Memory Margin Bytes",
+          "type": "integer"
         },
         "copy_on_partial_reuse": {
           "default": true,
@@ -8566,6 +8597,35 @@
             "exclude": true
           },
           "title": "Async Load Workers",
+          "type": "integer"
+        },
+        "egm_direct_batch": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Page keys per store call on the asynchronous load threads when the pool runs over EGM. None uses transfer_batch_size. Ignored without EGM or async_load.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Egm Direct Batch"
+        },
+        "egm_load_streams": {
+          "default": 2,
+          "description": "Copy threads that one asynchronous load spreads its pages over when the pool runs over EGM (TLLM_MOONCAKE_STORE_EGM=1). Each thread copies on its own stream. 1 keeps a load on one stream. Ignored without EGM or async_load.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Egm Load Streams",
           "type": "integer"
         },
         "exclusive_pool": {
@@ -11049,6 +11109,21 @@
           "description": "Order in which pending context requests are admitted: 'fcfs' (arrival order) or 'shortest_uncached_first' (fewest prompt tokens not covered by reusable KV cache first, which lowers TTFT under load at the cost of fairness). Only the KV cache manager V2 scheduler supports 'shortest_uncached_first'.",
           "status": "prototype"
         },
+        "context_srpt_max_wait_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With shortest-uncached-first aging on and ranks that schedule their own requests (attention DP), the seconds a context request waits before it goes ahead of the shortest-first order. None uses 120 s. KV cache manager V2 scheduler only; ignored otherwise.",
+          "status": "prototype",
+          "title": "Context Srpt Max Wait S"
+        },
         "context_starvation_iterations": {
           "anyOf": [
             {
@@ -11260,13 +11335,27 @@
             ]
           },
           "then": {
-            "properties": {
-              "late_auto": {
-                "type": "object"
+            "oneOf": [
+              {
+                "properties": {
+                  "late_auto": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "late_auto"
+                ]
+              },
+              {
+                "properties": {
+                  "late_measured": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "late_measured"
+                ]
               }
-            },
-            "required": [
-              "late_auto"
             ]
           }
         },
@@ -11279,6 +11368,28 @@
             },
             "required": [
               "late_auto"
+            ]
+          },
+          "then": {
+            "properties": {
+              "late_size_per_node": {
+                "const": "auto"
+              }
+            },
+            "required": [
+              "late_size_per_node"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "late_measured": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "late_measured"
             ]
           },
           "then": {
@@ -11357,6 +11468,22 @@
           "title": "Late Delay Seconds",
           "type": "number"
         },
+        "late_measured": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreHostDonorLateMeasuredConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Lend from measured host memory when late_size_per_node is 'auto'; an alternative to late_auto.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          }
+        },
         "late_mode": {
           "default": "auto",
           "description": "How the late size is registered: mounted on the startup client ('same_client'), through a second client ('new_client'), or the former when the Mooncake bindings support it ('auto').",
@@ -11383,7 +11510,7 @@
             }
           ],
           "default": 0,
-          "description": "Host bytes per node, for this server's ranks on it, registered after this server's ranks finished warmup and CUDA graph capture; other servers on the node may still be starting. 'auto' sizes it per GPU from the late_auto budget.",
+          "description": "Host bytes per node, for this server's ranks on it, registered after this server's ranks finished warmup and CUDA graph capture; other servers on the node may still be starting. 'auto' sizes it per GPU from the late_auto budget, or from measured memory with late_measured.",
           "status": "prototype",
           "telemetry": {
             "exclude": true
@@ -11668,6 +11795,114 @@
         "head_process_peak_per_gpu"
       ],
       "title": "StoreHostDonorLateAutoConfig",
+      "type": "object"
+    },
+    "StoreHostDonorLateMeasuredConfig": {
+      "additionalProperties": false,
+      "description": "Size the late donation from measured host memory.\n\nAfter warmup, and on a context server after its first request, a\nbackground pass lends ``budget - usage - buffer`` every few minutes. The\nbudget per GPU in use is ``min(MemTotal / GPUs on the node, cgroup\nmemory.max / GPUs in use)``. The usage is the memory that reclaim cannot\nfree. No pass lends while the usage slope to the job's end would use up\nthe buffer. Lent memory is not taken back.",
+      "properties": {
+        "budget_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional cap on the host memory budget per GPU in use.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Budget Per Gpu"
+        },
+        "buffer_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "36GiB",
+          "description": "Host memory per GPU in use that is kept free and never lent, also for the growth still to come.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Buffer Per Gpu"
+        },
+        "head_buffer_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "64GiB",
+          "description": "The same on the head node, which also runs the frontend and the pool master.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Buffer Per Gpu"
+        },
+        "head_hosts": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Host names that count as head nodes. Default: the node the pool master runs on. A node whose role cannot be determined counts as a head node.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Hosts"
+        },
+        "max_lent_per_node": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional cap on what all measured donors of a node lend together.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Max Lent Per Node"
+        }
+      },
+      "title": "StoreHostDonorLateMeasuredConfig",
       "type": "object"
     },
     "TelemetryConfig": {
@@ -13425,6 +13660,14 @@
         }
       ]
     },
+    "iter_perf_stats_gpu_mem_refresh_iters": {
+      "default": 0,
+      "description": "How the gpuMemUsage of the iteration statistics is refreshed. 0 reads the device at most once every 2 seconds. N > 0 reads it on the iterations that are a multiple of N, so that attention-DP ranks read it on the same iteration; use a multiple of iter_perf_stats_interval. -1 never reads it and reports 0.",
+      "minimum": -1,
+      "status": "prototype",
+      "title": "Iter Perf Stats Gpu Mem Refresh Iters",
+      "type": "integer"
+    },
     "iter_perf_stats_interval": {
       "default": 1,
       "description": "Build an iteration statistics record only every N executor iterations when enable_iter_perf_stats is true, which reduces the host overhead of collecting the statistics (including the per-request statistics of enable_iter_req_stats). A value of 1 builds a record every iteration. With N > 1, numCompletedRequests, numNewActiveRequests and the KV cache iteration deltas of skipped iterations are carried into a later record, so their totals stay exact but can be reported late. Without attention DP, one extra record is emitted when the last active request finishes in a skipped iteration; with attention DP, what is left after the last record of a busy period is reported when the executor resumes. All other fields describe only the sampled iteration, except gpuMemUsage, which is refreshed at most once every 2 seconds (so it can lag by up to 2 seconds and miss brief memory spikes that start and end between reads, even when N = 1). Prometheus counters built from sampled fields (e.g. speculative decoding draft and accepted token totals) reach only about 1/N of the true totals, and gauges such as KV cache utilization refresh every N iterations. With enable_iter_req_stats, requests that finish in a skipped iteration get no requestStats entry. With print_iter_log, the iteration log likewise prints only on every Nth iteration, and a printed line's num_fetched counts the requests fetched since the previous line.",
@@ -14588,6 +14831,13 @@
       "description": "Pruning rate for video frames in multimodal models for Efficient Video Sampling (EVS). NOTE: this is currently only implemented in nemotron multimodal models. None (default) disables EVS, values in [0, 1) enable pruning.",
       "status": "prototype",
       "title": "Video Pruning Rate"
+    },
+    "wait_device_before_request_release": {
+      "default": false,
+      "description": "Under the overlap scheduler without attention DP, wait for the device before a finished request's KV cache, sampler and drafter state are freed, because the next step may still be running on the GPU. Turn it on when a tensor-parallel rank stalls in an all-reduce after requests finish. It costs one device synchronization per finished request; the tokens are unchanged.",
+      "status": "prototype",
+      "title": "Wait Device Before Request Release",
+      "type": "boolean"
     },
     "watermark_config": {
       "anyOf": [

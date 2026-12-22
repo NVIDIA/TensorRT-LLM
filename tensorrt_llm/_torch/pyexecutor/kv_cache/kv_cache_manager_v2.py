@@ -2866,6 +2866,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
     _draft_pool_fixes: bool = False
+    #: Set by the KV cache creator on a standalone drafter's pool whose idle
+    #: mirrors the executor trims after each context forward (trim_context_mirrors).
+    trims_idle_context_mirrors: bool = False
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -8126,6 +8129,12 @@ class KVCacheManagerV2(BaseResourceManager):
             counts[int(pool_id)] += 1
         return dict(counts)
 
+    def num_gpu_pool_blocks(self) -> int:
+        """Blocks the smallest GPU pool group holds, counted per block as each of its life cycles takes a slot."""
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        slots = self._gpu_slots_per_block()
+        return min((int(stats[pool].total) // count for pool, count in slots.items()), default=0)
+
     def get_num_free_blocks(self) -> int:
         """Estimate warmup block capacity under the active hot-reload keep-cache budget."""
         blocks = self._get_num_free_blocks_unclamped()
@@ -10027,29 +10036,29 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def _release_failed_disagg_init(self, req: LlmRequest) -> bool:
-        """Free a failed disagg generation init's pages under a completion ledger.
+        """Free a failed disagg generation init's pages.
 
         Without a cache tier below GPU a suspended cache cannot leave the GPU, so
         a generation-init request whose admission failed after matching a reused
         prefix (or after a partial resize) keeps those pages while it waits, out
         of every completion bound. Admitted generation requests then cannot grow
         and the V2 scheduler declares a deadlock. Freeing them lets the next
-        attempt match again. Under the disaggregated completion reservation the
-        request is also rewound, since `_settle_context_cursor` moved its cursor
-        onto the prefix this frees. Under GUARANTEED_NO_EVICT, whose ledger
-        counted those pages as free, the request also holds newer arrivals behind
-        it, as a bound that does not fit does.
+        attempt match again. Outside GUARANTEED_NO_EVICT the request is also
+        rewound, since `_settle_context_cursor` moved its cursor onto the prefix
+        this frees. Under GUARANTEED_NO_EVICT, whose ledger counted those pages
+        as free, the request also holds newer arrivals behind it, as a bound
+        that does not fit does.
 
         Returns:
-            True when a ledger applies: the cache was released, or the ledger
-            holds the request back.
+            True when the cache was released or a ledger holds the request
+            back; False when a tier below GPU can take the suspended pages.
         """
         if self._reserves_completion:
             if req.py_request_id in self.kv_cache_map:
                 self.free_resources(req)
             self._wait_for_completion_headroom(req)
             return True
-        if not self._reserves_disagg_completion:
+        if not self._reserves_disagg_completion and (self.can_evict or self.is_draft):
             return False
         if req.py_request_id in self.kv_cache_map:
             self.drop_context_allocation(req)
@@ -13631,6 +13640,23 @@ class KVCacheManagerV2(BaseResourceManager):
         Overrides must call wait_for_input_copy before changing host page tables
         that the model's input preparation may still be copying to the device.
         """
+
+    def trim_context_mirrors(self, scheduled_batch: ScheduledRequests) -> None:
+        """Advance each executed chunk's draft mirror history to the chunk end.
+
+        This is the history the mirror's next context resize commits
+        (``_resize_draft_context``), committed right after the forward instead.
+        A mirror that waits for its next chunk or for its KV transfer then keeps
+        only its window. No page is allocated, and later forwards run after this
+        one on the same stream.
+        """
+        for req in scheduled_batch.context_requests:
+            kv_cache = self.kv_cache_map.get(req.py_request_id)
+            if kv_cache is None or not kv_cache.is_active:
+                continue
+            history = min(req.context_current_position, kv_cache.capacity)
+            if history > kv_cache.history_length:
+                self._resize_context_history(req, kv_cache, history)
 
     def update_context_resources(self, scheduled_batch: ScheduledRequests):
         """Update KV cache for context requests in the current batch.

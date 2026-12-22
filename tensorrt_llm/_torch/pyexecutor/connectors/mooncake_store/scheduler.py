@@ -41,6 +41,7 @@ iteration's metadata. Workers bind it after the KV cache manager's allocation
 fence.
 """
 
+import time
 from collections import OrderedDict
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -67,6 +68,10 @@ __all__ = ["MooncakeStoreConnectorScheduler"]
 #: Hash chains `probe_num_matched_tokens` keeps for requests not looked up yet,
 #: oldest dropped first; a dropped chain is only rebuilt.
 PROBE_CHAIN_CACHE_SIZE = 512
+#: Oldest probe answer, in seconds, that a lookup reuses in place of its own
+#: store query (see `_reusable_probe`). It stays below the lease a deployment
+#: gives the probed keys, so they are still leased when the load starts.
+PROBE_REUSE_MAX_AGE_S = 15.0
 
 
 def _multimodal_item_digests(request: LlmRequest) -> Optional[Tuple[bytes, ...]]:
@@ -233,6 +238,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._attention_dp = bool(getattr(llm_args, "enable_attention_dp", False))
         self._requests: Dict[int, _RequestState] = {}
         self._probe_chains: "OrderedDict[int, BlockHashChain]" = OrderedDict()
+        # Request id -> (first block, candidate count, hit blocks, monotonic
+        # time) of its latest probe, which its next lookup may reuse.
+        self._probe_results: "OrderedDict[int, Tuple[int, int, int, float]]" = OrderedDict()
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
         # Saves bound in the last metadata, by request: the block ordinal they
         # end at. A pass with no saves that still moves the mark or excludes a
@@ -319,14 +327,22 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             return 0, False
 
         candidates = self._candidate_hashes(state.chain, len(tokens), num_computed_tokens)
+        first_block = num_computed_tokens // self._tokens_per_block
+        reused = self._reusable_probe(request.request_id, first_block, len(candidates))
         if not candidates:
             return 0, False
 
-        hit_blocks = self._require_worker().count_prefix_hit(candidates)
+        if reused is None:
+            hit_blocks = self._require_worker().count_prefix_hit(candidates)
+        elif reused < len(candidates):
+            # Only the blocks past the probe's hit are asked again.
+            hit_blocks = reused + self._require_worker().count_prefix_hit(candidates[reused:])
+        else:
+            hit_blocks = reused
         if hit_blocks == 0:
             return 0, False
 
-        state.load_first_block = num_computed_tokens // self._tokens_per_block
+        state.load_first_block = first_block
         state.load_blocks = hit_blocks
         state.load_async = self._async_load
         logger.debug(
@@ -548,7 +564,41 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if not candidates:
             return 0
         hit_blocks = self._require_worker().count_prefix_hit(candidates, record_stats=False)
+        self._probe_results.pop(request.request_id, None)
+        self._probe_results[request.request_id] = (
+            num_computed_tokens // self._tokens_per_block,
+            len(candidates),
+            hit_blocks,
+            time.monotonic(),
+        )
+        if len(self._probe_results) > PROBE_CHAIN_CACHE_SIZE:
+            self._probe_results.popitem(last=False)
         return hit_blocks * self._tokens_per_block
+
+    def _reusable_probe(
+        self, request_id: int, first_block: int, num_candidates: int
+    ) -> Optional[int]:
+        """The leading blocks this request's latest probe found, when a lookup may reuse them.
+
+        The probe must be at most `PROBE_REUSE_MAX_AGE_S` old and must have
+        covered the same candidate window. A block evicted since then fails the
+        load as a clean miss, and the request recomputes. The answer is consumed
+        either way, so a later attempt probes again.
+
+        Returns:
+            The probe's hit blocks, or None when the lookup must query the store.
+        """
+        entry = self._probe_results.pop(request_id, None)
+        if entry is None:
+            return None
+        probe_first, probe_candidates, probe_hit, probed_at = entry
+        if (
+            probe_first != first_block
+            or probe_candidates != num_candidates
+            or time.monotonic() - probed_at > PROBE_REUSE_MAX_AGE_S
+        ):
+            return None
+        return probe_hit
 
     def _candidate_hashes(
         self, chain: BlockHashChain, num_tokens: int, num_computed_tokens: int
@@ -584,6 +634,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             overwrite bytes mid-transfer.
         """
         self._probe_chains.pop(request.request_id, None)
+        self._probe_results.pop(request.request_id, None)
         state = self._requests.pop(request.request_id, None)
         chain = self._worker._chain if self._worker is not None else None
         if chain is not None:
@@ -602,6 +653,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """
         self._requests.pop(request.request_id, None)
         self._probe_chains.pop(request.request_id, None)
+        self._probe_results.pop(request.request_id, None)
         chain = self._worker._chain if self._worker is not None else None
         if chain is not None:
             # The next attempt re-maps from block 0 (idempotent pairs); drop this attempt's key iterator.

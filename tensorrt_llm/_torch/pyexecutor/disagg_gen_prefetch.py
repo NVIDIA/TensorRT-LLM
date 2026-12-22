@@ -41,6 +41,12 @@ Prefetch is turned off when ``TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1``.
 That scheduler option orders generation-only requests that have not emitted
 their first token ahead of running decodes, so a prefetched request whose KV
 has landed would take a running request's place in the forward batch.
+
+Under attention DP, prefetch applies only when
+``TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS`` is set: a model's opt-in alone does not
+turn it on. Each rank then admits up to ``N`` generation-only requests beyond
+its ``max_num_active_requests`` while the head of the waiting queue holds only
+such requests (``PyExecutor._adp_prefetch_slots``).
 """
 
 import os
@@ -114,7 +120,7 @@ def resolve_disagg_gen_prefetch_requests(
 
     Prefetch is applied only where widening the sequence-slot pool is known
     to be safe: a disaggregated executor with KV cache manager V2, no
-    attention DP, no pipeline parallelism, no pool that is sized from
+    attention DP unless the variable is set, no pipeline parallelism, no pool that is sized from
     ``max_batch_size`` instead of the sequence-slot pool (hybrid linear
     attention, MRoPE delta cache), and a scheduler that never lets a request
     that has not started decoding go ahead of a running one
@@ -128,7 +134,7 @@ def resolve_disagg_gen_prefetch_requests(
     reasons = []
     if not is_disagg:
         reasons.append("no KV cache transceiver")
-    if enable_attention_dp:
+    if enable_attention_dp and not _explicitly_requested():
         reasons.append("attention DP")
     if has_pp:
         reasons.append("pipeline parallelism")

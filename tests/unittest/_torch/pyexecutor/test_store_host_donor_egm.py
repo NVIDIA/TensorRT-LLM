@@ -297,6 +297,68 @@ def test_home_that_keeps_failing_does_not_let_spill_exceed_the_plan(logs):
     assert records(logs, f"{shd.EGM_TAG}_KEPT")
 
 
+def _tight_cgroup(room_after_failure, kept=117 * GIB):
+    """A job cgroup with ``room_after_failure`` left once a setup kept ``kept`` on socket 0."""
+    usage = 1000 * GIB
+    return Node(usage=usage, limit=usage + kept + room_after_failure)
+
+
+def test_reuse_in_a_tight_cgroup_leaves_a_margin(logs):
+    # The failed 123 GiB setup kept 117 GiB and left 38 GiB of cgroup room:
+    # each reuse segment fits that room less the margin, as if it were fresh.
+    node = _tight_cgroup(38 * GIB)
+    driver = Driver(node, {0: 117 * GIB, 1: 300 * GIB})
+    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 123 * GIB)
+    chunks = [(0, 36 * GIB)] * 3 + [(0, 9 * GIB)]
+    assert driver.calls == [(0, 123 * GIB), *chunks, (1, 6 * GIB)]
+    assert summary["lent"] == 123 * GIB == summary["cgroup_growth"]
+    assert summary["reuse"] == {"seen": {"0": True}, "cuts": 3} and driver.kept[0] == 0
+    assert records(logs, f"{shd.EGM_TAG}_REUSE_MISS") == []
+
+
+def test_reuse_that_the_driver_misses_stops_reuse_on_its_node(logs):
+    # A driver that backs the reuse segment with fresh memory: reuse stops,
+    # the kept memory stays counted, and the cgroup keeps the margin.
+    node = _tight_cgroup(38 * GIB)
+    driver = Driver(node, {0: 117 * GIB, 1: 300 * GIB})
+    failing = driver.allocate
+
+    def fresh(numa, size):
+        if not driver.calls:
+            return failing(numa, size)
+        driver.calls.append((numa, size))
+        node.grow(size)
+        return 0
+
+    driver.allocate = fresh
+    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 123 * GIB)
+    (miss,) = records(logs, f"{shd.EGM_TAG}_REUSE_MISS")
+    assert miss["cgroup_delta"] == 36 * GIB and summary["reuse"]["seen"] == {"0": False}
+    assert driver.calls == [(0, 123 * GIB), (0, 36 * GIB)] and summary["lent"] == 36 * GIB
+    assert summary["kept"] == {"0": 117 * GIB} and node.limit - node.usage == 2 * GIB
+
+
+def test_cgroup_room_too_small_to_reuse_is_refused_without_a_setup(logs):
+    node = _tight_cgroup(3 * GIB)
+    driver = Driver(node, {0: 117 * GIB, 1: 300 * GIB})
+    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 118 * GIB)
+    assert [call for call in driver.calls if call[0] == 0] == [(0, 118 * GIB)]
+    assert "cgroup room too small" in summary["refused"][0]["error"]
+
+
+def test_measured_lend_counts_each_egm_segment(tmp_path):
+    node = Node()
+    probes = shd.MeasuredProbes(registry_path=str(tmp_path / "registry.json"), environ={})
+    donor = make_donor(
+        shd.plan_shares(0, 0, [0, 1], 0, 4), node, measured=shd.MeasuredAuto(), probes=probes
+    )
+    segments = []
+    assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 10 * GIB
+    assert donor._auto_lent == 10 * GIB and segments[0]["bytes"] == 10 * GIB
+    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert unit["lent"] == 10 * GIB and unit["weight"] == 2
+
+
 def _late_auto(margin_per_gpu=0, job_memory_limit=None):
     return shd.LateAuto(
         host_budget_per_gpu=0,

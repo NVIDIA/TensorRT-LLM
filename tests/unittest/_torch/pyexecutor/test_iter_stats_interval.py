@@ -440,6 +440,22 @@ def _update(fake, stats_iter: int, **kwargs):
     return fake._latest_kv_iter_stats
 
 
+def test_gpu_mem_usage_refreshes_by_iteration_or_never():
+    from tensorrt_llm._torch.pyexecutor.py_executor import _GpuMemUsageSampler
+
+    reads = []
+    with patch(
+        "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
+        side_effect=lambda: reads.append(1) or (1, 3),
+    ):
+        every_four = _GpuMemUsageSampler(refresh_iters=4)
+        assert [every_four.get(it) for it in (1, 2, 4, 5, 8)] == [2] * 5
+        # The first call, then iterations 4 and 8 only.
+        assert len(reads) == 3
+        assert _GpuMemUsageSampler(refresh_iters=-1).get(4) == 0
+        assert len(reads) == 3
+
+
 def test_kv_iteration_stats_follow_construction_iter_not_live_counter():
     """Overlap consumes batch k in loop k+1; the KV interval must match k."""
     fake, kv_cache_manager = _kv_update_fake(kv_interval=4)

@@ -4732,6 +4732,8 @@ def test_lookup_reuses_the_probe_chain_until_the_request_ends(store_config, forg
     request = make_request(1, tokens)
     scheduler.probe_num_matched_tokens(request, 0)
     chain = scheduler._probe_chains[1]
+    # The lookup asks only past the probe's hit, and block 2 is still missing.
+    scheduler._worker.hit_blocks = 0
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 2 * TOKENS_PER_BLOCK
     assert scheduler._requests[1].chain is chain and scheduler._probe_chains == {}
 
@@ -4742,6 +4744,34 @@ def test_lookup_reuses_the_probe_chain_until_the_request_ends(store_config, forg
     else:
         scheduler.request_reset(other)
     assert scheduler._probe_chains == {}
+
+
+@pytest.mark.parametrize(("probe_hit", "tail_hit"), [(9, 0), (2, 1)], ids=["full", "partial"])
+def test_lookup_reuses_a_fresh_probe_answer(store_config, probe_hit, tail_hit):
+    """A full probe answer stands in for the lookup; after a partial one only the tail is asked."""
+    scheduler = make_scheduler(store_config, hit_blocks=probe_hit)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    scheduler.probe_num_matched_tokens(request, 0)
+    scheduler._worker.hit_blocks = tail_hit
+    offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
+    hit = min(probe_hit, 4)
+    assert offered == (hit + tail_hit) * TOKENS_PER_BLOCK
+    assert [len(query) for query in scheduler._worker.queries] == [4] + (
+        [4 - hit] if hit < 4 else []
+    )
+    assert scheduler._probe_results == {}
+
+
+@pytest.mark.parametrize("why", ["stale", "other_window"])
+def test_lookup_queries_the_store_past_a_stale_or_mismatched_probe(store_config, monkeypatch, why):
+    if why == "stale":
+        monkeypatch.setattr(scheduler_module, "PROBE_REUSE_MAX_AGE_S", -1.0)
+    scheduler = make_scheduler(store_config, hit_blocks=9)
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    scheduler.probe_num_matched_tokens(request, 0)
+    local = TOKENS_PER_BLOCK if why == "other_window" else 0
+    scheduler.get_num_new_matched_tokens(request, local)
+    assert [len(query) for query in scheduler._worker.queries] == [4, 4 - local // TOKENS_PER_BLOCK]
 
 
 def test_probe_chain_cache_is_bounded(store_config, monkeypatch):
@@ -6241,6 +6271,33 @@ def test_egm_fanout_merges_both_ranges(store_config, fake_store, monkeypatch, eg
         assert worker.take_failed_async_load_requests() == {7}
     assert sorted(len(keys) for keys, _, _ in fake_store.get_calls) == [2, 2]
     assert fake_store.get_grouped == [(True,), (True,)]
+
+
+def test_egm_load_settings_shape_the_store_calls(store_config, fake_store, monkeypatch, egm_env):
+    # One stream keeps the load whole; the direct batch then splits it into store calls.
+    monkeypatch.setattr(worker_module, "FANOUT_MIN_PAGES", 1)
+    hashes = [bytes([index]) * 16 for index in range(1, 5)]
+    with make_async_worker(
+        fake_store, store_config, transfer_batch_size=8, egm_load_streams=1, egm_direct_batch=3
+    ) as worker:
+        _put_pages(worker, fake_store, hashes)
+        assert _load_parked(worker, 7, hashes) == [7]
+        assert worker.take_failed_async_load_requests() == set()
+    assert [len(keys) for keys, _, _ in fake_store.get_calls] == [3, 1]
+
+
+@pytest.mark.parametrize("status", [-703, -710, -712])
+def test_a_failed_replica_lookup_is_a_clean_miss(store_config, fake_store, monkeypatch, status):
+    """The master answers these before any copy starts, so the request recomputes."""
+    block_hash = b"\x61" * 16
+    with make_async_worker(fake_store, store_config) as worker:
+        _put_pages(worker, fake_store, [block_hash])
+        monkeypatch.setattr(
+            fake_store, "batch_get_into_multi_buffers", lambda keys, *_: [status] * len(keys)
+        )
+        assert _load_parked(worker, 7, [block_hash]) == [7]
+        assert worker.take_failed_async_load_requests() == {7}
+        assert worker.shutdown() is True
 
 
 def test_egm_refuses_a_cold_page_codec(store_config, fake_store, egm_env):

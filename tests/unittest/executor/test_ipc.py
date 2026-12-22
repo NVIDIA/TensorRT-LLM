@@ -1409,8 +1409,8 @@ class TestIpcInvalidFrameHandling:
             srv.socket.setsockopt(zmq.LINGER, 0)
             srv.close()
 
-    def test_sync_parse_gate_runs_before_hmac_verification(self) -> None:
-        """Valid sync direct get() and poll()+get() both run parse_gate before HMAC verification."""
+    def test_sync_hmac_verification_runs_before_parse_gate(self) -> None:
+        """Valid sync direct get() and poll()+get() both verify the HMAC before parse_gate."""
         server = ZeroMqQueue(socket_type=zmq.PAIR, is_server=True, name="gated_server")
         client = ZeroMqQueue(
             address=server.address, socket_type=zmq.PAIR, is_server=False, name="gated_client"
@@ -1427,14 +1427,14 @@ class TestIpcInvalidFrameHandling:
         try:
             client.put({"kind": "direct"})
             assert server.get(timeout=2.0) == {"kind": "direct"}
-            assert events == ["gate", "verify"]
+            assert events == ["verify", "gate"]
 
             events.clear()
             client.put({"kind": "polled"})
             assert server.poll(2.0) is True
             assert events == []
             assert server.get(timeout=2.0) == {"kind": "polled"}
-            assert events == ["gate", "verify"]
+            assert events == ["verify", "gate"]
         finally:
             client.socket.setsockopt(zmq.LINGER, 0)
             server.socket.setsockopt(zmq.LINGER, 0)
