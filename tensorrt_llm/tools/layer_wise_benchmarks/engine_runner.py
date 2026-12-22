@@ -171,6 +171,31 @@ class EngineRunner:
                     f"{pretrained_model_name_or_path} builds a {type(executor).__name__}; the "
                     "engine path replays a generation model's steps"
                 )
+            self.executor = executor
+            assert executor.model_engine is not None and executor.resource_manager is not None
+            self.model_engine = executor.model_engine
+            self.resource_manager = executor.resource_manager
+            kv_cache_manager = self.resource_manager.get_resource_manager(
+                ResourceManagerType.KV_CACHE_MANAGER
+            )
+            assert kv_cache_manager is not None and self.model_engine.model is not None
+            self.kv_cache_manager = kv_cache_manager
+            self.model = self.model_engine.model
+            self.model_config: Any = self.model.model_config
+            self._cache_regions = cache_regions(self.kv_cache_manager)
+            logger.info(
+                f"Layer-wise benchmarks: {len(self._cache_regions)} cache pools, "
+                f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill"
+            )
+            self.seed = seed
+            self._batch_stack = contextlib.ExitStack()
+            self._static_input_ids: Optional[torch.Tensor] = None
+            self._start_event: Optional[torch.cuda.Event] = None
+            self._nvtx_message: Optional[str] = None
+            self._replayed = None
+            graph_runner = self.model_engine.cuda_graph_runner
+            if graph_runner is not None and graph_runner.enabled:
+                graph_runner.register_pre_replay_hook(self._before_replay)
         except BaseException:
             # A built executor holds GPU memory and communicators; release them before raising.
             if executor is not None:
@@ -181,31 +206,6 @@ class EngineRunner:
                     if callable(local_cleanup):
                         local_cleanup()
             raise
-        self.executor = executor
-        assert executor.model_engine is not None and executor.resource_manager is not None
-        self.model_engine = executor.model_engine
-        self.resource_manager = executor.resource_manager
-        kv_cache_manager = self.resource_manager.get_resource_manager(
-            ResourceManagerType.KV_CACHE_MANAGER
-        )
-        assert kv_cache_manager is not None and self.model_engine.model is not None
-        self.kv_cache_manager = kv_cache_manager
-        self.model = self.model_engine.model
-        self.model_config: Any = self.model.model_config
-        self._cache_regions = cache_regions(self.kv_cache_manager)
-        logger.info(
-            f"Layer-wise benchmarks: {len(self._cache_regions)} cache pools, "
-            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill"
-        )
-        self.seed = seed
-        self._batch_stack = contextlib.ExitStack()
-        self._static_input_ids: Optional[torch.Tensor] = None
-        self._start_event: Optional[torch.cuda.Event] = None
-        self._nvtx_message: Optional[str] = None
-        self._replayed = None
-        graph_runner = self.model_engine.cuda_graph_runner
-        if graph_runner is not None and graph_runner.enabled:
-            graph_runner.register_pre_replay_hook(self._before_replay)
 
     def _before_replay(self, key, num_tokens, static_tensors, current_inputs) -> None:
         self._replayed = key
@@ -380,12 +380,16 @@ class EngineRunner:
         self._batch_stack = contextlib.ExitStack()
 
     def shutdown(self) -> None:
-        self.release_batch()
         shutdown_error: Optional[BaseException] = None
+        try:
+            self.release_batch()
+        except BaseException as exc:
+            shutdown_error = exc
         try:
             self.executor.shutdown()
         except BaseException as exc:
-            shutdown_error = exc
+            if shutdown_error is None:
+                shutdown_error = exc
         terminal_cleanup = getattr(self.executor, "terminal_cleanup", None)
         if callable(terminal_cleanup):
             try:

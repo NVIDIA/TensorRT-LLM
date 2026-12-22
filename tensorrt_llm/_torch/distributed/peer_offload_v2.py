@@ -40,10 +40,10 @@ import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import normalize_disagg_role, prefer_pinned
 from tensorrt_llm.logger import logger
 
-from .peer_buffers import _RETAINED_OWNERS, PeerBuffers, PeerTransport
+from .peer_buffers import _RETAINED_OWNERS, PeerBuffers, PeerTransport, tp_allgather_host
 
 PEER_OFFLOAD_V2_ENV = "TRTLLM_CSA2_PEER_OFFLOAD_V2"
 PEER_OFFLOAD_V2_MIN_GAP_ENV = "TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US"
@@ -139,7 +139,8 @@ def _device_sm(device: Optional[torch.device] = None) -> int:
 
 
 def _sm_supported(device: Optional[torch.device] = None) -> bool:
-    return _device_sm(device) >= 100
+    sm = _device_sm(device)
+    return 100 <= sm < 110
 
 
 def _device_num_sms(device: Optional[torch.device] = None) -> int:
@@ -256,6 +257,7 @@ def peer_offload_v2_scenario_eligible(
     """Whether this CSA2 context worker scenario auto-enables PeerOffload V2."""
     if (
         not model_supported
+        or normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE")) == "generation"
         or peer_offload_v2_sleep_incompatible(sleep_config)
         or not peer_offload_v2_enabled()
         or not peer_offload_v2_mapping_eligible(mapping)
@@ -286,18 +288,26 @@ def peer_offload_v2_reserved_bytes(
     sleep_config: Any = None,
     model_supported: bool = True,
 ) -> int:
-    """Per-rank PeerBuffers bytes (2 MiB IPC-aligned) needed if eligible, else 0."""
-    if not peer_offload_v2_scenario_eligible(
-        mapping,
-        sparse_attention_config=sparse_attention_config,
-        max_num_tokens=max_num_tokens,
-        layout=layout,
-        device=device,
-        sleep_config=sleep_config,
-        model_supported=model_supported,
-    ):
+    """Per-rank PeerBuffers bytes (2 MiB IPC-aligned) needed if eligible, else 0.
+
+    Speculative sizing hooks run before collective startup negotiation and must not raise
+    rank-local ``ValueError`` on malformed env overrides; ``create_collective`` validates and
+    propagates config errors across all TP ranks together.
+    """
+    try:
+        if not peer_offload_v2_scenario_eligible(
+            mapping,
+            sparse_attention_config=sparse_attention_config,
+            max_num_tokens=max_num_tokens,
+            layout=layout,
+            device=device,
+            sleep_config=sleep_config,
+            model_supported=model_supported,
+        ):
+            return 0
+        pay, res = peer_offload_v2_slot_bytes()
+    except ValueError:
         return 0
-    pay, res = peer_offload_v2_slot_bytes()
     return _ipc_aligned(4 * pay + _FOOTER_BYTES) + _ipc_aligned(4 * res + _FOOTER_BYTES)
 
 
@@ -510,14 +520,24 @@ if IS_CUTLASS_DSL_AVAILABLE:
         h_fault: Int64,
         timeout_ns: Int64,
         spin_ns: Int32,
+        peer_fault_p: Int64,
     ) -> None:
         if _ld32(fault_p, "ld.acquire.gpu.global.b32") == Int32(0):
-            if (_ld32(flag_p, "ld.relaxed.sys.global.b32") - target) < Int32(0):
+            if _ld32(peer_fault_p, "ld.relaxed.sys.global.b32") != Int32(0):
+                _st32(fault_p, Int32(1), "st.release.gpu.global.b32")
+                if h_fault != Int64(0):
+                    _st32(h_fault, Int32(1), "st.release.sys.global.b32")
+            elif (_ld32(flag_p, "ld.relaxed.sys.global.b32") - target) < Int32(0):
                 start_ns, done = _timer(), Int32(0)
                 while done == Int32(0):
                     if (_ld32(flag_p, "ld.relaxed.sys.global.b32") - target) >= Int32(0):
                         done = Int32(1)
                     elif _ld32(fault_p, "ld.relaxed.gpu.global.b32") != Int32(0):
+                        done = Int32(1)
+                    elif _ld32(peer_fault_p, "ld.relaxed.sys.global.b32") != Int32(0):
+                        _st32(fault_p, Int32(1), "st.release.gpu.global.b32")
+                        if h_fault != Int64(0):
+                            _st32(h_fault, Int32(1), "st.release.sys.global.b32")
                         done = Int32(1)
                     elif (_timer() - start_ns) >= timeout_ns:
                         _st32(fault_p, Int32(1), "st.release.gpu.global.b32")
@@ -638,11 +658,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             target_ep: Int32,
             spin_ns: Int32,
             is_ack: Int32,
-            sanitize_bytes: Int64,
-            sanitize_word: Int32,
             stream,
         ) -> None:
-            self.kernel(chan_ptr, target_ep, spin_ns, is_ack, sanitize_bytes, sanitize_word).launch(
+            self.kernel(chan_ptr, target_ep, spin_ns, is_ack).launch(
                 grid=[1, 1, 1], block=[32, 1, 1], stream=stream, use_pdl=self.use_pdl
             )
 
@@ -653,8 +671,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
             target_ep: Int32,
             spin_ns: Int32,
             is_ack: Int32,
-            sanitize_bytes: Int64,
-            sanitize_word: Int32,
         ) -> None:
             if const_expr(self.use_pdl):
                 griddepcontrol_wait()
@@ -665,6 +681,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             h_fault = _dw(chan_ptr, _CHAN_HOST_FAULT)
             timeout_ns = _dw(chan_ptr, _CHAN_TIMEOUT_NS)
             if tidx == Int32(0):
+                local_peer_fault_p = l_base + Int64(4) * s_bytes + Int64(_PEER_FAULT_OFF_BYTES)
                 if is_ack != Int32(0):
                     s_state = _dw(chan_ptr, _CHAN_SEND_STATE)
                     ack_p = l_base + Int64(4) * s_bytes + Int64(_ACK_OFF_BYTES)
@@ -675,12 +692,24 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         h_fault,
                         timeout_ns,
                         spin_ns,
+                        local_peer_fault_p,
                     )
+                    if _ld32(s_state + Int64(8), "ld.relaxed.gpu.global.b32") != Int32(0):
+                        peer_fault_p = p_base + Int64(4) * s_bytes + Int64(_PEER_FAULT_OFF_BYTES)
+                        _st32(peer_fault_p, Int32(1), "st.release.sys.global.b32")
                 else:
                     r_state = _dw(chan_ptr, _CHAN_RECV_STATE)
                     fault_p = r_state + Int64(4)
                     rdy_p = l_base + Int64(4) * s_bytes + Int64(target_ep & Int32(3)) * Int64(4)
-                    _bounded_poll(rdy_p, target_ep, fault_p, h_fault, timeout_ns, spin_ns)
+                    _bounded_poll(
+                        rdy_p,
+                        target_ep,
+                        fault_p,
+                        h_fault,
+                        timeout_ns,
+                        spin_ns,
+                        local_peer_fault_p,
+                    )
                     if _ld32(fault_p, "ld.relaxed.gpu.global.b32") == Int32(0):
                         _fence_sys()
                         _fence_alias()
@@ -688,26 +717,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             _fence_async_global()
                         _st32(r_state, target_ep, "st.release.gpu.global.b32")
                     else:
-                        # Notify peer sender of receive timeout so late pushes do not overwrite slots.
+                        # Notify peer sender of receive timeout without mutating the exported slot
+                        # (an already-admitted producer CTA may still be writing over NVLink);
+                        # downstream consumers isolate via fault-gated private copy_if_ok().
                         peer_fault_p = p_base + Int64(4) * s_bytes + Int64(_PEER_FAULT_OFF_BYTES)
                         _st32(peer_fault_p, Int32(1), "st.release.sys.global.b32")
             cute.arch.sync_threads()
-            # Fault-only path (0 cost on happy path): sanitize the exact host-targeted slot
-            # (target_ep & 3) even across back-to-back queued waits after a first timeout.
-            if is_ack == Int32(0) and sanitize_bytes > Int64(0):
-                r_state = _dw(chan_ptr, _CHAN_RECV_STATE)
-                if _ld32(r_state + Int64(4), "ld.acquire.gpu.global.b32") != Int32(0):
-                    slot_base = l_base + Int64(target_ep & Int32(3)) * s_bytes
-                    nwords = sanitize_bytes >> Int64(2)
-                    i = Int64(tidx)
-                    while i < nwords:
-                        _st32(slot_base + (i << Int64(2)), sanitize_word, "st.global.b32")
-                        i = i + Int64(32)
-                    rem = sanitize_bytes & Int64(3)
-                    if Int64(tidx) < rem:
-                        bval = (sanitize_word >> (tidx * Int32(8))) & Int32(0xFF)
-                        _st8(slot_base + (nwords << Int64(2)) + Int64(tidx), bval)
-                    cute.arch.sync_threads()
             if const_expr(self.use_pdl):
                 if is_ack == Int32(0):
                     griddepcontrol_launch_dependents()
@@ -817,8 +832,6 @@ def _get_kernels(
                 z32,
                 z32,
                 z32,
-                z64,
-                z32,
                 st,
                 options=opts,
             ),
@@ -888,6 +901,13 @@ class PeerOffloadV2Channel:
         self._multipart_open = False
         self._last_stream: Optional[torch.cuda.Stream] = None
         self._stream_handoff_event = torch.cuda.Event()
+        self._fault_stream: Optional[torch.cuda.Stream] = None
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            try:
+                if not torch.cuda.is_current_stream_capturing():
+                    self._fault_stream = torch.cuda.Stream(device=self.device)
+            except Exception as exc:
+                logger.debug(f"[PeerOffloadV2] '{name}' dedicated fault stream init skipped: {exc}")
         # send_state: [epoch, cta_arrived, fault]; recv_state: [epoch, fault].
         self.send_state = torch.zeros(3, dtype=torch.int32, device=self.device)
         self.recv_state = torch.zeros(2, dtype=torch.int32, device=self.device)
@@ -935,56 +955,169 @@ class PeerOffloadV2Channel:
         device: Optional[torch.device] = None,
         timeout_ms: Optional[int] = None,
     ) -> Optional["PeerOffloadV2Channel"]:
-        dev = _resolve_cuda_device(device)
-        if (
-            not peer_offload_v2_mapping_eligible(mapping)
-            or not IS_CUTLASS_DSL_AVAILABLE
-            or not _sm_supported(dev)
-            or torch.cuda.is_current_stream_capturing()
-        ):
+        if not peer_offload_v2_mapping_eligible(mapping):
             return None
         from .communicator import Distributed
 
         sa = (int(slot_bytes) + 255) & ~255
         dist = Distributed.get(mapping)
-        # Allocate the actual mapped host fault flag and probe peer transport before voting.
-        host_flag, host_flag_ptr = _alloc_pinned_mapped((1,), torch.int32)
-        local_transport = _probe_local_transport(mapping)
-        tmo = peer_offload_v2_timeout_ms() if timeout_ms is None else max(1, int(timeout_ms))
-        agreed = dist.tp_allgather((sa, host_flag_ptr != 0, local_transport, tmo))
+        dev: Optional[torch.device] = None
+        local_ok = False
+        config_error: Optional[str] = None
+        local_config_exc: Optional[ValueError] = None
+        host_flag: Optional[torch.Tensor] = None
+        host_flag_ptr = 0
+        local_transport: Optional[str] = None
+        tmo = 0
+        try:
+            dev = (
+                _resolve_cuda_device(device)
+                if device is not None or torch.cuda.is_available()
+                else None
+            )
+            capturing = (
+                bool(torch.cuda.is_current_stream_capturing())
+                if dev is not None and dev.type == "cuda" and torch.cuda.is_available()
+                else False
+            )
+            tmo = peer_offload_v2_timeout_ms() if timeout_ms is None else max(1, int(timeout_ms))
+            if (
+                dev is not None
+                and IS_CUTLASS_DSL_AVAILABLE
+                and _sm_supported(dev)
+                and not capturing
+            ):
+                host_flag, host_flag_ptr = _alloc_pinned_mapped((1,), torch.int32)
+                local_transport = _probe_local_transport(mapping)
+                local_ok = bool(host_flag_ptr != 0 and local_transport is not None)
+        except ValueError as exc:
+            local_config_exc = exc
+            config_error = str(exc)
+        except Exception as exc:
+            logger.warning(f"[PeerOffloadV2] '{name}' channel preflight failed: {exc}")
+        agreed = tp_allgather_host(dist, (local_ok, config_error, sa, local_transport, tmo))
+        config_errors = [x[1] for x in agreed if x[1] is not None]
+        if config_errors:
+            if local_config_exc is not None:
+                raise local_config_exc
+            raise ValueError(
+                f"PeerOffload V2 channel '{name}' configuration error on peer rank: {config_errors[0]}"
+            )
         if (
-            len({x[0] for x in agreed}) != 1
-            or not all(x[1] for x in agreed)
-            or len({x[2] for x in agreed}) != 1
-            or agreed[0][2] is None
-            or len({x[3] for x in agreed}) != 1
+            not all(x[0] for x in agreed)
+            or len({x[2:] for x in agreed}) != 1
+            or agreed[0][3] is None
         ):
             return None
+        assert dev is not None and host_flag is not None and local_transport is not None
         bufs = PeerBuffers.create(
-            mapping, cls.buffer_bytes(sa), transport=PeerTransport(agreed[0][2])
+            mapping, cls.buffer_bytes(sa), transport=PeerTransport(local_transport)
         )
         if bufs is None:
             return None
-        assert host_flag is not None
         r = int(mapping.tp_rank)
-        ch = cls(
-            bufs.local_ptr,
-            bufs.peer_ptrs[1 - r],
-            r,
-            sa,
-            name,
-            device=dev,
-            timeout_ms=tmo,
-            keepalive=bufs,
-            transport=bufs.transport.value,
-            host_fault=(host_flag, host_flag_ptr),
-        )
+        ch: Optional[PeerOffloadV2Channel] = None
+        try:
+            ch = cls(
+                bufs.local_ptr,
+                bufs.peer_ptrs[1 - r],
+                r,
+                sa,
+                name,
+                device=dev,
+                timeout_ms=tmo,
+                keepalive=bufs,
+                transport=bufs.transport.value,
+                host_fault=(host_flag, host_flag_ptr),
+            )
+        except Exception as exc:
+            logger.warning(f"[PeerOffloadV2] '{name}' channel init failed: {exc}")
+        except BaseException:
+            _quarantine_ipc_owners([bufs])
+            raise
+        try:
+            all_init_ok = all(tp_allgather_host(dist, ch is not None))
+        except BaseException:
+            if ch is not None:
+                ch._closed = True
+                ch._keepalive = None
+            _quarantine_ipc_owners([bufs])
+            raise
+        if not all_init_ok:
+            drain_ok = True
+            drain_error: Optional[BaseException] = None
+            if ch is not None:
+                ch._closed = True
+                try:
+                    ch._drain_local()
+                except BaseException as exc:
+                    drain_ok = False
+                    drain_error = exc
+                ch._keepalive = None
+            _close_peer_buffers_two_phase(
+                [bufs],
+                mapping,
+                collective_safe=True,
+                local_ok=drain_ok,
+                local_error=drain_error,
+            )
+            return None
+        assert ch is not None
         logger.info_once(
             f"[PeerOffloadV2] '{name}' r={r} 4x{sa / 1048576:.1f} MiB "
             f"t={ch.timeout_ms}ms ({ch.transport})",
             key=("peer_offload_v2", "chan", name, r),
         )
         return ch
+
+    def signal_peer_fault(self) -> None:
+        """Best-effort: latch local fault and notify the peer footer on a dedicated stream."""
+        self._faulted = True
+        if self._host_fault is not None:
+            try:
+                self._host_fault[0] = 1
+            except BaseException as exc:
+                logger.debug(f"[PeerOffloadV2] '{self.name}' host fault latch failed: {exc}")
+        try:
+            if (
+                self._closed
+                or self.peer_ptr == 0
+                or not torch.cuda.is_available()
+                or not torch.cuda.is_initialized()
+                or torch.cuda.is_current_stream_capturing()
+            ):
+                return
+            from cuda.bindings import runtime as cudart
+
+            # Use the pre-allocated fault stream so notifications bypass any blocked wait kernel
+            # already queued on the execution stream.
+            fault_stream = getattr(self, "_fault_stream", None)
+            stream = (
+                fault_stream.cuda_stream
+                if fault_stream is not None
+                else torch.cuda.current_stream(self.device).cuda_stream
+            )
+            targets = [
+                ("peer_fault", self.peer_ptr + 4 * self.slot_bytes + _PEER_FAULT_OFF_BYTES),
+            ]
+            if self.send_state.is_cuda:
+                targets.append(("send_fault", self.send_state.data_ptr() + 8))
+            if self.recv_state.is_cuda:
+                targets.append(("recv_fault", self.recv_state.data_ptr() + 4))
+            with torch.cuda.device(self.device):
+                for label, ptr in targets:
+                    try:
+                        err = cudart.cudaMemsetAsync(ptr, 1, 4, stream)[0]
+                        if err != cudart.cudaError_t.cudaSuccess:
+                            logger.debug(
+                                f"[PeerOffloadV2] '{self.name}' signal_peer_fault({label}) failed: {err}"
+                            )
+                    except BaseException as exc:
+                        logger.debug(
+                            f"[PeerOffloadV2] '{self.name}' signal_peer_fault({label}) raised: {exc}"
+                        )
+        except BaseException as exc:
+            logger.debug(f"[PeerOffloadV2] '{self.name}' signal_peer_fault failed: {exc}")
 
     @property
     def faulted(self) -> bool:
@@ -1013,6 +1146,9 @@ class PeerOffloadV2Channel:
             and torch.cuda.is_initialized()
             and not torch.cuda.is_current_stream_capturing()
         ):
+            fault_stream = getattr(self, "_fault_stream", None)
+            if fault_stream is not None:
+                fault_stream.synchronize()
             if self._last_stream is not None:
                 self._last_stream.synchronize()
             torch.cuda.current_stream(self.device).synchronize()
@@ -1062,9 +1198,7 @@ class PeerOffloadV2Channel:
 
         st = stream.cuda_stream
         if wait_ack:
-            self._kernels()[1](
-                self._chan_desc_ptr, _to_int32(target_send_ep), self.spin_ns, 1, 0, 0, st
-            )
+            self._kernels()[1](self._chan_desc_ptr, _to_int32(target_send_ep), self.spin_ns, 1, st)
         off_b = slot * _DESC_WORDS * 8
         desc_ptr = self._desc_dev_ptr + off_b
         err = cudart.cudaMemcpyAsync(
@@ -1133,9 +1267,13 @@ class PeerOffloadV2Channel:
             raise ValueError(
                 f"bounds segment size {segs[3][1]} does not match 5 * rows * 4 ({5 * rows * 4})"
             )
+        if ((dst_off + segs[3][0]) & 3) != 0:
+            raise ValueError(
+                f"bounds destination offset {dst_off + segs[3][0]} must be 4-byte aligned"
+            )
         seg_order = (segs[0], segs[1], segs[2], segs[4], segs[5], segs[6])
-        tensors = []
-        for idx, (t, seg) in enumerate(zip((*q_tensors, *k_tensors), seg_order)):
+        raw_inputs = (*q_tensors, *k_tensors)
+        for idx, (t, seg) in enumerate(zip(raw_inputs, seg_order)):
             if t.device != self.device:
                 raise ValueError(f"Payload tensor {idx} device {t.device} != {self.device}")
             nbytes = int(t.numel()) * int(t.element_size())
@@ -1143,13 +1281,18 @@ class PeerOffloadV2Channel:
                 raise ValueError(
                     f"Payload tensor {idx} byte size {nbytes} != segment size {seg[1]}"
                 )
-            tensors.append(t if t.is_contiguous() else t.contiguous())
         from ..modules.multi_stream_utils import _record_stream
 
-        bnd = bounds if bounds.is_contiguous() else bounds.contiguous()
         stream = self._sync_stream()
-        _record_stream(tensors, stream)
-        _record_stream(bnd, stream)
+        # Record original source tensors before .contiguous() so cross-stream views stay alive
+        # while queued conversions and the P2P push execute on ``stream``.
+        _record_stream(raw_inputs, stream)
+        _record_stream(bounds, stream)
+        tensors = [t if t.is_contiguous() else t.contiguous() for t in raw_inputs]
+        bnd = bounds if bounds.is_contiguous() else bounds.contiguous()
+        _record_stream([t for t, orig in zip(tensors, raw_inputs) if t is not orig], stream)
+        if bnd is not bounds:
+            _record_stream(bnd, stream)
         target_send_ep = self.host_send_ep + 1
         wait_ack = bool(is_first and self.host_send_ep >= 4)
         self._multipart_open = not is_last
@@ -1183,7 +1326,6 @@ class PeerOffloadV2Channel:
         shape: tuple[int, ...],
         dtype: torch.dtype,
         dev: Optional[torch.device],
-        sanitize_word: int,
     ) -> torch.Tensor:
         self.check_fault()
         dev = _resolve_cuda_device(dev) if dev is not None else self.device
@@ -1204,22 +1346,18 @@ class PeerOffloadV2Channel:
             _to_int32(target_ep),
             self.spin_ns,
             0,
-            nbytes,
-            sanitize_word,
             stream.cuda_stream,
         )
         ptr = self.local_ptr + (target_ep & 3) * self.slot_bytes
         return _cuda_view(ptr, shape, dtype, dev, keepalive=self._keepalive)
 
     def wait_payload(self, total_bytes: int, device: Optional[torch.device] = None) -> torch.Tensor:
-        # On timeout, zeroing the payload slot ensures bounds (rs/re/rl) are 0 (zero OOB risk).
-        return self._wait_slot((int(total_bytes),), torch.uint8, device, 0)
+        return self._wait_slot((int(total_bytes),), torch.uint8, device)
 
     def wait_results(
         self, total_rows: int, topk: int, device: Optional[torch.device] = None
     ) -> torch.Tensor:
-        # On timeout, filling the result slot with -1 prevents invalid index reads before abort.
-        return self._wait_slot((int(total_rows), int(topk)), torch.int32, device, -1)
+        return self._wait_slot((int(total_rows), int(topk)), torch.int32, device)
 
     def copy_if_ok(self, dst: torch.Tensor, src: torch.Tensor, *, fallback_word: int) -> None:
         """Copy ``src`` into ``dst`` on GPU iff this channel has not faulted; else fill ``dst``.
@@ -1236,6 +1374,8 @@ class PeerOffloadV2Channel:
             return
         if not dst.is_contiguous():
             raise ValueError("copy_if_ok requires a contiguous destination tensor")
+        if (dst.data_ptr() & 3) != 0:
+            raise ValueError("copy_if_ok requires a 4-byte-aligned destination pointer")
         if not src.is_contiguous():
             raise ValueError("copy_if_ok requires a contiguous source tensor")
         from ..modules.multi_stream_utils import _record_stream
@@ -1268,9 +1408,11 @@ class PeerOffloadV2Channel:
             raise ValueError("ack_channel must be an open channel on the same CUDA device")
         from ..modules.multi_stream_utils import _record_stream
 
-        sel = selections if selections.is_contiguous() else selections.contiguous()
         stream = self._sync_stream()
-        _record_stream(sel, stream)
+        _record_stream(selections, stream)
+        sel = selections if selections.is_contiguous() else selections.contiguous()
+        if sel is not selections:
+            _record_stream(sel, stream)
         target_send_ep = self.host_send_ep + 1
         wait_ack = self.host_send_ep >= 4
         self.host_send_ep += 1
@@ -1332,6 +1474,16 @@ class PeerOffloadV2Session:
         self.pay.check_fault(sync=sync)
         self.res.check_fault(sync=sync)
 
+    def signal_peer_fault(self) -> None:
+        """Best-effort: latch fault on both channels and notify the peer independently."""
+        if self._closed:
+            return
+        for ch in (self.pay, self.res):
+            try:
+                ch.signal_peer_fault()
+            except BaseException as exc:
+                logger.debug(f"[PeerOffloadV2] session signal_peer_fault({ch.name}) failed: {exc}")
+
     @classmethod
     def create_collective(
         cls,
@@ -1343,6 +1495,7 @@ class PeerOffloadV2Session:
         device: Optional[torch.device] = None,
         sleep_config: Any = None,
         model_supported: bool = True,
+        preflight_error: Optional[BaseException] = None,
     ) -> Optional["PeerOffloadV2Session"]:
         """Unconditionally negotiate and build a TP=2 PeerOffload V2 session across both ranks.
 
@@ -1352,6 +1505,8 @@ class PeerOffloadV2Session:
         rolls back on both ranks and returns ``None``.
         """
         if not peer_offload_v2_mapping_eligible(mapping):
+            if preflight_error is not None:
+                raise preflight_error
             return None
         from .communicator import Distributed
 
@@ -1360,6 +1515,12 @@ class PeerOffloadV2Session:
         local_ok = False
         config_error: Optional[str] = None
         local_config_exc: Optional[ValueError] = None
+        local_preflight_exc: Optional[BaseException] = preflight_error
+        preflight_err_str: Optional[str] = (
+            f"preflight:{type(preflight_error).__name__}: {preflight_error}"
+            if preflight_error is not None
+            else None
+        )
         min_gap = 0
         pay_b = 0
         res_b = 0
@@ -1371,51 +1532,52 @@ class PeerOffloadV2Session:
         res_flag: Optional[torch.Tensor] = None
         pay_fptr = 0
         res_fptr = 0
-        try:
-            dev = (
-                _resolve_cuda_device(device)
-                if device is not None or torch.cuda.is_available()
-                else None
-            )
-            capturing = (
-                bool(torch.cuda.is_current_stream_capturing())
-                if dev is not None and dev.type == "cuda" and torch.cuda.is_available()
-                else False
-            )
-            local_ok = (
-                dev is not None
-                and not capturing
-                and peer_offload_v2_scenario_eligible(
-                    mapping,
-                    sparse_attention_config=sparse_attention_config,
-                    max_num_tokens=max_num_tokens,
-                    layout=layout,
-                    device=dev,
-                    sleep_config=sleep_config,
-                    model_supported=model_supported,
+        if local_preflight_exc is None:
+            try:
+                dev = (
+                    _resolve_cuda_device(device)
+                    if device is not None or torch.cuda.is_available()
+                    else None
                 )
-            )
-            if local_ok:
-                min_gap = peer_offload_v2_min_gap_us()
-                pay_b, res_b = peer_offload_v2_slot_bytes()
-                num_sms = _device_num_sms(dev)
-                timeout_ms = peer_offload_v2_timeout_ms()
-                own_first = peer_offload_v2_own_first()
-                local_transport = _probe_local_transport(mapping)
-                if local_transport:
-                    # Allocate the actual mapped host fault flags before voting so creation never splits.
-                    pay_flag, pay_fptr = _alloc_pinned_mapped((1,), torch.int32)
-                    res_flag, res_fptr = _alloc_pinned_mapped((1,), torch.int32)
-        except ValueError as exc:
-            local_config_exc = exc
-            config_error = str(exc)
-            local_ok = False
-        except RuntimeError as exc:
-            logger.warning(f"[PeerOffloadV2] Preflight capability probe failed: {exc}")
-            local_ok = False
+                capturing = (
+                    bool(torch.cuda.is_current_stream_capturing())
+                    if dev is not None and dev.type == "cuda" and torch.cuda.is_available()
+                    else False
+                )
+                local_ok = (
+                    dev is not None
+                    and not capturing
+                    and peer_offload_v2_scenario_eligible(
+                        mapping,
+                        sparse_attention_config=sparse_attention_config,
+                        max_num_tokens=max_num_tokens,
+                        layout=layout,
+                        device=dev,
+                        sleep_config=sleep_config,
+                        model_supported=model_supported,
+                    )
+                )
+                if local_ok:
+                    min_gap = peer_offload_v2_min_gap_us()
+                    pay_b, res_b = peer_offload_v2_slot_bytes()
+                    num_sms = _device_num_sms(dev)
+                    timeout_ms = peer_offload_v2_timeout_ms()
+                    own_first = peer_offload_v2_own_first()
+                    local_transport = _probe_local_transport(mapping)
+                    if local_transport:
+                        # Allocate the actual mapped host fault flags before voting so creation never splits.
+                        pay_flag, pay_fptr = _alloc_pinned_mapped((1,), torch.int32)
+                        res_flag, res_fptr = _alloc_pinned_mapped((1,), torch.int32)
+            except ValueError as exc:
+                local_config_exc = exc
+                config_error = str(exc)
+                local_ok = False
+            except RuntimeError as exc:
+                logger.warning(f"[PeerOffloadV2] Preflight capability probe failed: {exc}")
+                local_ok = False
         vote = (
             bool(local_ok and local_transport is not None and pay_fptr != 0 and res_fptr != 0),
-            config_error,
+            config_error if config_error is not None else preflight_err_str,
             local_transport,
             int(min_gap),
             int(pay_b),
@@ -1424,12 +1586,21 @@ class PeerOffloadV2Session:
             int(timeout_ms),
             bool(own_first),
         )
-        votes = dist.tp_allgather(vote)
-        config_errors = [v[1] for v in votes if v[1] is not None]
-        if config_errors:
+        votes = tp_allgather_host(dist, vote)
+        if local_preflight_exc is not None:
+            raise local_preflight_exc
+        vote_errors = [v[1] for v in votes if v[1] is not None]
+        if vote_errors:
             if local_config_exc is not None:
                 raise local_config_exc
-            raise ValueError(f"PeerOffload V2 configuration error on peer rank: {config_errors[0]}")
+            preflight_errors = [
+                e[len("preflight:") :] for e in vote_errors if e.startswith("preflight:")
+            ]
+            if preflight_errors:
+                raise RuntimeError(
+                    f"PeerOffload V2 startup preflight failed on peer rank: {preflight_errors[0]}"
+                )
+            raise ValueError(f"PeerOffload V2 configuration error on peer rank: {vote_errors[0]}")
         if not all(v[0] for v in votes) or len({v[2:] for v in votes}) != 1:
             if any(v[0] for v in votes) and int(mapping.tp_rank) == 0:
                 logger.info(
@@ -1487,7 +1658,7 @@ class PeerOffloadV2Session:
         except Exception as exc:  # noqa: BLE001 - collective rollback requires uniform vote
             logger.warning(f"[PeerOffloadV2] Startup setup/JIT failed on rank {r}: {exc}")
         try:
-            all_jit_ok = all(dist.tp_allgather(jit_ok))
+            all_jit_ok = all(tp_allgather_host(dist, jit_ok))
         except BaseException:
             for ch in (pay_ch, res_ch):
                 if ch is not None:
@@ -1544,12 +1715,21 @@ class PeerOffloadV2Session:
             _quarantine_ipc_owners(bufs)
         self._closed = True
         for ch in (self.pay, self.res):
+            ch._faulted = True
+            if ch._host_fault is not None:
+                try:
+                    ch._host_fault[0] = 1
+                except BaseException:
+                    pass
             ch._closed = True
             ch._keepalive = None
 
-    def close_collective(self, *, collective_safe: bool = True) -> None:
+    def close_collective(self, *, collective_safe: bool = True, drain: bool = True) -> None:
         """Close this session's channels using two-phase IPC teardown when collective-safe."""
         if self._closed:
+            return
+        if not collective_safe and not drain:
+            self.quarantine()
             return
         bufs: list[PeerBuffers] = [
             ch._keepalive for ch in (self.pay, self.res) if isinstance(ch._keepalive, PeerBuffers)

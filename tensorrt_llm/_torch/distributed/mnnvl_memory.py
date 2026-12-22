@@ -44,6 +44,13 @@ if TYPE_CHECKING:
         def barrier(self) -> torch.distributed.Work: ...
 
 
+class MnnvlCollectiveError(RuntimeError):
+    """Raised when an MNNVL host collective fails or times out."""
+
+
+_RETAINED_FAILED_ADDRESS_RESERVATIONS: list[tuple[int, int]] = []
+
+
 class ProcessGroupComm:
     """mpi4py-Comm-shaped adapter over a torch ProcessGroup.
 
@@ -343,6 +350,9 @@ class MnnvlMemory:
         except BaseException:
             self._quarantined = True
             raise
+        if self.ptr in type(self).allocated_map:
+            self._quarantined = True
+            raise RuntimeError("MNNVL allocation remains in a terminal state and was not released")
         self._closed = True
 
     def __del__(self):
@@ -750,30 +760,75 @@ class MnnvlMemory:
                     logger.warning(f"Failed to close exported MNNVL file descriptor: {error}")
 
     @classmethod
-    def open_mnnvl_memory(cls, mapping: Mapping, size: int):
-        # Ensure MnnvlMemory is initialized (for dev_id and allocation_granularity)
-        MnnvlMemory.initialize()
+    def _rollback_address_reservation(
+        cls,
+        previous_address_state: tuple[int, int, int, Optional[int]],
+        comm_size: int,
+        *,
+        context: str,
+    ) -> None:
+        reserved_start = cls.current_start_address
+        reserved_size = comm_size * cls.current_rank_stride
+        try:
+            device_ptr = cuda.CUdeviceptr(reserved_start)
+            _check_cu_result(cuda.cuMemAddressFree(device_ptr, reserved_size))
+        except Exception as error:
+            logger.warning(f"cuMemAddressFree failed during {context}: {error}")
+            _RETAINED_FAILED_ADDRESS_RESERVATIONS.append((reserved_start, reserved_size))
+        finally:
+            (
+                cls.current_start_address,
+                cls.current_rank_stride,
+                cls.current_mem_offset,
+                cls.current_address_comm_size,
+            ) = previous_address_state
 
-        dev = _check_cu_result(cuda.cuCtxGetDevice())
-        dev_id = int(dev)
-        if MnnvlMemory.dev_id is None:
-            MnnvlMemory.dev_id = dev_id
-        assert dev_id == MnnvlMemory.dev_id, (
-            f"Different dev_id found dev_id={dev_id} but MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
-        )
+    @classmethod
+    def open_mnnvl_memory(cls, mapping: Mapping, size: int):
         comm = cls.get_comm(mapping)
         comm_rank = comm.Get_rank()
         comm_size = comm.Get_size()
-        comm_membership = tuple(int(rank) for rank in comm.allgather(mapping.rank))
-        if len(comm_membership) != comm_size:
-            raise RuntimeError(
+
+        init_error: Optional[str] = None
+        granularity = 0
+        try:
+            # Ensure MnnvlMemory is initialized (for dev_id and allocation_granularity)
+            MnnvlMemory.initialize()
+            dev = _check_cu_result(cuda.cuCtxGetDevice())
+            dev_id = int(dev)
+            if MnnvlMemory.dev_id is None:
+                MnnvlMemory.dev_id = dev_id
+            if dev_id != MnnvlMemory.dev_id:
+                raise RuntimeError(
+                    f"Different dev_id found dev_id={dev_id} but MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
+                )
+            granularity = cls.get_allocation_granularity(dev_id)
+        except Exception as error:
+            init_error = f"{type(error).__name__}: {error}"
+
+        try:
+            preflight = comm.allgather((int(mapping.rank), int(size), init_error))
+        except BaseException as error:
+            raise MnnvlCollectiveError(f"MNNVL preflight collective failed: {error}") from error
+        if len(preflight) != comm_size:
+            raise MnnvlCollectiveError(
                 "MNNVL communicator membership size does not match its rank count: "
-                f"{len(comm_membership)} != {comm_size}"
+                f"{len(preflight)} != {comm_size}"
             )
-        all_rank_allocate_sizes = comm.allgather(size)
-        assert len(all_rank_allocate_sizes) == comm_size
-        assert all(x == size for x in all_rank_allocate_sizes), "Not all rank allocating same size."
-        granularity = cls.get_allocation_granularity(dev_id)
+        failed_init = [
+            f"rank {rank}: {err}" for rank, (_, _, err) in enumerate(preflight) if err is not None
+        ]
+        if failed_init:
+            raise RuntimeError(
+                "MNNVL initialization preflight failed on one or more ranks:\n"
+                + "\n".join(failed_init)
+            )
+        comm_membership = tuple(int(r) for r, _, _ in preflight)
+        all_rank_allocate_sizes = [int(sz) for _, sz, _ in preflight]
+        if not all(x == size for x in all_rank_allocate_sizes):
+            raise RuntimeError(
+                f"Not all ranks allocating same MNNVL size: {all_rank_allocate_sizes}"
+            )
         aligned_size = (size + granularity - 1) // granularity * granularity
 
         previous_address_state = (
@@ -783,8 +838,40 @@ class MnnvlMemory:
             cls.current_address_comm_size,
         )
         reserved_new_address = not cls._address_window_fits(aligned_size, comm_size)
+        reserve_error: Optional[str] = None
         if reserved_new_address:
-            cls.new_mnnvl_memory_address(mapping, aligned_size)
+            try:
+                cls.new_mnnvl_memory_address(mapping, aligned_size)
+            except Exception as error:
+                reserved_new_address = False
+                reserve_error = f"{type(error).__name__}: {error}"
+
+        try:
+            reserve_errors = _checkpoint_allgather(
+                comm,
+                reserve_error,
+                operation="address reservation",
+            )
+        except BaseException as error:
+            if reserved_new_address:
+                cls._rollback_address_reservation(
+                    previous_address_state, comm_size, context="reserve vote failure"
+                )
+            raise MnnvlCollectiveError(f"MNNVL address reservation vote failed: {error}") from error
+        failed_reserve = [
+            f"rank {rank}: {error}"
+            for rank, error in enumerate(reserve_errors)
+            if error is not None
+        ]
+        if failed_reserve:
+            if reserved_new_address:
+                cls._rollback_address_reservation(
+                    previous_address_state, comm_size, context="reserve rollback"
+                )
+            raise RuntimeError(
+                "MNNVL address reservation failed on one or more ranks:\n"
+                + "\n".join(failed_reserve)
+            )
 
         assert cls._address_window_fits(aligned_size, comm_size)
 
@@ -798,20 +885,9 @@ class MnnvlMemory:
             )
         except Exception:
             if reserved_new_address:
-                try:
-                    device_ptr = cuda.CUdeviceptr(cls.current_start_address)
-                    _check_cu_result(
-                        cuda.cuMemAddressFree(device_ptr, comm_size * cls.current_rank_stride)
-                    )
-                except RuntimeError as error:
-                    logger.warning(f"cuMemAddressFree failed during error cleanup: {error}")
-                else:
-                    (
-                        cls.current_start_address,
-                        cls.current_rank_stride,
-                        cls.current_mem_offset,
-                        cls.current_address_comm_size,
-                    ) = previous_address_state
+                cls._rollback_address_reservation(
+                    previous_address_state, comm_size, context="error cleanup"
+                )
             raise
         ptr = cls.current_start_address + cls.current_mem_offset
         stride = cls.current_rank_stride

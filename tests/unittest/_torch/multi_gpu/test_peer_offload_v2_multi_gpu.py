@@ -132,7 +132,7 @@ def _verify_asymmetric_dep2_dummy_indexer(
     rank: int,
     dev: torch.device,
 ) -> None:
-    """End-to-end 2-GPU real CSA2TrtllmMetadata + CSA2Indexer check across 7 DEP2 scenarios."""
+    """End-to-end 2-GPU real CSA2TrtllmMetadata + CSA2Indexer check across 8 DEP2 scenarios."""
     opts = CSA2Params(layout=layout, skip_indexer_for_short_seqs=True, enable_heuristic_topk=False)
     indexer = CSA2Indexer(layout, layer_idx=0, heads=32, head_dim=128, options=opts)
     rows, keys, heads, pos0 = 4096, 65536, 32, 131072
@@ -143,9 +143,11 @@ def _verify_asymmetric_dep2_dummy_indexer(
     h_heavy = torch.zeros((rows, 16), dtype=torch.bfloat16, device=dev)
     k_data = torch.randint(-64, 64, (keys, 64), dtype=torch.int8, device=dev, generator=g)
     k_scale = torch.full((keys,), 0x7F7F7F7F, dtype=torch.int32, device=dev)
-    # Create repeated identical key blocks to test Top-K cutoff ties bitwise equality.
-    k_data[1024:2048].copy_(k_data[0:1024])
-    k_scale[1024:2048].copy_(k_scale[0:1024])
+    # Force an exact Top-K cutoff tie: make keys [0:2048] all share the same maximal vector so >512
+    # keys tie at the Top-K boundary (index_topk=512) and tie-breaking must be bitwise identical.
+    top_vec = torch.full((64,), 127, dtype=torch.int8, device=dev)
+    k_data[0:2048].copy_(top_vec.unsqueeze(0))
+    k_data[32768 : 32768 + 2048].copy_(top_vec.unsqueeze(0))
     k_valid = torch.ones((keys,), dtype=torch.bool, device=dev)
 
     def _make_bnd(n_r: int, n_k: int) -> torch.Tensor:
@@ -156,9 +158,26 @@ def _verify_asymmetric_dep2_dummy_indexer(
     def _desc(tag: int) -> torch.Tensor:
         return torch.full((1, 5), tag, dtype=torch.int32, device=dev)
 
-    # Prefix slices keyed by group descriptor tag so single-group, multi-part, and light-prefill
-    # receiver scenarios share one deterministic gather stub with distinct keys per group.
+    # Prefix slices keyed by group descriptor tag so single-group, multi-part, nonzero-key_offset,
+    # and light-prefill receiver scenarios share one deterministic gather stub with distinct keys.
     mp_keys, lp_rows, lp_keys = 32768, 64, 1024
+    ko_r0, ko_r1 = 512, 3584
+    ko_rows = ko_r0 + ko_r1
+    ko_bnd_lo = torch.cat(
+        (
+            torch.zeros(ko_r0, dtype=torch.int32, device=dev),
+            torch.full((ko_r1,), mp_keys, dtype=torch.int32, device=dev),
+        )
+    )
+    ko_bnd_hi = torch.cat(
+        (
+            torch.full((ko_r0,), mp_keys, dtype=torch.int32, device=dev),
+            torch.full((ko_r1,), 2 * mp_keys, dtype=torch.int32, device=dev),
+        )
+    )
+    ko_vis_row = torch.full((ko_rows,), mp_keys, dtype=torch.int32, device=dev)
+    ko_zero_row = torch.zeros(ko_rows, dtype=torch.int32, device=dev)
+    ko_bnd = torch.stack((ko_bnd_lo, ko_bnd_hi, ko_vis_row, ko_vis_row, ko_zero_row), dim=0)
     gather_table = {
         0: (k_data, k_scale, k_valid, _make_bnd(rows, keys)),
         10: (k_data[0:mp_keys], k_scale[0:mp_keys], k_valid[0:mp_keys], _make_bnd(768, mp_keys)),
@@ -180,10 +199,33 @@ def _verify_asymmetric_dep2_dummy_indexer(
             k_valid[4096 : 4096 + lp_keys],
             _make_bnd(lp_rows, lp_keys),
         ),
+        30: (k_data, k_scale, k_valid, ko_bnd),
     }
     vis_heavy = torch.full((rows,), keys, dtype=torch.int32, device=dev)
-    grp_heavy = CSA2IndexerGroup(True, 0, rows, 0, rows, None, keys, keys, _desc(0))
-    indexer._gather_prefix = lambda _m, _s, desc, *_a, **_kw: gather_table[int(desc[0, 0].item())]
+    grp_heavy = CSA2IndexerGroup(
+        is_prefill=True,
+        first=0,
+        last=rows,
+        lo=0,
+        hi=rows,
+        sizes=None,
+        width=keys,
+        keys=keys,
+        descriptors=_desc(0),
+    )
+
+    def _gather_stub(_m, _s, desc, req_keys, req_rows, *_a, **_kw):
+        tag = int(desc[0, 0].item())
+        kg, ksg, kvg, bg = gather_table[tag]
+        assert int(req_keys) == int(kg.shape[0]), (
+            f"gather tag={tag} requested keys={req_keys} != fixture keys={kg.shape[0]}"
+        )
+        assert int(req_rows) == int(bg.shape[1]), (
+            f"gather tag={tag} requested rows={req_rows} != fixture rows={bg.shape[1]}"
+        )
+        return kg, ksg, kvg, bg
+
+    indexer._gather_prefix = _gather_stub  # type: ignore[method-assign]
     indexer._packed_group_schedule = lambda *_a, **_kw: None
 
     # Compute local single-rank reference (plan=None) for 100% bitwise comparison.
@@ -240,6 +282,43 @@ def _verify_asymmetric_dep2_dummy_indexer(
         ref_mp_meta, h_mp, q_mp, None, None, w_mp, q_scale=qs_mp
     ).clone()
 
+    # Two requests packed in one group (512 + 3584 rows @ 32768 keys each) force the split inside
+    # the second request so part.key_offset == 32768 > 0 and bounds shifting (val - k_off) is
+    # exercised end-to-end against distinct key slices k_data[0:32768] vs k_data[32768:65536].
+    grp_ko = CSA2IndexerGroup(
+        is_prefill=True,
+        first=0,
+        last=ko_rows,
+        lo=0,
+        hi=ko_rows,
+        sizes=None,
+        width=mp_keys,
+        keys=2 * mp_keys,
+        descriptors=_desc(30),
+    )
+    ko_pieces = [(0, ko_r0, 2 * mp_keys, mp_keys), (0, ko_r1, 2 * mp_keys, mp_keys)]
+    q_ko, qs_ko, w_ko, h_ko = (
+        q_heavy[:ko_rows],
+        qs_heavy[:ko_rows],
+        w_heavy[:ko_rows],
+        h_heavy[:ko_rows],
+    )
+    ref_ko_meta = _make_real_metadata(
+        m,
+        session,
+        layout,
+        num_tokens=ko_rows,
+        num_ctx=2,
+        vis_lens=ko_vis_row,
+        max_pos=mp_keys,
+        start_pos=2 * mp_keys,
+        group=grp_ko,
+        pieces=[],
+    )
+    ref_ko_out = indexer.sparse_attn_indexer(
+        ref_ko_meta, h_ko, q_ko, None, None, w_ko, q_scale=qs_ko
+    ).clone()
+
     # Light non-short prefill receiver (64 rows, 1024 keys > index_topk=512) must score BOTH the
     # offloaded peer part and its own prefill group inside _run_groups_with_peer_offload().
     vis_lp = torch.full((lp_rows,), lp_keys, dtype=torch.int32, device=dev)
@@ -278,8 +357,9 @@ def _verify_asymmetric_dep2_dummy_indexer(
 
     indexer._paged_decode = _mock_paged_decode  # type: ignore[method-assign]
 
-    # Exercise 7 DEP2 asymmetric scenarios x 6 layers each (42 layers > 4-slot wraparound):
+    # Exercise 8 DEP2 asymmetric scenarios x 6 layers each (48 layers > 4-slot wraparound):
     # real_gen has visible prefix 1024 > index_topk=512; multipart has whole + split + local groups;
+    # nonzero_koff splits inside the 2nd request of a packed group (part.key_offset > 0);
     # light_prefill gives the receiver a real non-short prefill group alongside offloaded peer work.
     scenarios = (
         ("r0_real_r1_dummy_ctx", 0, "single", "dummy_ctx"),
@@ -288,6 +368,7 @@ def _verify_asymmetric_dep2_dummy_indexer(
         ("r0_real_r1_real_gen", 0, "single", "real_gen"),
         ("r0_real_r1_short_ctx", 0, "single", "short_ctx"),
         ("r0_multipart_r1_dummy_ctx", 0, "multipart", "dummy_ctx"),
+        ("r0_nonzero_koff_r1_dummy_ctx", 0, "nonzero_koff", "dummy_ctx"),
         ("r0_real_r1_light_prefill", 0, "single", "light_prefill"),
     )
     try:
@@ -295,7 +376,11 @@ def _verify_asymmetric_dep2_dummy_indexer(
             for layer_i in range(6):
                 prep_calls: list[str] = []
                 paged_calls.clear()
-                n_rows = mp_rows if sender_kind == "multipart" else rows
+                n_rows = (
+                    mp_rows
+                    if sender_kind == "multipart"
+                    else (ko_rows if sender_kind == "nonzero_koff" else rows)
+                )
                 if rank == sender:
                     if sender_kind == "multipart":
                         meta = _make_real_metadata(
@@ -311,6 +396,20 @@ def _verify_asymmetric_dep2_dummy_indexer(
                             pieces=mp_pieces,
                         )
                         h_in, q_in, w_in, qs_in = h_mp, q_mp, w_mp, qs_mp
+                    elif sender_kind == "nonzero_koff":
+                        meta = _make_real_metadata(
+                            m,
+                            session,
+                            layout,
+                            num_tokens=ko_rows,
+                            num_ctx=2,
+                            vis_lens=ko_vis_row,
+                            max_pos=mp_keys,
+                            start_pos=2 * mp_keys,
+                            group=grp_ko,
+                            pieces=ko_pieces,
+                        )
+                        h_in, q_in, w_in, qs_in = h_ko, q_ko, w_ko, qs_ko
                     else:
                         meta = _make_real_metadata(
                             m,
@@ -387,6 +486,14 @@ def _verify_asymmetric_dep2_dummy_indexer(
                         and plan.parts[1].group == 0
                         and plan.parts[1].split > 0
                     )
+                elif plan_ok and sender_kind == "nonzero_koff":
+                    plan_ok = (
+                        len(plan.parts) == 1
+                        and plan.parts[0].group == 0
+                        and plan.parts[0].split > ko_r0
+                        and plan.parts[0].key_offset == mp_keys
+                        and plan.parts[0].keys == mp_keys
+                    )
                 plan_err = None if plan_ok else f"{name}: unexpected plan {plan}"
                 _assert_both_ranks(dist, plan_err)
                 assert plan is not None
@@ -416,7 +523,11 @@ def _verify_asymmetric_dep2_dummy_indexer(
                             f"{exp_eps}, got {got_eps}"
                         )
                     elif rank == sender:
-                        expected_ref = ref_mp_out if sender_kind == "multipart" else ref_out
+                        expected_ref = (
+                            ref_mp_out
+                            if sender_kind == "multipart"
+                            else (ref_ko_out if sender_kind == "nonzero_koff" else ref_out)
+                        )
                         if not torch.equal(out, expected_ref):
                             local_err = f"{name} layer={layer_i}: sender bitwise mismatch"
                     elif light_kind == "light_prefill":
@@ -456,7 +567,10 @@ def _verify_asymmetric_dep2_dummy_indexer(
         indexer._paged_decode = orig_paged_decode  # type: ignore[method-assign]
 
 
-def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
+def _run_2gpu_roundtrip_and_timeout(_task_idx: int) -> bool:
+    from tensorrt_llm._utils import mpi_comm
+
+    rank = int(mpi_comm().Get_rank())
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
     m = Mapping(world_size=2, tp_size=2, rank=rank, gpus_per_node=2, enable_attention_dp=True)
@@ -581,7 +695,7 @@ def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
         _assert_both_ranks(dist, fault_err)
         dist.tp_barrier()
 
-        # 4. Real CSA2TrtllmMetadata + CSA2Indexer end-to-end 7-scenario DEP2 test + cutoff ties.
+        # 4. Real CSA2TrtllmMetadata + CSA2Indexer end-to-end 8-scenario DEP2 test + cutoff ties.
         _verify_asymmetric_dep2_dummy_indexer(dist, m, session, layout, rank, dev)
         fault_err = None
         try:
@@ -609,7 +723,7 @@ def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
             else f"post-close state mismatch: ipc_before={ipc_before} ipc_after={ipc_after}",
         )
 
-        # 6. Bounded 30 ms timeout + slot sanitization (-1 / 0) + collective teardown.
+        # 6. Bounded 30 ms timeout + private fault-gated copy_if_ok (-1 / 0) + collective teardown.
         os.environ[po.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV] = "30"
         t_pay = po.PeerOffloadV2Channel.create(m, "tmo_pay", 4096)
         t_res = po.PeerOffloadV2Channel.create(m, "tmo_res", 4096)
@@ -623,9 +737,13 @@ def _run_2gpu_roundtrip_and_timeout(rank: int) -> bool:
             try:
                 p_view = t_pay.wait_payload(256, dev)
                 r_view = t_res.wait_results(4, 4, dev)
+                p_priv = torch.full((256,), 7, dtype=torch.uint8, device=dev)
+                r_priv = torch.full((4, 4), 7, dtype=torch.int32, device=dev)
+                t_pay.copy_if_ok(p_priv, p_view, fallback_word=0)
+                t_res.copy_if_ok(r_priv, r_view, fallback_word=-1)
                 torch.cuda.synchronize()
-                if not (bool(torch.all(p_view == 0)) and bool(torch.all(r_view == -1))):
-                    tmo_err = "timeout slot sanitization failed"
+                if not (bool(torch.all(p_priv == 0)) and bool(torch.all(r_priv == -1))):
+                    tmo_err = "timeout private copy_if_ok isolation failed"
                 else:
                     try:
                         t_sess.check_fault(sync=True)
