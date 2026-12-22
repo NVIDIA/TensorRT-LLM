@@ -134,6 +134,10 @@ struct BatchValidationResult
 [[nodiscard]] ::trtllm::engine::v1::ErrorCode sanitizeErrorCodeForMinor(
     ::trtllm::engine::v1::ErrorCode code, uint32_t effectiveMinor) noexcept;
 
+//! Derive the protocol RetryScope for a request phase when an error is retryable.
+[[nodiscard]] ::trtllm::engine::v1::RetryScope retryScopeForPhase(
+    ::trtllm::engine::v1::Phase phase, bool retryable) noexcept;
+
 //! Zero-GIL C++20 trtllm.engine.v1 capabilities filter and independent request validator.
 //!
 //! Validates every incoming request independently of frontend BaseLLM checks, enforces

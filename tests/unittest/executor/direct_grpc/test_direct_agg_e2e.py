@@ -671,10 +671,10 @@ async def test_gate3_protocol_minor_version_negotiation_and_gating(
                     if kind == "submit_ack":
                         assert len(cur.submit_ack.rejected) == 0
                     elif kind == "frame" and cur.frame.n_rows > 0:
-                        got_done = any(
-                            row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
-                            for row in wire_codec.decode_frame(cur.frame)
-                        )
+                        for row in wire_codec.decode_frame(cur.frame):
+                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                assert row.finish == pb.common_pb2.FINISH_REASON_END_ID
+                                got_done = True
                     if not got_done:
                         cur = await asyncio.wait_for(stream.read(), timeout=5.0)
                 assert got_done
@@ -1017,7 +1017,7 @@ async def test_fatal_engine_error_with_live_request_fails_and_marks_dead(
                 assert extra is not None
                 assert extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
                 assert extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-                assert extra.error.engine_fatal is False
+                assert extra.error.engine_fatal is True
 
                 deadline = time.monotonic() + 5.0
                 while (
@@ -1130,7 +1130,7 @@ async def test_fatal_engine_error_drains_published_final_before_sweeping_dead(
                 assert extra2 is not None
                 assert extra2.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
                 assert extra2.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-                assert extra2.error.engine_fatal is False
+                assert extra2.error.engine_fatal is True
                 dead_notices = [
                     idx
                     for idx, (tag, val) in enumerate(events)

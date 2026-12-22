@@ -52,6 +52,7 @@ class RequestMappingMeta:
     want_logprobs: bool
     want_cum_logprob: bool
     want_decoding_stats: bool = False
+    stop_sequences: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -344,10 +345,8 @@ def map_request_proto(
         req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE or bool(req.mm.ListFields())
     ):
         raise ValueError("Multimodal Request.mm is not supported on direct rank-0 serving")
-    if req.accepts_external_tensor_results:
-        raise ValueError(
-            "Request.accepts_external_tensor_results is not supported on direct rank-0 serving"
-        )
+    # accepts_external_tensor_results is a v1.3 opt-in flag; direct rank-0 serving emits no
+    # external tensor results, so leaving _accepts_external_tensor_results False is a no-op.
     if prompt_tokens_override is not None:
         prompt_tokens = _materialize_token_ids(prompt_tokens_override)
     else:
@@ -444,6 +443,12 @@ def map_request_proto(
         else None
     )
 
+    stop_sequences = (
+        tuple(tuple(int(t) for t in seq.tokens) for seq in req.stop.sequences)
+        if (req.HasField("stop") and req.stop.sequences)
+        else ()
+    )
+
     meta = RequestMappingMeta(
         handle=int(req.handle),
         prompt_len=len(prompt_tokens),
@@ -454,6 +459,7 @@ def map_request_proto(
         want_logprobs=want_logprobs,
         want_cum_logprob=want_cum_logprob,
         want_decoding_stats=want_decoding_stats,
+        stop_sequences=stop_sequences,
     )
     return MappedDirectRequest(generation_request=gen_req, meta=meta)
 

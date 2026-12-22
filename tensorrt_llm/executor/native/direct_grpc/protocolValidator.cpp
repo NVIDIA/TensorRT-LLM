@@ -56,23 +56,6 @@ bool isStopTokenOutOfBounds(int32_t tokenId, uint32_t vocabSize) noexcept
     return tokenId < kNoStopTokenId || (tokenId >= 0 && vocabSize > 0U && static_cast<uint32_t>(tokenId) >= vocabSize);
 }
 
-pbv1::RetryScope retryScopeForPhase(pbv1::Phase phase, bool retryable) noexcept
-{
-    if (!retryable)
-    {
-        return pbv1::RETRY_SCOPE_NONE;
-    }
-    if (phase == pbv1::PHASE_CONTEXT_ONLY)
-    {
-        return pbv1::RETRY_SCOPE_NEW_DISAGG_ID;
-    }
-    if (phase == pbv1::PHASE_GENERATION_ONLY)
-    {
-        return pbv1::RETRY_SCOPE_FROM_PREFILL;
-    }
-    return pbv1::RETRY_SCOPE_SAME_REQUEST;
-}
-
 ValidationError makeError(uint32_t index, uint64_t handle, pbv1::ErrorCode code, pbv1::RetryScope retryScope,
     std::string field, std::string message)
 {
@@ -895,6 +878,13 @@ std::optional<ValidationError> validateOutputAndExtras(
                 return makeError(index, handle, pbv1::ERROR_CODE_UNSUPPORTED, pbv1::RETRY_SCOPE_NONE, "kv.retention",
                     "kv.retention is not supported");
             }
+            auto const tm = kv.retention().transfer_mode();
+            if (tm != pbv1::KV_TRANSFER_MODE_DRAM && tm != pbv1::KV_TRANSFER_MODE_GDS
+                && tm != pbv1::KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK)
+            {
+                return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
+                    "kv.retention.transfer_mode", "unsupported kv.retention.transfer_mode enum value");
+            }
             if (kv.retention().decode_priority() > 100U)
             {
                 return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
@@ -979,6 +969,23 @@ pbv1::ErrorCode sanitizeErrorCodeForMinor(pbv1::ErrorCode code, uint32_t effecti
         return pbv1::ERROR_CODE_INTERNAL;
     }
     return code;
+}
+
+pbv1::RetryScope retryScopeForPhase(pbv1::Phase phase, bool retryable) noexcept
+{
+    if (!retryable)
+    {
+        return pbv1::RETRY_SCOPE_NONE;
+    }
+    if (phase == pbv1::PHASE_CONTEXT_ONLY)
+    {
+        return pbv1::RETRY_SCOPE_NEW_DISAGG_ID;
+    }
+    if (phase == pbv1::PHASE_GENERATION_ONLY)
+    {
+        return pbv1::RETRY_SCOPE_FROM_PREFILL;
+    }
+    return pbv1::RETRY_SCOPE_SAME_REQUEST;
 }
 
 ProtocolValidator::ProtocolValidator(pbv1::Capabilities capabilities)

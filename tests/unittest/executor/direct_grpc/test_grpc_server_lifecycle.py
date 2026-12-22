@@ -636,3 +636,143 @@ async def test_slow_consumer_close_ignored_during_graceful_finish_and_idle_cance
             assert terminal_code == grpc.StatusCode.UNAVAILABLE
     finally:
         srv.stop(500)
+
+
+@pytest.mark.asyncio
+async def test_set_health_state_guarded_after_stop_and_ingress_full_phase_retry_scope(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Verify stop() health guard, ingress-full phase retry_scope, and cancel during drain."""
+    _rm, sm = native_mods
+    cfg = sm.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    cfg.ingress_ring_capacity = 2
+    srv = sm.DirectGrpcServer(cfg)
+    caps = build_default_capabilities(vocab_size=128)
+    caps.disagg.transfer_backend = "NIXL"
+    del caps.disagg.phases[:]
+    caps.disagg.phases.extend(
+        [
+            pb.common_pb2.PHASE_AGGREGATED,
+            pb.common_pb2.PHASE_CONTEXT_ONLY,
+            pb.common_pb2.PHASE_GENERATION_ONLY,
+        ]
+    )
+    srv.update_capabilities_bytes(caps.SerializeToString())
+    srv.start()
+    srv.set_health_state(sm.ServerHealthState.SERVING)
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            stub = grpc_stubs.SessionServiceStub(ch)
+            stream = cast(_AsyncBidiStream, stub.Stream())
+            await stream.write(_open_msg("phase-retry-scope"))
+            acc = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert acc.WhichOneof("payload") == "accepted"
+
+            # Fill the 2-slot ingress ring without draining it.
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(requests=[_make_req(1), _make_req(2)])
+                )
+            )
+            ack1 = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert ack1.WhichOneof("payload") == "submit_ack" and not ack1.submit_ack.rejected
+
+            # Next batch hits ingress ring full; each phase must receive its protocol retry_scope.
+            r_agg = _make_req(10)
+            r_ctx = _make_req(11)
+            r_ctx.phase = pb.common_pb2.PHASE_CONTEXT_ONLY
+            r_gen = _make_req(12)
+            r_gen.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(requests=[r_agg, r_ctx, r_gen])
+                )
+            )
+            ack2 = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert ack2.WhichOneof("payload") == "submit_ack"
+            by_h = {item.handle: item.error for item in ack2.submit_ack.rejected}
+            assert set(by_h) == {10, 11, 12}
+            assert by_h[10].code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert by_h[10].retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+            assert by_h[11].code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert by_h[11].retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+            assert by_h[12].code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert by_h[12].retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+
+            srv.enter_draining("draining")
+            stream.cancel()
+    finally:
+        srv.stop(500)
+
+    # Late set_health_state(SERVING) after stop() must not revert health state; DEAD remains sticky.
+    assert srv.health_state == sm.ServerHealthState.NOT_SERVING
+    srv.set_health_state(sm.ServerHealthState.SERVING)
+    assert srv.health_state == sm.ServerHealthState.NOT_SERVING
+    srv.set_health_state(sm.ServerHealthState.DEAD, "late fatal")
+    assert srv.health_state == sm.ServerHealthState.DEAD
+    srv.set_health_state(sm.ServerHealthState.SERVING)
+    assert srv.health_state == sm.ServerHealthState.DEAD
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_finishing_drain_forces_immediate_close(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Peer cancel while finishing=true (enter_dead with blocked outbox) must close immediately."""
+    rm, sm = native_mods
+    cfg = sm.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    cfg.egress_ring_capacity = 16
+    cfg.max_rows_per_frame = 4
+    cfg.max_frame_bytes = 128 * 1024
+    cfg.merge_unconsumed_bytes = 64 * 1024
+    cfg.session_soft_unconsumed_bytes = 1024 * 1024
+    cfg.session_hard_unconsumed_bytes = 4 * 1024 * 1024
+    cfg.session_stall_timeout_ms = 5000
+    srv = sm.DirectGrpcServer(cfg)
+    srv.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
+    srv.start()
+    srv.set_health_state(sm.ServerHealthState.SERVING)
+    try:
+        opts = [("grpc.http2.bdp_probe", 0), ("grpc.http2.lookahead_bytes", 65536)]
+        async with grpc.aio.insecure_channel(srv.bound_address, options=opts) as ch:
+            stream, acc = await _open_accepted_stream(
+                grpc_stubs.SessionServiceStub(ch), "cancel-during-finishing"
+            )
+            sid = int(acc.session_id)
+            srv.poll_session_events()
+
+            # Fill HTTP/2 flow control with unread frames so enter_dead() stalls in finishing=true.
+            ob = srv.get_session_outbox(sid)
+            assert ob is not None
+            payload = pb.output_pb2.RowExtra(
+                error=pb.common_pb2.ErrorInfo(message="x" * 16000)
+            ).SerializeToString()
+            for batch_idx in range(10):
+                rows = [
+                    rm.StepRow(
+                        handle=batch_idx * 4 + off + 1,
+                        tokens=[7, 8],
+                        row_flags=rm.ROW_FLAG_FIRST_ROW | rm.ROW_FLAG_HAS_EXTRA,
+                        row_extra=payload,
+                    )
+                    for off in range(4)
+                ]
+                assert ob.push_step_rows(rows, step_seq=batch_idx + 1) == (4, rm.PushStatus.OK)
+                srv.notify_session_egress(sid)
+
+            srv.enter_dead("dead during blocked outbox")
+            await asyncio.sleep(0.05)
+            assert srv.get_session_outbox(sid) is not None
+            assert srv.active_session_count == 1
+
+            # OnCancel() must set forceImmediateClose=true even when finishing=true so the session
+            # tears down promptly instead of waiting for session_stall_timeout_ms or stop().
+            stream.cancel()
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while srv.get_session_outbox(sid) is not None:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.01)
+    finally:
+        srv.stop(500)

@@ -28,7 +28,6 @@ from .direct_adapter import (
     DirectResponseItem,
     DirectWorkerAdapter,
     _engine_fatal_error,
-    _worker_fatal_error,
 )
 from .request_mapper import RequestMappingMeta, map_request_bytes
 
@@ -179,6 +178,8 @@ class _RequestTrack:
     finished_seqs: set[int] = dataclasses.field(default_factory=set)
     emitted_tokens: dict[int, int] = dataclasses.field(default_factory=dict)
     buffered_tokens: dict[int, list[int]] = dataclasses.field(default_factory=dict)
+    buffered_logprobs: dict[int, list[object]] = dataclasses.field(default_factory=dict)
+    recent_tokens: dict[int, list[int]] = dataclasses.field(default_factory=dict)
     request_done: bool = False
     cancel_reason: int = int(pb.common_pb2.CANCEL_REASON_UNSPECIFIED)
 
@@ -192,6 +193,17 @@ class _ResultMetrics:
     log_probs: Sequence[object] | None = None
     is_sequence_final: bool = False
     admitted_max_tokens: int = 0
+    stop_index: int = _NO_STOP_INDEX
+
+
+def _match_stop_index(tokens: Sequence[int], stop_sequences: Sequence[tuple[int, ...]]) -> int:
+    """Return the smallest index in ``stop_sequences`` matching a suffix of ``tokens``, or ``-1``."""
+    n_tok = len(tokens)
+    for idx, seq_toks in enumerate(stop_sequences):
+        seq_len = len(seq_toks)
+        if 0 < seq_len <= n_tok and tuple(tokens[n_tok - seq_len :]) == seq_toks:
+            return idx
+    return _NO_STOP_INDEX
 
 
 def _extract_result_metrics(raw_response: object) -> _ResultMetrics:
@@ -226,6 +238,16 @@ def _extract_result_metrics(raw_response: object) -> _ResultMetrics:
         if isinstance(raw_admitted, int) and not isinstance(raw_admitted, bool) and raw_admitted > 0
         else 0
     )
+    raw_stop_index = getattr(res, "stop_index", None)
+    stop_index = (
+        raw_stop_index
+        if (
+            isinstance(raw_stop_index, int)
+            and not isinstance(raw_stop_index, bool)
+            and raw_stop_index >= 0
+        )
+        else _NO_STOP_INDEX
+    )
     return _ResultMetrics(
         cum_logprobs=tuple(cum_lps),
         decoding_iter=int(getattr(res, "decoding_iter", 0) or 0),
@@ -234,12 +256,15 @@ def _extract_result_metrics(raw_response: object) -> _ResultMetrics:
         log_probs=raw_lps if isinstance(raw_lps, Sequence) else None,
         is_sequence_final=bool(getattr(res, "is_sequence_final", False)),
         admitted_max_tokens=admitted_max_tokens,
+        stop_index=stop_index,
     )
 
 
 def _extract_row_logprobs(
     lp_seq: object,
     tokens: Sequence[int],
+    *,
+    allow_omit_first: bool = False,
 ) -> tuple[list[float], list[int], list[int], list[int], list[float], bool]:
     """Flatten per-token logprobs into RowSidecar CSR columns (sampled, rank, offsets, ids, lps, omit_first)."""
     if not isinstance(lp_seq, Sequence) or not tokens:
@@ -248,7 +273,7 @@ def _extract_row_logprobs(
     if len(lp_seq) > len(tokens):
         aligned_lps = lp_seq[: len(tokens)]
         aligned_toks = tokens
-    elif len(lp_seq) == len(tokens) - 1:
+    elif allow_omit_first and len(lp_seq) == len(tokens) - 1:
         omit_first = True
         aligned_lps = lp_seq
         aligned_toks = tokens[1:]
@@ -485,6 +510,8 @@ class DirectSessionSink:
         reason_enum: tllm.FinishReason | None = None,
         replace_from: int = _NO_REPLACE_FROM,
         lp_slot: int = 0,
+        override_lp_seq: object = None,
+        stop_match_tokens: Sequence[int] | None = None,
     ) -> object:
         rm = self._ring_mod
         finish_val = (
@@ -542,6 +569,7 @@ class DirectSessionSink:
                 if item.error_cause == "engine_dead":
                     extra_msg.error.code = pb.common_pb2.ERROR_CODE_ENGINE_DEAD
                     extra_msg.error.retry_scope = pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+                    extra_msg.error.engine_fatal = True
                 elif item.error_cause == "rejected":
                     extra_msg.error.code = (
                         pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
@@ -574,19 +602,31 @@ class DirectSessionSink:
             )
             else None
         )
-        row_lp_seq = (
-            metrics.log_probs[lp_slot]
-            if (
-                not item.is_error
-                and track.meta.want_logprobs
-                and metrics.log_probs is not None
-                and lp_slot < len(metrics.log_probs)
+        row_lp_seq: object = (
+            override_lp_seq
+            if override_lp_seq is not None
+            else (
+                metrics.log_probs[lp_slot]
+                if (
+                    not item.is_error
+                    and track.meta.want_logprobs
+                    and metrics.log_probs is not None
+                    and lp_slot < len(metrics.log_probs)
+                )
+                else None
             )
-            else None
         )
-        lp_s, lp_r, lp_off, lp_ids, lp_vals, omit_first = _extract_row_logprobs(row_lp_seq, toks)
+        lp_s, lp_r, lp_off, lp_ids, lp_vals, omit_first = _extract_row_logprobs(
+            row_lp_seq, toks, allow_omit_first=False
+        )
         if omit_first:
             flags |= rm.ROW_FLAG_OMIT_FIRST_LOGPROB
+        stop_index = _NO_STOP_INDEX
+        if finish_val == int(pb.common_pb2.FINISH_REASON_STOP_SEQUENCE):
+            stop_index = metrics.stop_index
+            if stop_index == _NO_STOP_INDEX and track.meta.stop_sequences:
+                match_toks = stop_match_tokens if stop_match_tokens is not None else toks
+                stop_index = _match_stop_index(match_toks, track.meta.stop_sequences)
         row_decoding_iter = (
             metrics.decoding_iter
             if (track.meta.want_decoding_stats and metrics.decoding_iter > 0)
@@ -608,7 +648,7 @@ class DirectSessionSink:
             row_flags=flags,
             row_extra=row_extra_bytes,
             replace_from=replace_from,
-            stop_index=_NO_STOP_INDEX,
+            stop_index=stop_index,
             cum_logprob=row_cum_lp,
             decoding_iter=row_decoding_iter,
             cached_tokens=row_cached_tokens,
@@ -698,14 +738,51 @@ class DirectSessionSink:
         if seq in track.finished_seqs:
             return []
         step_toks = list(item.token_ids[0]) if item.token_ids else []
+        step_lp_seq = (
+            metrics.log_probs[0]
+            if (
+                track.meta.want_logprobs
+                and metrics.log_probs is not None
+                and len(metrics.log_probs) > 0
+            )
+            else None
+        )
         is_seq_final = bool(item.is_final or item.is_cancelled or metrics.is_sequence_final)
         if not track.meta.streaming and not is_seq_final:
             if step_toks:
-                track.buffered_tokens.setdefault(seq, []).extend(step_toks)
+                buf_toks = track.buffered_tokens.setdefault(seq, [])
+                buf_toks.extend(step_toks)
+                if isinstance(step_lp_seq, Sequence):
+                    if len(step_lp_seq) == len(step_toks):
+                        track.buffered_logprobs.setdefault(seq, []).extend(step_lp_seq)
+                    elif len(step_lp_seq) == len(buf_toks):
+                        track.buffered_logprobs[seq] = list(step_lp_seq)
             return []
 
         buffered = track.buffered_tokens.pop(seq, [])
+        buffered_lps = track.buffered_logprobs.pop(seq, [])
         toks = buffered + step_toks if buffered else step_toks
+        override_lp_seq: object = None
+        if buffered_lps:
+            if isinstance(step_lp_seq, Sequence):
+                if len(step_lp_seq) == len(toks):
+                    override_lp_seq = step_lp_seq
+                elif len(step_lp_seq) == len(step_toks):
+                    override_lp_seq = buffered_lps + list(step_lp_seq)
+            elif not step_toks:
+                override_lp_seq = buffered_lps
+        stop_match_tokens: Sequence[int] = toks
+        if track.meta.stop_sequences:
+            max_stop_len = max((len(s) for s in track.meta.stop_sequences), default=0)
+            if max_stop_len > 0:
+                recent = track.recent_tokens.setdefault(seq, [])
+                if toks:
+                    recent.extend(toks)
+                    if len(recent) > max_stop_len:
+                        del recent[:-max_stop_len]
+                stop_match_tokens = list(recent)
+                if is_seq_final:
+                    track.recent_tokens.pop(seq, None)
         track.emitted_tokens[seq] = track.emitted_tokens.get(seq, 0) + len(toks)
         reason_enum = (
             item.finish_reasons[0]
@@ -728,6 +805,8 @@ class DirectSessionSink:
                 is_seq_final=is_seq_final,
                 is_request_done=is_req_done,
                 reason_enum=reason_enum,
+                override_lp_seq=override_lp_seq,
+                stop_match_tokens=stop_match_tokens,
             )
         )
         if track.request_done:
@@ -951,7 +1030,7 @@ class DirectRuntime:
 
     def _check_fatal_error(self) -> None:
         engine_err = _engine_fatal_error(self._worker)
-        err = engine_err if engine_err is not None else _worker_fatal_error(self._worker)
+        err = engine_err if engine_err is not None else getattr(self._worker, "_fatal_error", None)
         if err is not None:
             msg = str(err)
             has_work = self._adapter.has_live_entries() or self._adapter.has_inflight_push()
@@ -1087,6 +1166,7 @@ class DirectRuntime:
                 self._run_error = exc
                 self._started_event.set()
                 logger.error(f"DirectRuntime event loop failed: {exc}")
+                self._adapter.wait_for_inflight_pushes(timeout_s=5.0)
                 try:
                     self._server.enter_dead(f"DirectRuntime event loop failed: {exc}")
                 except Exception as dead_exc:

@@ -252,5 +252,6 @@ def test_direct_mapper_rejects_unsupported_mm_disagg_and_external_tensors() -> N
         stop=pb.request_pb2.StopParams(end_id=2),
         accepts_external_tensor_results=True,
     )
-    with pytest.raises(ValueError):
-        direct_mapper.map_request_proto(req_ext)
+    mapped_ext = direct_mapper.map_request_proto(req_ext)
+    assert mapped_ext.meta.handle == 5
+    assert mapped_ext.generation_request._accepts_external_tensor_results is False

@@ -383,7 +383,7 @@ def test_multisequence_error_after_seq0_final_emits_on_open_seq(
     assert extra is not None
     assert extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
     assert extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-    assert extra.error.engine_fatal is False
+    assert extra.error.engine_fatal is True
 
 
 def test_step_seq_wraparound_across_uint32_boundary(
@@ -451,7 +451,7 @@ def test_sink_error_cause_wire_mapping(native_mods: tuple[ModuleType, ModuleType
             "CUDA OOM",
             pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
             pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
-            False,
+            True,
         ),
         (
             2,
@@ -657,6 +657,30 @@ def test_sink_streaming_intermediate_cached_tokens_decoding_iter_and_row_size(
     assert srow2.decoding_iter == 3 and srow2.cached_tokens == 2
     assert sbytes2 == rm.FRAME_ROW_SIZE
 
+    t_fin = tllm.Result()
+    t_fin.is_final = t_fin.is_sequence_final = True
+    t_fin.output_token_ids = [[62]]
+    t_fin.decoding_iter = 4
+    t_fin.finish_reasons = [tllm.FinishReason.END_ID]
+    llm_fin = LlmResult(t_fin, PyResult(prompt_len=2, max_new_tokens=8), is_final=True)
+    setattr(llm_fin, "cached_tokens", 2)
+    assert sink.try_push_batch(
+        [
+            DirectResponseItem(
+                stream_id=sink.stream_id,
+                handle=2,
+                client_id=2,
+                is_final=True,
+                token_ids=((62,),),
+                finish_reasons=(tllm.FinishReason.END_ID,),
+                raw_response=LlmResponse(2, result=llm_fin, client_id=2),
+            )
+        ]
+    )
+    srow_fin, _sbytes_fin = _next_frame_and_bytes()
+    assert (srow_fin.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE) != 0
+    assert srow_fin.decoding_iter == 4 and srow_fin.cached_tokens == 2
+
     # 3. Plain streaming row with neither cached_tokens nor decoding_stats stays at 64 accounted bytes.
     m_plain = map_request_proto(
         pb.request_pb2.Request(
@@ -673,3 +697,150 @@ def test_sink_streaming_intermediate_cached_tokens_decoding_iter_and_row_size(
     prow2, pbytes2 = _next_frame_and_bytes()
     assert prow2.cached_tokens == 0 and prow2.decoding_iter == 0
     assert pbytes2 == rm.FRAME_ROW_SIZE
+
+
+def test_sink_stop_index_and_non_streaming_buffered_logprobs(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Verify stop_index propagation/suffix fallback and multi-step non-streaming logprob buffering."""
+    rm, sm = native_mods
+    ob = rm.SessionOutbox(16, 1 << 16, 1 << 18)
+    coal = sm.FrameCoalescer(sm.CoalescerConfig())
+    sink = DirectSessionSink(
+        session_id=6, outbox=ob, ring_mod=rm, native_server=sm.DirectGrpcServer()
+    )
+
+    def _next_row() -> wire_codec.FrameRow:
+        msg = coal.build_next_message(ob)
+        assert msg.status == sm.CoalesceStatus.MESSAGE_READY and msg.is_frame
+        rows = wire_codec.decode_frame(
+            pb.session_pb2.ServerMessage.FromString(msg.wire_bytes).frame
+        )
+        assert len(rows) == 1
+        assert ob.ack_bytes(msg.accounted_bytes)
+        return rows[0]
+
+    def _make_item(
+        handle: int,
+        toks: list[int],
+        *,
+        final: bool,
+        reason: tllm.FinishReason,
+        lps: list[float] | None = None,
+        stop_index: int | None = None,
+    ) -> DirectResponseItem:
+        t_res = tllm.Result()
+        t_res.is_final = t_res.is_sequence_final = final
+        t_res.output_token_ids = [toks]
+        t_res.finish_reasons = [reason]
+        py_res = PyResult(prompt_len=2, max_new_tokens=8, return_log_probs=(lps is not None))
+        if lps is not None:
+            py_res.set_log_probs([lps], [sum(lps)])
+        llm_res = LlmResult(t_res, py_res, is_final=final)
+        if stop_index is not None:
+            setattr(llm_res, "stop_index", stop_index)
+        return DirectResponseItem(
+            stream_id=sink.stream_id,
+            handle=handle,
+            client_id=handle,
+            is_final=final,
+            token_ids=(tuple(toks),),
+            finish_reasons=(reason,),
+            raw_response=LlmResponse(handle, result=llm_res, client_id=handle),
+        )
+
+    # 1. Explicit res.stop_index is preserved on STOP_SEQUENCE rows.
+    m_exp = map_request_proto(
+        pb.request_pb2.Request(
+            handle=1,
+            prompt_tokens=[10, 11],
+            streaming=True,
+            stop=pb.request_pb2.StopParams(
+                end_id=2,
+                max_tokens=8,
+                sequences=[
+                    pb.common_pb2.TokenSeq(tokens=[90]),
+                    pb.common_pb2.TokenSeq(tokens=[91]),
+                ],
+            ),
+        )
+    )
+    sink.register_request(m_exp.meta, m_exp.generation_request)
+    assert sink.try_push_batch(
+        [_make_item(1, [91], final=True, reason=tllm.FinishReason.STOP_WORDS, stop_index=1)]
+    )
+    r_exp = _next_row()
+    assert r_exp.finish == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE and r_exp.stop_index == 1
+
+    # 2. Missing res.stop_index falls back to smallest matching suffix across streaming steps.
+    m_fb = map_request_proto(
+        pb.request_pb2.Request(
+            handle=2,
+            prompt_tokens=[10, 11],
+            streaming=True,
+            stop=pb.request_pb2.StopParams(
+                end_id=2,
+                max_tokens=8,
+                sequences=[
+                    pb.common_pb2.TokenSeq(tokens=[99]),
+                    pb.common_pb2.TokenSeq(tokens=[20, 21]),
+                    pb.common_pb2.TokenSeq(tokens=[21]),
+                ],
+            ),
+        )
+    )
+    sink.register_request(m_fb.meta, m_fb.generation_request)
+    assert sink.try_push_batch(
+        [_make_item(2, [20], final=False, reason=tllm.FinishReason.NOT_FINISHED)]
+    )
+    r_fb1 = _next_row()
+    assert r_fb1.stop_index == wire_codec.NO_STOP_INDEX
+    assert sink.try_push_batch(
+        [_make_item(2, [21], final=True, reason=tllm.FinishReason.STOP_WORDS)]
+    )
+    r_fb2 = _next_row()
+    assert r_fb2.finish == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE and r_fb2.stop_index == 1
+
+    # 3. Non-streaming multi-step responses buffer per-step log_probs alongside tokens without OMIT_FIRST.
+    m_ns = map_request_proto(
+        pb.request_pb2.Request(
+            handle=3,
+            prompt_tokens=[10, 11],
+            streaming=False,
+            stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+            output=pb.request_pb2.OutputOptions(logprobs=0),
+        )
+    )
+    sink.register_request(m_ns.meta, m_ns.generation_request)
+    assert sink.try_push_batch(
+        [_make_item(3, [30], final=False, reason=tllm.FinishReason.NOT_FINISHED, lps=[-0.1])]
+    )
+    assert sink.try_push_batch(
+        [_make_item(3, [31], final=False, reason=tllm.FinishReason.NOT_FINISHED, lps=[-0.2])]
+    )
+    assert sink.try_push_batch(
+        [_make_item(3, [32], final=True, reason=tllm.FinishReason.END_ID, lps=[-0.3])]
+    )
+    r_ns = _next_row()
+    assert list(r_ns.tokens) == [30, 31, 32]
+    assert (r_ns.row_flags & wire_codec.ROW_FLAG_HAS_LOGPROBS) != 0
+    assert (r_ns.row_flags & wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB) == 0
+    assert r_ns.lp_sampled == pytest.approx([-0.1, -0.2, -0.3])
+
+    # 4. Aggregated request with len(lp_seq) == len(tokens) - 1 must NOT set OMIT_FIRST_LOGPROB.
+    m_mis = map_request_proto(
+        pb.request_pb2.Request(
+            handle=4,
+            prompt_tokens=[10, 11],
+            streaming=True,
+            stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+            output=pb.request_pb2.OutputOptions(logprobs=0),
+        )
+    )
+    sink.register_request(m_mis.meta, m_mis.generation_request)
+    assert sink.try_push_batch(
+        [_make_item(4, [40, 41], final=True, reason=tllm.FinishReason.END_ID, lps=[-0.5])]
+    )
+    r_mis = _next_row()
+    assert (r_mis.row_flags & wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB) == 0
+    assert (r_mis.row_flags & wire_codec.ROW_FLAG_HAS_LOGPROBS) == 0

@@ -821,9 +821,16 @@ public:
         {
             std::lock_guard<std::mutex> lock(mRecord->mu);
             mRecord->writeInFlight = false;
-            if (!ok && !mRecord->finishing)
+            if (!ok)
             {
-                markForceCloseLocked(*mRecord, grpc::StatusCode::CANCELLED, "stream write failed");
+                if (!mRecord->finishing)
+                {
+                    markForceCloseLocked(*mRecord, grpc::StatusCode::CANCELLED, "stream write failed");
+                }
+                else
+                {
+                    mRecord->forceImmediateClose = true;
+                }
             }
         }
         driveWriteOrFinish(mRecord, mServer);
@@ -840,6 +847,10 @@ public:
             if (!mRecord->finishing)
             {
                 markForceCloseLocked(*mRecord, grpc::StatusCode::CANCELLED, "stream cancelled by peer");
+            }
+            else
+            {
+                mRecord->forceImmediateClose = true;
             }
         }
         driveWriteOrFinish(mRecord, mServer);
@@ -1072,7 +1083,7 @@ private:
                         valRes.rejections.push_back(ValidationError{.index = idx,
                             .handle = handle,
                             .code = errCode,
-                            .retryScope = pbv1::RETRY_SCOPE_SAME_REQUEST,
+                            .retryScope = retryScopeForPhase(req->phase(), true),
                             .field = "",
                             .message = (st == PushStatus::kClosed) ? "Ingress ring closed" : "Ingress ring full"});
                         continue;
@@ -1602,6 +1613,10 @@ ServerHealthState DirectGrpcServer::transitionHealthStateLocked(
 void DirectGrpcServer::setHealthState(ServerHealthState state, std::string detail)
 {
     std::lock_guard<std::mutex> lLock(mLifecycleMu);
+    if ((mStopping || mStopped) && state != ServerHealthState::kDead)
+    {
+        return;
+    }
     (void) transitionHealthStateLocked(state, std::move(detail));
 }
 

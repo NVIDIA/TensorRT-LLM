@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from types import ModuleType
+from typing import cast
 
 import pytest
 
@@ -266,3 +267,38 @@ def test_stop_end_id_and_pad_id_negative_one_accepted_and_below_rejected(
     assert by_h[2].field == "stop.end_id"
     assert by_h[3].code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     assert by_h[3].field == "stop.pad_id"
+
+
+def test_kv_retention_transfer_mode_validation(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """ProtocolValidator must reject invalid kv.retention.transfer_mode enum values pre-acceptance."""
+    _ring_mod, svc_mod = native_mods
+    caps = build_default_capabilities(vocab_size=128)
+    caps.kv.retention = True
+    validator = svc_mod.ProtocolValidator(caps.SerializeToString())
+
+    valid_modes = [
+        pb.request_pb2.KV_TRANSFER_MODE_DRAM,
+        pb.request_pb2.KV_TRANSFER_MODE_GDS,
+        pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+    ]
+    reqs = []
+    for idx, mode in enumerate(valid_modes, start=1):
+        r = _basic_request(handle=idx)
+        r.kv.retention.decode_priority = 35
+        r.kv.retention.transfer_mode = mode
+        reqs.append(r)
+    bad = _basic_request(handle=99)
+    bad.kv.retention.decode_priority = 35
+    bad.kv.retention.transfer_mode = cast(pb.request_pb2.KvTransferMode, 99)
+    reqs.append(bad)
+
+    batch = pb.session_pb2.SubmitBatch(requests=reqs)
+    accepted, ack_bytes = validator.validate_submit_batch_detailed(batch.SerializeToString())
+    ack = pb.common_pb2.SubmitAck.FromString(ack_bytes)
+    assert accepted == [0, 1, 2]
+    assert len(ack.rejected) == 1
+    assert ack.rejected[0].handle == 99
+    assert ack.rejected[0].error.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert ack.rejected[0].error.field == "kv.retention.transfer_mode"

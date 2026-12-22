@@ -1327,6 +1327,10 @@ def test_multisession_crash_retires_all_streams_before_on_fatal_error() -> None:
     assert a2.has_live_entries() is False
     assert dead_msgs == ["CUDA OOM"]
     assert held_events[-1] == ("DEAD", "CUDA OOM")
+    for sink in (hs1, hs2):
+        for handle in {it.handle for it in sink.items}:
+            per_handle = [it for it in sink.items if it.handle == handle]
+            assert not any(it.is_final or it.is_error for it in per_handle[:-1])
     a2.notify_fatal_error("CUDA OOM")
     a2.notify_fatal_error("CUDA OOM")
     assert dead_msgs == ["CUDA OOM"]
@@ -1428,3 +1432,208 @@ def test_direct_runtime_config_validation_and_stop_timeout_keeps_thread(
         runtime.stop(timeout_s=5.0)
         assert not runtime.is_alive
         native_srv.stop(500)
+
+
+def test_runtime_crash_fences_deferred_close_before_enter_dead(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runtime loop crash must wait for in-flight pushes and deferred_close before enter_dead()."""
+    ring_mod, svc_mod = native_mods
+    cfg = svc_mod.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    native_srv = svc_mod.DirectGrpcServer(cfg)
+    worker = _FakeWorker()
+    runtime = dg.DirectRuntime(
+        worker=worker,
+        native_server=native_srv,
+        ring_mod=ring_mod,
+        service_mod=svc_mod,
+    )
+
+    push_entered = threading.Event()
+    push_release = threading.Event()
+    close_entered = threading.Event()
+    close_release = threading.Event()
+    dead_called = threading.Event()
+    events: list[str] = []
+
+    class _TwoPhaseSink(_Sink):
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            if any(not it.is_error for it in items):
+                events.append("normal_start")
+                push_entered.set()
+                push_release.wait(timeout=5.0)
+                events.append("normal_end")
+            else:
+                events.append("close_start")
+                close_entered.set()
+                close_release.wait(timeout=5.0)
+                events.append("close_end")
+            return super().try_push_batch(items)
+
+    sink = _TwoPhaseSink()
+    runtime.adapter.register_stream("s1", sink)
+    cid = runtime.adapter.submit_request("s1", 1, _req())
+
+    orig_enter_dead = native_srv.enter_dead
+
+    def _recording_enter_dead(msg: str = "engine dead") -> None:
+        events.append("enter_dead")
+        dead_called.set()
+        orig_enter_dead(msg)
+
+    monkeypatch.setattr(
+        runtime,
+        "_server",
+        SimpleNamespace(
+            ring_bridge=native_srv.ring_bridge,
+            poll_session_events=native_srv.poll_session_events,
+            poll_cancel_events=native_srv.poll_cancel_events,
+            get_session_outbox=native_srv.get_session_outbox,
+            notify_session_egress=native_srv.notify_session_egress,
+            close_session_slow_consumer=native_srv.close_session_slow_consumer,
+            enter_draining=native_srv.enter_draining,
+            enter_dead=_recording_enter_dead,
+            update_kv_capacity_bytes=native_srv.update_kv_capacity_bytes,
+            update_load_info_bytes=native_srv.update_load_info_bytes,
+            ingress_event_fd=native_srv.ingress_event_fd,
+            ack_ingress_event=native_srv.ack_ingress_event,
+        ),
+    )
+
+    crash_now = threading.Event()
+    close_done = threading.Event()
+    orig_drain = runtime.drain_once
+    orig_close = runtime.adapter.close
+
+    def _crashing_drain() -> int:
+        if crash_now.is_set():
+            raise RuntimeError("injected runtime crash")
+        return orig_drain()
+
+    def _recording_close(
+        *, error_cause: Literal["generic", "engine_dead", "rejected"] = "generic"
+    ) -> None:
+        orig_close(error_cause=error_cause)
+        close_done.set()
+
+    monkeypatch.setattr(runtime, "drain_once", _crashing_drain)
+    monkeypatch.setattr(runtime.adapter, "close", _recording_close)
+    runtime.start(timeout_s=5.0)
+    t_push = threading.Thread(
+        target=lambda: worker.deliver([_rsp(cid, [7], final=False)]), daemon=True
+    )
+    t_push.start()
+    try:
+        assert push_entered.wait(timeout=5.0)
+        crash_now.set()
+        assert close_done.wait(timeout=5.0)
+        # While normal push is held, enter_dead must not fire.
+        assert not dead_called.wait(timeout=0.05)
+        push_release.set()
+        # Deferred close flush starts; enter_dead must STILL wait until close_end.
+        assert close_entered.wait(timeout=5.0)
+        assert not dead_called.wait(timeout=0.05)
+        close_release.set()
+        assert dead_called.wait(timeout=5.0)
+    finally:
+        push_release.set()
+        close_release.set()
+        t_push.join(timeout=5.0)
+        runtime.stop(timeout_s=5.0)
+        native_srv.stop(500)
+
+    assert events == ["normal_start", "normal_end", "close_start", "close_end", "enter_dead"]
+    assert any(it.is_error and it.error_cause == "engine_dead" for it in sink.items)
+
+
+def test_fatal_drain_timeout_deterministic_clock(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DirectRuntimeConfig.fatal_drain_timeout_s deterministically controls sweep timing."""
+    from tensorrt_llm.executor.grpc import direct_runtime as dr_mod
+
+    ring_mod, svc_mod = native_mods
+    now_box = [100.0]
+    monkeypatch.setattr(dr_mod.time, "monotonic", lambda: now_box[0])
+
+    def _make_rt(timeout_s: float) -> tuple[dg.DirectRuntime, list[str], list[str], _FakeWorker]:
+        cfg = svc_mod.DirectServerConfig()
+        cfg.bind_address = "127.0.0.1:0"
+        native_srv = svc_mod.DirectGrpcServer(cfg)
+        drains: list[str] = []
+        sweeps: list[str] = []
+        w = _FakeWorker()
+        rt = dg.DirectRuntime(
+            worker=w,
+            native_server=native_srv,
+            ring_mod=ring_mod,
+            service_mod=svc_mod,
+            config=dg.DirectRuntimeConfig(fatal_drain_timeout_s=timeout_s),
+        )
+        rt.adapter.register_stream("s1", _Sink())
+        rt.adapter.submit_request("s1", 1, _req())
+        monkeypatch.setattr(
+            rt,
+            "_server",
+            SimpleNamespace(enter_draining=lambda msg: drains.append(msg)),
+        )
+        monkeypatch.setattr(rt.adapter, "handle_fatal_error", lambda msg: sweeps.append(msg))
+        return rt, drains, sweeps, w
+
+    rt, drains, sweeps, w = _make_rt(0.25)
+    setattr(w.engine, "execution_error", RuntimeError("boom"))
+    rt._check_fatal_error()
+    assert drains == ["boom"] and sweeps == []
+    now_box[0] = 100.24
+    rt._check_fatal_error()
+    assert drains == ["boom"] and sweeps == []
+    now_box[0] = 100.25
+    rt._check_fatal_error()
+    assert drains == ["boom"] and sweeps == ["boom"]
+
+    # Zero cap sweeps immediately on first observation.
+    rt0, drains0, sweeps0, w0 = _make_rt(0.0)
+    setattr(w0.engine, "execution_error", RuntimeError("instant"))
+    rt0._check_fatal_error()
+    assert sweeps0 == ["instant"] and drains0 == ["instant"]
+
+
+def test_close_sync_push_drains_concurrent_pending_fatal() -> None:
+    """Adapter.close() must fire deferred on_fatal_error once its synchronous close push exits."""
+    w = _FakeWorker()
+    fatal_msgs: list[str] = []
+    close_entered = threading.Event()
+    close_release = threading.Event()
+
+    class _BlockingCloseSink(_Sink):
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            close_entered.set()
+            close_release.wait(timeout=5.0)
+            return super().try_push_batch(items)
+
+    adapter = dg.DirectWorkerAdapter(w, on_fatal_error=fatal_msgs.append)
+    sink = _BlockingCloseSink()
+    adapter.register_stream("s1", sink)
+    adapter.submit_request("s1", 1, _req())
+
+    t_close = threading.Thread(target=lambda: adapter.close(error_cause="generic"), daemon=True)
+    t_close.start()
+    try:
+        assert close_entered.wait(timeout=5.0)
+        assert adapter.has_inflight_push() is True
+        adapter.handle_fatal_error("CUDA OOM")
+        assert fatal_msgs == []
+        assert adapter.pending_fatal_message == "CUDA OOM"
+        close_release.set()
+        t_close.join(timeout=5.0)
+        assert not t_close.is_alive()
+    finally:
+        close_release.set()
+        t_close.join(timeout=5.0)
+
+    assert adapter.has_inflight_push() is False
+    assert adapter.pending_fatal_message is None
+    assert fatal_msgs == ["CUDA OOM"]

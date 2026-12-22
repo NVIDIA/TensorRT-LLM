@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import enum
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple, Protocol
@@ -86,6 +87,8 @@ class _Stream:
     closed: bool = False
     pushing: int = 0
     deferred_close: list[DirectResponseItem] = field(default_factory=list)
+    deferred_fatal: list[DirectResponseItem] = field(default_factory=list)
+    deferred_fatal_entries: list[_Entry] = field(default_factory=list)
     deferred_disconnect: str | None = None
 
 
@@ -365,7 +368,9 @@ class DirectWorkerAdapter:
         self._inflight_pushes = 0
         self._lock = threading.Lock()
         self._submit_cond = threading.Condition(self._lock)
+        self._push_cond = threading.Condition(self._lock)
         self._submitting_threads: dict[int, int] = {}
+        self._pushing_threads: dict[int, int] = {}
         self._closed = False
         self._streams: dict[str, _Stream] = {}
         self._by_cid: dict[int, _Entry] = {}
@@ -389,6 +394,39 @@ class DirectWorkerAdapter:
         """Return ``True`` if any ``SessionSink.try_push_batch`` call is in flight."""
         with self._lock:
             return self._inflight_pushes > 0
+
+    def wait_for_inflight_pushes(self, timeout_s: float | None = None) -> bool:
+        """Block until all active sink pushes and deferred close/fatal flushes finish."""
+        cur_tid = threading.get_ident()
+        deadline = None if timeout_s is None else (time.monotonic() + max(0.0, float(timeout_s)))
+        with self._lock:
+            while self._inflight_pushes > 0 and cur_tid not in self._pushing_threads:
+                if deadline is None:
+                    self._push_cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return False
+                    self._push_cond.wait(timeout=remaining)
+            return self._inflight_pushes == 0
+
+    def _enter_push_locked(self, stream: _Stream) -> None:
+        tid = threading.get_ident()
+        stream.pushing += 1
+        self._inflight_pushes += 1
+        self._pushing_threads[tid] = self._pushing_threads.get(tid, 0) + 1
+
+    def _exit_push_locked(self, stream: _Stream) -> None:
+        tid = threading.get_ident()
+        stream.pushing -= 1
+        self._inflight_pushes -= 1
+        remaining = self._pushing_threads.get(tid, 1) - 1
+        if remaining <= 0:
+            self._pushing_threads.pop(tid, None)
+        else:
+            self._pushing_threads[tid] = remaining
+        if self._inflight_pushes == 0:
+            self._push_cond.notify_all()
 
     @property
     def pending_fatal_message(self) -> str | None:
@@ -417,8 +455,7 @@ class DirectWorkerAdapter:
     def _claim_sink_locked(self, stream: _Stream) -> SessionSink | None:
         if not self._live(stream):
             return None
-        stream.pushing += 1
-        self._inflight_pushes += 1
+        self._enter_push_locked(stream)
         return stream.sink
 
     def _begin_retire_locked(self, entry: _Entry) -> tuple[bool, GenerationRequest | None]:
@@ -485,17 +522,28 @@ class DirectWorkerAdapter:
             for it in items
         )
 
-    def _push_close_items(self, stream: _Stream, items: Sequence[DirectResponseItem]) -> None:
+    def _try_sink_push(
+        self,
+        stream: _Stream,
+        sink: SessionSink,
+        items: Sequence[DirectResponseItem],
+        *,
+        phase: str = "",
+    ) -> tuple[bool, str | None]:
         items = self._promote_fatal_errors(items)
-        reason: str | None = None
         try:
-            if stream.sink.try_push_batch(items):
-                return
-            reason = "slow consumer backpressure"
+            if sink.try_push_batch(items):
+                return True, None
+            return False, "slow consumer backpressure"
         except Exception as exc:
-            logger.warning(f"Direct stream {stream.sid!r} sink failed during close: {exc}")
-            reason = f"sink error: {exc}"
-        self._notify_disconnect(stream, reason)
+            suffix = f" during {phase}" if phase else ""
+            logger.warning(f"Direct stream {stream.sid!r} sink failed{suffix}: {exc}")
+            return False, f"sink error: {exc}"
+
+    def _push_close_items(self, stream: _Stream, items: Sequence[DirectResponseItem]) -> None:
+        ok, reason = self._try_sink_push(stream, stream.sink, items, phase="close")
+        if not ok and reason is not None:
+            self._notify_disconnect(stream, reason)
 
     def close(self, *, error_cause: _ErrorCause = "generic") -> None:
         """Close the adapter, emit ``"adapter closed"`` to active entries, and abort in-flight work.
@@ -535,6 +583,7 @@ class DirectWorkerAdapter:
                         if stream.pushing > 0:
                             stream.deferred_close.extend(items)
                         else:
+                            self._enter_push_locked(stream)
                             to_notify.append((stream, items))
             for _entry, req in self._queued.values():
                 dropped_reqs.append(req)
@@ -542,9 +591,26 @@ class DirectWorkerAdapter:
             self._streams.clear()
         for req in dropped_reqs:
             _release_request_handles(req)
-        for stream, items in to_notify:
-            self._push_close_items(stream, items)
+        remaining = list(to_notify)
+        pending_fatal: str | None = None
+        try:
+            while remaining:
+                stream, items = remaining.pop(0)
+                try:
+                    self._push_close_items(stream, items)
+                finally:
+                    with self._lock:
+                        self._exit_push_locked(stream)
+        finally:
+            if remaining:
+                with self._lock:
+                    for stream, _items in remaining:
+                        self._exit_push_locked(stream)
         self._abort_many(aborts)
+        with self._lock:
+            pending_fatal = self._ready_pending_fatal_locked()
+        if pending_fatal is not None:
+            self.notify_fatal_error(pending_fatal)
         with self._submit_cond:
             while any(tid != cur_tid for tid in self._submitting_threads):
                 self._submit_cond.wait()
@@ -973,14 +1039,18 @@ class DirectWorkerAdapter:
                         continue
                     if live:
                         self._begin_retire_locked(entry)
+                        err_item = _err(entry, msg, cause="engine_dead")
                         bucket = buckets.get(id(stream))
-                        if bucket is None:
+                        if bucket is not None:
+                            bucket[2].append(err_item)
+                            bucket[3].append(entry)
+                        elif stream.pushing > 0:
+                            stream.deferred_fatal.append(err_item)
+                            stream.deferred_fatal_entries.append(entry)
+                        else:
                             sink = self._claim_sink_locked(stream)
                             assert sink is not None
-                            bucket = (stream, sink, [], [])
-                            buckets[id(stream)] = bucket
-                        bucket[2].append(_err(entry, msg, cause="engine_dead"))
-                        bucket[3].append(entry)
+                            buckets[id(stream)] = (stream, sink, [err_item], [entry])
                     else:
                         self._finalize_retire_locked(entry)
         for req in dropped_reqs:
@@ -988,42 +1058,91 @@ class DirectWorkerAdapter:
         for stream, sink, items, retiring in buckets.values():
             self._push_with_sink(stream, sink, items, retiring)
 
-    def _complete_push_locked(
+    def _record_push_failure_locked(
         self,
         stream: _Stream,
-        sink: SessionSink | None,
+        reason: str,
+        refused_aborts: list[int],
+        refused_reqs: list[GenerationRequest],
+    ) -> None:
+        if not stream.closed:
+            self._teardown_stream_locked(stream, refused_aborts, refused_reqs)
+        for entry in stream.deferred_fatal_entries:
+            self._finalize_retire_locked(entry)
+        stream.deferred_fatal_entries.clear()
+        stream.deferred_fatal.clear()
+        stream.deferred_close.clear()
+        stream.deferred_disconnect = stream.deferred_disconnect or reason
+
+    def _complete_push_and_drain(
+        self,
+        stream: _Stream,
+        sink: SessionSink,
         retiring: Sequence[_Entry],
         *,
         ok: bool,
         reason: str | None,
-    ) -> tuple[
-        tuple[list[int], list[GenerationRequest]] | None,
-        list[DirectResponseItem] | None,
-        str | None,
-    ]:
-        refused: tuple[list[int], list[GenerationRequest]] | None = None
-        deferred_close: list[DirectResponseItem] | None = None
+    ) -> None:
+        refused_aborts: list[int] = []
+        refused_reqs: list[GenerationRequest] = []
         deferred_disconnect: str | None = None
-        for entry in retiring:
-            self._finalize_retire_locked(entry)
-        if sink is None:
-            return refused, deferred_close, deferred_disconnect
-        stream.pushing -= 1
-        self._inflight_pushes -= 1
-        if not ok and reason is not None:
-            refused = ([], [])
-            if not stream.closed:
-                self._teardown_stream_locked(stream, *refused)
-            stream.deferred_close = []
-            stream.deferred_disconnect = stream.deferred_disconnect or reason
-        if stream.pushing == 0:
-            if stream.deferred_close:
-                deferred_close = stream.deferred_close
-                stream.deferred_close = []
-            if stream.deferred_disconnect is not None:
-                deferred_disconnect = stream.deferred_disconnect
-                stream.deferred_disconnect = None
-        return refused, deferred_close, deferred_disconnect
+        pending_fatal: str | None = None
+        cur_retiring: Sequence[_Entry] = retiring
+        cur_ok = ok
+        cur_reason = reason
+        exited = False
+        try:
+            while True:
+                next_fatal: list[DirectResponseItem] = []
+                next_fatal_entries: list[_Entry] = []
+                next_close: list[DirectResponseItem] = []
+                with self._lock:
+                    for entry in cur_retiring:
+                        self._finalize_retire_locked(entry)
+                    cur_retiring = ()
+                    if not cur_ok and cur_reason is not None:
+                        self._record_push_failure_locked(
+                            stream, cur_reason, refused_aborts, refused_reqs
+                        )
+                    cur_ok = True
+                    cur_reason = None
+                    if stream.pushing == 1 and stream.deferred_fatal:
+                        next_fatal = stream.deferred_fatal
+                        next_fatal_entries = stream.deferred_fatal_entries
+                        stream.deferred_fatal = []
+                        stream.deferred_fatal_entries = []
+                    elif stream.pushing == 1 and stream.deferred_close:
+                        next_close = stream.deferred_close
+                        stream.deferred_close = []
+                    else:
+                        if stream.pushing == 1 and stream.deferred_disconnect is not None:
+                            deferred_disconnect = stream.deferred_disconnect
+                            stream.deferred_disconnect = None
+                        self._exit_push_locked(stream)
+                        exited = True
+                        pending_fatal = self._ready_pending_fatal_locked()
+                        break
+                if next_fatal:
+                    cur_retiring = next_fatal_entries
+                    cur_ok, cur_reason = self._try_sink_push(
+                        stream, sink, next_fatal, phase="fatal flush"
+                    )
+                elif next_close:
+                    self._push_close_items(stream, next_close)
+        finally:
+            if not exited:
+                with self._lock:
+                    for entry in cur_retiring:
+                        self._finalize_retire_locked(entry)
+                    self._exit_push_locked(stream)
+        for req in refused_reqs:
+            _release_request_handles(req)
+        if deferred_disconnect is not None:
+            self._notify_disconnect(stream, deferred_disconnect)
+        if refused_aborts:
+            self._abort_many(refused_aborts)
+        if pending_fatal is not None:
+            self.notify_fatal_error(pending_fatal)
 
     def _push_with_sink(
         self,
@@ -1032,39 +1151,24 @@ class DirectWorkerAdapter:
         items: Sequence[DirectResponseItem],
         retiring: Sequence[_Entry] = (),
     ) -> bool:
-        items = self._promote_fatal_errors(items)
+        if sink is None:
+            try:
+                _release_many([item.raw_response for item in items])
+                return False
+            finally:
+                if retiring:
+                    with self._lock:
+                        for entry in retiring:
+                            self._finalize_retire_locked(entry)
+                        pending_fatal = self._ready_pending_fatal_locked()
+                    if pending_fatal is not None:
+                        self.notify_fatal_error(pending_fatal)
         ok = False
         reason: str | None = None
         try:
-            if sink is None:
-                _release_many([item.raw_response for item in items])
-                return False
-            try:
-                ok = bool(sink.try_push_batch(items))
-                if not ok:
-                    reason = "slow consumer backpressure"
-            except Exception as exc:
-                logger.warning(f"Direct stream {stream.sid!r} sink failed: {exc}")
-                reason = f"sink error: {exc}"
+            ok, reason = self._try_sink_push(stream, sink, items)
             if not ok:
                 _release_many([item.raw_response for item in items])
             return ok
         finally:
-            if sink is not None or retiring:
-                with self._lock:
-                    refused, deferred_close, deferred_disconnect = self._complete_push_locked(
-                        stream, sink, retiring, ok=ok, reason=reason
-                    )
-                if refused is not None:
-                    for req in refused[1]:
-                        _release_request_handles(req)
-                if deferred_close:
-                    self._push_close_items(stream, deferred_close)
-                if deferred_disconnect is not None:
-                    self._notify_disconnect(stream, deferred_disconnect)
-                if refused is not None:
-                    self._abort_many(refused[0])
-                with self._lock:
-                    pending_fatal = self._ready_pending_fatal_locked()
-                if pending_fatal is not None:
-                    self.notify_fatal_error(pending_fatal)
+            self._complete_push_and_drain(stream, sink, retiring, ok=ok, reason=reason)
