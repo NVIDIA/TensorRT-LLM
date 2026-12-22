@@ -24,6 +24,7 @@ the rest are dropped.
 from __future__ import annotations
 
 import contextlib
+import copy
 import fnmatch
 import json
 import os
@@ -31,6 +32,7 @@ import re
 from typing import Any, List, Optional, Tuple
 
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
+_BUILD_FIELDS_ATTR = "_lwb_build_fields"
 # Decoder layers sit under ``model.``, ``language_model.model.`` or ``model.language_model.``;
 # other towers (``vision_tower.encoder.layers.``) are left alone.
 _DECODER_LAYER_PREFIX = r"(?:.*\b(?:language_)?model\.)?layers\."
@@ -109,19 +111,39 @@ def truncate_config(config: Any, n: int, start: int = 0) -> List[str]:
     return cut
 
 
+class _BuildFields(dict[str, Any]):
+    """Only a benchmark retry can supply these fields. Ignore ordinary checkpoint metadata."""
+
+
+def build_config(config: Any) -> Any:
+    """Read a decoder config with its active layer count and schedules during a shape check."""
+    fields = getattr(config, _BUILD_FIELDS_ATTR, None)
+    if not isinstance(fields, _BuildFields):
+        return config
+    view = copy.copy(config)
+    for name, value in fields.items():
+        setattr(view, name, value)
+    return view
+
+
 @contextlib.contextmanager
 def untruncated(config: Any):
     """Show the fields ``truncate_config`` changed on ``config`` and its nested configs as they were."""
     swapped = []
-    for c in _with_nested(config):
-        original = getattr(c, _ORIGINAL_FIELDS_ATTR, None) or {}
-        swapped.append((c, {name: getattr(c, name) for name in original}))
-        for name, value in original.items():
-            setattr(c, name, value)
     try:
+        for c in _with_nested(config):
+            original = getattr(c, _ORIGINAL_FIELDS_ATTR, None)
+            if not original or hasattr(c, _BUILD_FIELDS_ATTR):
+                continue
+            truncated = _BuildFields((name, getattr(c, name)) for name in original)
+            setattr(c, _BUILD_FIELDS_ATTR, truncated)
+            swapped.append((c, truncated))
+            for name, value in original.items():
+                setattr(c, name, value)
         yield
     finally:
         for c, truncated in swapped:
+            delattr(c, _BUILD_FIELDS_ATTR)
             for name, value in truncated.items():
                 setattr(c, name, value)
 
@@ -158,6 +180,16 @@ def renumber_layer_patterns(patterns: List[str], n: int, total: int, start: int 
     remapped = []
     for pattern in patterns:
         if pattern.startswith("re:"):
+            match = re.match(r"(re:\^?model\\\.layers\\\.)(\d+)(?=\\?\.|\$?$)", pattern)
+            if match is not None and "|" not in pattern:
+                index = int(match[2])
+                if index >= total:
+                    index = index - total + width
+                elif start <= index < n:
+                    index -= start
+                else:
+                    continue
+                pattern = f"{match[1]}{index}{pattern[match.end():]}"
             remapped.append(pattern)
             continue
         match = _LAYER_IN_PATTERN.match(pattern)
@@ -174,6 +206,9 @@ def renumber_layer_patterns(patterns: List[str], n: int, total: int, start: int 
             else:
                 continue
             remapped.append(f"{prefix}{new_index}{rest}")
+        elif pattern == f"model.layers.{n}*" and start == 0:
+            if str(total).startswith(str(n)):
+                remapped.append(pattern)
         elif seg.endswith("*") and seg[:-1].isdigit() and int(seg[:-1]) >= total:
             # ModelOpt MTP shorthand such as ``model.layers.78*`` (no dot before ``*``).
             new_index = int(seg[:-1]) - total + width

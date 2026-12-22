@@ -25,7 +25,7 @@ Files:
 
 import torch
 
-from ...constants import QK_ROW_BYTES, QK_SCALE_ATOMS
+from ...constants import QK_ROW_BYTES, QK_SCALE_ATOMS, Lens
 from ...inputs import Compensation
 from ...runtime import Layout
 from . import launch, prep
@@ -35,22 +35,23 @@ from .layout import STAGE, key_tiles
 def layout(
     b: int,
     s: int,
+    sk: int,
     h: int,
     nsm: int,
     rank: tuple[int, int],
     bases: str,
     qk_smoothing: bool = False,
 ) -> Layout:
-    """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch."""
-    tiles = key_tiles(s)
+    """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch.
+    img holds per key tile of the sk keys the image of K', V', their scales and v_mean; zero past the keys."""
     return {
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "q_sf": (torch.uint8, (b, h, tiles, QK_SCALE_ATOMS, 512)),
-        "img": (torch.uint8, (b * h * tiles * STAGE,)),
+        "q_sf": (torch.uint8, (b, h, key_tiles(s), QK_SCALE_ATOMS, 512)),
+        "img": (torch.uint8, (b * h * key_tiles(sk) * STAGE,)),
         "score_scale": (torch.float32, (1,)),
         "v4_scale": (torch.float32, (1,)),
-        **prep.scratch(b, s, h, nsm, rank, bases, qk_smoothing),
-        **launch.scratch(b, s, h, nsm),
+        **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
+        **launch.scratch(b, s, sk, h, nsm),
     }
 
 
@@ -59,7 +60,7 @@ def prepare(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
 ) -> None:
     """Run the preparation on the buffers of a call (layout): the operands from BF16 q, k, v. Every buffer may hold
@@ -73,9 +74,11 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
-    lens: torch.Tensor | None,
+    sk: int,
+    lens: Lens | None,
     rescale_threshold: float,
 ) -> None:
-    """Run the attention: BF16 o from the buffers of a call that prepare has filled; lens: those of prepare, or None;
-    rescale_threshold: the rescale threshold of the softmax, one of constants.RESCALE_THRESHOLDS["nvfp4"]."""
-    launch.run(buffers, o, lens, rescale_threshold)
+    """Run the attention: BF16 o from the buffers of a call that prepare has filled; sk: the sequence length of k and
+    v; lens: those of prepare, or None; rescale_threshold: the rescale threshold of the softmax, one of
+    constants.RESCALE_THRESHOLDS["nvfp4"]."""
+    launch.run(buffers, o, sk, lens, rescale_threshold)

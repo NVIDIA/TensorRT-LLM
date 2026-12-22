@@ -15,9 +15,9 @@ metadata:
   # checkpoint's own DeepseekV41ForCausalLM takes precedence). DeepseekV41ForCausalLM
   # inherits the KV-cache-manager and transceiver preferences of this base class.
   architecture: DeepseekV4ForCausalLM
-  model_name: deepseek_v41_flash_nvfp4_dspark
+  model_name: deepseek_v41_flash_1017_nvfp4_dspark
   precision: fp4
-  model_dir_name: DeepSeek-V4.1-Flash-NVFP4
+  model_dir_name: DeepSeek-V4.1-Flash-1017-NVFP4
   supported_gpus:
   - GB300
   script_file: disaggr_torch.slurm
@@ -98,7 +98,7 @@ worker_config:
     kv_cache_config:
       enable_block_reuse: false
       free_gpu_memory_fraction: 0.6
-      dtype: fp8
+      dtype: fp8_ds_mla
       tokens_per_block: 128
       event_buffer_max_size: 0
       avg_seq_len: 160000
@@ -131,7 +131,7 @@ worker_config:
       decoding_type: DSpark
       max_draft_len: 3
       block_size: 3
-      speculative_model: DeepSeek-V4.1-Flash-NVFP4
+      speculative_model: DeepSeek-V4.1-Flash-1017-NVFP4
       moe_backend: MEGAMOE_CUTEDSL
     custom_tokenizer: deepseek_v41
     disable_mm_encoder: true
@@ -158,7 +158,7 @@ worker_config:
     kv_cache_config:
       enable_block_reuse: true
       free_gpu_memory_fraction: 0.9
-      dtype: fp8
+      dtype: fp8_ds_mla
       tokens_per_block: 128
       event_buffer_max_size: 0
       avg_seq_len: 160000
@@ -179,7 +179,7 @@ worker_config:
       decoding_type: DSpark
       max_draft_len: 3
       block_size: 3
-      speculative_model: DeepSeek-V4.1-Flash-NVFP4
+      speculative_model: DeepSeek-V4.1-Flash-1017-NVFP4
     custom_tokenizer: deepseek_v41
     disable_mm_encoder: true
     prefill_cuda_graph_backend: breakable

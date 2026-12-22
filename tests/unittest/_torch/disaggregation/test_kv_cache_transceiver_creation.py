@@ -62,20 +62,31 @@ def test_python_runtime_rejects_non_nixl_backend_at_creation(backend: str) -> No
         transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
 
 
-def test_python_runtime_rejects_non_helix_cp_at_creation() -> None:
-    """cp_size > 1 without helix is rejected by _check_compatible at
-    creation; the resolver deliberately does not gate on CP (helix is
-    supported, and a per-server cp check would resolve ctx and gen servers
-    to different runtimes)."""
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-    mapping = Mock()
-    mapping.cp_size = 2
-    mapping.has_cp_helix.return_value = False
-    mapping.cp_config = {"cp_type": "star_attention"}
-
+@pytest.mark.parametrize("runtime,manager", [("PYTHON", KVCacheManagerV2), ("CPP", KVCacheManager)])
+def test_transceiver_rejects_ulysses_at_creation(runtime: str, manager: type) -> None:
+    """Neither transfer runtime can route KV heads across CP ranks."""
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)
+    mapping = Mapping(world_size=2, cp_size=2, cp_config={"cp_type": "ULYSSES"})
     with pytest.raises(ValueError, match="only cp_size == 1 or helix CP"):
         transceiver_module.create_kv_cache_transceiver(
-            mapping, Mock(), Mock(spec=KVCacheManagerV2), Mock(), config
+            mapping, Mock(), Mock(spec=manager), Mock(), config
+        )
+
+
+def test_transceiver_rejects_helix_local_tp_state_at_creation() -> None:
+    mapping = Mapping(
+        world_size=8,
+        tp_size=2,
+        cp_size=4,
+        cp_config={"cp_type": "HELIX"},
+        enable_attention_dp=True,
+        helix_adp_local_tp=True,
+    )
+    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
+    manager = Mock(spec=MambaHybridCacheManagerV2)
+    with pytest.raises(ValueError, match="helix_adp_local_tp=True"):
+        transceiver_module.create_kv_cache_transceiver(
+            mapping, Mock(), manager, Mock(), config, mamba_cache_manager=manager
         )
 
 

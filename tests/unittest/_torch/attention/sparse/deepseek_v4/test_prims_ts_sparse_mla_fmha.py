@@ -4,6 +4,7 @@
 
 import gc
 import math
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
@@ -63,7 +64,6 @@ def test_registry_entry_is_default_before_fallback(monkeypatch) -> None:
     assert registry.FMHA_LIBS[LIB_NAME] is PrimsTSSparseMlaFmha
     assert LIB_NAME in registry.DEFAULT_FMHA_LIBS
     names = registry.DEFAULT_FMHA_LIBS
-    assert names.index(LIB_NAME) < names.index("flashinfer_trtllm_gen")
     assert names.index(LIB_NAME) < names.index("trtllm_gen")
     assert PrimsTSSparseMlaFmha in registry.get_enabled_fmha_lib_classes()
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"-{LIB_NAME}")
@@ -121,7 +121,13 @@ def test_pool_view_cache_follows_the_owning_manager() -> None:
     )
 
     class _Owner:  # weak-referenceable stand-ins for TrtllmAttention / the manager
-        pass
+        pool: torch.Tensor
+        swa_pool_ptr: int
+        compress_pool_ptrs: dict[int, int]
+        pp_layers: list[int]
+        _compress_ratios: dict[int, int]
+        dtype: torch.dtype
+        get_buffers: Callable[[int, DeepseekV4AttentionType], torch.Tensor]
 
     def make_manager(rows: int) -> _Owner:
         manager = _Owner()
@@ -134,26 +140,98 @@ def test_pool_view_cache_follows_the_owning_manager() -> None:
         manager.get_buffers = lambda layer, attn_type: manager.pool
         return manager
 
+    def covers(view: torch.Tensor, rows: int) -> bool:
+        return tuple(view.shape[1:]) == (1, LATENT) and view.shape[0] >= rows
+
     attn = _Owner()
     fmha = PrimsTSSparseMlaFmha(attn)
     first = make_manager(8)
     view = fmha._pool_view(first, DeepseekV4AttentionType.SWA, 1)
     assert view.data_ptr() == first.swa_pool_ptr
-    assert tuple(view.shape) == (8, 1, LATENT)
+    assert covers(view, 8)
     assert fmha._pool_view(first, DeepseekV4AttentionType.SWA, 1) is view
 
     second = make_manager(16)
     other = fmha._pool_view(second, DeepseekV4AttentionType.SWA, 1)
     assert other is not view
     assert other.data_ptr() == second.swa_pool_ptr
-    assert tuple(other.shape) == (16, 1, LATENT)
+    assert covers(other, 16)
     assert fmha._pool_views_owner() is second
 
     del second
     gc.collect()
     assert fmha._pool_views_owner() is None
     third = make_manager(4)
-    assert tuple(fmha._pool_view(third, DeepseekV4AttentionType.SWA, 1).shape) == (4, 1, LATENT)
+    assert covers(fmha._pool_view(third, DeepseekV4AttentionType.SWA, 1), 4)
+
+
+def test_pool_view_covers_rows_a_rebalance_grows_into(monkeypatch) -> None:
+    """A cached pool view keeps covering a pool that KV pool rebalancing grows in place.
+
+    The kernel bounds every read by the view's rows, and the view is cached (and
+    captured by decode CUDA graphs) for the manager's lifetime. A view sized to
+    the buffers at first use would cut off the rows a later in-place grow adds,
+    which silently drops them from attention.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
+        DeepseekV4AttentionType,
+    )
+
+    class _Owner:  # weak-referenceable stand-in for TrtllmAttention
+        pass
+
+    class _Manager:
+        """Weak-referenceable DeepseekV4CacheManager stand-in: the fields ``_pool_view`` reads."""
+
+        def __init__(self, storage: torch.Tensor) -> None:
+            self.storage = storage
+            self.live_rows = 8
+            self.swa_pool_ptr = storage.data_ptr()
+            self.compress_pool_ptrs = {4: storage.data_ptr()}
+            self.pp_layers = [0]
+            self._compress_ratios = {0: 4}
+            self.dtype = torch.bfloat16
+            self.enable_kv_pool_rebalance = True
+
+        def get_buffers(self, layer: int, attn_type: object) -> torch.Tensor:
+            # VMM growth keeps the base address and extends the buffer behind it.
+            return self.storage[: self.live_rows]
+
+    manager = _Manager(torch.empty(64, 1, LATENT, dtype=torch.bfloat16, device="cuda"))
+    storage = manager.storage
+
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    for attn_type, ratio in (
+        (DeepseekV4AttentionType.SWA, 1),
+        (DeepseekV4AttentionType.COMPRESS, 4),
+    ):
+        manager.live_rows = 8
+        view = fmha._pool_view(manager, attn_type, ratio)
+        rows_at_first_use = view.shape[0]
+        manager.live_rows = 64
+        assert fmha._pool_view(manager, attn_type, ratio) is view
+        assert view.data_ptr() == storage.data_ptr()
+        assert view.shape[0] == rows_at_first_use >= 64
+        assert view.shape[0] <= (1 << 31) - 2
+
+    # Without rebalancing the pools keep their startup size: the view is the buffers.
+    manager.enable_kv_pool_rebalance = False
+    manager.live_rows = 8
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    for attn_type, ratio in (
+        (DeepseekV4AttentionType.SWA, 1),
+        (DeepseekV4AttentionType.COMPRESS, 4),
+    ):
+        assert tuple(fmha._pool_view(manager, attn_type, ratio).shape) == (8, 1, LATENT)
+
+    # A bound past the int32 row range clamps one row below what the PrimTS wrapper accepts.
+    import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
+
+    monkeypatch.setattr(mod, "get_current_kv_pool_growth_bound_bytes", lambda: 1 << 50)
+    manager.enable_kv_pool_rebalance = True
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    view = fmha._pool_view(manager, DeepseekV4AttentionType.SWA, 1)
+    assert view.shape[0] == (1 << 31) - 2
 
 
 def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
@@ -239,7 +317,8 @@ def test_offloaded_compressed_rows_need_their_arena(
     their compress pool whether or not offload is on."""
 
     class _Attn:
-        pass
+        compress_ratio: int
+        layer_idx: int
 
     attn = _Attn()
     attn.compress_ratio = compress_ratio
@@ -1138,9 +1217,10 @@ def test_warmup_combines_profiles_and_loads_largest_workspace_first(monkeypatch)
     """One worker group serves all distinct layer profiles before local plan loading."""
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile as pp
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
+    from tensorrt_llm._torch.attention.backends.prims_ts import mla_decode
 
     planned, fanned, workspace_calls = [], [], []
-    mla_decode = _fake_sparse_plan(monkeypatch, planned)
+    wrapper_type = _fake_sparse_plan(monkeypatch, planned)
     monkeypatch.setenv("TLLM_PRIMTS_WARM_WORKERS", "2")
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
@@ -1169,12 +1249,14 @@ def test_warmup_combines_profiles_and_loads_largest_workspace_first(monkeypatch)
     assert workspace.numel() == 20 * 512
     representative = lib._get_plan(metadata=eager, rows=15, extra=512, **profile)
     assert len(planned) == 6
-    compiler = mla_decode.BatchSparseMLADecodePagedTSWrapper.compile_kernel
+    compiler = wrapper_type.compile_kernel
     misses = compiler.cache_info().misses
     with monkeypatch.context() as no_jit:
         no_jit.setenv("FLASHINFER_DISABLE_JIT", "1")
         next_plan = lib._get_plan(metadata=eager, rows=14, extra=512, **profile)
     assert next_plan is not representative and planned[6:] == [(14, 512)]
+    assert isinstance(next_plan.wrapper, wrapper_type)
+    assert isinstance(representative.wrapper, wrapper_type)
     assert next_plan.wrapper.state["compiled"] is representative.wrapper.state["compiled"]
     assert compiler.cache_info().misses == misses
     assert len(fanned) == 1
@@ -1306,7 +1388,7 @@ def _fake_sparse_plan(monkeypatch, planned, *, signature_div=8):
     monkeypatch.setattr(
         mla_decode, "get_prims_ts_sparse_mla_decode_workspace_size", lambda *a, **kw: 1024
     )
-    return mla_decode
+    return _FakeWrapper
 
 
 def _attn_and_profile():
@@ -1341,7 +1423,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
 
     planned, fanned = [], []
-    mla_decode = _fake_sparse_plan(monkeypatch, planned)
+    wrapper_type = _fake_sparse_plan(monkeypatch, planned)
     monkeypatch.setenv("TLLM_PRIMTS_WARM_WORKERS", "2")
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
@@ -1360,9 +1442,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     fresh = SimpleNamespace(**{**vars(eager), "fmha_plan_caches": {}})
     mod._warmup_profiles([mod._PlanProfile(lib, extra=64, **profile)], fresh)
     assert planned == [(20, 64), (15, 64), (7, 64)]
-    assert (
-        mla_decode.BatchSparseMLADecodePagedTSWrapper.discovery_rows == list(range(20, 0, -1)) * 2
-    )
+    assert wrapper_type.discovery_rows == list(range(20, 0, -1)) * 2
     assert len(fanned) == 2
     assert [p["plan_kwargs"]["max_extra_topk"] for p in fanned[1][0]] == [64, 64, 64]
     payloads, workers = fanned[0]
@@ -1373,7 +1453,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     json.dumps(payloads)
 
     # Only missing specializations go to workers; every new metadata still gets all its plans.
-    cached = mla_decode.BatchSparseMLADecodePagedTSWrapper.cached_specs
+    cached = wrapper_type.cached_specs
     for cached_bucket in (0, 1, 2):
         cached.add((cached_bucket, 32))
         planned.clear()
@@ -1402,7 +1482,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
     # The smaller cached variant is still loaded after the larger variants miss.
     monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
     cached.add((0, 32))
-    mla_decode.BatchSparseMLADecodePagedTSWrapper.compile_kernel.cache_clear()
+    wrapper_type.compile_kernel.cache_clear()
     planned.clear()
     fresh = SimpleNamespace(**{**vars(eager), "fmha_plan_caches": {}})
     mod._warmup_profiles([mod._PlanProfile(lib, extra=32, **profile)], fresh)

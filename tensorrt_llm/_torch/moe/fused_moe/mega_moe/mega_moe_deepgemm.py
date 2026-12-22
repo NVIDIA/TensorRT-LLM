@@ -35,6 +35,7 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 from ....autotuner import AutoTuner
 from ....model_config import ModelConfig
 from ....utils import ActivationType, AuxStreamType
+from ...core.mega_moe.deepgemm import DeepGemmMegaMoeInputs, run_deepgemm_mega_moe
 from ..activation import (
     DEFAULT_MOE_ACTIVATION,
     ActivationParamShape,
@@ -185,11 +186,8 @@ def release_symm_buffer_cache() -> None:
     reclaims it, and a reused worker process would otherwise carry a full
     activation workspace into the next LLM's memory budget.
 
-    Only the MPI worker path (``GenerationExecutorWorker.shutdown``) calls
-    this today. The Ray and RPC worker paths do not: their worker process
-    exits with the LLM, so the driver reclaims the memory at process exit.
-    Any path that starts reusing a worker process across LLMs must call this
-    on its teardown too.
+    ``GenerationExecutorWorker.shutdown`` calls this before process-group
+    teardown. The separate Ray and RPC worker paths do not call it.
     """
     if not _MEGA_MOE_SYMM_BUFFER_CACHE:
         return
@@ -623,14 +621,13 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
 
     @staticmethod
     def _maybe_init_dist_from_mpi() -> None:
-        """Initialize torch.distributed from mpi4py when running under TRT-LLM's MPI executor.
+        """Initialize torch.distributed under TRT-LLM's MPI executor.
 
-        Safe to call collectively: every MPI rank reaches MegaMoE's
-        ``__init__`` synchronously during model build. Rank 0 picks a
-        free port and bcasts (host, port) so single- and multi-node both
-        work; the retry on RuntimeError absorbs the close()→bind() race
-        on busy hosts. ``device_id`` uses intra-node local rank because
-        ``global_rank % device_count`` is wrong on multi-node launches.
+        Delegates to ``ensure_deepgemm_torch_distributed``: rank 0 hosts a
+        fresh OS-assigned ``TCPStore`` on port 0 and broadcasts its endpoint
+        over the configured model MPI communicator without mutating
+        ``MASTER_ADDR`` / ``MASTER_PORT``, binding NCCL to the executor's
+        selected CUDA device.
         """
         from tensorrt_llm._torch.distributed.initialization import ensure_deepgemm_torch_distributed
 
@@ -826,12 +823,16 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         """Whether ``run_moe`` can prepare DG SymmBuffer directly from BF16 input."""
         return hasattr(torch.ops, "trtllm") and hasattr(torch.ops.trtllm, "megamoe_prepare")
 
-    def _launch_kernel(self, output: torch.Tensor) -> None:
-        self._dg.fp8_fp4_mega_moe(
+    def _launch_kernel(
+        self, output: torch.Tensor, inputs: DeepGemmMegaMoeInputs | None = None
+    ) -> None:
+        run_deepgemm_mega_moe(
+            inputs,
             output,
-            self._t_l1,
-            self._t_l2,
-            self._symm_buffer,
+            workspace=self._symm_buffer,
+            fc1=self._t_l1,
+            fc2=self._t_l2,
+            deep_gemm=self._dg,
             activation=self.dg_activation,
             activation_clamp=self.act_clamp,
             fast_math=self.fast_math,
@@ -906,10 +907,6 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         keeps the original ``quantize_input`` + copy contract.
         """
         del workspace  # The SymmBuffer is this backend's own workspace.
-        x = ctx.x
-        token_selected_experts = ctx.token_selected_experts
-        token_final_scales = ctx.token_final_scales
-        x_sf = ctx.x_sf
         output_dtype = ctx.output_dtype
         if output_dtype is None:
             output_dtype = self.dtype or torch.bfloat16
@@ -919,7 +916,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             "cache_derived_state; ensure the model loader's cache/post-load "
             "pass ran before forward (and was not skipped by _weights_removed)."
         )
-        num_tokens = x.shape[0]
+        num_tokens = ctx.x.shape[0]
         assert num_tokens <= self.max_num_tokens, (
             f"MegaMoE got {num_tokens} tokens but buffer is sized for "
             f"{self.max_num_tokens}. Raise model_config.moe_max_num_tokens."
@@ -928,27 +925,11 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
         if not self._kernels_primed:
             self._prime_kernels()
 
-        if num_tokens > 0:
-            if x_sf is None:
-                if not self.supports_fused_prepare():
-                    raise ValueError("MegaMoEDeepGemm requires x_sf from quantize_input")
-                torch.ops.trtllm.megamoe_prepare(
-                    x.to(torch.bfloat16).contiguous(),
-                    token_selected_experts.contiguous(),
-                    token_final_scales.contiguous(),
-                    buf.x,
-                    buf.x_sf,
-                    buf.topk_idx,
-                    buf.topk_weights,
-                )
-            else:
-                buf.x[:num_tokens].copy_(x)
-                buf.x_sf[:num_tokens].copy_(x_sf)
-                buf.topk_idx[:num_tokens].copy_(token_selected_experts.to(torch.int64))
-                buf.topk_weights[:num_tokens].copy_(token_final_scales.to(torch.float32))
-
+        inputs = DeepGemmMegaMoeInputs(
+            ctx.x, ctx.x_sf, ctx.token_selected_experts, ctx.token_final_scales
+        )
         y = torch.empty((num_tokens, self.hidden_size), dtype=torch.bfloat16, device=buf.x.device)
-        self._launch_kernel(y)
+        self._launch_kernel(y, inputs)
         return y.to(output_dtype)
 
 

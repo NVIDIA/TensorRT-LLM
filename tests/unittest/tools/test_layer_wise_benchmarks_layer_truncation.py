@@ -54,18 +54,42 @@ def test_cuts_per_layer_lists_inside_dicts_and_restores():
     with lt.untruncated(cfg):
         assert cfg.num_hidden_layers == 6 and cfg.sparse_attention_config is sparse
         assert cfg.layer_types == list("abcdef")
+        active = lt.build_config(cfg)
+        assert active.num_hidden_layers == 3 and active.layer_types == list("bcd")
+        assert cfg.num_hidden_layers == 6
     assert cfg.num_hidden_layers == 3 and cfg.layer_types == list("bcd")
     assert cfg.sparse_attention_config == sliced
 
 
-def test_renumber_layer_patterns():
-    patterns = ["lm_head", "model.layers.78*", "model.layers.2.mlp.gate", "*layers.79.eh_proj"]
+def test_renumber_layer_patterns() -> None:
+    patterns = [
+        "lm_head",
+        "model.layers.78*",
+        "model.layers.2.mlp.gate",
+        "*layers.79.eh_proj",
+        "mtp.layers.0.mlp.experts",
+        r"re:vision_tower\.encoder\.layers\.78\.mlp",
+    ]
     assert lt.renumber_layer_patterns(patterns, 4, 78) == [
         "lm_head",
         "model.layers.4*",
         "model.layers.2.mlp.gate",
         "*layers.5.eh_proj",
+        "mtp.layers.0.mlp.experts",
+        r"re:vision_tower\.encoder\.layers\.78\.mlp",
     ]
+
+
+def test_mtp_does_not_inherit_decoder_exclusions() -> None:
+    patterns = [
+        "model.layers.4.mlp.experts",
+        "model.layers.4*",
+        r"re:^model\.layers\.4\.mlp\.gate$",
+        r"re:model\.layers\.78\.mlp\.experts",
+    ]
+    assert lt.renumber_layer_patterns(patterns, 4, 78) == [r"re:model\.layers\.4\.mlp\.experts"]
+    # The same glob matches layer 7 and the original MTP layer 78.
+    assert lt.renumber_layer_patterns(["model.layers.7*"], 7, 78) == ["model.layers.7*"]
 
 
 def test_smaller_model_untouched():
