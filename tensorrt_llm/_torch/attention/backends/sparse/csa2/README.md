@@ -188,15 +188,18 @@ denominator). On SM103 with a compiled `sm_103a` image, the context kernel
 reduces complete 64-score halves with `tcgen05.ld.red` and masks partial
 halves before reducing them.
 
-The backend sets `is_swa=True` for a single sliding-window request with
-at least 127 history rows. Generic index lists, multi-request tiles and
-growing prefixes keep the static schedule. This spreads partial windows
-across CTAs when many queries need a full reload. For SWA with
-E4M3 queries and block-128 FP8 output, the SM103 kernel assigns
-each CTA consecutive queries for tiles with at least 3072 tokens and 128 key
-columns. Each of two shared-memory windows advances by two rows if the
-retained indices match. A short row, a mismatch or a window reset triggers a
-full reload. Keys stay in their original order for both softmax and PV.
+The backend sets `full_swa_window=True` for one sliding-window request
+with at least 127 readable history rows after recovery clipping. Generic
+index lists, multi-request tiles and growing prefixes keep the static
+schedule. This spreads partial windows across CTAs when many queries
+need a full reload.
+
+Window reuse requires the hint, SM103, E4M3 queries and block-128 FP8
+output. With at least 3,072 queries and 128 key columns, each CTA then
+handles consecutive queries. Each shared-memory window advances by two
+rows when all 126 retained indices match. A short row, a mismatch or a
+window reset triggers a full reload. Keys stay in their original order
+for both softmax and PV.
 Block-128 weights keep their FP32 scales.
 
 Native block-32 projections with eight local groups use the static SWA schedule.

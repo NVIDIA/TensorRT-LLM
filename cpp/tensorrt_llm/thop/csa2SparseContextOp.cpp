@@ -114,12 +114,14 @@ void checkMxfp8Output(
 //! (BF16 [M, 64, 512]) on the current stream; allocates nothing and needs no workspace. With output_scale, output is
 //! instead the o_a projection's input that fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of the BF16 output:
 //! E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4, M rounded up to 4].
-//! With uint8 scales, SM103 writes grouped MXFP8 with 32-channel blocks. Both outputs use inverse RoPE
+//! With uint8 scales, SM103 writes eight MXFP8 groups of 32-channel blocks for E4M3 queries with at most 128 keys.
+//! full_swa_window hints at one continuation with a full first window. The kernel verifies overlap before reuse.
+//! Both quantized outputs use inverse RoPE
 //! at positions (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
 void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optional<at::Tensor> const& qScale,
     at::Tensor const& indices, at::Tensor const& lens, at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale,
     std::optional<at::Tensor> const& attnSinks, at::Tensor& output, std::optional<at::Tensor> const& outputScale,
-    std::optional<at::Tensor> const& positions, std::optional<at::Tensor> const& ropeCosSin, bool isSwa)
+    std::optional<at::Tensor> const& positions, std::optional<at::Tensor> const& ropeCosSin, bool fullSwaWindow)
 {
     bool const qBf16 = q.scalar_type() == at::kBFloat16;
     TORCH_CHECK(q.is_cuda() && (qBf16 || q.scalar_type() == at::kFloat8_e4m3fn) && q.dim() == 3
@@ -211,7 +213,7 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
     params.indices = indices.data_ptr<int32_t>();
     params.indexStride = numTokens > 1 ? indices.stride(0) : 0;
     params.maxKeys = static_cast<int>(indices.size(1));
-    params.isSwa = isSwa;
+    params.fullSwaWindow = fullSwaWindow;
     params.lens = lens.data_ptr<int32_t>();
     params.bmm1Scale = bmm1Scale.data_ptr<float>();
     params.bmm2Scale = bmm2Scale.data_ptr<float>();
@@ -386,7 +388,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def(
         "csa2_sparse_context(Tensor bank, Tensor q, Tensor? q_scale, Tensor indices, Tensor lens, "
         "Tensor bmm1_scale, Tensor bmm2_scale, Tensor? attn_sinks, Tensor(a!) output, Tensor(b!)? output_scale=None, "
-        "Tensor? positions=None, Tensor? rope_cos_sin=None, bool is_swa=False) -> ()");
+        "Tensor? positions=None, Tensor? rope_cos_sin=None, bool full_swa_window=False) -> ()");
     m.def("csa2_sparse_context_supported() -> bool", &tensorrt_llm::torch_ext::csa2SparseContextSupported);
     m.def(
         "csa2_sparse_gen_fmha(Tensor bank, Tensor q, Tensor indices, Tensor lens, "

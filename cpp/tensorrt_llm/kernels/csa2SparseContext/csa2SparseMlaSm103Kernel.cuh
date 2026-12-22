@@ -60,11 +60,11 @@ struct SharedStorageHalfRing
     uint32_t tmemBase;
 };
 
-// The csa2SwaRingV9Mx8 schedule shares the SWA kernel and epilogues. Its one Q and two KV windows
-// fit in the same 192 KiB as three independent tiles. Each window has room for 32 more rows.
-// Advance the descriptor with the window so the FP32 sum and PV keep the original key order.
-constexpr int kSwaChunk = 32;
-constexpr int kRingStride = (kBlockKeys + kSwaChunk) * 128;
+// kRing stores one Q tile and two KV windows in the same 192 KiB as three static slots.
+// Each window advances two rows per use. Extra rows cover the advances until the next reset.
+// Advance the descriptor with the window to preserve key order for the FP32 sum and PV.
+constexpr int kSwaResetPeriod = 32;
+constexpr int kRingStride = (kBlockKeys + kSwaResetPeriod) * 128;
 
 static_assert(4 * kQChunkBytes + 8 * kRingStride == kNumSlots * kSlotBytes);
 
@@ -391,7 +391,8 @@ __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float cons
     uint8_t* const dst = p.mxfp8Out + (static_cast<int64_t>(group) * p.numTokens + token) * (kHeadsPerGroup * kDim)
         + headInGroup * kDim + 256 * kHalf + 128 * oHalf;
     float2 const oScale2 = make_float2(oScale, oScale);
-    // At K=4096, mxfp8_quantize selects its flush-to-zero V256 kernel from 128 rows.
+    // The unfused input is contiguous, aligned BF16 with K=4096 and swizzled scales.
+    // For this layout on SM103, mxfp8_quantize selects V256 from 128 rows.
     // Match its scale and data multiplies without changing attention arithmetic.
     bool const flush = kContextMx && p.numTokens >= 128;
     auto scalePair = [flush](float2 a, float2 b)
@@ -1400,7 +1401,7 @@ __global__ void __launch_bounds__(512, 1)
 
     constexpr bool kContextMx = !kZeroOnEmpty && kOutputMode == OutputMode::kMxfp8;
     constexpr int kStride = kRing ? kRingStride : kKvChunkBytes;
-    // Each CTA owns a disjoint interval. No work counter or graph-time reset is necessary.
+    // Ring CTAs own disjoint intervals. Static CTAs stride by the grid size.
     int const first = kRing ? static_cast<int>(static_cast<int64_t>(p.numTokens) * blockIdx.x / gridDim.x)
                             : static_cast<int>(blockIdx.x);
     int const end
@@ -1410,7 +1411,7 @@ __global__ void __launch_bounds__(512, 1)
     {
         if constexpr (kRing)
         {
-            return sm.slot + 4 * kQChunkBytes + (slot - 1) * 4 * kStride + (item % kSwaChunk / 2) * 256;
+            return sm.slot + 4 * kQChunkBytes + (slot - 1) * 4 * kStride + (item % kSwaResetPeriod / 2) * 256;
         }
         return sm.slot + slot * kSlotBytes;
     };
@@ -1618,7 +1619,7 @@ __global__ void __launch_bounds__(512, 1)
                 bool const contiguous = sanitizeAndCheckContiguous(r, p.bankRows, lane, base);
                 uint8_t* const dst = kvWindow(slots.kv, item);
                 bool const reuse
-                    = kRing && keys == kBlockKeys && (item % kSwaChunk) >= 2 && shiftedWindow(older, r, lane);
+                    = kRing && keys == kBlockKeys && (item % kSwaResetPeriod) >= 2 && shiftedWindow(older, r, lane);
                 older = newer;
                 newer = keys == kBlockKeys ? r : make_int4(-1, -1, -1, -1);
                 mbarWait(&sm.slotEmpty[slots.kv], slots.kvParity ^ 1);

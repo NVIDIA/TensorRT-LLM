@@ -64,6 +64,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_local_window,
     csa2_shared_plan,
     csa2_shared_stage,
+    has_full_swa_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (
     csa2_sparse_context_o_a_input,
@@ -197,6 +198,7 @@ class StepCtx:
         None  # local rows whose ratio-2 compressor state the next step reads
     )
     cp_state_counts: Optional[List[int]] = None  # every rank's number of those rows
+    swa_read_floor: int = 0  # Host read floor for single-request SWA scheduling.
 
 
 def _publish_mask(ctx) -> Optional[torch.Tensor]:
@@ -1021,7 +1023,9 @@ class _Attention(nn.Module):
             pos,
             rope_q,
             self.gl,
-            is_swa=not self.ratio and plan.has_full_swa_window,
+            full_swa_window=not self.ratio
+            and ctx.nreq == 1
+            and has_full_swa_window(ctx.segs, self.window, ctx.swa_read_floor),
         )
         return csa2_o_projection_fp8_in(
             data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha, out

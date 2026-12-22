@@ -60,7 +60,7 @@ struct Csa2SparseContextParams
     int numTokens{0};             //!< Query tokens.
     OutputMode outputMode{OutputMode::kBf16};
     bool zeroOnEmpty{false};      //!< Write zeros when lens[t] <= 0 (decode); else clamp to [1, maxKeys] (context).
-    bool isSwa{false};            //!< Sliding-window indices. The kernel still checks overlap before reuse.
+    bool fullSwaWindow{false};    //!< Single SWA continuation with a full first window. Reuse still checks indices.
     bool enablePdl{false};        //!< Launch SM103 engine with programmatic dependent launch.
     int highBatchMinTokens{1536}; //!< Token threshold to switch SM103 decode half-ring from 10w to 12w.
 
@@ -103,7 +103,7 @@ struct Csa2SparseContextParams
     float const* ropeCosSin{nullptr}; //!< FP32 [ropeCosSinRows, 64]: 32 cos then 32 sin per position, 16-B aligned.
     int64_t ropeCosSinRows{0};        //!< Number of rows in ropeCosSin; out-of-range positions clamp to row 0.
 
-    //! OutputMode::kMxfp8: grouped O-A MXFP8 input, using mxfp8_quantize for context and inverse_rope_mxfp8 for decode.
+    //! OutputMode::kMxfp8: grouped O-A input matching mxfp8_quantize for context and inverse_rope_mxfp8 for decode.
     void* mxfp8Out{nullptr};   //!< E4M3 [8, numTokens, 4096], contiguous, 32-B aligned.
     void* mxfp8Scale{nullptr}; //!< UE8M0 [8 * pad128(numTokens) * 128], CUTLASS 128x4 swizzled, padding rows zeroed.
 };
