@@ -4645,6 +4645,36 @@ if IS_CUTLASS_DSL_AVAILABLE:
             """Compile the kernel ``tactic`` runs on ``inputs``, without running it."""
             self.forward(inputs, tactic, launch=False)
 
+        def _default_mma_tiler_mn(
+            self,
+            orig_m: int,
+            m: int,
+            n: int,
+            k: int,
+            l: int,
+            cluster_shape_mn: tuple[int, int],
+        ) -> tuple[int, int]:
+            """Return the untuned default MMA (M, N) tile shape."""
+            use_wide_n = (not self.use_expert_counts
+                          and self.activation_type == ActivationType.Relu2
+                          and orig_m >= 1024 and n % 256 == 0
+                          and self.__class__.kernel_class.can_implement(
+                              ab_dtype=cutlass.Float4E2M1FN,
+                              sf_dtype=cutlass.Float8E4M3FN,
+                              sf_vec_size=self.scaling_vector_size,
+                              c_dtype=cutlass.Float4E2M1FN,
+                              mma_tiler_mn=(self.tile_size, 256),
+                              cluster_shape_mn=cluster_shape_mn,
+                              m=m,
+                              n=n,
+                              k=k,
+                              l=l,
+                              a_major="k",
+                              b_major="k",
+                              c_major="n",
+                          ))
+            return (self.tile_size, 256 if use_wide_n else 128)
+
         def forward(self,
                     inputs: List,
                     tactic: Optional[tuple],
@@ -4805,24 +4835,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             else:
                 cluster_shape_mn = (self.tile_size // 128, 1)
                 raster_along_m = False
-                use_wide_n = (self.activation_type == ActivationType.Relu2
-                              and orig_m >= 1024 and n % 256 == 0
-                              and self.__class__.kernel_class.can_implement(
-                                  ab_dtype=cutlass.Float4E2M1FN,
-                                  sf_dtype=cutlass.Float8E4M3FN,
-                                  sf_vec_size=self.scaling_vector_size,
-                                  c_dtype=cutlass.Float4E2M1FN,
-                                  mma_tiler_mn=(self.tile_size, 256),
-                                  cluster_shape_mn=cluster_shape_mn,
-                                  m=m,
-                                  n=n,
-                                  k=k,
-                                  l=l,
-                                  a_major="k",
-                                  b_major="k",
-                                  c_major="n",
-                              ))
-                mma_tiler_mn = (self.tile_size, 256 if use_wide_n else 128)
+                mma_tiler_mn = self._default_mma_tiler_mn(
+                    orig_m, m, n, k, l, cluster_shape_mn)
             assert mma_tiler_mn[
                 0] == self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
 

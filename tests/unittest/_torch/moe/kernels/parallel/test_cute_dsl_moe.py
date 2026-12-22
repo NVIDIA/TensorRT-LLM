@@ -1631,6 +1631,55 @@ def test_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
         )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="cutlass-dsl is not available")
+def test_sm100_gather_grouped_gemm_default_mma_tiler_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate untuned default MMA N tile selection across threshold, shape, and guard cases."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner,
+    )
+
+    def make_runner(
+        *,
+        activation_type: ActivationType = ActivationType.Relu2,
+        tile_size: int = 128,
+        use_expert_counts: bool = False,
+    ) -> Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner:
+        return Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+            num_experts=4,
+            top_k=1 if use_expert_counts else 2,
+            num_local_experts=4,
+            local_expert_offset=0,
+            tile_size=tile_size,
+            scaling_vector_size=16,
+            activation_type=activation_type,
+            use_expert_counts=use_expert_counts,
+        )
+
+    relu2_runner = make_runner()
+    assert relu2_runner._default_mma_tiler_mn(1023, 2560, 256, 256, 4, (1, 1)) == (128, 128)
+    assert relu2_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (1, 1)) == (128, 256)
+    assert relu2_runner._default_mma_tiler_mn(1024, 2560, 384, 256, 4, (1, 1)) == (128, 128)
+
+    swiglu_runner = make_runner(activation_type=ActivationType.Swiglu)
+    assert swiglu_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (1, 1)) == (128, 128)
+
+    count_runner = make_runner(use_expert_counts=True)
+    assert count_runner._default_mma_tiler_mn(1024, 1024, 256, 256, 4, (1, 1)) == (128, 128)
+
+    tile256_runner = make_runner(tile_size=256)
+    assert tile256_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (2, 1)) == (256, 256)
+
+    monkeypatch.setattr(
+        relu2_runner.__class__.kernel_class,
+        "can_implement",
+        staticmethod(lambda **kwargs: False),
+    )
+    assert relu2_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (1, 1)) == (128, 128)
+
+
 @pytest.mark.skipif(
     get_sm_version() not in (100, 103),
     reason="This test is only supported on SM 100 and SM 103 GPUs",
@@ -1641,11 +1690,11 @@ def test_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
     [
         (128, 256, False, 128),
         (1024, 256, True, 256),
-        (1024, 384, False, 128),
     ],
-    ids=["m128_unscaled_n128", "m1024_scaled_n256", "m1024_n384_fallback_n128"],
+    ids=["m128_unscaled_n128", "m1024_scaled_n256"],
 )
 def test_nvfp4_gather_grouped_gemm_clamped_relu2_and_default_tiler_blackwell(
+    monkeypatch: pytest.MonkeyPatch,
     num_tokens: int,
     interm_size: int,
     use_row_scales: bool,
@@ -1762,7 +1811,26 @@ def test_nvfp4_gather_grouped_gemm_clamped_relu2_and_default_tiler_blackwell(
         relu2_clamp=relu2_clamp,
         has_row_scales=use_row_scales,
     )
-    before_keys = set(runner.__class__.kernel_cache.keys())
+
+    class _TrackingCache(dict):
+        def __init__(self, backing: dict) -> None:
+            super().__init__()
+            self._backing = backing
+            self.dispatched_keys: list[tuple] = []
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._backing
+
+        def __getitem__(self, key: tuple):
+            self.dispatched_keys.append(key)
+            return self._backing[key]
+
+        def __setitem__(self, key: tuple, value) -> None:
+            self.dispatched_keys.append(key)
+            self._backing[key] = value
+
+    tracking_cache = _TrackingCache(runner.__class__.kernel_cache)
+    monkeypatch.setattr(runner.__class__, "kernel_cache", tracking_cache)
     inputs = [
         a,
         b,
@@ -1778,17 +1846,8 @@ def test_nvfp4_gather_grouped_gemm_clamped_relu2_and_default_tiler_blackwell(
     if use_row_scales:
         inputs.append(token_final_scales)
     c, c_sf = runner.forward(inputs, tactic=-1)
-    new_keys = set(runner.__class__.kernel_cache.keys()) - before_keys
-    if new_keys:
-        assert any(k[3] == (tile_size, expected_default_n) for k in new_keys)
-    else:
-        assert any(
-            k[3] == (tile_size, expected_default_n)
-            and k[6] == ActivationType.Relu2
-            and k[13] == relu2_clamp
-            and k[14] == use_row_scales
-            for k in runner.__class__.kernel_cache
-        )
+    assert len(tracking_cache.dispatched_keys) == 1
+    assert tracking_cache.dispatched_keys[0][3] == (tile_size, expected_default_n)
 
     c_valid = c[:num_valid_permuted_tokens].view(torch.uint8)[valid_mask]
     c_ref_valid = c_ref[:num_valid_permuted_tokens][valid_mask]
