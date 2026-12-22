@@ -272,10 +272,18 @@ def _fp8_weight(shape: tuple[int, int], index: int) -> torch.Tensor:
     return _positive(shape, index, 16).to(torch.float8_e4m3fn)
 
 
-def _e8m0_scale(shape: tuple[int, ...], index: int) -> torch.Tensor:
-    """Powers of two from 1/16 to 1/2, the UE8M0 block scales of the checkpoint."""
-    values = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
-    return torch.exp2(-((values + index) % 4 + 1)).to(torch.float8_e8m0fnu)
+def _e8m0_scale(shape: tuple[int, int], index: int) -> torch.Tensor:
+    """Powers of two from 1/16 to 1/2, the UE8M0 block scales of the checkpoint.
+
+    The exponent changes from row to row, from block to block, and from one group
+    of four blocks to the next. So a scale layout that leaves out a permutation of
+    rows or blocks changes the bytes.
+    """
+    rows, blocks = shape
+    row = torch.arange(rows).unsqueeze(1)
+    block = torch.arange(blocks).unsqueeze(0)
+    exponent = (row + block + block // _MXFP4_SCALE_INTERLEAVE + index) % 4 + 1
+    return torch.exp2(-exponent.to(torch.float32)).to(torch.float8_e8m0fnu)
 
 
 def _packed_fp4(shape: tuple[int, int], index: int) -> torch.Tensor:
@@ -707,6 +715,14 @@ def _assert_routed_expert_matches_checkpoint(model: nn.Module, expert: int) -> N
         ),
         "fc2_weight_scale": _interleaved_scales(state_dict[prefix + "w2.scale"]),
     }
+    # The checkpoint scales differ across rows and blocks, so the scales without the
+    # interleave permutation differ from the expected layout.
+    for name, scales in (
+        ("fc31_weight_scale", ("w3.scale", "w1.scale")),
+        ("fc2_weight_scale", ("w2.scale",)),
+    ):
+        stacked = torch.cat([state_dict[prefix + scale].view(torch.uint8) for scale in scales])
+        assert not torch.equal(stacked.reshape(expected[name].shape), expected[name]), name
     for name, expected_tensor in expected.items():
         loaded = getattr(backend, name)[expert].cpu()
         torch.testing.assert_close(
