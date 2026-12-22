@@ -540,8 +540,8 @@ def test_disagg_exports_both_pools_and_pairs_sink_tail(make_manager):
 
     from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
     from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
-    from tensorrt_llm._torch.disaggregation.native.transfer import Sender
     from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
+    from tensorrt_llm._torch.disaggregation.resource.placement import EntryLayout, Shard, pair_pages
     from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._layout import global_layer_ids
 
     manager = make_manager()
@@ -555,11 +555,12 @@ def test_disagg_exports_both_pools_and_pairs_sink_tail(make_manager):
     peer = RankInfo.from_bytes(rank.to_bytes())
     peer.instance_name = "decode"
     assert registrar.get_pool_mapping(peer) == {(0, 0): (0, 0), (1, 0): (1, 0)}
-    source, destination = Sender._pair_ordinals(
-        np.array([4, -1, -1, -1, 7]), np.array([2, -1, -1, -1, 6])
+    one_page = EntryLayout(Shard())
+    pairs = pair_pages(
+        np.array([4, -1, -1, -1, 7]), one_page, np.array([2, -1, -1, -1, 6]), one_page, end_page=5
     )
-    assert source.tolist() == [4, 7]
-    assert destination.tolist() == [2, 6]
+    assert pairs.src_slots.tolist() == [4, 7]
+    assert pairs.dst_slots.tolist() == [2, 6]
 
 
 @pytest.mark.parametrize("dtype", (DataType.FP8, DataType.BF16))

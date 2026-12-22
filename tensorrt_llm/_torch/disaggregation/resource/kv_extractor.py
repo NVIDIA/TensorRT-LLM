@@ -38,11 +38,18 @@ from tensorrt_llm._torch.disaggregation.resource.page import (
     PoolView,
     RoleLayout,
 )
+from tensorrt_llm._torch.disaggregation.resource.placement import (
+    ATTENTION_PLACEMENT,
+    HEAD_SHARDED_PLACEMENT,
+    REPLICATED_PLACEMENT,
+    Placement,
+)
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     compute_layer_byte_ranges,
     get_layer_byte_ranges,
     get_physical_pool,
 )
+from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole, SsmLayerConfig
@@ -358,6 +365,14 @@ def _mapped_ranges_of(pool) -> Optional[Tuple[Tuple[int, int], ...]]:
     return tuple((int(start), int(end)) for start, end in ranges)
 
 
+def _recurrent_placement(mapping) -> Placement:
+    """Shard recurrent state over the request group as the cache manager sizes it, or
+    replicate it."""
+    if mamba_effective_tp_size(mapping) == 1:
+        return REPLICATED_PLACEMENT
+    return HEAD_SHARDED_PLACEMENT
+
+
 def _build_page_table_v2(manager) -> KVCachePageTable:
     """Build a KVCachePageTable from a KVCacheManagerV2.
 
@@ -574,6 +589,7 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                     pool_group_idx=storage_pg_to_list_idx[storage_pg_idx],
                     local_layers=local_layers,
                     pool_views=pool_views,
+                    placement=_recurrent_placement(manager.mapping),
                 )
                 continue
 
@@ -591,6 +607,7 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 sliding_window_size=sliding_window_size,
                 local_layers=local_layers,
                 pool_views=pool_views,
+                placement=ATTENTION_PLACEMENT,
             )
 
     # Layer groups are indexed by layer_group_id (== life cycle id).

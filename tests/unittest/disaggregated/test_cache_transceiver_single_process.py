@@ -445,7 +445,7 @@ def _create_managers_for_instance(
     """Create cache managers for all ranks in an instance.
 
     cp_size > 1 builds a helix-CP instance: each cp rank owns the global blocks
-    strided by [cp_rank::cp_size] (see transfer.py). Managers size off the full
+    strided by [cp_rank::cp_size] (see resource/placement.py). Managers size off the full
     (global) prompt via total_input_len_cp; the ranks are enumerated
     pp_rank * (tp*cp) + tp_rank * cp + cp_rank.
     """
@@ -1232,12 +1232,11 @@ def run_transfer_test(
                 if not should_handle:
                     continue
                 if gen_cp > 1:
-                    # Helix: each CP rank gets its own request. The transceiver
-                    # bounds the transferred block list by prompt_len, which must
-                    # be the *rank-local* strided length so it matches the ctx
-                    # sender's src_block_ids[cp_rank::cp_size]. total_input_len_cp
-                    # carries the global length the manager sizes the ledger off.
-                    # A shared request cannot hold a per-rank prompt_len.
+                    # Helix: each CP rank gets its own request. Its prompt_len is
+                    # the *rank-local* strided length. total_input_len_cp carries
+                    # the global length, which sizes the ledger and bounds the
+                    # pages that the transceiver pairs. A shared request cannot
+                    # hold a per-rank prompt_len.
                     cp_rank = rank % gen_cp
                     req = _make_gen_request(
                         gen_rid,

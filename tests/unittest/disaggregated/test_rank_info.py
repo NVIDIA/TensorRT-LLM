@@ -22,12 +22,26 @@ import pytest
 from tensorrt_llm import bindings
 from tensorrt_llm._torch.disaggregation.native import rank_info as rank_info_module
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import (
     _LEGACY_PROTOCOL_VERSION,
     NATIVE_TRANSFER_PROTOCOL_VERSION,
     RankInfo,
 )
+from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    BUFFER_ENTRY_DTYPE,
+    KVCachePageTable,
+    LocalLayer,
+    MambaLayerGroup,
+    MapperKind,
+    PhysicalPool,
+    PhysicalPoolGroup,
+    PoolView,
+)
+from tensorrt_llm._torch.disaggregation.resource.placement import Shard
+from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -132,19 +146,8 @@ def test_rank_info_roundtrip_with_aux_meta():
 
 def test_from_kv_cache_manager_uses_first_nonzero_kv_head_count(monkeypatch) -> None:
     monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
-    mapping = SimpleNamespace(
-        rank=0,
-        tp_size=1,
-        tp_rank=0,
-        pp_size=1,
-        pp_rank=0,
-        dp_size=1,
-        cp_size=1,
-        cp_rank=0,
-        enable_attention_dp=False,
-    )
     manager = SimpleNamespace(
-        mapping=mapping,
+        mapping=Mapping(),
         num_kv_heads_per_layer=[0, 8, 0],
         pp_layers=[0, 1, 2],
         tokens_per_block=32,
@@ -167,19 +170,8 @@ def test_from_kv_cache_manager_preserves_attention_dp_on_attention_free_stage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
-    mapping = SimpleNamespace(
-        rank=1,
-        tp_size=2,
-        tp_rank=1,
-        pp_size=1,
-        pp_rank=0,
-        dp_size=1,
-        cp_size=1,
-        cp_rank=0,
-        enable_attention_dp=True,
-    )
     manager = SimpleNamespace(
-        mapping=mapping,
+        mapping=Mapping(world_size=2, rank=1, tp_size=2, enable_attention_dp=True),
         num_kv_heads_per_layer=[0, 0],
         pp_layers=[0, 1],
         tokens_per_block=32,
@@ -193,7 +185,8 @@ def test_from_kv_cache_manager_preserves_attention_dp_on_attention_free_stage(
     assert info.attention is not None
     assert info.attention.kv_heads_per_rank == 0
     assert info.attention.enable_attention_dp
-    assert MambaPolicy._mamba_tp(info) == (1, 0)
+    # A peer table without placements replicates recurrent state on this stage.
+    assert info.placement(MambaLayerGroup(pool_group_idx=0)).heads(info.topology) == Shard(1, 0)
 
 
 @pytest.mark.parametrize(
@@ -205,17 +198,7 @@ def test_rank_info_represents_cache_element_bytes(
 ):
     monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _manager: None)
     manager = SimpleNamespace(
-        mapping=SimpleNamespace(
-            rank=0,
-            tp_size=2,
-            tp_rank=0,
-            pp_size=1,
-            pp_rank=0,
-            dp_size=1,
-            cp_size=1,
-            cp_rank=0,
-            enable_attention_dp=False,
-        ),
+        mapping=Mapping(world_size=2, rank=0, tp_size=2),
         pp_layers=[0],
         num_kv_heads_per_layer=[4],
         tokens_per_block=64,
@@ -271,17 +254,7 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
 ) -> None:
     monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
     manager = SimpleNamespace(
-        mapping=SimpleNamespace(
-            rank=0,
-            tp_size=1,
-            tp_rank=0,
-            pp_size=1,
-            pp_rank=0,
-            dp_size=1,
-            cp_size=1,
-            cp_rank=0,
-            enable_attention_dp=False,
-        ),
+        mapping=Mapping(),
         num_kv_heads_per_layer=[8, 8],
         pp_layers=[0, 1],
         tokens_per_block=32,
@@ -334,42 +307,96 @@ def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
     assert RankInfo.from_bytes(msgpack.packb(payload)).num_draft_layers == 0
 
 
-def _mamba_rank_info(tp_size=1, tp_rank=0, cp_size=1, cp_rank=0, attention_dp=None):
-    # MambaPolicy reads tp_size / tp_rank / cp_size / cp_rank /
-    # attention.enable_attention_dp.
-    attention = None if attention_dp is None else SimpleNamespace(enable_attention_dp=attention_dp)
-    return SimpleNamespace(
-        tp_size=tp_size, tp_rank=tp_rank, cp_size=cp_size, cp_rank=cp_rank, attention=attention
+_STATE_HEADS = 16
+_STATE_HEAD_BYTES = 16
+
+
+def _mamba_rank_info(
+    name="rank", tp_size=1, tp_rank=0, cp_size=1, cp_rank=0, attention_dp=False
+) -> RankInfo:
+    """A rank whose peer table omits placements, so the implied placement of each kind applies."""
+    return RankInfo(
+        instance_name=name,
+        instance_rank=tp_rank * cp_size + cp_rank,
+        tp_size=tp_size,
+        tp_rank=tp_rank,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+        dp_size=tp_size if attention_dp else 1,
+        dp_rank=tp_rank if attention_dp else 0,
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        attention=AttentionInfo(1, 4, 8, 1, attention_dp, False),
     )
 
 
+def _state_shard(info: RankInfo) -> Shard:
+    """The recurrent-state heads that ``info`` holds."""
+    return info.placement(MambaLayerGroup(pool_group_idx=0)).heads(info.topology)
+
+
+def _with_state(info: RankInfo) -> RankInfo:
+    """Give ``info`` one recurrent layer that holds its share of ``_STATE_HEADS`` heads."""
+    state_bytes = _STATE_HEADS // _state_shard(info).count * _STATE_HEAD_BYTES
+    group = MambaLayerGroup(
+        pool_group_idx=0,
+        local_layers=[LocalLayer(0, 0)],
+        pool_views=[
+            PoolView(
+                pool_idx=0,
+                buffer_entries=np.array([(0, 0, state_bytes)], dtype=BUFFER_ENTRY_DTYPE),
+                pool_role=frozenset({"ssm_state"}),
+                mapper_kind=MapperKind.INDEXED,
+                bytes_per_layer=state_bytes,
+                bytes_per_head=_STATE_HEAD_BYTES,
+            )
+        ],
+    )
+    pool = PhysicalPool(base_address=1 << 20, slot_bytes=state_bytes, num_slots=2)
+    info.page_table = KVCachePageTable(
+        tokens_per_block=4, layer_groups=[group], pool_groups=[PhysicalPoolGroup(pools=[pool])]
+    )
+    return info
+
+
+def _sends_state(sender: RankInfo, receiver: RankInfo) -> bool:
+    """Whether ``sender`` writes its recurrent state to the connected ``receiver``."""
+    registrar = PeerRegistrar(sender, KVRegionExtractorV1(sender.page_table))
+    registrar.register(receiver.instance_name, receiver.instance_rank, receiver)
+    overlap = registrar.get_peer_overlap(receiver, receiver.dp_rank)
+    assert receiver.instance_rank in overlap.ranks
+    return registrar.should_send_pool(overlap, receiver, 0, 0)
+
+
 class TestMambaHelixCP:
-    """MambaPolicy under decode-CP (helix): shard grid and pairing."""
+    """Recurrent state under decode CP (Helix): shard grid and sender pairing."""
 
-    def test_mamba_tp_helix_grid_is_cp_minor(self):
+    def test_state_shard_grid_is_cp_minor(self):
         # cp == 1 keeps the plain TP grid; cp > 1 flattens tp*cp CP-minor.
-        assert MambaPolicy._mamba_tp(_mamba_rank_info()) == (1, 0)
-        assert MambaPolicy._mamba_tp(_mamba_rank_info(cp_size=32, cp_rank=5)) == (32, 5)
+        assert _state_shard(_mamba_rank_info()) == Shard(1, 0)
+        assert _state_shard(_mamba_rank_info(cp_size=32, cp_rank=5)) == Shard(32, 5)
         ri = _mamba_rank_info(tp_size=2, tp_rank=1, cp_size=4, cp_rank=3)
-        assert MambaPolicy._mamba_tp(ri) == (8, 7)
+        assert _state_shard(ri) == Shard(8, 7)
 
-    def test_mamba_tp_helix_attention_dp_shards_over_cp(self):
+    def test_helix_attention_dp_shards_state_over_cp(self):
         # Helix + attention DP (K3 helix_a2a): the CP group shares every
         # request, so the state stays head-sharded across it; must match the
         # executor's pool sizing in config_utils.mamba_effective_tp_size.
         from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 
         ri = _mamba_rank_info(cp_size=16, cp_rank=5, attention_dp=True)
-        assert MambaPolicy._mamba_tp(ri) == (16, 5)
+        assert _state_shard(ri) == Shard(16, 5)
         mapping = SimpleNamespace(
             enable_attention_dp=True, tp_size=1, cp_size=16, has_cp_helix=lambda: True
         )
         assert mamba_effective_tp_size(mapping) == 16
         # Attention DP without CP still replicates.
-        assert MambaPolicy._mamba_tp(_mamba_rank_info(tp_size=4, tp_rank=2, attention_dp=True)) == (
-            1,
-            0,
-        )
+        ri = _mamba_rank_info(tp_size=4, tp_rank=2, attention_dp=True)
+        assert _state_shard(ri) == Shard(1, 0)
 
     def test_equal_width_pairs_only_matching_rank(self):
         # Regression lock for the fan-in collapse: with equal shard widths the
@@ -377,9 +404,9 @@ class TestMambaHelixCP:
         # any other sender would overwrite the receiver slot with the wrong heads.
         for sender_rank in range(2):
             for gen_cp_rank in range(2):
-                sender_ri = _mamba_rank_info(tp_size=2, tp_rank=sender_rank)
-                peer_ri = _mamba_rank_info(cp_size=2, cp_rank=gen_cp_rank)
-                paired = MambaPolicy.is_paired(sender_ri, peer_ri)
+                sender_ri = _with_state(_mamba_rank_info("ctx", tp_size=2, tp_rank=sender_rank))
+                peer_ri = _with_state(_mamba_rank_info("gen", cp_size=2, cp_rank=gen_cp_rank))
+                paired = _sends_state(sender_ri, peer_ri)
                 if sender_rank == gen_cp_rank:
                     assert paired
                 else:
@@ -389,22 +416,13 @@ class TestMambaHelixCP:
         # Sender grid 2, receiver grid 4: receiver g pairs with sender g // 2.
         for sender_rank in range(2):
             for gen_cp_rank in range(4):
-                sender_ri = _mamba_rank_info(tp_size=2, tp_rank=sender_rank)
-                peer_ri = _mamba_rank_info(cp_size=4, cp_rank=gen_cp_rank)
-                paired = MambaPolicy.is_paired(sender_ri, peer_ri)
+                sender_ri = _with_state(_mamba_rank_info("ctx", tp_size=2, tp_rank=sender_rank))
+                peer_ri = _with_state(_mamba_rank_info("gen", cp_size=4, cp_rank=gen_cp_rank))
+                paired = _sends_state(sender_ri, peer_ri)
                 if gen_cp_rank // 2 == sender_rank:
                     assert paired, (sender_rank, gen_cp_rank)
                 else:
                     assert not paired, (sender_rank, gen_cp_rank)
-
-    def test_is_paired_unpaired_vs_paired(self):
-        # Unpaired: sender rank 0 is not paired with receiver cp_rank 1
-        sender_ri = _mamba_rank_info(tp_size=2, tp_rank=0)
-        peer_ri = _mamba_rank_info(cp_size=2, cp_rank=1)
-        assert not MambaPolicy.is_paired(sender_ri, peer_ri)
-        # Paired sender
-        paired_ri = _mamba_rank_info(tp_size=2, tp_rank=1)
-        assert MambaPolicy.is_paired(paired_ri, peer_ri)
 
 
 def test_from_bytes_rejects_another_protocol_version_before_decoding_fields():

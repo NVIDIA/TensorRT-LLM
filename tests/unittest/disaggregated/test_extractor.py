@@ -340,6 +340,7 @@ def _make_fake_v2_manager(
     )
     return Mock(
         spec=KVCacheManagerV2,
+        mapping=Mapping(),
         dkv=None,
         independent_draft_layer_ids=frozenset(),
         get_disagg_pool_view_partition=None,
@@ -1031,6 +1032,7 @@ def _make_fake_v2_mamba_manager(*, ple_on_layer=1):
         ),
         pool_group_descs=[recurrent_pg, attention_pg],
     )
+    manager.mapping = Mapping()
     manager.pp_layers = [0, 1, 2]
     manager._mamba_layer_mask = [True, True, False]
     manager.local_num_mamba_layers = 2
@@ -1053,6 +1055,10 @@ def test_v2_builder_describes_recurrent_life_cycle_from_descriptors():
         AttentionLayerGroup,
         MambaLayerGroup,
     )
+    from tensorrt_llm._torch.disaggregation.resource.placement import (
+        ATTENTION_PLACEMENT,
+        REPLICATED_PLACEMENT,
+    )
 
     manager = _make_fake_v2_mamba_manager()
     manager.num_kv_heads_per_layer = [0, 0, 1]
@@ -1062,6 +1068,9 @@ def test_v2_builder_describes_recurrent_life_cycle_from_descriptors():
     recurrent, attention = page_table.layer_groups
     assert isinstance(recurrent, MambaLayerGroup)
     assert isinstance(attention, AttentionLayerGroup)
+    # A single-rank mapping keeps the whole recurrent state on the rank.
+    assert recurrent.placement == REPLICATED_PLACEMENT
+    assert attention.placement == ATTENTION_PLACEMENT
     assert all(view.num_kv_heads is None for view in recurrent.pool_views)
     assert attention.pool_views[0].num_kv_heads == 1
     # The recurrent group uses the shared descriptor pool group, not a
@@ -1185,6 +1194,8 @@ def test_describe_local_reads_state_slot_through_manager_api() -> None:
     """Transceiver queries get_request_state_slot with the group index and rejects missing slots."""
     from types import SimpleNamespace
 
+    from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+    from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
     from tensorrt_llm._torch.disaggregation.resource.page import KVCachePageTable, MambaLayerGroup
     from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 
@@ -1201,14 +1212,28 @@ def test_describe_local_reads_state_slot_through_manager_api() -> None:
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._kv_cache_manager = _Manager(7)
     transceiver._reuse_adapter = SimpleNamespace(tokens_per_block=16)
-    transceiver._page_table = KVCachePageTable(
-        tokens_per_block=16,
-        layer_groups=[
-            MambaLayerGroup(pool_group_idx=0, local_layers=[], pool_views=[]),
-            MambaLayerGroup(pool_group_idx=1, local_layers=[], pool_views=[SimpleNamespace()]),
-        ],
-        pool_groups=[],
+    transceiver._rank_info = RankInfo(
+        instance_name="ctx",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[0],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+        attention=AttentionInfo(1, 16, 8, 1, False, False),
+        page_table=KVCachePageTable(
+            tokens_per_block=16,
+            layer_groups=[
+                MambaLayerGroup(pool_group_idx=0, local_layers=[], pool_views=[]),
+                MambaLayerGroup(pool_group_idx=1, local_layers=[], pool_views=[SimpleNamespace()]),
+            ],
+            pool_groups=[],
+        ),
     )
+    transceiver._page_table = transceiver._rank_info.page_table
     req = SimpleNamespace(py_request_id=42, prompt_len=32, is_generation_only_request=False)
 
     chunk = KvCacheTransceiverV2._describe_local(transceiver, req)

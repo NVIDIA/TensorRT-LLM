@@ -123,14 +123,14 @@ def mapping_to_world_config(mapping: Mapping) -> WorldConfig:
 
 
 def validate_transfer_mapping(mapping: Mapping) -> None:
-    """Check the cache layout before either transceiver registers its pools.
+    """Check the cache layout before the C++ transceiver registers its pools.
 
     Args:
         mapping: Parallel layout of the local cache.
     """
     if mapping.cp_size == 1:
         return
-    # Both runtimes distribute blocks across CP ranks. Ulysses splits heads.
+    # The C++ transceiver interprets CP ranks as Helix page owners. Ulysses splits heads.
     if not mapping.has_cp_helix():
         raise ValueError(
             f"Unsupported context parallelism for KV transfer "

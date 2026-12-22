@@ -70,6 +70,7 @@ def _harness(
     transceiver._ctx_need_tp_sync = dist is not None and dist.tp_size > 1
     transceiver._ctx_need_pp_sync = False
     transceiver._dist = dist if dist is not None else Mock(tp_size=1)
+    transceiver._ctx_allgather = transceiver._dist.tp_allgather
     transceiver._transfer_worker = worker
     # Expiring unrelated peer-discovery metadata is outside this cancellation test.
     worker.sweep_stale_req_infos = Mock()

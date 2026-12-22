@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for CacheReuseAdapter, the positional _create_chunk, and Sender ordinal pairing."""
+"""Tests for CacheReuseAdapter, the positional _create_chunk, and page pairing."""
 
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
@@ -20,12 +20,18 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from tensorrt_llm._torch.disaggregation.native.transfer import Sender
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
+from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
 from tensorrt_llm._torch.disaggregation.resource.cache_reuse import (
     CacheReuseAdapter,
     _CacheReuseAdapterV2,
 )
-from tensorrt_llm._torch.disaggregation.resource.page import AttentionLayerGroup, LocalLayer
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    AttentionLayerGroup,
+    KVCachePageTable,
+    LocalLayer,
+)
+from tensorrt_llm._torch.disaggregation.resource.placement import EntryLayout, Shard, pair_pages
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -43,11 +49,18 @@ def _arr(values):
 
 
 # ---------------------------------------------------------------------------
-# Sender._pair_ordinals: the whole alignment protocol is one intersection.
+# pair_pages: for single-page, undealt tables the alignment protocol is one intersection.
 # ---------------------------------------------------------------------------
 
 
-class TestPairOrdinals:
+def _pair(src, dst, first_page=0):
+    """Pair two positional tables of one prompt whose entries each hold one page."""
+    layout = EntryLayout(Shard(1, 0))
+    pairs = pair_pages(src, layout, dst, layout, end_page=dst.size, first_page=first_page)
+    return pairs.src_slots, pairs.dst_slots
+
+
+class TestPairPages:
     """Both tables are positional (index == block ordinal, -1 == not held).
 
     The sender moves a block only where both sides hold it. Every previously
@@ -56,40 +69,39 @@ class TestPairOrdinals:
     """
 
     def test_identity(self):
-        src, dst = Sender._pair_ordinals(_arr([10, 11, 12]), _arr([20, 21, 22]))
+        src, dst = _pair(_arr([10, 11, 12]), _arr([20, 21, 22]))
         np.testing.assert_array_equal(src, [10, 11, 12])
         np.testing.assert_array_equal(dst, [20, 21, 22])
 
     def test_receiver_prefix_reuse_is_a_dst_hole(self):
-        src, dst = Sender._pair_ordinals(_arr([10, 11, 12, 13]), _arr([-1, -1, 22, 23]))
+        src, dst = _pair(_arr([10, 11, 12, 13]), _arr([-1, -1, 22, 23]))
         np.testing.assert_array_equal(src, [12, 13])
         np.testing.assert_array_equal(dst, [22, 23])
 
     def test_sender_chunk_bounds_are_src_holes(self):
-        src, dst = Sender._pair_ordinals(_arr([-1, 11, 12, -1]), _arr([20, 21, 22, 23]))
+        src, dst = _pair(_arr([-1, 11, 12, -1]), _arr([20, 21, 22, 23]))
         np.testing.assert_array_equal(src, [11, 12])
         np.testing.assert_array_equal(dst, [21, 22])
 
     def test_holes_on_both_sides_take_the_intersection(self):
-        src, dst = Sender._pair_ordinals(_arr([10, -1, 12, 13]), _arr([-1, 21, 22, -1]))
+        src, dst = _pair(_arr([10, -1, 12, 13]), _arr([-1, 21, 22, -1]))
         np.testing.assert_array_equal(src, [12])
         np.testing.assert_array_equal(dst, [22])
 
     def test_no_overlap_is_empty(self):
-        src, dst = Sender._pair_ordinals(_arr([10, 11, -1]), _arr([-1, -1, 22]))
+        src, dst = _pair(_arr([10, 11, -1]), _arr([-1, -1, 22]))
         assert src.size == 0
         assert dst.size == 0
 
-    def test_dst_start_block_masks_the_head(self):
-        src, dst = Sender._pair_ordinals(
-            _arr([10, 11, 12, 13]), _arr([20, 21, 22, 23]), dst_start_block=2
-        )
+    def test_first_page_masks_the_head(self):
+        src, dst = _pair(_arr([10, 11, 12, 13]), _arr([20, 21, 22, 23]), first_page=2)
         np.testing.assert_array_equal(src, [12, 13])
         np.testing.assert_array_equal(dst, [22, 23])
 
     def test_length_mismatch_raises(self):
-        with pytest.raises(ValueError, match="differ in length"):
-            Sender._pair_ordinals(_arr([10, 11]), _arr([20, 21, 22]))
+        layout = EntryLayout(Shard(1, 0))
+        with pytest.raises(ValueError, match="span different prompts"):
+            pair_pages(_arr([10, 11]), layout, _arr([20, 21, 22]), layout, end_page=3)
 
     def test_sender_not_yet_evicted_but_receiver_has(self):
         # Regression (DeepSeek-V4 SWA, prompt_len == 2 blocks, window == 1
@@ -97,14 +109,14 @@ class TestPairOrdinals:
         # advanced, while gen pre-declared history_length=prompt_len and never
         # allocated ordinal 0. Pairing by ordinal copies X1 -> G1; the old
         # length-based suffix arithmetic copied X0 -> G1.
-        src, dst = Sender._pair_ordinals(_arr([100, 101]), _arr([-1, 201]))
+        src, dst = _pair(_arr([100, 101]), _arr([-1, 201]))
         np.testing.assert_array_equal(src, [101])
         np.testing.assert_array_equal(dst, [201])
 
     def test_receiver_with_wider_speculative_window(self):
         # Only gen runs spec decoding, so its SWA window keeps one more block.
         # That block has no source; it simply is not written.
-        src, dst = Sender._pair_ordinals(_arr([-1, -1, 12, 13]), _arr([-1, 21, 22, 23]))
+        src, dst = _pair(_arr([-1, -1, 12, 13]), _arr([-1, 21, 22, 23]))
         np.testing.assert_array_equal(src, [12, 13])
         np.testing.assert_array_equal(dst, [22, 23])
 
@@ -128,6 +140,7 @@ def _build_transceiver_for_kv_slice(
 
     Wires only the attributes the method touches:
       - reuse adapter: tokens_per_block, per-layer-group cached count, ordinals
+      - rank info:     a single-rank layout, whose entries each hold one page
       - page table:    layer groups
 
     `block_ids` is beam-0's stale-stripped chain (valid window followed by any
@@ -169,11 +182,28 @@ def _build_transceiver_for_kv_slice(
         get_block_ids=lambda req, idx, lg: block_ids,
         get_block_ordinals=get_block_ordinals,
     )
-    page_table = SimpleNamespace(layer_groups=[layer_group])
+    page_table = KVCachePageTable(
+        tokens_per_block=tokens_per_block, layer_groups=[layer_group], pool_groups=[]
+    )
+    rank_info = RankInfo(
+        instance_name="gen" if is_generation_only else "ctx",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[1],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+        attention=AttentionInfo(1, tokens_per_block, 1, 1, False, False),
+        page_table=page_table,
+    )
     cache_manager = SimpleNamespace(num_extra_kv_tokens=num_extra_kv_tokens)
 
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._reuse_adapter = reuse_adapter
+    transceiver._rank_info = rank_info
     transceiver._page_table = page_table
     transceiver._kv_cache_manager = cache_manager
 
