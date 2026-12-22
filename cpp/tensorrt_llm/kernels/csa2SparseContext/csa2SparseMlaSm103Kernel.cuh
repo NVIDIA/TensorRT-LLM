@@ -597,13 +597,7 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
 
     float oScale = 0.0F;
     bool subnormalScale = false;
-    if constexpr (kContextMx)
-    {
-        // Preserve the BF16 context path's separate FP32 rounding of scaled scores and sinks.
-        float const m = __fmul_rn(mRaw, __ldg(p.bmm1Scale + 1));
-        oScale = bmm2 / (l + kPScale * exp2Approx(__fmul_rn(sinkNat, kLog2e) - m));
-    }
-    else if (p.attnSinks == nullptr)
+    if (p.attnSinks == nullptr)
     {
         oScale = (l > 0.0F) ? (bmm2 / l) : (isnan(l) ? NAN : 0.0F);
     }
@@ -1468,12 +1462,8 @@ __global__ void __launch_bounds__(512, 1)
             {
                 mbarWait(&sm.pEmpty[sb], ((item >> 1) - 1) & 1);
             }
-            // Match BF16 context before the fused MXFP8 projection. loadSAndReduceMax masked the tail.
-            // At zero scale use explicit probability masking to exclude the indeterminate product 0 * infinity.
-            float const rowSum = kContextMx && scaleLog2 != 0.0F
-                ? exactSoftmaxWritePImpl<false>(s, bmm1Nat, scaleLog2, mxRaw, __fmul_rn(mxRaw, scaleLog2), valid,
-                    sm.p[sb] + pRowOff, keyHalf, hSwiz)
-                : exactSoftmaxWriteP(s, bmm1Nat, scaleLog2, mxRaw, valid, negScale, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+            float const rowSum
+                = exactSoftmaxWriteP(s, bmm1Nat, scaleLog2, mxRaw, valid, negScale, sm.p[sb] + pRowOff, keyHalf, hSwiz);
             fenceProxyAsyncSmem();
             mbarArrive(&sm.pFull[sb]);
             publishRowStats(
