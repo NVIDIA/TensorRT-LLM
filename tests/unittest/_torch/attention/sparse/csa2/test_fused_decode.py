@@ -964,19 +964,59 @@ def test_sm103_context_mxfp8_scale_boundaries(tokens: int) -> None:
     assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8))
     assert torch.equal(sf, ref_sf)
 
+    def check_single_key(expected_row: torch.Tensor) -> None:
+        expected = expected_row.to(torch.bfloat16).repeat(tokens, 8)
+        ref_data, ref_sf = torch.ops.trtllm.mxfp8_quantize(expected, True)
+        assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8).expand_as(data))
+        assert torch.equal(sf.view(8, -1), ref_sf.expand(8, -1))
+
+    idx.fill_(1)
+    lens.fill_(1)
+    # The sink dominates, but the final scaled value is representable. Compute it in FP64.
+    bank[1].fill_(448.0)
+    bmm1.copy_(bmm1.new_tensor([2.0, 2.0 * math.log2(math.e)]))
+    bmm2.fill_(2.0**110)
+    sinks = bmm1.new_full((HEADS,), 90.0)
+    ctx(bank, q, None, idx, lens, bmm1, bmm2, sinks, data, sf, pos, cs)
+    check_single_key(torch.full((DIM,), 448.0 * 2.0**110 / (1 + math.exp(90)), device="cuda"))
+
+    # Without a sink, a single key returns V even when its scaled logit exceeds 2**27.
+    q.fill_(448.0)
+    bank[1, 502:].fill_(416.0)
+    bmm2.fill_(1.0)
+    ctx(bank, q, None, idx, lens, bmm1, bmm2, None, data, sf, pos, cs)
+    check_single_key(bank[1])
+
     # Straddle the UE8M0 code 0/1 and 1/2 boundaries with exactly representable BF16 values.
     values = torch.tensor([0, 1, 3.5, 3.75, 7, 7.5, 8, 16], device="cuda") / 4
     row = values.repeat_interleave(32).repeat(2)
     row[63::32] = -(2.0**-9)  # A subnormal BF16 component in a block with a normal maximum.
     bank[1].copy_(row)
-    idx.fill_(1)
-    lens.fill_(1)
     bmm2.fill_(2.0**-118)
-    ctx(bank, q, None, idx, lens, bmm1, bmm2, None, data, sf, pos, cs)
-    expected = (row * bmm2).to(torch.bfloat16).repeat(tokens, 8)
-    ref_data, ref_sf = torch.ops.trtllm.mxfp8_quantize(expected, True)
-    assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8).expand_as(data))
-    assert torch.equal(sf.view(8, -1), ref_sf.expand(8, -1))
+    q.zero_()
+    ctx(bank, q, None, idx, lens, bmm1.zero_(), bmm2, None, data, sf, pos, cs)
+    check_single_key(row * bmm2)
+
+
+@torch.inference_mode()
+def test_sm103_context_full_pv_reuse() -> None:
+    """Reuse both PV completion phases and compare with the BF16-query schedule."""
+    _require_sm103_context_mxfp8()
+    tokens = (
+        2 * torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count + 1
+    )
+    bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, 640, 523)
+    pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    cs = torch.randn(tokens, 2, 32, device="cuda")
+    ctx = torch.ops.trtllm.csa2_sparse_context
+    data = torch.empty((8, tokens, 4096), device="cuda", dtype=q.dtype)
+    sf = torch.empty((8, 32, (tokens + 3) // 4 * 4), device="cuda")
+    ref_data, ref_sf = torch.empty_like(data), torch.empty_like(sf)
+    unit = torch.ones(1, device="cuda")
+    ctx(bank, q.bfloat16(), unit, idx, lens, bmm1, bmm2, sinks, ref_data, ref_sf, pos, cs)
+    ctx(bank, q, None, idx, lens, bmm1, bmm2, sinks, data, sf, pos, cs)
+    assert torch.equal(data.view(torch.uint8), ref_data.view(torch.uint8))
+    assert torch.equal(sf, ref_sf)
 
 
 @torch.inference_mode()
@@ -1030,9 +1070,12 @@ def test_sm103_context_swa_ring() -> None:
             )
             assert torch.equal(data[:, part].view(torch.uint8), ref.view(torch.uint8))
             assert torch.equal(scales[:, :, start : start + scale.size(2)], scale)
-        # Match the original BF16 context, inverse RoPE and per-group MXFP8 quantizer.
+        # Use the same stable softmax with a separate BF16 output, inverse RoPE and quantizer.
+        # Context clamps empty rows to one key. Decode otherwise returns zero for these rows.
         bf16 = torch.empty_like(q, dtype=torch.bfloat16)
-        ctx(bank, q, None, idx, lens, bmm1, bmm2, sinks, bf16)
+        torch.ops.trtllm.csa2_sparse_gen_fmha(
+            bank, q, idx, lens.clamp_min(1), bmm1, bmm2, sinks, bf16
+        )
         torch.ops.trtllm.mla_rope_inplace(bf16, pos, cs, HEADS, 448, 64, True, False)
         pairs = [
             torch.ops.trtllm.mxfp8_quantize(group.contiguous(), True)

@@ -4471,7 +4471,9 @@ def test_sm103_context_swa_ring_projection(monkeypatch, fused_context_cache):
     monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _: False)
     expected = _prefill_outputs([model], manager, requests, hidden)
     assert calls == [supported, False]
-    assert torch.equal(actual[0], expected[0])
+    # Centered FP32 softmax and the legacy BF16 path can round differently before quantization.
+    error = (actual[0].float() - expected[0].float()).norm() / expected[0].float().norm()
+    assert error < 1e-3
 
 
 @skip_no_fused_context
