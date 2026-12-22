@@ -334,6 +334,68 @@ def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
     assert chunk2.shape == (4, 4)
     assert chunk2.untyped_storage().nbytes() == chunk2.nbytes
 
+    # 4. Non-streaming beam search: GenerationResultBase._handle_response reads
+    # generation_logits once per response so all beams share one joined storage.
+    from tensorrt_llm.bindings import executor as tllm
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    multi_chunk_res = PyResult(prompt_len=2,
+                               max_new_tokens=10,
+                               use_device_memory=False,
+                               return_generation_logits=True,
+                               use_chunked_generation_logits=True,
+                               chunk_size=8)
+    for step in range(10):
+        row = torch.stack([
+            torch.full((4, ), float(step)),
+            torch.full((4, ), float(step + 100)),
+        ]).unsqueeze(0)
+        multi_chunk_res.append_generation_logits(row)
+    multi_chunk_res.transfer_remaining_device_logits()
+    assert len(multi_chunk_res._generation_logits._host_chunks) == 2
+
+    class _BeamResponseResult:
+        is_final = True
+        context_phase_params = None
+        decoding_iter = 10
+        cached_tokens = 0
+        avg_decoded_tokens_per_iter = 1.0
+        finish_reasons = [tllm.FinishReason.LENGTH, tllm.FinishReason.LENGTH]
+        output_token_ids = [list(range(10)), list(range(10, 20))]
+        request_perf_metrics = None
+        sequence_index = 0
+        cum_log_probs = None
+        log_probs = None
+        per_pos_drafted = None
+        per_pos_accepted = None
+        spec_dec_totals = None
+        additional_context_outputs = None
+        additional_generation_outputs = None
+        time_breakdown_metrics = None
+        context_logits = None
+
+        @property
+        def generation_logits(self) -> torch.Tensor | None:
+            return multi_chunk_res.generation_logits
+
+    gen_result = GenerationResultBase(
+        id=42,
+        sampling_params=SamplingParams(use_beam_search=True,
+                                       best_of=2,
+                                       n=2,
+                                       max_tokens=10,
+                                       return_generation_logits=True),
+    )
+    gen_result._handle_response(
+        SimpleNamespace(has_error=lambda: False, result=_BeamResponseResult()))
+    beam0_logits = gen_result.outputs[0].generation_logits
+    beam1_logits = gen_result.outputs[1].generation_logits
+    assert beam0_logits is not None and beam1_logits is not None
+    assert beam0_logits.shape == (10, 4) and beam1_logits.shape == (10, 4)
+    assert beam0_logits.untyped_storage().data_ptr(
+    ) == beam1_logits.untyped_storage().data_ptr()
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("path", [
@@ -851,6 +913,7 @@ class TestChunkedLogitsComplicated:
 
         # Finalize chunked request
         chunked_request.py_result.transfer_remaining_device_logits()
+        torch.cuda.current_stream().synchronize()
 
         # Get results
         chunked_logits = chunked_request.py_result.generation_logits
@@ -907,6 +970,7 @@ class TestChunkedLogitsComplicated:
         # Finalize both
         streaming_request.py_result.transfer_remaining_device_logits()
         non_streaming_request.py_result.transfer_remaining_device_logits()
+        torch.cuda.current_stream().synchronize()
 
         # Both should have same final result
         streaming_logits = streaming_request.py_result.generation_logits
