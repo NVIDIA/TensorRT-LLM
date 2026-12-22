@@ -275,3 +275,149 @@ def test_the_keep_flag_reaches_the_request_through_both_generate_async_methods(
     executor.generate_async(_ids().tolist(), SamplingParams(max_tokens=1), **executor_kwargs)
     assert [("_prompt_token_ids_wire" in req.__dict__) for req in submitted] == [bool(keep)] * 2
     assert isinstance(output, RequestOutput)
+
+
+def _kept(prompt, **kwargs) -> GenerationRequest:
+    """A context-only request that keeps its prompt's int32 bytes, as a relaying route builds it."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    return GenerationRequest(
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(max_tokens=1),
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        keep_prompt_int32=True,
+        **kwargs,
+    )
+
+
+def _round_trip(req: GenerationRequest) -> GenerationRequest:
+    return pickle.loads(pickle.dumps(req, protocol=pickle.HIGHEST_PROTOCOL))
+
+
+@pytest.mark.parametrize("prompt", ["list", "int32_array", "empty"])
+def test_a_kept_prompt_reaches_the_worker_through_a_real_pickle(prompt: str) -> None:
+    """The worker decodes the kept bytes into its int32 buffer, and the bytes stay behind.
+
+    A real pickle round trip, as submitting does: the decoded request holds the prompt as an int32
+    buffer equal to it, carries no kept bytes of its own, and gives the relay the same bytes.
+    """
+    ids = _ids(0) if prompt == "empty" else _ids()
+    req = _kept(ids if prompt == "int32_array" else ids.tolist())
+    raw = req._prompt_int32_bytes()
+    assert raw == ids.tobytes()
+    worker = _round_trip(req)
+    assert "_prompt_token_ids_wire" not in worker.__dict__
+    assert worker.__dict__["_prompt_token_ids"] is None
+    buf = worker.__dict__["_prompt_token_ids_i32"]
+    assert buf.dtype == np.int32
+    np.testing.assert_array_equal(buf, ids)
+    assert worker._prompt_int32_bytes() == raw
+    assert worker.prompt_token_ids == ids.tolist()
+    assert req._prompt_int32_bytes() is raw  # pickling leaves the frontend's bytes as they were
+
+
+def test_a_prompt_tail_takes_precedence_over_the_kept_bytes() -> None:
+    """With the prompt-tail transport on, the worker gets only the tail, and relays nothing.
+
+    The frontend still relays the whole prompt from its kept bytes. The decoded worker object
+    records the ids left out, so it has no full prompt to give the relay or the getter.
+    """
+    ids = _ids()
+    req = _kept(ids.tolist())
+    req._prompt_tail_tokens = 100
+    worker = _round_trip(req)
+    assert worker._prompt_trimmed_prefix == len(ids) - 100
+    np.testing.assert_array_equal(worker.__dict__["_prompt_token_ids_i32"], ids[-100:])
+    assert worker._prompt_int32_bytes() is None
+    with pytest.raises(RuntimeError, match="carries only its last prompt ids"):
+        worker.prompt_token_ids
+    assert req._prompt_int32_bytes() == ids.tobytes()
+
+
+def test_a_copy_and_its_original_each_drop_only_their_own_kept_bytes() -> None:
+    """A new prompt set on a copy, or on the original, drops only that object's bytes.
+
+    The thinking-budget path copies a request and sets a new prompt on one of the two. The other
+    keeps relaying, and sending, the bytes of the prompt it still holds.
+    """
+    ids = _ids()
+    req = _kept(ids.tolist())
+    raw = req._prompt_int32_bytes()
+    first, second = copy.copy(req), copy.copy(req)
+    first.prompt_token_ids = [9, 9]
+    assert first._prompt_int32_bytes() is None
+    assert _round_trip(first).prompt_token_ids == [9, 9]
+    assert req._prompt_int32_bytes() is raw and second._prompt_int32_bytes() is raw
+    req.prompt_token_ids = [7]
+    assert req._prompt_int32_bytes() is None
+    assert _round_trip(req).prompt_token_ids == [7]
+    assert second._prompt_int32_bytes() is raw
+    assert _round_trip(second).prompt_token_ids == ids.tolist()
+
+
+def test_the_setter_drops_the_kept_bytes_of_an_array_prompt() -> None:
+    """A prompt kept from an int32 array is dropped, buffer and bytes, with a new prompt."""
+    req = _kept(_ids())
+    req.prompt_token_ids = [6, 7, 8]
+    assert req.__dict__["_prompt_token_ids_i32"] is None
+    assert req._prompt_int32_bytes() is None
+    assert _round_trip(req).prompt_token_ids == [6, 7, 8]
+
+
+@pytest.mark.parametrize("prompt", ["nested_list", "2d_array"])
+def test_a_prompt_that_is_not_flat_keeps_no_bytes(prompt: str) -> None:
+    """Only a flat prompt has an int32 encoding, so the relay converts any other prompt itself."""
+    nested = [[1, 2, 3], [4, 5, 6]]
+    req = _kept(nested if prompt == "nested_list" else np.array(nested, dtype=np.int32))
+    assert "_prompt_token_ids_wire" not in req.__dict__
+    assert req._prompt_int32_bytes() is None
+    assert _round_trip(req).prompt_token_ids == nested
+
+
+def test_no_code_edits_a_prompt_list_in_place() -> None:
+    """Prompt writers assign a new list, so a request's int32 buffer and kept bytes never go stale.
+
+    The setter drops both. An edit in place, such as `req.prompt_token_ids.append(...)`, would
+    leave the worker and the relay reading the old prompt. This pins that the packages that build
+    and send requests make none.
+    """
+    import ast
+    import pathlib
+
+    import tensorrt_llm
+
+    root = pathlib.Path(tensorrt_llm.__file__).parent
+    methods = {"append", "extend", "insert", "pop", "remove", "clear", "sort", "reverse"}
+
+    def is_prompt(node: ast.AST) -> bool:
+        return isinstance(node, ast.Attribute) and node.attr in (
+            "prompt_token_ids",
+            "_prompt_token_ids",
+        )
+
+    def is_item_of_prompt(node: ast.AST) -> bool:
+        return isinstance(node, ast.Subscript) and is_prompt(node.value)
+
+    def edits_in_place(node: ast.AST) -> bool:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            return node.func.attr in methods and is_prompt(node.func.value)
+        if isinstance(node, ast.AugAssign):
+            return is_prompt(node.target) or is_item_of_prompt(node.target)
+        if isinstance(node, (ast.Assign, ast.Delete)):
+            return any(is_item_of_prompt(target) for target in node.targets)
+        return False
+
+    packages = [root / name for name in ("executor", "inputs", "llmapi", "serve")]
+    files = [path for package in packages for path in sorted(package.rglob("*.py"))]
+    # A missing package would make the check pass on nothing.
+    assert all(package.is_dir() for package in packages) and len(files) > 100, (root, len(files))
+    edits = [
+        f"{path.relative_to(root)}:{getattr(node, 'lineno', '?')}"
+        for path in files
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if edits_in_place(node)
+    ]
+    assert edits == [], (
+        "assign a new list to prompt_token_ids instead of editing it in place: the setter drops "
+        f"the request's int32 buffer and kept bytes, which the worker and the relay read: {edits}"
+    )
