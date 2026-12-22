@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import weakref
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -32,6 +33,7 @@ from tensorrt_llm._torch.attention.metadata.chunked_prefill import (
 from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.dense_linear import DenseLinearDraftMetadata
+from tensorrt_llm._torch.attention.metadata.draft.dflash import DFlashDraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.linear import LinearDraftMetadata
 from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import LinearDraftLengthsMetadata
 from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import (
@@ -39,6 +41,9 @@ from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear i
 )
 from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_linear import (
     SharedKVCacheLinearDraftMetadata,
+)
+from tensorrt_llm._torch.attention.metadata.draft.standalone_dspark import (
+    StandaloneDSparkDraftMetadata,
 )
 from tensorrt_llm._torch.attention.metadata.mla_context import MlaContextMetadata
 from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
@@ -184,6 +189,29 @@ def test_registry_attribute_routing_and_unknown_name() -> None:
         _ = owner.nonexistent_field
     with pytest.raises(AttributeError):
         _ = getattr(owner, "__nonexistent_dunder__")
+
+
+def test_metadata_v2_custom_masks_reach_attention() -> None:
+    from tensorrt_llm._torch.attention.attention import Attention
+    from tensorrt_llm._torch.attention.backends.interface import CustomAttentionMask
+    from tensorrt_llm._torch.models.modeling_cohere2 import Cohere2Attention
+    from tensorrt_llm._torch.models.modeling_gemma3 import Gemma3Attention
+
+    core = object.__new__(TrtllmCoreMetadata)
+    mask = torch.ones((1, 1), dtype=torch.bool)
+    for layer_type in (Gemma3Attention, Cohere2Attention):
+        layer = object.__new__(layer_type)
+        layer.attention_window_size = None
+        with patch.object(Attention, "forward") as forward:
+            layer.forward(
+                position_ids=None,
+                hidden_states=torch.zeros((1, 1)),
+                attn_metadata=core,
+                attention_mask=CustomAttentionMask.CUSTOM,
+                attention_mask_data=mask,
+            )
+        assert forward.call_args.kwargs["attn_metadata"] is core
+        assert forward.call_args.kwargs["attention_mask_data"] is mask
 
 
 def test_metadata_v2_custom_ops_resolve_registered_layers() -> None:
@@ -385,6 +413,30 @@ def test_draft_cache_manager_compatibility_guards(
             sentinel = object()
             core.fmha_plan_caches["sentinel"] = sentinel
             assert draft.draft_metadata.fmha_plan_caches["sentinel"] is sentinel
+
+
+@pytest.mark.parametrize("draft_cls", [DFlashDraftMetadata, StandaloneDSparkDraftMetadata])
+def test_cuda_graph_returns_core_with_independent_draft(
+    monkeypatch: pytest.MonkeyPatch, draft_cls: type[DraftMetadata]
+) -> None:
+    _patch_cpu_core_allocations(monkeypatch)
+    config = MetadataConfig(
+        max_num_requests=1,
+        max_num_sequences=1,
+        max_num_tokens=2,
+        max_draft_tokens=1,
+        kv_cache_manager=_fake_kv_manager(),
+        draft_kv_cache_manager=_fake_kv_manager(),
+    )
+    core = build_metadata(
+        [TrtllmCoreMetadata, SpecDecodingMetadata, SparseMetadata, draft_cls], config
+    )
+    graph = core.create_cuda_graph_metadata(1, max_draft_tokens=1)
+    assert isinstance(graph, TrtllmCoreMetadata)
+    assert graph.is_cuda_graph
+    draft = graph.get_metadata(draft_cls)
+    assert draft is not None and draft is not core.get_metadata(draft_cls)
+    assert draft.get_metadata(TrtllmCoreMetadata) is graph
 
 
 def test_draft_hooks_share_one_metadata(monkeypatch: pytest.MonkeyPatch) -> None:

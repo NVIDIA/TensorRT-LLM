@@ -482,11 +482,12 @@ class TrtllmCoreMetadata(Metadata):
         if self.is_cuda_graph:
             return self
         assert not encode_only, "encoder CUDA graphs are not supported"
+        # Independent features can precede the core in prepare order.
         graph_metadata = build_metadata(
             self.attached_types(),
             dataclasses.replace(self.config, is_cuda_graph=True, cuda_graph_buffers=buffers),
-        )
-        assert isinstance(graph_metadata, TrtllmCoreMetadata)
+        ).get_metadata(TrtllmCoreMetadata)
+        assert graph_metadata is not None
         for metadata in self._registry.ordered:
             metadata.init_cuda_graph_metadata(graph_metadata.get_metadata(type(metadata)))
         graph_metadata._set_rows(

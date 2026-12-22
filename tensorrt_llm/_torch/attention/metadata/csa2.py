@@ -51,6 +51,8 @@ _NOT_TAKEN = frozenset(
         "prepare",
         "on_update_kv_lens",
         "prepare_context_mla_with_cached_kv",
+        "supports_steady_decode_step",
+        "prepare_steady_decode_step",
         "prepare_for_draft_forward",
         "restore_after_draft_forward",
         "get_adp_token_counts",
@@ -59,6 +61,7 @@ _NOT_TAKEN = frozenset(
         "host_kv_cache_pool_pointers",
         "host_kv_cache_pool_mapping",
         "for_query_tile",
+        "_allocate_kv_cache_block_offsets",
         "_bind_runtime_views",
         "_prepare_deferred",
     }
