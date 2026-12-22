@@ -124,7 +124,7 @@ from ..ops.comm.ergo_collective_join import (
 from ..ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
 from ..ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
-from ..ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_replica_slots
+from ..ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_replica_router
 from ..ops.moe.ergo_router import DOT_ROWS, ergo_router, ergo_router_logits
 from ..ops.residual.ergo_gated_residual import (
     PERSISTENT_JOIN_MIN_ROWS,
@@ -646,6 +646,7 @@ class _Target:
         )
         self._decode_expert_plan = None
         self._replica_plan = None
+        self._router_plan = None
         self._collective = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
@@ -662,7 +663,12 @@ class _Target:
 
             self._decode_expert_plan = DecodeExpertPlan.build(device, d.local_experts)
             if d.replica_offset is not None:
+                from ..kernels.replica_router import ReplicaRouterPlan
+
                 self._replica_plan = DecodeExpertPlan.build(device, d.local_slots)
+                self._router_plan = ReplicaRouterPlan.build(
+                    device, self._expert_ranks, self._enable_pdl
+                )
             if mapping.tp_size == mapping.moe_ep_size and d.dtype == torch.bfloat16:
                 from ..kernels.collective_residual_plan import CollectiveResidualPlan
 
@@ -994,7 +1000,6 @@ class _Target:
             x_route = x
         route_rows = x_route.shape[0]
         logits = ergo_router_logits(x_route, L.router, _ROUTER_DOT_ROWS)
-        ids, weights = ergo_router(logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor)
         # Under attention TP a step within the bound is one call, and the experts' entry writes
         # the shared rows behind its sums: the routed partial sums and the shared partial
         # output, one message.
@@ -1002,9 +1007,19 @@ class _Target:
         expert, plan, ones = L.owner, self._decode_expert_plan, self._scale_ones
         offset, local = d.expert_offset, d.local_experts
         if self._replica_plan is not None and 0 < route_rows <= MAX_REPLICA_ROWS:
-            ids = ergo_replica_slots(ids, self._expert_rank, self._expert_ranks)
+            ids, weights = ergo_replica_router(
+                logits,
+                L.router_bias,
+                cfg.moe_routed_scaling_factor,
+                self._expert_rank,
+                self._router_plan,
+            )
             expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
             offset, local = 0, d.local_slots
+        else:
+            ids, weights = ergo_router(
+                logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor
+            )
         if collective is not None:
             return ergo_collective_experts(
                 collective,
