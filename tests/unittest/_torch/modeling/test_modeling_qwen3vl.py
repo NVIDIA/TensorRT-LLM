@@ -1652,6 +1652,81 @@ def _qwen_media_tokenizer(**kwargs: Any) -> Qwen2Tokenizer:
 
 
 @pytest.mark.cpu_only
+def test_media_cache_preserves_streaming_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+
+    from tensorrt_llm._torch.models.modeling_gemma4mm import Gemma4InputProcessor
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm._torch.models.modeling_minimaxm3_vl import (
+        MINIMAX_M3_VL_VISION_END_TOKEN,
+        MINIMAX_M3_VL_VISION_START_TOKEN,
+        get_minimax_m3_vl_input_processor_cls,
+    )
+    from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import (
+        NemotronHMultimodalInputProcessor,
+    )
+    from tensorrt_llm._torch.models.modeling_step3p7vl import Step3p7VLInputProcessor
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    raw = _qwen_media_tokenizer()
+    raw.add_tokens([MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN])
+    original = TransformersTokenizer(raw)
+    ids = raw.encode("hello" * 40, add_special_tokens=False)
+    assert len(ids) == 200
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=SimpleNamespace(dtype=torch.float32, vocab_size=len(raw)),
+        vision_config=SimpleNamespace(spatial_merge_size=2, patch_size=16),
+        image_token_index=1,
+        video_token_index=2,
+        force_image_size=64,
+        patch_size=16,
+        downsample_ratio=0.5,
+        img_context_token_id=1,
+        img_context_token="<image>",
+        video_context_token="<video>",
+        norm_mean=(0.0,) * 3,
+        norm_std=(1.0,) * 3,
+    )
+    monkeypatch.setitem(PROCESSOR_MAPPING_NAMES, "glm5_next", "Glm5NextProcessor")
+    for cls in (
+        Qwen3VLInputProcessorBase,
+        Glm5NextInputProcessor,
+        Cosmos3EdgeInputProcessor,
+        Gemma4InputProcessor,
+        Exaone4_5InputProcessor,
+        NemotronHMultimodalInputProcessor,
+        get_minimax_m3_vl_input_processor_cls(),
+        Step3p7VLInputProcessor,
+    ):
+        # Each family tests admission separately. Exercise successful installation without weights.
+        adapter = cls.media_tokenizer
+        assert adapter is not None
+
+        def install(owner: SimpleNamespace) -> None:
+            owner.tokenizer = adapter(owner.tokenizer)
+
+        hf = SimpleNamespace(tokenizer=raw, image_processor=object())
+        with (
+            patch("transformers.AutoProcessor.from_pretrained", return_value=hf),
+            patch("transformers.AutoImageProcessor.from_pretrained", return_value=hf),
+            patch(
+                "tensorrt_llm._torch.models.modeling_step3p7vl.get_class_from_dynamic_module",
+                return_value=SimpleNamespace,
+            ),
+            patch.object(adapter, "install", side_effect=install) as installed,
+        ):
+            for enabled in (False, True):
+                proc = cls("unused", config, original, enable_tokenization_cache=enabled)
+                assert proc.processor is not None  # Load lazy processors.
+                assert installed.call_count == int(enabled), cls
+                assert proc.tokenizer is original, cls
+                assert isinstance(proc.tokenizer.tokenizer, PreTrainedTokenizerFast), cls
+                text, _ = proc.tokenizer.decode_incrementally(ids, stream_interval=1)
+                assert text == raw.decode(ids), cls
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3", "qwen4"])
 def test_qwen_media_prefix_cache(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor

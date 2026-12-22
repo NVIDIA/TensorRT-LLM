@@ -1229,6 +1229,7 @@ class NemotronHMultimodalInputProcessor(
 ):
     supports_tokenization_cache = True
     media_tokenizer = _NemotronMediaTokenizer
+    _media_encoder: _NemotronMediaTokenizer | None = None
     supports_token_id_mm_expansion: ClassVar[bool] = True
 
     @property
@@ -1331,18 +1332,14 @@ class NemotronHMultimodalInputProcessor(
             )
         )
         if self._tokenization_cache_requested:
-            wrapped = self._tokenizer if type(self._tokenizer) is TransformersTokenizer else None
-            # The caller can share the tokenizer with the chat renderer.
-            owner = SimpleNamespace(
-                tokenizer=wrapped.tokenizer if wrapped is not None else self._tokenizer
-            )
+            # Keep the caller's tokenizer for streaming and guided decoding.
+            raw = self._tokenizer
+            if type(raw) is TransformersTokenizer:
+                raw = raw.tokenizer
+            owner = SimpleNamespace(tokenizer=raw)
             self._init_media_tokenization_cache(owner)
-            if isinstance(owner.tokenizer, MediaTokenizer):
-                self._tokenizer = (
-                    TransformersTokenizer(owner.tokenizer)
-                    if wrapped is not None
-                    else owner.tokenizer
-                )
+            if isinstance(owner.tokenizer, _NemotronMediaTokenizer):
+                self._media_encoder = owner.tokenizer
         self._processor = transformers.AutoImageProcessor.from_pretrained(
             model_path, trust_remote_code=trust_remote_code, use_fast=self.use_fast
         )
@@ -2640,7 +2637,8 @@ class NemotronHMultimodalInputProcessor(
             audio_data, prompt = self._process_audio(prompt, audios)
             multimodal_data["audio"] = audio_data
 
-        input_ids = self.tokenizer.encode(prompt, add_special_tokens=False, return_tensors="pt")
+        encoder = self.tokenizer if self._media_encoder is None else self._media_encoder
+        input_ids = encoder.encode(prompt, add_special_tokens=False, return_tensors="pt")
         if not multimodal_data:
             return input_ids[0].to(torch.int32).tolist(), {}
 
