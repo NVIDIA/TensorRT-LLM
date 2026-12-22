@@ -133,8 +133,8 @@ def _masked_index_copy_group_quant_fp8(
             # load input data
             dim_offset = elem_offsets + group_index * group_size
             valid = dim_offset < dim_size
-            input_data = tl.load(input_ptr + token_index * dim_size +
-                                 dim_offset,
+            input_offset = token_index.to(tl.int64) * dim_size + dim_offset
+            input_data = tl.load(input_ptr + input_offset,
                                  mask=valid,
                                  other=0.0)
             # quantization
@@ -147,7 +147,7 @@ def _masked_index_copy_group_quant_fp8(
             output_s_int32 += output_s << (group_index * 8)
 
             # store quantized values and scaling factor
-            tl.store(out_q_ptr + idx * dim_size + dim_offset,
+            tl.store(out_q_ptr + idx.to(tl.int64) * dim_size + dim_offset,
                      output_q,
                      mask=valid)
         tl.store(output_s_offs + idx_s, output_s_int32)
@@ -243,18 +243,20 @@ def masked_index_gather_kernel(output_ptr, input_ptr, start_offsets_ptr,
     row_idx = tl.load(row_indices_ptr + token_idx)
     start_offset = tl.load(start_offsets_ptr + row_idx)
     col_idx = token_idx - start_offset
+    input_row = (row_idx * col_size + col_idx).to(tl.int64)
+    output_row = pid.to(tl.int64)
 
     # Process elements in blocks
     for hidden_start in tl.range(0, dim_size, BLOCK_SIZE):
         hidden_indices = hidden_start + tl.arange(0, BLOCK_SIZE)
         valid_hidden = hidden_indices < dim_size
 
-        input_offset = row_idx * col_size * dim_size + col_idx * dim_size + hidden_indices
+        input_offset = input_row * dim_size + hidden_indices
         input_val = tl.load(input_ptr + input_offset,
                             mask=valid_hidden,
                             other=0.0)
 
-        output_offset = pid * dim_size + hidden_indices
+        output_offset = output_row * dim_size + hidden_indices
         tl.store(output_ptr + output_offset, input_val, mask=valid_hidden)
 
 
