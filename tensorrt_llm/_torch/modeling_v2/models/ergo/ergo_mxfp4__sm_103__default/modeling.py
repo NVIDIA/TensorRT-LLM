@@ -53,11 +53,10 @@ residual join also writes the pre-norm the next sublayer reads (`ergo_gated_resi
 a layer makes two passes over the stream. The q and k norms run in place on the projection's
 output (`ergo_qk_norm`), the activation in place on its input (`ergo_relu2`), the router is
 one kernel from the logits (`ergo_router`), and the experts' entry normalizes and sums a
-token's routes into the collective's message (`ergo_mxfp4_experts`). The projections
-(`ergo_mm`) and the router logits (`ergo_router_logits`) each pick their kernel by the step:
-a step of at most 16 rows captured into a CUDA graph projects on a small-batch GEMM, a step
-of at most 15 rows computes its router logits as dot products, captured or not, and every
-other step runs cuBLAS.
+token's routes into the collective's message (`ergo_mxfp4_experts`). For CUDA graphs with
+at most 16 rows, `ergo_mm` uses a small-batch GEMM. TP16 decode uses a CTA cluster for
+nine router rows. Other router projections use dot products for up to 15 rows and cuBLAS
+for larger inputs.
 
 Under attention DP the attention, the dense block and the shared expert are complete on the
 rank that holds the token, and only the routed experts cross ranks: the ranks' tokens are
@@ -75,6 +74,7 @@ embeds its anchor and mask tokens with this model's embedding, `embed_tokens`.
 Weights are ModelCore-owned and declared in the sibling weights.py.
 """
 
+import functools
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
@@ -125,7 +125,7 @@ from ..ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
 from ..ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 from ..ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_replica_router
-from ..ops.moe.ergo_router import DOT_ROWS, ergo_router, ergo_router_logits
+from ..ops.moe.ergo_router import DOT_ROWS, ergo_router, ergo_router_logits, ergo_verify_logits
 from ..ops.residual.ergo_gated_residual import (
     PERSISTENT_JOIN_MIN_ROWS,
     ergo_feed_forward_join,
@@ -647,6 +647,9 @@ class _Target:
         self._decode_expert_plan = None
         self._replica_plan = None
         self._router_plan = None
+        self._router_logits: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor] = (
+            ergo_router_logits
+        )
         self._collective = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
@@ -662,6 +665,12 @@ class _Target:
             from ..kernels.routed_experts import DecodeExpertPlan
 
             self._decode_expert_plan = DecodeExpertPlan.build(device, d.local_experts)
+            if mapping.tp_size == 16 and d.num_experts == 256 and d.dtype == torch.bfloat16:
+                from ..kernels.router_projection import RouterProjectionPlan
+
+                self._router_logits = functools.partial(
+                    ergo_verify_logits, RouterProjectionPlan(device, self._enable_pdl)
+                )
             if d.replica_offset is not None:
                 from ..kernels.replica_router import ReplicaRouterPlan
 
@@ -999,7 +1008,7 @@ class _Target:
         else:
             x_route = x
         route_rows = x_route.shape[0]
-        logits = ergo_router_logits(x_route, L.router, _ROUTER_DOT_ROWS)
+        logits = self._router_logits(x_route, L.router, _ROUTER_DOT_ROWS)
         # Under attention TP a step within the bound is one call, and the experts' entry writes
         # the shared rows behind its sums: the routed partial sums and the shared partial
         # output, one message.
