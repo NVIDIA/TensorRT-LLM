@@ -56,10 +56,10 @@ from ..deepseek_v41_gsm8k import GSM8K_TEST_TIMEOUT, evaluate_gsm8k
 # isort: off
 from .accuracy_core import (
     GSM8K, MMLU, CnnDailymail, GPQADiamond, JsonModeEval,
-    LlmapiAccuracyTestHarness, acceptance_length_from_iteration_stats,
-    assert_acceptance_length, assert_acceptance_length_for_llm,
-    assert_guided_decoding_regex, assert_kv_cache_reuse_for_llm,
-    compute_acceptance_length)
+    LlmapiAccuracyTestHarness, LongBenchV2,
+    acceptance_length_from_iteration_stats, assert_acceptance_length,
+    assert_acceptance_length_for_llm, assert_guided_decoding_regex,
+    assert_kv_cache_reuse_for_llm, compute_acceptance_length)
 
 # isort: on
 
@@ -4551,6 +4551,100 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
             assert warm.request_perf_metrics.kv_cache_metrics.num_reused_blocks > 0
             assert "Paris" in cold.text and "Paris" in warm.text, (
                 f"cold={cold.text!r}, warm={warm.text!r}")
+
+
+@skip_pre_blackwell
+@pytest.mark.skip_less_device_memory(183000)
+@pytest.mark.timeout(28800)
+class TestDeepSeekR1LongBenchV2(LlmapiAccuracyTestHarness):
+    MODEL_NAME = "DeepSeek-R1-0528"
+
+    @pytest.mark.skip_less_mpi_world_size(8)
+    def test_fp8_8gpus(self):
+        model_dir = f"{llm_models_root()}/DeepSeek-R1/DeepSeek-R1-0528"
+        if not os.path.exists(model_dir):
+            pytest.skip(f"Model directory {model_dir} does not exist")
+
+        # Configure model settings
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.4,
+                                        enable_block_reuse=True,
+                                        enable_partial_reuse=False,
+                                        dtype="fp8")
+
+        cuda_graph_config = CudaGraphConfig(enable_padding=True,
+                                            max_batch_size=32)
+
+        mtp_config = MTPDecodingConfig(max_draft_len=3,
+                                       moe_tactic=fp8_block_scales_moe_tactic())
+
+        moe_config = fp8_block_scales_moe_config(max_num_tokens=32000)
+
+        pytorch_config = dict(cuda_graph_config=cuda_graph_config,
+                              kv_cache_config=kv_cache_config,
+                              speculative_config=mtp_config,
+                              moe_config=moe_config,
+                              enable_chunked_prefill=True,
+                              enable_autotuner=True)
+
+        # Create LLM instance and evaluate
+        with LLM(model_dir,
+                 tensor_parallel_size=8,
+                 moe_expert_parallel_size=8,
+                 max_num_tokens=32000,
+                 max_batch_size=32,
+                 **pytorch_config) as llm:
+
+            task = LongBenchV2(self.MODEL_NAME)
+
+            sampling_params = SamplingParams(
+                max_tokens=32000,
+                truncate_prompt_tokens=128000,
+            )
+
+            task.evaluate(llm, sampling_params=sampling_params)
+
+    @pytest.mark.skip_less_mpi_world_size(4)
+    @pytest.mark.private_mpi_session
+    def test_nvfp4_4gpus(self):
+        model_dir = f"{llm_models_root()}/DeepSeek-R1/DeepSeek-R1-0528-FP4"
+        if not os.path.exists(model_dir):
+            pytest.skip(f"Model directory {model_dir} does not exist")
+
+        # Configure model settings (no MOE config for FP4 version)
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8,
+                                        enable_block_reuse=True,
+                                        enable_partial_reuse=False,
+                                        dtype="fp8")
+
+        cuda_graph_config = CudaGraphConfig(enable_padding=True,
+                                            max_batch_size=32)
+
+        mtp_config = MTPDecodingConfig(max_draft_len=3)
+
+        pytorch_config = dict(cuda_graph_config=cuda_graph_config,
+                              kv_cache_config=kv_cache_config,
+                              speculative_config=mtp_config,
+                              enable_chunked_prefill=True,
+                              enable_autotuner=True)
+
+        # Create LLM instance and evaluate
+        with LLM(model_dir,
+                 tensor_parallel_size=4,
+                 moe_expert_parallel_size=4,
+                 max_num_tokens=32000,
+                 max_batch_size=32,
+                 **pytorch_config) as llm:
+
+            assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
+
+            task = LongBenchV2(self.MODEL_NAME)
+
+            sampling_params = SamplingParams(
+                max_tokens=32000,
+                truncate_prompt_tokens=128000,
+            )
+
+            task.evaluate(llm, sampling_params=sampling_params)
 
 
 class TestMistralLarge3_675B(LlmapiAccuracyTestHarness):
