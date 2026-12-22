@@ -1247,4 +1247,68 @@ TEST(DiskIoCoreTest, ZeroQuotaFastPathAndResolvedHelpersSixteenThreadBatch)
     wb.unregisterInstance(std::move(posInst));
 }
 
+TEST(DiskIoCoreTest, DiscardPagesBatchedStagedAndLargeFailedRange)
+{
+    constexpr size_t kStagedCount = 160;
+    constexpr size_t kKeepCount = 12;
+    TempFile file(static_cast<size_t>(kTestPageBytes) * kStagedCount);
+
+    DiskWriteBehindCore wb;
+    auto inst = wb.registerInstance(static_cast<size_t>(kTestPageBytes) * kStagedCount);
+    uint64_t const gen = wb.registerFile(file.fd(), inst);
+
+    for (size_t i = 0; i < kStagedCount; ++i)
+    {
+        ssize_t const pos = static_cast<ssize_t>(i) * kTestPageBytes;
+        ASSERT_TRUE(wb.tryReserveStaging(inst, static_cast<size_t>(kTestPageBytes)));
+        auto buf = wb.takeBuffer(static_cast<size_t>(kTestPageBytes));
+        std::memset(buf.get(), static_cast<int>(i & 0xFF), static_cast<size_t>(kTestPageBytes));
+        auto slot = wb.prepareWriteSlotResolved(file.fd(), pos, /*requireSlot=*/true, gen, inst);
+        ASSERT_NE(slot, nullptr);
+        uint64_t const seq = wb.activateStagedWrite(slot);
+        auto staged = std::make_shared<StagedDiskPage>(wb, inst, std::move(buf), static_cast<size_t>(kTestPageBytes));
+        ASSERT_TRUE(wb.publishStagedPage(slot, seq, std::move(staged)));
+    }
+    EXPECT_EQ(wb.stagedPageCount(), kStagedCount);
+    EXPECT_EQ(wb.stats(false).logicalReservedBytes, static_cast<size_t>(kTestPageBytes) * kStagedCount);
+
+    // Discard pages >= kKeepCount (148 staged pages -> exercises multiple 64-item release batches outside mPageMutex).
+    wb.discardPages(file.fd(), static_cast<ssize_t>(kKeepCount) * kTestPageBytes, gen);
+    EXPECT_EQ(wb.stagedPageCount(), kKeepCount);
+    auto midStats = wb.stats(false);
+    EXPECT_EQ(midStats.logicalReservedBytes, static_cast<size_t>(kTestPageBytes) * kKeepCount);
+    EXPECT_EQ(midStats.releasingBytes, 0u);
+    EXPECT_LE(midStats.peakPhysicalBytes, static_cast<size_t>(kTestPageBytes) * kStagedCount);
+
+    std::vector<std::byte> buf(static_cast<size_t>(kTestPageBytes), std::byte{0});
+    for (size_t i = 0; i < kKeepCount; ++i)
+    {
+        ASSERT_TRUE(wb.readPageSync(file.fd(), static_cast<ssize_t>(i) * kTestPageBytes, buf.data(), kTestPageBytes));
+        EXPECT_EQ(buf[0], static_cast<std::byte>(i & 0xFF));
+    }
+
+    wb.discardPages(file.fd(), 0, gen);
+    EXPECT_EQ(wb.stagedPageCount(), 0u);
+    EXPECT_EQ(wb.stats(false).logicalReservedBytes, 0u);
+    EXPECT_EQ(wb.stats(false).releasingBytes, 0u);
+
+    // Large failed-slot range discard (regression for O(N^2) scan).
+    constexpr size_t kFailedCount = 4096;
+    for (size_t i = 0; i < kFailedCount; ++i)
+    {
+        wb.recordUntrackedWriteFailure(file.fd(), gen, static_cast<ssize_t>(i) * kTestPageBytes);
+    }
+    EXPECT_EQ(wb.stats(false).failedPages, kFailedCount);
+    wb.discardPages(file.fd(), 0, gen);
+    auto endStats = wb.stats(false);
+    EXPECT_EQ(endStats.trackedPages, 0u);
+    EXPECT_EQ(endStats.failedPages, 0u);
+    EXPECT_EQ(endStats.releasingBytes, 0u);
+
+    wb.unregisterFile(file.fd(), gen);
+    wb.unregisterInstance(std::move(inst));
+    EXPECT_EQ(wb.stats(false).freeBytes, 0u);
+    EXPECT_EQ(wb.stats(false).releasingBytes, 0u);
+}
+
 } // namespace

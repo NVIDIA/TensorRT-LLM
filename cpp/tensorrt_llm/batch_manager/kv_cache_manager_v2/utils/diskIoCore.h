@@ -55,6 +55,7 @@ struct DiskWriteBehindStats
     size_t liveAllocatedBytes = 0;
     size_t allocatingBytes = 0;
     size_t freeBytes = 0;
+    size_t releasingBytes = 0;
     size_t peakPhysicalBytes = 0;
     uint64_t bufferAllocations = 0;
     uint64_t bufferReuses = 0;
@@ -460,17 +461,26 @@ private:
     uint64_t mNextFileGeneration = 1;
     std::unordered_map<int, FileInfo> mFdRegistry;
 
+    struct DeferredBufferRelease;
+
     // Leaf lock 2: physical staging buffer accounting and free lists.
     mutable std::mutex mBufferMutex;
+    std::condition_variable mBufferCv;
     size_t mBufferCapacity = 0;
     bool mKeepIdleBuffers = false;
     size_t mLiveAllocatedBytes = 0;
     size_t mAllocatingBytes = 0;
     size_t mFreeBytes = 0;
+    size_t mReleasingBytes = 0;
     size_t mPeakPhysicalBytes = 0;
     uint64_t mBufferAllocations = 0;
     uint64_t mBufferReuses = 0;
     std::map<size_t, std::vector<std::unique_ptr<std::byte[]>>> mFreeBuffers;
+
+    [[nodiscard]] size_t physicalBytesLocked() const noexcept
+    {
+        return mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes + mReleasingBytes;
+    }
 
     // Leaf lock 3: per-slot page table and failure state.
     mutable std::mutex mPageMutex;

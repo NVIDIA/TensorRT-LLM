@@ -2577,6 +2577,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             out["live_allocated_bytes"] = stats.liveAllocatedBytes;
             out["allocating_bytes"] = stats.allocatingBytes;
             out["free_bytes"] = stats.freeBytes;
+            out["releasing_bytes"] = stats.releasingBytes;
             out["peak_physical_bytes"] = stats.peakPhysicalBytes;
             out["buffer_allocations"] = stats.bufferAllocations;
             out["buffer_reuses"] = stats.bufferReuses;

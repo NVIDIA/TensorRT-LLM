@@ -258,14 +258,73 @@ void DiskWriteBehindCore::notifyUrgentReader(int fd, ssize_t pos) const noexcept
     }
 }
 
+struct DiskWriteBehindCore::DeferredBufferRelease
+{
+    DiskWriteBehindCore& core;
+    std::vector<std::unique_ptr<std::byte[]>> buffers;
+    size_t bytes = 0;
+
+    explicit DeferredBufferRelease(DiskWriteBehindCore& c) noexcept
+        : core(c)
+    {
+    }
+
+    // Must be called with core.mBufferMutex held. Accounts bytes in core.mReleasingBytes
+    // until delete[] actually finishes outside the lock so live heap stays <= mBufferCapacity.
+    void deferLocked(std::unique_ptr<std::byte[]>& buf, size_t bufSize) noexcept
+    {
+        if (buf == nullptr || bufSize == 0)
+        {
+            buf.reset();
+            return;
+        }
+        try
+        {
+            buffers.push_back(std::move(buf));
+            bytes += bufSize;
+            core.mReleasingBytes += bufSize;
+        }
+        catch (...)
+        {
+            // Extreme OOM: release synchronously inside lock so bytes are immediately freed.
+            buf.reset();
+            core.mBufferCv.notify_all();
+        }
+    }
+
+    // Must be called with core.mBufferMutex unlocked.
+    void flushUnlocked() noexcept
+    {
+        if (buffers.empty() && bytes == 0)
+        {
+            return;
+        }
+        buffers.clear();
+        size_t const released = bytes;
+        bytes = 0;
+        if (released > 0)
+        {
+            std::lock_guard<std::mutex> lock(core.mBufferMutex);
+            assert(core.mReleasingBytes >= released);
+            core.mReleasingBytes -= std::min(core.mReleasingBytes, released);
+            core.mBufferCv.notify_all();
+        }
+    }
+
+    ~DeferredBufferRelease() noexcept
+    {
+        flushUnlocked();
+    }
+};
+
 void DiskWriteBehindCore::syncBufferCapacity(size_t newCapacity, bool keepIdle) noexcept
 {
-    std::vector<std::unique_ptr<std::byte[]>> toFree;
+    DeferredBufferRelease deferred(*this);
     {
         std::lock_guard<std::mutex> lock(mBufferMutex);
         mBufferCapacity = newCapacity;
         mKeepIdleBuffers = keepIdle;
-        auto trimOne = [this, &toFree]() -> bool
+        auto trimOne = [this, &deferred]() -> bool
         {
             if (mFreeBuffers.empty())
             {
@@ -275,21 +334,14 @@ void DiskWriteBehindCore::syncBufferCapacity(size_t newCapacity, bool keepIdle) 
             size_t const bufSize = it->first;
             auto& bucket = it->second;
             assert(!bucket.empty());
-            try
-            {
-                toFree.push_back(std::move(bucket.back()));
-            }
-            catch (...)
-            {
-                // Fall back to releasing inside lock only if vector growth fails under extreme OOM.
-                bucket.back().reset();
-            }
+            auto buf = std::move(bucket.back());
             bucket.pop_back();
             mFreeBytes -= bufSize;
             if (bucket.empty())
             {
                 mFreeBuffers.erase(it);
             }
+            deferred.deferLocked(buf, bufSize);
             return true;
         };
         if (!mKeepIdleBuffers)
@@ -500,45 +552,69 @@ std::unique_ptr<std::byte[]> DiskWriteBehindCore::takeBuffer(size_t bytes)
     {
         throw std::bad_alloc();
     }
-    std::vector<std::unique_ptr<std::byte[]>> toFree;
+    DeferredBufferRelease deferred(*this);
     {
-        std::lock_guard<std::mutex> lock(mBufferMutex);
-        auto it = mFreeBuffers.find(bytes);
-        if (it != mFreeBuffers.end() && !it->second.empty())
+        std::unique_lock<std::mutex> lock(mBufferMutex);
+        for (;;)
         {
-            auto buf = std::move(it->second.back());
-            it->second.pop_back();
-            if (it->second.empty())
+            auto it = mFreeBuffers.find(bytes);
+            if (it != mFreeBuffers.end() && !it->second.empty())
             {
-                mFreeBuffers.erase(it);
+                auto buf = std::move(it->second.back());
+                it->second.pop_back();
+                if (it->second.empty())
+                {
+                    mFreeBuffers.erase(it);
+                }
+                mFreeBytes -= bytes;
+                mLiveAllocatedBytes += bytes;
+                ++mBufferReuses;
+                mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, physicalBytesLocked());
+                return buf;
             }
-            mFreeBytes -= bytes;
-            mLiveAllocatedBytes += bytes;
-            ++mBufferReuses;
-            mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes);
-            return buf;
-        }
-        while (mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes + bytes > mBufferCapacity && !mFreeBuffers.empty())
-        {
-            auto evictIt = std::prev(mFreeBuffers.end());
-            size_t const evictSize = evictIt->first;
-            auto& bucket = evictIt->second;
-            toFree.push_back(std::move(bucket.back()));
-            bucket.pop_back();
-            mFreeBytes -= evictSize;
-            if (bucket.empty())
+            if (bytes > mBufferCapacity || mLiveAllocatedBytes + mAllocatingBytes > mBufferCapacity - bytes)
             {
-                mFreeBuffers.erase(evictIt);
+                throw std::bad_alloc();
             }
-        }
-        if (mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes + bytes > mBufferCapacity)
-        {
+            if (physicalBytesLocked() <= mBufferCapacity - bytes)
+            {
+                mAllocatingBytes += bytes;
+                mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, physicalBytesLocked());
+                break;
+            }
+            if (!mFreeBuffers.empty())
+            {
+                while (physicalBytesLocked() - deferred.bytes > mBufferCapacity - bytes && !mFreeBuffers.empty())
+                {
+                    auto evictIt = std::prev(mFreeBuffers.end());
+                    size_t const evictSize = evictIt->first;
+                    auto& bucket = evictIt->second;
+                    assert(!bucket.empty());
+                    auto buf = std::move(bucket.back());
+                    bucket.pop_back();
+                    mFreeBytes -= evictSize;
+                    if (bucket.empty())
+                    {
+                        mFreeBuffers.erase(evictIt);
+                    }
+                    deferred.deferLocked(buf, evictSize);
+                }
+                if (deferred.bytes > 0)
+                {
+                    lock.unlock();
+                    deferred.flushUnlocked();
+                    lock.lock();
+                }
+                continue;
+            }
+            if (mReleasingBytes > 0)
+            {
+                mBufferCv.wait(lock);
+                continue;
+            }
             throw std::bad_alloc();
         }
-        mAllocatingBytes += bytes;
-        mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes);
     }
-    toFree.clear();
 
     std::unique_ptr<std::byte[]> fresh;
     try
@@ -549,6 +625,7 @@ std::unique_ptr<std::byte[]> DiskWriteBehindCore::takeBuffer(size_t bytes)
     {
         std::lock_guard<std::mutex> lock(mBufferMutex);
         mAllocatingBytes -= bytes;
+        mBufferCv.notify_all();
         throw;
     }
 
@@ -557,7 +634,7 @@ std::unique_ptr<std::byte[]> DiskWriteBehindCore::takeBuffer(size_t bytes)
         mAllocatingBytes -= bytes;
         mLiveAllocatedBytes += bytes;
         ++mBufferAllocations;
-        mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes);
+        mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, physicalBytesLocked());
     }
     return fresh;
 }
@@ -565,30 +642,61 @@ std::unique_ptr<std::byte[]> DiskWriteBehindCore::takeBuffer(size_t bytes)
 void DiskWriteBehindCore::returnPhysicalBuffer(std::unique_ptr<std::byte[]> buffer, size_t bytes) noexcept
 {
     std::unique_ptr<std::byte[]> toDestroy;
+    size_t destroyBytes = 0;
     {
         std::lock_guard<std::mutex> lock(mBufferMutex);
         assert(mLiveAllocatedBytes >= bytes);
         mLiveAllocatedBytes -= std::min(mLiveAllocatedBytes, bytes);
         bool const fitsPhysical
-            = mKeepIdleBuffers && (mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes + bytes <= mBufferCapacity);
+            = mKeepIdleBuffers && bytes <= mBufferCapacity && (physicalBytesLocked() <= mBufferCapacity - bytes);
         if (buffer != nullptr && bytes > 0 && fitsPhysical)
         {
             try
             {
-                mFreeBuffers[bytes].push_back(std::move(buffer));
-                mFreeBytes += bytes;
+                auto [it, inserted] = mFreeBuffers.try_emplace(bytes);
+                try
+                {
+                    it->second.push_back(std::move(buffer));
+                    mFreeBytes += bytes;
+                    if (mReleasingBytes > 0)
+                    {
+                        mBufferCv.notify_all();
+                    }
+                }
+                catch (...)
+                {
+                    if (inserted && it->second.empty())
+                    {
+                        mFreeBuffers.erase(it);
+                    }
+                    throw;
+                }
             }
             catch (...)
             {
                 toDestroy = std::move(buffer);
+                destroyBytes = bytes;
+                mReleasingBytes += destroyBytes;
             }
         }
-        else
+        else if (buffer != nullptr)
         {
             toDestroy = std::move(buffer);
+            destroyBytes = bytes;
+            mReleasingBytes += destroyBytes;
         }
     }
-    toDestroy.reset();
+    if (toDestroy != nullptr)
+    {
+        toDestroy.reset();
+        if (destroyBytes > 0)
+        {
+            std::lock_guard<std::mutex> lock(mBufferMutex);
+            assert(mReleasingBytes >= destroyBytes);
+            mReleasingBytes -= std::min(mReleasingBytes, destroyBytes);
+            mBufferCv.notify_all();
+        }
+    }
 }
 
 void DiskWriteBehindCore::returnBufferAndUnreserve(std::unique_ptr<std::byte[]> buffer, size_t bytes,
@@ -602,21 +710,14 @@ void DiskWriteBehindCore::returnBufferAndUnreserve(std::unique_ptr<std::byte[]> 
 
 void DiskWriteBehindCore::trimIdleBuffers() noexcept
 {
-    std::vector<std::unique_ptr<std::byte[]>> toFree;
+    DeferredBufferRelease deferred(*this);
     {
         std::lock_guard<std::mutex> lock(mBufferMutex);
         for (auto& [size, bucket] : mFreeBuffers)
         {
             for (auto& buf : bucket)
             {
-                try
-                {
-                    toFree.push_back(std::move(buf));
-                }
-                catch (...)
-                {
-                    buf.reset();
-                }
+                deferred.deferLocked(buf, size);
             }
         }
         mFreeBuffers.clear();
@@ -1669,24 +1770,39 @@ void DiskWriteBehindCore::discardPages(int fd, ssize_t minPos, uint64_t fileGene
         resolveFile(fd, fileGeneration, inst);
     }
 
+    DiskPageKey const startKey{fd, fileGeneration, fileGeneration != 0 ? minPos : std::numeric_limits<ssize_t>::min()};
+    constexpr size_t kReleaseBatchSize = 64;
+    std::array<std::shared_ptr<StagedDiskPage>, kReleaseBatchSize> releaseBatch;
+    size_t batchCount = 0;
     bool changed = false;
-    for (;;)
-    {
-        std::shared_ptr<StagedDiskPage> released;
-        {
-            std::unique_lock<std::mutex> lock(mPageMutex);
-            auto const matches = [fd, minPos, fileGeneration](DiskPageKey const& key) {
-                return key.fd == fd && (fileGeneration == 0 || key.fileGeneration == fileGeneration)
-                    && key.pos >= minPos;
-            };
 
-            // First mark all matching entries retiring so no new physical write or read starts on them.
+    auto releaseStagedBatch = [&]() noexcept
+    {
+        for (size_t i = 0; i < batchCount; ++i)
+        {
+            releaseBatch[i].reset();
+        }
+        batchCount = 0;
+    };
+
+    {
+        std::unique_lock<std::mutex> lock(mPageMutex);
+        bool sweptFromStart = true;
+        DiskPageKey cursorKey = startKey;
+        for (;;)
+        {
             bool busy = false;
-            auto target = mPages.end();
-            for (auto it = mPages.begin(); it != mPages.end(); ++it)
+            bool hitBatchLimit = false;
+            bool erasedAny = false;
+            DiskPageKey resumeKey = startKey;
+
+            auto it = mPages.lower_bound(cursorKey);
+            while (it != mPages.end() && it->first.fd == fd
+                && (fileGeneration == 0 || it->first.fileGeneration == fileGeneration))
             {
-                if (!matches(it->first))
+                if (it->first.pos < minPos)
                 {
+                    ++it;
                     continue;
                 }
                 auto& slot = it->second;
@@ -1694,17 +1810,19 @@ void DiskWriteBehindCore::discardPages(int fd, ssize_t minPos, uint64_t fileGene
                 if (slot->activePhysicalThreads > 0 || slot->activeReaders > 0)
                 {
                     busy = true;
+                    ++it;
+                    continue;
                 }
-                else if (target == mPages.end())
+                if (slot->stagedPage != nullptr)
                 {
-                    target = it;
+                    if (batchCount == kReleaseBatchSize)
+                    {
+                        hitBatchLimit = true;
+                        resumeKey = it->first;
+                        break;
+                    }
+                    releaseBatch[batchCount++] = std::move(slot->stagedPage);
                 }
-            }
-
-            if (target != mPages.end())
-            {
-                auto& slot = target->second;
-                released = std::move(slot->stagedPage);
                 slot->stagedSeq = 0;
                 slot->flushPermanentlyFailed = false;
                 setSlotStateCounters(*slot, DiskPageState::kOnDisk, mStagedPages, mFailedPages);
@@ -1713,26 +1831,52 @@ void DiskWriteBehindCore::discardPages(int fd, ssize_t minPos, uint64_t fileGene
                     slot->ownerInstance->trackedSlots.fetch_sub(1, std::memory_order_acq_rel);
                 }
                 slot->erased = true;
-                mPages.erase(target);
+                it = mPages.erase(it);
+                erasedAny = true;
+                changed = true;
+            }
+            if (erasedAny)
+            {
                 mTrackedPages.store(mPages.size(), std::memory_order_release);
                 mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
                 mPageCv.notify_all();
-                changed = true;
             }
-            else if (busy)
+            if (hitBatchLimit)
             {
-                mPageCv.wait(lock);
+                lock.unlock();
+                releaseStagedBatch();
+                sweptFromStart = false;
+                cursorKey = resumeKey;
+                lock.lock();
                 continue;
             }
-            else
+            if (!sweptFromStart && !busy)
             {
-                clearEmergencyFailuresForFileLocked(fd, fileGeneration, minPos);
-                break;
+                sweptFromStart = true;
+                cursorKey = startKey;
+                continue;
             }
+            if (busy)
+            {
+                if (batchCount > 0)
+                {
+                    lock.unlock();
+                    releaseStagedBatch();
+                    lock.lock();
+                }
+                else
+                {
+                    mPageCv.wait(lock);
+                }
+                sweptFromStart = true;
+                cursorKey = startKey;
+                continue;
+            }
+            clearEmergencyFailuresForFileLocked(fd, fileGeneration, minPos);
+            break;
         }
-        // Release one staged page per iteration outside mPageMutex (zero heap allocation, zero lock nesting).
-        released.reset();
     }
+    releaseStagedBatch();
     if (changed)
     {
         notifyStateChange();
@@ -1758,12 +1902,13 @@ DiskWriteBehindStats DiskWriteBehindCore::stats(bool reset) noexcept
         s.liveAllocatedBytes = mLiveAllocatedBytes;
         s.allocatingBytes = mAllocatingBytes;
         s.freeBytes = mFreeBytes;
+        s.releasingBytes = mReleasingBytes;
         s.peakPhysicalBytes = mPeakPhysicalBytes;
         s.bufferAllocations = mBufferAllocations;
         s.bufferReuses = mBufferReuses;
         if (reset)
         {
-            mPeakPhysicalBytes = mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes;
+            mPeakPhysicalBytes = physicalBytesLocked();
             mBufferAllocations = 0;
             mBufferReuses = 0;
         }
