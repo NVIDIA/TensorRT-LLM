@@ -133,6 +133,7 @@ def test_skipped_context_store_releases_managed_slot(
     worker._ctx_kv_manager = None
     worker._managed_cache_bindings = {7: object(), 9: object()}
     worker._ctx_block_counts = torch.tensor([300])
+    worker._ctx_unified_cache = False
     worker._ctx_page_size = 64
     worker._max_ctx = capacity
     worker._ctx_reuse_addressable = False
@@ -160,7 +161,7 @@ def test_skipped_context_store_releases_managed_slot(
         request_ids=[7],
     )
     attn_metadata = SimpleNamespace(
-        num_ctx_tokens=slen, num_contexts=1, _seq_lens=torch.tensor([slen])
+        kv_cache_manager=None, num_ctx_tokens=slen, num_contexts=1, _seq_lens=torch.tensor([slen])
     )
     worker._store_prefill_context(
         draft_model,
