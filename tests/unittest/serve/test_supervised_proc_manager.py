@@ -2913,49 +2913,50 @@ def test_allocate_unix_socket_path_boundaries_siblings_and_fallbacks(
     try:
         long_base = tmp_path / ("x" * 95) / "ipc_dir"
         long_base.mkdir(parents=True, mode=0o700)
-        monkeypatch.setenv("TMPDIR", str(first_tmp))
-        monkeypatch.setattr(tempfile, "tempdir", None)
-        real_chmod = os.chmod
-        chmod_failures = 0
+        with monkeypatch.context() as mp:
+            mp.setenv("TMPDIR", str(first_tmp))
+            mp.setattr(tempfile, "tempdir", None)
+            real_chmod = os.chmod
+            chmod_failures = 0
 
-        def _fail_first_chmod(path: str, mode: int) -> None:
-            nonlocal chmod_failures
-            if os.path.dirname(path) == str(first_tmp):
-                chmod_failures += 1
-                raise PermissionError("injected chmod failure")
-            real_chmod(path, mode)
+            def _fail_first_chmod(path: str, mode: int) -> None:
+                nonlocal chmod_failures
+                if os.path.dirname(path) == str(first_tmp):
+                    chmod_failures += 1
+                    raise PermissionError("injected chmod failure")
+                real_chmod(path, mode)
 
-        monkeypatch.setattr(pm_mod.os, "chmod", _fail_first_chmod)
-        p_fb, d_fb = _allocate_unix_socket_path(str(long_base), num_frontends=2)
-        try:
-            assert chmod_failures == 1
-            assert d_fb is not None and os.path.dirname(d_fb) == "/tmp"
-            assert os.listdir(first_tmp) == []
-            assert stat.S_IMODE(os.stat(d_fb).st_mode) == 0o700
-        finally:
-            if d_fb:
-                shutil.rmtree(d_fb, ignore_errors=True)
+            mp.setattr(pm_mod.os, "chmod", _fail_first_chmod)
+            p_fb, d_fb = _allocate_unix_socket_path(str(long_base), num_frontends=2)
+            try:
+                assert chmod_failures == 1
+                assert d_fb is not None and os.path.dirname(d_fb) == "/tmp"
+                assert os.listdir(first_tmp) == []
+                assert stat.S_IMODE(os.stat(d_fb).st_mode) == 0o700
+            finally:
+                if d_fb:
+                    shutil.rmtree(d_fb, ignore_errors=True)
 
-        # 5. Injected mkdtemp failure on first candidate also falls back to /tmp.
-        monkeypatch.setattr(pm_mod.os, "chmod", real_chmod)
-        real_mkdtemp = tempfile.mkdtemp
-        mkdtemp_failures = 0
+            # 5. Injected mkdtemp failure on first candidate also falls back to /tmp.
+            mp.setattr(pm_mod.os, "chmod", real_chmod)
+            real_mkdtemp = tempfile.mkdtemp
+            mkdtemp_failures = 0
 
-        def _fail_first_mkdtemp(*args: object, **kwargs: object) -> str:
-            nonlocal mkdtemp_failures
-            if kwargs.get("dir") == str(first_tmp):
-                mkdtemp_failures += 1
-                raise PermissionError("injected mkdtemp failure")
-            return real_mkdtemp(*args, **kwargs)  # type: ignore[arg-type]
+            def _fail_first_mkdtemp(*args: object, **kwargs: object) -> str:
+                nonlocal mkdtemp_failures
+                if kwargs.get("dir") == str(first_tmp):
+                    mkdtemp_failures += 1
+                    raise PermissionError("injected mkdtemp failure")
+                return real_mkdtemp(*args, **kwargs)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(pm_mod.tempfile, "mkdtemp", _fail_first_mkdtemp)
-        p_fb2, d_fb2 = _allocate_unix_socket_path(str(long_base), num_frontends=2)
-        try:
-            assert mkdtemp_failures == 1
-            assert d_fb2 is not None and os.path.dirname(d_fb2) == "/tmp"
-        finally:
-            if d_fb2:
-                shutil.rmtree(d_fb2, ignore_errors=True)
+            mp.setattr(pm_mod.tempfile, "mkdtemp", _fail_first_mkdtemp)
+            p_fb2, d_fb2 = _allocate_unix_socket_path(str(long_base), num_frontends=2)
+            try:
+                assert mkdtemp_failures == 1
+                assert d_fb2 is not None and os.path.dirname(d_fb2) == "/tmp"
+            finally:
+                if d_fb2:
+                    shutil.rmtree(d_fb2, ignore_errors=True)
     finally:
         shutil.rmtree(first_tmp, ignore_errors=True)
 
@@ -2977,11 +2978,12 @@ def test_launcher_uds_long_ipc_dir_uses_short_private_dir_and_cleans_up(
     # Even if TMPDIR itself is too long, fallback to /tmp still produces a bindable path.
     long_tmpdir = tmp_path / ("t" * 95)
     long_tmpdir.mkdir(mode=0o700)
-    monkeypatch.setenv("TMPDIR", str(long_tmpdir))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    sock_path, owned_dir = _allocate_unix_socket_path(
-        str(long_base), "launcher.sock", num_frontends=2
-    )
+    with monkeypatch.context() as mp:
+        mp.setenv("TMPDIR", str(long_tmpdir))
+        mp.setattr(tempfile, "tempdir", None)
+        sock_path, owned_dir = _allocate_unix_socket_path(
+            str(long_base), "launcher.sock", num_frontends=2
+        )
     try:
         assert owned_dir is not None and os.path.isdir(owned_dir)
         assert stat.S_IMODE(os.stat(owned_dir).st_mode) == 0o700
