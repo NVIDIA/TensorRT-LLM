@@ -12067,7 +12067,9 @@ class PyExecutor:
         """Use existing overlap slots only when running decodes keep their seats."""
         self.disagg_gen_prefetch_requests = 0
         self._prefetch_in_headroom = False
+        # The growth bound covers one writable page per logical block.
         if (isinstance(self.scheduler, KVCacheV2Scheduler)
+                and self.max_beam_width == 1
                 and not self.scheduler.prioritizes_first_token_gen
                 and not self.is_benchmark_disagg and self.dist.cp_size == 1
                 and self._gen_preemption is None

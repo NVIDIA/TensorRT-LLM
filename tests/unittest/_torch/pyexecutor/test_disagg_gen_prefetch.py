@@ -137,6 +137,7 @@ def test_overlap_prefetch_never_widens_pools(monkeypatch: pytest.MonkeyPatch) ->
 def _overlap_executor():
     set_model_default(4, use_overlap_headroom=True)
     ex = _executor(2, 0)
+    ex.max_beam_width = 1
     ex.scheduler = Mock(spec=KVCacheV2Scheduler)
     ex.scheduler.prioritizes_first_token_gen = False
     ex.dist.pp_size = ex.dist.cp_size = 1
@@ -153,6 +154,7 @@ def _overlap_executor():
         "scheduler",
         "first",
         "benchmark",
+        "beam",
         "cp",
         "pp",
         "preemption",
@@ -170,6 +172,8 @@ def test_overlap_prefetch_gates(gate: str, monkeypatch: pytest.MonkeyPatch) -> N
         ex.scheduler.prioritizes_first_token_gen = True
     elif gate == "benchmark":
         ex.is_benchmark_disagg = True
+    elif gate == "beam":
+        ex.max_beam_width = 2
     elif gate == "cp":
         ex.dist.cp_size = 2
     elif gate == "pp":
