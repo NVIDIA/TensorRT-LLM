@@ -151,9 +151,12 @@ TEST(MoeLoadBalanceHierarchicalStatisticTest, FusedLocalAndGatheredUpdate)
     std::vector<int> expectedLocal(kExpertCount, 0);
     for (int i = 0; i < kNumTokens * kTopK; ++i)
     {
-        hLocalIds[i] = i % kExpertCount;
-        expectedLocal[hLocalIds[i]]++;
+        int const expertId = (i % 3 == 0) ? (i % 4) : (i % (kExpertCount - 1));
+        hLocalIds[i] = expertId;
+        expectedLocal[expertId]++;
     }
+    ASSERT_EQ(expectedLocal[kExpertCount - 1], 0);
+    ASSERT_GT(expectedLocal[0], expectedLocal[kExpertCount - 2]);
     ASSERT_EQ(
         cudaMemcpy(dLocalIds, hLocalIds.data(), hLocalIds.size() * sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
 

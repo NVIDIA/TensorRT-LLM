@@ -19,6 +19,7 @@
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/kernels/moe/loadBalance/moeLoadBalanceKernels.h"
 #include "tensorrt_llm/runtime/moeLoadBalancer/moeLoadBalancer.h"
+#include <algorithm>
 #include <cstdlib>
 
 using namespace tensorrt_llm::runtime;
@@ -810,9 +811,13 @@ protected:
         // Verify according to expectations
         if (shouldBeUpdated)
         {
-            // In some cases (e.g., optimal allocation didn't change), weights might not change; this is just a weak
-            // check EXPECT_TRUE(hasChanged) << "Layer " << layerId << ", Slot " << slotId << " weights should have been
-            // updated but weren't at iter " << iterId;
+            int const assignedExpertId
+                = mLayers[layerId]->getPlacementCpuInfo()->rankExpertIds[GetParam().epRank][slotId];
+            float const* expectedHostWeight
+                = static_cast<float const*>(mAllHostWeights[layerId][assignedExpertId].mWeightPtr);
+            EXPECT_TRUE(std::equal(currentWeight.begin(), currentWeight.end(), expectedHostWeight))
+                << "Layer " << layerId << ", Slot " << slotId << " weights do not match assigned expert "
+                << assignedExpertId << " at iter " << iterId;
         }
         else
         {
@@ -1034,11 +1039,11 @@ TEST_P(MoeLoadBalancerTest, MultiLayerTest)
         cudaDeviceSynchronize();
     }
 
+    // Normal shutdown of the load balancer so pending last-iteration updates finish before final verification
+    mLoadBalancer->shutdown();
+
     // At the end of the test, verify load balancing
     verifyLastIterationWeightUpdates(param);
-
-    // Normal shutdown of the load balancer
-    mLoadBalancer->shutdown();
 
     mLoadBalancer.reset();
 }

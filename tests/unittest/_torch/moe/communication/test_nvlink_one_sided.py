@@ -354,12 +354,13 @@ def _run_worker(case: Case) -> dict:
         if case.mode == "sentinel" and not sentinel_expected:
             return {"skip": "the sentinel transport does not support this case on this platform"}
         inputs = [_make_inputs(case, rank, i) for i in range(len(case.rounds))]
-        stats = None
+        stats_per_round = None
         if case.eplb:
-            stats = (
+            base_stats = (
                 torch.arange(case.model.num_experts // 2, dtype=torch.int32, device="cuda")
                 + rank * 1000
             )
+            stats_per_round = [base_stats + i * 100000 for i in range(len(case.rounds))]
         dispatch_op = torch.ops.trtllm.moe_a2a_dispatch
         combine_op = torch.ops.trtllm.moe_a2a_combine
         launches = []
@@ -386,6 +387,7 @@ def _run_worker(case: Case) -> dict:
                 comm.prepare_dispatch(slots, counts)
                 if rank == spec.delay_before_dispatch_rank:
                     torch.cuda._sleep(200_000)
+                stats = None if stats_per_round is None else stats_per_round[i]
                 recv = comm.dispatch(payload, sf, slots, weights, counts, eplb_local_stats=stats)
                 # Combine clears dispatch state; consume statistics at the same
                 # point as the MoE scheduler, before starting expert computation.
@@ -551,7 +553,9 @@ def _assert_results(case: Case, results: list[dict]) -> None:
             if case.eplb:
                 expected = torch.stack(
                     [
-                        torch.arange(case.model.num_experts // 2, dtype=torch.int32) + r * 1000
+                        torch.arange(case.model.num_experts // 2, dtype=torch.int32)
+                        + r * 1000
+                        + i * 100000
                         for r in range(case.ep_size)
                     ]
                 )
