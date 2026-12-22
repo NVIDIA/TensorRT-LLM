@@ -54,6 +54,11 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
+    fence_tma_readers,
+    sync_tmem_users,
+)
+
 _RND_RN = "rn"
 _TMEM_COLS = 512
 _REGS_PER_SM = 65536
@@ -621,7 +626,7 @@ class FP8MQALogitsRowSplitKernel:
 
         elif is_umma_warp:
             cute.arch.warpgroup_reg_dealloc(_PRODUCER_REGS)
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             if is_leader_cta:
@@ -670,7 +675,7 @@ class FP8MQALogitsRowSplitKernel:
         elif is_math_warp:
             cute.arch.warpgroup_reg_alloc(self.math_regs)
             tmem.allocate(self.num_tmem_alloc_cols_total)
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             local_tidx = tidx % 128
@@ -697,6 +702,7 @@ class FP8MQALogitsRowSplitKernel:
 
                 if q_idx != q_idx_old:
                     if q_idx_old < batch_size:
+                        fence_tma_readers()
                         q_pipeline.consumer_release(q_cons_state)
                         q_cons_state.advance()
                     q_pipeline.consumer_wait(q_cons_state)
@@ -711,6 +717,7 @@ class FP8MQALogitsRowSplitKernel:
                 kv_pipeline.consumer_wait(kv_cons_state_math)
                 scale_val = sScales[(m_coord, kv_cons_state_math.index)]
                 umma_pipeline.consumer_wait(umma_cons_state)
+                fence_tma_readers()
                 kv_pipeline.consumer_release(kv_cons_state_math)
                 kv_cons_state_math.advance()
 
@@ -763,6 +770,7 @@ class FP8MQALogitsRowSplitKernel:
                 has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
             if q_idx < batch_size:
+                fence_tma_readers()
                 q_pipeline.consumer_release(q_cons_state)
                 q_cons_state.advance()
 
@@ -771,3 +779,8 @@ class FP8MQALogitsRowSplitKernel:
 
         else:
             cute.arch.warpgroup_reg_dealloc(_PRODUCER_REGS)
+
+
+FP8MQALogitsRowSplitKernel.kernel.set_name_prefix(
+    FP8MQALogitsRowSplitKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
