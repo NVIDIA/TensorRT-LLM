@@ -5811,7 +5811,7 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     // Hand off host pages (which may allocate or copy) before touching allocator state.
     if (!toDrop.empty() && level != kHotLevel)
     {
-        _handOffEvictedPages(toDrop, level, /*mayWait=*/false);
+        _handOffEvictedPages(toDrop, level);
     }
 
     // From prepareForShrink through shrinkPoolsLive, leaving an unfinished shrink or mismatched
