@@ -1636,48 +1636,74 @@ def test_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
 def test_sm100_gather_grouped_gemm_default_mma_tiler_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Validate untuned default MMA N tile selection across threshold, shape, and guard cases."""
+    """Validate untuned default MMA N tile selection across threshold, EP, and alignment cases."""
+    import cutlass
+
     from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
         Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner,
     )
+
+    monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: 100)
 
     def make_runner(
         *,
         activation_type: ActivationType = ActivationType.Relu2,
         tile_size: int = 128,
+        scaling_vector_size: int = 16,
+        num_experts: int = 4,
+        num_local_experts: int = 4,
+        top_k: int = 2,
         use_expert_counts: bool = False,
     ) -> Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner:
         return Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(
-            num_experts=4,
-            top_k=1 if use_expert_counts else 2,
-            num_local_experts=4,
+            num_experts=num_experts,
+            top_k=1 if use_expert_counts else top_k,
+            num_local_experts=num_local_experts,
             local_expert_offset=0,
             tile_size=tile_size,
-            scaling_vector_size=16,
+            scaling_vector_size=scaling_vector_size,
             activation_type=activation_type,
             use_expert_counts=use_expert_counts,
         )
 
     relu2_runner = make_runner()
-    assert relu2_runner._default_mma_tiler_mn(1023, 2560, 256, 256, 4, (1, 1)) == (128, 128)
-    assert relu2_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (1, 1)) == (128, 256)
-    assert relu2_runner._default_mma_tiler_mn(1024, 2560, 384, 256, 4, (1, 1)) == (128, 128)
+    assert relu2_runner._default_mma_tiler_mn(1023, 256, 256) == (128, 128)
+    assert relu2_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 256)
+    assert relu2_runner._default_mma_tiler_mn(1024, 384, 256) == (128, 128)
+    assert relu2_runner._default_mma_tiler_mn(1024, 256, 240) == (128, 128)
 
     swiglu_runner = make_runner(activation_type=ActivationType.Swiglu)
-    assert swiglu_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (1, 1)) == (128, 128)
+    assert swiglu_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 128)
 
     count_runner = make_runner(use_expert_counts=True)
-    assert count_runner._default_mma_tiler_mn(1024, 1024, 256, 256, 4, (1, 1)) == (128, 128)
+    assert count_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 128)
 
-    tile256_runner = make_runner(tile_size=256)
-    assert tile256_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (2, 1)) == (256, 256)
+    # Expert-sharded rank scales the threshold by num_experts / num_local_experts.
+    ep8_runner = make_runner(num_experts=8, num_local_experts=1, top_k=1)
+    assert ep8_runner._default_mma_tiler_mn(1024, 256, 256) == (128, 128)
+    assert ep8_runner._default_mma_tiler_mn(8192, 256, 256) == (128, 256)
 
-    monkeypatch.setattr(
-        relu2_runner.__class__.kernel_class,
-        "can_implement",
-        staticmethod(lambda **kwargs: False),
-    )
-    assert relu2_runner._default_mma_tiler_mn(1024, 2560, 256, 256, 4, (1, 1)) == (128, 128)
+    # Verify policy guard matches kernel_class.can_implement across tile heights and scale sizes.
+    for tile_size in (128, 256):
+        for sf_vec_size in (16, 32):
+            runner = make_runner(tile_size=tile_size, scaling_vector_size=sf_vec_size)
+            expected_wide = runner.__class__.kernel_class.can_implement(
+                ab_dtype=cutlass.Float4E2M1FN,
+                sf_dtype=cutlass.Float8E4M3FN,
+                sf_vec_size=sf_vec_size,
+                c_dtype=cutlass.Float4E2M1FN,
+                mma_tiler_mn=(tile_size, 256),
+                cluster_shape_mn=(tile_size // 128, 1),
+                m=2560,
+                n=256,
+                k=256,
+                l=4,
+                a_major="k",
+                b_major="k",
+                c_major="n",
+            )
+            expected_n = 256 if expected_wide else 128
+            assert runner._default_mma_tiler_mn(1024, 256, 256) == (tile_size, expected_n)
 
 
 @pytest.mark.skipif(
@@ -1758,26 +1784,23 @@ def test_nvfp4_gather_grouped_gemm_clamped_relu2_and_default_tiler_blackwell(
     b_sf = b_sf.view(num_local_experts, interm_size, hidden_size // sf_vec_size)
     alpha = a_global_sf * b_global_sf
 
-    permuted_list = permuted_idx_to_expanded_idx.cpu().tolist()
-    limit_list = tile_idx_to_mn_limit.cpu().tolist()
-    a_gathered = torch.zeros(
+    row_idx = torch.arange(num_valid_permuted_tokens, device="cuda")
+    valid_mask = row_idx < tile_idx_to_mn_limit[row_idx // tile_size]
+    valid_rows = row_idx[valid_mask]
+    expanded_valid = permuted_idx_to_expanded_idx[valid_rows].long()
+    tok_ids = expanded_valid // top_k
+    a_gathered_u8 = torch.zeros(
         max_num_permuted_tokens, hidden_size // 2, dtype=torch.uint8, device="cuda"
-    ).view(a.dtype)
+    )
     a_sf_gathered = torch.zeros(
         max_num_permuted_tokens, hidden_size // sf_vec_size, dtype=a_sf.dtype, device="cuda"
     )
+    a_gathered_u8[valid_rows] = a.view(torch.uint8)[tok_ids]
+    a_gathered = a_gathered_u8.view(a.dtype)
+    a_sf_gathered[valid_rows] = a_sf_unswizzled[tok_ids]
     row_scales_gathered = torch.ones(max_num_permuted_tokens, 1, dtype=torch.float32, device="cuda")
-    valid_mask = torch.zeros(num_valid_permuted_tokens, dtype=torch.bool, device="cuda")
-    for i in range(num_valid_permuted_tokens):
-        if i >= limit_list[i // tile_size]:
-            continue
-        valid_mask[i] = True
-        expanded_idx = permuted_list[i]
-        tok_id, slot = expanded_idx // top_k, expanded_idx % top_k
-        a_gathered[i] = a[tok_id]
-        a_sf_gathered[i] = a_sf_unswizzled[tok_id]
-        if use_row_scales:
-            row_scales_gathered[i, 0] = token_final_scales[tok_id, slot]
+    if use_row_scales:
+        row_scales_gathered[valid_rows, 0] = token_final_scales[tok_ids, expanded_valid % top_k]
 
     a_sf_gathered_swizzled = swizzle_sf(a_sf_gathered, max_num_permuted_tokens, hidden_size)
     c_gemm = cute_dsl_nvfp4_grouped_gemm_ref(
@@ -1813,19 +1836,19 @@ def test_nvfp4_gather_grouped_gemm_clamped_relu2_and_default_tiler_blackwell(
     )
 
     class _TrackingCache(dict):
-        def __init__(self, backing: dict) -> None:
+        def __init__(self, backing: dict[tuple[Any, ...], Any]) -> None:
             super().__init__()
             self._backing = backing
-            self.dispatched_keys: list[tuple] = []
+            self.dispatched_keys: list[tuple[Any, ...]] = []
 
         def __contains__(self, key: object) -> bool:
             return key in self._backing
 
-        def __getitem__(self, key: tuple):
+        def __getitem__(self, key: tuple[Any, ...]) -> Any:
             self.dispatched_keys.append(key)
             return self._backing[key]
 
-        def __setitem__(self, key: tuple, value) -> None:
+        def __setitem__(self, key: tuple[Any, ...], value: Any) -> None:
             self.dispatched_keys.append(key)
             self._backing[key] = value
 

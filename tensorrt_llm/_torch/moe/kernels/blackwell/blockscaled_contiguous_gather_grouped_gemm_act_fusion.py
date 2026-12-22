@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from typing import Optional, Tuple, Type, Union
+from typing import Any, Optional, Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -77,25 +77,7 @@ def validate_activation_type(activation_type) -> ActivationType:
 
 
 @dsl_user_op
-def _tanh_approx_f32(a, *, loc=None, ip=None) -> cutlass.Float32:
-    """Compute single-instruction Blackwell MUFU ``tanh.approx.f32``."""
-    return cutlass.Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
-            "tanh.approx.f32 $0, $1;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _round_bf16(a, *, loc=None, ip=None) -> cutlass.Float32:
+def _round_bf16(a: cutlass.Float32, *, loc: Any = None, ip: Any = None) -> cutlass.Float32:
     """Round ``a`` to nearest-even bfloat16 and widen the result to float32."""
     return cutlass.Float32(
         llvm.inline_asm(
@@ -114,13 +96,23 @@ def _round_bf16(a, *, loc=None, ip=None) -> cutlass.Float32:
 
 @dsl_user_op
 def _clamped_relu2_bf16x2(
-    s0, s1, inv_clamp, clamp, *, loc=None, ip=None
+    s0: cutlass.Float32,
+    s1: cutlass.Float32,
+    inv_clamp: cutlass.Float32,
+    clamp: cutlass.Float32,
+    *,
+    loc: Any = None,
+    ip: Any = None,
 ) -> Tuple[cutlass.Float32, cutlass.Float32]:
     """Compute packed BF16x2 clamped-ReLU2 outputs for two pre-scaled float32 lanes."""
     h0 = _round_bf16(s0, loc=loc, ip=ip)
     h1 = _round_bf16(s1, loc=loc, ip=ip)
-    t0 = _tanh_approx_f32(h0 * cutlass.Float32(inv_clamp), loc=loc, ip=ip) * cutlass.Float32(clamp)
-    t1 = _tanh_approx_f32(h1 * cutlass.Float32(inv_clamp), loc=loc, ip=ip) * cutlass.Float32(clamp)
+    t0 = cute.math.tanh(
+        h0 * cutlass.Float32(inv_clamp), approx=True, loc=loc, ip=ip
+    ) * cutlass.Float32(clamp)
+    t1 = cute.math.tanh(
+        h1 * cutlass.Float32(inv_clamp), approx=True, loc=loc, ip=ip
+    ) * cutlass.Float32(clamp)
     out = llvm.inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32()]),
         [
@@ -3107,15 +3099,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self, scaled: cutlass.Float32, row_scale: cutlass.Float32
     ) -> cutlass.Float32:
         if cutlass.const_expr(self.has_relu2_clamp):
-            value = _round_bf16(scaled)
+            value = scaled.to(cutlass.BFloat16).to(cutlass.Float32)
             value = cute.arch.fmax(value, 0.0)
             inv_c = cutlass.Float32(1.0 / self.relu2_clamp)
             c_f32 = cutlass.Float32(self.relu2_clamp)
-            value = cute.arch.fmax(c_f32 * _tanh_approx_f32(value * inv_c), 0.0)
-            value = _round_bf16(value)
-            value = _round_bf16(value * value)
+            value = cute.arch.fmax(c_f32 * cute.math.tanh(value * inv_c), 0.0)
+            value = value.to(cutlass.BFloat16).to(cutlass.Float32)
+            value = (value * value).to(cutlass.BFloat16).to(cutlass.Float32)
             if cutlass.const_expr(self.has_row_scales):
-                value = _round_bf16(value * row_scale)
+                value = (value * row_scale).to(cutlass.BFloat16).to(cutlass.Float32)
         else:
             value = cute.arch.fmax(scaled, 0.0)
             value = (value * value) * row_scale
