@@ -325,7 +325,7 @@ def test_quantized_join(cell, certifying) -> None:  # noqa: F811
     certifying(expert_op)
     args = _build(cell.spec, _seed(cell.why))
     sms = torch.cuda.get_device_properties(args[0].device).multi_processor_count
-    stream, nxt, data, scales = expert_op(*args[:-1], sms)
+    stream, nxt, data, scales = expert_op(*args[:-1], sms, enable_pdl=cell.spec.get("pdl", False))
     ref_stream, ref_next, ref_data, ref_scales = expert_op.reference(*args[:-1], sms)
     assert_within_ulp(stream, ref_stream, element_ulp=ELEMENT_ULP, rms_ulp=RMS_ULP)
     assert_within_ulp(nxt, ref_next, element_ulp=BF16_ELEMENT_ULP, rms_ulp=BF16_RMS_ULP)
@@ -342,3 +342,18 @@ def test_quantized_join(cell, certifying) -> None:  # noqa: F811
         (stream, nxt, data, scales), (old_stream, old_next, old_data, old_scales)
     ):
         assert torch.equal(actual.view(torch.uint8), old.view(torch.uint8))
+
+
+def test_short_prefill_dependent_joins() -> None:
+    """Chain producers and consumers on one stream. Every dependent grid must read completed rows."""
+    branch, h, norm, b, r, nxt, eps, dtype = _build(
+        dict(tokens=32, hidden=8192, branch_dtype=BF16), _seed("short prefill")
+    )
+
+    def run(pdl: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        x = prenorm_op(h, norm, eps, dtype, enable_pdl=pdl)
+        stream, x = op(x, h, norm, b, r, nxt, eps, dtype, enable_pdl=pdl)
+        return join_op(x, branch, norm, stream, norm, b, r, nxt, eps, enable_pdl=pdl)
+
+    for actual, expected in zip(run(True), run(False), strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

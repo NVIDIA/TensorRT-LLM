@@ -431,6 +431,59 @@ def test_attention_tp_join_reads_the_completed_shared_rows(monkeypatch, tokens):
     assert torch.equal(result, _rows(tokens, rank, _SHARED))
 
 
+def test_route_and_shared_projections_join_at_their_consumers(monkeypatch):
+    """The routed experts may start while the shared projection is outstanding."""
+    _MoeStandIns(monkeypatch, 1)
+    core = _core(_TEP8, 1)
+    core.post_load_weights()
+    target = core._decode
+    events = []
+    main = SimpleNamespace(wait_stream=lambda other: events.append(("main", other.name)))
+    router = SimpleNamespace(
+        name="router", wait_stream=lambda other: events.append(("router", other))
+    )
+    shared = SimpleNamespace(
+        name="shared", wait_stream=lambda other: events.append(("shared", other))
+    )
+    target._router_stream = router
+    target._shared_stream = shared
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: main)
+
+    def stream(which):
+        events.append(("launch", which.name))
+        return nullcontext()
+
+    def experts(*args, shared_stream, **kwargs):
+        assert shared_stream is shared
+        events.append("experts")
+        main.wait_stream(shared_stream)
+        return x, x
+
+    monkeypatch.setattr(torch.cuda, "stream", stream)
+    monkeypatch.setattr(modeling, "ergo_collective_experts", experts)
+    x = _rows(9, 1)
+    target._moe_feed_forward(
+        target._layers[1],
+        x,
+        torch.zeros_like(x),
+        target._next_norm[1],
+        9,
+        None,
+        True,
+        (x, None),
+        object(),
+    )
+    assert events == [
+        ("router", main),
+        ("shared", main),
+        ("launch", "shared"),
+        ("launch", "router"),
+        ("main", "router"),
+        "experts",
+        ("main", "shared"),
+    ]
+
+
 # --- the drafter's config
 
 
@@ -606,6 +659,60 @@ def test_paged_dspark_syncs_only_full_tep8_sampling(monkeypatch: pytest.MonkeyPa
     torch.testing.assert_close(commit(_DEP8, full), local)
     torch.testing.assert_close(commit(_DEP16, full), local)
     torch.testing.assert_close(commit(_TEP8, AdvancedSamplingMode.NO_TOPK), local)
+
+
+@pytest.mark.parametrize(
+    "layout, batch, drafts, enabled",
+    [
+        (dict(_DEP16, enable_attention_dp=False), 1, 8, True),
+        (dict(_DEP16, enable_attention_dp=False), 2, 8, False),
+        (dict(_DEP16, enable_attention_dp=False), 1, 4, False),
+        (_DEP16, 1, 8, False),
+        (_TEP8, 1, 8, False),
+    ],
+)
+def test_mixed_global_dspark_binds_single_request_verification(
+    monkeypatch: pytest.MonkeyPatch, layout: dict, batch: int, drafts: int, enabled: bool
+) -> None:
+    from tensorrt_llm._torch.speculative import ll_logits_ag
+
+    base = modeling.ModelingV2ErgoMxfp4Sm103Default
+    monkeypatch.setattr(base, "_build_dspark", lambda *_: None)
+    monkeypatch.setattr(base, "post_load_weights", lambda *_: None)
+    gather = MagicMock()
+    monkeypatch.setattr(ll_logits_ag, "bind_tp16_logits_gather", gather)
+    config = _model_config(dict(layout, gpus_per_node=4))
+    config.max_batch_size = batch
+    shell = object.__new__(modeling.ModelingV2ErgoMixedGlobalKV)
+    torch.nn.Module.__init__(shell)
+    shell.spec_config = SimpleNamespace(
+        max_draft_len=drafts,
+        enable_penalty=True,
+        use_rejection_sampling=True,
+        rejection_sample_method="block",
+        use_ancestral_draft_sampling=True,
+        advanced_sampling_mode=AdvancedSamplingMode.FULL,
+    )
+    shell.draft_model = torch.nn.Identity()
+    shell.lm_head = torch.nn.Identity()
+    worker = MagicMock(spec=DSparkWorker)
+    shell.spec_worker = worker
+    shell._build_dspark(config, shell.spec_config)
+    gather.assert_not_called()
+    worker.enable_fused_ancestral_sampling.assert_not_called()
+    shell.post_load_weights()
+    assert shell.runtime_hooks.skip_verify_row_gather is enabled
+    assert shell.runtime_hooks.limit_per_layer_block_offsets is enabled
+    if enabled:
+        worker.enable_ergo_draft.assert_called_once_with(shell.draft_model)
+        worker.enable_fused_logit_edits.assert_called_once_with()
+        worker.enable_fused_block_verify.assert_called_once_with()
+        worker.enable_linear_rejection_sampling.assert_called_once_with()
+        worker.enable_fused_ancestral_sampling.assert_called_once_with(shell.draft_model)
+        gather.assert_called_once_with(shell.lm_head, worker)
+    else:
+        assert not worker.method_calls
+        gather.assert_not_called()
 
 
 def test_global_target_uses_the_current_steps_pages(monkeypatch):

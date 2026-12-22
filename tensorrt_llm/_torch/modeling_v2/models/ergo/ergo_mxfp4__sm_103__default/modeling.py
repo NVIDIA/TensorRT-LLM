@@ -117,16 +117,25 @@ from ..cache_layout import GlobalAttention, GlobalAttentionPaths, global_e4m3_la
 from ..kernels.paged_verify_launch import QUERY_ROWS
 from ..ops.activation.ergo_relu2 import ergo_relu2
 from ..ops.attention.ergo_qk_norm import ergo_qk_norm
+from ..ops.attention.ergo_qkv import QkvProjectionPlan, ergo_qkv
+from ..ops.attention.ergo_sliding_attention import SlidingAttention
 from ..ops.comm.ergo_collective_join import (
     ExpertShard,
     ergo_collective_experts,
     ergo_collective_join,
 )
 from ..ops.comm.ergo_mnnvl_sum import ergo_mnnvl_sum
+from ..ops.gemm.ergo_decode_projection import DecodeProjectionPlan, ergo_decode_projection
 from ..ops.gemm.ergo_mm import SMALL_ROWS, ergo_mm
 from ..ops.moe.ergo_mxfp4_experts import ergo_mxfp4_experts
 from ..ops.moe.ergo_replica_slots import MAX_REPLICA_ROWS, ergo_replica_router
-from ..ops.moe.ergo_router import DOT_ROWS, ergo_router, ergo_router_logits, ergo_verify_logits
+from ..ops.moe.ergo_router import (
+    DOT_ROWS,
+    ergo_prefill_router,
+    ergo_router,
+    ergo_router_logits,
+    ergo_verify_logits,
+)
 from ..ops.residual.ergo_gated_residual import (
     PERSISTENT_JOIN_MIN_ROWS,
     ergo_feed_forward_join,
@@ -205,6 +214,7 @@ _CALL_CONSTANTS = dict(
 # GB300 rank, a 16384-row step in one call instead of eight needs 3.9 GiB more and its forward
 # is 1.4 times faster.
 _MOE_MAX_ROWS = 16384
+_PREFILL_PDL_MAX_ROWS = 512
 
 # Paged decode graphs overlap the shared expert for these local verification batches.
 _TEP8_VERIFY_ROWS = range(QUERY_ROWS, 10 * QUERY_ROWS + 1, QUERY_ROWS)
@@ -628,6 +638,7 @@ class _Target:
         tp_sum: Callable[[torch.Tensor], torch.Tensor],
         *,
         decode: bool,
+        mixed_global: bool = False,
     ) -> None:
         self.core = core
         self._decode = decode
@@ -656,6 +667,8 @@ class _Target:
             ergo_router_logits
         )
         self._shared_stream = None
+        self._router_stream = None
+        self._projections: DecodeProjectionPlan | None = None
         self._collective = None
         self._collective_rows = 0
         self._expert_rank = mapping.moe_ep_rank
@@ -695,18 +708,34 @@ class _Target:
                 self._collective_rows = self._collective.max_tokens
                 if self._replica_plan is not None:
                     self._collective_rows = min(self._collective_rows, MAX_REPLICA_ROWS)
+        self._tp16_prefill = (
+            mixed_global
+            and not decode
+            and not core.attention_dp
+            and device.type == "cuda"
+            and mapping.tp_size == mapping.world_size == 16
+            and mapping.gpus_per_node == 4
+            and core.model_config.max_batch_size == 1
+            and d.dtype == torch.bfloat16
+            and (d.hidden, d.inter, d.top_k, d.local_experts, d.num_experts)
+            == (8192, 4096, 8, 16, 256)
+        )
+        if self._tp16_prefill:
+            from ..kernels.routed_experts import DecodeExpertPlan
+
+            self._decode_expert_plan = DecodeExpertPlan.build(device, d.local_experts, prefill=True)
         self._prefill_sms = (
             torch.cuda.get_device_properties(device).multi_processor_count
             if not decode
             and not core.attention_dp
-            and mapping.world_size == 8
+            and (mapping.world_size == 8 or self._tp16_prefill)
             and mapping.gpus_per_node == 4
             and device.type == "cuda"
             else 0
         )
 
         self._quantized_join_min_rows = (
-            PERSISTENT_JOIN_MIN_ROWS
+            (1 if self._tp16_prefill else PERSISTENT_JOIN_MIN_ROWS)
             if self._prefill_sms and d.hidden == 8192 and d.dtype == torch.bfloat16
             else None
         )
@@ -768,30 +797,56 @@ class _Target:
         core = self.core
         full_window = md.max_seq_len
         head_dim = core.model_config.pretrained_config.head_dim
+        fixed = dict(
+            num_heads=core.dims.heads_q,
+            num_kv_heads=core.dims.heads_kv,
+            head_size=head_dim,
+            attention_sinks=None,
+            predicted_tokens_per_seq=width,
+            quant_mode=core.quant_mode,
+            kv_scale_orig_quant=self._kv_scale_orig_quant,
+            kv_scale_quant_orig=self._kv_scale_quant_orig,
+            **step,
+            **_CALL_CONSTANTS,
+        )
+        local_step = None
+        if self._tp16_prefill and md.num_contexts == 1 and attention[1] is thop_attention:
+            local_step = thop_attention.bind_context(attention_window_size=core.window, **fixed)
 
         def attend(qkv: torch.Tensor, out: torch.Tensor, layer: int) -> torch.Tensor:
             local = self._layers[layer].is_local
+            if local and local_step is not None:
+                return local_step(qkv, out, layer)
             return attention[local](
                 q=qkv,
                 output=out,
                 local_layer_idx=layer,
-                num_heads=core.dims.heads_q,
-                num_kv_heads=core.dims.heads_kv,
-                head_size=head_dim,
-                attention_sinks=None,
                 attention_window_size=core.window if local else full_window,
-                predicted_tokens_per_seq=width,
-                quant_mode=core.quant_mode,
-                kv_scale_orig_quant=self._kv_scale_orig_quant,
-                kv_scale_quant_orig=self._kv_scale_quant_orig,
-                **step,
-                **_CALL_CONSTANTS,
+                **fixed,
             )
 
         return attend
 
     def _body_attention(self, md: TrtllmAttentionMetadata, spec_metadata) -> LayerAttention:
         return self._bind_layer_attention(md, spec_metadata)
+
+    def _projected_attention(
+        self, md: TrtllmAttentionMetadata, x: torch.Tensor, positions: torch.Tensor
+    ) -> LayerAttention | None:
+        """Optional step binding that consumes the normalized rows directly."""
+        return None
+
+    def _project(
+        self, x: torch.Tensor, weight: torch.Tensor, name: str, captured: bool, pdl: bool
+    ) -> torch.Tensor:
+        if self._projections is None:
+            return ergo_mm(x, weight, _SMALL_GEMM_ROWS, captured, pdl)
+        return ergo_decode_projection(x, weight, name, self._projections, captured, pdl)
+
+    def _activate(self, up: torch.Tensor, pdl: bool) -> torch.Tensor:
+        if pdl and (self._tp16_prefill or self._projections is not None):
+            return ergo_relu2(up, enable_pdl=True)
+        return ergo_relu2(up)
 
     def step_args(self, md: TrtllmAttentionMetadata) -> dict:
         """Project the prepared metadata onto thop_attention's explicit batch state, once per forward."""
@@ -858,7 +913,6 @@ class _Target:
         head_dim = cfg.head_dim
         dtype = d.dtype
 
-        attention = self._body_attention(attn_metadata, spec_metadata)
         pos = torch.reshape(position_ids, [-1])
 
         if inputs_embeds is None:
@@ -872,39 +926,47 @@ class _Target:
         dp_sizes = core._dp_sizes(attn_metadata, num_tokens)
         # A step the engine runs for a CUDA graph: the warm-up forwards and the capture.
         captured = attn_metadata.is_cuda_graph
-        pdl = self._enable_pdl
-
-        x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype)
+        pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
+        join_options = {"enable_pdl": True} if self._tp16_prefill and pdl else {}
+        projections = self._projections if captured and num_tokens == QUERY_ROWS else None
+        x = ergo_prenorm(h, self._layers[0].norm1, eps, dtype, **join_options)
+        projected = self._projected_attention(attn_metadata, x, pos)
+        attention = projected or self._body_attention(attn_metadata, spec_metadata)
         for i, L in enumerate(self._layers):
             # --- attention
-            qkv = ergo_qk_norm(
-                ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
-                self._qk_weight[i],
-                eps,
-                d.heads_q,
-                d.heads_kv,
-                head_dim,
-                position_ids=pos if L.is_local and self._fuse_local_rope else None,
-                base=core.theta,
-            )
-            if L.is_local and not self._fuse_local_rope:
-                qkv = fused_qk_norm_rope(
-                    qkv,
-                    num_heads_q=d.heads_q,
-                    num_heads_k=d.heads_kv,
-                    num_heads_v=d.heads_kv,
-                    head_dim=head_dim,
-                    rotary_dim=head_dim,
-                    eps=eps,
-                    q_weight=self._no_qk_norm,
-                    k_weight=self._no_qk_norm,
+            if projected is not None:
+                attn_out = projected(x, attn_out, i)
+            else:
+                qkv = ergo_qk_norm(
+                    ergo_mm(x, L.qkv, _SMALL_GEMM_ROWS, captured, pdl),
+                    self._qk_weight[i],
+                    eps,
+                    d.heads_q,
+                    d.heads_kv,
+                    head_dim,
+                    position_ids=pos if L.is_local and self._fuse_local_rope else None,
                     base=core.theta,
-                    is_neox=False,
-                    position_ids=pos,
-                    is_qk_norm=False,
                 )
-            attn_out = attention(qkv, attn_out, i)
-            partial = ergo_mm(attn_out, L.o, _SMALL_GEMM_ROWS, captured, pdl)
+                if L.is_local and not self._fuse_local_rope:
+                    qkv = fused_qk_norm_rope(
+                        qkv,
+                        num_heads_q=d.heads_q,
+                        num_heads_k=d.heads_kv,
+                        num_heads_v=d.heads_kv,
+                        head_dim=head_dim,
+                        rotary_dim=head_dim,
+                        eps=eps,
+                        q_weight=self._no_qk_norm,
+                        k_weight=self._no_qk_norm,
+                        base=core.theta,
+                        is_neox=False,
+                        position_ids=pos,
+                        is_qk_norm=False,
+                    )
+                attn_out = attention(qkv, attn_out, i)
+            partial = self._project(attn_out, L.o, "o", captured, pdl)
+            if projections is not None and L.router is not None:
+                projections.prefetch(num_tokens, L.shared_up, L.router, L.shared_down)
             expert_input = None
             if collective is not None:
                 operands = (
@@ -937,6 +999,7 @@ class _Target:
                         L.norm2,
                         eps,
                         self._prefill_sms,
+                        **join_options,
                     )
                     expert_input = (data, scales)
                 else:
@@ -950,11 +1013,12 @@ class _Target:
                         eps,
                         dtype,
                         prefill_sms=self._prefill_sms,
+                        **join_options,
                     )
             # --- feed-forward
             next_norm = self._next_norm[i]
             if L.dense_up is not None:
-                up = ergo_relu2(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl))
+                up = self._activate(ergo_mm(x, L.dense_up, _SMALL_GEMM_ROWS, captured, pdl), pdl)
                 f = ergo_mm(up, L.dense_down, _SMALL_GEMM_ROWS, captured, pdl)
                 if collective is not None:
                     h, x = ergo_collective_join(
@@ -971,16 +1035,32 @@ class _Target:
                         eps,
                         dtype,
                         prefill_sms=self._prefill_sms,
+                        **join_options,
                     )
                 del up, f
             else:
+                prefetch = None
+                if projections is not None and i + 1 < len(self._layers):
+                    nxt = self._layers[i + 1]
+                    prefetch = functools.partial(projections.prefetch, num_tokens, nxt.qkv, nxt.o)
                 h, x = self._moe_feed_forward(
-                    L, x, h, next_norm, num_tokens, dp_sizes, captured, expert_input, collective
+                    L,
+                    x,
+                    h,
+                    next_norm,
+                    num_tokens,
+                    dp_sizes,
+                    captured,
+                    expert_input,
+                    collective,
+                    prefetch,
                 )
             # The drafter conditions on the residual stream after this layer, before any norm.
             if spec_metadata is not None and spec_metadata.is_layer_capture(i):
                 spec_metadata.maybe_capture_hidden_states(i, h)
 
+        if projections is not None:
+            projections.finish()
         # The last join's pre-norm is the final norm.
         return x
 
@@ -995,6 +1075,7 @@ class _Target:
         captured: bool,
         expert_input: tuple[torch.Tensor, torch.Tensor] | None = None,
         collective=None,
+        prefetch: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A MoE layer's feed-forward sublayer for its input `x` `[T, H]` and the stream `h`:
         the next stream and the next sublayer's input. `dp_sizes` is `_dp_sizes` of the step.
@@ -1005,7 +1086,7 @@ class _Target:
         eps = cfg.rms_norm_eps
         dtype = d.dtype
 
-        pdl = self._enable_pdl
+        pdl = self._enable_pdl and (not self._tp16_prefill or num_tokens <= _PREFILL_PDL_MAX_ROWS)
         # Both branches read the normalized rows. Under attention DP the shared
         # expert runs on local rows while the main stream gathers the routed rows.
         side = self._shared_stream
@@ -1023,11 +1104,24 @@ class _Target:
                 side = None
         elif collective is None or num_tokens != 9:
             side = None
+        # Fork both projections from the same normalized rows. The experts only
+        # need the router's result. The shared branch joins at the residual.
+        router_stream = self._router_stream if captured and side is not None else None
         if side is not None:
-            side.wait_stream(torch.cuda.current_stream(x.device))
+            main = torch.cuda.current_stream(x.device)
+            if router_stream is not None:
+                router_stream.wait_stream(main)
+            side.wait_stream(main)
+        fused_prefill = self._tp16_prefill and num_tokens > 0
         with torch.cuda.stream(side) if side is not None else nullcontext():
-            up = ergo_relu2(ergo_mm(x, L.shared_up, _SMALL_GEMM_ROWS, captured, pdl))
-            shared = ergo_mm(up, L.shared_down, _SMALL_GEMM_ROWS, captured, pdl)
+            up = self._project(x, L.shared_up, "shared_up", captured, pdl)
+            if fused_prefill:
+                ids, weights, up = ergo_prefill_router(
+                    x, L.router, L.router_bias, cfg.moe_routed_scaling_factor, up, enable_pdl=pdl
+                )
+            else:
+                up = self._activate(up, pdl)
+            shared = self._project(up, L.shared_down, "shared_down", captured, pdl)
         # The rows the routed experts run over: this rank's, or under attention DP every
         # rank's, gathered so that the routing is the same on every rank.
         if core.attention_dp:
@@ -1035,27 +1129,33 @@ class _Target:
         else:
             x_route = x
         route_rows = x_route.shape[0]
-        logits = self._router_logits(x_route, L.router, _ROUTER_DOT_ROWS)
         # Under attention TP a step within the bound is one call, and the experts' entry writes
         # the shared rows behind its sums: the routed partial sums and the shared partial
         # output, one message.
         append = shared if not core.attention_dp and route_rows <= _MOE_MAX_ROWS else None
         expert, plan, ones = L.owner, self._decode_expert_plan, self._scale_ones
         offset, local = d.expert_offset, d.local_experts
-        if self._replica_plan is not None and 0 < route_rows <= MAX_REPLICA_ROWS:
-            ids, weights = ergo_replica_router(
-                logits,
-                L.router_bias,
-                cfg.moe_routed_scaling_factor,
-                self._expert_rank,
-                self._router_plan,
-            )
-            expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
-            offset, local = 0, d.local_slots
-        else:
-            ids, weights = ergo_router(
-                logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor
-            )
+        if not fused_prefill:
+            with torch.cuda.stream(router_stream) if router_stream is not None else nullcontext():
+                logits = self._router_logits(x_route, L.router, _ROUTER_DOT_ROWS)
+                if self._replica_plan is not None and 0 < route_rows <= MAX_REPLICA_ROWS:
+                    ids, weights = ergo_replica_router(
+                        logits,
+                        L.router_bias,
+                        cfg.moe_routed_scaling_factor,
+                        self._expert_rank,
+                        self._router_plan,
+                    )
+                    expert, plan, ones = L.slots, self._replica_plan, self._slot_ones
+                    offset, local = 0, d.local_slots
+                else:
+                    ids, weights = ergo_router(
+                        logits, L.router_bias, d.top_k, cfg.moe_routed_scaling_factor
+                    )
+            if router_stream is not None:
+                # The next use of this private stream waits on the main stream,
+                # including the consumers of these temporary routing tensors.
+                main.wait_stream(router_stream)
         if collective is not None:
             return ergo_collective_experts(
                 collective,
@@ -1072,6 +1172,7 @@ class _Target:
                 L.ffn_residual,
                 next_norm,
                 shared_stream=side,
+                prefetch=prefetch,
             )
         # Only the TP append consumes the shared rows inside the expert op.
         run_experts = (
@@ -1137,6 +1238,7 @@ class _Target:
             next_norm,
             eps,
             prefill_sms=self._prefill_sms,
+            **({"enable_pdl": True} if self._tp16_prefill and pdl else {}),
         )
 
 
@@ -1157,9 +1259,27 @@ class _StagedTarget(_Target):
         decode: bool,
         pages: "AggregateGlobalAttention | None",
     ) -> None:
-        super().__init__(core, layers, tp_sum, decode=decode)
+        super().__init__(core, layers, tp_sum, decode=decode, mixed_global=pages is not None)
         self._pages = pages
+        self._qkv_plan = None
+        self._sliding = None
         device = core.w["final_norm"].device
+        if (
+            decode
+            and pages is not None
+            and self._fuse_local_rope
+            and device.type == "cuda"
+            and core.model_config.mapping.tp_size == 16
+            and core.model_config.max_batch_size == 1
+            and core.window == 512
+        ):
+            cfg = core.model_config.pretrained_config
+            self._projections = DecodeProjectionPlan(device, self._enable_pdl)
+            self._router_stream = torch.cuda.Stream(device=device)
+            self._qkv_plan = QkvProjectionPlan(
+                device, eps=cfg.rms_norm_eps, theta=core.theta, enable_pdl=self._enable_pdl
+            )
+            self._sliding = SlidingAttention(device, self._enable_pdl)
         if (
             pages is not None
             and core.attention_dp
@@ -1168,6 +1288,50 @@ class _StagedTarget(_Target):
         ):
             self._shared_stream = torch.cuda.Stream(device=device)
         self._replay = None if decode or core.attention_dp else PrefillAttentionReplay()
+
+    def _projected_attention(
+        self, md: TrtllmAttentionMetadata, x: torch.Tensor, positions: torch.Tensor
+    ) -> LayerAttention | None:
+        """Bind one verification block to the live page views used by this capture."""
+        plan, pages, sliding = self._qkv_plan, self._pages, self._sliding
+        if (
+            plan is None
+            or pages is None
+            or sliding is None
+            or not md.is_cuda_graph
+            or md.num_contexts
+            or md.num_seqs != 1
+            or md.num_tokens != QUERY_ROWS
+            or positions.dtype != torch.int32
+            or positions.device != x.device
+            or positions.shape != (QUERY_ROWS,)
+            or not positions.is_contiguous()
+            or not all(plan.supports(x, layer.qkv) for layer in self._layers)
+        ):
+            return None
+        self._check_step_contract(md)
+        step = pages.prepare(md)
+        attend_local = sliding.bind(step.manager, step.tables, step.lengths)
+
+        def attend(rows: torch.Tensor, out: torch.Tensor, i: int) -> torch.Tensor:
+            layer = self._layers[i]
+            operands = (rows, layer.qkv, self._qk_weight[i], plan)
+            if layer.is_local:
+                qkv = ergo_qkv(*operands, positions=positions)
+                return attend_local(q=qkv, output=out, local_layer_idx=i)
+            pool, index = step.pools[i]
+            qkv = ergo_qkv(
+                *operands,
+                pool=pool,
+                table=step.tables[index, :1],
+                lengths=step.lengths,
+                width=QUERY_ROWS,
+            )
+            # The projection already appended both global K and V to these pages.
+            pages.attend(step, qkv, out, i, QUERY_ROWS, skip_append=True)
+            return out
+
+        return attend
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         pages = self._pages
@@ -1464,6 +1628,9 @@ class ModelingV2ErgoBreakablePrefill(ModelingV2ErgoMxfp4Sm103Default):
 class ModelingV2ErgoMixedGlobalKV(ModelingV2ErgoBreakablePrefill):
     """Aggregate DSpark with BF16 queries and E4M3 global target KV."""
 
+    runtime_hooks = DEFAULT_RUNTIME_HOOKS
+    _tp16_draft = False
+
     @staticmethod
     def _build_decoder(model_config: ModelConfig) -> _StagedCore:
         return _StagedCore(model_config, mixed_global=True)
@@ -1475,8 +1642,13 @@ class ModelingV2ErgoMixedGlobalKV(ModelingV2ErgoBreakablePrefill):
             model_config.max_batch_size == 1
             and mapping.tp_size == 16
             and not mapping.enable_attention_dp
-            and spec_config.max_draft_len == 8
+            and spec_config.max_draft_len == QUERY_ROWS - 1
         ):
+            self._tp16_draft = True
+            self.runtime_hooks = replace(
+                self.runtime_hooks, skip_verify_row_gather=True, limit_per_layer_block_offsets=True
+            )
+            self.spec_worker.enable_ergo_draft(self.draft_model)
             if spec_config.enable_penalty:
                 self.spec_worker.enable_fused_logit_edits()
             if (
@@ -1484,6 +1656,28 @@ class ModelingV2ErgoMixedGlobalKV(ModelingV2ErgoBreakablePrefill):
                 and spec_config.rejection_sample_method == "block"
             ):
                 self.spec_worker.enable_fused_block_verify()
+                if (
+                    spec_config.enable_penalty
+                    and spec_config.advanced_sampling_mode is AdvancedSamplingMode.FULL
+                ):
+                    self.spec_worker.enable_linear_rejection_sampling()
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        if self.spec_worker is None or not self._tp16_draft:
+            return
+        from tensorrt_llm._torch.speculative.ll_logits_ag import bind_tp16_logits_gather
+
+        spec = self.spec_config
+        if spec.enable_penalty:
+            bind_tp16_logits_gather(self.lm_head, self.spec_worker)
+        if (
+            spec.use_rejection_sampling
+            and spec.rejection_sample_method == "block"
+            and spec.use_ancestral_draft_sampling
+            and spec.advanced_sampling_mode is AdvancedSamplingMode.FULL
+        ):
+            self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
 
 
 class ModelingV2ErgoMxfp4Sm103Paged(ModelingV2ErgoMxfp4Sm103Default):

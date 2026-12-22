@@ -1041,7 +1041,13 @@ class PagedVerifyPlan:
 
     @classmethod
     def build(
-        cls, device: torch.device, rows: int, kv_heads: int, heads_per_kv: int = HEADS
+        cls,
+        device: torch.device,
+        rows: int,
+        kv_heads: int,
+        heads_per_kv: int = HEADS,
+        *,
+        single_tep16: bool = False,
     ) -> "PagedVerifyPlan":
         if heads_per_kv != HEADS and (kv_heads, heads_per_kv) != (1, 4):
             raise ValueError("Four queries per KV head require one local KV head")
@@ -1064,13 +1070,21 @@ class PagedVerifyPlan:
                 raise ValueError(
                     "paged verification needs at least one CTA per request per KV head"
                 )
+            if single_tep16:
+                from .paged_verify_launch import QUERY_ROWS, compile_single_tep16
+
+                if (rows, kv_heads, heads_per_kv) != (QUERY_ROWS, 1, 4):
+                    raise ValueError("TP16 verification requires nine rows and four query heads")
+                single = compile_single_tep16(num_ctas)
+            else:
+                single = _compile(rows, False, kv_heads, num_ctas, heads_per_kv)
             nbytes = kv_heads * HEADS * num_ctas * MAX_QT * SLOT_BYTES + 2 * MAX_REQUESTS * 4
             return cls(
                 rows,
                 kv_heads,
                 heads_per_kv,
                 torch.empty(nbytes, device=device, dtype=torch.uint8),
-                _compile(rows, False, kv_heads, num_ctas, heads_per_kv),
+                single,
                 _compile(rows, True, kv_heads, num_ctas, heads_per_kv),
             )
 

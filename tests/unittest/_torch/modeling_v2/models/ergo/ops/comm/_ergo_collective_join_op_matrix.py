@@ -4,6 +4,7 @@
 
 import os
 from datetime import timedelta
+from unittest.mock import Mock
 
 import torch
 import torch.distributed as dist
@@ -128,6 +129,7 @@ def check_experts(plan, replicas):
         shared_norm = torch.linspace(0.8, 1.2, HIDDEN, device="cuda")
         args = (plan, expert_plan, xq, ids, weights)
         kw = {}
+        prefetch = Mock() if plan.ranks == 16 and replicas else None
         if (plan.ranks == 16 and t == 9) or (plan.ranks == 8 and t == 36):
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
@@ -135,8 +137,10 @@ def check_experts(plan, replicas):
                 shared.neg_()
             kw["shared_stream"] = side
         tail = (shared, shared_norm, *stream)
-        ergo_collective_experts.is_valid(*args, packed, *tail, **kw)
-        out = ergo_collective_experts(*args, packed, *tail, **kw)
+        ergo_collective_experts.is_valid(*args, packed, *tail, prefetch=prefetch, **kw)
+        out = ergo_collective_experts(*args, packed, *tail, prefetch=prefetch, **kw)
+        if prefetch is not None:
+            prefetch.assert_called_once_with()
         if replicas and plan.ranks == 16 and t == QUERY_ROWS:
             counters = plan.routed_counters
             assert counters is not None

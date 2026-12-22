@@ -43,6 +43,26 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert torch.equal(out, ref)
 
 
+@pytest.mark.parametrize("width", [512, 2048])
+def test_dependent_activation_graph_replay(width: int) -> None:
+    """Each activation must see the previous grid's stores on every replay."""
+    x = _rows(9, width, 17) * 0.125
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        scratch = x.clone()
+        op(scratch, enable_pdl=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            scratch.copy_(x)
+            op(scratch, enable_pdl=True)
+            op(scratch, enable_pdl=True)
+        for _ in range(3):
+            x.neg_()
+            graph.replay()
+            assert torch.equal(scratch, op.reference(op.reference(x)))
+
+
 def test_special_values_follow_torch() -> None:
     x = torch.tensor([[float("nan"), float("inf"), -float("inf"), -0.0]], dtype=BF16, device="cuda")
     out = op(x.clone())

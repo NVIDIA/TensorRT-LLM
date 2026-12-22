@@ -385,6 +385,18 @@ def _trap(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _tmem_fence_before(*, loc=None, ip=None):
+    """Order this thread's tcgen05 operations before publishing a barrier arrival."""
+    _asm(None, [], "tcgen05.fence::before_thread_sync;", "~{memory}", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _tmem_fence_after(*, loc=None, ip=None):
+    """Order this thread's tcgen05 operations after a barrier wait."""
+    _asm(None, [], "tcgen05.fence::after_thread_sync;", "~{memory}", loc=loc, ip=ip)
+
+
+@dsl_user_op
 def _griddepcontrol_wait(*, loc=None, ip=None):
     _asm(None, [], "griddepcontrol.wait;", "", loc=loc, ip=ip)
 
@@ -680,6 +692,7 @@ class ErgoRoutedExpertsKernel:
         if warp == _MMA_WARP:
             cute.arch.alloc_tmem(self.tmem_cols, st.tmem_holding_buf)
             cute.arch.relinquish_tmem_alloc_permit()
+            _tmem_fence_before()  # Publish the allocation through tmem_ready.
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(st.tmem_ready)
         # Everything below reads what earlier kernels wrote (ids, x).
@@ -999,6 +1012,7 @@ class ErgoRoutedExpertsKernel:
         full, empty = st.full.data_ptr(), st.empty.data_ptr()
         acc_full, acc_empty = st.acc_full.data_ptr(), st.acc_empty.data_ptr()
         cute.arch.mbarrier_wait(st.tmem_ready, 0)
+        _tmem_fence_after()  # The MMA warp can use the allocated columns.
         acc_ptr = cute.arch.retrieve_tmem_ptr(
             Float32, alignment=16, ptr_to_buffer_holding_addr=st.tmem_holding_buf
         )
@@ -1038,6 +1052,7 @@ class ErgoRoutedExpertsKernel:
             a = j % 2
             if j >= 2:
                 cute.arch.mbarrier_wait(acc_empty + a, ((j // 2) & 1) ^ 1)
+            _tmem_fence_after()  # Finish the epilogue's reads before reusing the accumulator.
             tAcc = tAcc_base[(None, None, None, a)]
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for _kk in cutlass.range(0, kt, 1, unroll=1):
@@ -1061,6 +1076,7 @@ class ErgoRoutedExpertsKernel:
             j += 1
             u += nctas
         cute.arch.mbarrier_wait(st.tmem_free, 0)
+        _tmem_fence_after()  # All epilogue warps have released their TMEM columns.
         cute.arch.dealloc_tmem(acc_ptr, self.tmem_cols)
 
     # ------------------------------------------------------------------ epilogue
@@ -1073,6 +1089,7 @@ class ErgoRoutedExpertsKernel:
         epi_n = self.epi_n
         acc_full, acc_empty = st.acc_full.data_ptr(), st.acc_empty.data_ptr()
         cute.arch.mbarrier_wait(st.tmem_ready, 0)
+        _tmem_fence_after()  # The epilogue warps can use the allocated columns.
         acc_ptr = cute.arch.retrieve_tmem_ptr(
             Float32, alignment=16, ptr_to_buffer_holding_addr=st.tmem_holding_buf
         )
@@ -1103,8 +1120,10 @@ class ErgoRoutedExpertsKernel:
             _e, rows, row0 = self._tile(rbase, c)
             a = j % 2
             cute.arch.mbarrier_wait(acc_full + a, (j // 2) & 1)
+            _tmem_fence_after()  # Read the accumulator after the MMA commit.
             cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, 0, a)], rAcc)
             cute.arch.fence_view_async_tmem_load()
+            _tmem_fence_before()  # Order the completed loads before signaling acc_empty.
             cute.arch.sync_warp()
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(acc_empty + a)
@@ -1125,6 +1144,7 @@ class ErgoRoutedExpertsKernel:
                     _red_release_add(done1_addr + Int64(c) * 4, Int32(1))
             j += 1
             u += nctas
+        _tmem_fence_before()  # Release the final reads through tmem_free.
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(st.tmem_free)
@@ -1258,15 +1278,19 @@ class DecodeExpertPlan:
     large: Callable
     num_sms: int
     local_experts: int
+    prefill: bool = False
 
     @classmethod
-    def build(cls, device: torch.device, local_experts: int) -> DecodeExpertPlan:
+    def build(
+        cls, device: torch.device, local_experts: int, *, prefill: bool = False
+    ) -> DecodeExpertPlan:
         with torch.cuda.device(device):
             return cls(
                 _compile_routed_experts(8, local_experts, 64),
                 _compile_routed_experts(16, local_experts, 512),
                 torch.cuda.get_device_properties(device).multi_processor_count,
                 local_experts,
+                prefill,
             )
 
     def routed_rows(

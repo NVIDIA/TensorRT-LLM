@@ -91,6 +91,16 @@ def dequantize_mxfp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor
     )
 
 
+def _prefill_tile(rows: int, top_k: int, num_experts: int) -> int:
+    """Cover the mean route count per global expert plus three standard deviations."""
+    mean = rows * top_k / num_experts
+    target = mean + 3.0 * mean**0.5
+    for tile in (8, 16, 32, 64):
+        if tile >= target:
+            return tile
+    return 128
+
+
 def routed_rows(
     x_q: torch.Tensor,
     x_sf: torch.Tensor,
@@ -108,6 +118,7 @@ def routed_rows(
     local_expert_offset: int,
     local_num_experts: int,
     enable_pdl: bool,
+    prefill: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The MoE kernel without its finalize: `(rows, expanded_to_permuted)`.
 
@@ -117,6 +128,70 @@ def routed_rows(
     """
     from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
     from flashinfer.tllm_enums import ActivationType, SfLayout
+
+    if prefill and x_q.shape[0] >= 256:
+        from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
+        from flashinfer.fused_moe.shared.inputs import (
+            alloc_trtllm_moe_output,
+            unpack_trtllm_moe_output,
+        )
+        from flashinfer.quantization.nvfp4_quantization_utils import NVFP4_4OVER6_CODE_FROM_ENV
+        from flashinfer.tllm_enums import RoutingInputMode
+
+        # The native launch accepts a per-call token tile. Keep its default GEMM configuration.
+        tokens, hidden = x_q.shape
+        tile = _prefill_tile(tokens, top_k, num_experts)
+        output = alloc_trtllm_moe_output(tokens, hidden, False, x_q.device)
+        result = get_trtllm_moe_sm100_module().moe_op.trtllm_fp4_block_scale_moe(
+            RoutingInputMode.UnpackedPrecomputed,
+            None,  # routing logits
+            topk_ids,
+            topk_weights,
+            None,  # routing bias
+            x_q,
+            x_sf,
+            fc1_w,
+            fc1_s.view(torch.float8_e4m3fn),
+            None,  # FC1 bias
+            None,  # LoRA delta
+            None,  # activation alpha
+            None,  # activation beta
+            None,  # activation clamp
+            fc2_w,
+            fc2_s.view(torch.float8_e4m3fn),
+            None,  # FC2 bias
+            scale_ones,
+            scale_ones,
+            scale_ones,
+            None,  # per-token scale
+            num_experts,
+            top_k,
+            0,  # fused shared experts
+            None,  # groups
+            None,  # top-k groups
+            intermediate_size,
+            local_expert_offset,
+            local_num_experts,
+            None,  # routed scaling factor
+            0,  # routing method for precomputed routes
+            False,  # leave the route rows separate
+            enable_pdl,
+            int(ActivationType.Relu2),
+            output,
+            [tile, -1],
+            True,  # normalize top-k probabilities (unused for precomputed routes)
+            None,  # routing replay
+            [],
+            [],
+            False,  # prepare routing metadata
+            None,  # valid hidden size
+            None,  # valid intermediate size
+            None,  # workspace
+            False,  # query workspace size
+            NVFP4_4OVER6_CODE_FROM_ENV,
+        )
+        rows, _, permutation = unpack_trtllm_moe_output(result, output, False, None, topk_weights)
+        return rows, permutation
 
     rows, _, expanded_to_permuted = trtllm_fp4_block_scale_routed_moe(
         topk_ids=(topk_ids, topk_weights),
@@ -455,6 +530,7 @@ class ErgoMxfp4Experts(OpWrapper):
                 local_expert_offset=local_expert_offset,
                 local_num_experts=local_num_experts,
                 enable_pdl=enable_pdl,
+                prefill=decode_plan is not None and decode_plan.prefill,
             )
         # The shared rows are first read when the combine appends them.
         if append_stream is not None:

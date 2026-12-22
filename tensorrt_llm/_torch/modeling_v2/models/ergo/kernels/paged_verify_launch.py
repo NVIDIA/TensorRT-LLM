@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepared single-token and linear verify attention for an SM103 TP8 decode rank."""
+"""Prepared single-token and linear verify attention for SM103 TP8 and TP16 decode ranks."""
 
 from __future__ import annotations
 
@@ -81,6 +81,79 @@ def validate_views(q, pages, out, table, lengths, max_batch, *, width: int = QUE
         raise ValueError("Operand exceeds the kernel int32 launch ABI")
 
 
+def _compile_read(width: int, ctas: int, heads_per_kv: int) -> Callable:
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings import driver
+
+    from .paged_attention_kernel import PagedGlobalAttentionKernel
+
+    z, i = cutlass.Int64(0), cutlass.Int32
+    stream = driver.CUstream(torch.cuda.current_stream().cuda_stream)
+    args = (
+        z,
+        i(1280),
+        z,
+        i(1024),
+        z,
+        i(1 << 20),
+        z,
+        i(4096),
+        i(2048),
+        z,
+        i(1),
+        z,
+        z,
+        cutlass.Float32(0.1),
+        i(8),
+        stream,
+    )
+    kernel = PagedGlobalAttentionKernel(width, 1, ctas, pdl=True, heads_per_kv=heads_per_kv)
+    return cute.compile(kernel, *args)
+
+
+def _read_args(q, pages, out, table, lengths, partials, counters, scale_log2):
+    import cutlass
+
+    i64, i32 = cutlass.Int64, cutlass.Int32
+    return (
+        i64(q.data_ptr()),
+        i32(q.stride(0)),
+        i64(out.data_ptr()),
+        i32(out.stride(0)),
+        i64(pages.data_ptr()),
+        i32(pages.shape[0] * PAGE),
+        i64(table.data_ptr()),
+        i32(table.stride(0)),
+        i32(table.stride(1)),
+        i64(lengths.data_ptr()),
+        i32(lengths.numel()),
+        i64(partials.data_ptr()),
+        i64(counters.data_ptr() if counters is not None else 0),
+        cutlass.Float32(scale_log2),
+        i32(8),
+    )
+
+
+def compile_single_tep16(ctas: int) -> Callable:
+    """Adapt the two-grid, four-head kernel to the single-request verification plan."""
+    from cuda.bindings import driver
+
+    read = _compile_read(QUERY_ROWS, ctas, 4)
+
+    def launch(q, pages, table, lengths, out, workspace, scale_log2) -> None:
+        if (
+            lengths.numel() != 1
+            or max(pages.shape[0] * PAGE, q.stride(0), out.stride(0), *table.stride()) >= 2**31
+        ):
+            raise ValueError("TP16 verification needs one request and int32 extents and strides")
+        args = _read_args(q, pages, out, table, lengths, workspace, None, scale_log2)
+        stream = torch.cuda.current_stream(q.device)
+        read(*args, driver.CUstream(stream.cuda_stream))
+
+    return launch
+
+
 @dataclass(frozen=True)
 class BoundVerify:
     """The owner keeps these static views unresized, and orders calls sharing workspace on one stream."""
@@ -108,10 +181,6 @@ class VerifyPlan:
     @classmethod
     def prepare(cls, device, max_batch):
         """Compile both decode widths; their ordered launches share one FP32 workspace."""
-        import cutlass
-        import cutlass.cute as cute
-        from cuda.bindings import driver
-
         with torch.cuda.device(device):
             if torch.cuda.is_current_stream_capturing() or torch.cuda.get_device_capability(
                 device
@@ -119,31 +188,9 @@ class VerifyPlan:
                 raise RuntimeError("Prepare on SM103 before capture")
             ctas = torch.cuda.get_device_properties(device).multi_processor_count
             shape = workspace_shape(ctas, max_batch)
-            from .paged_attention_kernel import PagedGlobalAttentionKernel
-
-            z, i = cutlass.Int64(0), cutlass.Int32
-            stream = driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
-            args = (
-                z,
-                i(1280),
-                z,
-                i(1024),
-                z,
-                i(1 << 20),
-                z,
-                i(4096),
-                i(2048),
-                z,
-                i(1),
-                z,
-                z,
-                cutlass.Float32(0.1),
-                i(8),
-                stream,
-            )
             return cls(
-                cute.compile(PagedGlobalAttentionKernel(1, 1, ctas, pdl=True), *args),
-                cute.compile(PagedGlobalAttentionKernel(QUERY_ROWS, 1, ctas, pdl=True), *args),
+                _compile_read(1, ctas, HEADS),
+                _compile_read(QUERY_ROWS, ctas, HEADS),
                 torch.empty(shape, dtype=torch.float32, device=device),
                 torch.zeros(2 * max_batch, dtype=torch.int32, device=device),
                 max_batch,
@@ -151,28 +198,18 @@ class VerifyPlan:
 
     def bind(self, q, pages, out, table, lengths, sm_scale, *, width: int = QUERY_ROWS):
         """Bind a static view, not its contents. Page IDs and lengths remain device inputs on replay."""
-        import cutlass
-
         validate_views(q, pages, out, table, lengths, self.max_batch, width=width)
         if q.device != self.partials.device or not math.isfinite(sm_scale) or sm_scale <= 0:
             raise ValueError("Invalid device or attention scale")
-        i64, i32 = cutlass.Int64, cutlass.Int32
-        args = (
-            i64(q.data_ptr()),
-            i32(q.stride(0)),
-            i64(out.data_ptr()),
-            i32(out.stride(0)),
-            i64(pages.data_ptr()),
-            i32(pages.shape[0] * PAGE),
-            i64(table.data_ptr()),
-            i32(table.stride(0)),
-            i32(table.stride(1)),
-            i64(lengths.data_ptr()),
-            i32(lengths.numel()),
-            i64(self.partials.data_ptr()),
-            i64(self.counters.data_ptr()),
-            cutlass.Float32(sm_scale * math.log2(math.e)),
-            i32(8),
+        args = _read_args(
+            q,
+            pages,
+            out,
+            table,
+            lengths,
+            self.partials,
+            self.counters,
+            sm_scale * math.log2(math.e),
         )
         return BoundVerify(
             self.single if width == 1 else self.verify,

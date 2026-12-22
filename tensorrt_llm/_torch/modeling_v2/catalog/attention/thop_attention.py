@@ -10,6 +10,7 @@ by static configuration, device, and thread.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Optional, Sequence
 
 import torch
@@ -354,6 +355,18 @@ class ThopAttention(OpWrapper):
     fallback): if the headers cannot be located, an explicit error naming the
     missing candidate paths is raised before Jitify initialization.
     """
+
+    def bind_context(
+        self, **fixed: object
+    ) -> Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]:
+        """Bind the arguments common to all layers of one live context step and window.
+
+        Pass the arguments of `__call__` except `q`, `output` and `local_layer_idx`.
+        Supply those three arguments to the returned callable at each layer.
+        """
+        if fixed.get("is_mla_enable") and fixed.get("q_lora_rank") is None:
+            raise ValueError("q_lora_rank must be an int for MLA; use 0 when there is no q-LoRA.")
+        return FallbackFmha.bind_context(**fixed)
 
     def __call__(
         self,

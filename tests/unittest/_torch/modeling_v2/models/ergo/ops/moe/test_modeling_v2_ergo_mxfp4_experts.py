@@ -259,6 +259,25 @@ def test_certified_cells(cell, certifying, expert_weights, request) -> None:  # 
     _check(out[:tokens], ref[:tokens], call_args, cell.why[:48])
 
 
+def test_prefill_tile_preserves_routed_experts(
+    expert_weights, _decode_expert_plans, monkeypatch
+) -> None:
+    """Compare the explicit EP16 tile with the default FlashInfer launch and check the dispatch."""
+    from dataclasses import replace
+
+    from flashinfer import fused_moe, mxfp8_quantize
+
+    plan = replace(_decode_expert_plans(16), prefill=True)
+    spec = dict(MODEL, tokens=256, local=16)
+    args, _ = _args(spec, _seed("prefill_tile"), expert_weights, rank=15, append=True)
+    with torch.inference_mode():
+        args[0] = mxfp8_quantize(args[0], False, enable_pdl=PDL)
+        expected = op(*args)
+        monkeypatch.setattr(fused_moe, "trtllm_fp4_block_scale_routed_moe", pytest.fail)
+        actual = op(*args, decode_plan=plan)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
 def test_step_with_no_local_route_is_all_zero(expert_weights) -> None:
     """One decode token whose experts are all on other ranks: the kernel is called with no
     route to run. With uniform routing that is about one decode step in ten on a given rank.
