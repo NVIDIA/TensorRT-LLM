@@ -152,6 +152,10 @@ def setup_case(tmp_path: Path) -> Case:
             "from . import sibling\nfrom ops import new, stable\n",
         ),
         (
+            "from typing import (\n    Any,\n    List,\n)\nfrom . import registrations\n",
+            "from typing import (\n    Any,\n    Dict,\n    List,\n    Optional)\n",
+        ),
+        (
             "register()\nfrom ops import old, stable\n",
             "from ops import stable, new\n",
         ),
