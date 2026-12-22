@@ -3535,7 +3535,7 @@ def _gdn_lean_selfcheck(core, conv_w, c: int, t: int, history: int, stride: int,
     promote_conv_and_advance_replay_triton(
         page.permute(1, 0, 2, 3), snaps, rows, acc, slots, num_accepted_tokens=acc,
         replay_pnat=meta[:, 0], replay_cache_buf_idx=meta[:, 1], dummy_request_mask=dummy,
-        replay_step_width=t, replay_history_size=history, replay_indices=replay,
+        step_width=t, replay_history_size=history, replay_indices=replay,
         position_source_is_token_count=True,
     )  # fmt: skip
     torch.cuda.synchronize(device)
