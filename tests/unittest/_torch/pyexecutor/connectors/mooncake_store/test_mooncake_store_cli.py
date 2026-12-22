@@ -693,6 +693,15 @@ def test_the_donor_refuses_a_tcp_pool(
     assert mooncake_binding == []
 
 
+def test_the_donor_refuses_the_egm_store(monkeypatch, pool_manifest, mooncake_binding):
+    # Its RDMA segment would join a pool that speaks nvlink.
+    monkeypatch.setenv("TLLM_MOONCAKE_STORE_EGM", "1")
+    with pytest.raises(ValueError, match="store_host_donor"):
+        with donor_module.donate_segment(f"file://{pool_manifest}", 1024**3):
+            pass
+    assert mooncake_binding == []
+
+
 def test_a_donor_without_a_shared_lock_directory_is_refused(
     monkeypatch, pool_manifest, mooncake_binding, ample_host_memory
 ):

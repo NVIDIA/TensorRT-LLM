@@ -1,0 +1,84 @@
+diff --git a/mooncake-store/include/offset_allocator/offset_allocator.h b/mooncake-store/include/offset_allocator/offset_allocator.h
+index 268de752..156a0945 100644
+--- a/mooncake-store/include/offset_allocator/offset_allocator.h
++++ b/mooncake-store/include/offset_allocator/offset_allocator.h
+@@ -24,10 +24,13 @@ using NodeIndex = uint32;
+ class OffsetAllocator;
+ class __Allocator;
+ 
++// SmallFloat size classes: 2^MANTISSA_BITS leaf bins per power of two
++// (upstream kvcache-ai/Mooncake#3787; 3 before).
++static constexpr uint32 MANTISSA_BITS = 4;
+ static constexpr uint32 NUM_TOP_BINS = 32;
+-static constexpr uint32 BINS_PER_LEAF = 8;
+-static constexpr uint32 TOP_BINS_INDEX_SHIFT = 3;
+-static constexpr uint32 LEAF_BINS_INDEX_MASK = 0x7;
++static constexpr uint32 BINS_PER_LEAF = 1u << MANTISSA_BITS;
++static constexpr uint32 TOP_BINS_INDEX_SHIFT = MANTISSA_BITS;
++static constexpr uint32 LEAF_BINS_INDEX_MASK = BINS_PER_LEAF - 1;
+ static constexpr uint32 NUM_LEAF_BINS = NUM_TOP_BINS * BINS_PER_LEAF;
+ 
+ struct OffsetAllocation {
+@@ -282,7 +285,7 @@ class __Allocator {
+     uint32 m_freeStorage;
+ 
+     uint32 m_usedBinsTop;
+-    uint8 m_usedBins[NUM_TOP_BINS];
++    uint16 m_usedBins[NUM_TOP_BINS];  // one bit per leaf bin
+     NodeIndex m_binIndices[NUM_LEAF_BINS];
+ 
+     std::vector<Node> m_nodes;
+diff --git a/mooncake-store/src/offset_allocator.cpp b/mooncake-store/src/offset_allocator.cpp
+index cfe526e3..ab8aaf34 100644
+--- a/mooncake-store/src/offset_allocator.cpp
++++ b/mooncake-store/src/offset_allocator.cpp
+@@ -54,10 +54,11 @@ inline uint32 tzcnt_nonzero(uint32 v) {
+ }
+ 
+ namespace SmallFloat {
+-static constexpr uint32 MANTISSA_BITS = 3;
+ static constexpr uint32 MANTISSA_VALUE = 1 << MANTISSA_BITS;
+ static constexpr uint32 MANTISSA_MASK = MANTISSA_VALUE - 1;
+-static constexpr uint64_t MAX_BIN_SIZE = 4026531840ull;  // 3.75GB
++// Largest bin value that fits uint32: 0b11111 << 27 for 4 bits (3.875 GiB).
++static constexpr uint64_t MAX_BIN_SIZE =
++    (uint64_t{1} << 32) - (uint64_t{1} << (31 - MANTISSA_BITS));
+ 
+ // Bin sizes follow floating point (exponent + mantissa) distribution (piecewise
+ // linear log approx) This ensures that for each size class, the average
+@@ -149,7 +150,7 @@ __Allocator::__Allocator(__Allocator&& other)
+       m_nodes(std::move(other.m_nodes)),
+       m_freeNodes(std::move(other.m_freeNodes)),
+       m_freeOffset(other.m_freeOffset) {
+-    memcpy(m_usedBins, other.m_usedBins, sizeof(uint8) * NUM_TOP_BINS);
++    memcpy(m_usedBins, other.m_usedBins, sizeof(m_usedBins));
+     memcpy(m_binIndices, other.m_binIndices, sizeof(NodeIndex) * NUM_LEAF_BINS);
+ 
+     other.m_nodes.clear();
+@@ -260,7 +261,7 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
+     // Bin empty?
+     if (m_binIndices[binIndex] == Node::unused) {
+         // Remove a leaf bin mask bit
+-        m_usedBins[topBinIndex] &= ~(1 << leafBinIndex);
++        m_usedBins[topBinIndex] &= ~(uint32{1} << leafBinIndex);
+ 
+         // All leaf bins empty?
+         if (m_usedBins[topBinIndex] == 0) {
+@@ -366,7 +367,7 @@ uint32 __Allocator::insertNodeIntoBin(uint32 size, uint32 dataOffset) {
+     // Bin was empty before?
+     if (m_binIndices[binIndex] == Node::unused) {
+         // Set bin mask bits
+-        m_usedBins[topBinIndex] |= 1 << leafBinIndex;
++        m_usedBins[topBinIndex] |= uint32{1} << leafBinIndex;
+         m_usedBinsTop |= 1 << topBinIndex;
+     }
+ 
+@@ -417,7 +418,7 @@ void __Allocator::removeNodeFromBin(uint32 nodeIndex) {
+         // Bin empty?
+         if (m_binIndices[binIndex] == Node::unused) {
+             // Remove a leaf bin mask bit
+-            m_usedBins[topBinIndex] &= ~(1 << leafBinIndex);
++            m_usedBins[topBinIndex] &= ~(uint32{1} << leafBinIndex);
+ 
+             // All leaf bins empty?
+             if (m_usedBins[topBinIndex] == 0) {

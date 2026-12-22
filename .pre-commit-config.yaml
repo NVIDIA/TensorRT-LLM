@@ -1593,8 +1593,9 @@ repos:
         args: ["-L", "Mor,ans,thirdparty,subtiles,PARD,pard,indx,therefrom,alog", "--skip", "ATTRIBUTIONS-*.md,*.svg", "--skip", "security_scanning/*", "--skip", "tensorrt_llm/_torch/visual_gen/jit_kernels/*"]
         # Also skip the reports NVSkills CI generates and signs under skills/<name>/:
         # their generated text (e.g. truncated findings) trips codespell, and any
-        # edit invalidates the signature.
-        exclude: '(scripts/attribution/data/cas/.*|^skills/[^/]+/(BENCHMARK|skill-card)\.md)$'
+        # edit invalidates the signature. The Mooncake patches are upstream C++ whose
+        # identifiers (e.g. NowNs) codespell misreads.
+        exclude: '(scripts/attribution/data/cas/.*|^skills/[^/]+/(BENCHMARK|skill-card)\.md|^3rdparty/patches/mooncake_.*\.patch)$'
 -   repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.9.4
     hooks:

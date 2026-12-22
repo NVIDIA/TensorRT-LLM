@@ -1,0 +1,383 @@
+diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
+index aa53a161..4fc7e6f5 100644
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -578,6 +578,17 @@ class MasterService {
+         const UUID& client_id, const std::vector<std::string>& keys,
+         const TenantId& tenant_id, ReplicaType replica_type);
+ 
++    /**
++     * @brief R1: like BatchEvictDiskReplica, but a LOCAL_DISK replica read
++     * within second_chance::kReadWindowNs (and not yet kept for that read)
++     * is kept and reported as OBJECT_HAS_LEASE; the caller re-queues it.
++     */
++    std::vector<tl::expected<void, ErrorCode>>
++    BatchEvictDiskReplicaSecondChance(const UUID& client_id,
++                                      const std::vector<std::string>& keys,
++                                      const TenantId& tenant_id,
++                                      ReplicaType replica_type);
++
+     /**
+      * @brief Start a copy operation
+      *
+@@ -1134,8 +1145,13 @@ class MasterService {
+     auto EvictDiskReplicaImpl(const UUID& client_id, const std::string& key,
+                               const TenantId& tenant_id,
+                               ReplicaType replica_type,
+-                              const ReplicaID* expected_replica_id)
++                              const ReplicaID* expected_replica_id,
++                              bool second_chance)
+         -> tl::expected<bool, ErrorCode>;
++    // R1: consecutive second-chance refusals (reset by any eviction) and a
++    // running total for the log.
++    std::atomic<uint32_t> second_chance_refusal_run_{0};
++    std::atomic<uint64_t> second_chance_kept_total_{0};
+     std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyImpl(
+         const std::vector<std::string>& keys, const TenantId& tenant_id,
+         bool grant_lease);
+diff --git a/mooncake-store/include/object_metadata.h b/mooncake-store/include/object_metadata.h
+index 7515cb08..d81d7d44 100644
+--- a/mooncake-store/include/object_metadata.h
++++ b/mooncake-store/include/object_metadata.h
+@@ -32,6 +32,7 @@
+ #include "master_metric_manager.h"
+ #include "mutex.h"
+ #include "object_part.h"
++#include "offset_second_chance.h"
+ #include "replica.h"
+ #include "tenant_id.h"
+ #include "types.h"
+@@ -153,6 +154,9 @@ struct ObjectMetadata {
+     // Replica IDs scope this action to the current write. PutEnd does not
+     // carry a generation token, so a stale End from the same client cannot
+     // otherwise be distinguished from the current write.
++    // R1: last read stamp and the read stamp that last bought a reprieve.
++    mutable int64_t last_read_ns GUARDED_BY(lock) = 0;
++    mutable int64_t reprieved_read_ns GUARDED_BY(lock) = 0;
+     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
+     const bool hard_pinned{false};  // immutable, set at creation
+     bool memory_cache_total_accounted{false};
+@@ -316,6 +320,24 @@ struct ObjectMetadata {
+         lease_->GrantReadLease(ttl);
+     }
+ 
++    // R1 second chance (offset_second_chance.h): stamp a read (get / exist /
++    // prefetch; DRAM and SSD hits alike). Per object, not per group.
++    void MarkRead() const {
++        SpinLocker locker(&lock);
++        last_read_ns = second_chance::NowNs();
++    }
++
++    // R1: true = keep the disk replica this time (one reprieve per read).
++    bool TakeDiskSecondChance(int64_t now_ns, uint32_t refusal_run) const {
++        SpinLocker locker(&lock);
++        if (!second_chance::ShouldKeep(now_ns, last_read_ns,
++                                       reprieved_read_ns, refusal_run)) {
++            return false;
++        }
++        reprieved_read_ns = last_read_ns;
++        return true;
++    }
++
+     // Whether the authoritative lease is expired.
+     bool IsLeaseExpired() const {
+         SpinLocker locker(&lock);
+diff --git a/mooncake-store/include/offset_second_chance.h b/mooncake-store/include/offset_second_chance.h
+new file mode 100644
+index 00000000..9f89536f
+--- /dev/null
++++ b/mooncake-store/include/offset_second_chance.h
+@@ -0,0 +1,99 @@
++#pragma once
++
++// R1: second-chance (CLOCK with a read window) eviction for the
++// offset_allocator SSD tier.
++//
++// Before: the offset backend evicts its FIFO head (oldest write) once the SSD
++// is full. The oldest data on disk are the first blocks of long, still-live
++// conversations, so one head eviction voids the whole prefix chain.
++// After: the backend asks the master to evict with the second-chance RPC.
++// The master keeps (refuses with OBJECT_HAS_LEASE) a key that was read
++// (get / exist / prefetch, i.e. DRAM *and* SSD hits; the backend only sees
++// SSD reads) within kReadWindowNs and has not already been kept for that
++// read. The backend re-queues a kept key at the FIFO tail (new seq, same
++// extent, no rewrite) and evicts the next candidate instead. Same bytes on
++// disk; only the eviction order changes.
++//
++// Termination: one reprieve per read stamp, so a key is kept again only if it
++// is read again; and the master forces an eviction after kMaxRefusalRun
++// consecutive refusals (all-hot fallback).
++//
++// Off by default: MOONCAKE_OFFSET_SECOND_CHANCE=1 in the SSD owner's
++// environment turns it on (read when each offset backend is constructed). The master
++// needs no flag: it protects only keys a client asks about through the
++// second-chance RPC; every other eviction (dangling-replica heal, bucket and
++// file backends) keeps the old unconditional RPC.
++
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include <strings.h>
++
++namespace mooncake::second_chance {
++
++// A read within this window protects a key from one eviction (desk T, fixed).
++inline constexpr int64_t kReadWindowNs =
++    std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::seconds(1200))
++        .count();
++
++// Consecutive master refusals after which the next candidate is evicted
++// anyway (~40 GB of 5 MB blocks).
++inline constexpr uint32_t kMaxRefusalRun = 8192;
++
++// Re-queue rounds the backend runs per offloaded key before it gives up for
++// that key (each round scans up to max_evict_per_offload candidates).
++inline constexpr int kMaxRequeueRounds = 8;
++
++inline constexpr const char* kEnvName = "MOONCAKE_OFFSET_SECOND_CHANCE";
++
++// Default OFF; "1", "true", "on", "yes" turn it on.
++inline bool EnabledFromValue(const char* v) {
++    if (v == nullptr || v[0] == '\0') return false;
++    return std::strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 ||
++           strcasecmp(v, "on") == 0 || strcasecmp(v, "yes") == 0;
++}
++
++inline bool EnabledFromEnv() { return EnabledFromValue(std::getenv(kEnvName)); }
++
++// Master decision for one key. last_read_ns = 0 means never read.
++// reprieved_read_ns is the read stamp that already bought a reprieve.
++inline bool ShouldKeep(int64_t now_ns, int64_t last_read_ns,
++                       int64_t reprieved_read_ns, uint32_t refusal_run) {
++    if (last_read_ns <= 0) return false;
++    if (refusal_run >= kMaxRefusalRun) return false;
++    if (reprieved_read_ns == last_read_ns) return false;
++    return now_ns - last_read_ns < kReadWindowNs;
++}
++
++inline int64_t NowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::system_clock::now().time_since_epoch())
++        .count();
++}
++
++// While an offset backend runs its eviction handler, the handler (FileStorage)
++// appends the keys the master kept here. Null = the caller cannot re-queue,
++// so the handler uses the unconditional RPC. Same thread only: the handler is
++// called synchronously from NotifyAndCommitPreparedEviction.
++inline thread_local std::vector<std::string>* tls_kept_keys = nullptr;
++
++class ScopedKeptKeysSink {
++   public:
++    explicit ScopedKeptKeysSink(std::vector<std::string>* sink)
++        : prev_(tls_kept_keys) {
++        tls_kept_keys = sink;
++    }
++    ~ScopedKeptKeysSink() { tls_kept_keys = prev_; }
++    ScopedKeptKeysSink(const ScopedKeptKeysSink&) = delete;
++    ScopedKeptKeysSink& operator=(const ScopedKeptKeysSink&) = delete;
++
++   private:
++    std::vector<std::string>* prev_;
++};
++
++}  // namespace mooncake::second_chance
+diff --git a/mooncake-store/include/rpc_service.h b/mooncake-store/include/rpc_service.h
+index 6abb3511..fda60928 100644
+--- a/mooncake-store/include/rpc_service.h
++++ b/mooncake-store/include/rpc_service.h
+@@ -429,6 +429,13 @@ class WrappedMasterService {
+         const UUID& client_id, const std::vector<std::string>& keys,
+         const std::string& tenant_id, ReplicaType replica_type);
+ 
++    // R1: second-chance variant (OBJECT_HAS_LEASE = kept, re-queue it).
++    std::vector<tl::expected<void, ErrorCode>>
++    BatchEvictDiskReplicaSecondChance(const UUID& client_id,
++                                      const std::vector<std::string>& keys,
++                                      const std::string& tenant_id,
++                                      ReplicaType replica_type);
++
+     bool KvEventsEnabled() const;
+     KvEventPublisher::Stats GetKvEventStats() const;
+ 
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index fdc34d8c..e3b5960e 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -2857,6 +2857,7 @@ bool MasterService::ReadExistence(const ObjectMetadata& metadata,
+         // refreshed.
+         metadata.GrantReadLease(
+             std::chrono::milliseconds(default_kv_lease_ttl_));
++        metadata.MarkRead();  // R1 second chance
+     }
+     return true;
+ }
+@@ -4552,6 +4553,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
+             results.emplace(key, std::move(replica_list));
+             metadata.GrantReadLease(
+                 std::chrono::milliseconds(default_kv_lease_ttl_));
++            metadata.MarkRead();  // R1 second chance
+         }
+     }
+ 
+@@ -4623,6 +4625,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
+     // when the client is reading it. Read path is group-agnostic: only the
+     // object's own lease is refreshed.
+     metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
++    metadata.MarkRead();  // R1 second chance (DRAM and SSD hits)
+ 
+     // Promotion-on-hit eligibility: only when no MEMORY replica is
+     // present but at least one LOCAL_DISK replica is. Decided here while
+@@ -6216,7 +6219,8 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
+                                          const std::string& key,
+                                          const TenantId& tenant_id,
+                                          ReplicaType replica_type,
+-                                         const ReplicaID* expected_replica_id)
++                                         const ReplicaID* expected_replica_id,
++                                         bool second_chance)
+     -> tl::expected<bool, ErrorCode> {
+     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+     MetadataAccessorRW accessor(this, object_id);
+@@ -6263,6 +6267,25 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
+         return false;
+     }
+ 
++    // R1 second chance: keep a LOCAL_DISK replica read within the window
++    // (once per read); the caller re-queues it at its FIFO tail.
++    if (second_chance && replica_type == ReplicaType::LOCAL_DISK &&
++        metadata.HasReplica(target_pred)) {
++        const uint32_t run =
++            second_chance_refusal_run_.load(std::memory_order_relaxed);
++        if (metadata.TakeDiskSecondChance(second_chance::NowNs(), run)) {
++            second_chance_refusal_run_.fetch_add(1, std::memory_order_relaxed);
++            const uint64_t kept = second_chance_kept_total_.fetch_add(
++                                      1, std::memory_order_relaxed) +
++                                  1;
++            LOG_EVERY_N(INFO, 10000)
++                << "[SecondChance] master kept " << kept
++                << " read-recent LOCAL_DISK key(s) so far";
++            return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
++        }
++        second_chance_refusal_run_.store(0, std::memory_order_relaxed);
++    }
++
+     if (enable_oplog_ && ordered_oplog_writer_) {
+         auto remaining =
+             BuildRemainingReplicaDescriptors(metadata, target_pred);
+@@ -6341,7 +6364,8 @@ auto MasterService::EvictDiskReplica(const UUID& client_id,
+                                      ReplicaType replica_type)
+     -> tl::expected<void, ErrorCode> {
+     auto result =
+-        EvictDiskReplicaImpl(client_id, key, tenant_id, replica_type, nullptr);
++        EvictDiskReplicaImpl(client_id, key, tenant_id, replica_type, nullptr,
++                             /*second_chance=*/false);
+     if (!result) {
+         return tl::make_unexpected(result.error());
+     }
+@@ -6355,7 +6379,8 @@ auto MasterService::EvictDiskReplicaIfCurrent(const UUID& client_id,
+                                               ReplicaID expected_replica_id)
+     -> tl::expected<bool, ErrorCode> {
+     return EvictDiskReplicaImpl(client_id, key, tenant_id, replica_type,
+-                                &expected_replica_id);
++                                &expected_replica_id,
++                                /*second_chance=*/false);
+ }
+ 
+ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
+@@ -6371,6 +6396,25 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchEvictDiskReplica(
+     return results;
+ }
+ 
++std::vector<tl::expected<void, ErrorCode>>
++MasterService::BatchEvictDiskReplicaSecondChance(
++    const UUID& client_id, const std::vector<std::string>& keys,
++    const TenantId& tenant_id, ReplicaType replica_type) {
++    assert(tenant_id.IsValid());
++    std::vector<tl::expected<void, ErrorCode>> results;
++    results.reserve(keys.size());
++    for (const auto& key : keys) {
++        auto r = EvictDiskReplicaImpl(client_id, key, tenant_id, replica_type,
++                                      nullptr, /*second_chance=*/true);
++        if (r) {
++            results.emplace_back();
++        } else {
++            results.push_back(tl::make_unexpected(r.error()));
++        }
++    }
++    return results;
++}
++
+ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
+     const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+     const std::string& src_segment,
+@@ -9256,6 +9300,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
+         // DRAM replica survives until the follow-up get() arrives.
+         metadata.GrantReadLease(
+             std::chrono::milliseconds(default_kv_lease_ttl_));
++        metadata.MarkRead();  // R1 second chance
+     }
+     return {};
+ }
+diff --git a/mooncake-store/src/rpc_service.cpp b/mooncake-store/src/rpc_service.cpp
+index a87ea646..b59f75d7 100644
+--- a/mooncake-store/src/rpc_service.cpp
++++ b/mooncake-store/src/rpc_service.cpp
+@@ -1502,6 +1502,45 @@ WrappedMasterService::BatchEvictDiskReplica(
+     return results;
+ }
+ 
++std::vector<tl::expected<void, ErrorCode>>
++WrappedMasterService::BatchEvictDiskReplicaSecondChance(
++    const UUID& client_id, const std::vector<std::string>& keys,
++    const std::string& tenant_id, ReplicaType replica_type) {
++    ScopedVLogTimer timer(1, "BatchEvictDiskReplicaSecondChance");
++    timer.LogRequest("client_id=", client_id, ", keys_count=", keys.size(),
++                     ", tenant_id=", tenant_id,
++                     ", replica_type=", replica_type);
++    MasterMetricManager::instance().inc_evict_disk_replica_requests();
++
++    auto results = WithRequestTenantBatch(
++        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
++                                               : TenantId::kDefaultValue,
++        keys.size(), [&](const TenantId& resolved_tenant_id) {
++            return master_service_.BatchEvictDiskReplicaSecondChance(
++                client_id, keys, resolved_tenant_id, replica_type);
++        });
++
++    // OBJECT_HAS_LEASE = kept by the second chance, not a failure.
++    size_t failure_count = 0, kept = 0;
++    for (size_t i = 0; i < results.size(); ++i) {
++        if (results[i].has_value()) continue;
++        if (results[i].error() == ErrorCode::OBJECT_HAS_LEASE) {
++            ++kept;
++            continue;
++        }
++        failure_count++;
++        LOG(WARNING) << "BatchEvictDiskReplicaSecondChance failed for key["
++                     << i << "] '" << keys[i]
++                     << "': " << toString(results[i].error());
++    }
++    if (failure_count > 0) {
++        MasterMetricManager::instance().inc_evict_disk_replica_failures();
++    }
++    timer.LogResponse("total=", results.size(), ", kept=", kept,
++                      ", failures=", failure_count);
++    return results;
++}
++
+ tl::expected<UUID, ErrorCode> WrappedMasterService::CreateCopyTask(
+     const std::string& key, const std::string& tenant_id,
+     const std::vector<std::string>& targets) {
+@@ -2125,6 +2164,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
+         &WrappedMasterService::EvictDiskReplica,
+         &WrappedMasterService::EvictDiskReplicaIfCurrent,
+         &WrappedMasterService::BatchEvictDiskReplica,
++        &WrappedMasterService::BatchEvictDiskReplicaSecondChance,
+         &WrappedMasterService::PollRemoveAll,
+         &WrappedMasterService::CreateCopyTask,
+         &WrappedMasterService::CreateMoveTask, &WrappedMasterService::QueryTask,
