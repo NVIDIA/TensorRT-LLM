@@ -65,6 +65,8 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import mbarrier_wait_acquire_cluster
+
 
 class WorkTileInfo(NamedTuple):
     """Which output tile this CTA processes.
@@ -1136,6 +1138,7 @@ class TgvGemmKernel:
         # ---- Wait for MMA to finish ----
         # Initial phase=0, it flips to 1 when MMA warp is done
         cute.arch.mbarrier_wait(mma_epilog_full_bar, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
         # Copy the accumulator from tensor memory to the epilogue registers.
         cute.copy(tiled_copy_t2r, tDtAcc, tDrAcc)
@@ -1143,6 +1146,7 @@ class TgvGemmKernel:
         # ---- Signal MMA warp that TMEM read is done ----
         # Wait for asynchronous tensor-memory reads before releasing the allocation.
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
         # Empty K partitions contribute zero to the split-K reduction.
         if cutlass.const_expr(self.split_k > 1):
@@ -1196,14 +1200,8 @@ class TgvGemmKernel:
             # must be ordered by a cluster-scope acquire: a relaxed cluster-scope wait
             # followed by an acquire fence restricted to shared::cluster. The fence
             # avoids the L1 invalidation that an acquire-qualified try_wait incurs.
-            while not prims.mbarrier_try_wait_parity(
-                dsmem_mailbox_mbar,
-                0,
-                scope=prims.MBarrierScope.CLUSTER,
-                order=prims.MemOrder.RELAXED,
-            ):
-                pass
-            prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+            mbarrier_wait_acquire_cluster(dsmem_mailbox_mbar, 0)
+
 
             # reduce: accumulate received shards with our own partial
             my_shard_start = split_rank * shard_ept
@@ -1227,6 +1225,13 @@ class TgvGemmKernel:
             acc_vec = tDrAcc.load().to(self.c_dtype)
             tDrC.store(acc_vec)
             cute.basic_copy_if(tDpC, tDrC, tDgC)
+
+
+TgvGemmKernel.kernel.set_name_prefix(
+    TgvGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ============================================================

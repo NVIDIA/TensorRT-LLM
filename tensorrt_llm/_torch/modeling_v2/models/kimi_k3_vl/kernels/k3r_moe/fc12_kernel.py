@@ -65,6 +65,7 @@ from cutlass.pipeline import (
 from cutlass.pipeline.sm90 import MbarrierArray
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline, release_accumulator
 from tensorrt_llm._torch.moe.kernels.rubin import manual_mma_128dp
 from tensorrt_llm._torch.utils import ActivationType
 
@@ -2981,7 +2982,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -5062,7 +5063,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 #
                 # Async arrive accumulator buffer empty.
                 #
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 #
@@ -5134,8 +5135,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             )
                         cute.arch.fence_proxy("async.shared", space="cta")
 
-                cute.arch.fence_view_async_tmem_load()
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 for m_iter_idx in cutlass.range(m_iter_cnt):
@@ -5826,3 +5826,10 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc1_c_major,
             fc2_c_major,
         )
+
+
+Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.kernel.set_name_prefix(
+    Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

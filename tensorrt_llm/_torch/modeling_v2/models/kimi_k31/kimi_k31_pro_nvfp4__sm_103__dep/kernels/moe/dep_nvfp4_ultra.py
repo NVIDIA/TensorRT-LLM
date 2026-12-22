@@ -11,6 +11,7 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Boolean, Int32, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.ptx_helpers import (
     red_add_relaxed_gpu_s32,
@@ -244,6 +245,7 @@ class UltraRoutedMainloop:
                 next_ab_pipeline_state.advance()
                 full_status = ab_pipeline.consumer_try_wait(ab_pipeline_state)
                 acc_pipeline.producer_acquire(acc_producer_state)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 if cutlass.const_expr(ring_retire_region is not None):
                     # Only lane zero releases the FC2 token block after its last operand read.
                     ring_retire_block = Int32(-1)

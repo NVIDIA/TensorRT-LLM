@@ -42,6 +42,7 @@ from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 from cutlass.pipeline import (
     Agent,
     CooperativeGroup,
@@ -1049,6 +1050,7 @@ class SmallMExpertEngine(PersistentMoeEngine):
             if g < u1:
                 kts = self.k1_tiles
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             tCtAcc = cute.make_tensor(tmem_ptr + acc_st.index * self.n_max, tCtAcc_fake.layout)
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for _kt in cutlass.range(kts, unroll=1):
@@ -1155,6 +1157,7 @@ class SmallMExpertEngine(PersistentMoeEngine):
                     if lane + 32 < rows:
                         w1 = self._slot_weight(ids_addr, wts_addr, t1, eg)
                 cute.arch.mbarrier_wait(acc_full + buf, (k // NUM_ACC) & 1)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 for ch in cutlass.range(nch, unroll=1):
                     self.load_acc(
                         tmem_ptr, tCtAcc_fake, tiled_copy_t2r, thr_copy_t2r, rAcc, buf, ch
@@ -1201,6 +1204,7 @@ class SmallMExpertEngine(PersistentMoeEngine):
                                     sfb,
                                 )
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, True)
             else:
@@ -1209,6 +1213,7 @@ class SmallMExpertEngine(PersistentMoeEngine):
                     if _ld_acquire_u32(zero_addr) >= gdx:
                         zeroed = Int32(1)
                 cute.arch.mbarrier_wait(acc_full + buf, (k // NUM_ACC) & 1)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 for ch in cutlass.range(nch, unroll=1):
                     self.load_acc(
                         tmem_ptr, tCtAcc_fake, tiled_copy_t2r, thr_copy_t2r, rAcc, buf, ch
@@ -1226,6 +1231,7 @@ class SmallMExpertEngine(PersistentMoeEngine):
                                 _mul_rn(rAcc[t], s),
                             )
                 cute.arch.fence_view_async_tmem_load()
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.mbarrier_arrive(acc_empty + buf)
                 self.free_unit(bar_id, epi_tid, q_full, slot, cnt_base, seg, False)
             k = k + EPI_GROUPS

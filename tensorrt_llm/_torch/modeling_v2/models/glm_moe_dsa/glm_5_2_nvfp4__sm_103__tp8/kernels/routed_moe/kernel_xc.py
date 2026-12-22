@@ -60,6 +60,12 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cutlass_dsl import Float32, Int32, Int64, Uint32
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    mbarrier_wait_acquire_cluster,
+    release_accumulator_warp,
+)
+
 from . import ptx
 from .kernel import (
     A_STAGE_BYTES,
@@ -506,7 +512,7 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
             tx_count=A_STAGE_BYTES + SFA_STAGE_BYTES,
             cta_layout_vmnk=cluster_layout_vmnk,
         )
-        acc_pipe = pipeline.PipelineUmmaAsync.create(
+        acc_pipe = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar.data_ptr(),
             num_stages=self.acc_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -1187,14 +1193,8 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
                     # not order the async-proxy reads below. A relaxed cluster-scope wait
                     # followed by an acquire fence restricted to shared::cluster orders them
                     # without the L1 invalidation an acquire-qualified try_wait incurs.
-                    while not prims.mbarrier_try_wait_parity(
-                        b_mbar + kb,
-                        0,
-                        scope=prims.MBarrierScope.CLUSTER,
-                        order=prims.MemOrder.RELAXED,
-                    ):
-                        pass
-                    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+                    mbarrier_wait_acquire_cluster(b_mbar + kb, 0)
+
                     ring.consumer_wait(ring_state)
                     cute.copy(
                         copy_s2t_sfa,
@@ -1228,14 +1228,8 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
             if rho < rounds:
                 # this round's FC2 operand: the four FC1 tiles of the cluster, released by
                 # the peers' cluster-scope arrivals (same wait form as the FC1 operand)
-                while not prims.mbarrier_try_wait_parity(
-                    b_mbar + B2_BAR + rho,
-                    0,
-                    scope=prims.MBarrierScope.CLUSTER,
-                    order=prims.MemOrder.RELAXED,
-                ):
-                    pass
-                prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+                mbarrier_wait_acquire_cluster(b_mbar + B2_BAR + rho, 0)
+
                 ptx.fence_proxy_async_shared()
                 if cutlass.const_expr(rho == 0):
                     if lane0:
@@ -1338,14 +1332,8 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
             # dumps B / SFB
             for k2 in cutlass.range_constexpr(FC1_KB):
                 # peers' bulk copies complete these barriers (same wait form as above)
-                while not prims.mbarrier_try_wait_parity(
-                    b_mbar + k2,
-                    0,
-                    scope=prims.MBarrierScope.CLUSTER,
-                    order=prims.MemOrder.RELAXED,
-                ):
-                    pass
-                prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+                mbarrier_wait_acquire_cluster(b_mbar + k2, 0)
+
             qt = warp_idx * 32 + lane
             if warp_idx > TMA_WARP:
                 qt = qt - 64
@@ -1479,6 +1467,8 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
                 cute.arch.fence_view_async_tmem_load()
                 if tidx == 0:
                     _stamp(tl, tl_s, XT_EPI_FC1_TMEM if rho == 0 else XT_EPI_FC1_TMEM_R1)
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+                cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     acc_pipe.consumer_release(acc_state)
                 acc_state.advance()
@@ -1559,9 +1549,7 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
                         Int32(tCtAcc_base[(None, None, None, acc_state.index)].iterator.toint())
                         + lane_off
                     )
-                    cute.arch.fence_view_async_tmem_load()
-                    with cute.arch.elect_one():
-                        acc_pipe.consumer_release(acc_state)
+                    release_accumulator_warp(acc_pipe, acc_state)
                     acc_state.advance()
                     for n in cutlass.range_constexpr(NTOK):
                         if ((mask >> Uint32(n)) & Uint32(1)) != Uint32(0):
@@ -1734,6 +1722,13 @@ class RoutedMoeExpertClusterKernel(RoutedMoeKernel):
                 ptx.sts_u8(hst + n * 32 + warp_idx * 8 + lane, byte)
             if lane == 0:
                 ptx.sts_u8(hst + HSTAGE_SF + n * 4 + warp_idx, sf)
+
+
+RoutedMoeExpertClusterKernel.kernel.set_name_prefix(
+    RoutedMoeExpertClusterKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 class RoutedMoeFinalizeKernel:

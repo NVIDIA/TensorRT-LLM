@@ -46,6 +46,7 @@ from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm import lamport_ar as _lam
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.comm.lamport_allgather import (
@@ -375,6 +376,7 @@ class HeadShardPushGemm(_ctgv.ChunkedTgvGemm):
             cute.make_layout((self.cta_m, self.cta_n), stride=(1, self.cta_m)),
         )
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute_ext.partition_and_copy(thr0, acc0, r0)
         for i in cutlass.range_constexpr(1, len(bounds) + 1):
             acci = tCtAcc[((None, None), 0, 0, i)]
@@ -383,6 +385,7 @@ class HeadShardPushGemm(_ctgv.ChunkedTgvGemm):
             cute.arch.fence_view_async_tmem_load()
             r0.store(r0.load() + ri.load())
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         if cutlass.const_expr(out_dtype == cutlass.Float32):
             cute_ext.partition_and_copy(thr0, r0, sD)
@@ -545,6 +548,13 @@ class HeadShardPushGemm(_ctgv.ChunkedTgvGemm):
             cute.arch.mbarrier_wait(bar_empty + stage, empty_phase)
             if stage == (DMA_Stage - 1):
                 empty_phase = empty_phase ^ 1
+
+
+HeadShardPushGemm.kernel.set_name_prefix(
+    HeadShardPushGemm.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.experimental.jit

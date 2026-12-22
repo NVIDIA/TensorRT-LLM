@@ -48,8 +48,12 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 import torch
 from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import nvvm as _nvvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
+from cutlass.experimental import primitives as prims
+
+from tensorrt_llm._torch.kernels.tmem_pipeline import mbarrier_wait_relaxed_cluster
 
 from .w4a8_moe_gemm import (
     _EPI_BAR,
@@ -581,7 +585,8 @@ class W4A8MoeKernel2Cta(W4A8MoeKernel):
                 n_sel = self._tile_n(Int32(tile_limit[c]) - c * self.n_tile)
                 a = j % AS
                 if j >= AS:
-                    cute.arch.mbarrier_wait(acc_empty + a, ((j // AS) & 1) ^ 1)
+                    mbarrier_wait_relaxed_cluster(acc_empty + a, ((j // AS) & 1) ^ 1)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 for vi in cutlass.range_constexpr(len(self.mma_ns)):
                     if n_sel == self.mma_ns[vi]:
                         g = self._mma_unit(vi, st, a_layout, b_layout, acc_ptr, a, sf, g)
@@ -696,7 +701,8 @@ class W4A8MoeKernel2Cta(W4A8MoeKernel):
             row0 = c * n_tile
             lim = Int32(tile_limit[c])
             a = j % AS
-            cute.arch.mbarrier_wait(acc_full + a, (j // AS) & 1)
+            mbarrier_wait_relaxed_cluster(acc_full + a, (j // AS) & 1)
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             for ch in cutlass.range_constexpr(n_chunks):
                 n0 = ch * epi_n
                 # chunks past the tile's limit hold no stored rows (the last load is kept: it orders the
@@ -706,9 +712,12 @@ class W4A8MoeKernel2Cta(W4A8MoeKernel):
                     cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, ch, a)], rAcc)
                 if cutlass.const_expr(ch == n_chunks - 1):
                     cute.arch.fence_view_async_tmem_load()
+                    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                     cute.arch.sync_warp()
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(acc_empty + a, Int32(0))
+                        cute.arch.mbarrier_arrive(
+                            acc_empty + a, Int32(0), relaxed=True, scope=_nvvm.MemScopeKind.CLUSTER
+                        )
                 if live:
                     if cutlass.const_expr(self.fc1):
                         self._epi_fc1_w(rAcc, tTR_cAcc, epi_base, rcp448, h_addr, h_sf_addr, row0 + n0, lim, mi,
@@ -759,6 +768,13 @@ class W4A8MoeKernel2Cta(W4A8MoeKernel):
             if w % 2 == 0:
                 _stg_u8(h_sf_addr + Int64(p) * (self.inter // SF_VEC) + mi * 2 + w // 2, sf)
         _bar_sync(_EPI_BAR, 128)
+
+
+W4A8MoeKernel2Cta.kernel.set_name_prefix(
+    W4A8MoeKernel2Cta.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def _s2t_copy_and_partition2(sSF: cute.Tensor, tSF: cute.Tensor):

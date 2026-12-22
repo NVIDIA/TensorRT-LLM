@@ -40,6 +40,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
@@ -1418,8 +1419,10 @@ class Mxfp8LowMGemmKernel:
         rAcc = cute.make_rmem_tensor(tTR_cAcc.shape, cutlass.Float32)
 
         cute.arch.mbarrier_wait(acc_full, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         cute.copy(tiled_t2r, tTR_tAcc, rAcc)
         cute.arch.fence_view_async_tmem_load()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(tmem_free)
@@ -2395,6 +2398,7 @@ class Mxfp8MidMGemmKernel:
                 byte_order = Int32(0x3276)
 
         cute.arch.mbarrier_wait(storage.acc_full, 0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         if cutlass.const_expr(S > 1):
             cute.arch.cluster_wait()
             cute.arch.fence_proxy("async.shared", space="cta")
@@ -2460,6 +2464,7 @@ class Mxfp8MidMGemmKernel:
                                 mbar_addr,
                                 c % S,
                             )
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.sync_warp()
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive(storage.tmem_free)
@@ -2932,6 +2937,7 @@ class Mxfp8MidPersistentGemmKernel:
             while nt < self.n_tiles:
                 if seg >= 1:
                     cute.arch.mbarrier_wait(storage.acc_empty, (seg & 1) ^ 1)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                 for kt in cutlass.range(self.kt_total, unroll=1):
                     a_stage = step % self.a_stages
@@ -2994,6 +3000,7 @@ class Mxfp8MidPersistentGemmKernel:
             nt = bidx
             while nt < self.n_tiles:
                 cute.arch.mbarrier_wait(storage.acc_full, seg & 1)
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 out_gmem = out_base + Int64(nt * MMA_M * 2)
                 cute.copy(
                     tiled_t2r,
@@ -3021,6 +3028,7 @@ class Mxfp8MidPersistentGemmKernel:
                                 rAcc[4 * c4 + 2 * pair],
                                 rAcc[4 * c4 + 2 * pair + 1],
                             )
+                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                 cute.arch.sync_warp()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(storage.acc_empty)

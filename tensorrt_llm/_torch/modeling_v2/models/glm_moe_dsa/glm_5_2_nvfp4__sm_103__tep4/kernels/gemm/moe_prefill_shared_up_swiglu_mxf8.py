@@ -51,6 +51,8 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline, release_accumulator
+
 from ..common import self_attn_prefill_act_quant_mxf8 as _quant
 from ..common.cuda_stream import raw_stream as _raw_stream
 from . import self_attn_prefill_projections_mxf8 as _proj
@@ -244,7 +246,7 @@ class GlmMxf8SwigluGemm(_proj.GlmMxf8Gemm):
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -835,8 +837,7 @@ class GlmMxf8SwigluGemm(_proj.GlmMxf8Gemm):
                     if cutlass.const_expr(self.overlapping_accum):
                         if subtile_idx == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
-                            cute.arch.fence_view_async_tmem_load()
-                            acc_pipeline.consumer_release(acc_consumer_state)
+                            release_accumulator(acc_pipeline, acc_consumer_state)
                             acc_consumer_state.advance()
 
                     #
@@ -898,7 +899,7 @@ class GlmMxf8SwigluGemm(_proj.GlmMxf8Gemm):
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(not self.overlapping_accum):
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
 
                 #
@@ -944,8 +945,8 @@ def compile_gemm(
             debug_coords=debug_coords,
             divmode=divmode,
         )
-        gemm.kernel_swiglu.set_name_prefix(
-            "glm52_ctx_proj_mxf8_shared_up_swiglu", remove_cutlass_symbol=True
+        GlmMxf8SwigluGemm.kernel_swiglu.set_name_prefix(
+            GlmMxf8SwigluGemm.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
         )
         mac = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
         _COMPILED[key] = cute.compile(

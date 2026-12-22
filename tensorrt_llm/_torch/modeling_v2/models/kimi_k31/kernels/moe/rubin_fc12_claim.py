@@ -83,6 +83,7 @@ from cutlass.cute.testing import assert_ as runtime_assert
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import make_accumulator_pipeline, release_accumulator
 from tensorrt_llm._torch.moe.kernels.rubin import manual_mma_128dp
 
 from .rubin_fc12_kernel import (
@@ -781,7 +782,7 @@ class RubinFc12UniformClaimKernel(Sm107BlockScaledContiguousGroupedGemmFusedFc12
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -2561,7 +2562,7 @@ class RubinFc12UniformClaimKernel(Sm107BlockScaledContiguousGroupedGemmFusedFc12
                 #
                 # Async arrive accumulator buffer empty.
                 #
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 #
@@ -2633,8 +2634,7 @@ class RubinFc12UniformClaimKernel(Sm107BlockScaledContiguousGroupedGemmFusedFc12
                             )
                         cute.arch.fence_proxy("async.shared", space="cta")
 
-                cute.arch.fence_view_async_tmem_load()
-                acc_pipeline.consumer_release(acc_consumer_state)
+                release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
                 for m_iter_idx in cutlass.range(m_iter_cnt):
@@ -2905,3 +2905,10 @@ class RubinFc12UniformClaimKernel(Sm107BlockScaledContiguousGroupedGemmFusedFc12
             tFC2BgSFB[(None, fc2_n_tile, None, fc2_expert)],
             fc2_k_tile_cnt,
         )
+
+
+RubinFc12UniformClaimKernel.kernel.set_name_prefix(
+    RubinFc12UniformClaimKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

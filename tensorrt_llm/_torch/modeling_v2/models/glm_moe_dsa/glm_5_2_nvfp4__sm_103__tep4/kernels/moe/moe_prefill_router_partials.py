@@ -181,6 +181,7 @@ def projection_kernel(
                 phase = ((tile_iteration - 2) // 2) % 2
                 while not prims.mbarrier_try_wait_parity(acc_empty.subview(slot), phase):
                     pass
+                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             acc_pointer = prims.TmemAddr.from_row_col(
                 prims.TmemAddr(tmem_raw).row_id,
                 prims.TmemAddr(tmem_raw).col_id + slot * tile_n,
@@ -221,6 +222,7 @@ def projection_kernel(
             phase = (tile_iteration // 2) % 2
             while not prims.mbarrier_try_wait_parity(acc_full.subview(slot), phase):
                 pass
+            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             row = ((work // split_k) // n_tiles) * tile_m + row_in_tile
             coord_n = ((work // split_k) % n_tiles) * tile_n
             for chunk in cutlass.range_constexpr(cute.ceil_div(tile_n, 64)):
