@@ -157,7 +157,9 @@ def _pick_nccl_rendezvous_host(
     to NCCL's 16-entry ``MAX_IFS`` limit,
     scans running ``AF_INET`` address records (including address labels such as
     ``eth0:1``) in kernel ``getifaddrs()`` order while preserving raw Linux name
-    bytes via surrogateescape, and matches against the full positive token list.
+    bytes via surrogateescape, and stops at the first running record matching
+    the positive token list (returning its address if routable unicast, or
+    falling back otherwise rather than scanning on to a later interface).
     As this TCPStore helper's policy, leading-``^`` exclusion lists are skipped
     because they do not name a positive interface to bind (NCCL applies exclusions).
     """
@@ -178,8 +180,8 @@ def _pick_nccl_rendezvous_host(
             if exact
             else any(name.startswith(tok) for tok in tokens)
         )
-        if matched and _parse_routable_unicast_ip(addr) is not None:
-            return addr
+        if matched:
+            return addr if _parse_routable_unicast_ip(addr) is not None else fallback()
     return fallback()
 
 

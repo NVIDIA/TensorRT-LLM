@@ -796,6 +796,15 @@ def test_nccl_mpi_bootstraps_use_nccl_socket_ifname_on_loopback_hosts(monkeypatc
         (None, b"d", None, (), "10.20.30.40", "10.20.30.40", None),
         (None, b"^lo,docker0", None, (), "10.20.30.40", "10.20.30.40", None),
         (None, b"\xff", None, (), "10.20.30.40", "10.20.30.40", None),
+        (
+            None,
+            b"eth",
+            None,
+            (),
+            "10.20.30.40",
+            "10.20.30.40",
+            ((b"eth0", "240.1.2.3"), (b"eth1", "10.0.0.45")),
+        ),
     ],
     ids=[
         "nccl_prefix_match",
@@ -821,6 +830,7 @@ def test_nccl_mpi_bootstraps_use_nccl_socket_ifname_on_loopback_hosts(monkeypatc
         "one_byte_nccl_control",
         "exclusion_list_control",
         "single_non_utf8_byte_control",
+        "nccl_non_routable_first_match_falls_back",
     ],
 )
 def test_nccl_selector_parsing_and_os_bytes(
