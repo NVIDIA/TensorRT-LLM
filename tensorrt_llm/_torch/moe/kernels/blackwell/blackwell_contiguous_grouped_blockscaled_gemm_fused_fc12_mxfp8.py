@@ -1040,12 +1040,9 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
     tiles; leave it disabled for workloads that benefit from caching weights.
     Scale-factor loads retain their default cache policy.
 
-    ``sparse_gather=True`` compiles the FC1 A gather as a dynamic-trip-count
-    loop that skips 16-row groups lying wholly beyond a tile's valid rows
-    (decode tiles with a few real rows per 128-row tile). Leave it False for
-    full tiles: that keeps the original statically unrolled loop, which is
-    faster when every group is live. The caller selects it per launch from
-    the routing (only one loop body is ever compiled).
+    ``sparse_gather=True`` skips fully padded 16-row groups in the FC1 A
+    gather. Tiles with every group active use the same unrolled loop as
+    dense gathers. Both loops zero-fill invalid rows in a partial group.
 
     Builds on Sm107BlockScaledContiguousGroupedGemmKernel (persistent tile
     scheduling, warp specialization, B-reuse, tcgen05.mma block-scale, TMA
@@ -3541,11 +3538,6 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                         ) and (tok != -1)
                         a_row_ids[i] = tok // self.topk if row_valid else cutlass.Int32(-1)
                     fc1_a_producer_state.reset_count()
-                    peek_fc1_a_empty_status = cutlass.Boolean(1)
-                    if fc1_a_producer_state.count < k_tile_cnt:
-                        peek_fc1_a_empty_status = fc1_a_pipeline.producer_try_acquire(
-                            fc1_a_producer_state
-                        )
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                         sfa_this_ktile = (k_tile % self.fc1_sfa_k_tiles_per_chunk) == 0
                         tma_expected_tx = cutlass.Int32(tma_a_tx)
@@ -3553,7 +3545,6 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             tma_expected_tx = cutlass.Int32(tma_a_tx + tma_sfa_tx)
                         fc1_a_pipeline.producer_acquire(
                             fc1_a_producer_state,
-                            peek_fc1_a_empty_status,
                             expected_tx=tma_expected_tx,
                         )
                         with cute.arch.elect_one():
@@ -3596,11 +3587,6 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                     )
                         fc1_a_pipeline.producer_commit(fc1_a_producer_state)
                         fc1_a_producer_state.advance()
-                        peek_fc1_a_empty_status = cutlass.Boolean(1)
-                        if fc1_a_producer_state.count < k_tile_cnt:
-                            peek_fc1_a_empty_status = fc1_a_pipeline.producer_try_acquire(
-                                fc1_a_producer_state
-                            )
                     tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                     tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
                     tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
@@ -3677,28 +3663,17 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                         )
 
                     fc1_a_producer_state.reset_count()
-                    peek_fc1_a_empty_status = cutlass.Boolean(1)
-                    if fc1_a_producer_state.count < k_tile_cnt:
-                        peek_fc1_a_empty_status = fc1_a_pipeline.producer_try_acquire(
-                            fc1_a_producer_state
-                        )
 
                     for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        fc1_a_pipeline.producer_acquire(
-                            fc1_a_producer_state, peek_fc1_a_empty_status
-                        )
+                        fc1_a_pipeline.producer_acquire(fc1_a_producer_state)
 
                         tFC1AgA_ktile = tFC1AgA[(None, None, fc1_a_producer_state.count)]
                         tFC1AsA_ktile = tFC1AsA_tiled[
                             (None, None, None, None, fc1_a_producer_state.index)
                         ]
 
-                        # Compile-time choice (``sparse_gather``): the original
-                        # statically unrolled loop (compile-time `i`, no per-group
-                        # guards) for full tiles, or the dynamic-trip-count loop that
-                        # skips wholly padded 16-row groups for decode tiles. Only one
-                        # body is traced, so neither variant pays for the other.
-                        if cutlass.const_expr(not (self.sparse_gather and self.a_dtype.width == 8)):
+                        # The group count is uniform across the CTA and constant for dense gathers.
+                        if a_num_loads == self.fc1_a_num_loads:
                             for i in range(self.fc1_a_num_loads):
                                 A_gmem_row_offset = A_gmem_thread_offset + cute.assume(
                                     a_token_offset_tensor[i] * tFC1AgA_ktile.layout[0].stride,
@@ -3758,60 +3733,39 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                         pred=a_predicate_slice,
                                     )
 
-                        # SFA for the same stage, issued by the same threads so
-                        # the single producer_commit below covers A and SFA. The
-                        # source is the first k_tile of the 16-byte chunk that
-                        # contains this k_tile (identity for NVFP4).
-                        if cutlass.const_expr(self.fc1_sfa_k_tiles_per_chunk == 1):
-                            sfa_chunk_k_tile = k_tile
-                        else:
-                            sfa_chunk_k_tile = (
-                                k_tile // self.fc1_sfa_k_tiles_per_chunk
-                            ) * self.fc1_sfa_k_tiles_per_chunk
-                        # The MMA warp only reads (packs) the SFA staging on
-                        # chunk-start k_tiles, so gather it only there. The
-                        # per-thread cp.async barrier arrival below is
-                        # unconditional, so the stage's arrival count is kept.
-                        # Each SFA gather is 32 scattered 16-byte rows per warp
-                        # (~30 L1TEX wavefronts), so this removes most of the
-                        # gather warps' L1TEX traffic on 128-deep K tiles.
-                        gather_sfa_now = cutlass.Boolean(1)
-                        if cutlass.const_expr(self.fc1_sfa_k_tiles_per_chunk > 1):
-                            gather_sfa_now = sfa_chunk_k_tile == k_tile
-                        for r in cutlass.range_constexpr(sfa_rows_per_thread):
-                            row_in_cta = tidx_in_warpgroup + r * sfa_gather_threads
-                            sfa_row_id = sfa_row_id_tensor[r]
-                            sfa_pred = cute.make_rmem_tensor(
-                                cute.make_layout((1,)), cutlass.Boolean
-                            )
-                            sfa_pred[0] = sfa_pred_tensor[r] and gather_sfa_now
-                            tFC1AgSFA_row = gFC1SFA_mkl[(sfa_row_id, None, 0, None, 0)]
-                            tFC1AgSFA_ktile = tFC1AgSFA_row[(None, sfa_chunk_k_tile)]
-                            tFC1AgSFA_slice = cute.make_tensor(
-                                tFC1AgSFA_ktile.iterator,
-                                layout=cute.make_layout((self.fc1_sfa_gather_elems,)),
-                            )
-                            tFC1AsSFA_slice = cute.make_tensor(
-                                sFC1SFA_tiled[
-                                    (row_in_cta, None, fc1_a_producer_state.index)
-                                ].iterator,
-                                cute.make_layout((self.fc1_sfa_gather_elems,)),
-                            )
-                            cute.copy_atom_call(
-                                sfa_atom_copy,
-                                tFC1AgSFA_slice,
-                                tFC1AsSFA_slice,
-                                pred=sfa_pred,
-                            )
+                        # Only the first K tile of a chunk reads SFA. Skip the copy entirely
+                        # on the other tiles, since a false copy predicate still zero-fills SMEM.
+                        # Every thread commits the stage below, even on a fully padded CTA.
+                        if k_tile % self.fc1_sfa_k_tiles_per_chunk == 0:
+                            for r in cutlass.range_constexpr(sfa_rows_per_thread):
+                                row_in_cta = tidx_in_warpgroup + r * sfa_gather_threads
+                                sfa_row_id = sfa_row_id_tensor[r]
+                                sfa_pred = cute.make_rmem_tensor(
+                                    cute.make_layout((1,)), cutlass.Boolean
+                                )
+                                sfa_pred[0] = sfa_pred_tensor[r]
+                                tFC1AgSFA_row = gFC1SFA_mkl[(sfa_row_id, None, 0, None, 0)]
+                                tFC1AgSFA_ktile = tFC1AgSFA_row[(None, k_tile)]
+                                tFC1AgSFA_slice = cute.make_tensor(
+                                    tFC1AgSFA_ktile.iterator,
+                                    layout=cute.make_layout((self.fc1_sfa_gather_elems,)),
+                                )
+                                tFC1AsSFA_slice = cute.make_tensor(
+                                    sFC1SFA_tiled[
+                                        (row_in_cta, None, fc1_a_producer_state.index)
+                                    ].iterator,
+                                    cute.make_layout((self.fc1_sfa_gather_elems,)),
+                                )
+                                cute.copy_atom_call(
+                                    sfa_atom_copy,
+                                    tFC1AgSFA_slice,
+                                    tFC1AsSFA_slice,
+                                    pred=sfa_pred,
+                                )
 
                         fc1_a_pipeline.producer_commit(fc1_a_producer_state)
 
                         fc1_a_producer_state.advance()
-                        peek_fc1_a_empty_status = cutlass.Boolean(1)
-                        if fc1_a_producer_state.count < k_tile_cnt:
-                            peek_fc1_a_empty_status = fc1_a_pipeline.producer_try_acquire(
-                                fc1_a_producer_state
-                            )
 
                     tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                     tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
@@ -4120,13 +4074,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                 mma_tile_coord_mnl[2],
                             )
 
-                # Peek (try_wait) B buffer empty for k_tile = prefetch_k_tile_cnt
                 fc1_b_producer_state.reset_count()
-                peek_fc1_b_empty_status = cutlass.Boolean(1)
-                if fc1_b_producer_state.count < k_tile_cnt:
-                    peek_fc1_b_empty_status = fc1_b_pipeline.producer_try_acquire(
-                        fc1_b_producer_state
-                    )
                 #
                 # Tma load loop
                 #
@@ -4140,7 +4088,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                 pf_k_tile,
                                 mma_tile_coord_mnl[2],
                             )
-                    fc1_b_pipeline.producer_acquire(fc1_b_producer_state, peek_fc1_b_empty_status)
+                    fc1_b_pipeline.producer_acquire(fc1_b_producer_state)
 
                     tFC1BgB_k = tFC1BgB_slice[(None, fc1_b_producer_state.count)]
                     tFC1BgSFB_k = tFC1BgSFB_slice[(None, fc1_b_producer_state.count)]
@@ -4168,13 +4116,7 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                         mcast_mask=sfb_full_mcast_mask,
                     )
 
-                    # Peek (try_wait) B buffer empty for k_tile + 1
                     fc1_b_producer_state.advance()
-                    peek_fc1_b_empty_status = cutlass.Boolean(1)
-                    if fc1_b_producer_state.count < k_tile_cnt:
-                        peek_fc1_b_empty_status = fc1_b_pipeline.producer_try_acquire(
-                            fc1_b_producer_state
-                        )
 
                 #
                 # Advance to next tile
@@ -4504,8 +4446,6 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                 sfa_s2t_bundle.sSF_compact[sfa_s2t_stage_coord],
                                 sfa_s2t_bundle.tSF_compact,
                             )
-                        if cutlass.const_expr(not self.use_2cta_instrs):
-                            release_gather_warp(fc1_a_pipeline, fc1_a_consumer_state)
                         self._mainloop_s2t_copies(b_stage_idx, sfb_s2t_bundle)
 
                         num_kblocks = cute.size(tCrA, mode=[2])
@@ -4529,6 +4469,8 @@ class Sm100BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             fc1_a_sync_transform_pipeline.consumer_release(
                                 a_sync_transform_consumer_state
                             )
+                        else:
+                            release_gather_warp(fc1_a_pipeline, fc1_a_consumer_state)
                         fc1_b_pipeline.consumer_release(fc1_b_consumer_state)
 
                     # Peek (try_wait) A / B / SFA buffer full for k_tile + 1.

@@ -3767,6 +3767,13 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
 
             while is_valid_tile:
                 gToken_ml_tile = gToken_ml[(None, tile_info[0])]
+                # Every K tile gathers scale factors from the same routed rows.
+                sfa_rows = cute.make_rmem_tensor((sfa_rows_per_thread,), cutlass.Int32)
+                for r in cutlass.range_constexpr(sfa_rows_per_thread):
+                    row = tidx_in_warpgroup + r * sfa_gather_threads
+                    tok = gToken_ml_tile[row]
+                    sfa_rows[r] = cutlass.max(tok, cutlass.Int32(0)) // self.topk
+
                 for i in range(self.fc1_a_num_loads):
                     token_ml_tile_offset = (tidx_in_warpgroup // 8) + i * 16
                     a_token_offset_tensor[i] = gToken_ml_tile[token_ml_tile_offset]
@@ -3838,10 +3845,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     # the single producer_commit below covers A and SFA.
                     for r in cutlass.range_constexpr(sfa_rows_per_thread):
                         row_in_cta = tidx_in_warpgroup + r * sfa_gather_threads
-                        tok = gToken_ml_tile[row_in_cta]
-                        sfa_row_id = (
-                            cutlass.Int32(-1) if tok == -1 else tok // self.topk
-                        )
+                        sfa_row_id = sfa_rows[r]
                         sfa_pred = cute.make_rmem_tensor(
                             cute.make_layout((1,)), cutlass.Boolean
                         )
@@ -5275,6 +5279,10 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             fc1_c_pipeline.producer_acquire()
                         self.epilog_sync_barrier.arrive_and_wait()
 
+                # TMA reads from shared memory, so MMA can now reuse TMEM.
+                release_accumulator(acc_pipeline, acc_consumer_state)
+                acc_consumer_state.advance()
+
                 # A readiness release must order the global intermediate, not
                 # merely permit sFC1C reuse. Therefore wait for full TMA S2G
                 # completion (no read=True), synchronize the epilogue warps,
@@ -5287,12 +5295,6 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             fc1_ready,
                             mma_tile_coord_mnl[0],
                         )
-
-                #
-                # Async arrive accumulator buffer empty.
-                #
-                release_accumulator(acc_pipeline, acc_consumer_state)
-                acc_consumer_state.advance()
 
                 #
                 # Advance to next tile
@@ -5379,11 +5381,12 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                     )
                                 ],
                             )
-                        cute.arch.fence_proxy("async.shared", space="cta")
 
                 release_accumulator(acc_pipeline, acc_consumer_state)
                 acc_consumer_state.advance()
 
+                # Publish all subtiles before the asynchronous row reduction.
+                cute.arch.fence_proxy("async.shared", space="cta")
                 for m_iter_idx in cutlass.range(m_iter_cnt):
                     permuted_row = (
                         tile_m_start
