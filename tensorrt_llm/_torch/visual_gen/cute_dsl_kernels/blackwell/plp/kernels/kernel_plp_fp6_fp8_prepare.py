@@ -32,7 +32,7 @@ from cutlass import Float32, Int32, Int64
 
 from ..constants import E4M3_MAX, HEAD_DIM, SCORE_STEPS, VALUE_ROWS
 from .common import select_ternary
-from .hadamard import lane_butterflies, thread_butterflies, two_group_hadamard_r2r
+from .hadamard import lane_butterflies, thread_butterflies
 from .kernel_plp_fp6_fp8 import BlackwellRotatedFp6Attention, BlackwellRotatedFp8Attention
 
 SCAN_ROWS = 256
@@ -251,7 +251,11 @@ def scan_peaks(
             values = vector(v.iterator + cute.assume(at, divby=8), 8).load().to(Float32)
             # The keys are scaled by their largest element after the same 128-channel Walsh
             # transform the packing applies (8 channels per lane, 16 lanes per row).
-            rotated = two_group_hadamard_r2r([keys[c] - kc[c] for c in range(8)], tid % 16)
+            rotated = lane_butterflies(
+                thread_butterflies([keys[c] - kc[c] for c in range(8)], packed=False),
+                tid % 16,
+                4,
+            )
             top = Float32(0.0)
             for c in cutlass.range_constexpr(8):
                 top = cute.arch.fmax(top, abs(rotated[c]))
@@ -341,9 +345,9 @@ def pack_query(
         offset = row_head * DIM + group * ROTATION
         vals = vector(q.iterator + cute.assume(offset, divby=8), ROTATION).load().to(Float32)
         if cutlass.const_expr(fp6):
-            rotated = lane_butterflies(thread_butterflies(vals), group, 3)
+            rotated = lane_butterflies(thread_butterflies(vals, ROTATION), group, 3)
         else:
-            rotated = thread_butterflies(vals)
+            rotated = thread_butterflies(vals, ROTATION)
         top = fragment_max(rotated)
         for shift in cutlass.range_constexpr(3):
             top = cute.arch.fmax(top, cute.arch.shuffle_sync_bfly(top, offset=1 << shift))

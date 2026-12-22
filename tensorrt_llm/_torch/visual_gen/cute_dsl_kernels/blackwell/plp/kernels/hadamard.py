@@ -28,23 +28,43 @@ from cutlass import Float32, Int32
 from ..constants import HEAD_DIM
 from .common import _flat, _pairs, _times
 
-# Values of a row in one thread for `thread_butterflies`.
-THREAD_VALUES = 16
 
+def thread_butterflies(values, count=None, packed: bool = True):
+    """Unnormalized Walsh-Hadamard transform of the `count` values that one thread holds in
+    registers. `count` is a power of two and is the length of `values` by default.
 
-def thread_butterflies(row):
-    """Unnormalized Walsh-Hadamard transform of the 16 values that one thread holds in registers."""
+    With `packed`, each instruction adds two pairs of values, and `count` is at least 4. Without
+    it, each instruction adds one pair. The results are the same. Which one is faster depends
+    on where the caller has its values: the packed instructions need them in adjacent registers.
+    """
+    if count is None:
+        count = len(values)
+    if not packed:
+        span = 1
+        while span < count:
+            nxt = list(values)
+            for start in range(0, count, 2 * span):
+                for i in range(start, start + span):
+                    nxt[i], nxt[i + span] = (
+                        values[i] + values[i + span],
+                        values[i] - values[i + span],
+                    )
+            values = nxt
+            span *= 2
+        return values
+    row = values
     values = []
-    for quad in range(0, THREAD_VALUES, 4):
+    for quad in range(0, count, 4):
         a, b, c, d = (row[quad + j] for j in range(4))
         sums = cute.arch.add_packed_f32x2((a, c), (b, d))
         diffs = cute.arch.add_packed_f32x2((a, c), (-b, -d))
         lo = cute.arch.add_packed_f32x2((sums[0], diffs[0]), (sums[1], diffs[1]))
         hi = cute.arch.add_packed_f32x2((sums[0], diffs[0]), (-sums[1], -diffs[1]))
         values.extend([lo[0], lo[1], hi[0], hi[1]])
-    for span in (4, 8):
+    span = 4
+    while span < count:
         next_values = []
-        for start in range(0, THREAD_VALUES, span * 2):
+        for start in range(0, count, span * 2):
             low, high = [], []
             for i in range(start, start + span, 2):
                 a = (values[i], values[i + 1])
@@ -54,6 +74,7 @@ def thread_butterflies(row):
             next_values.extend(low)
             next_values.extend(high)
         values = next_values
+        span *= 2
     return values
 
 
@@ -72,18 +93,6 @@ def lane_butterflies(values, lane, stages):
             )
         values = nxt
     return values
-
-
-def two_group_hadamard_r2r(values, lane):
-    """Unnormalized 128-channel Walsh-Hadamard transform of a row that 16 lanes hold as 8 channels
-    each: three stages in the thread, then four stages between the lanes."""
-    for span in (1, 2, 4):
-        nxt = list(values)
-        for start in range(0, 8, 2 * span):
-            for i in range(start, start + span):
-                nxt[i], nxt[i + span] = values[i] + values[i + span], values[i] - values[i + span]
-        values = nxt
-    return lane_butterflies(values, lane, 4)
 
 
 def hadamard_row_part(values, part: Int32):
