@@ -17,11 +17,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     check_adp_group_sampling_agreement,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2
-from tensorrt_llm._torch.pyexecutor.py_executor import (
-    PyExecutor,
-    _num_inflight_kv_sends,
-)
-from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _num_inflight_kv_sends
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as sampler_flashinfer
 from tensorrt_llm._torch.speculative import interface as spec_interface
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
