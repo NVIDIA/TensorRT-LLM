@@ -134,11 +134,19 @@ The TP8 worker receives one head per rank. Window recovery is optional for this 
 
 The mixed-storage route is limited to SM103 disaggregated Python NIXL workers with the
 native V2 manager, 32-token pages and standalone eight-token DSpark with block rejection
-and ancestral sampling. It selects a TP4/EP4 context worker on one four-GPU tray with
-breakable prefill, or a TP8/EP8 generation worker on two such trays with prefill graphs
-disabled. Use a single beam and a fixed draft length. Omit `draft_len_schedule`.
-The TP4 context worker supports at most 64 requests per batch. The TP8 generation
-worker supports at most 128. Keep the sequence length within the checkpoint limit.
+and ancestral sampling. Use a single beam and a fixed draft length. Omit
+`draft_len_schedule` and keep the sequence length within the checkpoint limit.
+
+| Worker | Attention | Expert parallel size | GB300 trays | Prefill graph | Maximum local batch |
+| --- | --- | --- | --- | --- | --- |
+| Context | TP4 | 4 | 1 | Breakable | 64 |
+| Generation | TP8 | 8 | 2 | Disabled | 128 |
+| Context | DP8 | 8 | 2 | Disabled | 32 |
+| Generation | DP16 | 16 | 4 | Disabled | 16 |
+
+An attention DP rank holds all eight KV heads for its own requests. Keep window
+recovery disabled for attention DP. Use the existing KV-aware routing policy on
+the context worker and size its host cache per rank.
 The loader selects the worker by role. An incompatible
 explicit request is rejected rather than silently falling back. These controls are scoped
 to Ergo: revisit them when the loader represents per-layer storage and recovery directly,

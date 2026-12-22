@@ -259,8 +259,11 @@ class ErgoCollectiveResidualKernel:
         scatter_bytes: int,
         local_offset: int,
         local_experts: int,
+        ranks: int,
         sum_out: bool = False,
     ):
+        assert ranks in (CTAS, 2 * CTAS)
+        self.ranks = ranks
         self.kind = kind
         self.nr = 1 if kind == KIND_ATTN else 2
         self.nph = 2 if kind == KIND_ATTN else 3
@@ -452,7 +455,7 @@ class ErgoCollectiveResidualKernel:
         rows_stride: Int32,
         grid: Int32,
     ):
-        W: cutlass.Constexpr = CTAS
+        W: cutlass.Constexpr = self.ranks
         NR: cutlass.Constexpr = self.nr
         NPH: cutlass.Constexpr = self.nph
         REGION: cutlass.Constexpr = self.region_bytes
@@ -626,9 +629,11 @@ class ErgoCollectiveResidualKernel:
                         hi = _add(hi, _hi(w))
                     sumw[4 * row + i] = _sanitize(_pack_bf16(lo, hi))
         else:
-            # ---- two-shot: unicast into owner rank `part`'s scatter slot [token][rank][row]; the owner sums
-            # and multicasts the sum into broadcast slot [cta][row] of every rank ----
-            peer = _ld_s64(peers + Int64(part) * Int64(8))
+            # On TP16 the first and second halves of each CTA send to ranks 2p and
+            # 2p+1. Only the owner of that half clears and polls its scatter slots.
+            owners_per_cta: cutlass.Constexpr = W // CTAS
+            owner = part * Int32(owners_per_cta) + tidx // Int32(THREADS // owners_per_cta)
+            peer = _ld_s64(peers + Int64(owner) * Int64(8))
             sc = (
                 Int64(n) * Int64(REGION)
                 + (Int64(tok) * Int64(W * NR)) * vb
@@ -658,7 +663,7 @@ class ErgoCollectiveResidualKernel:
             )
             for row in cutlass.range_constexpr(NR):
                 _st_v4(own + bclr + Int64(row) * vb, neg0, neg0, neg0, neg0)
-            if part == rank:
+            if owner == rank:
                 sclr = (
                     Int64(pq) * Int64(REGION)
                     + (Int64(tok) * Int64(W * NR)) * vb
