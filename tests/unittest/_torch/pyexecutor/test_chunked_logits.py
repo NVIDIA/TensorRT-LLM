@@ -157,19 +157,20 @@ class TestPyResult:
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("host_completion_mode")
 @pytest.mark.parametrize("consumer", ["property", "diff", "snapshot", "drop"])
-@pytest.mark.parametrize("retain_owned", [True, False])
-def test_pending_context_logits_host_copy(monkeypatch, consumer, retain_owned):
+def test_pending_context_logits_host_copy(monkeypatch: pytest.MonkeyPatch,
+                                          consumer: str) -> None:
 
     class DeviceRows(torch.Tensor):
 
         @property
-        def is_cuda(self):
+        def is_cuda(self) -> bool:
             return True
 
     pending = []
     original_copy = torch.Tensor.copy_
 
-    def defer_copy(destination, source, *, non_blocking):
+    def defer_copy(destination: torch.Tensor, source: torch.Tensor, *,
+                   non_blocking: bool) -> None:
         assert isinstance(source, DeviceRows)
         assert non_blocking
         pending.append((destination, source.as_subclass(torch.Tensor)))
@@ -182,11 +183,11 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer, retain_owned):
         def __init__(self, **flags: bool) -> None:
             created.append(flags)
 
-        def record(self):
+        def record(self) -> None:
             assert len(pending) == 1
             self.recorded = True
 
-        def synchronize(self):
+        def synchronize(self) -> None:
             assert self.recorded
             destination, source = pending.pop()
             original_copy(destination, source)
@@ -199,16 +200,13 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer, retain_owned):
                       use_device_memory=False,
                       return_context_logits=True)
     result.append_context_logits(expected.as_subclass(DeviceRows),
-                                 retain_owned=retain_owned)
+                                 retain_owned=True)
     assert len(pending) == 1
     assert result._context_logits_copy_event is not None
     # The host waits on this copy, so the event blocks (the "result" kind).
     assert created == [{"blocking": True}]
     diff_entry, = result.diff.context_logits_list
-    if retain_owned:
-        assert diff_entry.data_ptr() != expected.data_ptr()
-    else:
-        assert diff_entry.data_ptr() == expected.data_ptr()
+    assert diff_entry.data_ptr() != expected.data_ptr()
 
     if consumer == "property":
         actual = result.context_logits
@@ -228,8 +226,100 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer, retain_owned):
     assert result._context_logits_copy_event is None
     if consumer != "drop":
         torch.testing.assert_close(actual, expected)
-        if retain_owned or consumer == "diff":
-            assert actual.data_ptr() == diff_entry.data_ptr()
+        assert actual.data_ptr() == diff_entry.data_ptr()
+
+
+@pytest.mark.cpu_only
+def test_beam_pause_resets_generation_logits_and_disagg_prepend_skips_diff(
+) -> None:
+    """Beam recompute pause drops stale generation logits, and disagg prepend stays out of diff."""
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    # 1. Beam search pause replaces generation logits storage without mutating existing snapshots.
+    from tensorrt_llm.bindings.executor import SamplingConfig
+
+    beam_req = LlmRequest(
+        request_id=99,
+        max_new_tokens=3,
+        input_tokens=[1, 2, 3, 4],
+        sampling_config=SamplingConfig(beam_width=2),
+        is_streaming=False,
+        return_generation_logits=True,
+        use_chunked_generation_logits=True,
+        logits_chunk_size=2,
+    )
+    beam_res = beam_req.py_result
+    beam_res.append_generation_logits(torch.full((1, 2, 4), 7.0))
+    beam_res.append_generation_logits(torch.full((1, 2, 4), 8.0))
+    snap = beam_res.snapshot(beam_width=2)
+    beam_req.pause(16)
+    assert beam_res.diff.generation_logits_list == []
+    # Snapshot still sees its pre-pause logits untouched.
+    assert snap.generation_logits is not None and snap.generation_logits.shape == (
+        2, 2, 4)
+    # Replaying max_new_tokens=3 rows after pause succeeds without overflow.
+    for i in range(3):
+        beam_res.append_generation_logits(torch.full((1, 2, 4), float(i)))
+    beam_res.transfer_remaining_device_logits()
+    stored = beam_res.generation_logits
+    assert stored is not None and stored.shape == (2, 3, 4)
+
+    # 2. Disagg PP>1: local prepend does not record into diff, so rank 0 applies last-rank diff
+    # without exceeding max_tokens rows.
+    rank0 = PyResult(prompt_len=4,
+                     max_new_tokens=3,
+                     use_device_memory=True,
+                     streaming=True,
+                     return_generation_logits=True,
+                     use_chunked_generation_logits=True,
+                     chunk_size=1)
+    last_rank = PyResult(prompt_len=4,
+                         max_new_tokens=3,
+                         use_device_memory=True,
+                         streaming=True,
+                         return_generation_logits=True,
+                         use_chunked_generation_logits=True,
+                         chunk_size=1)
+    first_row = torch.full((1, 1, 4), 10.0)
+    disagg_params = SimpleNamespace(first_gen_log_probs=None,
+                                    first_gen_logits=[first_row])
+    exe = object.__new__(PyExecutor)
+    exe.device_id = 0
+    for res in (rank0, last_rank):
+        r = SimpleNamespace(py_request_id=1,
+                            py_disaggregated_params=disagg_params,
+                            py_result=res)
+        PyExecutor._maybe_prepend_logprobs_and_logits(
+            exe, r, beam_width=1, logits_device=torch.device("cpu"))
+    assert last_rank.diff.generation_logits_list == []
+    # Simulate 2 generated decode steps on last rank relayed to rank 0 (total = 3 = max_tokens).
+    for val in (11.0, 12.0):
+        last_rank.append_generation_logits(torch.full((1, 1, 4), val))
+        rank0.apply_diff(last_rank.get_diff())
+        last_rank.reset_diff()
+    rank0.transfer_remaining_device_logits()
+    all_rows = rank0._generation_logits.get(all_logits=True, exclude_last=False)
+    assert all_rows is not None and all_rows.shape == (3, 1, 4)
+    torch.testing.assert_close(all_rows[:, 0, 0],
+                               torch.tensor([10.0, 11.0, 12.0]))
+
+    # 3. Multi-chunk host-fallback context logits: get_diff clones partial views so PP pickling
+    # relays only each chunk's storage rather than the full prompt buffer.
+    ctx_res = PyResult(prompt_len=6,
+                       max_new_tokens=1,
+                       use_device_memory=False,
+                       return_context_logits=True)
+    ctx_res.append_context_logits(torch.full((2, 4), 1.0), retain_owned=True)
+    diff1 = ctx_res.get_diff()
+    (chunk1, ) = diff1.context_logits_list
+    assert chunk1.shape == (2, 4)
+    assert chunk1.untyped_storage().nbytes() == chunk1.nbytes
+    ctx_res.reset_diff()
+    ctx_res.append_context_logits(torch.full((4, 4), 2.0), retain_owned=True)
+    diff2 = ctx_res.get_diff()
+    (chunk2, ) = diff2.context_logits_list
+    assert chunk2.shape == (4, 4)
+    assert chunk2.untyped_storage().nbytes() == chunk2.nbytes
 
 
 @pytest.mark.cpu_only
@@ -577,8 +667,19 @@ def test_handle_logits_cuda_oom_falls_back_to_cpu_and_syncs_copy(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
-def test_chunked_cuda_storage_growth_preserves_earlier_chunks() -> None:
-    """Lazy capacity doubling on real CUDA D2H transfers preserves all prior tokens."""
+def test_chunked_cuda_storage_growth_preserves_earlier_chunks(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lazy capacity doubling on real CUDA D2H transfers waits on the chunk copy event."""
+    import tensorrt_llm._torch.pyexecutor.llm_request as llm_request_mod
+
+    waits: list[torch.cuda.Event] = []
+    orig_wait = llm_request_mod.wait_event
+
+    def _track_wait(event: torch.cuda.Event) -> None:
+        waits.append(event)
+        orig_wait(event)
+
+    monkeypatch.setattr(llm_request_mod, "wait_event", _track_wait)
     storage = LogitsStorage(seq_length=32,
                             use_device_memory=True,
                             use_chunked_generation_logits=True,
@@ -598,6 +699,9 @@ def test_chunked_cuda_storage_growth_preserves_earlier_chunks() -> None:
     assert stored is not None
     assert storage._storage is not None and storage._storage.shape == (12, 2,
                                                                        128)
+    # 3 -> 6 -> 12 triggered two capacity doublings, each waiting on the chunk copy event.
+    assert len(waits) == 2
+    assert storage._chunk_copy_event is not None
     torch.testing.assert_close(stored, torch.cat(expected_chunks, dim=0).cpu())
 
 

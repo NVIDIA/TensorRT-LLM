@@ -75,7 +75,7 @@ quantized or LoRA LM heads, locality partitioned heads, Gemma4 softcapping,
 Cohere2 scaling, or custom/model-specific logits processors.
 Unsupported configurations do not reserve the projection workspace. These paths
 retain their existing projection and CUDA graph selection behavior, while
-request logits storage still falls back to CPU memory on CUDA OOM. Eager
+request logits storage still falls back to CPU storage on CUDA OOM. Eager
 execution is required only when the bounded projection plan is active. The
 workspace bounds projection, gather-output and dtype-conversion storage; it does
 not guarantee that model activations, sampling outputs, or unrelated runtime
