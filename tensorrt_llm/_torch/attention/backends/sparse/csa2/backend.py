@@ -1467,7 +1467,7 @@ class CSA2FlashInfer(CSA2ComputeCapabilities):
         unprotected: list[tuple[dict, tuple]] = []
         for cache in (self._plans, self._paged_plans):
             for previous, cached in cache.items():
-                if previous != key and previous[1:] == key[1:] and not cached.protected:
+                if previous[1:] == key[1:] and not cached.protected:
                     unprotected.append((cache, previous))
         if len(unprotected) >= max_unprotected:
             for cache, previous in unprotected:

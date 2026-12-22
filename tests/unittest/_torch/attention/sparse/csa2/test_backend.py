@@ -4195,6 +4195,11 @@ def test_flashinfer_shared_plans_bound_eager_context_and_keep_protected(monkeypa
     assert helper._paged_plans[key(3)] is captured
     assert helper._paged_plans[key(1)] is generation
     assert plans == [3, 1, 6, 7, 2, 4, 5]
+    # Same-key unprotected entry in the other cache counts toward _MAX_UNPROTECTED_PLANS.
+    phase(8, contexts=0)
+    assert set(helper._paged_plans) == {key(3), key(1), key(5), key(8)}
+    helper._evict_unprotected_plans(key(5), max_unprotected=CSA2FlashInfer._MAX_UNPROTECTED_PLANS)
+    assert set(helper._paged_plans) == {key(3), key(1)}
     assert seen_workspaces and all(
         ws.nbytes == CSA2FlashInfer._FLOAT_WORKSPACE_PLACEHOLDER_BYTES for ws in seen_workspaces
     )
