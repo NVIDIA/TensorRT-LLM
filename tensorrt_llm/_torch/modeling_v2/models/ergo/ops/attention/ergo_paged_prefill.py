@@ -13,6 +13,10 @@ class ErgoPagedPrefill(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
+        Cell(
+            why="attention DP over two cached prefixes",
+            spec=dict(q=(7, 31), kv=(68, 98), kv_heads=8),
+        ),
         Cell(why="TP16 page boundary", spec=dict(q=(16, 17), kv=(32, 65), group=4)),
         Cell(
             why="a one-row suffix whose two keys distinguish BF16 from E4M3 queries",
@@ -92,7 +96,7 @@ class ErgoPagedPrefill(OpWrapper):
         assert (
             k.shape == v.shape
             and k.ndim == 4
-            and k.size(1) in (1, 2)
+            and k.size(1) in (1, 2, 8)
             and k.shape[2:] == (32, 128)
             and k.is_contiguous()
             and v.is_contiguous()
@@ -100,7 +104,7 @@ class ErgoPagedPrefill(OpWrapper):
         assert (
             q.ndim == 3
             and q.shape[2] == 128
-            and (k.size(1), q.size(1)) in ((1, 4), (1, 8), (2, 16))
+            and (k.size(1), q.size(1)) in ((1, 4), (1, 8), (2, 16), (8, 64))
             and out.shape == q.shape
             and out.is_contiguous()
         )

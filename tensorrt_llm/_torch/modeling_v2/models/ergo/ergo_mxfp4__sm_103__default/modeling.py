@@ -536,7 +536,7 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
             policy.require_unprotected_rows(md)
         if isinstance(target, _PagedPrefillTarget):
             return target.prepare(md, spec_metadata, nullcontext((0,) * md.num_contexts))
-        if isinstance(target, _AggregateTarget) and is_in_breakable_cuda_graph():
+        if isinstance(target, _StagedTarget) and is_in_breakable_cuda_graph():
             return target.prepare(md, spec_metadata)
         return nullcontext()
 
@@ -1085,8 +1085,8 @@ def _breakable_prefill(feature: PrefillCudaGraph) -> bool:
 
 
 @PrefillCudaGraph.supported(when=_breakable_prefill)
-class _AggregateTarget(_Target):
-    """Bind aggregate global pages once per step, outside a replayed prefill body."""
+class _StagedTarget(_Target):
+    """Bind global pages once per step, outside any replayed prefill body."""
 
     def __init__(
         self,
@@ -1099,7 +1099,7 @@ class _AggregateTarget(_Target):
     ) -> None:
         super().__init__(core, layers, tp_sum, decode=decode)
         self._pages = pages
-        self._replay = None if decode else PrefillAttentionReplay()
+        self._replay = None if decode or core.attention_dp else PrefillAttentionReplay()
 
     def _step_attention(self, md: TrtllmAttentionMetadata) -> tuple[Callable, Callable]:
         pages = self._pages
@@ -1350,7 +1350,7 @@ class ModelingV2ErgoMxfp4Sm103Default(
         self.model.post_load_weights()
 
 
-class _BreakableCore(ErgoMxfp4DefaultModelingV2):
+class _StagedCore(ErgoMxfp4DefaultModelingV2):
     def __init__(self, model_config: ModelConfig, *, mixed_global: bool):
         super().__init__(model_config)
         self._mixed_global = mixed_global
@@ -1370,27 +1370,27 @@ class _BreakableCore(ErgoMxfp4DefaultModelingV2):
                 self.w["final_norm"].device,
                 self.dims.heads_kv,
             )
-        self._prefill = _AggregateTarget(self, layers, tp_sum, decode=False, pages=pages)
-        self._decode = _AggregateTarget(self, layers, tp_sum, decode=True, pages=pages)
+        self._prefill = _StagedTarget(self, layers, tp_sum, decode=False, pages=pages)
+        self._decode = _StagedTarget(self, layers, tp_sum, decode=True, pages=pages)
 
 
 class ModelingV2ErgoBreakablePrefill(ModelingV2ErgoMxfp4Sm103Default):
     """Two-tray BF16 DSpark with live prefill attention breaks."""
 
-    step_targets = (_AggregateTarget,)
+    step_targets = (_StagedTarget,)
     supports_prefill_cuda_graph = True
 
     @staticmethod
-    def _build_decoder(model_config: ModelConfig) -> _BreakableCore:
-        return _BreakableCore(model_config, mixed_global=False)
+    def _build_decoder(model_config: ModelConfig) -> _StagedCore:
+        return _StagedCore(model_config, mixed_global=False)
 
 
 class ModelingV2ErgoMixedGlobalKV(ModelingV2ErgoBreakablePrefill):
     """Aggregate DSpark with BF16 queries and E4M3 global target KV."""
 
     @staticmethod
-    def _build_decoder(model_config: ModelConfig) -> _BreakableCore:
-        return _BreakableCore(model_config, mixed_global=True)
+    def _build_decoder(model_config: ModelConfig) -> _StagedCore:
+        return _StagedCore(model_config, mixed_global=True)
 
 
 class ModelingV2ErgoMxfp4Sm103Paged(ModelingV2ErgoMxfp4Sm103Default):
@@ -1454,6 +1454,18 @@ class ModelingV2ErgoMxfp4Sm103Paged(ModelingV2ErgoMxfp4Sm103Default):
             )
 
         return ErgoMxfp4DefaultModelingV2(model_config, prepare_global_attention=prepare)
+
+
+class ModelingV2ErgoPagedAttentionDP(ModelingV2ErgoMxfp4Sm103Paged):
+    """Disaggregated worker with a complete set of global KV heads on each DP rank."""
+
+    step_targets = (_StagedTarget,)
+
+    @staticmethod
+    def _build_decoder(model_config: ModelConfig) -> _StagedCore:
+        if not model_config.mapping.enable_attention_dp:
+            raise ValueError("Paged attention DP requires all KV heads on each rank")
+        return _StagedCore(model_config, mixed_global=True)
 
 
 class ModelingV2ErgoMxfp4Sm103PagedRecovery(ModelingV2ErgoMxfp4Sm103Paged):

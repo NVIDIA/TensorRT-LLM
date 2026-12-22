@@ -1045,8 +1045,10 @@ class PagedVerifyPlan:
     ) -> "PagedVerifyPlan":
         if heads_per_kv != HEADS and (kv_heads, heads_per_kv) != (1, 4):
             raise ValueError("Four queries per KV head require one local KV head")
-        if rows not in (1, 9) or kv_heads not in (1, 2) or device.type != "cuda":
-            raise ValueError("paged verification requires one or nine rows and one or two KV heads")
+        if rows not in (1, 9) or kv_heads not in (1, 2, 8) or device.type != "cuda":
+            raise ValueError(
+                "paged verification requires one or nine rows and one, two or eight KV heads"
+            )
         with torch.cuda.device(device):
             if (
                 torch.cuda.get_device_capability() != (10, 3)
@@ -1054,6 +1056,10 @@ class PagedVerifyPlan:
             ):
                 raise ValueError("prepare paged verification on SM103 before graph capture")
             num_ctas = torch.cuda.get_device_properties(device).multi_processor_count // kv_heads
+            # An attention-DP worker has all eight KV heads. Issue two waves on SM103
+            # so every head can serve all 32 requests in the partition scan.
+            if kv_heads == 8:
+                num_ctas *= 2
             if num_ctas < MAX_REQUESTS:
                 raise ValueError(
                     "paged verification needs at least one CTA per request per KV head"

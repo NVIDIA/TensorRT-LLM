@@ -150,9 +150,24 @@ def _validate_paged_worker(
     graph = args.prefill_cuda_graph_backend.value
     prefill = role == "context" and (mapping.world_size, nodes, graph) == (4, 1, "breakable")
     decode = role == "generation" and (mapping.world_size, nodes, graph) == (8, 2, "disabled")
-    if (
-        mapping.enable_attention_dp
-        or mapping.tp_size != mapping.world_size
+    if mapping.enable_attention_dp:
+        # Each DP rank holds all heads. Only the prefill worker may admit mixed
+        # context requests. Neither worker captures a breakable prefill graph.
+        context_dp = role == "context" and (mapping.world_size, nodes) == (8, 2)
+        generation_dp = role == "generation" and (mapping.world_size, nodes) == (16, 4)
+        if (
+            graph != "disabled"
+            or not (context_dp or generation_dp)
+            or mapping.gpus_per_node != 4
+            or mapping.tp_size != mapping.world_size
+            or recover
+        ):
+            raise NoTarget(
+                "Paged attention DP requires a DEP8 context or DEP16 generation worker "
+                "with prefill graphs and window recovery disabled"
+            )
+    elif (
+        mapping.tp_size != mapping.world_size
         or mapping.gpus_per_node != 4
         or not (prefill or decode)
     ):
@@ -162,8 +177,15 @@ def _validate_paged_worker(
 
     # The loader resolves the model once for defaults before it sets the serving limits.
     if config.max_batch_size is not None:
-        kv_heads = cfg.num_key_value_heads // mapping.attn_tp_size
-        if not 0 < config.max_batch_size * kv_heads <= MAX_UNITS:
+        tp = 1 if mapping.enable_attention_dp else mapping.attn_tp_size
+        kv_heads = cfg.num_key_value_heads // tp
+        if mapping.enable_attention_dp:
+            # The context rank can stage 32 histories and partitions generation into
+            # independent request groups. Decode uses up to 128 request/head pairs.
+            limit = 32 if role == "context" else MAX_UNITS // kv_heads
+            if not 0 < config.max_batch_size <= limit:
+                raise NoTarget(f"Paged attention DP requires max_batch_size in [1, {limit}]")
+        elif not 0 < config.max_batch_size * kv_heads <= MAX_UNITS:
             raise NoTarget(f"Paged Ergo requires max_batch_size in [1, {MAX_UNITS // kv_heads}]")
     if config.max_seq_len is not None and not 0 < config.max_seq_len <= cfg.max_position_embeddings:
         raise NoTarget("Paged Ergo requires max_seq_len within the checkpoint position limit")
@@ -690,6 +712,10 @@ def route(
     if not unmet:
         if paged:
             _validate_paged_worker(model_config, llm_args, nodes, recover)
+            if mapping.enable_attention_dp:
+                from .ergo_mxfp4__sm_103__default.modeling import ModelingV2ErgoPagedAttentionDP
+
+                return ModelingV2ErgoPagedAttentionDP
             if recover:
                 from .ergo_mxfp4__sm_103__default.modeling import (
                     ModelingV2ErgoMxfp4Sm103PagedRecovery,
