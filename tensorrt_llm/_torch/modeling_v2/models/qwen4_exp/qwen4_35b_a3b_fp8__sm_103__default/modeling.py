@@ -348,7 +348,6 @@ from ..ops.moe.moe_front_router_quant__decode import moe_front_router_quant
 from ..ops.moe.moe_prefill_grouped__prefill import GEOMETRIES as _MOE_PREFILL_GROUPED_GEOMETRIES
 from ..ops.moe.moe_prefill_grouped__prefill import (
     moe_fin_hc_rstd_covers,
-    moe_fin_hc_rstd_ready,
     moe_prefill_grouped,
     moe_prefill_grouped_hc_inject_rstd,
     warm_moe_fin_hc_rstd,
@@ -1360,7 +1359,6 @@ class Qwen435bA3bFp8Core(DecoderModel):
         self._side_fork: torch.cuda.Event | None = None
         self._side_join: torch.cuda.Event | None = None
         self.tp_sum = None
-        self.tp_sum_lamport = None
         self.out_proj_tp_sum = None
         self.moe_tpb_lamport = None
         self.expert_sum = None
@@ -1821,7 +1819,7 @@ class Qwen435bA3bFp8Core(DecoderModel):
                 return mnnvl_tp_sum(x, **mnnvl)
             return ipc_sum(x)
 
-        lam = self.tp_sum_lamport = _tp_sum_lamport(self, stock_sum)
+        lam = _tp_sum_lamport(self, stock_sum)
         if lam is None:
             return stock_sum
 
@@ -3375,14 +3373,7 @@ def _use_moe_fin_hc_rstd(core, x, hc, inject, experts: _weights.ExpertWindow) ->
     if not _use_prefill_grouped(core, rows):
         return False
     geom = getattr(core, "prefill_grouped_geom", _MOE_PREFILL_GROUPED_GEOMETRIES[0])
-    if not moe_fin_hc_rstd_covers(geom, hc, inject, core.hc_count):
-        return False
-    if moe_fin_hc_rstd_ready(x.device, geom):
-        return True
-    if torch.cuda.is_current_stream_capturing():
-        return False
-    warm_moe_fin_hc_rstd(x.device, geom)
-    return True
+    return moe_fin_hc_rstd_covers(geom, hc, inject, core.hc_count)
 
 
 def _moe_block_hc_inject_rstd(
@@ -3663,30 +3654,6 @@ def _attention_rope(core, proj, index_scratch, L, pos3, pos, theta=None) -> None
         use_mrope=True,
         mrope_section1=core.mrope_section1,
         mrope_section2=core.mrope_section2,
-    )
-    if index_scratch is None:
-        return
-    index_scratch[:, : core.index_width].copy_(
-        proj[:, core.index_col : core.index_col + core.index_width]
-    )
-    fused_qk_norm_rope(
-        index_scratch,
-        num_heads_q=core.index_heads,
-        num_heads_k=core.index_kv_heads,
-        num_heads_v=core.index_kv_heads,
-        head_dim=core.index_head_dim,
-        rotary_dim=core.rotary_dim,
-        eps=core.eps,
-        q_weight=L.idx_qn,
-        k_weight=L.idx_kn,
-        base=base,
-        is_neox=True,
-        position_ids=pos,
-        is_qk_norm=True,
-        use_gemma=True,
-        use_mrope=False,
-        mrope_section1=0,
-        mrope_section2=0,
     )
 
 
@@ -6243,9 +6210,9 @@ class PrefillTarget:
         attn_metadata: AttentionMetadata,
         **kwargs,
     ) -> torch.Tensor:
-        """One eager draft step with context rows (the draft loop's first). With `ctx_mtp_prune`
-        on, sparse attention and the tail run only on the rows the worker gathers, including under
-        IndexShare (`_capture_selection(..., compact=True)`)."""
+        """One eager draft step with context rows (the draft loop's first). Sparse attention and
+        the tail run only on the rows the worker gathers, including under IndexShare
+        (`_capture_selection(..., compact=True)`)."""
         core = self.core
         assert isinstance(attn_metadata, TrtllmAttentionMetadata)
         assert core._bound is not None, "the trunk's cache-manager bind has not run"
@@ -7511,6 +7478,11 @@ class _WidenedHead:
         return logits
 
 
+#: The stock processor the spec worker's vocabulary-shard gate (`_selects_target_from_shard`)
+#: requires; it never runs the head here (the gathered path keeps `_WideningLogitsProcessor`).
+_STOCK_LOGITS_PROCESSOR = LogitsProcessor()
+
+
 class _WideningLogitsProcessor(LogitsProcessor):
     """The shell's logits processor over `_WidenedHead`, for trunk and draft logits."""
 
@@ -7770,11 +7742,19 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
         if sharded_sample:
             logits = self.lm_head(rows, gather_output=False)
         elif self.spec_worker.key_exchange is not None:
-            # This rank's vocabulary shard for a greedy/temperature-only batch, else gathered fp32.
-            logits = self.spec_worker.target_logits(
+            # This rank's vocabulary shard for a greedy batch (the worker draws the target tokens
+            # by argmax in the key exchange); stochastic / temperature-only batches stay on
+            # gathered fp32 logits via `_WideningLogitsProcessor`. The worker's shard gate takes
+            # only a stock `LogitsProcessor`; the widening one only widens and gathers the full
+            # logits, so it is handed over for the gathered path alone.
+            worker = self.spec_worker
+            shard = spec_metadata.is_all_greedy_sample and worker._selects_target_from_shard(
+                rows.shape[0], self.lm_head, _STOCK_LOGITS_PROCESSOR, spec_metadata
+            )
+            logits = worker.target_logits(
                 rows,
                 self.lm_head,
-                self.logits_processor,
+                _STOCK_LOGITS_PROCESSOR if shard else self.logits_processor,
                 attn_metadata,
                 spec_metadata,
                 self.draft_model,

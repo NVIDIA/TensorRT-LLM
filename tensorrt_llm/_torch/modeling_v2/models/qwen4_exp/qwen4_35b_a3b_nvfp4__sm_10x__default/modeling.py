@@ -1393,7 +1393,6 @@ class Qwen435bA3bNvfp4Core(DecoderModel):
         self._side_fork: torch.cuda.Event | None = None
         self._side_join: torch.cuda.Event | None = None
         self.tp_sum = None
-        self.tp_sum_lamport = None
         self.moe_finalize_lamport = None
         self.out_proj_tp_sum = None
         self.expert_sum = None
@@ -1859,7 +1858,7 @@ class Qwen435bA3bNvfp4Core(DecoderModel):
                 return mnnvl_tp_sum(x, **mnnvl)
             return ipc_sum(x)
 
-        lam = self.tp_sum_lamport = _tp_sum_lamport(self, stock_sum)
+        lam = _tp_sum_lamport(self, stock_sum)
         if lam is None:
             self.moe_finalize_lamport = None
             return stock_sum
@@ -6358,9 +6357,9 @@ class PrefillTarget:
         attn_metadata: AttentionMetadata,
         **kwargs,
     ) -> torch.Tensor:
-        """One eager draft step with context rows (the draft loop's first). With `ctx_mtp_prune`
-        on, sparse attention and the tail run only on the rows the worker gathers, including under
-        IndexShare (`_capture_selection(..., compact=True)`)."""
+        """One eager draft step with context rows (the draft loop's first). Sparse attention and
+        the tail run only on the rows the worker gathers, including under IndexShare
+        (`_capture_selection(..., compact=True)`)."""
         core = self.core
         assert isinstance(attn_metadata, TrtllmAttentionMetadata)
         assert core._bound is not None, "the trunk's cache-manager bind has not run"
