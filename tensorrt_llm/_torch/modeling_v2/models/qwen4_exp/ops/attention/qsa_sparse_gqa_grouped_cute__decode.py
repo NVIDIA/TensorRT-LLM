@@ -2052,11 +2052,6 @@ class _GroupedKernel:
                     )
 
 
-_GroupedKernel.kernel.set_name_prefix(
-    _GroupedKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
-
-
 #: Threads of a merge CTA (four values a thread at a time).
 MERGE_THREADS = 256
 #: Merge CTAs a row, each a contiguous share of the row's heads x head_dim values.

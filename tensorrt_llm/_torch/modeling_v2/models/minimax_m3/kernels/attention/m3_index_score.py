@@ -548,8 +548,3 @@ class IndexDecodeScoreKernel:
                         # Early tiles past the request's true length: let them land before the CTA exits.
                         cute.arch.mbarrier_wait(tma_full_mbar, 0)
                         cute.arch.mbarrier_wait(tma_full_mbar + 1 % num_stages, 0)
-
-
-IndexDecodeScoreKernel.kernel.set_name_prefix(
-    IndexDecodeScoreKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)

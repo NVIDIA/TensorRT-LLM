@@ -2128,11 +2128,6 @@ class GlmPrefillMhaVarlenD256(_d256.FusedMultiHeadAttentionPrefillD256):
         return
 
 
-GlmPrefillMhaVarlenD256.kernel.set_name_prefix(
-    GlmPrefillMhaVarlenD256.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
-
-
 class GlmPrefillMhaVarlenD256Fp8(GlmPrefillMhaVarlenD256):
     """E4M3 Q/K/V, BF16 O, per-head dequantization factors ``head_scales`` (module doc)."""
 

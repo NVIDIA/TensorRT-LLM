@@ -2059,8 +2059,3 @@ class GqaSplitKvDecodeAttnKernel:
         if warp == 1:
             cute.arch.relinquish_tmem_alloc_permit()
             cute.arch.dealloc_tmem(tmem_ptr, self.tmem_cols)
-
-
-GqaSplitKvDecodeAttnKernel.kernel.set_name_prefix(
-    GqaSplitKvDecodeAttnKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)

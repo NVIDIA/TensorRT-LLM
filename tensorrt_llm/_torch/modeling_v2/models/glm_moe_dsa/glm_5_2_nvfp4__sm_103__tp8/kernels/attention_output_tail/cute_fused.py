@@ -505,10 +505,6 @@ def _build_fused(
 
     r_sym, v_sym, o_sym = cute.sym_int(), cute.sym_int(), cute.sym_int()
 
-    FusedTail.kernel.set_name_prefix(
-        FusedTail.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-    )
-
     def fake(dtype, shape):
         return cute_runtime.make_fake_compact_tensor(
             dtype, shape, stride_order=tuple(range(len(shape) - 1, -1, -1)), assumed_align=16

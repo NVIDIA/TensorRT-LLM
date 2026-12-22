@@ -1848,13 +1848,6 @@ class CuteBlockScaledGemmFusedRMSNormRopeQuant:
         return position
 
 
-CuteBlockScaledGemmFusedRMSNormRopeQuant.kernel.set_name_prefix(
-    CuteBlockScaledGemmFusedRMSNormRopeQuant.__name__,
-    remove_cutlass_symbol=True,
-    keep_mangled_name=False,
-)
-
-
 class _CompiledHandle:
     """Compiled kernel plus the host-side batch check.
 

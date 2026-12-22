@@ -4728,10 +4728,3 @@ class BlackwellFusedMultiHeadAttentionForward:
         except testing.CantImplementError:
             return False
         return True
-
-
-BlackwellFusedMultiHeadAttentionForward.kernel.set_name_prefix(
-    BlackwellFusedMultiHeadAttentionForward.__name__,
-    remove_cutlass_symbol=True,
-    keep_mangled_name=False,
-)

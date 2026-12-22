@@ -839,11 +839,6 @@ class _IndexScoresKernel:
                     s = e
 
 
-_IndexScoresKernel.kernel.set_name_prefix(
-    _IndexScoresKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
-
-
 _COMPILED: dict = {}
 _SMS: dict = {}
 _INDEX = {torch.int32: Int32, torch.int64: Int64}

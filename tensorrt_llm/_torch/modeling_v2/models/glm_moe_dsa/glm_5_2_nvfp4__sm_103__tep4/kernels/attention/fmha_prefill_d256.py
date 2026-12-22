@@ -1679,8 +1679,3 @@ class FusedMultiHeadAttentionPrefillD256:
         except testing.CantImplementError:
             return False
         return True
-
-
-FusedMultiHeadAttentionPrefillD256.kernel.set_name_prefix(
-    FusedMultiHeadAttentionPrefillD256.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)

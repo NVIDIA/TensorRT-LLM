@@ -1740,11 +1740,6 @@ class M3QkvGemmNormRopeKvInsert:
         )
 
 
-M3QkvGemmNormRopeKvInsert.kernel.set_name_prefix(
-    M3QkvGemmNormRopeKvInsert.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
-
-
 # ---------------------------------------------------------------------------
 # Host side
 # ---------------------------------------------------------------------------

@@ -432,8 +432,3 @@ class IndexDecodeScoreKernel:
                     tma_stage = (tma_stage + 1) % self.num_stages
                     if tma_stage == 0:
                         tma_parity ^= 1
-
-
-IndexDecodeScoreKernel.kernel.set_name_prefix(
-    IndexDecodeScoreKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)

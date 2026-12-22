@@ -1437,11 +1437,6 @@ class _VerifyKernel:
                         )
 
 
-_VerifyKernel.kernel.set_name_prefix(
-    _VerifyKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
-
-
 #: Threads of a merge CTA (16 bytes, four values, a thread at a time).
 MERGE_THREADS = 256
 #: Merge CTAs a row, each a contiguous share of the row's heads x head_dim values (measured on

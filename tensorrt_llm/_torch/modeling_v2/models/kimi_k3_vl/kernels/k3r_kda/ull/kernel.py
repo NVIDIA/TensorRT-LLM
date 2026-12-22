@@ -830,8 +830,3 @@ class KdaSplit:
     @cute.jit
     def output_position(self, row: Int32):
         return ((row & 7) << 4) | ((row >> 5) << 2) | ((row & 31) >> 3)
-
-
-KdaSplit.kernel.set_name_prefix(
-    KdaSplit.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)

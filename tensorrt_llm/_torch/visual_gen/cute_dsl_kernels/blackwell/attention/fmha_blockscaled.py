@@ -3803,10 +3803,3 @@ class BlackwellFusedMultiHeadBlockScaledAttentionForward:
         except NotImplementedError:
             return False
         return True
-
-
-BlackwellFusedMultiHeadBlockScaledAttentionForward.kernel.set_name_prefix(
-    BlackwellFusedMultiHeadBlockScaledAttentionForward.__name__,
-    remove_cutlass_symbol=True,
-    keep_mangled_name=False,
-)

@@ -987,11 +987,6 @@ class _IndexTableAndGmaxKernel:
                     s = e
 
 
-_IndexTableAndGmaxKernel.fused_kernel.set_name_prefix(
-    _IndexTableAndGmaxKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-)
-
-
 class _BoundRadixKernel:
     """1 warp per row (4 warps/CTA = 128 threads): 4-pass 8-bit SMEM radix over gmax[r, :n_g]
     returning the exact 512th largest group max `lo[r]` (or -1 if n_vis <= 512, 0 if n_g < 512)."""

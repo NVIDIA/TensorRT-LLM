@@ -4758,12 +4758,6 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         return True
 
 
-BlackwellMultiHeadLatentAttentionForwardFP8.split_kv_kernel.set_name_prefix(
-    BlackwellMultiHeadLatentAttentionForwardFP8.__name__,
-    remove_cutlass_symbol=True,
-    keep_mangled_name=False)
-
-
 def run(
     batch_size: int,
     seq_len_q: int,
