@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """The MiniMax-M3.1 sm_103 DEP ModelCore's speculative step kernels against the stock path.
 
-* Block verification (`spec.block_verify`) gives `block_verification.block_verify`'s accepted tokens and counts, and
-  hands the emitted-token sampler the same weights, bit for bit: per-slot draft store read in place and gathered rows,
-  vocabularies of one chunk and across a chunk boundary, drafts that are not distributions or give their token no mass,
-  and a draft that equals the target. With fixed proposals (`prob_lens`), read in place, it gives what the stock path
-  gives on the gathered rows with those positions one-hot (`interface._fixed_proposals`), without reading the stored
-  rows there: no, some and every position fixed, a padding row (length 0), a drafted token outside the vocabulary,
-  and in a CUDA graph replayed with other lengths; operands outside the contract decline.
+* Block verification (`spec.block_verify`) gives `block_verification.block_verify`'s accepted tokens and counts,
+  computes the stock look-ahead masses and hands the emitted-token sampler the same weights, bit for bit: per-slot
+  draft store read in place and gathered rows, vocabularies of one chunk, across a chunk boundary and the model's at 1
+  to 24 requests (DEP32's about 3 per rank, DEP16's about 11 and its largest graph, 19), drafts that are not
+  distributions or give their token no mass, and a draft that equals the target. With fixed proposals (`prob_lens`),
+  read in place, it gives what the stock path gives on the gathered rows with those positions one-hot
+  (`interface._fixed_proposals`), without reading the stored rows there: no, some and every position fixed, a padding
+  row (length 0), a drafted token outside the vocabulary, and in a CUDA graph, its look-ahead sums side by side on
+  private streams (`ops/m31_look_ahead_sums`), replayed with other operands and lengths at 1 to 24 requests; operands
+  outside the contract decline.
 * The step tail's verify launch gives the strict acceptance (natural, fixed and fractional forced acceptance with the
   same counter bump) and the KV-length increment and rewind amount, and its post launch the next input tokens and the
   rewind, as the stock lines do.
@@ -60,12 +63,18 @@ try:
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.m31_look_ahead_sums import (
+    prepare_look_ahead_sums,
+)
 from tensorrt_llm._torch.speculative import block_verification as stock_bv
 from tensorrt_llm._torch.speculative.fused_accept import fused_strict_accept
 from tensorrt_llm._torch.speculative.spec_tail_kernels import (
     decode_draft_block_table,
     strict_accept,
 )
+
+__extra_import_path__ = [".."]
+from _m3_test_inputs import stock_look_ahead_masses  # noqa: E402
 
 
 def _sm103() -> bool:
@@ -97,21 +106,37 @@ def _recording_sampler(seed, offset, seen):
 _EDGES = ("none", "nan_row", "zero_row", "zero_token", "above_one", "exact")
 
 
+def _record_masses(monkeypatch):
+    """Keep a copy of each look-ahead mass tensor `verify` hands the bound emit op (its `mass` argument), in call
+    order. Patches the bound op, so it goes after the last `bind`."""
+    emit = block_verify._Ops.emit
+    at = [a.name for a in emit.default._schema.arguments].index("mass")
+    seen = []
+
+    def record(*args):
+        seen.append(args[at].clone())
+        return emit(*args)
+
+    monkeypatch.setattr(block_verify._Ops, "emit", record)
+    return seen
+
+
 @needs_sm103
 @pytest.mark.parametrize(
-    "vocab, num_drafts, edge, in_place",
-    [(8196, 7, edge, True) for edge in _EDGES]
-    + [(8196, 7, "none", False), (4096, 1, "none", True), (4096, 1, "none", False)],
+    "vocab, batch, num_drafts, edge, in_place",
+    [(8196, 5, 7, edge, True) for edge in _EDGES]
+    + [(8196, 5, 7, "none", False), (4096, 5, 1, "none", True), (4096, 5, 1, "none", False)]
+    + [(200064, b, 7, "none", True) for b in (1, 2, 3, 11, 16, 19, 24)],
 )
-def test_block_verify_matches_stock(vocab, num_drafts, edge, in_place):
+def test_block_verify_matches_stock(vocab, batch, num_drafts, edge, in_place, monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep import (  # noqa: E501
         native_ops,
     )
 
     block_verify.bind(native_ops)
+    masses = _record_masses(monkeypatch)
     g = torch.Generator(device="cuda")
     g.manual_seed(vocab * 31 + num_drafts)
-    batch = 5
     for temperature in (0.3, 1.0, 3.0):
         logits = torch.randn(batch, num_drafts + 1, vocab, device="cuda", generator=g) * 3
         target = torch.softmax(logits / temperature, -1).contiguous()
@@ -159,6 +184,9 @@ def test_block_verify_matches_stock(vocab, num_drafts, edge, in_place):
         assert got is not None
         assert torch.equal(got[0], expected[0]) and torch.equal(got[1], expected[1])
         assert torch.equal(seen[0].view(torch.int32), seen_stock[0].view(torch.int32))
+        # The masses feed the thresholds h: a mismatch that happens not to flip a token here is still caught.
+        want_masses = stock_look_ahead_masses(tokens, gathered, target)
+        assert torch.equal(masses[-1].view(torch.int32), want_masses.view(torch.int32))
 
 
 def _fixed_proposal_case(g, num_drafts, vocab, lens):
@@ -239,21 +267,30 @@ def test_block_verify_reads_fixed_proposals_in_place(vocab, lens):
 
 
 @needs_sm103
-def test_block_verify_fixed_proposals_replay_in_a_cuda_graph():
-    """Captured with fixed proposals, the graph's replays follow the lengths written into its input (and never read
-    the stored rows of the positions they fix)."""
+@pytest.mark.parametrize("batch", [1, 2, 3, 11, 16, 19, 24])
+def test_block_verify_fixed_proposals_replay_in_a_cuda_graph(batch, monkeypatch):
+    """Captured with fixed proposals and the look-ahead sums side by side on private streams, the graph's replays
+    follow the operands and lengths written into its inputs (and never read the stored rows of the positions they
+    fix): the stock tokens, counts, emitted-row weights and look-ahead masses, bit for bit."""
     from tensorrt_llm._torch.speculative.interface import _fixed_proposals
 
     g = torch.Generator(device="cuda")
-    g.manual_seed(5)
+    g.manual_seed(5 + batch)
     num_drafts, vocab = 7, 200064
-    target, tokens, seed, offset, store, slot_ids, prob_lens = _fixed_proposal_case(
-        g, num_drafts, vocab, [num_drafts, num_drafts, num_drafts]
+    prepare_look_ahead_sums(torch.cuda.current_device(), num_drafts - 1)
+    replays = (
+        [num_drafts] * batch,
+        [(3 * r) % (num_drafts + 1) for r in range(batch)],
+        [(5 + 3 * r) % (num_drafts + 1) for r in range(batch)],
     )
-    clean = store.clone()
-
-    def sample(weights):
-        return weights.argmax(-1)
+    inputs, *fresh = (
+        _fixed_proposal_case(g, num_drafts, vocab, lens)
+        for lens in ([num_drafts] * batch, *replays)
+    )
+    target, tokens, seed, offset, store, slot_ids, prob_lens = inputs
+    masses = _record_masses(monkeypatch)
+    seen = []
+    sample = _recording_sampler(seed, offset, seen)
 
     block_verify.verify(store, slot_ids, tokens, target, seed, offset, sample, prob_lens=prob_lens)
     torch.cuda.synchronize()
@@ -263,23 +300,25 @@ def test_block_verify_fixed_proposals_replay_in_a_cuda_graph():
             store, slot_ids, tokens, target, seed, offset, sample, prob_lens=prob_lens
         )
     assert out is not None
-    for lens in ([num_drafts] * 3, [0, 3, 7], [5, 0, 1]):
-        prob_lens.copy_(torch.tensor(lens, dtype=torch.int32))
-        store.copy_(clean)
-        for r, n in enumerate(lens):
-            store[slot_ids[r], n:num_drafts] = float("nan")
-        seed.add_(1)
+    weights, mass = seen[-1], masses[-1]
+    for lens, operands in zip(replays, fresh):
+        for dst, src in zip(inputs, operands):
+            dst.copy_(src)
         graph.replay()
         torch.cuda.synchronize()
         rows = _fixed_proposals(store[slot_ids, :num_drafts, :vocab], tokens, prob_lens)
+        want_weights = []
         want = stock_bv.block_verify(
             tokens,
             rows,
             target,
             stock_bv.counter_uniforms(seed, offset, num_drafts),
-            sample_emitted=sample,
+            sample_emitted=_recording_sampler(seed, offset, want_weights),
         )
+        want_masses = stock_look_ahead_masses(tokens, rows, target)
         assert torch.equal(out[0], want[0]) and torch.equal(out[1], want[1]), lens
+        assert torch.equal(weights.view(torch.int32), want_weights[0].view(torch.int32)), lens
+        assert torch.equal(mass.view(torch.int32), want_masses.view(torch.int32)), lens
 
 
 @needs_sm103

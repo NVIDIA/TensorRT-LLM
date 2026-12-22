@@ -19,13 +19,13 @@ rows in place by slot. For every candidate emitted row L = 0..K-1 (the same expr
 per chunk, whether the residual has an entry above 0 or a NaN, and whether draft row L fails the stock distribution
 check (an entry outside [0, 1], or NaN). 2. `torch.sum(-1)` of each [B, V] slice: the stock reduction on a tensor of
 the stock shape, strides and values, so the masses are the stock bits (the reduction order is torch's and is never
-re-derived here). 3. `BlockEmitKernel` (grid: vocab chunks x B): each CTA recomputes the row's ratios, uniforms (the
-stock lowbias32 hash, integer arithmetic), thresholds (0 where the next draft row is not a distribution) and accepted
-length L, and writes the emitted row's weights (the residual of row L, or the target row when L = K or when the
-residual is not usable: its draft row is not a distribution or its sum would not be above 0) into [B, V]: the tensor
-the stock path hands its emitted-token sampler. 4. that sampler (`sample_emitted`, the stock call), then
-`BlockAssembleKernel` writes the accepted tokens [B, K + 1] (drafts, the emitted token, -1) and counts [B] (L + 1),
-int32 as the stock returns them.
+re-derived here; in a CUDA graph the positions' sums run side by side, `m31_look_ahead_sums`). 3. `BlockEmitKernel`
+(grid: vocab chunks x B): each CTA recomputes the row's ratios, uniforms (the stock lowbias32 hash, integer
+arithmetic), thresholds (0 where the next draft row is not a distribution) and accepted length L, and writes the
+emitted row's weights (the residual of row L, or the target row when L = K or when the residual is not usable: its
+draft row is not a distribution or its sum would not be above 0) into [B, V]: the tensor the stock path hands its
+emitted-token sampler. 4. that sampler (`sample_emitted`, the stock call), then `BlockAssembleKernel` writes the
+accepted tokens [B, K + 1] (drafts, the emitted token, -1) and counts [B] (L + 1), int32 as the stock returns them.
 
 Exactness: every fp32 operation is the stock operation on the same operands with the same rounding: `__fmul_rn`,
 `__fsub_rn`, `__fadd_rn`, `__fdiv_rn` (no contraction), `logf`/`expf` from the CUDA math library (torch's
@@ -64,6 +64,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm.logger import logger
 
 from ..native import family_ops
+from .m31_look_ahead_sums import look_ahead_sums, prepare_look_ahead_sums
 
 MAX_DRAFTS = 16
 # Vocabulary entries one CTA covers (256 threads x 8 float4).
@@ -213,10 +214,9 @@ def verify(
     ops.minimax_m31_block_residual(
         target_probs, draft, slot_ids, draft_tokens, prob_lens, residual, flags
     )
-    # The stock look-ahead sums: one reduction of a contiguous [B, V] tensor per position, the same bits.
-    mass = torch.empty((num_drafts - 1, batch), dtype=torch.float32, device=dev)
-    for j in range(num_drafts - 1):
-        torch.sum(residual[j], -1, out=mass[j])
+    # The stock look-ahead sums: one reduction of a contiguous [B, V] tensor per position, the same bits; in a
+    # CUDA graph the positions run side by side, complete in this stream's order before the emit kernel reads them.
+    mass = look_ahead_sums(residual)
     weights = torch.empty((batch, vocab), dtype=torch.float32, device=dev)
     accepted_len = torch.empty((batch,), dtype=torch.int32, device=dev)
     ops.minimax_m31_block_emit(
@@ -266,5 +266,6 @@ def block_verify_override(
 
 def install(worker) -> bool:
     """Install the four-launch block verification on `worker` (at load, outside capture), reading fixed proposals
-    in place."""
+    in place, with the streams its look-ahead sums take in CUDA graphs."""
+    prepare_look_ahead_sums(torch.cuda.current_device(), int(worker.max_draft_len) - 1)
     return worker.enable_block_verify_override(block_verify_override)

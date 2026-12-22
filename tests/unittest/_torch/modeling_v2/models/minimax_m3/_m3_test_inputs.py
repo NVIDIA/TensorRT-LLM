@@ -6,6 +6,8 @@ import zlib
 
 import torch
 
+from tensorrt_llm._torch.speculative import block_verification
+
 
 def seed_of(why: str) -> int:
     return zlib.crc32(why.encode()) % 2**31
@@ -106,3 +108,18 @@ def select_token_major_case(cols: int, outlier: str):
     elif outlier == "last":
         scores[:, cols - 1] = 1e6
     return scores, row_n, rows_per_head, heads
+
+
+def stock_look_ahead_masses(
+    tokens: torch.Tensor, rows: torch.Tensor, target: torch.Tensor
+) -> torch.Tensor:
+    """The look-ahead masses stock `block_acceptance_thresholds` computes for its thresholds, in its lines:
+    `(p_{j+1} * w_j - q_{j+1}).clamp_min(0).sum(-1)` on a fresh [B, V] tensor per position j = 0..K-2."""
+    log_w, _ = block_verification.block_acceptance_thresholds(tokens, rows, target)
+    w = log_w.exp()
+    batch, num_drafts = tokens.shape
+    out = torch.empty((num_drafts - 1, batch), dtype=torch.float32, device=target.device)
+    for j in range(num_drafts - 1):
+        residual = target[:, j + 1].float() * w[:, j : j + 1]
+        out[j] = residual.sub_(rows[:, j + 1].float()).clamp_min_(0.0).sum(-1)
+    return out

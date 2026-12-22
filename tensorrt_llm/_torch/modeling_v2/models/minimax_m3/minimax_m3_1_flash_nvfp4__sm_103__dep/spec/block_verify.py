@@ -16,7 +16,8 @@ look-ahead residuals, distribution checks, emitted row and output assembly). Her
    Per (row, position, chunk) it also records whether the residual of candidate emitted row j has an entry above 0 or
    a NaN, and whether draft row j fails the distribution check (an entry outside [0, 1] or NaN).
 2. `torch.sum(-1)` of each [B, V] position slice: the stock reduction on a tensor of the stock shape and layout, so
-   the masses are the stock bits.
+   the masses are the stock bits; in a CUDA graph the positions' sums run side by side on private streams (the
+   family's `ops/m31_look_ahead_sums`).
 3. `minimax_m31_dep_block_emit` (grid: vocab chunks x B): each CTA recomputes the row's ratios, uniforms (the stock
    lowbias32 hash), thresholds and accepted length L, and writes the emitted row's weights (the residual of row L, or
    the target row when L = K or the residual is not usable) into [B, V]: the tensor the stock path hands the sampler.
@@ -37,6 +38,8 @@ from typing import Callable, Optional, Tuple
 import torch
 
 from tensorrt_llm.logger import logger
+
+from ...ops.m31_look_ahead_sums import look_ahead_sums, prepare_look_ahead_sums
 
 #: The largest draft length and the vocabulary entries per CTA of the kernels (csrc/specBlockVerify.h).
 MAX_DRAFTS = 16
@@ -162,10 +165,9 @@ def verify(
     residual = torch.empty((num_drafts - 1, batch, vocab), dtype=torch.float32, device=device)
     flags = torch.empty((batch, num_drafts, chunks), dtype=torch.uint8, device=device)
     _Ops.residual(target_probs, draft, slot_ids, draft_tokens, prob_lens, residual, flags)
-    # The stock look-ahead sums: one reduction of a contiguous [B, V] tensor per position.
-    mass = torch.empty((num_drafts - 1, batch), dtype=torch.float32, device=device)
-    for j in range(num_drafts - 1):
-        torch.sum(residual[j], -1, out=mass[j])
+    # The stock look-ahead sums: one reduction of a contiguous [B, V] tensor per position; in a CUDA graph the
+    # positions run side by side, complete in this stream's order before the emit kernel reads them.
+    mass = look_ahead_sums(residual)
     weights = torch.empty((batch, vocab), dtype=torch.float32, device=device)
     accepted_len = torch.empty((batch,), dtype=torch.int32, device=device)
     _Ops.emit(
@@ -189,8 +191,10 @@ def verify(
 
 
 def install(worker) -> bool:
-    """Bind this ModelCore's ops and install `verify` on `worker`, reading fixed proposals in place; once, at load."""
+    """Bind this ModelCore's ops, make the streams the look-ahead sums take in CUDA graphs and install `verify` on
+    `worker`, reading fixed proposals in place; once, at load."""
     from .. import native_ops
 
     bind(native_ops)
+    prepare_look_ahead_sums(torch.cuda.current_device(), int(worker.max_draft_len) - 1)
     return worker.enable_block_verify_override(verify)

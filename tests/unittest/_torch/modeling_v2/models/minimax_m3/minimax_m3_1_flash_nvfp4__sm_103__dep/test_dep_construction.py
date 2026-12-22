@@ -163,7 +163,21 @@ def _changed(values, contents):
 
 
 @pytest.fixture
-def construct(monkeypatch):
+def prepared_sums(monkeypatch):
+    """Block verification's `install` makes its look-ahead sums' streams on the current device, which needs a GPU:
+    records each call's (device, positions) instead, the current device being 1."""
+    prepared = []
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(
+        block_verify,
+        "prepare_look_ahead_sums",
+        lambda device, positions: prepared.append((device, positions)),
+    )
+    return prepared
+
+
+@pytest.fixture
+def construct(monkeypatch, prepared_sums):
     """Construct the ModelCore with the base model, the deployment checks and the device-only steps stubbed. Returns
     (run(fail), the MegaMoE op stand-in, what was set when the failing step ran); `fail` is the step that raises:
     "base", "refusal", "install" (the spec area's, the last) or "none". `run(..., dspark=True)` builds the model with
@@ -302,7 +316,7 @@ def test_failed_construction_keeps_a_kernel_class_set_earlier(construct, previou
     assert op.BlackwellInferenceMegaMoE is _DepKernel
 
 
-def test_successful_construction_keeps_its_process_wide_values(construct, previous):
+def test_successful_construction_keeps_its_process_wide_values(construct, previous, prepared_sums):
     run, op, _ = construct
     model = run("none")
     assert model._dep_plan.world_size == _WORLD_SIZE
@@ -317,6 +331,7 @@ def test_successful_construction_keeps_its_process_wide_values(construct, previo
     assert markov_vp._NUM_POS == [_DRAFT_LEN]
     assert block_verify._Ops.residual.sentinel == "bound residual"
     assert model._dep_installed["spec"]["block verification"] == 1
+    assert prepared_sums == [(1, _DRAFT_LEN - 1)]
     assert model.draft_model.draft_kv_dtype is torch.float8_e4m3fn
     assert model._dep_installed["spec"]["FP8 draft KV pool"] == 1
     assert op.BlackwellInferenceMegaMoE is _DepKernel
