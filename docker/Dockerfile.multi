@@ -214,6 +214,18 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=${CCACH
     ARTIFACTORY_CREDENTIAL_ID=${ARTIFACTORY_CREDENTIAL_ID} \
     python3 ${BUILD_WHEEL_SCRIPT} "$@"
 
+# Mooncake store client built from a pinned commit plus 3rdparty/patches/mooncake_store_*.patch.
+# An empty MOONCAKE_PATCHED keeps the PyPI wheel requirements.txt pins.
+FROM ${DEVEL_IMAGE} AS mooncake_patched
+ARG MOONCAKE_PATCHED="1"
+RUN --mount=type=bind,source=docker/common,target=/opt/docker/common \
+    --mount=type=bind,source=3rdparty/patches,target=/opt/mooncake_patches \
+    --mount=type=secret,id=github_clone_token \
+    mkdir -p /out && \
+    if [ -n "${MOONCAKE_PATCHED}" ] && [ ! -f /etc/redhat-release ]; then \
+      bash /opt/docker/common/install_mooncake_patched.sh store /opt/mooncake_patches /out/store; \
+    fi
+
 FROM ${DEVEL_IMAGE} AS release
 
 ENV PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=upb
@@ -227,6 +239,18 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=bind,from=wheel,sour
     TRTLLM_WHEEL=$(find /tmp/wheel -maxdepth 1 -name 'tensorrt_llm*.whl' -print -quit) && \
     test -n "${TRTLLM_WHEEL}" && \
     pip install "${TRTLLM_WHEEL}[mx,openengine]"
+
+# The patched Mooncake store client over the wheel that the TensorRT-LLM requirements installed.
+RUN --mount=type=bind,from=mooncake_patched,source=/out,target=/tmp/mooncake_patched \
+    if [ -d /tmp/mooncake_patched/store ]; then \
+      pip install --no-deps --force-reinstall /tmp/mooncake_patched/store/*.whl && \
+      mkdir -p /third-party-source && cp /tmp/mooncake_patched/store/src/*.tar.gz /third-party-source/ && \
+      python3 -c 'import importlib.metadata as md; from packaging.requirements import Requirement; \
+        name = "mooncake-transfer-engine-cuda13"; version = md.version(name); \
+        pins = [r for r in map(Requirement, md.requires("tensorrt_llm") or []) if r.name == name]; \
+        print(name, version, [str(r) for r in pins]); \
+        assert all(r.specifier.contains(version, prereleases=True) for r in pins), "pin not met"'; \
+    fi
 
 # Expose wheel-bundled editor schemas without importing CUDA-linked Python modules.
 RUN ln -sT "$(python3 -c 'from importlib.metadata import distribution; print(distribution("tensorrt_llm").locate_file("tensorrt_llm/schemas"))')" /app/tensorrt_llm/schemas && \

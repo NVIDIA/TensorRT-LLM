@@ -902,6 +902,49 @@ def test_node_budget_decides_from_one_figure_per_node(monkeypatch, own, peers, e
     assert comm.calls == 1
 
 
+def test_a_rank_whose_memory_read_fails_still_joins_the_node_exchange(monkeypatch):
+    """A failed read counts as unknown, so the peers in the allreduce are not stranded."""
+    import tensorrt_llm._utils as utils_module
+
+    comm = _MinLocalComm([300])
+    monkeypatch.setattr(utils_module, "local_mpi_comm", lambda: comm)
+
+    def unreadable():
+        raise MemoryError("no room to read")
+
+    monkeypatch.setattr(validation_module, "_available_host_memory", unreadable)
+    assert validation_module._node_available_memory(2) is None
+    assert comm.calls == 1
+    # A rank alone has no peers to strand, so its error stands.
+    with pytest.raises(MemoryError):
+        validation_module._node_available_memory(1)
+
+    # An interruption still joins the exchange, then propagates.
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(validation_module, "_available_host_memory", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        validation_module._node_available_memory(2)
+    assert comm.calls == 2
+
+
+def test_a_rank_that_claims_nothing_still_joins_the_node_exchange(monkeypatch):
+    """A peer on the node that claims memory waits in the read, so this rank joins it too."""
+    joined = []
+    monkeypatch.setattr(
+        validation_module, "_node_available_memory", lambda ranks: joined.append(ranks) or 1 << 40
+    )
+    config = SimpleNamespace(
+        global_segment_size=0,
+        stage_through_host=False,
+        role=SimpleNamespace(loads=False, saves=False),
+        staging_buffer_bytes=0,
+    )
+    assert validate_node_budget(config, ranks_on_node=2) is None
+    assert joined == [2]
+
+
 def test_node_budget_on_a_single_rank_does_not_exchange(monkeypatch):
     import tensorrt_llm._utils as utils_module
 

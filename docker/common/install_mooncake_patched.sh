@@ -1,0 +1,87 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Build a Mooncake component from MOONCAKE_COMMIT plus the TensorRT-LLM patches
+# PATCH_DIR/mooncake_<component>_*.patch, applied in file-name order.
+#
+#   install_mooncake_patched.sh store PATCH_DIR OUT
+#       OUT/*.whl: the mooncake-transfer-engine-cuda13 wheel (store client,
+#       transfer engine, Python package), to install over the PyPI pin.
+#
+# OUT/src/ keeps the patched source archive for /third-party-source.
+set -euo pipefail
+
+COMPONENT=${1:?usage: install_mooncake_patched.sh store PATCH_DIR OUT}
+PATCH_DIR=${2:?usage: install_mooncake_patched.sh store PATCH_DIR OUT}
+OUT=${3:?usage: install_mooncake_patched.sh store PATCH_DIR OUT}
+
+# Mooncake v0.3.14-pre-3, the base every patch in PATCH_DIR is made against.
+MOONCAKE_COMMIT=f3d81669b41b66028a6f2cab5d0abb1a0e5fa3d8
+# The wheel's version. The commit's pyproject still says 0.3.13, while
+# requirements.txt pins the 0.3.14 release that follows it; the local label
+# marks the patched build and still satisfies the ==0.3.14 pin (PEP 440).
+MOONCAKE_WHEEL_VERSION="0.3.14+trtllm.${MOONCAKE_COMMIT:0:7}"
+MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
+
+# Authenticate the github.com fetches below; no-op when no token is available.
+source "$(dirname "${BASH_SOURCE[0]}")/github_auth.sh"
+
+shopt -s nullglob
+PATCHES=("${PATCH_DIR}"/mooncake_"${COMPONENT}"_*.patch)
+shopt -u nullglob
+[ "${#PATCHES[@]}" -gt 0 ] || { echo "no mooncake_${COMPONENT}_*.patch in ${PATCH_DIR}" >&2; exit 1; }
+
+apt-get update
+apt-get install -y --no-install-recommends \
+    build-essential libibverbs-dev libgoogle-glog-dev libgflags-dev libjsoncpp-dev libnuma-dev \
+    libunwind-dev libssl-dev libyaml-cpp-dev libcurl4-openssl-dev libhiredis-dev liburing-dev \
+    libfmt-dev libxxhash-dev libboost-dev libasio-dev pkg-config patchelf
+rm -rf /var/lib/apt/lists/*
+
+WORK=$(mktemp -d)
+trap 'rm -rf "${WORK}"' EXIT
+SRC="${WORK}/Mooncake"
+git init -q "${SRC}"
+git -C "${SRC}" fetch -q --depth 1 "${MOONCAKE_REPO}" "${MOONCAKE_COMMIT}"
+git -C "${SRC}" checkout -q --detach FETCH_HEAD
+git -C "${SRC}" submodule update -q --init --depth 1 extern/pybind11
+for patch_file in "${PATCHES[@]}"; do
+    echo "applying $(basename "${patch_file}")"
+    patch -d "${SRC}" -p1 --batch --forward --no-backup-if-mismatch -i "${patch_file}"
+done
+mkdir -p "${OUT}/src"
+tar -czf "${OUT}/src/Mooncake-${MOONCAKE_COMMIT:0:7}-trtllm-${COMPONENT}.tar.gz" -C "${WORK}" --exclude=.git Mooncake
+
+cd "${SRC}"
+case "${COMPONENT}" in
+store)
+    python3 -m pip install --no-cache-dir auditwheel build
+    sed -i "s/^version = \".*\"$/version = \"${MOONCAKE_WHEEL_VERSION}\"/" mooncake-wheel/pyproject.toml
+    grep -qx "version = \"${MOONCAKE_WHEEL_VERSION}\"" mooncake-wheel/pyproject.toml
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DUSE_CUDA=ON -DUSE_MNNVL=ON -DUSE_HTTP=ON \
+        -DWITH_EP=OFF -DWITH_STORE_RUST=OFF -DENABLE_SCCACHE=OFF -DBUILD_UNIT_TESTS=OFF \
+        -DSTORE_USE_ETCD=OFF
+    cmake --build build -j "$(nproc)"
+    cmake --install build
+    PYTHON_VERSION=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+    CU13_BUILD=1 bash scripts/build_wheel.sh "${PYTHON_VERSION}" dist-trtllm
+    cp mooncake-wheel/dist-trtllm/*.whl "${OUT}/"
+    ;;
+*)
+    echo "unknown component ${COMPONENT}" >&2
+    exit 1
+    ;;
+esac
