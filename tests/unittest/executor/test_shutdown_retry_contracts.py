@@ -3753,6 +3753,8 @@ def test_attached_frontend_interrupted_aborts_preserve_deferred_cancels():
 
 def test_attached_frontend_local_death_keeps_request_sender_open_for_deferred_aborts():
     import collections
+    import errno
+    import math
     import pickle
     import queue
     import time
@@ -3773,10 +3775,13 @@ def test_attached_frontend_local_death_keeps_request_sender_open_for_deferred_ab
         "Tuple": Tuple,
         "Union": Union,
         "collections": collections,
+        "errno": errno,
+        "math": math,
         "pickle": pickle,
         "sys": sys,
         "threading": threading,
         "time": time,
+        "zmq": SimpleNamespace(ZMQError=OSError),
         "RequestSendCancelled": cancel_cls,
         "RawServeEngineFrame": _RawServeEngineFrame,
         "_RequestSendTimeoutError": TimeoutError,
@@ -3941,3 +3946,2806 @@ def test_attached_frontend_pre_shutdown_deferred_retry_ignores_transient_death_t
     assert delivered == [7]
     assert p._deferred_abort_ids == set()
     assert p._shutdown_aborts_completed is True
+
+
+def test_attached_frontend_deferred_flush_and_unbound_shutdown_contracts():
+    from typing import Any, Optional
+
+    _, front_cls, _ = _extract_proxy_abort_classes()
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    # 1. pre_shutdown deferred cancel flush accepts 1-arg monkeypatched _send_request
+    #    and tolerates EngineDeadError without aborting shutdown.
+    sent_ids: list[int] = []
+    p1 = front_cls()
+    p1.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={11: SimpleNamespace(request_id=11, _aborted=False)},
+        _thinking_requests={},
+        _request_sender=None,
+        doing_shutdown=False,
+        _fail_results_once=lambda *a, **k: p1._results.clear(),
+        _wait_inflight_submits=lambda: None,
+        _send_request=lambda req: sent_ids.append(req.id),
+    )
+    p1._mark_engine_dead(RuntimeError("local err"), unlink_pending_shm=False)
+    p1.pre_shutdown()
+    assert sent_ids == [11]
+
+    p2 = front_cls()
+    p2.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={12: SimpleNamespace(request_id=12, _aborted=False)},
+        _thinking_requests={},
+        _request_sender=None,
+        doing_shutdown=False,
+        _fail_results_once=lambda *a, **k: p2._results.clear(),
+        _wait_inflight_submits=lambda: None,
+        _send_request=lambda req: (_ for _ in ()).throw(RuntimeError("worker died")),
+    )
+    p2._mark_engine_dead(RuntimeError("worker died"), unlink_pending_shm=False)
+    p2.pre_shutdown()
+    assert p2._shutdown_aborts_completed is True
+
+    # Transport errors on one deferred cancel must not abort flushing remaining IDs.
+    flushed: list[int] = []
+    p3 = front_cls()
+
+    def _flaky_send(req):
+        if req.id == 21:
+            raise OSError("transient send failure")
+        flushed.append(req.id)
+
+    p3.__dict__.update(
+        _engine_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={
+            21: SimpleNamespace(request_id=21, _aborted=False),
+            22: SimpleNamespace(request_id=22, _aborted=False),
+        },
+        _thinking_requests={},
+        _request_sender=None,
+        doing_shutdown=False,
+        _fail_results_once=lambda *a, **k: p3._results.clear(),
+        _wait_inflight_submits=lambda: None,
+        _send_request=_flaky_send,
+    )
+    p3._mark_engine_dead(RuntimeError("local err"), unlink_pending_shm=False)
+    p3.pre_shutdown()
+    assert flushed == [22]
+
+    # 2. Unbound GenerationExecutorFrontendProxy.shutdown(base_proxy) dispatches to
+    #    GenerationExecutorFrontendProxy._shutdown_locked rather than base _shutdown_locked.
+    ns: dict[str, Any] = {
+        "Optional": Optional,
+        "contextlib": __import__("contextlib"),
+        "threading": threading,
+        "EngineDeadError": RuntimeError,
+        "_RequestSendTimeoutError": TimeoutError,
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    base_sd = _extract_class(proxy_src, "GenerationExecutorProxy", {"_get_shutdown_lock"}, ns)
+    front_sd = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {"shutdown", "_shutdown_locked"},
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+    called: list[str] = []
+
+    class _BaseDouble(base_sd):
+        _shutdown_complete = False
+        _shutdown_lock = None
+        _is_supervised = False
+        _results = None
+        _worker_process_monitor = None
+        _error_queue = None
+        doing_shutdown = False
+
+        def _shutdown_locked(self):
+            called.append("base")
+
+        def pre_shutdown(self):
+            self.doing_shutdown = True
+            called.append("frontend_pre_shutdown")
+
+        def _close_frontend_services(self, error):
+            pass
+
+        def _close_request_lane(self):
+            return True
+
+        def _abandon_request_queue_if_sender_alive(self):
+            return False
+
+        def _close_rpc_client(self):
+            return True
+
+        def _reset_proxy_wire_state(self, **kwargs):
+            pass
+
+    base_obj = _BaseDouble()
+    front_sd.shutdown(base_obj)
+    assert called == ["frontend_pre_shutdown"]
+    assert base_obj.doing_shutdown is True
+    assert base_obj._shutdown_complete is True
+
+
+def test_mark_engine_dead_does_not_deadlock_with_thinking_lock_holder_waiting_for_death():
+    import queue
+    from typing import Any, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _AsyncQueue:
+        class EventLoopShutdownError(Exception):
+            pass
+
+    ns: dict[str, Any] = {
+        "Optional": Optional,
+        "GenerationResult": Any,
+        "contextlib": __import__("contextlib"),
+        "threading": threading,
+        "AsyncQueue": _AsyncQueue,
+        "EngineDeadError": RuntimeError,
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": lambda _r: None,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_get_admission_lock",
+            "_fail_results_once",
+            "_retire_postprocessed_result",
+            "_mark_engine_dead",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {"_record_deferred_aborts_locked"},
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    p = front_cls()
+    b_notified = threading.Event()
+    q_a: queue.Queue = queue.Queue()
+
+    class _SignalQueue(queue.Queue):
+        def put(self, item, *args, **kwargs):
+            super().put(item, *args, **kwargs)
+            b_notified.set()
+
+    q_b: queue.Queue = _SignalQueue()
+    res_a = SimpleNamespace(request_id="req-a", queue=q_a, _aborted=False)
+    res_b = SimpleNamespace(request_id="req-b", queue=q_b, _aborted=False)
+    p.__dict__.update(
+        _is_supervised=True,
+        _engine_dead=False,
+        _worker_confirmed_dead=False,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _wire_decode_logged_handles=set(),
+        _results={1: res_a, 2: res_b, 3: res_b},
+        _thinking_requests={
+            "req-a": {1: SimpleNamespace(submitted=True, aborted=False)},
+            "req-b": {2: SimpleNamespace(submitted=True, aborted=False)},
+        },
+        _frontend_postproc_pool=None,
+        doing_shutdown=False,
+    )
+
+    # Holding _thinking_lock while waiting for the SECOND result's notification must
+    # not deadlock on the FIRST result's retirement.
+    with p._thinking_lock:
+        t_dead = threading.Thread(
+            target=lambda: p._mark_engine_dead(
+                RuntimeError("worker died"), unlink_pending_shm=False
+            ),
+            daemon=True,
+        )
+        t_dead.start()
+        assert b_notified.wait(timeout=2.0)
+        p._results.pop(3, None)
+
+    t_dead.join(timeout=2.0)
+    assert not t_dead.is_alive()
+    assert p._engine_dead is True
+    assert p._results == {}
+    assert p._thinking_requests == {}
+    assert isinstance(q_a.get_nowait(), RuntimeError)
+    assert isinstance(q_b.get_nowait(), RuntimeError)
+    assert q_a.empty() and q_b.empty()
+
+
+def test_initial_thinking_submit_racing_local_death_records_deferred_abort(monkeypatch):
+    import contextlib
+    import copy as copy_mod
+    import types
+    from typing import Any, Callable, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _GenerationRequest:
+        def __init__(self, cid: int) -> None:
+            self.id = cid
+            self.client_id = cid
+            self.prompt_token_ids = [1, 2]
+            self.disaggregated_params = None
+            self.streaming = False
+            self.sampling_params = SimpleNamespace(
+                n=1,
+                best_of=1,
+                max_tokens=8,
+                _decoder_output_token_prefix=[],
+                logprobs=None,
+                seed=None,
+                logits_processor=SimpleNamespace(thinking_token_budget=4),
+            )
+
+        def set_id(self, cid: int) -> None:
+            self.id = cid
+
+    class _CancellingRequest:
+        def __init__(self, cid: int) -> None:
+            self.id = cid
+
+    class _FakeBudget:
+        @staticmethod
+        def validate_request(_req: Any) -> None:
+            pass
+
+        def __init__(self, candidate: Any, processor: Any, max_tokens: Any, index: int) -> None:
+            self.submitted = False
+            self.aborted = False
+            self.sequence_index = index
+
+    fake_pkg = "_fake_proxy_submit_pkg"
+    fake_wire = types.ModuleType(f"{fake_pkg}.zmq_wire")
+    fake_wire.ProxyThinkingBudget = _FakeBudget  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, fake_pkg, types.ModuleType(fake_pkg))
+    monkeypatch.setitem(sys.modules, f"{fake_pkg}.zmq_wire", fake_wire)
+
+    ns: dict[str, Any] = {
+        "__package__": fake_pkg,
+        "Optional": Optional,
+        "Callable": Callable,
+        "Any": Any,
+        "copy": copy_mod.copy,
+        "contextlib": contextlib,
+        "threading": threading,
+        "time": __import__("time"),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "GenerationRequest": _GenerationRequest,
+        "CancellingRequest": _CancellingRequest,
+        "GenerationResult": lambda req, background_error_handler=None, executor=None, **kw: (
+            SimpleNamespace(request_id=req.id, _aborted=False)
+        ),
+        "EngineDeadError": RuntimeError,
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "nvtx_range_debug": lambda _name: contextlib.nullcontext(),
+        "split_thinking_budget_processor": lambda lp: (lp, None),
+        "_signal_terminal_published": lambda _r: None,
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_engine_unreachable",
+            "_request_send_stopped",
+            "_arm_request_shutdown_deadline",
+            "_get_admission_lock",
+            "_get_admission_cond",
+            "_mark_engine_dead",
+            "_record_deferred_abort_id",
+            "_discard_deferred_abort_id",
+            "_cancel_thinking_candidate",
+            "_abort_thinking_candidates",
+            "_abort_all_requests",
+            "_send_request",
+            "submit",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {
+            "_engine_unreachable",
+            "_record_deferred_abort_id",
+            "_record_deferred_aborts_locked",
+            "pre_shutdown",
+        },
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    p = front_cls()
+    cancelled: list[int] = []
+    death_thread: list[threading.Thread] = []
+    death_snapshot_done = threading.Event()
+
+    def _fail_results_once(*a, **k):
+        p._results.clear()
+        death_snapshot_done.set()
+
+    def _send_request(req):
+        if isinstance(req, _CancellingRequest):
+            cancelled.append(req.id)
+            return True
+        # Trigger local death right after request is sent but before budget.submitted=True.
+        t = threading.Thread(
+            target=lambda: p._mark_engine_dead(RuntimeError("local err"), unlink_pending_shm=False),
+            daemon=True,
+        )
+        death_thread.append(t)
+        t.start()
+        assert death_snapshot_done.wait(timeout=2.0)
+        return True
+
+    req = _GenerationRequest(55)
+    p.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _engine_max_seq_len=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={1: SimpleNamespace(request_id=1, _aborted=False)},
+        _thinking_requests={},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="strict",
+        _prompt_tail=None,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        _get_next_client_id=lambda: 55,
+        _handle_background_error=lambda: None,
+        _get_logprob_params=lambda _r: None,
+        _start_dispatch_threads=lambda: None,
+        _fail_results_once=_fail_results_once,
+        _wait_inflight_submits=lambda: None,
+        _send_request=_send_request,
+    )
+
+    p.submit(req)
+    assert len(death_thread) == 1
+    death_thread[0].join(timeout=2.0)
+    assert not death_thread[0].is_alive()
+    assert {1, 55}.issubset(p._deferred_abort_ids)
+    p.pre_shutdown()
+    assert cancelled == [1, 55]
+
+
+def test_mark_engine_dead_with_frontend_postproc_pool_does_not_deadlock_with_thinking_lock_holder():
+    import queue
+    from typing import Any, Optional
+    from weakref import WeakKeyDictionary
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+    postproc_src = _ROOT / "tensorrt_llm/llmapi/engine_client/frontend_postproc.py"
+
+    class _EngineDeadError(RuntimeError):
+        pass
+
+    class _AsyncQueue:
+        class EventLoopShutdownError(RuntimeError):
+            pass
+
+    class _FakeResult:
+        def __init__(self, request_id: int) -> None:
+            self.request_id = request_id
+            self.queue: queue.Queue = queue.Queue()
+            self._postproc_terminal_published: Optional[threading.Event] = None
+
+    postproc_ns: dict[str, Any] = {
+        "Event": threading.Event,
+        "Lock": threading.Lock,
+        "WeakKeyDictionary": WeakKeyDictionary,
+        "Empty": queue.Empty,
+        "monotonic": __import__("time").monotonic,
+        "AsyncQueue": _AsyncQueue,
+        "EngineDeadError": _EngineDeadError,
+        "GenerationResult": _FakeResult,
+        "PostprocWorker": SimpleNamespace(Output=object),
+        "Response": object,
+        "Retire": Any,
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(debug=lambda *a, **k: None),
+    }
+    pool_cls = _extract_class(
+        postproc_src,
+        "FrontendPostprocPool",
+        {
+            "_put_output",
+            "_put_terminal_once",
+            "_claim_final_locked",
+            "_publish_terminal",
+            "fail",
+            "deliver_many",
+            "retire_many",
+            "fail_many",
+            "shutdown",
+        },
+        postproc_ns,
+    )
+
+    proxy_ns: dict[str, Any] = {
+        "Optional": Optional,
+        "contextlib": __import__("contextlib"),
+        "threading": threading,
+        "AsyncQueue": _AsyncQueue,
+        "EngineDeadError": _EngineDeadError,
+        "GenerationResult": _FakeResult,
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": _extract_function(
+            proxy_src, "_signal_terminal_published", {}
+        ),
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    proxy_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_get_admission_lock",
+            "_close_frontend_services",
+            "_retire_postprocessed_result",
+            "_fail_results_once",
+            "_mark_engine_dead",
+        },
+        proxy_ns,
+    )
+
+    def _make_proxy(with_pool: bool):
+        pool = None
+        if with_pool:
+            pool = pool_cls.__new__(pool_cls)
+            pool._lock = threading.Lock()
+            pool._closed = False
+            pool._finished = WeakKeyDictionary()
+            pool._pending = {}
+            pool._shards = []
+            pool._publishing_terminal = WeakKeyDictionary()
+            pool._terminal_delivery_events = WeakKeyDictionary()
+        p = proxy_cls.__new__(proxy_cls)
+        p._admission_lock = threading.Lock()
+        p._thinking_lock = threading.Lock()
+        p._engine_dead = False
+        p._fatal_error = None
+        p._frontend_postproc_pool = pool
+        p._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S = 1.0
+        p._proto_admin_client = None
+        p._proto_control_client = None
+        p._request_sender = None
+        p._wire_decode_logged_handles = None
+        p._worker_confirmed_dead = False
+        p._cleanup_proxy_pending_shm = lambda: None
+        return p, pool
+
+    # Scenario 1: direct pool.fail_many two-phase delivery before retirement.
+    p, pool = _make_proxy(with_pool=True)
+    assert pool is not None
+    result_a = _FakeResult(1)
+    result_b = _FakeResult(2)
+    already_done = _FakeResult(3)
+    pool._finished[already_done] = "done"
+    p._results = {1: result_a, 2: result_b, 3: already_done}
+    p._thinking_requests = {1: {1: object()}, 2: {2: object()}}
+
+    holder_acquired = threading.Event()
+    holder_saw_death = threading.Event()
+
+    def _thinking_lock_holder() -> None:
+        with p._thinking_lock:
+            holder_acquired.set()
+            item = result_b.queue.get(timeout=2.0)
+            assert isinstance(item, _EngineDeadError)
+            holder_saw_death.set()
+
+    holder = threading.Thread(target=_thinking_lock_holder, daemon=True)
+    holder.start()
+    assert holder_acquired.wait(timeout=2.0)
+
+    death_done = threading.Event()
+
+    def _mark_dead() -> None:
+        p._mark_engine_dead(RuntimeError("worker crashed"))
+        death_done.set()
+
+    death_thread = threading.Thread(target=_mark_dead, daemon=True)
+    death_thread.start()
+
+    assert holder_saw_death.wait(timeout=2.0), "thinking lock holder starved waiting for pool death"
+    assert death_done.wait(timeout=2.0), "_mark_engine_dead deadlocked via pool.fail_many"
+    holder.join(timeout=2.0)
+    death_thread.join(timeout=2.0)
+
+    assert isinstance(result_a.queue.get_nowait(), _EngineDeadError)
+    assert result_a.queue.empty() and result_b.queue.empty()
+    assert already_done.queue.empty()
+    assert result_a._postproc_terminal_published is not None
+    assert result_a._postproc_terminal_published.is_set()
+    assert result_b._postproc_terminal_published is not None
+    assert result_b._postproc_terminal_published.is_set()
+    assert set(p._results) == {3}
+    assert not p._thinking_requests
+
+    # Scenario 2: pool.fail() already claimed result_b and is blocked inside retire()
+    # waiting on _thinking_lock while _mark_engine_dead runs fail_many().
+    p2, pool2 = _make_proxy(with_pool=True)
+    assert pool2 is not None
+    res2_a = _FakeResult(11)
+    res2_b = _FakeResult(12)
+    deferred_unavailable = _FakeResult(13)
+    pool2._finished[deferred_unavailable] = "shard_exit"
+    p2._results = {11: res2_a, 12: res2_b, 13: deferred_unavailable}
+    p2._thinking_requests = {11: {11: object()}, 12: {12: object()}}
+
+    fail_retire_entered = threading.Event()
+    orig_retire = p2._retire_postprocessed_result
+
+    def _retire_signalling(cid: int, res: Any) -> None:
+        if cid == 12:
+            fail_retire_entered.set()
+        orig_retire(cid, res)
+
+    holder2_acquired = threading.Event()
+    holder2_item: list[Any] = []
+
+    def _holder2() -> None:
+        with p2._thinking_lock:
+            holder2_acquired.set()
+            holder2_item.append(res2_b.queue.get(timeout=2.0))
+
+    t_holder2 = threading.Thread(target=_holder2, daemon=True)
+    t_holder2.start()
+    assert holder2_acquired.wait(timeout=2.0)
+
+    fail_b_err = _EngineDeadError(RuntimeError("shard fail on B"))
+    fail_b_done = threading.Event()
+
+    def _fail_b() -> None:
+        pool2.fail(res2_b, fail_b_err, _retire_signalling)
+        fail_b_done.set()
+
+    t_fail_b = threading.Thread(target=_fail_b, daemon=True)
+    t_fail_b.start()
+    assert fail_retire_entered.wait(timeout=2.0)
+
+    death2_done = threading.Event()
+    t_death2 = threading.Thread(
+        target=lambda: (p2._mark_engine_dead(RuntimeError("worker crashed")), death2_done.set()),
+        daemon=True,
+    )
+    t_death2.start()
+
+    assert fail_b_done.wait(timeout=2.0), "pool.fail() deadlocked waiting on _thinking_lock"
+    assert death2_done.wait(timeout=2.0), "_mark_engine_dead deadlocked on claimed-in-flight result"
+    t_holder2.join(timeout=2.0)
+    t_fail_b.join(timeout=2.0)
+    t_death2.join(timeout=2.0)
+
+    assert holder2_item == [fail_b_err]
+    assert res2_b.queue.empty()
+    assert isinstance(res2_a.queue.get_nowait(), _EngineDeadError)
+    assert res2_a.queue.empty()
+    assert deferred_unavailable.queue.empty()
+    assert set(p2._results) == {13}
+    assert not p2._thinking_requests
+
+    # Scenario 3: three-thread deadlock breaker — Thread A holds _thinking_lock
+    # waiting for death notification, Thread B (submit) holds _admission_lock
+    # waiting for _thinking_lock, Thread C calls _mark_engine_dead().
+    for with_pool in (False, True):
+        p3, _pool3 = _make_proxy(with_pool=with_pool)
+        res3_a = _FakeResult(21)
+        res3_b = _FakeResult(22)
+        p3._results = {21: res3_a, 22: res3_b}
+        p3._thinking_requests = {21: {21: object()}, 22: {22: object()}}
+
+        h3_acquired = threading.Event()
+        h3_woke = threading.Event()
+        submit_holding_admission = threading.Event()
+        submit_done = threading.Event()
+        death3_done = threading.Event()
+
+        def _holder3(_p=p3, _rb=res3_b, _acq=h3_acquired, _woke=h3_woke) -> None:
+            with _p._thinking_lock:
+                _acq.set()
+                item = _rb.queue.get(timeout=2.0)
+                assert isinstance(item, _EngineDeadError)
+                _woke.set()
+
+        def _submit_order(_p=p3, _held=submit_holding_admission, _done=submit_done) -> None:
+            with _p._get_admission_lock():
+                _held.set()
+                with _p._thinking_lock:
+                    pass
+            _done.set()
+
+        t_h3 = threading.Thread(target=_holder3, daemon=True)
+        t_h3.start()
+        assert h3_acquired.wait(timeout=2.0)
+
+        t_sub = threading.Thread(target=_submit_order, daemon=True)
+        t_sub.start()
+        assert submit_holding_admission.wait(timeout=2.0)
+
+        t_d3 = threading.Thread(
+            target=lambda _p=p3, _done=death3_done: (
+                _p._mark_engine_dead(RuntimeError("worker crashed")),
+                _done.set(),
+            ),
+            daemon=True,
+        )
+        t_d3.start()
+
+        assert h3_woke.wait(timeout=2.0), (
+            f"3-thread deadlock (with_pool={with_pool}): holder starved"
+        )
+        assert submit_done.wait(timeout=2.0), (
+            f"3-thread deadlock (with_pool={with_pool}): submit stuck"
+        )
+        assert death3_done.wait(timeout=2.0), (
+            f"3-thread deadlock (with_pool={with_pool}): death stuck"
+        )
+        t_h3.join(timeout=2.0)
+        t_sub.join(timeout=2.0)
+        t_d3.join(timeout=2.0)
+
+        assert p3._engine_dead is True
+        assert isinstance(res3_a.queue.get_nowait(), _EngineDeadError)
+        assert res3_a.queue.empty() and res3_b.queue.empty()
+        assert not p3._results and not p3._thinking_requests
+
+    # Scenario 4: pool.fail() claims result_b under pool._lock and pauses BEFORE
+    # entering _publish_terminal(); deliver_many() must still wake the _thinking_lock holder.
+    p4, pool4 = _make_proxy(with_pool=True)
+    assert pool4 is not None
+    res4_b = _FakeResult(31)
+    p4._results = {31: res4_b}
+    p4._thinking_requests = {31: {31: object()}}
+
+    fail_claimed = threading.Event()
+    release_publish = threading.Event()
+    orig_pub4 = pool4._publish_terminal
+
+    def _paused_publish(res: Any, out: Any, retire: Any) -> None:
+        fail_claimed.set()
+        assert release_publish.wait(timeout=2.0)
+        orig_pub4(res, out, retire)
+
+    pool4._publish_terminal = _paused_publish
+    h4_acquired = threading.Event()
+    h4_got: list[Any] = []
+
+    def _holder4() -> None:
+        with p4._thinking_lock:
+            h4_acquired.set()
+            h4_got.append(res4_b.queue.get(timeout=2.0))
+
+    t_h4 = threading.Thread(target=_holder4, daemon=True)
+    t_h4.start()
+    assert h4_acquired.wait(timeout=2.0)
+
+    err4 = _EngineDeadError(RuntimeError("fail before publish"))
+    t_f4 = threading.Thread(
+        target=lambda: pool4.fail(res4_b, err4, p4._retire_postprocessed_result),
+        daemon=True,
+    )
+    t_f4.start()
+    assert fail_claimed.wait(timeout=2.0)
+
+    death4_done = threading.Event()
+    t_d4 = threading.Thread(
+        target=lambda: (p4._mark_engine_dead(RuntimeError("worker death")), death4_done.set()),
+        daemon=True,
+    )
+    t_d4.start()
+
+    t_h4.join(timeout=2.0)
+    assert not t_h4.is_alive(), (
+        "deliver_many missed result claimed by fail() before _publish_terminal"
+    )
+    release_publish.set()
+    t_f4.join(timeout=2.0)
+    assert death4_done.wait(timeout=2.0)
+    t_d4.join(timeout=2.0)
+    assert h4_got == [err4]
+    assert res4_b.queue.empty()
+    assert not p4._results
+
+    # Scenario 5: _close_frontend_services() + real pool.shutdown() runs AFTER
+    # _results.values() snapshots res5 (and detaches _frontend_postproc_pool to None)
+    # before returning to _mark_engine_dead()'s contended pre-delivery loop.
+    # Because pre_pool is captured BEFORE _results.values(), res5 still routes
+    # through pool5 (never bypassing to direct path) -> strictly 1 error.
+    p5, pool5 = _make_proxy(with_pool=True)
+    assert pool5 is not None
+    res5 = _FakeResult(41)
+    snap_taken = threading.Event()
+    close_done = threading.Event()
+
+    class _SnapshotPauseDict(dict):
+        def values(self):
+            vals = list(super().values())
+            if vals and not snap_taken.is_set():
+                snap_taken.set()
+                assert close_done.wait(timeout=2.0)
+            return vals
+
+    p5._results = _SnapshotPauseDict({41: res5})
+    p5._thinking_requests = {41: {41: object()}}
+    pool5._pending[res5] = p5._retire_postprocessed_result
+
+    p5._admission_lock.acquire()
+    death5_done = threading.Event()
+    t_d5 = threading.Thread(
+        target=lambda: (p5._mark_engine_dead(RuntimeError("death")), death5_done.set()),
+        daemon=True,
+    )
+    t_d5.start()
+    assert snap_taken.wait(timeout=2.0)
+
+    p5._close_frontend_services(_EngineDeadError(RuntimeError("Frontend shut down")))
+    assert p5._frontend_postproc_pool is None
+    close_done.set()
+    p5._admission_lock.release()
+
+    assert death5_done.wait(timeout=2.0)
+    t_d5.join(timeout=2.0)
+    delivered5 = []
+    while not res5.queue.empty():
+        delivered5.append(res5.queue.get_nowait())
+    assert len(delivered5) == 1
+    assert isinstance(delivered5[0], _EngineDeadError)
+
+    # Scenario 6: _postproc_terminal_published must NOT be set while a racing
+    # deliver_many() owns _put_terminal_once() and has not yet enqueued the error.
+    p6, pool6 = _make_proxy(with_pool=True)
+    assert pool6 is not None
+    res6 = _FakeResult(51)
+    res6._postproc_terminal_published = threading.Event()
+    p6._results = {51: res6}
+    p6._thinking_requests = {51: {51: object()}}
+
+    put_entered = threading.Event()
+    release_put = threading.Event()
+    orig_put6 = pool6._put_output
+
+    def _slow_put(res: Any, out: Any) -> None:
+        put_entered.set()
+        assert release_put.wait(timeout=2.0)
+        orig_put6(res, out)
+
+    pool6._put_output = _slow_put
+
+    err6 = _EngineDeadError(RuntimeError("fail6"))
+    with pool6._lock:
+        claimed_retire6 = pool6._claim_final_locked(
+            res6, p6._retire_postprocessed_result, reason="error", pending_output=err6
+        )
+    assert claimed_retire6 is not None
+
+    # Death thread takes delivery ownership and pauses inside _put_output().
+    t_deliver6 = threading.Thread(
+        target=lambda: pool6.deliver_many(
+            [res6], _EngineDeadError(RuntimeError("death6")), p6._retire_postprocessed_result
+        ),
+        daemon=True,
+    )
+    t_deliver6.start()
+    assert put_entered.wait(timeout=2.0)
+
+    # Original publisher completes retire() and enters _put_terminal_once(wait_if_in_flight=True).
+    pub6_done = threading.Event()
+    t_pub6 = threading.Thread(
+        target=lambda: (pool6._publish_terminal(res6, err6, claimed_retire6), pub6_done.set()),
+        daemon=True,
+    )
+    t_pub6.start()
+
+    # Wait until retire() has unmapped res6; published MUST still be unset while queue is empty.
+    deadline6 = __import__("time").monotonic() + 2.0
+    while 51 in p6._results:
+        assert __import__("time").monotonic() < deadline6
+        threading.Event().wait(0.001)
+    assert res6.queue.empty()
+    assert not res6._postproc_terminal_published.is_set()
+
+    release_put.set()
+    assert pub6_done.wait(timeout=2.0)
+    t_deliver6.join(timeout=2.0)
+    t_pub6.join(timeout=2.0)
+    assert res6._postproc_terminal_published.is_set()
+    assert res6.queue.get_nowait() is err6
+    assert res6.queue.empty()
+
+
+def test_dispatch_result_task_thinking_cancel_works_on_minimal_proxy_double():
+    import queue
+    from typing import Any, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _CancellingRequest:
+        def __init__(self, req_id: int) -> None:
+            self.id = req_id
+
+    ns: dict[str, Any] = {
+        "Optional": Optional,
+        "Empty": queue.Empty,
+        "contextlib": __import__("contextlib"),
+        "pickle": __import__("pickle"),
+        "threading": threading,
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "CancellingRequest": _CancellingRequest,
+        "EngineDeadError": RuntimeError,
+        "ErrorResponse": type("ErrorResponse", (), {}),
+        "PackedResponses": type("PackedResponses", (), {}),
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "RawServeEngineFrame": type("RawServeEngineFrame", (), {}),
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "_SyncQueue": type("_SyncQueue", (), {}),
+        "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a, **k: None),
+        "is_llm_response": lambda _r: True,
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    base_cls = _extract_class(proxy_src, "GenerationExecutorProxy", {"dispatch_result_task"}, ns)
+    sent: list[Any] = []
+
+    class _MinimalProxy:
+        _serve_engine_wire_mode = "off"
+        _engine_dead = False
+        _fatal_error = None
+        doing_shutdown = False
+        _frontend_id = 0
+        _wire_decode_logged_handles = None
+        dispatch_result_task = base_cls.dispatch_result_task
+
+        def __init__(self) -> None:
+            self._thinking_lock = threading.Lock()
+            self.result_queue: queue.Queue = queue.Queue()
+            self.budget = SimpleNamespace(
+                submitted=True,
+                aborted=False,
+                sequence_index=0,
+                consume=lambda _res: (None, True, None),
+            )
+            res_obj = SimpleNamespace(
+                request_id=101,
+                sampling_params=SimpleNamespace(logprobs=None),
+                queue=queue.Queue(),
+            )
+            self._results = {101: res_obj}
+            self._thinking_requests = {101: {101: self.budget}}
+
+        def _send_request(self, request: object) -> None:
+            sent.append(request)
+
+    minimal = _MinimalProxy()
+    assert not hasattr(minimal, "_discard_deferred_abort_id")
+    minimal.result_queue.put(SimpleNamespace(client_id=101))
+    assert minimal.dispatch_result_task() is True
+    assert len(sent) == 1 and isinstance(sent[0], _CancellingRequest) and sent[0].id == 101
+    assert minimal.budget.submitted is False
+
+
+@pytest.mark.parametrize("use_sync_queue", [False, True])
+def test_dispatch_result_task_drops_non_final_chunk_after_concurrent_engine_death(use_sync_queue):
+    import queue
+    from typing import Any, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _EngineDeadError(RuntimeError):
+        pass
+
+    class _AsyncQueue:
+        class EventLoopShutdownError(RuntimeError):
+            pass
+
+    class _FakeSyncQueue:
+        def __init__(self) -> None:
+            self.items: list[Any] = []
+            self.loop = SimpleNamespace(
+                is_closed=lambda: False,
+                call_soon_threadsafe=lambda fn, *a: fn(*a),
+            )
+
+        def put(self, item: Any) -> None:
+            self.items.append(item)
+
+        def put_nowait(self, item: Any) -> None:
+            self.items.append(item)
+
+        def sync_q(self) -> Any:
+            return self
+
+    released: list[Any] = []
+    ns: dict[str, Any] = {
+        "Optional": Optional,
+        "Empty": queue.Empty,
+        "contextlib": __import__("contextlib"),
+        "pickle": __import__("pickle"),
+        "threading": threading,
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "AsyncQueue": _AsyncQueue,
+        "CancellingRequest": type("CancellingRequest", (), {}),
+        "EngineDeadError": _EngineDeadError,
+        "ErrorResponse": type("ErrorResponse", (), {}),
+        "GenerationResult": object,
+        "PackedResponses": type("PackedResponses", (), {}),
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "RawServeEngineFrame": type("RawServeEngineFrame", (), {}),
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "_SyncQueue": _FakeSyncQueue,
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": _extract_function(
+            proxy_src, "_signal_terminal_published", {}
+        ),
+        "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a, **k: None),
+        "is_llm_response": lambda _r: True,
+        "release_undelivered_response": lambda r: released.append(r),
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    proxy_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_get_admission_lock",
+            "_retire_postprocessed_result",
+            "_fail_results_once",
+            "_mark_engine_dead",
+            "dispatch_result_task",
+        },
+        ns,
+    )
+
+    p = proxy_cls.__new__(proxy_cls)
+    p._admission_lock = threading.Lock()
+    p._thinking_lock = threading.Lock()
+    p._serve_engine_wire_mode = "off"
+    p._engine_dead = False
+    p._fatal_error = None
+    p.doing_shutdown = False
+    p._frontend_id = 0
+    p._frontend_postproc_pool = None
+    p._request_sender = None
+    p._wire_decode_logged_handles = None
+    p._worker_confirmed_dead = False
+    p._cleanup_proxy_pending_shm = lambda: None
+    p.result_queue = queue.Queue()
+
+    res_q: Any = _FakeSyncQueue() if use_sync_queue else queue.Queue()
+    result_obj = SimpleNamespace(
+        request_id=1,
+        sampling_params=SimpleNamespace(logprobs=None),
+        queue=res_q,
+    )
+    p._results = {1: result_obj}
+
+    consume_entered = threading.Event()
+    chunk = SimpleNamespace(
+        client_id=1,
+        result=SimpleNamespace(is_final=False, is_request_done=False),
+        has_error=lambda: False,
+    )
+
+    def _consume(res: Any):
+        consume_entered.set()
+        # Wait until _mark_engine_dead delivers EngineDeadError without needing _thinking_lock.
+        deadline = __import__("time").monotonic() + 2.0
+        while True:
+            has_item = (len(res_q.items) > 0) if use_sync_queue else (not res_q.empty())
+            if has_item:
+                break
+            assert __import__("time").monotonic() < deadline
+            threading.Event().wait(0.001)
+        return res, False, None
+
+    p._thinking_requests = {1: {1: SimpleNamespace(consume=_consume, sequence_index=0)}}
+    p.result_queue.put(chunk)
+
+    t_disp = threading.Thread(target=p.dispatch_result_task, daemon=True)
+    t_disp.start()
+    assert consume_entered.wait(timeout=2.0)
+
+    p._mark_engine_dead(RuntimeError("dead"), unlink_pending_shm=False)
+    t_disp.join(timeout=2.0)
+    assert not t_disp.is_alive()
+
+    items = res_q.items if use_sync_queue else [res_q.get_nowait() for _ in range(res_q.qsize())]
+    assert len(items) == 1 and isinstance(items[0], _EngineDeadError)
+    assert released == [chunk]
+
+
+def test_thinking_abort_racing_local_death_does_not_duplicate_cancel_on_shutdown():
+    import queue
+
+    base_cls, front_cls, _cancel_cls = _extract_proxy_abort_classes()
+    _ = base_cls
+
+    p = front_cls()
+    sent: list[int] = []
+    res_q: queue.Queue = queue.Queue()
+    result_obj = SimpleNamespace(request_id=100, _aborted=False, queue=res_q)
+    budget = SimpleNamespace(submitted=True, aborted=False)
+
+    p.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={101: result_obj},
+        _thinking_requests={100: {101: budget}},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="off",
+        doing_shutdown=False,
+        _wait_inflight_submits=lambda: None,
+        _fail_results_once=lambda rs, err, **_kw: (
+            [r.queue.put(err) for r in rs],
+            p._results.clear(),
+        ),
+        _send_request=lambda req, **_kw: (sent.append(req.id), True)[1],
+    )
+
+    orig_discard = p._discard_deferred_abort_id
+    death_thread: list[threading.Thread] = []
+
+    def _race_death_during_discard(req_id: int) -> None:
+        orig_discard(req_id)
+        t = threading.Thread(
+            target=lambda: p._mark_engine_dead(RuntimeError("local"), unlink_pending_shm=False),
+            daemon=True,
+        )
+        death_thread.append(t)
+        t.start()
+        # Give death thread time to attempt _record_deferred_aborts_locked while
+        # abort_request holds _deferred_abort_lock.
+        threading.Event().wait(0.05)
+
+    p._discard_deferred_abort_id = _race_death_during_discard
+    p.abort_request(100)
+    assert len(death_thread) == 1
+    death_thread[0].join(timeout=2.0)
+    assert not death_thread[0].is_alive()
+    assert budget.aborted is True
+    assert not getattr(p, "_deferred_abort_ids", set())
+    assert sent == [101]
+
+    p.pre_shutdown()
+    assert sent == [101]
+
+
+def test_thinking_continuation_id_handoff_racing_local_death_does_not_re_record_old_id():
+    import queue
+    from typing import Any, Callable, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _CancellingRequest:
+        def __init__(self, cid: int) -> None:
+            self.id = cid
+
+    ns: dict[str, Any] = {
+        "Callable": Callable,
+        "Optional": Optional,
+        "Empty": queue.Empty,
+        "contextlib": __import__("contextlib"),
+        "pickle": __import__("pickle"),
+        "threading": threading,
+        "time": __import__("time"),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "CancellingRequest": _CancellingRequest,
+        "EngineDeadError": RuntimeError,
+        "ErrorResponse": type("ErrorResponse", (), {}),
+        "GenerationResult": object,
+        "PackedResponses": type("PackedResponses", (), {}),
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "RawServeEngineFrame": type("RawServeEngineFrame", (), {}),
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "_SyncQueue": type("_SyncQueue", (), {}),
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": lambda _r: None,
+        "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a, **k: None),
+        "is_llm_response": lambda _r: True,
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_engine_unreachable",
+            "_request_send_stopped",
+            "_arm_request_shutdown_deadline",
+            "_get_admission_lock",
+            "_mark_engine_dead",
+            "_record_deferred_abort_id",
+            "_discard_deferred_abort_id",
+            "_cancel_thinking_candidate",
+            "_abort_thinking_candidates",
+            "_abort_all_requests",
+            "_send_request",
+            "dispatch_result_task",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {
+            "_engine_unreachable",
+            "_record_deferred_abort_id",
+            "_record_deferred_aborts_locked",
+            "pre_shutdown",
+        },
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    p = front_cls()
+    cancelled: list[int] = []
+    res_q: queue.Queue = queue.Queue()
+    result_obj = SimpleNamespace(
+        request_id=101,
+        sampling_params=SimpleNamespace(logprobs=None),
+        queue=res_q,
+    )
+    continuation = SimpleNamespace(id=0, set_id=lambda cid: setattr(continuation, "id", cid))
+
+    class _SwitchBudget:
+        def __init__(self) -> None:
+            self.submitted = True
+            self.aborted = False
+            self.sequence_index = 0
+
+        def consume(self, _res: Any):
+            return None, True, continuation
+
+    budget = _SwitchBudget()
+    death_threads: list[threading.Thread] = []
+
+    class _PopPauseDict(dict):
+        def pop(self, key, *args):
+            val = super().pop(key, *args)
+            if key == 101 and not death_threads:
+                t = threading.Thread(
+                    target=lambda: p._mark_engine_dead(
+                        RuntimeError("local"), unlink_pending_shm=False
+                    ),
+                    daemon=True,
+                )
+                death_threads.append(t)
+                t.start()
+                threading.Event().wait(0.05)
+            return val
+
+    def _send_request(req: Any, **_kw: Any) -> bool:
+        if isinstance(req, _CancellingRequest):
+            cancelled.append(req.id)
+        return True
+
+    p.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results=_PopPauseDict({101: result_obj}),
+        _thinking_requests={101: {101: budget}},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _get_next_client_id=lambda: 102,
+        _wait_inflight_submits=lambda: None,
+        _fail_results_once=lambda rs, err, **_kw: p._results.clear(),
+        _send_request=_send_request,
+    )
+    p.result_queue.put(SimpleNamespace(client_id=101))
+    assert p.dispatch_result_task() is True
+    assert len(death_threads) == 1
+    death_threads[0].join(timeout=2.0)
+    assert not death_threads[0].is_alive()
+    assert 101 not in getattr(p, "_deferred_abort_ids", set())
+    assert 102 in getattr(p, "_deferred_abort_ids", set())
+
+    p.pre_shutdown()
+    assert cancelled == [101, 102]
+
+
+def test_thinking_continuation_was_done_no_cancel_racing_local_death_during_send():
+    import queue
+    from typing import Any, Callable, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _CancellingRequest:
+        def __init__(self, cid: int) -> None:
+            self.id = cid
+
+    ns: dict[str, Any] = {
+        "Callable": Callable,
+        "Optional": Optional,
+        "Empty": queue.Empty,
+        "contextlib": __import__("contextlib"),
+        "pickle": __import__("pickle"),
+        "threading": threading,
+        "time": __import__("time"),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "CancellingRequest": _CancellingRequest,
+        "EngineDeadError": RuntimeError,
+        "ErrorResponse": type("ErrorResponse", (), {}),
+        "GenerationResult": object,
+        "PackedResponses": type("PackedResponses", (), {}),
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "RawServeEngineFrame": type("RawServeEngineFrame", (), {}),
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "_SyncQueue": type("_SyncQueue", (), {}),
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": lambda _r: None,
+        "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a, **k: None),
+        "is_llm_response": lambda _r: True,
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_engine_unreachable",
+            "_request_send_stopped",
+            "_arm_request_shutdown_deadline",
+            "_get_admission_lock",
+            "_mark_engine_dead",
+            "_fail_results_once",
+            "_retire_postprocessed_result",
+            "_record_deferred_abort_id",
+            "_discard_deferred_abort_id",
+            "_cancel_thinking_candidate",
+            "_abort_thinking_candidates",
+            "_abort_all_requests",
+            "_send_request",
+            "dispatch_result_task",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {
+            "_engine_unreachable",
+            "_record_deferred_abort_id",
+            "_record_deferred_aborts_locked",
+            "pre_shutdown",
+        },
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    p = front_cls()
+    cancelled: list[int] = []
+    res_q: queue.Queue = queue.Queue()
+    result_obj = SimpleNamespace(
+        request_id=101,
+        sampling_params=SimpleNamespace(logprobs=None),
+        queue=res_q,
+    )
+    continuation = SimpleNamespace(id=0, set_id=lambda cid: setattr(continuation, "id", cid))
+
+    class _DoneSwitchBudget:
+        def __init__(self) -> None:
+            self.submitted = True
+            self.aborted = False
+            self.sequence_index = 0
+
+        def consume(self, _res: Any):
+            return (
+                SimpleNamespace(
+                    has_error=lambda: False,
+                    result=SimpleNamespace(is_final=False),
+                ),
+                False,
+                continuation,
+            )
+
+    budget = _DoneSwitchBudget()
+    death_threads: list[threading.Thread] = []
+
+    def _send_request(req: Any, **_kw: Any) -> bool:
+        if isinstance(req, _CancellingRequest):
+            cancelled.append(req.id)
+        else:
+            t = threading.Thread(
+                target=lambda: p._mark_engine_dead(RuntimeError("local"), unlink_pending_shm=False),
+                daemon=True,
+            )
+            death_threads.append(t)
+            t.start()
+            assert isinstance(res_q.get(timeout=2.0), RuntimeError)
+        return True
+
+    p.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={101: result_obj},
+        _thinking_requests={101: {101: budget}},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _get_next_client_id=lambda: 102,
+        _wait_inflight_submits=lambda: None,
+        _send_request=_send_request,
+    )
+    p.result_queue.put(SimpleNamespace(client_id=101))
+    assert p.dispatch_result_task() is True
+    assert len(death_threads) == 1
+    death_threads[0].join(timeout=2.0)
+    assert not death_threads[0].is_alive()
+    assert getattr(p, "_deferred_abort_ids", set()) == {102}
+
+    p.pre_shutdown()
+    assert cancelled == [102]
+
+
+def test_thinking_continuation_was_done_no_cancel_racing_local_death_before_send():
+    import queue
+    from typing import Any, Callable, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _CancellingRequest:
+        def __init__(self, cid: int) -> None:
+            self.id = cid
+
+    ns: dict[str, Any] = {
+        "Callable": Callable,
+        "Optional": Optional,
+        "Empty": queue.Empty,
+        "contextlib": __import__("contextlib"),
+        "pickle": __import__("pickle"),
+        "threading": threading,
+        "time": __import__("time"),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "CancellingRequest": _CancellingRequest,
+        "EngineDeadError": RuntimeError,
+        "ErrorResponse": type("ErrorResponse", (), {}),
+        "GenerationResult": object,
+        "PackedResponses": type("PackedResponses", (), {}),
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "RawServeEngineFrame": type("RawServeEngineFrame", (), {}),
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "_SyncQueue": type("_SyncQueue", (), {}),
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": lambda _r: None,
+        "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a, **k: None),
+        "is_llm_response": lambda _r: True,
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_engine_unreachable",
+            "_request_send_stopped",
+            "_arm_request_shutdown_deadline",
+            "_get_admission_lock",
+            "_mark_engine_dead",
+            "_fail_results_once",
+            "_retire_postprocessed_result",
+            "_record_deferred_abort_id",
+            "_discard_deferred_abort_id",
+            "_cancel_thinking_candidate",
+            "_abort_thinking_candidates",
+            "_abort_all_requests",
+            "_send_request",
+            "dispatch_result_task",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {
+            "_engine_unreachable",
+            "_record_deferred_abort_id",
+            "_record_deferred_aborts_locked",
+            "pre_shutdown",
+        },
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    p = front_cls()
+    cancelled: list[int] = []
+    res_q: queue.Queue = queue.Queue()
+    result_obj = SimpleNamespace(
+        request_id=101,
+        sampling_params=SimpleNamespace(logprobs=None),
+        queue=res_q,
+    )
+    continuation = SimpleNamespace(id=0, set_id=lambda cid: setattr(continuation, "id", cid))
+    death_threads: list[threading.Thread] = []
+
+    class _DoneBeforeSendBudget:
+        def __init__(self) -> None:
+            self.submitted = True
+            self.aborted = False
+            self.sequence_index = 0
+
+        def consume(self, _res: Any):
+            t = threading.Thread(
+                target=lambda: p._mark_engine_dead(RuntimeError("local"), unlink_pending_shm=False),
+                daemon=True,
+            )
+            death_threads.append(t)
+            t.start()
+            assert isinstance(res_q.get(timeout=2.0), RuntimeError)
+            return (
+                SimpleNamespace(
+                    has_error=lambda: False,
+                    result=SimpleNamespace(is_final=False),
+                ),
+                False,
+                continuation,
+            )
+
+    budget = _DoneBeforeSendBudget()
+
+    def _send_request(req: Any, **_kw: Any) -> bool:
+        if isinstance(req, _CancellingRequest):
+            cancelled.append(req.id)
+            return True
+        raise AssertionError("unexpected continuation send after engine death")
+
+    p.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={101: result_obj},
+        _thinking_requests={101: {101: budget}},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _get_next_client_id=lambda: 102,
+        _wait_inflight_submits=lambda: None,
+        _send_request=_send_request,
+    )
+    p.result_queue.put(SimpleNamespace(client_id=101))
+    assert p.dispatch_result_task() is True
+    assert len(death_threads) == 1
+    death_threads[0].join(timeout=2.0)
+    assert not death_threads[0].is_alive()
+    assert not getattr(p, "_deferred_abort_ids", set())
+
+    p.pre_shutdown()
+    assert cancelled == []
+
+
+def test_thinking_normal_terminal_completion_racing_local_death_does_not_cancel():
+    import queue
+    from typing import Any, Callable, Optional
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+
+    class _CancellingRequest:
+        def __init__(self, cid: int) -> None:
+            self.id = cid
+
+    ns: dict[str, Any] = {
+        "Callable": Callable,
+        "Optional": Optional,
+        "Empty": queue.Empty,
+        "contextlib": __import__("contextlib"),
+        "pickle": __import__("pickle"),
+        "threading": threading,
+        "time": __import__("time"),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "CancellingRequest": _CancellingRequest,
+        "EngineDeadError": RuntimeError,
+        "ErrorResponse": type("ErrorResponse", (), {}),
+        "GenerationResult": object,
+        "PackedResponses": type("PackedResponses", (), {}),
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "RawServeEngineFrame": type("RawServeEngineFrame", (), {}),
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "_SyncQueue": type("_SyncQueue", (), {}),
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": lambda _r: None,
+        "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a, **k: None),
+        "is_llm_response": lambda _r: True,
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_engine_unreachable",
+            "_request_send_stopped",
+            "_arm_request_shutdown_deadline",
+            "_get_admission_lock",
+            "_mark_engine_dead",
+            "_fail_results_once",
+            "_retire_postprocessed_result",
+            "_record_deferred_abort_id",
+            "_discard_deferred_abort_id",
+            "_cancel_thinking_candidate",
+            "_abort_thinking_candidates",
+            "_abort_all_requests",
+            "_send_request",
+            "dispatch_result_task",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {
+            "_engine_unreachable",
+            "_record_deferred_abort_id",
+            "_record_deferred_aborts_locked",
+            "pre_shutdown",
+        },
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    p = front_cls()
+    cancelled: list[int] = []
+    res_q: queue.Queue = queue.Queue()
+    result_obj = SimpleNamespace(
+        request_id=101,
+        sampling_params=SimpleNamespace(logprobs=None),
+        queue=res_q,
+    )
+    death_threads: list[threading.Thread] = []
+
+    class _NormalFinalBudget:
+        def __init__(self) -> None:
+            self.submitted = True
+            self.aborted = False
+            self.sequence_index = 0
+
+        def consume(self, _res: Any):
+            t = threading.Thread(
+                target=lambda: p._mark_engine_dead(RuntimeError("local"), unlink_pending_shm=False),
+                daemon=True,
+            )
+            death_threads.append(t)
+            t.start()
+            assert isinstance(res_q.get(timeout=2.0), RuntimeError)
+            return (
+                SimpleNamespace(
+                    has_error=lambda: False,
+                    result=SimpleNamespace(is_final=True, is_request_done=True),
+                ),
+                False,
+                None,
+            )
+
+    budget = _NormalFinalBudget()
+
+    def _send_request(req: Any, **_kw: Any) -> bool:
+        if isinstance(req, _CancellingRequest):
+            cancelled.append(req.id)
+            return True
+        raise AssertionError("unexpected request send")
+
+    p.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={101: result_obj},
+        _thinking_requests={101: {101: budget}},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _get_next_client_id=lambda: 102,
+        _wait_inflight_submits=lambda: None,
+        _send_request=_send_request,
+    )
+    p.result_queue.put(SimpleNamespace(client_id=101))
+    assert p.dispatch_result_task() is True
+    assert len(death_threads) == 1
+    death_threads[0].join(timeout=2.0)
+    assert not death_threads[0].is_alive()
+    assert budget.submitted is False
+    assert not getattr(p, "_deferred_abort_ids", set())
+
+    p.pre_shutdown()
+    assert cancelled == []
+
+
+def test_engine_error_response_and_postproc_terminal_and_retirement_avoid_spurious_cancel():
+    import queue
+    from typing import Any, Callable, Optional
+    from weakref import WeakKeyDictionary
+
+    proxy_src = _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py"
+    postproc_src = _ROOT / "tensorrt_llm/llmapi/engine_client/frontend_postproc.py"
+
+    class _CancellingRequest:
+        def __init__(self, cid: int) -> None:
+            self.id = cid
+
+    class _ErrorResponse:
+        def __init__(
+            self, client_id: int = 101, err: str = "engine err", req_id: int = 101
+        ) -> None:
+            self.client_id = client_id
+            self.error_msg = err
+            self.request_id = req_id
+
+    ns: dict[str, Any] = {
+        "Callable": Callable,
+        "Optional": Optional,
+        "Empty": queue.Empty,
+        "contextlib": __import__("contextlib"),
+        "pickle": __import__("pickle"),
+        "threading": threading,
+        "time": __import__("time"),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "CancellingRequest": _CancellingRequest,
+        "EngineDeadError": RuntimeError,
+        "ErrorResponse": _ErrorResponse,
+        "GenerationResult": object,
+        "PackedResponses": type("PackedResponses", (), {}),
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "RawServeEngineFrame": type("RawServeEngineFrame", (), {}),
+        "RequestSendCancelled": type("RequestSendCancelled", (Exception,), {}),
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "_SyncQueue": type("_SyncQueue", (), {}),
+        "_unique_results": lambda vals: list({id(r): r for r in list(vals)}.values()),
+        "_signal_terminal_published": lambda _r: None,
+        "global_tracer": lambda: SimpleNamespace(log_instant=lambda *a, **k: None),
+        "is_llm_response": lambda r: not isinstance(r, _ErrorResponse),
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(
+            debug=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+        ),
+    }
+    _extract_class(
+        proxy_src,
+        "GenerationExecutorProxy",
+        {
+            "_engine_unreachable",
+            "_request_send_stopped",
+            "_arm_request_shutdown_deadline",
+            "_get_admission_lock",
+            "_mark_engine_dead",
+            "_fail_results_once",
+            "_retire_postprocessed_result",
+            "_record_deferred_abort_id",
+            "_discard_deferred_abort_id",
+            "_cancel_thinking_candidate",
+            "_abort_thinking_candidates",
+            "_abort_all_requests",
+            "_send_request",
+            "dispatch_result_task",
+        },
+        ns,
+    )
+    front_cls = _extract_class(
+        proxy_src,
+        "GenerationExecutorFrontendProxy",
+        {
+            "_engine_unreachable",
+            "_record_deferred_abort_id",
+            "_record_deferred_aborts_locked",
+            "pre_shutdown",
+        },
+        ns,
+        bases=("GenerationExecutorProxy",),
+    )
+
+    # Case 1: Engine-returned ErrorResponse on a thinking candidate clears deferred abort.
+    p1 = front_cls()
+    cancelled1: list[int] = []
+    res_q1: queue.Queue = queue.Queue()
+    result1 = SimpleNamespace(
+        request_id=101,
+        sampling_params=SimpleNamespace(logprobs=None),
+        queue=res_q1,
+    )
+    death_threads: list[threading.Thread] = []
+
+    class _EngineErrBudget:
+        def __init__(self) -> None:
+            self.submitted = True
+            self.aborted = False
+            self.sequence_index = 0
+
+        def consume(self, _res: Any):
+            t = threading.Thread(
+                target=lambda: p1._mark_engine_dead(
+                    RuntimeError("local"), unlink_pending_shm=False
+                ),
+                daemon=True,
+            )
+            death_threads.append(t)
+            t.start()
+            assert isinstance(res_q1.get(timeout=2.0), RuntimeError)
+            return _ErrorResponse(101, "engine rejected", 101), False, None
+
+    budget1 = _EngineErrBudget()
+    p1.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={101: result1},
+        _thinking_requests={101: {101: budget1}},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _get_next_client_id=lambda: 102,
+        _wait_inflight_submits=lambda: None,
+        _send_request=lambda req, **_kw: cancelled1.append(req.id) or True,
+    )
+    p1.result_queue.put(_ErrorResponse(101, "engine rejected", 101))
+    assert p1.dispatch_result_task() is True
+    death_threads[0].join(timeout=2.0)
+    assert budget1.submitted is False
+    assert not getattr(p1, "_deferred_abort_ids", set())
+    p1.pre_shutdown()
+    assert cancelled1 == []
+
+    # Case 2: Non-thinking request with frontend_postproc terminal response skips deferred abort.
+    pool_ns: dict[str, Any] = {
+        "Event": threading.Event,
+        "WeakKeyDictionary": WeakKeyDictionary,
+        "EngineDeadError": RuntimeError,
+        "GenerationResult": object,
+        "Response": object,
+        "PostprocWorker": SimpleNamespace(Output=type("Output", (), {})),
+        "Retire": Any,
+        "AsyncQueue": type("AsyncQueue", (), {"EventLoopShutdownError": RuntimeError}),
+        "release_undelivered_response": lambda _r: None,
+    }
+    pool_cls = _extract_class(
+        postproc_src,
+        "FrontendPostprocPool",
+        {
+            "submit",
+            "deliver_many",
+            "retire_many",
+            "fail_many",
+            "_claim_final_locked",
+            "_put_terminal_once",
+            "_put_output",
+        },
+        pool_ns,
+    )
+    pool = pool_cls.__new__(pool_cls)
+    pool._lock = threading.Lock()
+    pool._closed = False
+    pool._finished = WeakKeyDictionary()
+    pool._pending = {}
+    pool._shards = [SimpleNamespace(index=0, dead=False, queue=queue.Queue())]
+
+    class _WeakResult:
+        def __init__(self, request_id: int) -> None:
+            self.request_id = request_id
+            self.sampling_params = SimpleNamespace(logprobs=None)
+            self.queue: queue.Queue = queue.Queue()
+
+        def abort(self) -> None:
+            pass
+
+    p2 = front_cls()
+    cancelled2: list[int] = []
+    r2 = _WeakResult(201)
+    p2.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={201: r2},
+        _thinking_requests={},
+        _request_sender=None,
+        _frontend_postproc_pool=pool,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _wait_inflight_submits=lambda: None,
+        _send_request=lambda req, **_kw: cancelled2.append(req.id) or True,
+    )
+    p2.result_queue.put(
+        SimpleNamespace(
+            client_id=201,
+            has_error=lambda: False,
+            result=SimpleNamespace(is_final=True),
+        )
+    )
+    assert p2.dispatch_result_task() is True
+    p2._mark_engine_dead(RuntimeError("local"), unlink_pending_shm=False)
+    assert not getattr(p2, "_deferred_abort_ids", set())
+    p2.pre_shutdown()
+    assert cancelled2 == []
+
+    # Case 3: _retire_postprocessed_result pops _thinking_requests and _results atomically
+    # under _deferred_abort_lock so a concurrent death scan cannot see an orphaned _results entry.
+    p3 = front_cls()
+    cancelled3: list[int] = []
+    r3 = _WeakResult(301)
+    budget3 = SimpleNamespace(submitted=False, aborted=False)
+    scan_threads: list[threading.Thread] = []
+
+    class _SplitPopDict(dict):
+        def pop(self, key, *args):
+            val = super().pop(key, *args)
+            if key == 301 and not scan_threads:
+                t = threading.Thread(target=p3._record_deferred_aborts_locked, daemon=True)
+                scan_threads.append(t)
+                t.start()
+                threading.Event().wait(0.05)
+            return val
+
+    p3.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={301: r3},
+        _thinking_requests=_SplitPopDict({301: {301: budget3}}),
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        _wait_inflight_submits=lambda: None,
+        _send_request=lambda req, **_kw: cancelled3.append(req.id) or True,
+    )
+    p3._retire_postprocessed_result(301, r3)
+    assert len(scan_threads) == 1
+    scan_threads[0].join(timeout=2.0)
+    assert not scan_threads[0].is_alive()
+    assert not getattr(p3, "_deferred_abort_ids", set())
+    p3.pre_shutdown()
+    assert cancelled3 == []
+
+    # Case 4: Thinking cancel send rejection records deferred abort ID for shutdown retry.
+    p4 = front_cls()
+    cancelled4: list[int] = []
+    res_q4: queue.Queue = queue.Queue()
+    r4 = _WeakResult(401)
+    r4.queue = res_q4
+    budget4 = SimpleNamespace(
+        submitted=True,
+        aborted=False,
+        sequence_index=0,
+        consume=lambda _res: (None, True, None),
+    )
+    p4.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={401: r4},
+        _thinking_requests={401: {401: budget4}},
+        _request_sender=None,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _wait_inflight_submits=lambda: None,
+        _send_request=lambda _req, **_kw: False,
+    )
+    p4.result_queue.put(SimpleNamespace(client_id=401))
+    assert p4.dispatch_result_task() is True
+    err_item = res_q4.get_nowait()
+    assert isinstance(err_item, _ErrorResponse)
+    assert getattr(p4, "_deferred_abort_ids", set()) == {401}
+    p4._send_request = lambda req, **_kw: cancelled4.append(req.id) or True
+    p4.pre_shutdown()
+    assert cancelled4 == [401]
+
+    # Case 5: Active shutdown (_abort_all_requests) skips non-thinking results already
+    # marked _engine_request_done while queued in frontend_postproc.
+    p5 = front_cls()
+    cancelled5: list[int] = []
+    r5 = _WeakResult(501)
+    r5.abort = lambda: cancelled5.append(501)  # type: ignore[method-assign]
+    p5.__dict__.update(
+        _is_supervised=False,
+        _engine_dead=False,
+        _fatal_error=None,
+        _request_transport_closed=False,
+        _request_shutdown_deadline=None,
+        _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+        _thinking_lock=threading.Lock(),
+        _admission_lock=threading.Lock(),
+        _results={501: r5},
+        _thinking_requests={},
+        _request_sender=None,
+        _frontend_postproc_pool=pool,
+        _serve_engine_wire_mode="off",
+        _frontend_id=0,
+        _wire_decode_logged_handles=None,
+        doing_shutdown=False,
+        result_queue=queue.Queue(),
+        _wait_inflight_submits=lambda: None,
+        _send_request=lambda req, **_kw: cancelled5.append(req.id) or True,
+    )
+    p5.result_queue.put(
+        SimpleNamespace(
+            client_id=501,
+            has_error=lambda: False,
+            result=SimpleNamespace(is_final=True),
+        )
+    )
+    assert p5.dispatch_result_task() is True
+    assert getattr(r5, "_engine_request_done", False) is True
+    p5.pre_shutdown()
+    assert cancelled5 == []
+
+    # Case 6: Local proto row decode error whose immediate cancel is rejected preserves
+    # the deferred abort ID so pre_shutdown retries cancellation once capacity clears.
+    ns["__package__"] = "_fake_decode_pkg"
+    decode_mod = types.ModuleType("_fake_decode_pkg.zmq_wire")
+
+    def _fake_decode(*_args: Any, failed_handles_out: list, **_kwargs: Any):
+        failed_handles_out.append((601, ValueError("bad row")))
+        return [_ErrorResponse(601, "Failed to decode response payload", 601)]
+
+    decode_mod.proxy_decode_raw_frame = _fake_decode  # type: ignore[attr-defined]
+    prev_mod = sys.modules.get("_fake_decode_pkg.zmq_wire")
+    sys.modules["_fake_decode_pkg.zmq_wire"] = decode_mod
+    try:
+        ns_decode = dict(ns)
+        _extract_class(
+            proxy_src,
+            "GenerationExecutorProxy",
+            {
+                "_engine_unreachable",
+                "_request_send_stopped",
+                "_arm_request_shutdown_deadline",
+                "_get_admission_lock",
+                "_mark_engine_dead",
+                "_fail_results_once",
+                "_retire_postprocessed_result",
+                "_record_deferred_abort_id",
+                "_discard_deferred_abort_id",
+                "_cancel_thinking_candidate",
+                "_abort_thinking_candidates",
+                "_abort_all_requests",
+                "_send_request",
+                "abort_request",
+                "dispatch_result_task",
+            },
+            ns_decode,
+        )
+        front_decode_cls = _extract_class(
+            proxy_src,
+            "GenerationExecutorFrontendProxy",
+            {
+                "_engine_unreachable",
+                "_record_deferred_abort_id",
+                "_record_deferred_aborts_locked",
+                "pre_shutdown",
+            },
+            ns_decode,
+            bases=("GenerationExecutorProxy",),
+        )
+        p6 = front_decode_cls()
+        attempts6: list[int] = []
+
+        def _send6(req: Any, **_kw: Any) -> bool:
+            attempts6.append(req.id)
+            return len(attempts6) > 1
+
+        frame6 = ns["RawServeEngineFrame"]()
+        frame6.data = b""
+        r6 = _WeakResult(601)
+        p6.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={601: r6},
+            _thinking_requests={},
+            _request_sender=object(),
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            result_queue=SimpleNamespace(get=lambda: frame6, queue=SimpleNamespace(hmac_key=None)),
+            _wait_inflight_submits=lambda: None,
+            _send_request=_send6,
+        )
+        assert p6.dispatch_result_task() is True
+        assert attempts6 == [601]
+        assert getattr(p6, "_deferred_abort_ids", set()) == {601}
+        p6.pre_shutdown()
+        assert attempts6 == [601, 601]
+
+        # Same decode failure when _request_sender is None records deferred abort
+        # directly so pre_shutdown still cancels the request on the shared engine.
+        p6b = front_decode_cls()
+        attempts6b: list[int] = []
+        r6b = _WeakResult(601)
+        p6b.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={601: r6b},
+            _thinking_requests={},
+            _request_sender=None,
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            result_queue=SimpleNamespace(get=lambda: frame6, queue=SimpleNamespace(hmac_key=None)),
+            _wait_inflight_submits=lambda: None,
+            _send_request=lambda req, **_kw: attempts6b.append(req.id) or True,
+        )
+        assert p6b.dispatch_result_task() is True
+        assert attempts6b == []
+        assert getattr(p6b, "_deferred_abort_ids", set()) == {601}
+        p6b.pre_shutdown()
+        assert attempts6b == [601]
+
+        # Multi-candidate sibling cancel hitting transient OSError records deferred
+        # abort so pre_shutdown retries cancellation for both failed and sibling IDs.
+        p6c = front_decode_cls()
+        attempts6c: list[int] = []
+        r6c = _WeakResult(601)
+
+        def _send6c(req: Any, **_kw: Any) -> bool:
+            attempts6c.append(req.id)
+            if attempts6c == [602]:
+                raise OSError("transient transport error")
+            return True
+
+        p6c.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={601: r6c, 602: r6c},
+            _thinking_requests={
+                601: {
+                    cid: SimpleNamespace(
+                        submitted=True,
+                        aborted=False,
+                        consume=lambda response: (response, False, None),
+                    )
+                    for cid in (601, 602)
+                }
+            },
+            _request_sender=None,
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            result_queue=SimpleNamespace(get=lambda: frame6, queue=SimpleNamespace(hmac_key=None)),
+            _wait_inflight_submits=lambda: None,
+            _send_request=_send6c,
+        )
+        assert p6c.dispatch_result_task() is True
+        assert attempts6c == [602]
+        assert getattr(p6c, "_deferred_abort_ids", set()) == {601, 602}
+        p6c.pre_shutdown()
+        assert attempts6c == [602, 601, 602]
+
+        # Non-thinking decode error with _request_sender present whose cancel
+        # raises transient OSError records deferred abort for pre_shutdown retry.
+        p6d = front_decode_cls()
+        attempts6d: list[int] = []
+        r6d = _WeakResult(601)
+
+        def _send6d(req: Any, **_kw: Any) -> bool:
+            attempts6d.append(req.id)
+            if len(attempts6d) == 1:
+                raise OSError("transient transport error")
+            return True
+
+        p6d.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={601: r6d},
+            _thinking_requests={},
+            _request_sender=object(),
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            result_queue=SimpleNamespace(get=lambda: frame6, queue=SimpleNamespace(hmac_key=None)),
+            _wait_inflight_submits=lambda: None,
+            _send_request=_send6d,
+        )
+        assert p6d.dispatch_result_task() is True
+        assert attempts6d == [601]
+        assert getattr(p6d, "_deferred_abort_ids", set()) == {601}
+        p6d.pre_shutdown()
+        assert attempts6d == [601, 601]
+
+        # Multi-candidate decode error with _request_sender present cancels each
+        # candidate once (already-aborted siblings are not re-cancelled).
+        p6e = front_decode_cls()
+        attempts6e: list[int] = []
+        r6e = _WeakResult(601)
+        p6e.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={601: r6e, 602: r6e},
+            _thinking_requests={
+                601: {
+                    cid: SimpleNamespace(
+                        submitted=True,
+                        aborted=False,
+                        consume=lambda response: (response, False, None),
+                    )
+                    for cid in (601, 602)
+                }
+            },
+            _request_sender=object(),
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            result_queue=SimpleNamespace(get=lambda: frame6, queue=SimpleNamespace(hmac_key=None)),
+            _wait_inflight_submits=lambda: None,
+            _send_request=lambda req, **_kw: attempts6e.append(req.id) or True,
+        )
+        assert p6e.dispatch_result_task() is True
+        assert attempts6e == [601, 602]
+        assert not getattr(p6e, "_deferred_abort_ids", set())
+        p6e.pre_shutdown()
+        assert attempts6e == [601, 602]
+
+        # Non-primary thinking candidate (602 under parent 601) abort_request
+        # resolves the parent thinking group and marks candidates aborted so a
+        # subsequent engine-death deferred snapshot does not re-queue them.
+        p6f = front_decode_cls()
+        attempts6f: list[int] = []
+        r6f = _WeakResult(601)
+        p6f.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={601: r6f, 602: r6f},
+            _thinking_requests={
+                601: {
+                    cid: SimpleNamespace(
+                        submitted=True,
+                        aborted=False,
+                        consume=lambda response: (response, False, None),
+                    )
+                    for cid in (601, 602)
+                }
+            },
+            _request_sender=object(),
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            _wait_inflight_submits=lambda: None,
+            _send_request=lambda req, **_kw: attempts6f.append(req.id) or True,
+        )
+        p6f.abort_request(602)
+        p6f._record_deferred_aborts_locked()
+        assert attempts6f == [601, 602]
+        assert not getattr(p6f, "_deferred_abort_ids", set())
+
+        # Transient OSError during _abort_all_requests in pre_shutdown must not
+        # abort the shutdown loop or skip remaining active and deferred cancels.
+        p6g = front_decode_cls()
+        attempts6g: list[int] = []
+
+        def _send6g(req: Any, **_kw: Any) -> bool:
+            attempts6g.append(req.id)
+            if len(attempts6g) == 1:
+                raise OSError("transient transport error")
+            return True
+
+        p6g.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={
+                i: SimpleNamespace(
+                    request_id=i,
+                    _aborted=False,
+                    abort=lambda i=i: p6g.abort_request(i),
+                )
+                for i in (1, 2)
+            },
+            _thinking_requests={},
+            _deferred_abort_ids={3},
+            _request_sender=None,
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            _wait_inflight_submits=lambda: None,
+            _send_request=_send6g,
+        )
+        p6g.pre_shutdown()
+        assert attempts6g == [1, 2, 1, 3]
+        assert not getattr(p6g, "_deferred_abort_ids", set())
+
+        # Transient queue saturation (sent is False) during pre_shutdown's
+        # deferred flush retries within the shutdown deadline until accepted.
+        p6h = front_decode_cls()
+        attempts6h: list[int] = []
+        accepted6h: list[int] = []
+
+        def _send6h(req: Any, **_kw: Any) -> bool:
+            attempts6h.append(req.id)
+            if len(attempts6h) <= 2:
+                return False
+            accepted6h.append(req.id)
+            return True
+
+        p6h.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={},
+            _thinking_requests={},
+            _deferred_abort_ids={701, 702},
+            _request_sender=SimpleNamespace(_closed=False),
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            _wait_inflight_submits=lambda: None,
+            _send_request=_send6h,
+        )
+        p6h.pre_shutdown()
+        assert accepted6h == [701, 702]
+        assert attempts6h == [701, 702, 701, 702]
+        assert not getattr(p6h, "_deferred_abort_ids", set())
+
+        # Transient InterruptedError during pre_shutdown's deferred flush
+        # retries the failed request within the shutdown deadline.
+        p6i = front_decode_cls()
+        attempts6i: list[int] = []
+        accepted6i: list[int] = []
+
+        def _send6i(req: Any, **_kw: Any) -> bool:
+            attempts6i.append(req.id)
+            if len(attempts6i) == 1:
+                raise InterruptedError("interrupted before send")
+            accepted6i.append(req.id)
+            return True
+
+        p6i.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={},
+            _thinking_requests={},
+            _deferred_abort_ids={701, 702},
+            _request_sender=None,
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            _wait_inflight_submits=lambda: None,
+            _send_request=_send6i,
+        )
+        p6i.pre_shutdown()
+        assert accepted6i == [702, 701]
+        assert attempts6i == [701, 702, 701]
+        assert not getattr(p6i, "_deferred_abort_ids", set())
+
+        # Real _RequestSender background thread retries transient InterruptedError
+        # on cancel frames within the shutdown deadline without closing or dropping
+        # subsequent queued cancels.
+        import collections
+        import errno
+        import math
+        from typing import Callable, List, Optional, Tuple, Union
+
+        class _RawFrame6j:
+            def __init__(self, data: bytes) -> None:
+                self.data = data
+
+        sender_ns6j: dict[str, Any] = {
+            "Callable": Callable,
+            "IpcQueue": object,
+            "List": List,
+            "Optional": Optional,
+            "Queue": queue.Queue,
+            "Tuple": Tuple,
+            "Union": Union,
+            "collections": collections,
+            "errno": errno,
+            "math": math,
+            "pickle": __import__("pickle"),
+            "sys": sys,
+            "threading": threading,
+            "time": __import__("time"),
+            "zmq": SimpleNamespace(ZMQError=OSError),
+            "RequestSendCancelled": ns["RequestSendCancelled"],
+            "RawServeEngineFrame": _RawFrame6j,
+            "_RequestSendTimeoutError": TimeoutError,
+            "_send_shutdown_sentinel": lambda *a, **k: True,
+            "logger": SimpleNamespace(
+                debug=lambda *a, **k: None,
+                warning=lambda *a, **k: None,
+                error=lambda *a, **k: None,
+            ),
+        }
+        _extract_function(proxy_src, "_join_thread_bounded", sender_ns6j)
+        sender_tree6j = ast.parse(proxy_src.read_text())
+        sender_node6j = next(
+            node
+            for node in sender_tree6j.body
+            if isinstance(node, ast.ClassDef) and node.name == "_RequestSender"
+        )
+        exec(
+            compile(ast.Module(body=[sender_node6j], type_ignores=[]), str(proxy_src), "exec"),
+            sender_ns6j,
+        )
+        sender_cls6j = sender_ns6j["_RequestSender"]
+        attempts6j: list[bytes] = []
+        delivered6j: list[bytes] = []
+        all_delivered6j = threading.Event()
+
+        class _Transport6j:
+            def send_raw_interruptible(self, data: bytes, _stop: Any) -> None:
+                attempts6j.append(data)
+                if len(attempts6j) == 1:
+                    raise InterruptedError(errno.EINTR, "interrupted before send")
+                delivered6j.append(data)
+                if len(delivered6j) == 2:
+                    all_delivered6j.set()
+
+        p6j = front_decode_cls()
+        err_q6j: queue.Queue = queue.Queue()
+        sender6j = sender_cls6j(
+            _Transport6j(),
+            err_q6j,
+            "strict",
+            batch_requests=False,
+            should_stop=p6j._request_send_stopped,
+        )
+        p6j.__dict__.update(
+            _is_supervised=False,
+            _engine_dead=False,
+            _fatal_error=None,
+            _request_transport_closed=False,
+            _request_shutdown_deadline=None,
+            _REQUEST_SHUTDOWN_TIMEOUT_S=1.0,
+            _thinking_lock=threading.Lock(),
+            _admission_lock=threading.Lock(),
+            _results={},
+            _thinking_requests={},
+            _deferred_abort_ids={701, 702},
+            _request_sender=sender6j,
+            _frontend_postproc_pool=None,
+            _serve_engine_wire_mode="off",
+            _frontend_id=0,
+            _wire_decode_logged_handles=None,
+            doing_shutdown=False,
+            _wait_inflight_submits=lambda: None,
+            _send_request=lambda req, **_kw: sender6j.send(
+                _RawFrame6j(f"cancel:{req.id}".encode()),
+                dedup_key=("cancel", req.id),
+            ),
+        )
+        try:
+            p6j.pre_shutdown()
+            assert all_delivered6j.wait(timeout=2.0)
+            assert delivered6j == [b"cancel:701", b"cancel:702"]
+            assert attempts6j == [b"cancel:701", b"cancel:701", b"cancel:702"]
+            assert err_q6j.empty()
+            assert sender6j._closed is False
+        finally:
+            sender6j.close(send_sentinel=False, timeout=1.0)
+
+        # Bounded send_timeout_ms=1 preserves exact 1 ms budget on first send
+        # (never floors to 0), and EINTR retry uses ceil while time remains.
+        seen_timeouts6k: list[int] = []
+
+        class _BoundedTransport6k:
+            def __init__(self, fail_once: bool) -> None:
+                self._fail_once = fail_once
+
+            def send_raw_noblock(self, _data: bytes, *, timeout_ms: int) -> bool:
+                seen_timeouts6k.append(timeout_ms)
+                if self._fail_once and len(seen_timeouts6k) == 1:
+                    raise InterruptedError(errno.EINTR, "interrupted")
+                return True
+
+        sender6k = sender_cls6j(
+            _BoundedTransport6k(fail_once=False),
+            queue.Queue(),
+            "strict",
+            batch_requests=False,
+            send_timeout_ms=1,
+        )
+        try:
+            sender6k._send_raw_bytes(b"frame")
+            assert seen_timeouts6k == [1]
+        finally:
+            sender6k.close(send_sentinel=False, timeout=1.0)
+
+        seen_timeouts6k.clear()
+        sender6k_retry = sender_cls6j(
+            _BoundedTransport6k(fail_once=True),
+            queue.Queue(),
+            "strict",
+            batch_requests=False,
+            send_timeout_ms=500,
+        )
+        try:
+            sender6k_retry._send_raw_bytes(b"frame")
+            assert seen_timeouts6k[0] == 500
+            assert len(seen_timeouts6k) == 2
+            assert 1 <= seen_timeouts6k[1] <= 500
+        finally:
+            sender6k_retry.close(send_sentinel=False, timeout=1.0)
+    finally:
+        if prev_mod is None:
+            sys.modules.pop("_fake_decode_pkg.zmq_wire", None)
+        else:
+            sys.modules["_fake_decode_pkg.zmq_wire"] = prev_mod
+
+
+def test_postproc_final_abort_pending_does_not_expose_abort_sent_false_to_deliver_many():
+    import queue
+    from typing import Any, Optional
+    from weakref import WeakKeyDictionary
+
+    postproc_src = _ROOT / "tensorrt_llm/llmapi/engine_client/frontend_postproc.py"
+
+    class _EngineDeadError(RuntimeError):
+        pass
+
+    class _AsyncQueue:
+        class EventLoopShutdownError(RuntimeError):
+            pass
+
+    class _FakeOutput:
+        def __init__(self, *, is_final: bool, should_abort: bool, abort_sent: bool = False) -> None:
+            self.res = "done"
+            self.metrics = None
+            self.is_final = is_final
+            self.should_abort = should_abort
+            self.abort_sent = abort_sent
+
+        def _replace(self, **kw: Any) -> "_FakeOutput":
+            return _FakeOutput(
+                is_final=kw.get("is_final", self.is_final),
+                should_abort=kw.get("should_abort", self.should_abort),
+                abort_sent=kw.get("abort_sent", self.abort_sent),
+            )
+
+    class _FakeResult:
+        def __init__(self, request_id: int) -> None:
+            self.request_id = request_id
+            self.queue: queue.Queue = queue.Queue()
+            self._postproc_terminal_published: Optional[threading.Event] = None
+            self._aborted = False
+            self.sampling_params = None
+            self.postproc_params = None
+            self.disaggregated_params = None
+            self._streaming = False
+            self._generation_request = None
+
+        def abort(self) -> None:
+            self._aborted = True
+
+    postproc_ns: dict[str, Any] = {
+        "asyncio": SimpleNamespace(CancelledError=Exception),
+        "Event": threading.Event,
+        "Lock": threading.Lock,
+        "WeakKeyDictionary": WeakKeyDictionary,
+        "AsyncQueue": _AsyncQueue,
+        "CompletionOutput": type("CompletionOutput", (), {}),
+        "EngineDeadError": _EngineDeadError,
+        "ErrorResponse": type("ErrorResponse", (), {}),
+        "GenerationResult": _FakeResult,
+        "PostprocWorker": SimpleNamespace(
+            Input=lambda **kw: SimpleNamespace(**kw),
+            Output=_FakeOutput,
+            SequenceOutputs=type("SequenceOutputs", (), {}),
+        ),
+        "Response": object,
+        "Retire": Any,
+        "_Shard": Any,
+        "StrictProtoWireError": type("StrictProtoWireError", (Exception,), {}),
+        "zmq": SimpleNamespace(ZMQError=OSError),
+        "_clear_completion_state": lambda *_a: None,
+        "_snapshot_formatter_output": lambda v: v,
+        "release_undelivered_response": lambda _r: None,
+        "logger": SimpleNamespace(debug=lambda *a, **k: None, error=lambda *a, **k: None),
+    }
+    pool_cls = _extract_class(
+        postproc_src,
+        "FrontendPostprocPool",
+        {
+            "_put_output",
+            "_put_terminal_once",
+            "_claim_final_locked",
+            "_publish_terminal",
+            "deliver_many",
+            "_process",
+        },
+        postproc_ns,
+    )
+
+    pool = pool_cls.__new__(pool_cls)
+    pool._lock = threading.Lock()
+    pool._closed = False
+    pool._finished = WeakKeyDictionary()
+    pool._pending = {}
+    pool._publishing_terminal = WeakKeyDictionary()
+    pool._terminal_delivery_events = WeakKeyDictionary()
+
+    res = _FakeResult(77)
+    pool._pending[res] = lambda _cid, _r: None
+
+    abort_entered = threading.Event()
+    release_abort = threading.Event()
+
+    def _paused_abort(r: Any) -> None:
+        abort_entered.set()
+        assert release_abort.wait(timeout=2.0)
+        r.abort()
+
+    pool._abort_result_best_effort = _paused_abort
+    shard = SimpleNamespace(
+        completion_state={},
+        processor=SimpleNamespace(
+            process=lambda _inp, _cid, request=None: _FakeOutput(
+                is_final=True, should_abort=True, abort_sent=False
+            ),
+            end_record=lambda *_a: None,
+        ),
+    )
+    rsp = SimpleNamespace(has_error=lambda: False)
+
+    t_proc = threading.Thread(target=lambda: pool._process(shard, rsp, res), daemon=True)
+    t_proc.start()
+    assert abort_entered.wait(timeout=2.0)
+
+    death_err = _EngineDeadError(RuntimeError("worker dead"))
+    pool.deliver_many([res], death_err, lambda _cid, _r: None)
+    release_abort.set()
+    t_proc.join(timeout=2.0)
+    assert not t_proc.is_alive()
+
+    items = []
+    while not res.queue.empty():
+        items.append(res.queue.get_nowait())
+    assert items == [death_err]
+
+    # When abort raises RuntimeError (e.g. request queue saturated), _process must
+    # still retire mappings, deliver output, and set _postproc_terminal_published.
+    pool_cls_full = _extract_class(
+        postproc_src,
+        "FrontendPostprocPool",
+        {
+            "_put_output",
+            "_abort_result_best_effort",
+            "_put_terminal_once",
+            "_claim_final_locked",
+            "_publish_terminal",
+            "_process",
+        },
+        postproc_ns,
+    )
+    pool2 = pool_cls_full.__new__(pool_cls_full)
+    pool2._lock = threading.Lock()
+    pool2._closed = False
+    pool2._finished = WeakKeyDictionary()
+    pool2._pending = {}
+    pool2._publishing_terminal = WeakKeyDictionary()
+    pool2._terminal_delivery_events = WeakKeyDictionary()
+
+    res2 = _FakeResult(88)
+    res2._postproc_terminal_published = threading.Event()
+    retired2: list[int] = []
+    pool2._pending[res2] = lambda cid, _r: retired2.append(cid)
+
+    def _saturated_abort() -> None:
+        raise RuntimeError("request queue is saturated")
+
+    res2.abort = _saturated_abort  # type: ignore[method-assign]
+    pool2._process(shard, rsp, res2)
+    assert retired2 == [88]
+    assert res2._postproc_terminal_published.is_set()
+    assert res2.queue.qsize() == 1

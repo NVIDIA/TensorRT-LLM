@@ -16,7 +16,9 @@ import atexit
 import collections
 import concurrent.futures
 import contextlib
+import errno
 import json
+import math
 import os
 import pickle  # nosec B403
 import shutil
@@ -340,6 +342,33 @@ class _RequestSender:
             self._sentinel_error = None
             return err
 
+    def _retry_eintr(
+        self,
+        fn: Callable[[], object],
+        *,
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> object:
+        stop = should_stop if should_stop is not None else self._should_stop
+        while True:
+            if stop is not None and stop():
+                raise RequestSendCancelled(
+                    "Proxy request send interrupted before send.")
+            try:
+                return fn()
+            except InterruptedError:
+                if stop is not None and stop():
+                    raise RequestSendCancelled(
+                        "Proxy request send interrupted before send.") from None
+                continue
+            except zmq.ZMQError as exc:
+                if exc.errno == errno.EINTR:
+                    if stop is not None and stop():
+                        raise RequestSendCancelled(
+                            "Proxy request send interrupted before send."
+                        ) from None
+                    continue
+                raise
+
     def _put_batch(
         self,
         batch: List[bytes],
@@ -349,9 +378,12 @@ class _RequestSender:
         stop = should_stop if should_stop is not None else self._should_stop
         if (stop is not None
                 and hasattr(self._request_queue, "put_interruptible")):
-            self._request_queue.put_interruptible(batch, stop)
+            self._retry_eintr(
+                lambda: self._request_queue.put_interruptible(batch, stop),
+                should_stop=stop)
         else:
-            self._request_queue.put(batch)
+            self._retry_eintr(lambda: self._request_queue.put(batch),
+                              should_stop=stop)
 
     def _send_raw(
         self,
@@ -362,9 +394,12 @@ class _RequestSender:
         stop = should_stop if should_stop is not None else self._should_stop
         if (stop is not None
                 and hasattr(self._request_queue, "send_raw_interruptible")):
-            self._request_queue.send_raw_interruptible(data, stop)
+            self._retry_eintr(
+                lambda: self._request_queue.send_raw_interruptible(data, stop),
+                should_stop=stop)
         else:
-            self._request_queue.send_raw(data)
+            self._retry_eintr(lambda: self._request_queue.send_raw(data),
+                              should_stop=stop)
 
     def _send_raw_bytes(
         self,
@@ -376,11 +411,22 @@ class _RequestSender:
         if self._send_timeout_ms is None:
             self._send_raw(data, should_stop=stop)
             return
-        if stop is not None and stop():
-            raise RequestSendCancelled(
-                "Proxy request send interrupted before send.")
-        if not self._request_queue.send_raw_noblock(
-                data, timeout_ms=self._send_timeout_ms):
+        send_deadline = time.monotonic() + (self._send_timeout_ms / 1000.0)
+        attempted = False
+
+        def _send_once() -> bool:
+            nonlocal attempted
+            if not attempted:
+                attempted = True
+                rem_ms = self._send_timeout_ms
+            else:
+                now = time.monotonic()
+                if now >= send_deadline:
+                    return False
+                rem_ms = max(1, math.ceil((send_deadline - now) * 1000))
+            return self._request_queue.send_raw_noblock(data, timeout_ms=rem_ms)
+
+        if not self._retry_eintr(_send_once, should_stop=stop):
             raise _RequestSendTimeoutError(
                 f"Request send timed out after {self._send_timeout_ms} ms")
 
@@ -1308,21 +1354,29 @@ class GenerationExecutorProxy(GenerationExecutor):
     def _retire_postprocessed_result(self, client_id: int,
                                      result: GenerationResult) -> None:
         lock = getattr(self, "_thinking_lock", None)
+        deferred_lock = self.__dict__.setdefault("_deferred_abort_lock",
+                                                 threading.RLock())
         if lock is not None:
             with lock:
-                thinking_requests = getattr(self, "_thinking_requests", None)
-                thinking = (thinking_requests.pop(client_id, None)
-                            if thinking_requests is not None else None)
-                active_ids = thinking if thinking is not None else (client_id, )
-                for active_id in active_ids:
-                    if self._results.get(active_id) is result:
-                        self._results.pop(active_id, None)
-                        if self._wire_decode_logged_handles is not None:
-                            self._wire_decode_logged_handles.discard(active_id)
-        elif self._results.get(client_id) is result:
-            self._results.pop(client_id, None)
-            if self._wire_decode_logged_handles is not None:
-                self._wire_decode_logged_handles.discard(client_id)
+                with deferred_lock:
+                    thinking_requests = getattr(self, "_thinking_requests",
+                                                None)
+                    thinking = (thinking_requests.pop(client_id, None)
+                                if thinking_requests is not None else None)
+                    active_ids = (thinking if thinking is not None else
+                                  (client_id, ))
+                    for active_id in active_ids:
+                        if self._results.get(active_id) is result:
+                            self._results.pop(active_id, None)
+                            if self._wire_decode_logged_handles is not None:
+                                self._wire_decode_logged_handles.discard(
+                                    active_id)
+        else:
+            with deferred_lock:
+                if self._results.get(client_id) is result:
+                    self._results.pop(client_id, None)
+                    if self._wire_decode_logged_handles is not None:
+                        self._wire_decode_logged_handles.discard(client_id)
 
     def _check_mpi_futures(self) -> bool:
         """Check if any MPI worker future has completed (crashed/exited).
@@ -1454,7 +1508,9 @@ class GenerationExecutorProxy(GenerationExecutor):
         """Deliver a terminal message to each result at most once across completion, death, and shutdown."""
         to_notify = []
         batch_seen: set[int] = set()
-        with self._get_admission_lock():
+        notify_lock = self.__dict__.setdefault("_terminal_notify_lock",
+                                               threading.Lock())
+        with notify_lock:
             pool = postproc_pool if postproc_pool is not None else (
                 self._frontend_postproc_pool if use_postproc_pool else None)
             for result in results:
@@ -1470,25 +1526,49 @@ class GenerationExecutorProxy(GenerationExecutor):
                 to_notify.append(result)
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
+        # Deliver to every result before retiring under _thinking_lock so a
+        # thread holding _thinking_lock while waiting for its own death
+        # notification cannot deadlock on an earlier retirement.
+        if pool is not None:
+            fail_many = getattr(pool, "fail_many", None)
+            if fail_many is not None:
+                fail_many(to_notify, error, self._retire_postprocessed_result)
+            else:
+                for result in to_notify:
+                    try:
+                        pool.fail(result, error,
+                                  self._retire_postprocessed_result)
+                    except AsyncQueue.EventLoopShutdownError:
+                        logger.debug(
+                            f"Event loop closed for request {result.request_id}"
+                        )
+                    except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                        pass
+            return len(to_notify)
+        to_retire = []
         for result in to_notify:
             try:
-                if pool is not None:
-                    pool.fail(result, error, self._retire_postprocessed_result)
-                else:
-                    try:
-                        result.queue.put(error)
-                    finally:
-                        if retire_on_direct:
-                            req_id = getattr(result, "request_id", None)
-                            if req_id is not None:
-                                self._retire_postprocessed_result(
-                                    req_id, result)
+                try:
+                    result.queue.put(error)
+                finally:
+                    if retire_on_direct:
+                        to_retire.append(result)
+                    else:
                         _signal_terminal_published(result)
             except AsyncQueue.EventLoopShutdownError:
                 logger.debug(
                     f"Event loop closed for request {result.request_id}")
             except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
                 pass
+        for result in to_retire:
+            try:
+                req_id = getattr(result, "request_id", None)
+                if req_id is not None:
+                    self._retire_postprocessed_result(req_id, result)
+            except Exception:  # noqa: BLE001 - best-effort retirement during sweep
+                pass
+            finally:
+                _signal_terminal_published(result)
         return len(to_notify)
 
     def _mark_engine_dead(self,
@@ -1505,16 +1585,96 @@ class GenerationExecutorProxy(GenerationExecutor):
         interrupt_tokens = self.__dict__.setdefault(
             "_engine_dead_interrupt_tokens", set())
         interrupt_tokens.add(interrupt_token)
+        pre_pool_claimed: list = []
+        pre_direct_retire: list = []
         try:
-            with self._get_admission_lock():
-                already_dead = self._engine_dead
-                self._engine_dead = True
-                if unlink_pending_shm:
-                    self._worker_confirmed_dead = True
-                thinking_lock = getattr(self, "_thinking_lock", None)
-                if thinking_lock is not None:
-                    thinking_lock.acquire()
+            dead_error = EngineDeadError(error)
+            admission_lock = self._get_admission_lock()
+            acquire_fn = getattr(admission_lock, "acquire", None)
+            release_fn = getattr(admission_lock, "release", None)
+            acquired_via_fn = False
+            if callable(acquire_fn) and callable(release_fn):
                 try:
+                    acquired_via_fn = bool(acquire_fn(False))
+                except TypeError:
+                    acquired_via_fn = False
+                if not acquired_via_fn:
+                    notify_lock = self.__dict__.setdefault(
+                        "_terminal_notify_lock", threading.Lock())
+                    while not acquired_via_fn:
+                        # If another thread holds _admission_lock while waiting
+                        # for _thinking_lock and the _thinking_lock holder is
+                        # waiting for death notification, deliver terminal
+                        # errors without acquiring either lock so both unblock.
+                        # Capture the pool BEFORE snapshotting _results so we
+                        # match _close_frontend_services() (which clears
+                        # _results before detaching _frontend_postproc_pool)
+                        # and never bypass pool terminal ownership with a
+                        # duplicate direct-path write.
+                        pre_pool = getattr(self, "_frontend_postproc_pool",
+                                           None)
+                        pre_results = []
+                        for _ in range(3):
+                            try:
+                                pre_results = _unique_results(
+                                    list(self._results.values()))
+                                break
+                            except RuntimeError:
+                                pre_results = []
+                        if pre_results:
+                            deliver_many = (getattr(pre_pool, "deliver_many",
+                                                    None)
+                                            if pre_pool is not None else None)
+                            if deliver_many is not None:
+                                claimed = deliver_many(
+                                    pre_results, dead_error,
+                                    self._retire_postprocessed_result)
+                                if claimed:
+                                    pre_pool_claimed.append((pre_pool, claimed))
+                                    with notify_lock:
+                                        for res, _retire, _pub in claimed:
+                                            try:
+                                                setattr(
+                                                    res,
+                                                    "_proxy_terminal_error_notified",
+                                                    True)
+                                            except (AttributeError, TypeError):
+                                                pass
+                            elif pre_pool is None:
+                                to_deliver = []
+                                with notify_lock:
+                                    for res in pre_results:
+                                        if getattr(res, "queue", None) is None:
+                                            continue
+                                        if getattr(
+                                                res,
+                                                "_proxy_terminal_error_notified",
+                                                False):
+                                            continue
+                                        try:
+                                            setattr(
+                                                res,
+                                                "_proxy_terminal_error_notified",
+                                                True)
+                                        except (AttributeError, TypeError):
+                                            pass
+                                        to_deliver.append(res)
+                                for res in to_deliver:
+                                    try:
+                                        res.queue.put(dead_error)
+                                    except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                                        pass
+                                    pre_direct_retire.append(res)
+                        try:
+                            acquired_via_fn = bool(acquire_fn(True, 0.05))
+                        except TypeError:
+                            acquired_via_fn = bool(acquire_fn(True))
+            if acquired_via_fn:
+                try:
+                    already_dead = self._engine_dead
+                    self._engine_dead = True
+                    if unlink_pending_shm:
+                        self._worker_confirmed_dead = True
                     if unlink_pending_shm and getattr(self, "_is_supervised",
                                                       False):
                         deferred = getattr(self, "_deferred_abort_ids", None)
@@ -1529,34 +1689,76 @@ class GenerationExecutorProxy(GenerationExecutor):
                         if record_deferred is not None:
                             record_deferred()
                         pending_results = _unique_results(
-                            self._results.values())
+                            list(self._results.values()))
                 finally:
-                    if thinking_lock is not None:
-                        thinking_lock.release()
+                    release_fn()
+            else:
+                with admission_lock:
+                    already_dead = self._engine_dead
+                    self._engine_dead = True
+                    if unlink_pending_shm:
+                        self._worker_confirmed_dead = True
+                    if unlink_pending_shm and getattr(self, "_is_supervised",
+                                                      False):
+                        deferred = getattr(self, "_deferred_abort_ids", None)
+                        if deferred is not None:
+                            deferred.clear()
+                    pool = getattr(self, "_frontend_postproc_pool", None)
+                    if already_dead:
+                        pending_results = []
+                    else:
+                        record_deferred = getattr(
+                            self, "_record_deferred_aborts_locked", None)
+                        if record_deferred is not None:
+                            record_deferred()
+                        pending_results = _unique_results(
+                            list(self._results.values()))
+            if not already_dead:
+                # Snapshot to avoid mutation-during-iteration; deduplicate across
+                # both concurrent mapping transitions and subsequent shutdown().
+                self._fail_results_once(pending_results,
+                                        dead_error,
+                                        use_postproc_pool=True,
+                                        postproc_pool=pool,
+                                        retire_on_direct=True)
+                # Release the session's exit joins here, not at teardown: interpreter
+                # exit joins non-daemon threads before any teardown code runs, so a
+                # wedged pool manager thread must be deregistered while user code is
+                # still alive. Non-destructive, hence safe for unowned sessions.
+                release = getattr(getattr(self, 'mpi_session', None),
+                                  'release_exit_joins', None)
+                if release is not None:
+                    try:
+                        release()
+                    except Exception as e:  # noqa: BLE001 - best-effort cleanup
+                        logger.debug(
+                            f"MPI session exit-join release failed (ignored): {e!r}"
+                        )
+            for pre_pool, claimed in pre_pool_claimed:
+                pre_pool.retire_many(claimed)
+            for res in pre_direct_retire:
+                try:
+                    req_id = getattr(res, "request_id", None)
+                    retire = getattr(self, "_retire_postprocessed_result", None)
+                    if req_id is not None and retire is not None:
+                        retire(req_id, res)
+                except Exception:  # noqa: BLE001 - best-effort retirement during sweep
+                    pass
+                finally:
+                    published = getattr(res, "_postproc_terminal_published",
+                                        None)
+                    if published is not None:
+                        published.set()
+            thinking_lock = getattr(self, "_thinking_lock", None)
+            if thinking_lock is not None:
+                with thinking_lock:
+                    if unlink_pending_shm and getattr(self, "_is_supervised",
+                                                      False):
+                        deferred = getattr(self, "_deferred_abort_ids", None)
+                        if deferred is not None:
+                            deferred.clear()
         finally:
             interrupt_tokens.discard(interrupt_token)
-        if not already_dead:
-            dead_error = EngineDeadError(error)
-            # Snapshot to avoid mutation-during-iteration; deduplicate across
-            # both concurrent mapping transitions and subsequent shutdown().
-            self._fail_results_once(pending_results,
-                                    dead_error,
-                                    use_postproc_pool=True,
-                                    postproc_pool=pool,
-                                    retire_on_direct=True)
-            # Release the session's exit joins here, not at teardown: interpreter
-            # exit joins non-daemon threads before any teardown code runs, so a
-            # wedged pool manager thread must be deregistered while user code is
-            # still alive. Non-destructive, hence safe for unowned sessions.
-            release = getattr(getattr(self, 'mpi_session', None),
-                              'release_exit_joins', None)
-            if release is not None:
-                try:
-                    release()
-                except Exception as e:  # noqa: BLE001 - best-effort cleanup
-                    logger.debug(
-                        f"MPI session exit-join release failed (ignored): {e!r}"
-                    )
         # Unlink any outstanding request-side SHM segments only when the worker
         # is confirmed dead, never on transient transport send timeouts.
         if unlink_pending_shm:
@@ -1792,16 +1994,28 @@ class GenerationExecutorProxy(GenerationExecutor):
         pass
 
     def _discard_deferred_abort_id(self, request_id: int) -> None:
-        deferred = getattr(self, "_deferred_abort_ids", None)
-        if deferred is not None:
-            deferred.discard(request_id)
+        lock = self.__dict__.setdefault("_deferred_abort_lock",
+                                        threading.RLock())
+        with lock:
+            deferred = getattr(self, "_deferred_abort_ids", None)
+            if deferred is not None:
+                deferred.discard(request_id)
 
-    def _cancel_thinking_candidate(self, request_id: int) -> bool:
+    def _cancel_thinking_candidate(
+        self,
+        request_id: int,
+        budget: Optional["ProxyThinkingBudget"] = None,
+    ) -> bool:
         try:
             sent = self._send_request(
                 CancellingRequest(request_id)) is not False
             if sent:
-                self._discard_deferred_abort_id(request_id)
+                lock = self.__dict__.setdefault("_deferred_abort_lock",
+                                                threading.RLock())
+                with lock:
+                    if budget is not None:
+                        budget.aborted = True
+                    self._discard_deferred_abort_id(request_id)
             else:
                 self._record_deferred_abort_id(request_id)
             return sent
@@ -1812,6 +2026,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             )
             return True
         except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+            self._record_deferred_abort_id(request_id)
             logger.debug(
                 f"Unable to cancel thinking-budget candidate {request_id}: {exc}"
             )
@@ -1825,7 +2040,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         for active_id, budget in thinking.items():
             if not budget.aborted:
                 if budget.submitted:
-                    sent = self._cancel_thinking_candidate(active_id)
+                    sent = self._cancel_thinking_candidate(active_id,
+                                                           budget=budget)
                     if sent:
                         budget.aborted = True
                     else:
@@ -1856,17 +2072,28 @@ class GenerationExecutorProxy(GenerationExecutor):
             thinking_requests = getattr(self, "_thinking_requests", None)
             thinking = (thinking_requests.get(request_id)
                         if thinking_requests else None)
+            if thinking is None and thinking_requests:
+                res = getattr(self, "_results", {}).get(request_id)
+                parent_id = getattr(res, "request_id", None)
+                if parent_id is not None:
+                    cand_thinking = thinking_requests.get(parent_id)
+                    if (cand_thinking is not None
+                            and request_id in cand_thinking):
+                        thinking = cand_thinking
             try:
                 if thinking is None:
                     sent = self._send_request(CancellingRequest(request_id))
                     if sent is not False:
-                        res = getattr(self, "_results", {}).get(request_id)
-                        if res is not None:
-                            try:
-                                res._aborted = True
-                            except AttributeError:
-                                pass
-                        self._discard_deferred_abort_id(request_id)
+                        lock = self.__dict__.setdefault("_deferred_abort_lock",
+                                                        threading.RLock())
+                        with lock:
+                            res = getattr(self, "_results", {}).get(request_id)
+                            if res is not None:
+                                try:
+                                    res._aborted = True
+                                except AttributeError:
+                                    pass
+                            self._discard_deferred_abort_id(request_id)
                     else:
                         self._record_deferred_abort_id(request_id)
                 else:
@@ -1881,6 +2108,14 @@ class GenerationExecutorProxy(GenerationExecutor):
                 else:
                     self._record_deferred_abort_id(request_id)
                 return
+            except (OSError, StrictProtoWireError, zmq.ZMQError):
+                if thinking is not None:
+                    for active_id, budget in thinking.items():
+                        if budget.submitted and not budget.aborted:
+                            self._record_deferred_abort_id(active_id)
+                else:
+                    self._record_deferred_abort_id(request_id)
+                raise
         if sent is False:
             sender = getattr(self, "_request_sender", None)
             if (sender is not None and not getattr(sender, "_closed", False)
@@ -2468,6 +2703,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             self._result_stream_eof = True
             return False  # shutdown the thread
         from_proto_frame = isinstance(res, RawServeEngineFrame)
+        decode_failed_handles: set[int] = set()
         if from_proto_frame:
             row_errors: list[tuple[int, Exception]] = []
             from .zmq_wire import proxy_decode_raw_frame
@@ -2495,6 +2731,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 for bad_handle, row_exc in row_errors:
                     if bad_handle not in self._results:
                         continue
+                    decode_failed_handles.add(bad_handle)
                     if bad_handle not in logged_handles:
                         logged_handles.add(bad_handle)
                         logger.error(
@@ -2509,6 +2746,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                             logger.debug(
                                 f"Failed to abort request {bad_handle} after "
                                 f"decode error (ignored): {abort_exc}")
+                    else:
+                        record_deferred = getattr(self,
+                                                  "_record_deferred_abort_id",
+                                                  None)
+                        if record_deferred is not None:
+                            record_deferred(bad_handle)
             if res is None:
                 self._result_stream_eof = True
                 if (getattr(self, "_is_supervised", False)
@@ -2551,6 +2794,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             thinking_requests = getattr(self, "_thinking_requests", None)
             thinking = thinking_requests.get(
                 result.request_id) if thinking_requests else None
+            local_cancel_failed = client_id in decode_failed_handles
             if thinking is not None:
                 dead_continuation_error: Optional[EngineDeadError] = None
                 with self._thinking_lock:
@@ -2571,7 +2815,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     CancellingRequest(client_id)) is not False
                                 if cancel_sent:
                                     budget.submitted = False
-                                    self._discard_deferred_abort_id(client_id)
+                                    discard_deferred = getattr(
+                                        self, "_discard_deferred_abort_id",
+                                        None)
+                                    if discard_deferred is not None:
+                                        discard_deferred(client_id)
                             except EngineDeadError as dead_exc:
                                 dead_continuation_error = dead_exc
                             except RequestSendCancelled as cancel_exc:
@@ -2595,6 +2843,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     release_undelivered_response(res)
                                     return
                                 release_undelivered_response(res)
+                                local_cancel_failed = True
+                                record_deferred = getattr(
+                                    self, "_record_deferred_abort_id", None)
+                                if record_deferred is not None:
+                                    record_deferred(client_id)
                                 res = ErrorResponse(
                                     client_id,
                                     cancel_error or
@@ -2605,6 +2858,16 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 continuation = None
                         if (dead_continuation_error is None
                                 and continuation is not None):
+                            if not cancel:
+                                deferred_lock = self.__dict__.setdefault(
+                                    "_deferred_abort_lock", threading.RLock())
+                                with deferred_lock:
+                                    budget.submitted = False
+                                    discard_deferred = getattr(
+                                        self, "_discard_deferred_abort_id",
+                                        None)
+                                    if discard_deferred is not None:
+                                        discard_deferred(client_id)
                             if (getattr(self, "_engine_dead", False)
                                     or getattr(self, "doing_shutdown", False)):
                                 release_undelivered_response(res)
@@ -2623,10 +2886,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                             except EngineDeadError as dead_exc:
                                 self._results.pop(next_id, None)
                                 thinking.pop(next_id, None)
+                                discard_deferred = getattr(
+                                    self, "_discard_deferred_abort_id", None)
+                                if discard_deferred is not None:
+                                    discard_deferred(next_id)
                                 dead_continuation_error = dead_exc
                             except RequestSendCancelled as cancel_exc:
                                 self._results.pop(next_id, None)
                                 thinking.pop(next_id, None)
+                                discard_deferred = getattr(
+                                    self, "_discard_deferred_abort_id", None)
+                                if discard_deferred is not None:
+                                    discard_deferred(next_id)
                                 if (getattr(self, "doing_shutdown", False)
                                         or getattr(self, "_engine_dead", False)
                                         or getattr(self,
@@ -2640,11 +2911,29 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     zmq.ZMQError):
                                 self._results.pop(next_id, None)
                                 thinking.pop(next_id, None)
+                                discard_deferred = getattr(
+                                    self, "_discard_deferred_abort_id", None)
+                                if discard_deferred is not None:
+                                    discard_deferred(next_id)
                                 raise
                             else:
-                                budget.submitted = True
-                                self._results.pop(client_id, None)
-                                thinking.pop(client_id)
+                                deferred_lock = self.__dict__.setdefault(
+                                    "_deferred_abort_lock", threading.RLock())
+                                with deferred_lock:
+                                    self._results.pop(client_id, None)
+                                    thinking.pop(client_id)
+                                    discard_deferred = getattr(
+                                        self, "_discard_deferred_abort_id",
+                                        None)
+                                    if discard_deferred is not None:
+                                        discard_deferred(client_id)
+                                    budget.submitted = True
+                                    if getattr(self, "_engine_dead", False):
+                                        record_deferred = getattr(
+                                            self, "_record_deferred_abort_id",
+                                            None)
+                                        if record_deferred is not None:
+                                            record_deferred(next_id)
                                 if self._wire_decode_logged_handles is not None:
                                     self._wire_decode_logged_handles.discard(
                                         client_id)
@@ -2657,12 +2946,26 @@ class GenerationExecutorProxy(GenerationExecutor):
                             return
                         has_error = isinstance(
                             res, ErrorResponse) or res.has_error()
+                        if (not local_cancel_failed
+                                and (has_error or res.result.is_final)):
+                            deferred_lock = self.__dict__.setdefault(
+                                "_deferred_abort_lock", threading.RLock())
+                            with deferred_lock:
+                                budget.submitted = False
+                                discard_deferred = getattr(
+                                    self, "_discard_deferred_abort_id", None)
+                                if discard_deferred is not None:
+                                    discard_deferred(client_id)
                         if has_error:
                             for sibling_id in tuple(thinking):
                                 if sibling_id != client_id:
-                                    if thinking[sibling_id].submitted:
-                                        self._cancel_thinking_candidate(
-                                            sibling_id)
+                                    sibling_budget = thinking[sibling_id]
+                                    if (sibling_budget.submitted
+                                            and not sibling_budget.aborted):
+                                        if self._cancel_thinking_candidate(
+                                                sibling_id,
+                                                budget=sibling_budget):
+                                            sibling_budget.aborted = True
                                     self._results.pop(sibling_id, None)
                                     if self._wire_decode_logged_handles is not None:
                                         self._wire_decode_logged_handles.discard(
@@ -2681,8 +2984,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 res.result.is_final = res.result.is_request_done = False
                         if frontend_postproc is None and (has_error or
                                                           res.result.is_final):
-                            self._thinking_requests.pop(result.request_id, None)
-                            self._results.pop(client_id, None)
+                            deferred_lock = self.__dict__.setdefault(
+                                "_deferred_abort_lock", threading.RLock())
+                            with deferred_lock:
+                                self._thinking_requests.pop(
+                                    result.request_id, None)
+                                self._results.pop(client_id, None)
                             if self._wire_decode_logged_handles is not None:
                                 self._wire_decode_logged_handles.discard(
                                     client_id)
@@ -2698,31 +3005,61 @@ class GenerationExecutorProxy(GenerationExecutor):
                             unlink_pending_shm=False,
                         )
                     return
-            if frontend_postproc is not None:
-                frontend_postproc.submit(res, result,
-                                         self._retire_postprocessed_result)
-                return
             is_terminal = (isinstance(res, ErrorResponse)
                            or (is_llm_response(res) and
                                (res.has_error() or res.result.is_final))
                            or (isinstance(res, PostprocWorker.Output)
                                and res.is_final))
+            if frontend_postproc is not None:
+                if is_terminal and not local_cancel_failed:
+                    deferred_lock = self.__dict__.setdefault(
+                        "_deferred_abort_lock", threading.RLock())
+                    with deferred_lock:
+                        try:
+                            setattr(result, "_engine_request_done", True)
+                        except AttributeError:
+                            pass
+                        discard_deferred = getattr(
+                            self, "_discard_deferred_abort_id", None)
+                        if discard_deferred is not None:
+                            discard_deferred(client_id)
+                frontend_postproc.submit(res, result,
+                                         self._retire_postprocessed_result)
+                return
             if is_terminal:
-                self._results.pop(client_id, None)
+                deferred_lock = self.__dict__.setdefault(
+                    "_deferred_abort_lock", threading.RLock())
+                with deferred_lock:
+                    self._results.pop(client_id, None)
+                    if not local_cancel_failed:
+                        discard_deferred = getattr(
+                            self, "_discard_deferred_abort_id", None)
+                        if discard_deferred is not None:
+                            discard_deferred(client_id)
                 if self._wire_decode_logged_handles is not None:
                     self._wire_decode_logged_handles.discard(client_id)
                 if not self._fail_results_once(
                     [result], res, use_postproc_pool=False):
                     release_undelivered_response(res)
                 return
-            queue = result.queue
-            if isinstance(queue, _SyncQueue):
-                queue.put_nowait(res)
-                async_queues.append(queue)
-                # all the loops are identical
-                event_loop = event_loop or queue.loop
-            else:
-                queue.put(res)
+            notify_lock = self.__dict__.setdefault("_terminal_notify_lock",
+                                                   threading.Lock())
+            dropped = False
+            with notify_lock:
+                if getattr(result, "_proxy_terminal_error_notified", False):
+                    dropped = True
+                else:
+                    queue = result.queue
+                    if isinstance(queue, _SyncQueue):
+                        queue.put_nowait(res)
+                        async_queues.append(queue)
+                        # all the loops are identical
+                        event_loop = event_loop or queue.loop
+                    else:
+                        queue.put(res)
+            if dropped:
+                release_undelivered_response(res)
+                return
 
         res = res if isinstance(res, list) else [res]
 
@@ -3184,6 +3521,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                     except AttributeError:
                         pass
                     continue
+            if getattr(result, "_engine_request_done", False):
+                continue
             try:
                 result.abort()
                 if key not in (getattr(self, "_deferred_abort_ids", None)
@@ -3191,6 +3530,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                     aborted_ids.add(key)
             except RequestSendCancelled:
                 break
+            except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+                self._record_deferred_abort_id(key)
+                logger.debug(
+                    f"Unable to abort request {key} during shutdown: {exc}")
         return aborted_ids
 
     def pre_shutdown(self):
@@ -4957,6 +5300,11 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 send_rejected = True
                                 break
                             budget.submitted = True
+                            if getattr(self, "_engine_dead", False):
+                                record_deferred = getattr(
+                                    self, "_record_deferred_abort_id", None)
+                                if record_deferred is not None:
+                                    record_deferred(candidate.id)
                             if frontend_postproc is not None:
                                 available, finalize_unavailable = (
                                     frontend_postproc.claim_unavailable(
@@ -5686,6 +6034,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # result lane / error queue instead.
         self._engine_dead = False
         self._worker_confirmed_dead = False
+        self._deferred_abort_ids: set[int] = set()
         self.model_world_size = attach_info.get("model_world_size", 1)
         self._worker_process_monitor = WorkerProcessMonitor()
 
@@ -5841,11 +6190,11 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 and (getattr(self, "_worker_confirmed_dead", False)
                      or getattr(self, "_worker_confirmed_dead_signal", False))):
             return
-        deferred = getattr(self, "_deferred_abort_ids", None)
-        if deferred is None:
-            deferred = set()
-            self._deferred_abort_ids = deferred
-        deferred.add(request_id)
+        lock = self.__dict__.setdefault("_deferred_abort_lock",
+                                        threading.RLock())
+        with lock:
+            deferred = self.__dict__.setdefault("_deferred_abort_ids", set())
+            deferred.add(request_id)
 
     def _record_deferred_aborts_locked(self) -> None:
         if getattr(self, "_shutdown_aborts_completed", False):
@@ -5853,25 +6202,26 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         if (getattr(self, "_is_supervised", False)
                 and getattr(self, "_worker_confirmed_dead", False)):
             return
-        deferred = getattr(self, "_deferred_abort_ids", None)
-        if deferred is None:
-            deferred = set()
-            self._deferred_abort_ids = deferred
-        thinking_requests = getattr(self, "_thinking_requests", None)
-        seen_results: set[int] = set()
-        for key, result in list(getattr(self, "_results", {}).items()):
-            if id(result) in seen_results:
-                continue
-            seen_results.add(id(result))
-            req_id = getattr(result, "request_id", None)
-            thinking = (thinking_requests.get(req_id)
-                        if thinking_requests and req_id is not None else None)
-            if thinking is not None:
-                for active_id, budget in thinking.items():
-                    if budget.submitted and not budget.aborted:
-                        deferred.add(active_id)
-            elif not getattr(result, "_aborted", False):
-                deferred.add(key)
+        lock = self.__dict__.setdefault("_deferred_abort_lock",
+                                        threading.RLock())
+        with lock:
+            deferred = self.__dict__.setdefault("_deferred_abort_ids", set())
+            thinking_requests = getattr(self, "_thinking_requests", None)
+            seen_results: set[int] = set()
+            for key, result in list(getattr(self, "_results", {}).items()):
+                if id(result) in seen_results:
+                    continue
+                seen_results.add(id(result))
+                req_id = getattr(result, "request_id", None)
+                thinking = (thinking_requests.get(req_id) if thinking_requests
+                            and req_id is not None else None)
+                if thinking is not None:
+                    for active_id, budget in list(thinking.items()):
+                        if budget.submitted and not budget.aborted:
+                            deferred.add(active_id)
+                elif (not getattr(result, "_aborted", False)
+                      and not getattr(result, "_engine_request_done", False)):
+                    deferred.add(key)
 
     def pre_shutdown(self):
         if not self.doing_shutdown:
@@ -5915,20 +6265,90 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                     if deferred:
                         deferred.clear()
                     pending_cancels = []
-        for req_id in pending_cancels:
-            if (self._engine_unreachable() or self._request_transport_closed
+        deadline = getattr(self, "_request_shutdown_deadline", None)
+        remaining_cancels = list(pending_cancels)
+        logged_cancel_errors: set[int] = set()
+        fatal_zmq_errnos = tuple(e for e in (getattr(zmq, "ETERM", None),
+                                             getattr(zmq, "ENOTSOCK", None))
+                                 if e is not None)
+        while remaining_cancels:
+            if (self._engine_unreachable() or self._request_transport_closed or
+                (sender is not None and getattr(sender, "_closed", False))
                     or (getattr(self, "_is_supervised", False)
                         and getattr(self, "_worker_confirmed_dead", False))):
                 break
-            try:
-                self._send_request(CancellingRequest(req_id),
-                                   should_stop=self._request_send_stopped)
-            except RequestSendCancelled:
+            next_cancels: list[int] = []
+            stopped = False
+            for idx, req_id in enumerate(remaining_cancels):
+                if (self._engine_unreachable() or self._request_transport_closed
+                        or
+                    (sender is not None and getattr(sender, "_closed", False))
+                        or
+                    (getattr(self, "_is_supervised", False)
+                     and getattr(self, "_worker_confirmed_dead", False))):
+                    stopped = True
+                    break
+                try:
+                    if (getattr(self._send_request, "__func__", None)
+                            is GenerationExecutorProxy._send_request):
+                        sent = self._send_request(
+                            CancellingRequest(req_id),
+                            should_stop=self._request_send_stopped)
+                    else:
+                        sent = self._send_request(CancellingRequest(req_id))
+                except EngineDeadError:
+                    stopped = True
+                    break
+                except RequestSendCancelled:
+                    if (deadline is not None and time.monotonic() >= deadline
+                            and not self._engine_unreachable()
+                            and not self._request_transport_closed):
+                        unsent = len(next_cancels) + (len(remaining_cancels) -
+                                                      idx)
+                        logger.warning(f"Timed out flushing {unsent} deferred "
+                                       "cancel(s) during shutdown")
+                    stopped = True
+                    break
+                except StrictProtoWireError as exc:
+                    if req_id not in logged_cancel_errors:
+                        logged_cancel_errors.add(req_id)
+                        logger.debug(
+                            f"Unable to flush deferred cancel for request {req_id}: {exc}"
+                        )
+                    continue
+                except (OSError, zmq.ZMQError) as exc:
+                    if req_id not in logged_cancel_errors:
+                        logged_cancel_errors.add(req_id)
+                        logger.debug(
+                            f"Unable to flush deferred cancel for request {req_id}: {exc}"
+                        )
+                    if (fatal_zmq_errnos and getattr(exc, "errno", None)
+                            in fatal_zmq_errnos):
+                        stopped = True
+                        break
+                    next_cancels.append(req_id)
+                    continue
+                if sent is False:
+                    next_cancels.append(req_id)
+            if stopped or not next_cancels:
                 break
+            if deadline is None:
+                break
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                logger.warning(
+                    f"Timed out flushing {len(next_cancels)} deferred "
+                    "cancel(s) during shutdown")
+                break
+            time.sleep(min(0.01, remaining_s))
+            remaining_cancels = next_cancels
 
     def shutdown(self):
         with self._get_shutdown_lock():
-            self._shutdown_locked()
+            if isinstance(self, GenerationExecutorFrontendProxy):
+                self._shutdown_locked()
+            else:
+                GenerationExecutorFrontendProxy._shutdown_locked(self)
 
     def _shutdown_locked(self):
         if self._shutdown_complete:

@@ -252,6 +252,12 @@ class FrontendPostprocPool:
         self._closed = False
         self._finished: WeakKeyDictionary[GenerationResult, str] = WeakKeyDictionary()
         self._pending: dict[GenerationResult, Retire] = {}
+        self._publishing_terminal: WeakKeyDictionary[
+            GenerationResult, Response | PostprocWorker.Output | None
+        ] = WeakKeyDictionary()
+        self._terminal_delivery_events: WeakKeyDictionary[GenerationResult, Event] = (
+            WeakKeyDictionary()
+        )
         self._shards = [
             _Shard(config, index, self._process, self._on_shard_exit)
             for index in range(config.num_postprocess_workers)
@@ -272,7 +278,7 @@ class FrontendPostprocPool:
             return
         try:
             result.abort()
-        except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+        except (OSError, RuntimeError, StrictProtoWireError, zmq.ZMQError) as exc:
             logger.debug(f"Unable to cancel postprocessed request {result.request_id}: {exc}")
 
     def _claim_final_locked(
@@ -281,10 +287,15 @@ class FrontendPostprocPool:
         retire: Retire,
         *,
         reason: str = "error",
+        pending_output: Response | PostprocWorker.Output | None = None,
     ) -> Retire | None:
         if result in self._finished:
             return None
         self._finished[result] = reason
+        if pending_output is not None:
+            self.__dict__.setdefault("_publishing_terminal", WeakKeyDictionary())[result] = (
+                pending_output
+            )
         pending_retire = self._pending.pop(result, None)
         return pending_retire if pending_retire is not None else retire
 
@@ -292,23 +303,60 @@ class FrontendPostprocPool:
         with self._lock:
             return result in self._finished
 
+    def _put_terminal_once(
+        self,
+        result: GenerationResult,
+        output: Response | PostprocWorker.Output,
+        *,
+        wait_if_in_flight: bool = False,
+    ) -> None:
+        events = self.__dict__.setdefault("_terminal_delivery_events", WeakKeyDictionary())
+        publishing = self.__dict__.setdefault("_publishing_terminal", WeakKeyDictionary())
+        with self._lock:
+            done_event = events.get(result)
+            if done_event is None:
+                done_event = Event()
+                events[result] = done_event
+                publishing.pop(result, None)
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                self._put_output(result, output)
+            finally:
+                done_event.set()
+        elif wait_if_in_flight:
+            done_event.wait()
+
     def _publish_terminal(
         self,
         result: GenerationResult,
-        output: object,
+        output: Response | PostprocWorker.Output | None,
         retire: Retire,
     ) -> None:
         published = getattr(result, "_postproc_terminal_published", None)
         if published is None:
             published = Event()
             result._postproc_terminal_published = published
+        publishing = self.__dict__.setdefault("_publishing_terminal", WeakKeyDictionary())
+        events = self.__dict__.setdefault("_terminal_delivery_events", WeakKeyDictionary())
+        if output is not None:
+            with self._lock:
+                if result not in events:
+                    publishing[result] = output
         try:
             try:
                 retire(result.request_id, result)
             finally:
                 if output is not None:
-                    self._put_output(result, output)
+                    self._put_terminal_once(result, output, wait_if_in_flight=True)
+                else:
+                    with self._lock:
+                        publishing.pop(result, None)
         finally:
+            with self._lock:
+                publishing.pop(result, None)
             published.set()
 
     def claim_unavailable(
@@ -379,12 +427,16 @@ class FrontendPostprocPool:
                 num_shards = len(self._shards)
                 for result, retire in list(self._pending.items()):
                     if result.request_id % num_shards == shard.index:
-                        claimed = self._claim_final_locked(result, retire, reason="shard_exit")
+                        claimed = self._claim_final_locked(
+                            result, retire, reason="shard_exit", pending_output=error
+                        )
                         if claimed is not None:
                             retired.append((result, claimed))
         for result, retire in retired:
-            self._abort_result_best_effort(result)
-            self._publish_terminal(result, error, retire)
+            try:
+                self._abort_result_best_effort(result)
+            finally:
+                self._publish_terminal(result, error, retire)
         while True:
             try:
                 item = shard.queue.get_nowait()
@@ -408,14 +460,18 @@ class FrontendPostprocPool:
                             f"Frontend postprocessing shard {shard.index} exited unexpectedly"
                         )
                     )
-                    claimed_retire = self._claim_final_locked(result, retire, reason="shard_exit")
+                    claimed_retire = self._claim_final_locked(
+                        result, retire, reason="shard_exit", pending_output=shard_error
+                    )
                 else:
                     self._pending[result] = retire
                     shard.queue.put((response, result))
                     return
         if claimed_retire is not None:
-            self._abort_result_best_effort(result)
-            self._publish_terminal(result, shard_error, claimed_retire)
+            try:
+                self._abort_result_best_effort(result)
+            finally:
+                self._publish_terminal(result, shard_error, claimed_retire)
         release_undelivered_response(response)
 
     def fail(
@@ -428,9 +484,71 @@ class FrontendPostprocPool:
     ) -> None:
         """Deliver a terminal error even when this request's formatter is blocked."""
         with self._lock:
-            claimed_retire = self._claim_final_locked(result, retire, reason=reason)
+            claimed_retire = self._claim_final_locked(
+                result, retire, reason=reason, pending_output=error
+            )
         if claimed_retire is not None:
             self._publish_terminal(result, error, claimed_retire)
+
+    def deliver_many(
+        self,
+        results: list[GenerationResult],
+        error: EngineDeadError,
+        retire: Retire,
+        *,
+        reason: str = "error",
+    ) -> list[tuple[GenerationResult, Retire, Event]]:
+        """Claim and deliver terminal errors without acquiring caller locks.
+
+        Also wakes any result already claimed by a concurrent terminal path
+        (such as ``fail()``) whose retirement is still blocked on caller locks.
+        """
+        claimed: list[tuple[GenerationResult, Retire, Event]] = []
+        to_deliver: list[tuple[GenerationResult, Response | PostprocWorker.Output]] = []
+        events = self.__dict__.setdefault("_terminal_delivery_events", WeakKeyDictionary())
+        publishing = self.__dict__.setdefault("_publishing_terminal", WeakKeyDictionary())
+        with self._lock:
+            for result in results:
+                claimed_retire = self._claim_final_locked(result, retire, reason=reason)
+                if claimed_retire is not None:
+                    published = getattr(result, "_postproc_terminal_published", None)
+                    if published is None:
+                        published = Event()
+                        result._postproc_terminal_published = published
+                    claimed.append((result, claimed_retire, published))
+                    to_deliver.append((result, error))
+                elif result not in events and result in publishing:
+                    pending_output = publishing.get(result)
+                    to_deliver.append((result, error if pending_output is None else pending_output))
+        for result, output in to_deliver:
+            try:
+                self._put_terminal_once(result, output)
+            except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
+                pass
+        return claimed
+
+    @staticmethod
+    def retire_many(claimed: list[tuple[GenerationResult, Retire, Event]]) -> None:
+        """Retire mappings for results previously claimed by ``deliver_many``."""
+        for result, claimed_retire, published in claimed:
+            try:
+                claimed_retire(result.request_id, result)
+            except Exception:  # noqa: BLE001 - best-effort retirement during sweep
+                pass
+            finally:
+                published.set()
+
+    def fail_many(
+        self,
+        results: list[GenerationResult],
+        error: EngineDeadError,
+        retire: Retire,
+        *,
+        reason: str = "error",
+    ) -> None:
+        """Deliver terminal errors to all claimed results before retiring mappings."""
+        claimed = self.deliver_many(results, error, retire, reason=reason)
+        self.retire_many(claimed)
 
     def _process(self, shard: _Shard, response: Response, result: GenerationResult) -> None:
         processor = shard.processor
@@ -524,14 +642,23 @@ class FrontendPostprocPool:
                 retire = self._pending.pop(result, None)
                 if retire is not None:
                     self._finished[result] = "final"
+                    if output is not None:
+                        # While abort is pending, publish None as a sentinel so a
+                        # concurrent deliver_many() delivers its EngineDeadError
+                        # rather than exposing an output with abort_sent=False.
+                        self.__dict__.setdefault("_publishing_terminal", WeakKeyDictionary())[
+                            result
+                        ] = None if abort else output
                 else:
                     end_reason = self._finished.get(result, "shutdown")
             if retire is not None:
-                if abort:
-                    self._abort_result_best_effort(result)
-                if abort and result._aborted and isinstance(output, PostprocWorker.Output):
-                    output = output._replace(abort_sent=True)
-                self._publish_terminal(result, output, retire)
+                try:
+                    if abort:
+                        self._abort_result_best_effort(result)
+                    if abort and result._aborted and isinstance(output, PostprocWorker.Output):
+                        output = output._replace(abort_sent=True)
+                finally:
+                    self._publish_terminal(result, output, retire)
         else:
             with self._lock:
                 pending = result in self._pending
@@ -568,7 +695,9 @@ class FrontendPostprocPool:
         retired: list[tuple[GenerationResult, Retire]] = []
         with self._lock:
             for result, retire in list(self._pending.items()):
-                claimed = self._claim_final_locked(result, retire, reason="shutdown")
+                claimed = self._claim_final_locked(
+                    result, retire, reason="shutdown", pending_output=error
+                )
                 if claimed is not None:
                     retired.append((result, claimed))
         for result, retire in retired:
