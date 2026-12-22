@@ -51,6 +51,8 @@ from openai_harmony import (Author, Conversation, DeveloperContent,
                             ToolDescription, load_harmony_encoding)
 from transformers import AutoProcessor, PretrainedConfig
 
+from tensorrt_llm._http_body_limit import (RELAYED_REFUSAL_MESSAGE,
+                                           is_relayed_refusal)
 from tensorrt_llm._utils import \
     get_steady_clock_now_in_seconds  # noqa: F401  (re-export)
 from tensorrt_llm.executor import (EngineDeadError, GenerationResult,
@@ -75,8 +77,6 @@ from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
-from tensorrt_llm.serve.middleware.body_limit import (RELAYED_REFUSAL_MESSAGE,
-                                                      is_relayed_refusal)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
     InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,

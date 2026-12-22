@@ -45,10 +45,10 @@ from starlette.types import Message
 from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 
 import tensorrt_llm.serve.openai_disagg_server as disagg_server_module
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.executor import CppExecutorError
 from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi import tracing
-from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.openai_disagg_server import RawRequestResponseHooks
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,

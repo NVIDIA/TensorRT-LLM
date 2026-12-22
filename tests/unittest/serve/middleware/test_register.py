@@ -30,9 +30,9 @@ from starlette.testclient import TestClient
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from test_common.serve.fakes import UserProbeMiddleware
 
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
-from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.middleware.user_middleware import _apply_fastapi_middlewares

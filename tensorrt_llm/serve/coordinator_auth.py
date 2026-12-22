@@ -25,7 +25,7 @@ import aiohttp
 import msgpack
 from yarl import URL
 
-from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.record_signing import sign_record
 
 # ASGI interfaces of the middleware.

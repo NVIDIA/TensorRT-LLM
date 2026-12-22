@@ -16,10 +16,10 @@ from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
+from tensorrt_llm._http_body_limit import declares_more_than
 from tensorrt_llm.executor.utils import CONTEXT_LENGTH_EXCEEDED_CODE
 
 from ..encode_batcher import QueueFullError
-from ..middleware.body_limit import declares_more_than
 from . import openai, systemone
 from .openai import OpenAIDecisionRequest, OpenAIDecisionResponse, OpenAIValidationError
 from .scoring import (

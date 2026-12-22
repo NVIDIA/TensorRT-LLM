@@ -27,8 +27,8 @@ from fastapi import FastAPI, Request
 from pydantic import BaseModel
 from starlette.requests import ClientDisconnect
 
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.anthropic_adapter import anthropic_error_response
-from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.openai_protocol import ErrorResponse
 
 pytestmark = pytest.mark.cpu_only

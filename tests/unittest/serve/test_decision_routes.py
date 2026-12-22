@@ -16,6 +16,7 @@ from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput
 from test_common.serve.routes import effective_routes
 
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.decision import routes
@@ -26,7 +27,6 @@ from tensorrt_llm.serve.decision.scoring import (
     ReadResult,
 )
 from tensorrt_llm.serve.encode_batcher import QueueFullError
-from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.render import chat
 
 if sys.version_info >= (3, 14):

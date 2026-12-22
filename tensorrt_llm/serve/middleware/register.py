@@ -23,9 +23,9 @@ from typing import Optional
 
 from fastapi import FastAPI
 
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
-from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
 from tensorrt_llm.serve.perf_metrics import PerfMetricsJsonlWriter
 

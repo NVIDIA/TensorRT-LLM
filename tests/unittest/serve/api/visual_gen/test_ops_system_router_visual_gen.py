@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Route provenance of the system endpoints for the standalone VisualGenServer.
+"""Route provenance of the system endpoints, and the request body limit, of the standalone VisualGenServer.
 
 Lives under a ``visual_gen/`` path so that VisualGen-only pull requests, whose
 CI keeps only test entries containing ``visual_gen/``, still run it.
@@ -20,8 +20,10 @@ CI keeps only test entries containing ``visual_gen/``, still run it.
 
 import pytest
 from fastapi.routing import APIRoute
-from test_common.serve.app_factory import isolated_serve_env
+from test_common.serve.app_factory import VisualGenConfig, isolated_serve_env
 from test_common.serve.routes import VISUAL_GEN_CONFIGS, effective_routes
+
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 
 pytestmark = pytest.mark.cpu_only
 
@@ -48,3 +50,21 @@ def test_routes_come_from_visual_gen_server(config, tmp_path):
     assert server.app.openapi()["paths"]["/v1/models"]["get"]["operationId"] == (
         "get_model_v1_models_get"
     )
+
+
+def test_visual_gen_server_refuses_a_body_over_448_mib(tmp_path) -> None:
+    """The limit is exactly 448 MiB, even with a raised embeddings limit, and refuses with 413."""
+    config = VisualGenConfig(env=(("TRTLLM_MM_EMBEDS_MAX_BYTES", str(512 << 20)),))
+    headers = {"content-type": "application/json", "content-length": str((448 << 20) + 1)}
+    with isolated_serve_env(tmp_path) as env:
+        app = env.build_visual_gen_server(config).app
+        limits = [
+            m.kwargs["max_bytes"]
+            for m in app.user_middleware
+            if m.cls is RequestBodyLimitMiddleware
+        ]
+        client = env.client(app, lifespan=False)
+        response = client.post("/v1/images/generations", content=b"{}", headers=headers)
+    assert limits == [448 << 20]
+    assert response.status_code == 413
+    assert response.json()["type"] == "RequestTooLargeError"

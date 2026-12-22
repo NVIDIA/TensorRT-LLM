@@ -29,8 +29,8 @@ import pytest
 from test_common.serve.app_factory import AggConfig, CoordinatorConfig, DisaggConfig
 from test_common.serve.middleware import middleware_snapshot
 
+from tensorrt_llm._http_body_limit import RequestBodyLimitMiddleware
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
-from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 
 pytestmark = pytest.mark.cpu_only
 
@@ -228,7 +228,7 @@ def test_body_limit_admits_the_embeddings_limits(
 ) -> None:
     """The body limit is 64 MiB plus 3/2 of the embeddings limits the server applies.
 
-    A VisualGen server's limit is at least 448 MiB (serve/api/visual_gen/).
+    A VisualGen server's limit is a fixed 448 MiB (serve/api/visual_gen/).
     """
     for name in ("TRTLLM_MM_EMBEDS_MAX_BYTES", "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"):
         monkeypatch.delenv(name, raising=False)

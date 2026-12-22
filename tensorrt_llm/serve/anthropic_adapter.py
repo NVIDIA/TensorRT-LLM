@@ -36,6 +36,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union
 
 from fastapi.responses import JSONResponse
 
+from tensorrt_llm._http_body_limit import RELAYED_REFUSAL_MESSAGE, is_relayed_refusal
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_counts
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.anthropic_protocol import (
@@ -66,7 +67,6 @@ from tensorrt_llm.serve.anthropic_protocol import (
     anthropic_sse,
 )
 from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
-from tensorrt_llm.serve.middleware.body_limit import RELAYED_REFUSAL_MESSAGE, is_relayed_refusal
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
