@@ -350,3 +350,88 @@ def test_merge_generators_propagates_producer_exception_and_cancels_siblings() -
         assert sibling_cancelled is True
 
     asyncio.run(asyncio.wait_for(run(), timeout=1.0))
+
+
+def test_openai_completion_list_prompt_early_close_cleans_up_streams() -> None:
+    class _ConnectedRawRequest(_FakeRawRequest):
+        def __init__(self):
+            super().__init__()
+            self.state.no_client_connection = True
+
+        async def is_disconnected(self):
+            return False
+
+    class _BlockingCompletionPromise(_FakeCompletionPromise):
+        def __init__(self, result, prompt_token_ids, waiting: asyncio.Event):
+            super().__init__(result, prompt_token_ids)
+            self._waiting = waiting
+            self.cleaned_up = False
+
+        @property
+        def finished(self):
+            return self.cleaned_up
+
+        async def __anext__(self):
+            if not self._yielded:
+                self._yielded = True
+                return self._result
+            self._waiting.set()
+            try:
+                await asyncio.sleep(10.0)
+            finally:
+                self.cleaned_up = True
+            raise StopAsyncIteration
+
+    class _BlockingCompletionGenerator(_FakeCompletionGenerator):
+        def __init__(self):
+            super().__init__()
+            self.waiting_events: list[asyncio.Event] = []
+            self.promises: list[_BlockingCompletionPromise] = []
+
+        def generate_async(
+            self, inputs, sampling_params, _postproc_params, streaming, **_kwargs
+        ):
+            assert streaming
+            result_id = 100 + len(self.postproc_args)
+            result = _FakeCompletionStreamResult(result_id, sampling_params)
+            result._done = False
+
+            output = result._outputs[0]
+            output.text = f"text-{result_id}"
+            output.token_ids = [result_id]
+            output.finish_reason = None
+
+            self.postproc_args.append(_postproc_params.postproc_args)
+            waiting = asyncio.Event()
+            promise = _BlockingCompletionPromise(result, inputs["prompt_token_ids"], waiting)
+            self.waiting_events.append(waiting)
+            self.promises.append(promise)
+            return promise
+
+    async def run_request():
+        generator = _BlockingCompletionGenerator()
+        server = object.__new__(OpenAIServer)
+        server.generator = generator
+        server.model = "test-model"
+        server.model_config = _FakeModelConfig()
+        server.tokenizer = None
+        server.metrics_collector = None
+        server._collect_perf_metrics = False
+        server._input_proc_executor = None
+        server._adjusted_steady_clock = AdjustedSteadyClock()
+
+        request = CompletionRequest(model="test-model", prompt=["A", "B"], stream=True)
+        response = await server.openai_completion(request, _ConnectedRawRequest())
+        assert isinstance(response, StreamingResponse)
+
+        first_chunk = await asyncio.wait_for(anext(response.body_iterator), timeout=1.0)
+        assert first_chunk
+        await asyncio.wait_for(
+            asyncio.gather(*(event.wait() for event in generator.waiting_events)),
+            timeout=1.0,
+        )
+        await asyncio.wait_for(response.body_iterator.aclose(), timeout=1.0)
+        assert len(generator.promises) == 2
+        assert all(promise.cleaned_up for promise in generator.promises)
+
+    asyncio.run(run_request())
