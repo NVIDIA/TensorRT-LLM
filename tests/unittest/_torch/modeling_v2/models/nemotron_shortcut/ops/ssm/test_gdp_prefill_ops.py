@@ -1245,8 +1245,8 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
         )
         out_got = gdp_replay_decode(core, layer, proj, cache, decodes, out_buf=out_buf)
         if step_idx == 0:
-            # warm_single_token=True pre-compiles both T=3 and T=1 on the first eager step.
-            assert state.compiled_tokens == {1, max_tokens}
+            # warm_single_token=True pre-compiles all allowed widths (1, max_tokens) on first step.
+            assert spec.allowed_tokens == (1, max_tokens)
             assert state.compiled_rows is True
         ref_out = _ref_step(proj[:step_tokens], step_tokens, accept_count)
         torch.testing.assert_close(out_got[:step_tokens], ref_out, atol=5e-2, rtol=5e-2)
@@ -1260,29 +1260,36 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
     assert flushes == 2
     assert trackers[0, 2].item() == 0
 
-    # Verify T=1 captures cleanly into a CUDA graph (no JIT during capture) and matches eager.
+    # Verify T=1 captures cleanly into a CUDA graph and reads updated inputs on replay.
     state.stage(batch_slots, dummy, first=0, live_rows=decodes)
-    static_proj = torch.randn((decodes, proj_cols), dtype=torch.bfloat16, device=dev) * 0.3
-    eager_out = gdp_replay_decode(core, layer, static_proj, cache, decodes)
+    capture_proj = torch.randn((decodes, proj_cols), dtype=torch.bfloat16, device=dev) * 0.3
+    static_proj = capture_proj.clone()
+    capture_eager = gdp_replay_decode(core, layer, capture_proj, cache, decodes)
     static_out = torch.full((decodes, value), float("nan"), dtype=torch.bfloat16, device=dev)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         gdp_replay_decode(core, layer, static_proj, cache, decodes, out_buf=static_out)
+    updated_proj = -capture_proj + 0.25
+    updated_eager = gdp_replay_decode(core, layer, updated_proj, cache, decodes)
+    static_proj.copy_(updated_proj)
+    static_out.fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
-    torch.testing.assert_close(static_out[0], eager_out[0], atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(static_out[0], updated_eager[0], atol=1e-3, rtol=1e-3)
+    assert not torch.allclose(static_out[0], capture_eager[0], atol=1e-2, rtol=1e-2)
     assert (static_out[1] == 0).all()
 
-    # Reject out-of-range widths and non-divisible decode rows.
-    with pytest.raises(RuntimeError, match="1..3 tokens"):
-        gdp_replay_decode(
-            core,
-            layer,
-            torch.zeros((decodes * (max_tokens + 1), proj_cols), dtype=torch.bfloat16, device=dev),
-            cache,
-            decodes,
-        )
+    # Reject non-admitted widths (intermediate and out-of-range) and non-divisible decode rows.
+    for bad_tokens in (2, max_tokens + 1):
+        with pytest.raises(RuntimeError, match=r"\(1, 3\) tokens"):
+            gdp_replay_decode(
+                core,
+                layer,
+                torch.zeros((decodes * bad_tokens, proj_cols), dtype=torch.bfloat16, device=dev),
+                cache,
+                decodes,
+            )
     with pytest.raises(RuntimeError, match="not divisible"):
         gdp_replay_decode(
             core,

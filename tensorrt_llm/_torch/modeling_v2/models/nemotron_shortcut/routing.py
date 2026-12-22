@@ -263,6 +263,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "kv_cache_config.enable_kv_pool_rebalance=False."
         )
     ssm_dtype = effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype)
+    force_deterministic = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
     if ssm_dtype not in (torch.float32, torch.float16) or cache.mamba_ssm_stochastic_rounding:
         raise NoTarget(
             "The text decoder requires FP32 recurrent state (or replay-backed FP16) without "
@@ -301,7 +302,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             and mapping.pp_size == 1
             and geom_mismatch is None
             and os.environ.get("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "1") != "0"
-            and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+            and not force_deterministic
         )
         if not replay_eligible:
             detail = f" (unmet geometry: {geom_mismatch})" if geom_mismatch is not None else ""
@@ -478,9 +479,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget("draft_moe_dtype='nvfp4' requires the SM10x mixed-precision target.")
         if online_eplb:
             raise NoTarget("draft_moe_dtype='nvfp4' does not support online expert placement.")
-        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        if force_deterministic:
             raise NoTarget("FORCE_DETERMINISTIC=1 does not support draft_moe_dtype='nvfp4'.")
-    if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+    if force_deterministic:
         if mapping.enable_attention_dp and mapping.world_size > 2:
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support attention DP over more than two ranks."
@@ -510,7 +511,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 "Breakable prefill CUDA graphs do not support LoRA adapters; captured graph "
                 "buckets omit per-request LoRA projections."
             )
-        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        if force_deterministic:
             raise NoTarget("FORCE_DETERMINISTIC=1 does not support breakable prefill CUDA graphs.")
     if online_eplb:
         if mapping.moe_tp_size > 1:

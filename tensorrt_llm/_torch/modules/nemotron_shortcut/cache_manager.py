@@ -46,6 +46,7 @@ from .gdp_replay_region import GDP_REPLAY_REGION, GdpReplayRegion
 from .gdp_replay_state import (
     TRACKER_BYTES,
     TRACKER_ROLE,
+    GdpReplaySpec,
     GdpReplayState,
     announce_gdp_replay_spec,
     resolve_gdp_replay_spec,
@@ -199,6 +200,55 @@ def _should_auto_promote_fp16_gdp_state(
     )
 
 
+def _resolve_replay_spec_with_fp16_promotion(
+    text_cfg: Any,
+    *,
+    mapping: Any,
+    spec_config: Any,
+    kv_cache_config: Any,
+    conv_dtype: torch.dtype,
+    ssm_dtype: torch.dtype,
+    conv_kernel: int,
+    head_dim: int,
+    state_size: int,
+    is_draft: bool,
+    is_disagg: bool,
+) -> tuple[GdpReplaySpec | None, str | None, torch.dtype, bool]:
+    """Resolve GDP replay spec and auto-promote eligible FP32 states to FP16."""
+    spec, off_reason = resolve_gdp_replay_spec(
+        text_cfg,
+        mapping=mapping,
+        spec_config=spec_config,
+        kv_cache_config=kv_cache_config,
+        conv_dtype=conv_dtype,
+        ssm_dtype=ssm_dtype,
+        conv_kernel=conv_kernel,
+        head_dim=head_dim,
+        state_size=state_size,
+        is_draft=is_draft,
+        is_disagg=is_disagg,
+    )
+    if not _should_auto_promote_fp16_gdp_state(
+        spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg
+    ):
+        return spec, off_reason, ssm_dtype, False
+    promoted_dtype = torch.float16
+    spec, off_reason = resolve_gdp_replay_spec(
+        text_cfg,
+        mapping=mapping,
+        spec_config=spec_config,
+        kv_cache_config=kv_cache_config,
+        conv_dtype=conv_dtype,
+        ssm_dtype=promoted_dtype,
+        conv_kernel=conv_kernel,
+        head_dim=head_dim,
+        state_size=state_size,
+        is_draft=is_draft,
+        is_disagg=is_disagg,
+    )
+    return spec, off_reason, promoted_dtype, True
+
+
 def _resolve_replay_state_for_estimate(
     model_config: Any,
     mapping: Any,
@@ -228,39 +278,21 @@ def _resolve_replay_state_for_estimate(
     if extracted is None:
         return None, 0, None, None
     conv_dtype, declared_ssm_dtype, conv_kernel, head_dim, state_size = extracted
-    resolved_ssm_dtype = declared_ssm_dtype
     config = model_config.pretrained_config
     text_cfg = getattr(config, "text_config", None) or config
-    spec, _ = resolve_gdp_replay_spec(
+    spec, _, resolved_ssm_dtype, _ = _resolve_replay_spec_with_fp16_promotion(
         text_cfg,
         mapping=mapping,
         spec_config=spec_config,
         kv_cache_config=kv_cache_config,
         conv_dtype=conv_dtype,
-        ssm_dtype=resolved_ssm_dtype,
+        ssm_dtype=declared_ssm_dtype,
         conv_kernel=conv_kernel,
         head_dim=head_dim,
         state_size=state_size,
         is_draft=is_draft,
         is_disagg=is_disagg,
     )
-    if _should_auto_promote_fp16_gdp_state(
-        spec, resolved_ssm_dtype, kv_cache_config, is_disagg=is_disagg
-    ):
-        resolved_ssm_dtype = torch.float16
-        spec, _ = resolve_gdp_replay_spec(
-            text_cfg,
-            mapping=mapping,
-            spec_config=spec_config,
-            kv_cache_config=kv_cache_config,
-            conv_dtype=conv_dtype,
-            ssm_dtype=resolved_ssm_dtype,
-            conv_kernel=conv_kernel,
-            head_dim=head_dim,
-            state_size=state_size,
-            is_draft=is_draft,
-            is_disagg=is_disagg,
-        )
     return spec, layers, declared_ssm_dtype, resolved_ssm_dtype
 
 
@@ -312,7 +344,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             conv_dtype, ssm_dtype, conv_kernel, head_dim, state_size = recurrent_geom
             # Only auto-promote FP32 -> FP16 when GDP replay is actually eligible; non-replay
             # deployments silently stay in FP32 without crashing.
-            spec, off_reason = resolve_gdp_replay_spec(
+            spec, off_reason, ssm_dtype, promoted = _resolve_replay_spec_with_fp16_promotion(
                 config,
                 mapping=mapping,
                 spec_config=spec_config,
@@ -325,27 +357,11 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
                 is_draft=is_draft,
                 is_disagg=is_disagg,
             )
-            if _should_auto_promote_fp16_gdp_state(
-                spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg
-            ):
-                ssm_dtype = torch.float16
+            if promoted:
                 if state_layout is not None:
                     state_layout = replace(state_layout, ssm_state_dtype=torch.float16)
                 elif mamba_params is not None:
                     mamba_params = replace(mamba_params, mamba_ssm_cache_dtype=torch.float16)
-                spec, off_reason = resolve_gdp_replay_spec(
-                    config,
-                    mapping=mapping,
-                    spec_config=spec_config,
-                    kv_cache_config=kv_cache_config,
-                    conv_dtype=conv_dtype,
-                    ssm_dtype=ssm_dtype,
-                    conv_kernel=conv_kernel,
-                    head_dim=head_dim,
-                    state_size=state_size,
-                    is_draft=is_draft,
-                    is_disagg=is_disagg,
-                )
             announce_gdp_replay_spec(spec, off_reason)
             self._gdp_replay_spec = spec
             if (

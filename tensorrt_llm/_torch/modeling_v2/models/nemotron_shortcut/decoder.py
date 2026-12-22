@@ -23,6 +23,7 @@ from tensorrt_llm._torch.distributed.communicator import (
     pp_recv_tensors,
     pp_send_tensors,
 )
+from tensorrt_llm._torch.distributed.ops import alltoall_helix
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
@@ -38,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.utils import get_moe_graph_padding
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -2380,8 +2382,6 @@ class DepShardedLmHead(nn.Module):
             )
             out = dep_lmhead_alltoall_transpose(shard_out, self._lam)
             return out if m == max_m else out[:m]
-        from tensorrt_llm._torch.distributed.ops import alltoall_helix
-
         x_all = allgather(x_in, None, self._tp_group, self._pg)
         shard_out = self._head(x_all)
         chunks = [c.contiguous() for c in shard_out.view(self._dp, max_m, self._shard).unbind(0)]
@@ -2515,8 +2515,6 @@ def _preserve_greedy_tie_break(
         and not getattr(spec_metadata, "sharded_target_logits", False)
         and not getattr(getattr(spec_metadata, "advanced_sampling_mode", None), "is_fused", True)
     ):
-        from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
-
         temps = spec_metadata.temperatures[: logits.shape[0]]
         greedy_rows = temps <= GREEDY_TEMPERATURE_THRESHOLD
         return torch.where(

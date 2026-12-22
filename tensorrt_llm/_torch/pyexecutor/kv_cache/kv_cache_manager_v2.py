@@ -1760,20 +1760,20 @@ def _min_native_gpu_bytes(
                         inter_start, inter_end = 0, sys_blocks
                         for kv in batch.kv_caches:
                             stale = lc.get_stale_range(kv.history_length, tokens_per_block)
-                            inter_start = max(inter_start, stale.start)
+                            inter_start = max(inter_start, stale.beg)
                             inter_end = min(inter_end, stale.end)
                         batch_slots += sys_blocks - max(0, inter_end - inter_start)
                     for kv in batch.kv_caches:
                         total_blocks = ceil_div(kv.capacity, tokens_per_block)
                         stale = lc.get_stale_range(kv.history_length, tokens_per_block)
-                        stale_len = max(0, stale.end - stale.start)
+                        stale_len = max(0, stale.end - stale.beg)
                         non_stale = total_blocks - stale_len
-                        stale_sys = max(0, min(stale.end, sys_blocks) - max(stale.start, 0))
+                        stale_sys = max(0, min(stale.end, sys_blocks) - max(stale.beg, 0))
                         non_stale_sys = sys_blocks - stale_sys
                         unique_non_stale = max(0, non_stale - non_stale_sys)
                         beam_width = max(1, kv.beam_width)
                         shared_end = min(kv.prompt_length // tokens_per_block, total_blocks)
-                        stale_shared = max(0, min(stale.end, shared_end) - max(stale.start, 0))
+                        stale_shared = max(0, min(stale.end, shared_end) - max(stale.beg, 0))
                         non_stale_shared = shared_end - stale_shared
                         unique_shared = min(
                             max(0, non_stale_shared - non_stale_sys), unique_non_stale
@@ -4176,12 +4176,16 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
                 elif domains == 1 and pad_up(gpu_quota, granularity) > gpu_byte_limit:
                     clamped_quota = (gpu_byte_limit // granularity) * granularity
+                    gpu_locality = (
+                        isinstance(gpu_tier, GpuCacheTierConfig)
+                        and gpu_tier.enable_locality_domains
+                    )
                     config = replace(
                         config,
                         cache_tiers=[
                             GpuCacheTierConfig(
                                 quota=clamped_quota,
-                                enable_locality_domains=gpu_tier.enable_locality_domains,
+                                enable_locality_domains=gpu_locality,
                             ),
                             *config.cache_tiers[1:],
                         ],
@@ -4313,12 +4317,16 @@ class KVCacheManagerV2(BaseResourceManager):
         if host_tier_numa_node is not None:
             logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
         if self._get_external_cache_bytes(candidate) or self._model_reserved_bytes:
+            first_tier = config.cache_tiers[0]
+            gpu_locality = (
+                isinstance(first_tier, GpuCacheTierConfig) and first_tier.enable_locality_domains
+            )
             config = replace(
                 config,
                 cache_tiers=[
                     GpuCacheTierConfig(
                         quota=candidate.get_quota(GPU_LEVEL),
-                        enable_locality_domains=config.cache_tiers[0].enable_locality_domains,
+                        enable_locality_domains=gpu_locality,
                     ),
                     *config.cache_tiers[1:],
                 ],

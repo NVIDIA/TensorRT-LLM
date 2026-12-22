@@ -1261,8 +1261,8 @@ class CUDAGraphRunner:
                 promoted_context_request_ids,
                 peft_cache_data_type,
                 use_lora_graph,
-                resolved_graph_shape=local_graph_shape)
-                         if can_run_cuda_graph else None)
+                resolved_graph_shape=local_graph_shape) if can_run_cuda_graph
+                         and batch.generation_requests else None)
             if (local_key is None
                     or (not self.graph_variants
                         and local_graph_shape[0] == SampleType.FULL

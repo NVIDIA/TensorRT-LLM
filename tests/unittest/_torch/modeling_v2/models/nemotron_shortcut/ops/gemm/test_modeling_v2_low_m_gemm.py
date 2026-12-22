@@ -142,6 +142,29 @@ def test_fp8_merged_gemm_preq_64_extreme_scales() -> None:
     torch.testing.assert_close(res_b[0], ref_b[0], rtol=0, atol=0)
     torch.testing.assert_close(res_b[1], ref_b[1], rtol=0, atol=0)
 
+    # Case 3: dot=1 + 2^-8 with segment scale 1.5 distinguishes FP32 intermediate (BF16 1.5078125)
+    # from premature BF16 rounding (which would flush 1 + 2^-8 to 1.0 and yield 1.5).
+    w_round = torch.zeros((n_tot, k), device="cuda", dtype=torch.bfloat16)
+    w_round[:, 0] = 1.0
+    w_round[:, 1] = 0.0625
+    weight_round = w_round.to(torch.float8_e4m3fn).contiguous()
+    x_fp8.zero_()
+    x_fp8[:, 0] = 1.0
+    x_fp8[:, 1] = 0.0625
+    w_scales_round = torch.tensor([1.0, 1.5, 1.5], device="cuda", dtype=torch.float32)
+    ws0_r, scales_r = make_merged_fp8_scales(w_scales_round, seg)
+    res_r = fp8_merged_gemm(
+        x, weight_round, w_scales_round, in_scale, ws0_r, scales_r, split_out, seg, x_fp8=x_fp8
+    )
+    assert res_r is not None
+    ref_r = fp8_merged_gemm.reference(
+        x, weight_round, w_scales_round, in_scale, ws0_r, scales_r, split_out, seg, x_fp8=x_fp8
+    )
+    expected_scaled = torch.tensor(1.5078125, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(res_r[0], ref_r[0], rtol=0, atol=0)
+    torch.testing.assert_close(res_r[1], ref_r[1], rtol=0, atol=0)
+    torch.testing.assert_close(res_r[1], expected_scaled.expand_as(res_r[1]), rtol=0, atol=0)
+
 
 @pytest.mark.parametrize(
     "cell", nvfp4_low_m_gemm.CELLS, ids=[c.why[:48] for c in nvfp4_low_m_gemm.CELLS]

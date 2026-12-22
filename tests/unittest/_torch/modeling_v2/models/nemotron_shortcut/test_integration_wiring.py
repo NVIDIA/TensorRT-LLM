@@ -758,7 +758,17 @@ def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
     )
     state.bind(md, torch.device("cpu"))
     assert state._buffers is not None and state._buffers.logits.shape[0] == 8
-    state._layouts[kv_mgr] = SimpleNamespace(pool=0, nvfp4_planes=None, bf16_planes=None)
+    dummy_planes = (
+        torch.empty((1, 1, 1, 2), dtype=torch.uint8),
+        torch.empty((1, 1, 1, 2), dtype=torch.uint8),
+        torch.empty((1,), dtype=torch.uint8),
+        torch.empty((1,), dtype=torch.uint8),
+        torch.empty((1,), dtype=torch.float32),
+        torch.zeros((2, 1), dtype=torch.int32),
+    )
+    state._layouts[kv_mgr] = SimpleNamespace(
+        pool=0, slot_scale=1, nvfp4_planes={0: dummy_planes[:4]}, bf16_planes=None
+    )
     plan = state.decode_plan(md, n_rows=34)
     assert [(p.start, p.end) for p in plan.passes] == [
         (0, 8),
@@ -769,6 +779,43 @@ def test_index_state_decode_plan_bounds_passes_and_derives_split_maps(
     ]
     assert all(p.attn is shortcut_indexer._PER_ROW_TILES for p in plan.passes)
     assert all(p.tile_sizes.tolist() == [1] * (p.end - p.start) for p in plan.passes)
+
+    # Exercise both bounded-pass consumers (select and _attend_union) with row-distinct outputs.
+    def _stub_score_pass(
+        layer, iq, reqs, lengths, tile_starts, tile_sizes, logits, splits, block_m, is_decode=False
+    ):
+        del layer, reqs, lengths, tile_starts, tile_sizes, splits, block_m, is_decode
+        row_ids = iq[:, 0, 0].to(torch.int32)
+        logits.zero_()
+        for local_idx, rid in enumerate(row_ids.tolist()):
+            logits[local_idx, rid % logits.shape[1]] = 100.0 + float(rid)
+
+    def _stub_topk(logits, lengths, indices, row_starts=None):
+        del lengths, row_starts
+        top = logits.topk(8, dim=-1).indices.to(torch.int32)
+        indices[: logits.shape[0]].copy_(top)
+
+    monkeypatch.setattr(plan, "_score_pass", _stub_score_pass)
+    monkeypatch.setattr(shortcut_indexer, "_run_sorted_topk", _stub_topk)
+    monkeypatch.setattr(shortcut_indexer, "_run_unsorted_topk", _stub_topk)
+    index_q = torch.arange(34, dtype=torch.float32).view(34, 1, 1).expand(34, 1, 64).contiguous()
+    selected_all = plan.select(0, index_q)
+    assert selected_all.shape == (34, 8)
+    assert selected_all[:, 0].tolist() == [rid % 32 for rid in range(34)]
+
+    monkeypatch.setattr(
+        plan,
+        "nvfp4_sparse_gqa",
+        lambda q_slice, *args, **kwargs: torch.cat(
+            [q_slice[..., :2], args[6][:, :2].unsqueeze(1).to(q_slice.dtype)], dim=-1
+        ),
+    )
+    q_union = torch.arange(34, dtype=torch.bfloat16).view(34, 1, 1).expand(34, 1, 4).contiguous()
+    union_out, fp8_out = plan._attend_union(0, q_union, index_q, dummy_planes, 16, 4)
+    assert fp8_out is None
+    assert union_out.shape == (34, 4)
+    assert union_out[:, 0].tolist() == [float(rid) for rid in range(34)]
+    assert union_out[:, 2].tolist() == [float(rid % 32) for rid in range(34)]
 
     # Verify derived TP2 split maps at widths 1 and 4 with two requests per rank.
     monkeypatch.setattr(shortcut_indexer, "_DECODE_SCORE_BYTES", 1400 * (1 << 20))
@@ -1566,7 +1613,10 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         runner.clear = lambda **kw: None
         return runner
 
-    batch = SimpleNamespace(batch_size=4)
+    batch = SimpleNamespace(
+        batch_size=4,
+        generation_requests=[SimpleNamespace(py_draft_tokens=[0, 1])],
+    )
     spec_md = SimpleNamespace(samples_greedy_from_vocab_shards=True)
 
     # Disagreement in ragged_verify_bucket across ranks falls back to eager on all ranks.
@@ -1590,6 +1640,34 @@ def test_cuda_graph_runner_adp_key_tag_falls_back_on_bucket_or_missing_key() -> 
         None,
         None,
     )
+
+    # Empty attention-DP rank skips get_graph_key, sends key_tag=-1, and falls back with its peer.
+    empty_payloads: list[list[int]] = []
+    r_empty = _make_runner(
+        [[0, 0, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
+        {k_b8},
+    )
+
+    def _fail_on_empty_key(*_a, **_kw):
+        raise ValueError("get_graph_key must not run on an empty generation batch")
+
+    r_empty.get_graph_key = _fail_on_empty_key
+    r_empty.config.dist = SimpleNamespace(
+        tp_allgather_int64=lambda payload: (
+            empty_payloads.append(list(payload)),
+            np.array(
+                [[0, 0, SampleType.FULL.value, -1], [1, 4, SampleType.FULL.value, tag_b8]],
+                dtype=np.int64,
+            ),
+        )[1]
+    )
+    batch_empty = SimpleNamespace(batch_size=0, generation_requests=[])
+    assert r_empty.maybe_get_cuda_graph(batch_empty, True, None, spec_metadata=spec_md) == (
+        None,
+        None,
+        None,
+    )
+    assert empty_payloads == [[False, 0, SampleType.FULL.value, -1]]
 
     # All ranks agree on captured key -> replay proceeds.
     r_ok = _make_runner(

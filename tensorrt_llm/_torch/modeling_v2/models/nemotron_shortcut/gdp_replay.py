@@ -81,50 +81,29 @@ def _replay(core, layer, projection, cache, decodes, metadata, out_buf=None):
     return normed
 
 
-def _warmup_token_width(
-    core,
-    layer,
-    projection,
-    cache,
-    tokens: int,
-    counts: list[int],
-) -> None:
-    replay = cache.replay
-    if tokens in replay.compiled_tokens:
-        return
-    max_count = max(counts, default=0)
-    if max_count == 0:
-        replay.compiled_tokens.add(tokens)
-        return
-    rows = projection.new_zeros((max_count * tokens, projection.stride(0)))
-    rows = rows[:, : projection.shape[1]]
-    idle = (replay.idle_slots,) + (replay.idle_words,) * 4
-    for count in counts:
-        _replay(core, layer, rows[: count * tokens], cache, count, idle)
-    replay.compiled_tokens.add(tokens)
-
-
 def warmup_replay_decode(
     core,
     layer,
     projection,
     cache,
     batch_sizes: Sequence[int] | None = None,
-    *,
-    tokens: int | None = None,
 ) -> None:
     """Pre-compile dispatch-table buckets on idle (slot=-1) rows across all ranks before serving."""
     replay = cache.replay
-    spec = replay.spec
-    widths = [tokens] if tokens is not None else [spec.tokens]
-    if tokens is None and spec.warm_single_token and 1 not in widths:
-        widths.append(1)
-    pending = [w for w in widths if w not in replay.compiled_tokens]
-    if not pending:
+    if replay.compiled_rows:
         return
     counts = _warmup_row_counts(replay.slots.numel(), batch_sizes)
-    for width in pending:
-        _warmup_token_width(core, layer, projection, cache, width, counts)
+    max_count = max(counts, default=0)
+    if max_count == 0:
+        replay.compiled_rows = True
+        return
+    idle = (replay.idle_slots,) + (replay.idle_words,) * 4
+    for width in replay.spec.allowed_tokens:
+        rows = projection.new_zeros((max_count * width, projection.stride(0)))
+        rows = rows[:, : projection.shape[1]]
+        for count in counts:
+            _replay(core, layer, rows[: count * width], cache, count, idle)
+    replay.compiled_rows = True
 
 
 def gdp_replay_decode(core, layer, projection, cache, decodes, out_buf=None):
@@ -140,22 +119,14 @@ def gdp_replay_decode(core, layer, projection, cache, decodes, out_buf=None):
             f"GDP replay decode rows {projection.shape[0]} are not divisible by {decodes} decodes"
         )
     tokens = projection.shape[0] // decodes
-    if not (1 <= tokens <= spec.tokens) or decodes > replay.slots.numel():
+    if tokens not in spec.allowed_tokens or decodes > replay.slots.numel():
         raise RuntimeError(
-            f"GDP replay supports 1..{spec.tokens} tokens and up to {replay.slots.numel()} rows "
-            f"per step, not {tokens} and {decodes}"
+            f"GDP replay supports {spec.allowed_tokens} tokens and up to {replay.slots.numel()} "
+            f"rows per step, not {tokens} and {decodes}"
         )
-    if not torch.cuda.is_current_stream_capturing():
-        if not replay.compiled_rows:
-            warmup_replay_decode(core, layer, projection, cache)
-        if tokens not in replay.compiled_tokens:
-            warmup_replay_decode(core, layer, projection, cache, tokens=tokens)
-    if tokens == spec.tokens:
-        valid_len = replay.valid_len
-    elif tokens == 1:
-        valid_len = replay.valid_len_one
-    else:
-        valid_len = replay.valid_len[:decodes].clamp(max=tokens)
+    if not replay.compiled_rows and not torch.cuda.is_current_stream_capturing():
+        warmup_replay_decode(core, layer, projection, cache)
+    valid_len = replay.valid_len_one if tokens == 1 else replay.valid_len
     metadata = (replay.slots, replay.base, replay.hist_len, replay.ring_bank, valid_len)
     return _replay(core, layer, projection, cache, decodes, metadata, out_buf=out_buf)
 

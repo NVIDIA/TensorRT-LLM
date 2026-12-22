@@ -467,5 +467,4 @@ def fused_nvfp4_experts(
         ep_rank,
         clamp,
         batch_invariant,
-        x_fp4=x_fp4,
     )

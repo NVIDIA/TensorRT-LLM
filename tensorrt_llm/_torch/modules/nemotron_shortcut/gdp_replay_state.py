@@ -139,6 +139,11 @@ class GdpReplaySpec:
     flush_min: int = 9
     warm_single_token: bool = False
 
+    @property
+    def allowed_tokens(self) -> tuple[int, ...]:
+        """Decode widths admitted per request by this replay state."""
+        return (1, self.tokens) if self.warm_single_token and self.tokens != 1 else (self.tokens,)
+
     def planes(self) -> dict[DataRole, tuple[torch.dtype, list[int]]]:
         """Per-layer replay planes beside the native state and conv window."""
         h, r, m = self.heads, self.ring_slots, self.householder
@@ -393,13 +398,7 @@ class GdpReplayState:
         self.conv_table = None
         self.conv_taps = 0
         self.idle_slots = self.idle_words = None
-        self.compiled_tokens: set[int] = set() if compile_rows else set(range(1, spec.tokens + 1))
-
-    @property
-    def compiled_rows(self) -> bool:
-        """Whether all required decode token widths are compiled."""
-        required = {self.spec.tokens, 1} if self.spec.warm_single_token else {self.spec.tokens}
-        return required.issubset(self.compiled_tokens)
+        self.compiled_rows = not compile_rows
 
     @staticmethod
     def workspace_bytes_for_capacity(spec: GdpReplaySpec, state_index_capacity: int) -> int:

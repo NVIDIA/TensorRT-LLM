@@ -33,9 +33,11 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
+    BatchDesc,
     BufferConfig,
     DataRole,
     GpuCacheTierConfig,
+    KVCacheDesc,
     LayerId,
     RegionAllocationUnit,
     RegionBuffer,
@@ -800,7 +802,12 @@ def test_gdp_replay_reserved_device_bytes_and_min_native_budget(
                 fixed_slot_count=4,
             )
         ],
-        constraints=[],
+        constraints=[
+            BatchDesc(
+                [KVCacheDesc(capacity=64, history_length=32, prompt_length=32)],
+                system_prompt_length=32,
+            )
+        ],
         max_util_for_resume=0.95,
         commit_min_snapshot=True,
     )

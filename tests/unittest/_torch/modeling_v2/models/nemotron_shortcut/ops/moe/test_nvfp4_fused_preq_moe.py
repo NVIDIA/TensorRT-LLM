@@ -80,3 +80,51 @@ def test_nvfp4_fused_preq_moe_cells(cell: Cell, certifying: Callable[..., None])
         actual = nvfp4_fused_preq_moe(*args)
         expected = nvfp4_fused_preq_moe.reference(*args)
     torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.05)
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_nvfp4_fused_preq_moe_sentinel_ids_and_duplicate_rejection(batch_invariant: bool) -> None:
+    """Allow repeated -1 and num_slots sentinels with zero contribution while rejecting real duplicates."""
+    local_experts, hidden, inter, num_slots = 4, 256, 256, 4
+    gen = torch.Generator(device="cuda").manual_seed(909)
+    x = torch.randn((3, hidden), device="cuda", dtype=torch.bfloat16, generator=gen) * 0.5
+    inv_in = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    x_q, x_sf = fp4_quantize(x, inv_in, 16, False, False)
+    expert_ids = torch.tensor(
+        [[-1, -1], [num_slots, num_slots], [0, -1]], device="cuda", dtype=torch.int32
+    ).contiguous()
+    scores = torch.tensor(
+        [[0.7, 0.3], [0.6, 0.4], [0.8, 0.2]], device="cuda", dtype=torch.float32
+    ).contiguous()
+    up_w, up_sf, up_alpha = _pack_expert_bank(local_experts, inter, hidden, 910)
+    down_w, down_sf, down_alpha = _pack_expert_bank(local_experts, hidden, inter, 911)
+    down_inv = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    args = (
+        x_q,
+        x_sf,
+        expert_ids,
+        scores,
+        up_w,
+        up_sf,
+        up_alpha,
+        down_w,
+        down_sf,
+        down_inv,
+        down_alpha,
+        hidden,
+        num_slots,
+        0,
+        7.0,
+        batch_invariant,
+    )
+    nvfp4_fused_preq_moe.is_valid(*args)
+    with true_fp32_matmul():
+        actual = nvfp4_fused_preq_moe(*args)
+        expected = nvfp4_fused_preq_moe.reference(*args)
+    torch.testing.assert_close(actual[:2], torch.zeros_like(actual[:2]), rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.05)
+
+    dup_ids = torch.tensor([[0, 0], [1, 2], [0, -1]], device="cuda", dtype=torch.int32).contiguous()
+    bad_args = (*args[:2], dup_ids, *args[3:])
+    with pytest.raises(AssertionError):
+        nvfp4_fused_preq_moe.is_valid(*bad_args)

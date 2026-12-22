@@ -1037,11 +1037,6 @@ class IndexState:
         )
         return _Tiles(row0, rows, request, max_rows, splits, block_n=block_n)
 
-    def _decode_attention_tiles(self, start: int, end: int) -> _Tiles:
-        """Return the tensor-free per-row marker for generation rows."""
-        del start, end
-        return _PER_ROW_TILES
-
     def _host_tiles(
         self, seq_lens: list[int], device: torch.device, kv_bases: list[int] | None
     ) -> _Tiles:
