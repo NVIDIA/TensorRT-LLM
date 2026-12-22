@@ -1742,7 +1742,6 @@ class DFlashForCausalLM(nn.Module):
     draft_kv_dtype: Optional[torch.dtype] = None
     # Set by DFlashWorker.enable_pool_dtype_writers.
     _dflash_qk_append_writes_pool_dtype = False
-    _dflash_qkv_append_writes_pool_dtype = False
 
     def _get_cos_sin_cache(self) -> torch.Tensor:
         """Return the flashinfer-style cos/sin cache for the drafter.
@@ -2424,7 +2423,7 @@ class DFlashForCausalLM(nn.Module):
                 self._dflash_fused_qkv_norm_rope_append is not None
                 and use_fused_rope
                 and self.dflash_attention_backend == "TRTLLM"
-                and (not kv_converts or self._dflash_qkv_append_writes_pool_dtype)
+                and not kv_converts
             ):
                 assert paged_layout is not None
                 _, _, _, kv_indices, kv_indptr, _ = paged_layout

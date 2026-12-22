@@ -2605,31 +2605,24 @@ class DFlashWorker(SpecWorkerBase):
     # that activation dtype. Class-level so workers built without __init__, and private arenas, keep the stock path.
     _ctx_kv_converts = False
     _ctx_compute_dtype = None
-    # Whether the installed fused context / prefill stores write such a pool's dtype themselves
-    # (enable_pool_dtype_writers); otherwise they stand down while the pool converts.
+    # Whether the installed fused context store writes such a pool's dtype itself
+    # (enable_pool_dtype_writers); otherwise it stands down while the pool converts.
     _ctx_store_writes_pool_dtype = False
-    _prefill_store_writes_pool_dtype = False
 
     def enable_pool_dtype_writers(
         self,
         draft_model,
         *,
         ctx_store: bool = False,
-        prefill_store: bool = False,
         qk_norm_rope_append: bool = False,
-        qkv_norm_rope_append: bool = False,
     ) -> None:
         """Declare which installed hooks write a draft KV pool in another dtype than the drafter's activations
-        (draft_kv_dtype) themselves: the fused context store, the fused prefill store, and the draft model's fused
-        q / k and q | k | v norm + RoPE + append. A declared hook takes its stock inputs in the activation dtype and
-        leaves the pool as the stock conversion (`dflash_kv_for_pool`) and write would; undeclared hooks (the
-        default) stand down on such a pool."""
+        (draft_kv_dtype) themselves: the fused context store and the draft model's fused q / k norm + RoPE + append.
+        A declared hook takes its stock inputs in the activation dtype and leaves the pool as the stock conversion
+        (`dflash_kv_for_pool`) and write would; undeclared hooks (the default) stand down on such a pool."""
         self._ctx_store_writes_pool_dtype = bool(ctx_store)
-        self._prefill_store_writes_pool_dtype = bool(prefill_store)
         if hasattr(draft_model, "_dflash_qk_append_writes_pool_dtype"):
             draft_model._dflash_qk_append_writes_pool_dtype = bool(qk_norm_rope_append)
-        if hasattr(draft_model, "_dflash_qkv_append_writes_pool_dtype"):
-            draft_model._dflash_qkv_append_writes_pool_dtype = bool(qkv_norm_rope_append)
 
     def _ctx_input_dtype(self) -> torch.dtype:
         """Dtype the stored context is projected in: the cache's own, or the drafter's activation dtype when the pool
@@ -2966,10 +2959,7 @@ class DFlashWorker(SpecWorkerBase):
         # any chunk it declines. With it installed, the chunk's position copy is made only where it is read (no
         # host_pos), so the loop launches nothing per chunk beyond the store itself.
         fused_prefill = (
-            self._fused_prefill_store
-            if self._ctx_paged
-            and (not self._ctx_kv_converts or self._prefill_store_writes_pool_dtype)
-            else None
+            self._fused_prefill_store if self._ctx_paged and not self._ctx_kv_converts else None
         )
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
