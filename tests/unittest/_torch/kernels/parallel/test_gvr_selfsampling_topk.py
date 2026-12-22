@@ -6224,15 +6224,13 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
                 f"fused remap mismatch (bs={block_size}, det={det}, sorting={sorting})"
             )
         else:
-            # Non-det tie-breaking is unconstrained; verify unique-set Gaussian & short rows exactly.
-            uniq_rows = [
-                r
-                for r in range(rows)
-                if row_lens[r] <= top_k or (r % 16) not in (2, 4, 5, 6, 10, 12, 13, 14)
-            ]
+            # Non-det tie-breaking is unconstrained: check OOB req_id and short rows here;
+            # all 96 rows (including tie rows) are verified by inverse page-table mapping below.
+            assert bool((glob[3] == -1).all()) and bool((glob[rows - 2] == -1).all())
+            short_rows = [r for r in range(rows) if r not in (3, rows - 2) and row_lens[r] <= top_k]
             assert torch.equal(
-                torch.sort(glob[uniq_rows], dim=1).values,
-                torch.sort(ref[uniq_rows], dim=1).values,
+                torch.sort(glob[short_rows], dim=1).values,
+                torch.sort(ref[short_rows], dim=1).values,
             )
         assert ss_host.varlen_ready(
             logits,
@@ -6243,6 +6241,69 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             remap_block_size=block_size,
             remap_sort=(sorting == "ascending"),
         )
+
+    # Non-deterministic fused remap with an injective valid page table: invert global indices back
+    # to local indices and verify bounds, uniqueness, and score multiset on EVERY row (including
+    # Gaussian rows without assuming unique cutoff membership and all long tie rows).
+    inv_bs, inv_sf, inv_lid = 64, 128, 1
+    inv_max_blocks = max_seq_len // inv_bs + 1
+    inv_bt = (
+        torch.arange(num_reqs * inv_max_blocks, dtype=torch.int32, device=_DEV)
+        .view(num_reqs, inv_max_blocks)
+        .contiguous()
+    )
+    inv_req = torch.tensor([r // next_n for r in range(rows)], dtype=torch.int32, device=_DEV)
+    inv_glob = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    inv_remap = {
+        "req_id": inv_req,
+        "block_table": inv_bt,
+        "block_size": inv_bs,
+        "stride_factor": inv_sf,
+        "layer_id": inv_lid,
+        "fused_only": bool(getSMVersion() >= 100),
+        "done": False,
+    }
+    ss_host.run_varlen(
+        logits,
+        kv_lens,
+        inv_glob,
+        next_n=next_n,
+        max_seq_len=max_seq_len,
+        deterministic=False,
+        remap=inv_remap,
+    )
+    torch.cuda.synchronize()
+    assert inv_remap["done"] is True
+    inv_layer_off = inv_lid * inv_bs
+    for r in range(rows):
+        nr = row_lens[r]
+        valid_n = min(nr, top_k)
+        g_row = inv_glob[r]
+        valid_mask = g_row >= 0
+        assert int(valid_mask.sum().item()) == valid_n, f"non-det row {r} valid count mismatch"
+        if valid_n == 0:
+            assert bool((g_row == -1).all())
+            continue
+        if valid_n < top_k:
+            assert bool((g_row[~valid_mask] == -1).all())
+        g_val = g_row[valid_mask] - inv_layer_off
+        page_id = torch.div(g_val, inv_sf, rounding_mode="floor")
+        inblock = g_val - page_id * inv_sf
+        assert bool(((inblock >= 0) & (inblock < inv_bs)).all()), f"non-det row {r} bad inblock"
+        req_base = (r // next_n) * inv_max_blocks
+        blk_id = page_id - req_base
+        assert bool(((blk_id >= 0) & (blk_id < inv_max_blocks)).all()), f"non-det row {r} bad page"
+        loc_inv = blk_id * inv_bs + inblock
+        assert bool(((loc_inv >= 0) & (loc_inv < nr)).all()), f"non-det row {r} local OOB"
+        assert torch.unique(loc_inv).numel() == valid_n, f"non-det row {r} duplicate indices"
+        if nr <= top_k:
+            assert torch.equal(
+                torch.sort(loc_inv).values, torch.arange(nr, dtype=torch.int32, device=_DEV)
+            )
+        else:
+            got_scores = torch.sort(logits[r, loc_inv.to(torch.int64)]).values
+            exp_scores = torch.sort(torch.topk(logits[r, :nr], top_k).values).values
+            assert torch.equal(got_scores, exp_scores), f"non-det row {r} score multiset mismatch"
 
     # CUDA Graph capture + replay mutating kv_lens, req_id, and block_table in-place.
     block_size = 64
@@ -6377,24 +6438,35 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
         else:
             assert torch.equal(torch.sort(s_fo_out, dim=1).values, torch.sort(s_loc, dim=1).values)
 
-    # warmup_varlen with remap options populates the exact launcher cache (cache-hot, no recompile).
+    # warmup_varlen with remap options populates a previously uncached launcher key.
+    w_lg = torch.empty((12, 4096), dtype=torch.float32, device=_DEV)
+    w_out = torch.empty((12, 128), dtype=torch.int32, device=_DEV)
+    assert not ss_host.varlen_ready(
+        w_lg,
+        w_out,
+        next_n=1,
+        max_seq_len=4096,
+        deterministic=True,
+        remap_block_size=32,
+        remap_sort=True,
+    )
     ss_host.warmup_varlen(
         top_k=128,
         max_seq_len=4096,
-        num_rows_list=[8],
+        num_rows_list=[12],
         next_n=1,
         row_stride=4096,
         deterministic=True,
-        remap_block_size=64,
+        remap_block_size=32,
         remap_sort=True,
     )
     assert ss_host.varlen_ready(
-        torch.empty((8, 4096), dtype=torch.float32, device=_DEV),
-        torch.empty((8, 128), dtype=torch.int32, device=_DEV),
+        w_lg,
+        w_out,
         next_n=1,
         max_seq_len=4096,
         deterministic=True,
-        remap_block_size=64,
+        remap_block_size=32,
         remap_sort=True,
     )
 
