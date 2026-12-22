@@ -20,6 +20,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, const_expr
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from ...cute_dsl_utils import smem_optin_bytes
 from .moe_decode_front import (
@@ -101,11 +102,6 @@ def _ld_shared_v4_b32(addr: Int32, *, loc=None, ip=None):
         ip=ip,
     )
     return _unpack(out, 4, loc, ip)
-
-
-@dsl_user_op
-def _tcgen05_after_sync(*, loc=None, ip=None) -> None:
-    _asm(None, [], "tcgen05.fence::after_thread_sync;", "~{memory}", loc=loc, ip=ip)
 
 
 class MoeRouterGemmKernel:
@@ -506,7 +502,7 @@ class MoeRouterGemmKernel:
             cute.arch.sync_threads()
         # Epilogue: thread = TMEM lane = expert. Stage the partial as [token][expert] FP32 over the x buffers.
         cute.arch.mbarrier_wait(acc_mbar, 0)
-        _tcgen05_after_sync()
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         tmem_base = _ld_shared(_smem_addr(storage.tmem_holding_buf.ptr))
         taddr = tmem_base + ((warp * Int32(32)) << Int32(16))
         stage_addr = _smem_addr(sB.iterator)
@@ -517,6 +513,7 @@ class MoeRouterGemmKernel:
                 _st_shared(
                     stage_addr + (Int32((c * 16 + j) * EXPERT_TILE) + tidx) * Int32(4), words[j]
                 )
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
         cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_threads()
         _cluster_wait_acquire()  # every peer's receive mbarrier is initialized
@@ -575,6 +572,13 @@ class MoeRouterGemmKernel:
             cute.arch.dealloc_tmem(tmem_ptr, self.tmem_cols)
         if const_expr(self.use_pdl and not self.route):
             _gdc_launch()
+
+
+MoeRouterGemmKernel.kernel.set_name_prefix(
+    MoeRouterGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def router_gemm_token_tile(m: int) -> Optional[int]:

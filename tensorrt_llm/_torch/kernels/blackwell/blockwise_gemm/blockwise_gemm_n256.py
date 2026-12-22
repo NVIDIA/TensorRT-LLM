@@ -39,6 +39,12 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import Float32, Int32, Int64, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.kernels.tmem_pipeline import (
+    make_accumulator_pipeline,
+    make_operand_pipeline,
+    release_accumulator_warp,
+)
+
 from .blockwise_gemm import Sm100BlockwiseGemmKernel
 
 
@@ -686,7 +692,7 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
         )
-        ab_pipeline = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = make_operand_pipeline(
             barrier_storage=storage.ab_mbar_ptr.data_ptr(),
             num_stages=self.num_ab_stage,
             producer_group=ab_pipeline_producer_group,
@@ -718,7 +724,7 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
         acc_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_acc_consumer_threads
         )
-        acc_pipeline = pipeline.PipelineUmmaAsync.create(
+        acc_pipeline = make_accumulator_pipeline(
             barrier_storage=storage.acc_mbar_ptr.data_ptr(),
             num_stages=self.num_acc_stage,
             producer_group=acc_pipeline_producer_group,
@@ -1054,7 +1060,9 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                     scale_pipeline.producer_acquire(scale_producer_state, peek_scale_empty_status)
                     cute.copy(tiled_copy_sfa, tAgSFA_k, tAsSFA_pipe, pred=tApSFA)
                     # N % 256 == 0: every tile's SFB blocks are in bounds.
-                    cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe)
+                    # SFB broadcasts across lanes. Each scale needs a single writer.
+                    if lane_idx == 0:
+                        cute.copy(tiled_copy_sfb, tBgSFB_k, tBsSFB_pipe)
                     scale_pipeline.producer_commit(scale_producer_state)
                     scale_producer_state.advance()
                     peek_scale_empty_status = cutlass.Boolean(1)
@@ -1321,9 +1329,7 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                             scale_consumer_state
                         )
 
-                    cute.arch.fence_view_async_tmem_load()
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
+                    release_accumulator_warp(acc_pipeline, acc_consumer_state)
                     acc_consumer_state.advance()
                     peek_acc_full_status = cutlass.Boolean(1)
                     if acc_consumer_state.count < k_tile_cnt:
@@ -1493,3 +1499,8 @@ class Sm100BlockwiseGemmMxfp8N256Kernel(Sm100BlockwiseGemmKernel):
                 ],
             )
             cute.arch.cp_async_bulk_commit_group()
+
+
+Sm100BlockwiseGemmMxfp8N256Kernel.kernel.set_name_prefix(
+    Sm100BlockwiseGemmMxfp8N256Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
