@@ -1440,11 +1440,15 @@ class PrefillTarget:
         if (
             core._recovery is not None
         ):  # Encoder recovery: SWA reads from the recovery floor, historical rows unpublished
+            swa_read_floor = int(core._recovery[1][0]) if len(segs) == 1 else 0
             hist_end, floor = (
                 _h2d(np.asarray(v, dtype=np.int32), step.positions.device) for v in core._recovery
             )
             ctx = dataclasses.replace(
-                ctx, floor=floor[ctx.rid], publish=ctx.pos >= hist_end[ctx.rid]
+                ctx,
+                swa_read_floor=swa_read_floor,
+                floor=floor[ctx.rid],
+                publish=ctx.pos >= hist_end[ctx.rid],
             )
         out = core._forward_bcg(step, ctx, attn_metadata, input_ids) if core._bcg else None
         return (

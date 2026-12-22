@@ -4438,10 +4438,10 @@ def _prefill_outputs(layers, manager, requests, hidden):
 
 
 @skip_no_fused_context
-@pytest.mark.parametrize("fused_context_cache", [(2, (3200,), 4096)], indirect=True)
+@pytest.mark.parametrize("fused_context_cache", [(2, (4096, 4096), 4096)], indirect=True)
 @torch.inference_mode()
 def test_sm103_context_swa_dispatch(monkeypatch, fused_context_cache):
-    """Only the second prefill chunk has enough history to slide from its first query."""
+    """Run two continuations together, then one alone. Only the single request may reuse windows."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
     from tensorrt_llm._torch.metadata import KVCacheParams
 
@@ -4459,35 +4459,38 @@ def test_sm103_context_swa_dispatch(monkeypatch, fused_context_cache):
     hints = []
 
     def record(*args, **kwargs):
-        hints.append(kwargs.get("is_swa", False))
+        hints.append(kwargs.get("full_swa_window", False))
         return op(*args, **kwargs)
 
     monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_context", record)
     metadata = CSA2TrtllmMetadata(
-        max_num_requests=1, max_num_tokens=manager.max_num_tokens, kv_cache_manager=manager
+        max_num_requests=2, max_num_tokens=manager.max_num_tokens, kv_cache_manager=manager
     )
-    for cached, count in ((0, 128), (128, 3072)):
-        metadata.request_ids = [requests[0].py_request_id]
-        metadata.num_contexts = 1
-        metadata.prompt_lens = [requests[0].prompt_len]
-        metadata.seq_lens = torch.tensor([count], dtype=torch.int32)
-        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[cached])
+    for cached, lengths in ((0, [128, 128]), (128, [896, 2176]), (1024, [3072])):
+        batch = requests[: len(lengths)]
+        metadata.request_ids = [request.py_request_id for request in batch]
+        metadata.num_contexts = len(batch)
+        metadata.prompt_lens = [request.prompt_len for request in batch]
+        metadata.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+        metadata.kv_cache_params = KVCacheParams(
+            use_cache=True, num_cached_tokens_per_seq=[cached] * len(batch)
+        )
         metadata.prepare()
         metadata.reset_routing()
-        hidden = torch.randn(count, 256, device="cuda", dtype=torch.bfloat16)
+        hidden = torch.randn(sum(lengths), 256, device="cuda", dtype=torch.bfloat16)
         assert torch.isfinite(model(hidden, metadata.csa2_positions, metadata)).all()
-    assert hints == [False, True]
+    assert hints == [False, False, True]
 
 
 @skip_no_fused_context
 @pytest.mark.parametrize("fused_context_cache", [(2, (3072, 1), 4096)], indirect=True)
 @torch.inference_mode()
-def test_sm103_context_swa_ring_projection(monkeypatch, fused_context_cache):
+def test_sm103_context_native_mxfp8_projection(monkeypatch, fused_context_cache):
     """A native block-32 O-A consumes the fused SWA buffers, preserving the original GEMMs."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
 
-    if not gen_fmha.gen_fmha_device_supported(torch.cuda.current_device()):
-        pytest.skip("SM103 required")
+    if not gen_fmha.sm103_engine_supported(torch.cuda.current_device()):
+        pytest.skip("Requires the native SM103 CSA2 image")
     manager, requests = fused_context_cache
     model, _ = _native_model(
         layout=manager.layout,
@@ -4508,11 +4511,10 @@ def test_sm103_context_swa_ring_projection(monkeypatch, fused_context_cache):
         return project(output, prequantized)
 
     monkeypatch.setattr(model, "_project_grouped_mxfp8", record)
-    supported = gen_fmha._gen_fmha_sm103_op_supported(torch.cuda.current_device())
     actual = _prefill_outputs([model], manager, requests, hidden)
-    monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _: False)
+    monkeypatch.setattr(gen_fmha, "sm103_engine_supported", lambda _: False)
     expected = _prefill_outputs([model], manager, requests, hidden)
-    assert calls == [supported, False]
+    assert calls == [True, False]
     # Centered FP32 softmax and the legacy BF16 path can round differently before quantization.
     error = (actual[0].float() - expected[0].float()).norm() / expected[0].float().norm()
     assert error < 1e-3
@@ -4757,7 +4759,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     swa_hints = []
 
     def record(*args, **kwargs):
-        swa_hints.append(kwargs.get("is_swa", False))
+        swa_hints.append(kwargs.get("full_swa_window", False))
         calls.append(args[1].shape[0])
         return op(*args, **kwargs)
 

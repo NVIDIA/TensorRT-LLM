@@ -4010,7 +4010,7 @@ def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch: pytest.MonkeyP
     try:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
         assert not gen_fmha.gen_fmha_device_supported(0)
-        assert not gen_fmha._gen_fmha_sm103_op_supported(0)
+        assert not gen_fmha.sm103_engine_supported(0)
 
         # Missing native probe symbol on an SM103-capable device must return False without entering CUDA context.
         gen_fmha.gen_fmha_device_supported.cache_clear()
@@ -4022,7 +4022,7 @@ def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch: pytest.MonkeyP
 
         monkeypatch.setattr(torch.cuda, "device", _forbid_cuda_device)
         assert gen_fmha.gen_fmha_device_supported(0)
-        assert not gen_fmha._gen_fmha_sm103_op_supported(0)
+        assert not gen_fmha.sm103_engine_supported(0)
     finally:
         gen_fmha.gen_fmha_device_supported.cache_clear()
 
@@ -4037,7 +4037,7 @@ def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch: pytest.MonkeyPatch
     dev = torch.cuda.current_device()
     if torch.cuda.get_device_capability(dev) != (10, 3):
         assert not torch.ops.trtllm.csa2_sparse_gen_fmha_supported()
-        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+        assert not gen_fmha.sm103_engine_supported(dev)
         with pytest.raises(RuntimeError, match="SM103"):
             torch.ops.trtllm.csa2_sparse_gen_fmha(
                 torch.zeros((128, 512), device="cuda", dtype=torch.float8_e4m3fn),
@@ -4053,6 +4053,6 @@ def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch: pytest.MonkeyPatch
     try:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
         assert not gen_fmha.gen_fmha_device_supported(dev)
-        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+        assert not gen_fmha.sm103_engine_supported(dev)
     finally:
         gen_fmha.gen_fmha_device_supported.cache_clear()

@@ -72,7 +72,7 @@ def test_mxfp8_decode_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
 
     # Exercise CuTe even on builds that include the native exact-softmax kernel.
-    monkeypatch.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _device: False)
+    monkeypatch.setattr(gen_fmha, "sm103_engine_supported", lambda _device: False)
     # Record each dispatch, including cache hits shared by different query counts.
     choices = []
 

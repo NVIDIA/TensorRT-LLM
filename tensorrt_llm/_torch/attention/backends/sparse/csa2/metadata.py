@@ -429,6 +429,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     # Compute-tile metadata only: the shared converted-KV plan of an eager
     # context phase, or None for independent-query staging.
     shared_plan: CSA2SharedKVPlan | None = None
+    csa2_full_swa_window: bool = False
     # Compute-tile metadata only: the decoded MAIN bank of an eager PrimTS
     # context phase, or None to decode each selected row inside the kernel.
     prims_ts_main_bank: CSA2PrimsTSMainBank | None = None

@@ -59,7 +59,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/kimi_k31/ops/attention/test_modeling_v2_fp4_paged_mqa_logits.py::test_fp4_1pass_logits_bitwise_parity_sm103
   - unittest/_torch/attention/sparse/csa2/test_fp4_paged_mqa_tactics.py
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm103_context_swa_dispatch
-  - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm103_context_swa_ring_projection
+  - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm103_context_native_mxfp8_projection
   - unittest/_torch/attention/sparse/csa2/test_fused_decode.py -k "test_ratio2_group_large_decode_on_gen_fmha or test_sm103_context_ or test_sm103_exact_softmax_spiky_snr_and_cuda_graph"
   - unittest/_torch/attention/sparse/csa2/test_indexer.py -k "test_sm103_candidate_prefill or test_sm103_full_prefill_throwaway"
   - unittest/_torch/attention/sparse/csa2/test_steady_page_tables.py::test_dynamic_batch_owner_copy_after_intervening_conversion

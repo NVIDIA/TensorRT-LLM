@@ -86,10 +86,15 @@ class Csa2SharedPlan:
     hist: torch.Tensor
     keep: torch.Tensor
 
-    @property
-    def has_full_swa_window(self) -> bool:
-        """A single request starts with a full window of staged history and the first query."""
-        return self.num_requests == 1 and self.hist.shape[1] == self.window - 1
+
+def has_full_swa_window(
+    segs: list[tuple[int, int, int, int]], window: int, read_floor: int
+) -> bool:
+    """Check readable history on the host. Staging also reserves rows below the recovery floor."""
+    if len(segs) != 1:
+        return False
+    begin, end, _, span = segs[0]
+    return span - (end - begin) - read_floor >= window - 1
 
 
 def _host_layout(segs, nreq: int, n: int, window: int, ratio: int) -> Dict[str, np.ndarray]:

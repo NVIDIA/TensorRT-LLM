@@ -27,6 +27,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..params import csa2_indexer_logits_budget
+from . import gen_fmha
 from .compute import CSA2ComputeCapabilities
 from .indexer import CSA2Indexer, full_prefill_workspace_bytes
 from .metadata import CSA2TrtllmMetadata, decode_capacity
@@ -475,6 +476,15 @@ class CSA2TrtllmAttention(TrtllmAttention):
             and metadata.staging_dtype == torch.float8_e4m3fn
         )
 
+    def fused_context_writes_mxfp8(self, unit_q: bool, groups: int, device_index: int) -> bool:
+        """Whether this fused context tile can produce the grouped block-32 projection input."""
+        return (
+            self._is_swa_layer
+            and unit_q
+            and groups == 8
+            and gen_fmha.sm103_engine_supported(device_index)
+        )
+
     def direct_decode_applies(self, q, metadata, forward_args) -> bool:
         """Whether this tile takes the direct sparse decode (``direct_decode.py``) instead of
         FP8 staging and the native FMHA.
@@ -797,7 +807,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 scale,
                 positions,
                 cos_sin,
-                is_swa=self._is_swa_layer and state.metadata.csa2_full_swa_window,
+                full_swa_window=self._is_swa_layer and state.metadata.csa2_full_swa_window,
             )
             if state.output_fp8 is not None:
                 state.output_fp8_written = True

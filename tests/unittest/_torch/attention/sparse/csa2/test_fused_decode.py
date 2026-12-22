@@ -938,7 +938,7 @@ def _ref_attention_fp32(
 
 
 def _require_sm103_context_mxfp8() -> None:
-    if not torch.cuda.is_available() or not gen_fmha._gen_fmha_sm103_op_supported(
+    if not torch.cuda.is_available() or not gen_fmha.sm103_engine_supported(
         torch.cuda.current_device()
     ):
         pytest.skip("Requires the native SM103 CSA2 image")
@@ -1023,7 +1023,9 @@ def test_sm103_context_full_pv_reuse() -> None:
 def test_sm103_context_swa_ring() -> None:
     """Check the sliding window against independent, short launches with the same projection."""
     _require_sm103_context_mxfp8()
-    tokens = 5121  # Cross a 32-query window reset per CTA and exercise scale padding.
+    # Reach the first reuse after the 32-query reset on every CTA and exercise scale padding.
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    tokens = max(3072, 36 * sms) + 1
     bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, 128, 521)
     pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
     gen = torch.Generator(device="cuda").manual_seed(522)
@@ -1045,7 +1047,7 @@ def test_sm103_context_swa_ring() -> None:
 
     def run() -> None:
         args = (bank, q, None, idx, lens, bmm1, bmm2, sinks)
-        ctx(*args, data, scales, pos, cs, is_swa=True)
+        ctx(*args, data, scales, pos, cs, full_swa_window=True)
         ctx(*args, mx, sf, pos, cs)
 
     def check() -> None:
@@ -1088,6 +1090,12 @@ def test_sm103_context_swa_ring() -> None:
 
     run()
     check()
+    # Both schedules produce the same bytes. Check the kRing template argument as well.
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        run()
+        torch.cuda.synchronize()
+    kernels = [event.key for event in prof.key_averages() if "csa2Sm103Swa2EpiKernel" in event.key]
+    assert any(",false,true>" in name.replace(" ", "") for name in kernels), kernels
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
@@ -1582,7 +1590,7 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
 
             # Pure CuTe fallback must also reject padded BF16, empty rope_table, negated/CPU sinks,
             # strided lens, and aliased MXFP8 outputs without launching CuTe.
-            mp.setattr(gen_fmha, "_gen_fmha_sm103_op_supported", lambda _dev: False)
+            mp.setattr(gen_fmha, "sm103_engine_supported", lambda _dev: False)
             with pytest.raises(ValueError, match="packed contiguous BF16"):
                 gen_fmha.validate_gen_fmha_output(
                     q, tokens, HEADS, pad_view, fake_meta, sinks=sinks

@@ -2011,13 +2011,18 @@ class DeepseekV41Attention(nn.Module):
             )
         return self._project_grouped_mxfp8(output)
 
-    def _project_grouped_mxfp8(self, output, prequantized=None):
-        """Apply the native block-32 O-A weights, then O-B, preserving the selected GEMM."""
-        grouped = output.reshape(output.shape[0], self.n_local_groups, -1)
+    def _project_grouped_mxfp8(
+        self,
+        output: torch.Tensor,
+        prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Apply native block-32 O-A and O-B. Prequantized data and scales bypass BF16 output."""
+        if prequantized is None:
+            output = output.reshape(output.shape[0], self.n_local_groups, -1)
         projections = []
         for group in range(self.n_local_groups):
             if prequantized is None:
-                data, scales = torch.ops.trtllm.mxfp8_quantize(grouped[:, group].contiguous(), True)
+                data, scales = torch.ops.trtllm.mxfp8_quantize(output[:, group].contiguous(), True)
             else:
                 data = prequantized[0][group]
                 scales = prequantized[1].view(self.n_local_groups, -1)[group]
@@ -2376,8 +2381,7 @@ class DeepseekV41Attention(nn.Module):
         if publish_rows:
             # On this stream: a slot resolution it may launch precedes the side stream's fork.
             attn_metadata.enter_layer(self.layer)
-        # A context-only batch whose tile the fused context kernel serves, under either provider:
-        # it can write the O-A input directly in the format selected by the checkpoint.
+        # A fused context tile may supply grouped O-A inputs when the projection layout matches.
         rows = hidden_states.shape[0]
         native_context = (
             0 < attn_metadata.num_ctx_tokens == rows
@@ -2583,29 +2587,22 @@ class DeepseekV41Attention(nn.Module):
                     positions.reshape(-1),
                     self.inverse_rotary_emb.rotary_cos_sin,
                 )
-        # Only a native block-32 projection can replace the separate BF16 + inverse RoPE +
-        # MXFP8 quantization here. Block-128 weights retain their original activation scales.
-        from .gen_fmha import _gen_fmha_sm103_op_supported
+        from .backend import CSA2TrtllmAttention
 
+        backend = self.backend
         native_mxfp8 = (
             native_context
-            and unit_q
-            and self.layer.mode == CSA2Mode.SWA
             and self.projection_quantization == "mxfp8"
             and not self._o_a_fp8_block128
             and self.o_a_proj_scale is not None
-            and self.n_local_groups == 8
             and not inverse_rope_applied
             and not self.inverse_rotary_emb.is_neox
             and positions.is_contiguous()
-            and _gen_fmha_sm103_op_supported(q.get_device())
+            and isinstance(backend, CSA2TrtllmAttention)
+            and backend.fused_context_writes_mxfp8(unit_q, self.n_local_groups, q.get_device())
         )
-        # A generation forward of the fused decode kernel or of the ``gen_fmha`` core, and a
-        # context-only or generation-only PrimTS forward whose output takes the grouped MXFP8 o_a
-        # projection, get that projection's input (inverse RoPE applied) straight from the
-        # attention kernel. The core's epilogue writes eight groups of 4096 channels; PrimTS gets
-        # them only for a tile whose plan can write them (writes_mxfp8_output) and then sets
-        # output_mxfp8_written.
+        # Native SWA context, fused decode, gen_fmha and compatible PrimTS plans can write
+        # MXFP8 projection inputs. Only consume the buffers when the writer marks them ready.
         output_mxfp8 = None
         if (
             not self._small_m(q.shape[0])
