@@ -9,7 +9,7 @@ Python and C++ codebase with a PyTorch execution path.
 
 **CRITICAL (YOU MUST):**
 - Read and follow `CODING_GUIDELINES.md` for ALL code changes (C++ and Python)
-- NVIDIA copyright header on ALL new files (update year on modified files)
+- Follow the [NVIDIA copyright guidelines](CODING_GUIDELINES.md#nvidia-copyright) for new and modified files, including files created by moving, copying, or extracting existing code.
 - `git commit -s` (DCO sign-off required). Never attribute AI tools in sign-off line. Always rely on `git` to do the sign off instead of directly adding sign off in commit message.
 - Do not add co-authors to the git commit message unless explicitly instructed to do so by the user.
 - `pre-commit` hooks run on commit — if files are modified by hooks, re-stage and commit again
@@ -173,7 +173,7 @@ Key files:
 - **Pre-commit modifies files in-place** — if hooks fail, files are already modified. Re-stage (`git add`) and commit again.
 - **Protected APIs exist** — changes to LLM API signatures will fail `tests/unittest/api_stability` tests. Get code owner review.
 - **Test hardware and model weights** — set `LLM_MODELS_ROOT` for tests that use model weights. Unit tests can also require GPUs; only `cpu_only`-marked unit tests run in the CPU-only stages.
-- **Copyright year** — update to current year when modifying existing files; add full header to new files.
+- **Copyright notices** — preserve applicable source notices and license headers when moving, copying, or extracting code. Follow the [NVIDIA copyright guidelines](CODING_GUIDELINES.md#nvidia-copyright) when updating the ending year.
 - **Avoid broad exception handling** — catch specific exceptions, not bare `except:` (see `CODING_GUIDELINES.md`).
 - **One concern per PR** — avoid scope creep. If a PR touches unrelated areas, split it.
 - **Replacing a shared runtime mechanism** — add the new one beside the old, opt-in and off by default, so code on the old one keeps its behavior and performance; move models in follow-up PRs and delete the old mechanism last. Do not delete or change the old API in the PR that introduces the new one.

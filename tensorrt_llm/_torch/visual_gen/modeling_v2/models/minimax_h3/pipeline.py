@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import numpy as np
 import torch
@@ -32,9 +32,14 @@ from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
 from tensorrt_llm._torch.visual_gen.cache.seacache import SeaCacheController
-from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, RefSlotSpec, RoleSpec
+from tensorrt_llm._torch.visual_gen.pipeline import (
+    BasePipeline,
+    ExtraParamSchema,
+    RefSlotSpec,
+    RoleSpec,
+)
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.inputs.utils import load_image
 from tensorrt_llm.logger import logger
@@ -240,6 +245,11 @@ class H3PipelineBase(BasePipeline):
         self.attention_runtime = H3AttentionRuntime()
         super().__init__(pipeline_config)
 
+    def _with_ulysses_ce_context(self, config: DiffusionModelConfig) -> DiffusionModelConfig:
+        # BasePipeline calls this before it constructs the Transformer.
+        self.attention_runtime.ulysses_ce_context = self._ulysses_ce_context
+        return config
+
     def _setup_cache_acceleration(self) -> None:
         # H3's SeaCache hook uses the video latent layout of each request.
         if self._seacache_config is None:
@@ -365,6 +375,19 @@ class H3PipelineBase(BasePipeline):
         }
 
     @property
+    def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
+        return {
+            "output_type": ExtraParamSchema(
+                type="Literal['pt', 'latent']",
+                default="pt",
+                description="Return decoded media (pt) or float32 final denoising tensors "
+                "(latent): video [B, rows, C*p] and audio [B, rows, C], without "
+                "conditioning rows or frame/audio rates.",
+                tensor_output_values=("latent",),
+            ),
+        }
+
+    @property
     def default_warmup_resolutions(self) -> list[tuple[int, int]]:
         return [(768, 1344)]
 
@@ -485,7 +508,7 @@ class H3PipelineBase(BasePipeline):
             )
             _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
         if self.audio_vae is not None:
-            removed = _prepare_audio_vae_decoder(self.audio_vae)
+            removed = _prepare_audio_vae_decoder(self.audio_vae, device=self.device)
             if removed:
                 logger.info(
                     f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"
@@ -590,6 +613,9 @@ class H3PipelineBase(BasePipeline):
                 raise ValueError("MiniMax-H3 initial support accepts one prompt per request.")
             prompt = prompt[0]
 
+        output_type = (req.params.extra_params or {}).get("output_type")
+        if output_type is None:
+            output_type = "pt"
         return self.forward(
             prompt=prompt,
             seed=req.params.seed,
@@ -598,6 +624,7 @@ class H3PipelineBase(BasePipeline):
             num_frames=req.params.num_frames,
             frame_rate=req.params.frame_rate,
             num_inference_steps=req.params.num_inference_steps,
+            output_type=output_type,
             **self._request_conditions(req),
         )
 
@@ -888,6 +915,16 @@ class H3PipelineBase(BasePipeline):
             torch.cuda.synchronize(device)
         self._audio_decode_stream = None
         self._release_attention_runtimes()
+        pipeline_cfg = getattr(self, "pipeline_config", None)
+        vgm = getattr(pipeline_cfg, "visual_gen_mapping", None)
+        parallel_cfg = getattr(pipeline_cfg, "parallel", None)
+        if (
+            vgm is not None
+            and vgm.ulysses_size > 1
+            and parallel_cfg is not None
+            and parallel_cfg.async_ulysses
+        ):
+            torch.ops.trtllm.ulysses_a2a_async_release(vgm.ulysses_group.boxed())
         vae = getattr(self, "vae", None)
         decoder = getattr(vae, "decoder", None) if vae is not None else None
         if decoder is not None:
@@ -963,6 +1000,7 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        output_type: Literal["pt", "latent"] = "pt",
     ) -> PipelineOutput:
         # Collective: every rank starts a request here, also after a request that failed. An
         # attention call that the last request abandoned on every rank is closed now, so that
@@ -984,6 +1022,7 @@ class H3PipelineBase(BasePipeline):
                 keyframes=keyframes,
                 keyframe_anchors=keyframe_anchors,
                 references=references,
+                output_type=output_type,
             )
 
     def _forward(
@@ -999,7 +1038,12 @@ class H3PipelineBase(BasePipeline):
         keyframes: Optional[list[Image.Image]] = None,
         keyframe_anchors: Optional[tuple[str, ...]] = None,
         references: Optional[list] = None,
+        output_type: Literal["pt", "latent"] = "pt",
     ) -> PipelineOutput:
+        if output_type not in ("pt", "latent"):
+            raise ValueError(
+                f"MiniMax-H3 output_type must be 'pt' or 'latent', got {output_type!r}."
+            )
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
         timer.mark_pre_start()
@@ -1287,6 +1331,12 @@ class H3PipelineBase(BasePipeline):
                         f"MiniMax-H3 audio velocity is all zeros at denoising step {step_idx}; "
                         "this decodes to a blank output, so the result is rejected."
                     )
+        if output_type == "latent":
+            # Keep the batch axis and exclude fixed conditioning rows: these are
+            # the final scheduler outputs, before either VAE decoder.
+            timer.mark_post_start()
+            timer.mark_end()
+            return timer.fill(PipelineOutput(video=generated_latents, audio=extra_latents["audio"]))
         latents = (
             generated_latents[0]
             if condition_rows == 0

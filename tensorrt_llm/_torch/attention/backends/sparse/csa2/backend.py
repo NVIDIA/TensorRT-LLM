@@ -28,8 +28,8 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..params import csa2_indexer_logits_budget
 from .compute import CSA2ComputeCapabilities
-from .indexer import CSA2Indexer
-from .metadata import CSA2TrtllmMetadata
+from .indexer import CSA2Indexer, full_prefill_workspace_bytes
+from .metadata import CSA2TrtllmMetadata, decode_capacity
 from .params import (
     CSA2BackendForwardArgs,
     CSA2ForwardState,
@@ -58,15 +58,6 @@ _CSA2_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_ds_mla")
 # decode (GB300, independent or shared selections); ratio-1 groups are slower at any row count.
 _GEN_FMHA_MIN_ROWS = 1024  # 1K rows per rank
 _GEN_FMHA_COMPRESS_RATIO = 2
-
-
-def _fresh_forward_args(args: AttentionForwardArgs) -> AttentionForwardArgs:
-    """``dataclasses.replace(args)`` without re-running its init: every field of the slots
-    dataclass is an init field, so copying the slots is the same shallow copy."""
-    fresh = object.__new__(AttentionForwardArgs)
-    for name in AttentionForwardArgs.__slots__:
-        setattr(fresh, name, getattr(args, name))
-    return fresh
 
 
 @functools.cache
@@ -157,7 +148,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         )
         spec_config = model_config.spec_config
         draft_width = spec_config.tokens_per_gen_step if spec_config is not None else 1
-        query_capacity = max_batch_size * draft_width
+        query_capacity = decode_capacity(max_batch_size, draft_width, max_num_tokens)
         reserve = 0
         # The model loader records kv_cache_config.dtype here; the cache manager resolves
         # the same SWA encoding, so the reservation follows the provider the layers select.
@@ -189,13 +180,18 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     heads,
                     width,
                     max_num_tokens,
-                    generation_queries=min(max_num_tokens, query_capacity),
+                    generation_queries=query_capacity,
                     main_pool_rows=main_pool_rows,
                 )
                 for width in widths
             )
         if not owners:
             return reserve
+        # The profiling KV pool can clamp its sequence length below the serving limit.
+        serving_length = max(max_seq_len, getattr(model_config, "max_seq_len", None) or 0)
+        reserve += full_prefill_workspace_bytes(
+            layout, max_num_tokens, serving_length, model_config, mapping
+        )
         max_positions = max(1, max_seq_len // min(layout.compress_ratios[i] for i in owners))
         pages = max(1, (max_positions + 63) // 64)
         num_sms = torch.cuda.get_device_properties(
@@ -216,7 +212,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
         # Eager arenas grow to a power-of-two page capacity. The graph arena
         # uses exact maximum geometry and is shared across captured batch sizes.
         eager_pages = 1 << (pages - 1).bit_length()
-        reserve += arena_bytes(min(max_num_tokens, query_capacity), eager_pages)
+        reserve += arena_bytes(query_capacity, eager_pages)
         if enable_cuda_graph:
             reserve += arena_bytes(query_capacity, pages)
         if layout.index_head_dim == 128:
@@ -459,12 +455,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if self.gen_fmha_applies(q, metadata, args):
             return self._forward_gen_fmha(q, metadata, args)
         if args.attention_input_type == AttentionInputType.context_only:
+            # Each FP8 context call needs a fresh AttentionForwardArgs: the sparse
+            # hook writes quant_scale_qkv (and optional quant_q_buffer) in place,
+            # so reusing the same carrier hits the check below.
             if args.quant_scale_qkv is not None or args.quant_q_buffer is not None:
                 raise ValueError("CSA2 FP8 context expects unquantized BF16 Q")
-            # The sparse hook derives the live Q/KV scale and resolves an
-            # optional projection epilogue's FP8 Q after parent admission.
-            # A fresh carrier keeps repeated caller args safe, including errors.
-            args = _fresh_forward_args(args)
             if self.runs_fused_context(metadata):
                 return self.forward_fused_context(q, metadata, args)
         return super().forward(q, k, v, metadata, forward_args=args)
@@ -1108,9 +1103,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
             # scales serve Q: the staging KV scale is derived here instead, since
             # a unit one clamps every channel the packed pools decode above 448.
             context = forward_args.attention_input_type == AttentionInputType.context_only
-            # Repeating a forward on one carrier is fine: it hands back the very
-            # buffers derived below. Any other scale describes a KV cache this path
-            # never reads, so it could only contradict the staging pool.
+            # Generation forwards may reuse a carrier because they hand back the
+            # metadata-owned staging buffers derived below (FP8 context calls need
+            # a fresh AttentionForwardArgs because this hook sets quant_scale_qkv
+            # in place, which forward() rejects on entry). Any other scale describes
+            # a KV cache this path never reads, so it could only contradict the
+            # staging pool.
             owned = metadata.stage_kv_scales
             for scale in (forward_args.kv_scale_orig_quant, forward_args.kv_scale_quant_orig):
                 if scale is not None and not any(scale is buffer for buffer in owned):
@@ -1209,8 +1207,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             if side is not None:
                 torch.cuda.current_stream().wait_stream(side)
             if generation:
-                forward_args.mla_bmm1_scale = metadata.mla_bmm1_scale
-                forward_args.mla_bmm2_scale = metadata.mla_bmm2_scale
+                forward_args.bmm1_scale = metadata.mla_bmm1_scale
+                forward_args.bmm2_scale = metadata.mla_bmm2_scale
             elif forward_args.attention_input_type == AttentionInputType.context_only:
                 forward_args.quant_scale_qkv = forward_args.kv_scale_orig_quant
                 if inputs.projected_quant_q is not None:

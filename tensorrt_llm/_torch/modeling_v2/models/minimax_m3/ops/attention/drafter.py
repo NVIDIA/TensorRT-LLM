@@ -13,14 +13,14 @@ from typing import Any, Callable, Mapping, Optional, Protocol, Tuple, cast
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.fmha.utils import (
     get_attention_chunk_size,
     get_bmm1_scale,
+    get_multi_processor_count_for_device,
+    prepare_generation_preprocess_workspace,
 )
 from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.paged_cache import (
@@ -31,7 +31,29 @@ from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.quantization.mode import QuantMode
 
 
-class DrafterFullCtxBase(FlashInferTrtllmGenFmha):
+class GenerationPreprocessFmha(TrtllmGenFmha):
+    """Base of a drafter library that runs the C++ generation preprocess (``thop.trtllm_gen_generation_preprocess``)
+    and attends with its own decode kernel."""
+
+    SERVES_MLA = False
+    # The C++ preprocess addresses the KV pool by its block extent.
+    NEEDS_BLOCK_EXTENT = True
+    supports_skip_correction = False
+    supports_variable_window = False
+    _multi_processor_count: Optional[int] = None
+
+    def prepare_workspace(self, q, k, v, metadata, forward_args, workspace) -> None:
+        """Grow the workspace to the C++ generation preprocess's layout for this call."""
+        super().prepare_workspace(q, k, v, metadata, forward_args, workspace)
+        if self._multi_processor_count is None:
+            index = q.device.index if q.device.index is not None else torch.cuda.current_device()
+            self._multi_processor_count = get_multi_processor_count_for_device(index)
+        prepare_generation_preprocess_workspace(
+            self.attn, q, metadata, workspace, skip_fmha_workspace=True
+        )
+
+
+class DrafterFullCtxBase(GenerationPreprocessFmha):
     """Shared execution; target subclasses provide their policy and module bindings."""
 
     FULLCTX: ModuleType
@@ -233,6 +255,7 @@ class DrafterFullCtxBase(FlashInferTrtllmGenFmha):
             params.kv_factor,
             True,
             params.is_cross,
+            skip_fmha_workspace=True,
         )
         qlen, nreq = params.input_seq_length, params.batch_size
         plan = self.FULLCTX.plan_for(attention_input.device, qlen, nreq, self._own_reducer)

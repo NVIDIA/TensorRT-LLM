@@ -24,6 +24,7 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNVerifyMode,
     Qwen35HybridCacheManager,
     gdn_mtp_replay_layer_unsupported_reason,
+    uses_gdn_mtp_replay,
 )
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import (
@@ -3584,6 +3585,46 @@ def test_gdn_manager_rejects_biased_conv_for_mtp_replay(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("conv1d_state", ["created", "deferred_weights", "weights_removed"])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_gdn_mtp_replay_reads_linear_conv1d_bias_contract(monkeypatch, conv1d_state, with_bias):
+    """Check bias eligibility on Linear conv1d before weight creation and after remove_weights."""
+    from tensorrt_llm._torch.models.modeling_utils import remove_weights
+    from tensorrt_llm._torch.modules.linear import Linear
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", lambda self, **kwargs: None)
+
+    layer = object.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.fused_verify = False
+    layer.activation = "silu"
+    layer.norm = SimpleNamespace(fp8_scale=None)
+    layer.conv1d = Linear(
+        4,
+        16,
+        bias=with_bias,
+        dtype=torch.bfloat16,
+        skip_create_weights_in_init=(conv1d_state == "deferred_weights"),
+        use_cute_dsl_blockscaling_mm=False,
+    )
+    if conv1d_state == "weights_removed":
+        remove_weights(layer)
+
+    if conv1d_state == "created":
+        assert hasattr(layer.conv1d, "bias")
+    else:
+        assert not hasattr(layer.conv1d, "bias")
+
+    model = torch.nn.ModuleList([layer])
+    expected_reason = "requires a bias-free SiLU Conv4" if with_bias else None
+    assert gdn_mtp_replay_layer_unsupported_reason(layer) == expected_reason
+    assert uses_gdn_mtp_replay(model) is (not with_bias)
+    assert Qwen35HybridCacheManager(model=model).gdn_mtp_replay is (not with_bias)
+    assert Qwen4ExpHybridCacheManager(model=model).gdn_mtp_replay is (not with_bias)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "head_k_dim,head_dim,conv_kernel,expected_num_spec",
     [
@@ -3897,3 +3938,113 @@ def test_qwen4_inforward_snapshot_64_token_cap_end_to_end_scheduler(monkeypatch)
         expect_snapshot_points=[254],
     )
     assert scheduler._inforward_snapshot_point(short_tail_req, 254, None) == 254
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("packed", [True, False])
+def test_qwen4_exp_noncompact_fp8_index_peer_role_validation(packed):
+    """Non-compact FP8 index keys must advertise a distinct replicated DataRole so
+    `AttentionPolicy.validate_peer_compatible` rejects CTX/GEN index-format mismatch
+    before transferring KV."""
+    import numpy as np
+
+    from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
+    from tensorrt_llm._torch.disaggregation.resource.page import (
+        BUFFER_ENTRY_DTYPE,
+        AttentionLayerGroup,
+        CacheKind,
+        KVCachePageTable,
+        LocalLayer,
+        MapperKind,
+        PhysicalPool,
+        PhysicalPoolGroup,
+        PoolView,
+    )
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
+        QSA_INDEX_KEY_FP8,
+        QSA_INDEX_POSITION,
+        QSA_SIDE_PLANES,
+        QSA_SIDE_PLANES_FP8,
+        Qwen4ExpHybridCacheManager,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+
+    def _make_stub(index_key_fp8: bool):
+        mgr = object.__new__(Qwen4ExpHybridCacheManager)
+        mgr._qsa_enabled = True
+        mgr._hot_compact_index = False
+        mgr._index_key_fp8 = index_key_fp8
+        mgr.qsa_sparse_layer_ids = [3]
+        mgr.layer_offsets = {3: 0}
+        mgr.qsa_index_kv_heads = 1
+        mgr.qsa_index_dim = 128
+        mgr._replay_region = None
+        mgr._main_cache_page_sizes = lambda _tpb: {8192} if packed else set()
+        return mgr
+
+    bf16_mgr = _make_stub(False)
+    fp8_mgr = _make_stub(True)
+    bf16_bufs = bf16_mgr._extra_buffers_per_layer(tokens_per_block=32)
+    fp8_bufs = fp8_mgr._extra_buffers_per_layer(tokens_per_block=32)
+
+    bf16_roles = [b.role for b in bf16_bufs[0]]
+    fp8_roles = [b.role for b in fp8_bufs[0]]
+    if packed:
+        assert bf16_roles == [QSA_SIDE_PLANES]
+        assert fp8_roles == [QSA_SIDE_PLANES_FP8]
+    else:
+        assert bf16_roles == [Role.INDEX_KEY, QSA_INDEX_POSITION]
+        assert fp8_roles == [QSA_INDEX_KEY_FP8, QSA_INDEX_POSITION]
+
+    mapper_kinds = fp8_mgr.get_disagg_role_mapper_kinds()
+    assert mapper_kinds[QSA_INDEX_KEY_FP8] == MapperKind.REPLICATED
+    assert mapper_kinds[QSA_SIDE_PLANES_FP8] == MapperKind.REPLICATED
+
+    def _build_pt(bufs):
+        views = []
+        pools = []
+        for idx, b in enumerate(bufs[0]):
+            entries = np.array([(0, 0, b.size)], dtype=BUFFER_ENTRY_DTYPE)
+            views.append(
+                PoolView(
+                    pool_idx=idx,
+                    buffer_entries=entries,
+                    pool_role=frozenset({str(b.role)}),
+                    mapper_kind=MapperKind.REPLICATED,
+                    bytes_per_layer=b.size,
+                )
+            )
+            pools.append(
+                PhysicalPool(
+                    base_address=0x1000 * (idx + 1),
+                    slot_bytes=b.size,
+                    num_slots=4,
+                    memory_type="VRAM",
+                )
+            )
+        return KVCachePageTable(
+            tokens_per_block=32,
+            layer_groups=[
+                AttentionLayerGroup(
+                    kind=CacheKind.PAGED,
+                    pool_group_idx=0,
+                    kv_head_num_per_rank=1,
+                    local_layers=[LocalLayer(local_layer_id=0, global_layer_id=3)],
+                    pool_views=views,
+                )
+            ],
+            pool_groups=[PhysicalPoolGroup(pools=pools)],
+        )
+
+    pt_bf16 = _build_pt(bf16_bufs)
+    pt_fp8 = _build_pt(fp8_bufs)
+
+    # Matching peers succeed
+    AttentionPolicy.validate_peer_compatible(pt_bf16, pt_bf16)
+    AttentionPolicy.validate_peer_compatible(pt_fp8, pt_fp8)
+
+    # Mismatched CTX/GEN index format fails closed before transferring KV
+    with pytest.raises(ValueError, match="replicated roles differ"):
+        AttentionPolicy.validate_peer_compatible(pt_fp8, pt_bf16)
+    with pytest.raises(ValueError, match="replicated roles differ"):
+        AttentionPolicy.validate_peer_compatible(pt_bf16, pt_fp8)

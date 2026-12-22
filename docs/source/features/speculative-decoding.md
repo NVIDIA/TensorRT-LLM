@@ -208,6 +208,28 @@ startup or at load time with an error that names it. Only plain DFlash drafts
 can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
 drafts reject such a config.
 
+When the draft is narrower than the target and runs on one GPU,
+TensorRT LLM folds `output_adapter` into the LM head. This needs a BF16 draft
+and an unquantized BF16 target LM head without a bias or LoRA. At load time,
+TensorRT LLM multiplies the two weights into a folded head of shape
+`[vocab_size, hidden_size]`. The folded head is a separate tensor in GPU
+memory, next to the target's LM head. The draft logits then come from one GEMM
+that reads `hidden_size` instead of `target_hidden_size` values for each
+vocabulary entry. For example, Qwen3-8B has a vocabulary of 151936 and a
+hidden size of 4096. For a draft with `hidden_size` 2048, the folded head uses
+about 620 MB. Each draft step reads it instead of the 1.24 GB target head.
+The fold changes the BF16 rounding of the draft logits, so the draft tokens
+and the output can change. The target still verifies each draft token. Other
+configurations, and `TRTLLM_DFLASH_FOLD_LM_HEAD=0`, keep the two GEMMs. At
+load time, an info log line tells whether TensorRT LLM folds `output_adapter`.
+If it does not, the line gives the reason.
+
+The folded head decreases the GPU memory that is available for the KV cache.
+In the Qwen3-8B example, with the default `free_gpu_memory_fraction` of 0.9,
+the KV cache gets about 560 MB less. A disaggregated context server does not
+read the folded head. Set `TRTLLM_DFLASH_FOLD_LM_HEAD=0` on such a server, or
+when the KV cache is too small for your batch size.
+
 #### DFlash draft KV cache
 
 With `attention_backend="TRTLLM"`, TRTLLM target attention, and the default
@@ -582,6 +604,17 @@ and 4.59 GiB at TP2. The allocation reduces memory available for the KV cache.
 Look for the `stage-0 token table` log line to confirm that validation accepted
 the table.
 
+On SM103, the drafter automatically selects a fused kernel for a validated
+table with hidden size 5120 and four residual streams. It builds the block
+embeddings, RoPE phases and stage-0 attention inputs in one launch.
+It preserves the BF16 table values and validated FP32 RoPE arithmetic.
+Unsupported inputs and `FAST_MATH` builds use separate preparation and gather
+kernels when the table is available.
+
+On SM103, the embedded DSpark draft head automatically omits the final
+residual write at the fused TP MoE boundary. The head consumes only the
+normalized output, which keeps the existing BF16 rounding order.
+
 The first RL weight refit disables the enabled table and retires the
 one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain
@@ -599,6 +632,48 @@ in the same order as the standard preparation path.
 
 Other architectures and shapes, vocabulary-sharded heads, attention-DP
 group-split heads, and builds that enable `FAST_MATH` use their existing paths.
+
+### Experimental multi-step DSpark CUDA graph
+
+Set `TRTLLM_DSPARK_MULTISTEP_GRAPH=1` to request eight-step decode on SM103
+with DeepSeek-V4.1 Modeling V2. The default is off. The switch accepts
+`1/true/on/yes` and `0/false/off/no` in any case. Empty values disable it.
+Other values raise a configuration error. Set the same value on every rank
+through `env_overrides` or the launcher. Before warmup, pure TP ranks check
+their settings once. If they disagree, all ranks use single-step decode.
+
+The overlap scheduler publishes the first token before grouping steps.
+Each group runs one ordinary step and exactly seven follow-ups in one
+additional CUDA graph launch. Each follow-up uses the previous step's
+accepted tokens and drafts. The sampler stages the final tokens and combined
+offset for the next forward. The executor commits the saved results in order
+and reclaims unused KV capacity.
+
+Use the following settings for multi-step decode.
+
+- Use an embedded DSpark draft with the target's KV manager,
+  `kv_cache_config.use_kv_cache_manager_v2=True`, `max_batch_size=1` and
+  overlap scheduling. Use pure TP without attention DP, PP or CP.
+- Enable a batch-one decode graph without LoRA, M-RoPE, host callbacks
+  or external input copies. Disable disaggregated serving, KV connectors,
+  KV cache events, guided decoding, acceptance-rate gating, step folding
+  and confidence scheduling.
+- Disable `enable_iter_perf_stats` and `return_perf_metrics`. These metrics
+  require individual forward and sampling boundaries.
+- Use a non-streaming greedy request that ignores EOS and has no stop
+  sequences. Do not request log probabilities, generation logits or additional
+  outputs. Use the full draft length.
+
+The scheduler assigns sequence slots. Only slot zero supports multi-step
+decode. Other slots fall back to single-step decode. With overlap scheduling
+and `max_batch_size=1`, two slots typically alternate, so about half of
+otherwise eligible requests can use the graph.
+
+All TP ranks must agree on the KV reservation and parent graph. The executor
+uses single-step decode if the request lacks token or KV capacity.
+It also falls back if the group can cross `short_long_seq_len_threshold`
+after accounting for speculative KV headroom. Look for
+`Multi-step CUDA graph launched` to confirm activation.
 
 ### Packed FP4 MLA wave planning
 
