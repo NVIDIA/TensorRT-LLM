@@ -56,6 +56,7 @@ struct AdpHashExchangeParams
     int32_t capacity = 0;
     int32_t heads = 0;
     int32_t sleepNs = 128;
+    bool cudaRlx = false;
 };
 
 //! Parameters for SM103 high-MLP 256-bit Grace C2C UVA Engram owner push.
@@ -84,6 +85,7 @@ struct AdpOwnerPushParams
     int32_t dim = 256;
     int32_t rpt = 4;
     bool mxfp4 = false;
+    bool cudaRlx = false;
 };
 
 //! Parameters for SM103 single-CTA ADP receive flag wait.
@@ -95,6 +97,7 @@ struct AdpReceiveWaitParams
     int32_t rank = 0;
     int32_t nranks = 0;
     int32_t sleepNs = 64;
+    bool cudaRlx = false;
 };
 
 //! Parameters for SM103 1-ahead L2-prefetch fused Engram gate + mHC collapse + RMSNorm (+ MXFP8).

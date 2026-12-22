@@ -53,6 +53,44 @@ __device__ __forceinline__ uint32_t prevAdpEpoch(uint32_t stateEpoch)
     return (stateEpoch == 1U) ? 0xFFFFFFFEU : (stateEpoch - 1U);
 }
 
+// Only CTAs on this GPU touch the ticket. Their acq_rel chain collects all
+// writes before the last CTA's barrier. Each publishing lane then releases
+// those writes to its peer with st.release.sys.
+__device__ __forceinline__ uint32_t takeAdpTicket(int32_t* ptr, bool cudaRlx)
+{
+    if (!cudaRlx)
+    {
+        detail::fenceAcqRelSys();
+    }
+    return detail::atomAcqRelGpuAddU32(ptr, 1U);
+}
+
+// Each peer lane pairs its matching system load with the producer's release store.
+// The fence orders later payload reads without a second load of the flag.
+__device__ __forceinline__ void waitForAdpEpoch(void const* addr, uint32_t epoch, int32_t sleepNs, bool cudaRlx)
+{
+    if (detail::ldRlxSysU32(addr) != epoch)
+    {
+        uint64_t const startNs = detail::globalTimerNs();
+        while (detail::ldRlxSysU32(addr) != epoch)
+        {
+            if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+            {
+                __trap();
+            }
+            detail::nanoSleep(sleepNs);
+        }
+    }
+    if (cudaRlx)
+    {
+        detail::fenceAcqRelSys();
+    }
+    else
+    {
+        static_cast<void>(detail::ldAcqSysU32(addr));
+    }
+}
+
 __device__ __forceinline__ uint32_t mhcPostWord(uint32_t xu, uint32_t r0u, uint32_t r1u, uint32_t r2u, uint32_t r3u,
     float pm, float c0, float c1, float c2, float c3)
 {
@@ -207,7 +245,8 @@ __launch_bounds__(kNumThreads, 1) __global__ void adpOwnerPushV256Kernel(uint8_t
     uint8_t const* __restrict__ scalePtr, int64_t const* __restrict__ offsetsPtr, int32_t const* __restrict__ countsPtr,
     int32_t const* __restrict__ statePtr, int32_t* __restrict__ ticketPtr, uint64_t const* __restrict__ peersPtr,
     int64_t rowsByteBase, int64_t flagsByteBase, int32_t maxCount, int32_t numRows, int32_t rank, int32_t nranks,
-    int32_t layer, int32_t numLayers, int32_t capacity, int32_t heads, int32_t localHeads, int32_t headStart)
+    int32_t layer, int32_t numLayers, int32_t capacity, int32_t heads, int32_t localHeads, int32_t headStart,
+    bool cudaRlx)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -375,8 +414,7 @@ __launch_bounds__(kNumThreads, 1) __global__ void adpOwnerPushV256Kernel(uint8_t
     __shared__ int32_t sPushLast;
     if (tid == 0)
     {
-        detail::fenceAcqRelSys();
-        uint32_t const ticket = detail::atomAcqRelGpuAddU32(ticketPtr, 1U);
+        uint32_t const ticket = takeAdpTicket(ticketPtr, cudaRlx);
         sPushLast = (ticket == static_cast<uint32_t>(grid - 1)) ? 1 : 0;
         if (sPushLast != 0)
         {
@@ -400,7 +438,7 @@ __launch_bounds__(256, 1) __global__
     void adpHashExchangeKernel(int64_t const* __restrict__ h0Ptr, int64_t const* __restrict__ h1Ptr, int64_t stride0,
         int64_t stride1, int32_t* __restrict__ countsPtr, int32_t* __restrict__ statePtr,
         int32_t* __restrict__ ticketPtr, uint64_t const* __restrict__ peersPtr, int64_t flagsByteBase, int32_t count,
-        int32_t rank, int32_t nranks, int32_t numLayers, int32_t capacity, int32_t heads, int32_t sleepNs)
+        int32_t rank, int32_t nranks, int32_t numLayers, int32_t capacity, int32_t heads, int32_t sleepNs, bool cudaRlx)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -440,8 +478,7 @@ __launch_bounds__(256, 1) __global__
     __shared__ int32_t sIsLast;
     if (tid == 0)
     {
-        detail::fenceAcqRelSys();
-        uint32_t const ticket = detail::atomAcqRelGpuAddU32(ticketPtr, 1U);
+        uint32_t const ticket = takeAdpTicket(ticketPtr, cudaRlx);
         sIsLast = (ticket == static_cast<uint32_t>(grid - 1)) ? 1 : 0;
         if (sIsLast != 0)
         {
@@ -463,19 +500,7 @@ __launch_bounds__(256, 1) __global__
         if (tid < nranks)
         {
             void const* const addr = reinterpret_cast<void const*>(mineFlags + static_cast<uint64_t>(tid) * 4ULL);
-            if (detail::ldRlxSysU32(addr) != epoch)
-            {
-                uint64_t const startNs = detail::globalTimerNs();
-                while (detail::ldRlxSysU32(addr) != epoch)
-                {
-                    if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
-                    {
-                        __trap();
-                    }
-                    detail::nanoSleep(sleepNs);
-                }
-            }
-            static_cast<void>(detail::ldAcqSysU32(addr));
+            waitForAdpEpoch(addr, epoch, sleepNs, cudaRlx);
             auto const* const mineI64 = reinterpret_cast<int64_t const*>(peersPtr[rank]);
             countsPtr[tid] = static_cast<int32_t>(mineI64[slotBase + static_cast<int64_t>(tid) * slotI64]);
         }
@@ -522,10 +547,11 @@ __launch_bounds__(256, 4) __global__ void adpHashGatherCopyKernel(int64_t* __res
 }
 
 // ============================================================================
-// Kernel 3: SM103 Single-CTA Receive Wait (relaxed spin + nanosleep + ld.acquire.sys)
+// Kernel 3: SM103 Single-CTA Receive Wait
 // ============================================================================
-__launch_bounds__(32, 1) __global__ void adpReceiveWaitKernel(int32_t const* __restrict__ statePtr,
-    uint64_t const* __restrict__ peersPtr, int64_t flagsByteBase, int32_t rank, int32_t nranks, int32_t sleepNs)
+__launch_bounds__(32, 1) __global__
+    void adpReceiveWaitKernel(int32_t const* __restrict__ statePtr, uint64_t const* __restrict__ peersPtr,
+        int64_t flagsByteBase, int32_t rank, int32_t nranks, int32_t sleepNs, bool cudaRlx)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -538,19 +564,7 @@ __launch_bounds__(32, 1) __global__ void adpReceiveWaitKernel(int32_t const* __r
     uint32_t const stateEpoch = detail::ldAcqGpuU32(statePtr);
     uint32_t const epoch = prevAdpEpoch(stateEpoch);
     uint64_t const addr = peersPtr[rank] + static_cast<uint64_t>(flagsByteBase) + static_cast<uint64_t>(tid) * 4ULL;
-    if (detail::ldRlxSysU32(reinterpret_cast<void const*>(addr)) != epoch)
-    {
-        uint64_t const startNs = detail::globalTimerNs();
-        while (detail::ldRlxSysU32(reinterpret_cast<void const*>(addr)) != epoch)
-        {
-            if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
-            {
-                __trap();
-            }
-            detail::nanoSleep(sleepNs);
-        }
-    }
-    static_cast<void>(detail::ldAcqSysU32(reinterpret_cast<void const*>(addr)));
+    waitForAdpEpoch(reinterpret_cast<void const*>(addr), epoch, sleepNs, cudaRlx);
 #endif
 }
 
@@ -1141,7 +1155,7 @@ void runAdpHashExchange(AdpHashExchangeParams const& params, cudaStream_t stream
     TLLM_CHECK_WITH_INFO(params.grid > 0, "ADP hash exchange requires positive grid");
     adpHashExchangeKernel<<<params.grid, 256, 0, stream>>>(params.h0, params.h1, params.stride0, params.stride1,
         params.counts, params.state, params.ticket, params.peers, params.flagsByteBase, params.count, params.rank,
-        params.nranks, params.numLayers, params.capacity, params.heads, params.sleepNs);
+        params.nranks, params.numLayers, params.capacity, params.heads, params.sleepNs, params.cudaRlx);
     TLLM_CUDA_CHECK(cudaGetLastError());
     if (params.gathered != nullptr && params.maxCount > 0)
     {
@@ -1168,7 +1182,7 @@ void runAdpOwnerPush(AdpOwnerPushParams const& params, cudaStream_t stream)
     adpOwnerPushV256Kernel<1024, DIM_V, RPT_V, FP4_V><<<params.grid, 1024, 0, stream>>>(params.weight, params.scale,   \
         params.offsets, params.counts, params.state, params.ticket, params.peers, params.rowsByteBase,                 \
         params.flagsByteBase, params.maxCount, params.numRows, params.rank, params.nranks, params.layer,               \
-        params.numLayers, params.capacity, params.heads, params.localHeads, params.headStart)
+        params.numLayers, params.capacity, params.heads, params.localHeads, params.headStart, params.cudaRlx)
 
     if (params.dim == 256)
     {
@@ -1215,7 +1229,7 @@ void runAdpReceiveWait(AdpReceiveWaitParams const& params, cudaStream_t stream)
     TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 Engram ADP receive wait requires SM103");
     TLLM_CHECK_WITH_INFO(params.nranks > 0 && params.nranks <= 32, "ADP receive wait supports 1..32 ranks");
     adpReceiveWaitKernel<<<1, 32, 0, stream>>>(
-        params.state, params.peers, params.flagsByteBase, params.rank, params.nranks, params.sleepNs);
+        params.state, params.peers, params.flagsByteBase, params.rank, params.nranks, params.sleepNs, params.cudaRlx);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
