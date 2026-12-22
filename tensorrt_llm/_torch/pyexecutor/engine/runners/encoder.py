@@ -356,11 +356,18 @@ class EncoderMixin:
         enable_context_mla_with_cached_kv: bool | None = None,
         max_num_heads_per_kv: int | None = None,
         flashinfer_workspace: torch.Tensor | None = None,
+        multi_item_layout: tuple[int, ...] | None = None,
     ) -> AttentionMetadata:
+        if multi_item_layout is None:
+            max_batch_size = self._config.max_batch_size
+            max_num_tokens = self._config.max_num_tokens
+        else:
+            max_batch_size = len(multi_item_layout)
+            max_num_tokens = sum(multi_item_layout)
         metadata = build_attention_metadata(
             self._model.model_config,
-            max_batch_size=self._config.max_batch_size,
-            max_num_tokens=self._config.max_num_tokens,
+            max_batch_size=max_batch_size,
+            max_num_tokens=max_num_tokens,
             max_beam_width=self._config.max_beam_width,
             attention_backend=self._config.attention_backend,
             attention_runtime_features=self._attention_runtime_features,
@@ -1167,7 +1174,9 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
         # Layouts replay serially. Only the scratch workspace can be shared across plans.
         workspace = None
         for layout in runner.config.multi_item_seq_lens:
-            metadata = self._create_attention_metadata(flashinfer_workspace=workspace)
+            metadata = self._create_attention_metadata(
+                flashinfer_workspace=workspace, multi_item_layout=layout
+            )
             assert isinstance(metadata, FlashInferAttentionMetadata)
             workspace = metadata.workspace_buffer
             metadata.max_seq_len = self._config.max_seq_len

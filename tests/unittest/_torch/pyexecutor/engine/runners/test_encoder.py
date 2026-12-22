@@ -258,6 +258,11 @@ def test_multi_item_graph_layout_limits(layout: list[int], valid: bool) -> None:
 
 
 def test_encoder_only_attention_metadata_uses_runner_cache_indirection() -> None:
+    from tensorrt_llm._torch.attention.backends.flashinfer import (
+        FlashInferAttention,
+        FlashInferAttentionMetadata,
+    )
+
     cache_indirection = object()
     metadata = SimpleNamespace(
         block_ids_per_seq=object(),
@@ -266,26 +271,35 @@ def test_encoder_only_attention_metadata_uses_runner_cache_indirection() -> None
     runner = object.__new__(EncoderRunner)
     runner._model = SimpleNamespace(model_config=object())
     runner._config = SimpleNamespace(
-        max_batch_size=4,
-        max_num_tokens=16,
-        max_beam_width=2,
-        attention_backend=TrtllmAttention,
+        max_batch_size=128,
+        max_num_tokens=131_072,
+        max_seq_len=4096,
+        max_beam_width=1,
+        attention_backend=FlashInferAttention,
     )
     runner._attention_runtime_features = AttentionRuntimeFeatures()
     runner._mapping = object()
     runner._buffers = SimpleNamespace(cache_indirection=cache_indirection)
     runner._attn_metadata = None
     runner._encoder_config = SimpleNamespace(is_encoder_decoder=False)
+    runner._encoder_cuda_graph_runner = Mock(
+        enabled=True, config=SimpleNamespace(multi_item_seq_lens=((19, 20),))
+    )
+    runner._stage_encoder_tokens = Mock(return_value={})
 
     with patch.object(
         encoder_module,
         "build_attention_metadata",
-        return_value=metadata,
+        side_effect=[metadata, Mock(spec=FlashInferAttentionMetadata, workspace_buffer=None)],
     ) as build_metadata:
         actual = runner._setup_attention_metadata()
+        runner._capture_multi_item_cuda_graphs()
 
+    eager, graph = build_metadata.call_args_list
     assert actual is metadata
-    assert build_metadata.call_args.kwargs["cache_indirection"] is cache_indirection
+    assert eager.kwargs["cache_indirection"] is cache_indirection
+    assert (eager.kwargs["max_batch_size"], eager.kwargs["max_num_tokens"]) == (128, 131_072)
+    assert (graph.kwargs["max_batch_size"], graph.kwargs["max_num_tokens"]) == (2, 39)
     assert metadata.block_ids_per_seq is None
     assert metadata.kv_block_ids_per_seq is None
 
