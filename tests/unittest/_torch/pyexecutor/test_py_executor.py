@@ -154,13 +154,16 @@ def _run_forward_step(executor, batch, new_tensors=None, *, microbatch_id=None):
 
 
 @pytest.mark.parametrize(
-    ("shutdown_method", "releases_model_owned_graphs"),
+    ("shutdown_method", "releases_model_owned_graphs", "legacy"),
     [
-        ("shutdown", True),
-        ("release_resources", False),
+        ("shutdown", True, False),
+        ("release_resources", False, False),
+        ("release_resources", False, True),
     ],
 )
-def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_graphs: bool) -> None:
+def test_shutdown_graph_lifecycle(
+    shutdown_method: str, releases_model_owned_graphs: bool, legacy: bool
+) -> None:
     engine = Mock()
     executor = object.__new__(PyExecutor)
     executor._closed = False
@@ -190,12 +193,17 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
 
-    observer = KVCacheCompressionManager(types.SimpleNamespace(changes_physical_kv_length=False))
+    observer = (
+        Mock()
+        if legacy
+        else KVCacheCompressionManager(types.SimpleNamespace(changes_physical_kv_length=False))
+    )
     bind_compression_manager(
         observer, types.SimpleNamespace(world_size=1), Mock(spec=KVCacheManagerV2), None
     )
-    observer.unbind_kv_cache_managers = Mock(wraps=observer.unbind_kv_cache_managers)
-    observer.shutdown = Mock(wraps=observer.shutdown)
+    if not legacy:
+        observer.unbind_kv_cache_managers = Mock(wraps=observer.unbind_kv_cache_managers)
+        observer.shutdown = Mock(wraps=observer.shutdown)
     key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
     registered = {key: observer}
     executor.llm_args = types.SimpleNamespace(extra_resource_managers=registered)
@@ -219,8 +227,11 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
         resources = registered.copy()
         creator.teardown_managers(resources)
         assert key not in resources and registered[key] is observer
-        observer.unbind_kv_cache_managers.assert_called_once_with()
-        observer.shutdown.assert_not_called()
+        if legacy:
+            observer.shutdown.assert_called_once_with()
+        else:
+            observer.unbind_kv_cache_managers.assert_called_once_with()
+            observer.shutdown.assert_not_called()
     executor.executor_request_queue.enqueue_shutdown_request.assert_called_once()
     executor._profile_manager.cleanup.assert_called_once()
     engine.release_executor_resources.assert_called_once_with(
@@ -230,7 +241,8 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
         # Failure between profiling and the next bind still ends the observer's lifetime.
         executor.shutdown()
         observer.shutdown.assert_called_once_with()
-        observer.unbind_kv_cache_managers.assert_called_once_with()
+        if not legacy:
+            observer.unbind_kv_cache_managers.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

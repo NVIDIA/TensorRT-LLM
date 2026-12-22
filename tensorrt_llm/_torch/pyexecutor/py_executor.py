@@ -180,10 +180,10 @@ from .request_utils import (RequestBroadcaster,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests,
                             queued_prompt_length)
-from .resource_manager import (BaseResourceManager, KVCacheManager,
-                               NoFreeSlotsError, ResourceManager,
-                               ResourceManagerType, is_context_only_kv_cache,
-                               request_context)
+from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
+                               KVCacheManager, NoFreeSlotsError,
+                               ResourceManager, ResourceManagerType,
+                               is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
@@ -3908,7 +3908,7 @@ class PyExecutor:
             args = getattr(self, "llm_args", None)
             observer = getattr(args, "extra_resource_managers", {}).get(
                 ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-            if observer is not None:
+            if isinstance(observer, KVCacheCompressionManager):
                 from ..kv_cache_compression.runtime import \
                     release_compression_manager
                 release_compression_manager(observer)

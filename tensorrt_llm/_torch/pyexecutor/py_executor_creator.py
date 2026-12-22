@@ -28,7 +28,7 @@ from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.model_loader import (has_deferred_tensors,
                                                          is_deferred_tensor)
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
-    BaseResourceManager, ResourceManagerType)
+    BaseResourceManager, KVCacheCompressionManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
                                  mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -1980,7 +1980,7 @@ def _create_py_executor(
         # No executor took ownership of the initial binding.
         compression = resources.get(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-        if compression is not None:
+        if isinstance(compression, KVCacheCompressionManager):
             from ..kv_cache_compression.runtime import \
                 release_compression_manager
             release_compression_manager(compression)

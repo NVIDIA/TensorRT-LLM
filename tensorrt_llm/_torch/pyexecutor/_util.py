@@ -5211,9 +5211,13 @@ class KvCacheCreator:
                              ResourceManagerType.CROSS_KV_CACHE_MANAGER):
             monitor_providers.unregister_providers_of(
                 resources.get(manager_type))
-        compression_manager = resources.pop(
-            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
-        if compression_manager is not None:
+        key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+        compression_manager = resources.pop(key, None)
+        # The executor already shut down extra managers that do not use KVCC bindings.
+        if compression_manager is not None and (
+                isinstance(compression_manager, KVCacheCompressionManager)
+                or compression_manager
+                is not self._llm_args.extra_resource_managers.get(key)):
             from ..kv_cache_compression.runtime import \
                 release_compression_manager
             release_compression_manager(compression_manager,
