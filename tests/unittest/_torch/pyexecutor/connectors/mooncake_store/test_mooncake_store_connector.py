@@ -35,13 +35,14 @@ from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorManager,
+    KvCacheConnectorShutdownIncomplete,
     RequestData,
     SchedulerOutput,
 )
@@ -112,6 +113,7 @@ pytestmark = pytest.mark.cpu_only
 TOKENS_PER_BLOCK = 4
 # Mooncake `ErrorCode` values a per-key get result can carry.
 OBJECT_NOT_FOUND = -704
+LEASE_EXPIRED = -707
 TRANSFER_FAIL = -800
 
 
@@ -1144,6 +1146,71 @@ def test_worker_load_fails_on_a_transfer_failure_where_a_miss_restarts(store_con
         assert fake_store.unregistered == []
 
 
+def test_worker_load_restarts_a_request_whose_read_lease_expired(
+    store_config: Path, fake_store: FakeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An expired read lease leaves no write in flight, so the request can restart."""
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        assert worker._recover_failed_loads
+        block_hash = b"\x0f" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        monkeypatch.setattr(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            lambda keys, _addresses, _sizes: [LEASE_EXPIRED] * len(keys),
+        )
+        worker.bind_allocation_fence(AllocationFence(fake_store))
+        worker.bind_connector_meta(
+            SimpleNamespace(loads=[RequestTransfers(7, [PageTransfer(block_hash, 0, 1)])], saves=[])
+        )
+        worker.start_load_kv(None)
+        assert worker.take_failed_load_requests() == {7}
+        assert not worker._unsettled_write
+
+
+@pytest.mark.parametrize(
+    "world_size, attention_dp, restarts",
+    [(2, False, False), (2, True, True), (1, False, True)],
+    ids=["tensor_parallel", "attention_dp", "single_rank"],
+)
+def test_worker_async_load_whose_read_lease_expired_is_a_lost_page(
+    store_config: Path,
+    fake_store: FakeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+    attention_dp: bool,
+    restarts: bool,
+) -> None:
+    """An expired read lease on a load thread has the same effect as a missing page.
+
+    A rank that holds whole pages can restart the request. A tensor-parallel
+    rank reports the failure at the poll. Neither case leaves a write in flight.
+    """
+    enable_async_load(store_config)
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: world_size)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: world_size - 1)
+    with make_worker(fake_store, layout=make_layout(), enable_attention_dp=attention_dp) as worker:
+        assert worker._recover_failed_loads is restarts
+        block_hash = b"\x11" * 16
+        fake_store.objects.add(worker._namespaces[0].key(block_hash))
+        monkeypatch.setattr(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            lambda keys, _addresses, _sizes: [LEASE_EXPIRED] * len(keys),
+        )
+        queue_async(worker, RequestTransfers(4, [PageTransfer(block_hash, 0, 1)]))
+        wait_async_idle(worker)
+        worker.start_load_kv(None)
+        if restarts:
+            assert worker.get_finished([], [4]) == ([], [4])
+            assert worker.take_failed_async_load_requests() == {4}
+        else:
+            with pytest.raises(RuntimeError, match="cannot restart the request alone"):
+                worker.get_finished([], [4])
+        assert worker._load_error is None
+        assert not worker._unsettled_write
+
+
 @pytest.mark.parametrize(
     "async_load, disable_overlap_scheduler, warned",
     [(True, False, True), (True, True, False), (False, False, False)],
@@ -1212,6 +1279,25 @@ def test_worker_poll_raises_a_load_error_kept_after_its_first_check(store_config
         with pytest.raises(RuntimeError, match="background load failed"):
             worker.get_finished([], [5])
         assert worker.take_failed_async_load_requests() == set()
+
+
+@pytest.mark.parametrize("attention_dp", [False, True], ids=["tensor_parallel", "attention_dp"])
+def test_worker_raises_a_background_error_where_no_peer_is_left_waiting(
+    store_config: Path, fake_store: FakeStore, monkeypatch: pytest.MonkeyPatch, attention_dp: bool
+) -> None:
+    """Only attention DP shares batch-start failures. Both layouts share poll failures."""
+    enable_async_load(store_config)
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(worker_module, "mpi_rank", lambda: 1)
+    with make_worker(fake_store, enable_attention_dp=attention_dp) as worker:
+        worker._stash_load_error(RuntimeError("load thread failed"))
+        if attention_dp:
+            with pytest.raises(RuntimeError, match="background load failed"):
+                worker.start_load_kv(None)
+        else:
+            worker.start_load_kv(None)
+        with pytest.raises(RuntimeError, match="background load failed"):
+            worker.get_finished([], [])
 
 
 def test_worker_failed_load_drops_that_requests_saves_from_the_pass(store_config, fake_store):
@@ -5015,12 +5101,15 @@ def test_codec_save_writes_every_page_when_the_probe_answers_short(
     assert fake_store.put_calls[0][0] == expected
 
 
-def test_codec_is_closed_when_the_worker_shuts_down(store_config, fake_store):
-    """The cache manager frees its pools next; no save may start an encode over them."""
+def test_codec_is_closed_when_the_worker_shuts_down(
+    store_config: Path, fake_store: FakeStore
+) -> None:
+    """A successful shutdown closes the codec and releases both staging arenas."""
     codec = FakeCodec({0: 24})
-    with make_worker(fake_store, layout=codec_layout(codec)):
+    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
         pass
     assert codec.closed
+    assert worker._load_arena is None and worker._save_arena is None
 
 
 def test_codec_is_closed_when_a_worker_without_a_save_thread_shuts_down(store_config, fake_store):
@@ -5104,41 +5193,44 @@ def test_encoded_staging_arena_closes_buffer_when_store_registration_fails(monke
     "close_result", [-1, RuntimeError("close failed")], ids=["nonzero", "raises"]
 )
 def test_shutdown_retains_staging_arenas_when_store_close_fails(
-    store_config, fake_store, monkeypatch, close_result
-):
-    """Staging arenas stay mapped if `store.close()` fails so the fabric cannot hit freed memory."""
-    codec = FakeCodec({0: 24})
-    freed = []
+    store_config: Path,
+    fake_store: FakeStore,
+    monkeypatch: pytest.MonkeyPatch,
+    close_result: int | RuntimeError,
+) -> None:
+    """A second shutdown must keep both arenas even if a second close would return zero."""
+    load_arena, save_arena = Mock(), Mock()
+    arenas = Mock(side_effect=[load_arena, save_arena])
+    monkeypatch.setattr(worker_module, "EncodedStagingArena", arenas)
+    close = Mock(side_effect=[close_result, 0])
+    monkeypatch.setattr(fake_store, "close", close)
+    worker = MooncakeStoreConnectorWorker(make_llm_args())
+    worker.register_kv_cache_layout(codec_layout(FakeCodec({0: 24})))
 
-    def close_store():
-        if isinstance(close_result, BaseException):
-            raise close_result
-        return close_result
+    for _ in range(2):
+        with pytest.raises(KvCacheConnectorShutdownIncomplete, match=r"store\.close\(\) failed"):
+            worker.shutdown()
+        assert worker._store is fake_store
+        assert worker._load_arena is load_arena
+        assert worker._save_arena is save_arena
+        load_arena.free_after_store_closed.assert_not_called()
+        save_arena.free_after_store_closed.assert_not_called()
+    close.assert_called_once_with()
 
-    with make_worker(fake_store, layout=codec_layout(codec)) as worker:
-        for arena in (worker._load_arena, worker._save_arena):
-            orig_free = arena.free_after_store_closed
-            monkeypatch.setattr(
-                arena,
-                "free_after_store_closed",
-                lambda orig=orig_free: (freed.append(True), orig())[1],
-            )
-        monkeypatch.setattr(fake_store, "close", close_store)
-        worker.shutdown()
-        assert freed == []
-        assert worker._store is fake_store
-        assert worker._load_arena is not None and worker._save_arena is not None
-        # Repeated shutdown (for example from __del__) keeps the arenas until close succeeds.
-        worker.shutdown()
-        assert freed == []
-        assert worker._store is fake_store
-        assert worker._load_arena is not None and worker._save_arena is not None
-        # Once close succeeds, shutdown releases both arenas cleanly.
-        monkeypatch.setattr(fake_store, "close", lambda: 0)
-        worker.shutdown()
-        assert len(freed) == 2
-        assert worker._store is None
-        assert worker._load_arena is None and worker._save_arena is None
+
+def test_failed_registration_names_a_store_that_did_not_close(
+    store_config: Path, fake_store: FakeStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report a failed close during registration cleanup and preserve the original exception."""
+    worker = MooncakeStoreConnectorWorker(make_llm_args())
+    registration_error = RuntimeError("registration failed")
+    monkeypatch.setattr(worker, "_register_layout", Mock(side_effect=registration_error))
+    monkeypatch.setattr(fake_store, "close", lambda: -1)
+    with pytest.raises(
+        KvCacheConnectorShutdownIncomplete, match=r"store\.close\(\) failed"
+    ) as raised:
+        worker.register_kv_cache_layout(make_layout())
+    assert raised.value.__context__ is registration_error
 
 
 @pytest.mark.parametrize(

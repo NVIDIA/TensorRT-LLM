@@ -206,7 +206,7 @@ def test_a_follower_applies_a_map_only_iteration():
     assert applied == [(b"radix-a", b"\xaa" * 8)]
 
 
-def test_an_exclusive_pool_keeps_the_pool_copies_of_multimodal_loads():
+def test_an_exclusive_pool_keeps_the_pool_copies_of_multimodal_loads() -> None:
     worker = chain_worker()
     removed = []
     worker._chain = SimpleNamespace(exclusive=True, on_loaded=removed.extend)
@@ -218,6 +218,7 @@ def test_an_exclusive_pool_keeps_the_pool_copies_of_multimodal_loads():
     worker._load_error = None
     worker._unsettled_write = False
     worker._load_stats = None
+    worker._tensor_parallel_peers = False
     worker._recover_failed_loads = False
     worker._failed_load_requests = set()
     worker._egm_direct = False
