@@ -51,7 +51,10 @@ class HandleLogits:
                 logits_end = logits_begin + llm_req.context_chunk_size
                 if llm_req.py_return_context_logits:
                     store_context_logits(
-                        llm_req, full_context_logits[logits_begin:logits_end])
+                        llm_req,
+                        full_context_logits[logits_begin:logits_end],
+                        retain_owned=True,
+                    )
                 logits_begin = logits_end
 
         # Copy logits into the per-request logits buffers
@@ -61,7 +64,11 @@ class HandleLogits:
 
             if llm_req.py_return_context_logits and not context_logits_handled:
                 context_logits_device_view = logits[logits_begin:logits_end]
-                store_context_logits(llm_req, context_logits_device_view)
+                store_context_logits(
+                    llm_req,
+                    context_logits_device_view,
+                    retain_owned=True,
+                )
 
             if llm_req.py_return_generation_logits and llm_req.is_last_context_chunk:
                 # Get the logits from the last context token and draft tokens
