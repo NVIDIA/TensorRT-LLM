@@ -4,11 +4,11 @@
 """Blackwell SM100/SM103 CuTe-DSL 2-CTA BF16 dense self-attention kernel for MiniMax-H3.
 
 Implements non-causal BF16 ``head_dim=128`` attention using 2-CTA ``tcgen05`` cluster MMA
-with FP32 score and output accumulation. Pass 1 runs per-head Cauchy-Schwarz norm
-certification and guarded fixed-anchor softmax. On SM100, Pass 1 splits two of eight
-16-element chunks onto cubic-polynomial ``exp2``; SM103 uses native ``exp2``. Whenever a
-valid row denominator leaves ``[1e-20, 1e20]`` or is non-finite, Pass 2 reruns that CTA
-pair with exact online softmax.
+with FP32 score and output accumulation. When polynomial ``exp2`` is enabled (SM100
+default), Pass 1 certifies head norms and splits two of eight chunks onto cubic ``exp2``.
+When disabled (SM103 default), Pass 1 skips norm scans and runs native ``exp2`` after a
+single-warp flag reset. Whenever a valid row denominator leaves ``[1e-20, 1e20]`` or is
+non-finite, Pass 2 reruns that CTA pair with exact online softmax.
 """
 
 from __future__ import annotations
@@ -237,16 +237,16 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         q: cute.Tensor,
         k: cute.Tensor,
         partials: cute.Tensor,
-        q_row_stride: cutlass.Constexpr,
-        k_row_stride: cutlass.Constexpr,
+        q_row_stride: Int32,
+        k_row_stride: Int32,
     ):
         head, tile, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         lane = tid % NORM_LANES
         row_slot = tid // NORM_LANES
         rows_at_once = NORM_THREADS // NORM_LANES
-        q_row_bytes = Int64(q_row_stride * 2)
-        k_row_bytes = Int64(k_row_stride * 2)
+        q_row_bytes = Int64(q_row_stride) * Int64(2)
+        k_row_bytes = Int64(k_row_stride) * Int64(2)
         head_lane_off = Int64(head * (D * 2) + lane * 32)
         q_base = q.iterator.toint() + head_lane_off  # pyrefly: ignore[missing-attribute]
         k_base = k.iterator.toint() + head_lane_off  # pyrefly: ignore[missing-attribute]
@@ -308,7 +308,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         partials: cute.Tensor,
         certified: cute.Tensor,
         flags: cute.Tensor,
-        limit_sq: cutlass.Constexpr,
+        limit_sq: Float32,
     ):
         head, _, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -323,11 +323,23 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             # Adding one bounds losses from underflow. The host also reserves
             # a relative margin for the FP32 reductions and score calculation.
             norm_product = (q_max + Float32(1)) * (k_max + Float32(1))
-            certified[head] = Int32(norm_product <= Float32(limit_sq))
+            certified[head] = Int32(norm_product <= limit_sq)
             # Zero the trailing any_retry flag and Pass-2 launch counter once before Pass 1.
             if head == 0:
                 flags[flags.shape[0] - 2] = Int32(0)
                 flags[flags.shape[0] - 1] = Int32(0)
+
+    @cute.kernel
+    def h3_dit_attn_reset_flags_cute(
+        certified: cute.Tensor,
+        flags: cute.Tensor,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        for h in cutlass.range(tid, certified.shape[0], 32, unroll=1):
+            certified[h] = Int32(0)
+        if tid == 0:
+            flags[flags.shape[0] - 2] = Int32(0)
+            flags[flags.shape[0] - 1] = Int32(0)
 
     @cute.jit
     def normal_exp2_chunk(values):
@@ -340,15 +352,13 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         return weights.load()
 
     @cute.jit
-    def fixed_weights(
-        scores, probs, use_polynomial: cutlass.Constexpr, weight_shift: cutlass.Constexpr
-    ):
+    def fixed_weights(scores, probs, use_polynomial: cutlass.Constexpr, weight_shift: Float32):
         layout = cute.make_layout((WEIGHT_CHUNK, N // WEIGHT_CHUNK))
         score_chunks = cute.composition(scores, layout)
         prob_chunks = cute.composition(probs, layout)
         total = Float32(0)
         for chunk in cutlass.range_constexpr(N // WEIGHT_CHUNK):
-            shifted = score_chunks[None, chunk].load() * SCALE_LOG2 - Float32(weight_shift)
+            shifted = score_chunks[None, chunk].load() * SCALE_LOG2 - weight_shift
             if cutlass.const_expr(use_polynomial and chunk in (1, 5)):
                 weights = normal_exp2_chunk(shifted)
             else:
@@ -420,7 +430,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         prob_ready,
         out_ready,
         fixed_anchor: cutlass.Constexpr,
-        weight_shift: cutlass.Constexpr,
+        weight_shift: Float32,
         anchor,
         total,
     ):
@@ -500,7 +510,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         head_in_range,
         fixed_anchor: cutlass.Constexpr,
         use_polynomial: cutlass.Constexpr,
-        weight_shift: cutlass.Constexpr,
+        weight_shift: Float32,
     ):
         score_copy = tcgen05.make_tmem_copy(load_score, scores).get_slice(tid)
         prob_copy = tcgen05.make_tmem_copy(store_prob, probs).get_slice(tid)
@@ -897,7 +907,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         h,
         fixed_anchor: cutlass.Constexpr,
         use_polynomial: cutlass.Constexpr,
-        weight_shift: cutlass.Constexpr,
+        weight_shift: Float32,
     ):
         q_tile0 = pair_idx * 2
         q_tile1 = q_tile0 + 1
@@ -907,7 +917,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
         row_bad = cutlass.Boolean(False)
         head_in_range = cutlass.Boolean(False)
-        if cutlass.const_expr(fixed_anchor):
+        if cutlass.const_expr(fixed_anchor and use_polynomial):
             head_in_range = certified[h] != 0
         if warp < 4:
             bad = update_rows(
@@ -975,7 +985,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         to,
         flags,
         certified,
-        weight_shift: cutlass.Constexpr,
+        weight_shift: Float32,
         use_polynomial: cutlass.Constexpr,
         group_tiles,
     ):
@@ -1157,7 +1167,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         certified,
         cluster_id,
         peer,
-        weight_shift: cutlass.Constexpr,
+        weight_shift: Float32,
         group_tiles,
         total_clusters,
         num_clusters,
@@ -1364,7 +1374,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         to,
         flags,
         certified,
-        weight_shift: cutlass.Constexpr,
+        weight_shift: Float32,
         use_polynomial: cutlass.Constexpr,
         group_tiles: Int32,
     ):
@@ -1394,7 +1404,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         to,
         flags,
         certified,
-        weight_shift: cutlass.Constexpr,
+        weight_shift: Float32,
         group_tiles: Int32,
         total_clusters: Int32,
         num_clusters: Int32,
@@ -1441,11 +1451,11 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         partials: cute.Tensor,
         certified: cute.Tensor,
         stream,
-        weight_shift: cutlass.Constexpr,
-        norm_limit_sq: cutlass.Constexpr,
+        weight_shift: Float32,
+        norm_limit_sq: Float32,
+        q_row_stride: Int32,
+        k_row_stride: Int32,
         pass2_budget: cutlass.Constexpr,
-        q_row_stride: cutlass.Constexpr,
-        k_row_stride: cutlass.Constexpr,
         use_polynomial: cutlass.Constexpr,
     ):
         qk = bw.make_trivial_tiled_mma(
@@ -1500,12 +1510,17 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         group_tiles = cute.ceil_div(s_q, CLUSTER_M)
         total_clusters = group_tiles * heads
         pass2_clusters = total_clusters if total_clusters < pass2_budget else Int32(pass2_budget)
-        h3_dit_attn_norm_partials_cute(q, k, partials, q_row_stride, k_row_stride).launch(
-            grid=(heads, partials.shape[2], 1), block=(NORM_THREADS, 1, 1), stream=stream
-        )
-        h3_dit_attn_certify_heads_cute(partials, certified, flags, norm_limit_sq).launch(
-            grid=(heads, 1, 1), block=(32, 1, 1), stream=stream
-        )
+        if cutlass.const_expr(use_polynomial):
+            h3_dit_attn_norm_partials_cute(q, k, partials, q_row_stride, k_row_stride).launch(
+                grid=(heads, partials.shape[2], 1), block=(NORM_THREADS, 1, 1), stream=stream
+            )
+            h3_dit_attn_certify_heads_cute(partials, certified, flags, norm_limit_sq).launch(
+                grid=(heads, 1, 1), block=(32, 1, 1), stream=stream
+            )
+        else:
+            h3_dit_attn_reset_flags_cute(certified, flags).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            )
         pass1_grid = (2 * group_tiles, heads, 1)
         h3_dit_attn_cute_kernel(
             qk,
@@ -1641,12 +1656,6 @@ def _normalize_shd_view(t: torch.Tensor) -> tuple[torch.Tensor, int]:
 
 def _get_compiled(
     device: torch.device,
-    weight_shift: int,
-    heads: int,
-    q_row_stride: int,
-    k_row_stride: int,
-    v_row_stride: int,
-    o_row_stride: int,
     *,
     use_polynomial: bool | None = None,
 ) -> Callable[..., None]:
@@ -1660,40 +1669,38 @@ def _get_compiled(
         device_idx,
         capability,
         pass2_budget,
-        weight_shift,
-        heads,
-        q_row_stride,
-        k_row_stride,
-        v_row_stride,
-        o_row_stride,
         use_poly,
     )
     code = _compiled.get(key)
     if code is None:
-        norm_limit_sq = _compute_norm_limit_sq(weight_shift)
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             assert cute is not None
             s_q = cute.sym_int()
             s_k = cute.sym_int()
+            heads_sym = cute.sym_int()
+            q_rs_sym = cute.sym_int(divisibility=D)
+            k_rs_sym = cute.sym_int(divisibility=D)
+            v_rs_sym = cute.sym_int(divisibility=D)
+            o_rs_sym = cute.sym_int(divisibility=D)
             flags_len = cute.sym_int()
             norm_tiles = cute.sym_int()
             q_f = make_fake_tensor(
-                BFloat16, (s_q, heads, D), stride=(q_row_stride, D, 1), assumed_align=32
+                BFloat16, (s_q, heads_sym, D), stride=(q_rs_sym, D, 1), assumed_align=32
             )
             k_f = make_fake_tensor(
-                BFloat16, (s_k, heads, D), stride=(k_row_stride, D, 1), assumed_align=32
+                BFloat16, (s_k, heads_sym, D), stride=(k_rs_sym, D, 1), assumed_align=32
             )
             v_f = make_fake_tensor(
-                BFloat16, (s_k, heads, D), stride=(v_row_stride, D, 1), assumed_align=32
+                BFloat16, (s_k, heads_sym, D), stride=(v_rs_sym, D, 1), assumed_align=32
             )
             o_f = make_fake_tensor(
-                BFloat16, (s_q, heads, D), stride=(o_row_stride, D, 1), assumed_align=32
+                BFloat16, (s_q, heads_sym, D), stride=(o_rs_sym, D, 1), assumed_align=32
             )
             flags_f = make_fake_tensor(Int32, (flags_len,), stride=(1,), assumed_align=32)
             partials_f = make_fake_compact_tensor(
-                Float32, (heads, 2, norm_tiles), stride_order=(2, 1, 0), assumed_align=32
+                Float32, (heads_sym, 2, norm_tiles), stride_order=(2, 1, 0), assumed_align=32
             )
-            certified_f = make_fake_tensor(Int32, (heads,), stride=(1,), assumed_align=32)
+            certified_f = make_fake_tensor(Int32, (heads_sym,), stride=(1,), assumed_align=32)
             code = cute.compile(
                 _launch_dit_attn,
                 q_f,
@@ -1704,11 +1711,11 @@ def _get_compiled(
                 partials_f,
                 certified_f,
                 make_fake_stream(use_tvm_ffi_env_stream=True),
-                weight_shift,
-                norm_limit_sq,
+                Float32(19.0),
+                Float32(495677.1),
+                Int32(1792),
+                Int32(1792),
                 pass2_budget,
-                q_row_stride,
-                k_row_stride,
                 use_poly,
                 options="--enable-tvm-ffi",
             )
@@ -1758,8 +1765,8 @@ def run(
     """
     q_v, q_rs = _normalize_shd_view(q)
     k_v, k_rs = _normalize_shd_view(k)
-    v_v, v_rs = _normalize_shd_view(v)
-    o_v, o_rs = _normalize_shd_view(out)
+    v_v, _v_rs = _normalize_shd_view(v)
+    o_v, _o_rs = _normalize_shd_view(out)
     q_len, heads = q_v.shape[0], q_v.shape[1]
     kv_len = k_v.shape[0]
     if q_len < 1 or kv_len < 1 or heads < 1:
@@ -1776,6 +1783,7 @@ def run(
     total_clusters = group_tiles * heads
     norm_tiles = (max(q_len, kv_len) + NORM_ROWS - 1) // NORM_ROWS
     weight_shift = _compute_weight_shift(kv_len)
+    norm_limit_sq = _compute_norm_limit_sq(weight_shift)
     if workspace_provider is not None:
         flags, partials, certified = workspace_provider.get_workspace(
             q_v.device, total_clusters, heads, norm_tiles
@@ -1786,16 +1794,22 @@ def run(
         )
     code = _get_compiled(
         q_v.device,
-        weight_shift,
-        heads,
-        q_rs,
-        k_rs,
-        v_rs,
-        o_rs,
         use_polynomial=use_polynomial,
     )
     with torch.cuda.device(q_v.device):
-        code(q_v, k_v, v_v, o_v, flags, partials, certified)
+        code(
+            q_v,
+            k_v,
+            v_v,
+            o_v,
+            flags,
+            partials,
+            certified,
+            float(weight_shift),
+            float(norm_limit_sq),
+            int(q_rs),
+            int(k_rs),
+        )
     if o_v.data_ptr() != out.data_ptr():
         out.copy_(o_v.unsqueeze(0))
     if return_flags:

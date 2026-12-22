@@ -255,7 +255,9 @@ def test_op_wrapper_signature_parity_for_is_valid_and_reference(monkeypatch):
     out = torch.empty_like(q)
     cache = H3DitAttnCuteCache()
 
-    ref = h3_dit_attn_cute.reference(q, k, v, out=out, workspace_cache=cache, return_flags=True)
+    ref = h3_dit_attn_cute.reference(
+        q, k, v, out=out, workspace_cache=cache, return_flags=True, use_polynomial=False
+    )
     assert ref.shape == q.shape and ref.dtype == q.dtype
 
     # Exercise OpWrapper validating() forwarding with all keyword-only __call__ arguments.
@@ -276,7 +278,15 @@ def test_op_wrapper_signature_parity_for_is_valid_and_reference(monkeypatch):
         )[1],
     )
     with validating(h3_dit_attn_cute):
-        res = h3_dit_attn_cute(q_c, k_c, v_c, out=out_c, workspace_cache=cache, return_flags=False)
+        res = h3_dit_attn_cute(
+            q_c,
+            k_c,
+            v_c,
+            out=out_c,
+            workspace_cache=cache,
+            return_flags=False,
+            use_polynomial=False,
+        )
     assert torch.equal(res, ref)
 
 
@@ -296,8 +306,8 @@ def test_compile_failure_propagates_without_latching(monkeypatch):
     monkeypatch.setattr(kernel_mod, "_compiled", {})
     monkeypatch.setattr(kernel_mod, "allocate_workspace", lambda *a: (None, None, None))
     monkeypatch.setattr(kernel_mod, "BFloat16", object(), raising=False)
-    monkeypatch.setattr(kernel_mod, "Int32", object(), raising=False)
-    monkeypatch.setattr(kernel_mod, "Float32", object(), raising=False)
+    monkeypatch.setattr(kernel_mod, "Int32", lambda v=0: ("i32", v), raising=False)
+    monkeypatch.setattr(kernel_mod, "Float32", lambda v=0.0: ("f32", v), raising=False)
     monkeypatch.setattr(kernel_mod, "_launch_dit_attn", object(), raising=False)
     monkeypatch.setattr(
         kernel_mod, "make_fake_tensor", lambda *a, **kw: ("fake", a, kw), raising=False
@@ -326,7 +336,7 @@ def test_compile_failure_propagates_without_latching(monkeypatch):
     monkeypatch.setattr(
         kernel_mod,
         "cute",
-        SimpleNamespace(sym_int=lambda: "sym", compile=_fake_compile),
+        SimpleNamespace(sym_int=lambda **_kw: ("sym", _kw), compile=_fake_compile),
     )
 
     class _FakeCuda(torch.Tensor):
@@ -349,6 +359,14 @@ def test_compile_failure_propagates_without_latching(monkeypatch):
     assert calls == [(16, 2, kernel_mod.D)]
     assert torch.equal(out, torch.full_like(out, 1.5))
     assert torch.equal(backing[:, :, 1::2, :], torch.full_like(backing[:, :, 1::2, :], -7.0))
+
+    # Different weight_shift bucket, head count, and strided view reuse the same compiled binary.
+    q2 = torch.zeros((1, 40, 5, kernel_mod.D), dtype=torch.bfloat16).as_subclass(_FakeCuda)
+    k2 = torch.zeros((1, 33000, 5, kernel_mod.D), dtype=torch.bfloat16).as_subclass(_FakeCuda)
+    o2 = torch.zeros_like(q2).as_subclass(_FakeCuda)
+    kernel_mod.run(q2[:, :, :3], k2[:, :, :3], k2[:, :, :3], o2[:, :, :3])
+    assert compile_attempts == 2
+    assert len(kernel_mod._compiled) == 1
 
 
 @pytest.mark.cpu_only
@@ -518,8 +536,12 @@ def test_h3_dit_attn_cute_matches_reference(cell):
     ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
     assert out.shape == q.shape and out.dtype == q.dtype
     assert cache.last_certified is not None
-    expected_cert = _expected_certified(q, k, kv_len)
-    assert torch.equal(cache.last_certified, expected_cert)
+    cap = torch.cuda.get_device_capability(q.device)
+    if kernel_mod._use_polynomial_for_capability(cap):
+        expected_cert = _expected_certified(q, k, kv_len)
+        assert torch.equal(cache.last_certified, expected_cert)
+    else:
+        assert torch.equal(cache.last_certified, torch.zeros_like(cache.last_certified))
     if extreme:
         assert int(flags[-1].item()) == 1
         assert int(flags[:-2].sum().item()) > 0
@@ -540,7 +562,7 @@ def test_h3_dit_attn_cute_matches_reference(cell):
     reason="MiniMax-H3 CuTe-DSL 2-CTA attention requires Blackwell SM100 or SM103",
 )
 def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
-    """Verify 0.9x certified, 1.1x uncertified, and extreme Pass-2 heads in one call."""
+    """Verify norm certification (poly=True), skipped-norm reset (poly=False), and Pass-2 retry."""
     q_len, kv_len, heads = 512, 256, 3
     weight_shift = kernel_mod._compute_weight_shift(kv_len)
     limit_sq = kernel_mod._compute_norm_limit_sq(weight_shift)
@@ -579,7 +601,9 @@ def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
     k[:, :, 2] = q[:, :kv_len, 2].clone()
 
     cache = H3DitAttnCuteCache()
-    out, flags = h3_dit_attn_cute(q, k, v, workspace_cache=cache, return_flags=True)
+    out, flags = h3_dit_attn_cute(
+        q, k, v, workspace_cache=cache, return_flags=True, use_polynomial=True
+    )
     ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
     assert cache.last_certified is not None
     assert cache.last_certified.tolist() == [1, 0, 0]
@@ -588,6 +612,27 @@ def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
     assert flags[0:4].tolist() == [0, 0, 0, 0]
     assert sum(flags[4:6].tolist()) > 0
     _assert_bf16_rounding_bounds(out, ref, elem_scale)
+
+    # Reusing the same dirty cache with use_polynomial=False skips norm scans, clears stale
+    # certified bits to [0, 0, 0], keeps Head 0/1 on Pass 1, and triggers Pass 2 on Head 2.
+    out_nat, flags_nat = h3_dit_attn_cute(
+        q, k, v, workspace_cache=cache, return_flags=True, use_polynomial=False
+    )
+    assert cache.last_certified.tolist() == [0, 0, 0]
+    assert int(flags_nat[-1].item()) == 1
+    assert flags_nat[0:4].tolist() == [0, 0, 0, 0]
+    assert sum(flags_nat[4:6].tolist()) > 0
+    _assert_bf16_rounding_bounds(out_nat, ref, elem_scale)
+
+    # Subsequent normal call on the same cache cleanly resets flags[-1] to 0.
+    q_clean = q_unit * 0.5
+    k_clean = k_unit * 0.5
+    _, flags_clean = h3_dit_attn_cute(
+        q_clean, k_clean, v, workspace_cache=cache, return_flags=True, use_polynomial=False
+    )
+    assert cache.last_certified.tolist() == [0, 0, 0]
+    assert int(flags_clean[-1].item()) == 0
+    assert int(flags_clean[:-2].sum().item()) == 0
     cache.cleanup()
 
 
@@ -596,33 +641,99 @@ def test_h3_dit_attn_cute_certification_threshold_and_retry_boundary():
     reason="MiniMax-H3 CuTe-DSL 2-CTA attention requires Blackwell SM100 or SM103",
 )
 def test_h3_dit_attn_cute_dynamic_shapes_compile_once(monkeypatch):
-    """Varying sequence lengths in the same weight_shift bucket compile only one binary."""
+    """Varying lengths across weight_shift buckets, head counts, and strides compile one binary."""
     monkeypatch.setattr(kernel_mod, "_compiled", {})
-    heads = 7
     cache = H3DitAttnCuteCache()
     gen = torch.Generator(device="cuda").manual_seed(41)
-    shapes = [
-        (2049, 2049),
-        (2304, 2100),
-        (2560, 2557),
-        (2816, 2500),
-        (3073, 3001),
+    # Crosses weight_shift buckets (kv=512, 2049, 4097, 32769), head counts, and strided views.
+    cases = [
+        (512, 512, 7, 7),
+        (2049, 2049, 7, 7),
+        (2304, 2100, 3, 7),
+        (2560, 4097, 13, 14),
+        (2560, 4097, 1, 14),
+        (256, 32769, 1, 1),
     ]
-    for q_len, kv_len in shapes:
-        q = torch.randn(
-            (1, q_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+    for q_len, kv_len, heads, alloc_heads in cases:
+        q_buf = torch.randn(
+            (1, q_len, alloc_heads, kernel_mod.D),
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=gen,
         )
-        k = torch.randn(
-            (1, kv_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+        k_buf = torch.randn(
+            (1, kv_len, alloc_heads, kernel_mod.D),
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=gen,
         )
-        v = torch.randn(
-            (1, kv_len, heads, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen
+        v_buf = torch.randn(
+            (1, kv_len, alloc_heads, kernel_mod.D),
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=gen,
         )
+        q = q_buf[:, :, :heads]
+        k = k_buf[:, :, :heads]
+        v = v_buf[:, :, :heads]
         out = h3_dit_attn_cute(q, k, v, workspace_cache=cache)
         ref, elem_scale = _float64_reference_and_elem_scale(q, k, v)
         _assert_bf16_rounding_bounds(out, ref, elem_scale)
     assert len(kernel_mod._compiled) == 1
-    assert len(cache.workspaces) == 1
+    cache.cleanup()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103),
+    reason="MiniMax-H3 CuTe-DSL 2-CTA attention requires Blackwell SM100 or SM103",
+)
+@pytest.mark.parametrize("use_polynomial", [True, False])
+def test_h3_dit_attn_cute_cuda_graph_capture_and_replay(use_polynomial: bool):
+    """Verify CUDA Graph capture/replay matches eager bit-for-bit for Pass-1 and Pass-2 inputs."""
+    gen = torch.Generator(device="cuda").manual_seed(77)
+    q_norm = (
+        torch.randn((1, 512, 3, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen)
+        * 0.5
+    )
+    k_norm = (
+        torch.randn((1, 512, 3, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen)
+        * 0.5
+    )
+    v = torch.randn((1, 512, 3, kernel_mod.D), dtype=torch.bfloat16, device="cuda", generator=gen)
+    q_ext = q_norm * 100.0
+    k_ext = q_ext.clone()
+
+    cache = H3DitAttnCuteCache()
+    q_in = q_norm.clone()
+    k_in = k_norm.clone()
+    out_g = torch.empty_like(q_in)
+
+    # Warm up compilation and workspace allocation before graph capture.
+    eager_norm = h3_dit_attn_cute(
+        q_norm, k_norm, v, workspace_cache=cache, use_polynomial=use_polynomial
+    )
+    eager_ext = h3_dit_attn_cute(
+        q_ext, k_ext, v, workspace_cache=cache, use_polynomial=use_polynomial
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        h3_dit_attn_cute(
+            q_in, k_in, v, out=out_g, workspace_cache=cache, use_polynomial=use_polynomial
+        )
+
+    q_in.copy_(q_norm)
+    k_in.copy_(k_norm)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g.view(torch.int16), eager_norm.view(torch.int16))
+
+    q_in.copy_(q_ext)
+    k_in.copy_(k_ext)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g.view(torch.int16), eager_ext.view(torch.int16))
     cache.cleanup()
 
 

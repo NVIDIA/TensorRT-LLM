@@ -253,6 +253,7 @@ class H3DitAttnCute(OpWrapper):
         out: torch.Tensor | None = None,
         workspace_cache: H3DitAttnCuteCache | None = None,
         return_flags: bool = False,
+        use_polynomial: bool | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Compute non-causal BF16 self-attention using the 2-CTA CuTe-DSL kernel.
 
@@ -264,6 +265,7 @@ class H3DitAttnCute(OpWrapper):
                 Must not overlap ``q``, ``k``, or ``v``.
             workspace_cache: Optional pipeline-owned scratch buffer cache.
             return_flags: Whether to return the Pass-2 retry flag tensor.
+            use_polynomial: Optional override for Pass-1 cubic ``exp2`` splitting.
 
         Returns:
             Output tensor ``out``, or ``(out, flags)`` when ``return_flags=True``.
@@ -277,6 +279,7 @@ class H3DitAttnCute(OpWrapper):
             out,
             workspace_provider=workspace_cache,
             return_flags=return_flags,
+            use_polynomial=use_polynomial,
         )
         if return_flags:
             assert flags is not None
@@ -292,14 +295,15 @@ class H3DitAttnCute(OpWrapper):
         out: torch.Tensor | None = None,
         workspace_cache: H3DitAttnCuteCache | None = None,
         return_flags: bool = False,
+        use_polynomial: bool | None = None,
         softmax_scale: float = SCALE,
     ) -> torch.Tensor:
         """Float64 non-causal self-attention reference matching the op's output dtype.
 
-        Ignores ``out``, ``workspace_cache``, and ``return_flags``, which control kernel buffer
-        management and diagnostics only.
+        Ignores ``out``, ``workspace_cache``, ``return_flags``, and ``use_polynomial``, which
+        control kernel execution and diagnostics only.
         """
-        del out, workspace_cache, return_flags
+        del out, workspace_cache, return_flags, use_polynomial
         qh = q.transpose(1, 2).double()
         kh = k.transpose(1, 2).double()
         vh = v.transpose(1, 2).double()
@@ -315,6 +319,7 @@ class H3DitAttnCute(OpWrapper):
         out: torch.Tensor | None = None,
         workspace_cache: H3DitAttnCuteCache | None = None,
         return_flags: bool = False,
+        use_polynomial: bool | None = None,
         softmax_scale: float = SCALE,
     ) -> None:
         """Validate tensor shapes, dtypes, devices, and scale for ``h3_dit_attn_cute``.
@@ -330,6 +335,7 @@ class H3DitAttnCute(OpWrapper):
         assert q.shape[3] == D and k.shape[3] == D and v.shape[3] == D
         assert q.shape[2] >= 1 and k.shape[2] == q.shape[2] and v.shape[2] == q.shape[2]
         assert q.shape[1] >= 1 and k.shape[1] >= 1 and v.shape[1] == k.shape[1]
+        assert use_polynomial is None or isinstance(use_polynomial, bool)
         assert abs(float(softmax_scale) - SCALE) <= 1e-6
         if out is not None:
             assert out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
