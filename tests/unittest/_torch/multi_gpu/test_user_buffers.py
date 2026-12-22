@@ -904,7 +904,7 @@ def _c_atoi(value: str) -> int:
     return int(match.group(0)) if match else 0
 
 
-def _ub_multicast_mode_skip_reason(expected_mode: str | None,
+def _ub_multicast_mode_skip_reason(expected_mode: str,
                                    tensor_parallel_size: int, num_tokens: int,
                                    hidden_size: int) -> str | None:
     # Mirrors userbuffers-host.cpp (UB_SKIPMC / atoi parsing) and
@@ -913,8 +913,6 @@ def _ub_multicast_mode_skip_reason(expected_mode: str | None,
         return "UserBuffer is not supported"
     if "UB_SKIPMC" in os.environ:
         return "UB_SKIPMC disables multicast UserBuffers"
-    if expected_mode is None:
-        return None
     oneshot_env = os.environ.get("UB_ONESHOT")
     oneshot_mode = _c_atoi(oneshot_env) if oneshot_env is not None else 1
     if oneshot_mode == 1:
@@ -937,16 +935,23 @@ def _ub_multicast_mode_skip_reason(expected_mode: str | None,
     return None
 
 
-def _collective_ub_skip_reason(expected_mode: str | None,
-                               tensor_parallel_size: int, num_tokens: int,
-                               hidden_size: int) -> str | None:
-    local_reason = _ub_multicast_mode_skip_reason(expected_mode,
-                                                  tensor_parallel_size,
-                                                  num_tokens, hidden_size)
+def _allgather_skip_reason(local_reason: str | None) -> str | None:
     all_reasons = MPI.COMM_WORLD.allgather(local_reason)
     if any(all_reasons):
         return f"SKIP:{next(reason for reason in all_reasons if reason is not None)}"
     return None
+
+
+def _collective_ub_skip_reason(expected_mode: str, tensor_parallel_size: int,
+                               num_tokens: int, hidden_size: int) -> str | None:
+    return _allgather_skip_reason(
+        _ub_multicast_mode_skip_reason(expected_mode, tensor_parallel_size,
+                                       num_tokens, hidden_size))
+
+
+def _collective_ub_mc_ready_skip_reason() -> str | None:
+    return _allgather_skip_reason(None if ub.ub_mc_supported(
+    ) else "UserBuffer multicast is not active on the initialized communicator")
 
 
 def _assert_mpi_results_or_skip(results: list[object]) -> None:
@@ -994,6 +999,9 @@ def run_single_rank_oneshot_finalize_reuse(tensor_parallel_size, lhs_input,
 
         ub_size = residual_input.nelement() * residual_input.element_size()
         init_userbuffers_allocator(tensor_parallel_size, rank, ub_size)
+        skip_tag = _collective_ub_mc_ready_skip_reason()
+        if skip_tag is not None:
+            return skip_tag
 
         weight = torch.chunk(full_weight, tensor_parallel_size, 0)[rank].cuda()
         mapping = create_tp_mapping(tensor_parallel_size, rank)
@@ -1231,11 +1239,25 @@ def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size,
     torch.cuda.set_device(rank)
     try:
         m_rows, n_cols = c.shape
-        skip_tag = _collective_ub_skip_reason(expected_mode,
-                                              tensor_parallel_size, m_rows,
-                                              n_cols)
-        if skip_tag is not None:
-            return skip_tag
+        if expected_mode is None:
+            rank_prereqs = MPI.COMM_WORLD.allgather(
+                (bool(ub.ub_supported()), "UB_SKIPMC" in os.environ))
+            support_flags = [supported for supported, _ in rank_prereqs]
+            if len(set(support_flags)) > 1:
+                raise AssertionError(
+                    f"Inconsistent ub_supported across ranks: {support_flags}")
+            if not support_flags[0]:
+                return True
+            skipmc_flags = [skipmc for _, skipmc in rank_prereqs]
+            if len(set(skipmc_flags)) > 1:
+                raise AssertionError(
+                    f"Inconsistent UB_SKIPMC across ranks: {skipmc_flags}")
+        else:
+            skip_tag = _collective_ub_skip_reason(expected_mode,
+                                                  tensor_parallel_size, m_rows,
+                                                  n_cols)
+            if skip_tag is not None:
+                return skip_tag
         eps = 1e-5
 
         ref_residual = a @ b + c
@@ -1254,6 +1276,10 @@ def run_single_rank_ar_rms_norm_fp4(tensor_parallel_size,
 
         ub_size = c.nelement() * c.element_size()
         init_userbuffers_allocator(tensor_parallel_size, rank, ub_size)
+        if expected_mode is not None:
+            skip_tag = _collective_ub_mc_ready_skip_reason()
+            if skip_tag is not None:
+                return skip_tag
 
         ub0_tensor = create_userbuffers_tensor(c.size(), a.dtype)
         hidden = torch.matmul(a_local, b_local, out=ub0_tensor)
