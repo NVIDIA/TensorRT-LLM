@@ -47,8 +47,6 @@ l0_b200:
   - unittest/_torch/models/test_minimax_m3.py -k "test_minimax_m3_unfused_index_projection_tp_construction or test_horizontal_producer_explicit_caches_match_manager or test_horizontal_producer_plan_reuses_and_invalidates or test_horizontal_producer_plan_caches_unsupported_layout or test_horizontal_producer_checks_slot_capacity_after_plan_hit or test_horizontal_producer_plan_cache_is_bounded or test_piecewise_offload_packed_projection_fallback or test_compiled_offload_keeps_the_captured_producer_off or test_nvfp4_reload_preserves_attention_scale_storage or test_registered_conditional_generation_text_forward or test_minimax_m3_gate_stays_fp32_when_tf32_is_allowed or test_minimax_m3_gate_bf16_split_matches_fp32_router or test_packaged_nvfp4_experts_load_and_run_on_cutlass or test_packaged_index_projection_keeps_mxfp8_scales_per_tp4_rank"
   # MiniMax-M3 VL checkpoint-backed processor parity (the CPU stage's -m cpu_only leaves these out)
   - unittest/_torch/models/test_minimax_m3_vl.py -k "test_real_checkpoint_video_fast_path_matches_processor_input_ids or test_real_checkpoint_two_video_fast_path_matches_processor_input_ids or test_real_checkpoint_float_media_match_uint8_pixels"
-  # C++ cache transceiver logic regressions and MLA transfers, in one pytest process (-k: see l0_sanity_check).
-  - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress or test_cancel_request_in_transmission or test_async_transfer_keeps_llm_request_alive or test_kv_transfer_timeout or test_context_transfer_bounded_poll_keeps_request_in_progress or test_cpp_nixl_hybrid_receive_counts_attention_and_recurrent_bytes or test_kv_cache_transceiver_single_process and mla and ctx_fp8_gen_fp8"
   - unittest/others/test_lora_manager.py
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-enable_chunked_prefill=True-v2_kv_cache=True]
@@ -524,6 +522,7 @@ l0_b200:
   - unittest/_torch/kernels/parallel/test_indexer_topk.py -m post_merge TIMEOUT (90)
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
   - unittest/_torch/modeling_v2/models/nemotron_shortcut -m post_merge TIMEOUT (30)
+  - unittest/others/test_kv_cache_transceiver.py -k "test_cpp_nixl_sync_transfer_stress or test_cancel_request_in_transmission or test_async_transfer_keeps_llm_request_alive or test_kv_transfer_timeout or test_context_transfer_bounded_poll_keeps_request_in_progress or test_cpp_nixl_hybrid_receive_counts_attention_and_recurrent_bytes or test_kv_cache_transceiver_single_process and mla and ctx_fp8_gen_fp8 or test_kv_cache_transceiver_single_process and mha and ctx_fp16_gen_fp16"
   # Keep new full-corpus EAGLE-3 baselines in post_merge until repeated green
   # runs establish stable references.
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=cutlass-mtp_nextn=0-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False]
