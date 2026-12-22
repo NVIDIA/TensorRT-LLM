@@ -8681,3 +8681,38 @@ def test_auto_v1_warns_when_completion_reservation_cannot_take_effect() -> None:
     assert args.kv_cache_config.enable_disagg_completion_reservation is False
     reloaded = KvCacheConfig.model_validate(args.kv_cache_config.model_dump())
     assert reloaded.use_kv_cache_manager_v2 is False
+
+
+@pytest.mark.cpu_only
+class TestKvCacheConnectorAdmissionQuery:
+    """kv_connector_config.admission_query: admission-time connector queries."""
+
+    @staticmethod
+    def _config(**kwargs):
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+        return KvCacheConnectorConfig(connector="mooncake-store", **kwargs)
+
+    def test_off_by_default(self) -> None:
+        assert self._config().admission_query is None
+
+    def test_empty_mapping_enables_page_booking_only(self) -> None:
+        admission = self._config(admission_query={}).admission_query
+        # {} admits no chunk uncharged and has no other setting.
+        assert admission.model_dump() == {"max_uncharged_parks": 0}
+
+    def test_round_trip(self) -> None:
+        from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
+        config = self._config(admission_query={"max_uncharged_parks": 4})
+        dumped = config.model_dump()
+        assert dumped["admission_query"] == {"max_uncharged_parks": 4}
+        restored = KvCacheConnectorConfig.model_validate_json(
+            config.model_dump_json())
+        assert restored.admission_query == config.admission_query
+
+    def test_negative_parks_are_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_uncharged_parks"):
+            self._config(admission_query={"max_uncharged_parks": -1})
+
+    def test_unknown_key_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_parks"):
+            self._config(admission_query={"max_parks": 1})
