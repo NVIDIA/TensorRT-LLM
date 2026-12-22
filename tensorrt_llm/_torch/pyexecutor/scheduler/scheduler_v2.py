@@ -328,8 +328,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         native_generation_admission: bool = False,
         connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
         srpt_max_wait_passes: Optional[int] = None,
-        no_mix: bool = False,
-        no_mix_decode_interval: int = 0,
     ) -> None:
         """Build the scheduler.
 
@@ -407,20 +405,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 charge. Needs context chunking.
             srpt_max_wait_passes: With srpt_aging, the passes a context
                 request waits before it is aged, or None for 600.
-            no_mix: Never run context chunks and generation rows in one step
-                (RuntimeHooks.no_mix_steps).
-            no_mix_decode_interval: With no_mix, the scheduling passes after
-                each context step that hold context back.
         """
         self.remote_tail_phase: RemoteTailPhase | None = None
         self._remote_tail_context_ids: frozenset[int] = frozenset()
         self._remote_tail_generation_ids: frozenset[int] = frozenset()
         self.max_num_tokens = max_num_tokens
         self._stalled_schedules = 0
-        # RuntimeHooks.no_mix_steps and no_mix_decode_interval (see _no_mix_pre_phase2 and _no_mix_split).
-        self._no_mix = no_mix
-        self._no_mix_decode_interval = max(0, no_mix_decode_interval) if no_mix else 0
-        self._no_mix_interval_remaining = 0
         self.max_num_requests = (
             scheduler_capacity if scheduler_capacity is not None else max_batch_size
         )
@@ -1663,22 +1653,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 protect_started=self._ctx_srpt_max_wait_passes > 0 and req.is_first_context_chunk,
             )
 
-        # Never-mix scheduling: decide before phase 2 whether this step is
-        # context-only (context first) or decode-only (the decode interval).
-        no_mix_ctx_first = False
-        no_mix_gen_tokens = None
-        if self._no_mix:
-            no_mix_ctx_first, pending_ctx = self._no_mix_pre_phase2(
-                pending_ctx, scheduled_gen, exclusive_remote_mode
-            )
-            if no_mix_ctx_first:
-                # The context chunks get the whole token budget. The generation
-                # rows still count toward the request cap (they resume next
-                # step) and keep their KV growth until the split below, so
-                # phase 2 cannot take their pages.
-                no_mix_gen_tokens = budget.num_tokens
-                budget.num_tokens = 0
-
         # --- Phase 2: schedule deferred context / encoder requests ---
         # Generation PEFT pages are now fully committed in the budget.
         #
@@ -1699,12 +1673,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # iteration as a stall even though the contributor is running. Deferring
         # is itself the progress in that case.
         deferred_behind_contributor = False
-        # Only context-only batches take Mamba snapshots inside the forward. A
-        # no-mix context-first pass drops its generation rows once a context
-        # chunk is scheduled, so its step is context-only.
-        self._inforward_snapshot_rows_left = (
-            0 if scheduled_gen and not no_mix_ctx_first else self._inforward_snapshot_rows
-        )
+        # Only context-only batches take Mamba snapshots inside the forward.
+        self._inforward_snapshot_rows_left = 0 if scheduled_gen else self._inforward_snapshot_rows
         first_chunk_contributors: dict = {}
         context_init_ids = (
             {
@@ -1952,21 +1922,6 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         self._prev_first_chunk_contributors = first_chunk_contributors
         self._ctx_chunk_cap_this_pass = None
-
-        if no_mix_ctx_first:
-            if scheduled_ctx or scheduled_encoder:
-                scheduled_gen = self._no_mix_split(scheduled_gen)
-            else:
-                # No context chunk fit (KV, budget, prefix deferral): decode runs.
-                budget.num_tokens = no_mix_gen_tokens
-        if (
-            self._no_mix_decode_interval > 0
-            and (scheduled_ctx or scheduled_encoder)
-            and self.remote_tail_phase is None
-            and exclusive_remote_mode is None
-        ):
-            # Armed by every context step.
-            self._no_mix_interval_remaining = self._no_mix_decode_interval
 
         made_progress = bool(
             scheduled_gen
@@ -3923,50 +3878,6 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _clear_request_runtime_state(self, req: LlmRequest) -> None:
         req.py_batch_idx = None
-
-    # ---- Never-mix scheduling (no_mix) ----
-
-    def _no_mix_pre_phase2(
-        self,
-        pending_ctx: RequestList,
-        scheduled_gen: RequestList,
-        exclusive_remote_mode,
-    ) -> tuple[bool, RequestList]:
-        """`(context_first, context_candidates)` for this pass.
-
-        A pass with context candidates and generation rows runs context first;
-        decode runs only when no context chunk can be scheduled. The one bound on
-        decode starvation is the decode interval: that many scheduling passes
-        after each context step hold context back, counted down on every pass
-        (with or without generation rows). Remote-tail (attention-DP) phases
-        keep their own separation.
-        """
-        if self.remote_tail_phase is not None or exclusive_remote_mode is not None:
-            return False, pending_ctx
-        if self._no_mix_interval_remaining > 0:
-            self._no_mix_interval_remaining -= 1
-            if scheduled_gen:
-                return False, []
-        if not pending_ctx or not scheduled_gen:
-            return False, pending_ctx
-        return True, pending_ctx
-
-    def _no_mix_split(self, scheduled_gen: RequestList) -> RequestList:
-        """Drop the generation rows from a pass that also runs context chunks.
-
-        Each dropped row gives back the KV growth phase 1 gave it (the revert the
-        executor applies to a skipped attention-DP batch) and keeps its overlap
-        bookkeeping (`py_batch_idx`) until its previous step's sample is
-        harvested: the executor clears it once that harvest runs while this
-        context step is launched (`_process_previous_batch`), so the next step
-        takes the host token. If the fleet vetoes this step, the harvest does not
-        run and the row still reads its pending sample from the previous batch.
-        """
-        for req in scheduled_gen:
-            self.kv_cache_manager.revert_allocate_generation(req)
-            if self._joint_draft_manager is not None:
-                self._joint_draft_manager.revert_allocate_generation(req)
-        return []
 
     def _try_preempt_for_pages(
         self,

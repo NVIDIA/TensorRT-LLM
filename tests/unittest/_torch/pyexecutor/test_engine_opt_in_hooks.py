@@ -13,7 +13,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
-from tensorrt_llm._torch.pyexecutor._util import validate_no_mix_steps
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     check_adp_group_sampling_agreement,
 )
@@ -25,7 +24,6 @@ from tensorrt_llm._torch.pyexecutor.py_executor import (
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as sampler_flashinfer
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._torch.speculative import interface as spec_interface
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
@@ -377,71 +375,6 @@ def test_admission_checks_the_token_range_in_one_pass_only_with_the_opt_in(lean)
 
     expected_kwargs = {"single_pass": True} if lean else {}
     request.check_token_id_range.assert_called_once_with(100, **expected_kwargs)
-
-
-# ---- no_mix_steps --------------------------------------------------------------------------------
-
-
-def _no_mix_scheduler(interval: int = 0) -> KVCacheV2Scheduler:
-    scheduler = object.__new__(KVCacheV2Scheduler)
-    scheduler.remote_tail_phase = None
-    scheduler._no_mix = True
-    scheduler._no_mix_decode_interval = interval
-    scheduler._no_mix_interval_remaining = 0
-    return scheduler
-
-
-def test_a_pass_with_context_and_generation_runs_context_first():
-    scheduler = _no_mix_scheduler()
-    ctx, gen = [object()], [object()]
-
-    assert scheduler._no_mix_pre_phase2(ctx, gen, None) == (True, ctx)
-    assert scheduler._no_mix_pre_phase2(ctx, [], None) == (False, ctx)
-    assert scheduler._no_mix_pre_phase2([], gen, None) == (False, [])
-    # A remote-tail phase keeps its own separation.
-    assert scheduler._no_mix_pre_phase2(ctx, gen, "remote") == (False, ctx)
-
-    # The decode interval holds context back for its passes.
-    scheduler._no_mix_decode_interval = scheduler._no_mix_interval_remaining = 1
-    assert scheduler._no_mix_pre_phase2(ctx, gen, None) == (False, [])
-    assert scheduler._no_mix_interval_remaining == 0
-    assert scheduler._no_mix_pre_phase2(ctx, gen, None) == (True, ctx)
-
-
-def test_the_generation_rows_of_a_context_step_give_back_their_growth():
-    scheduler = _no_mix_scheduler()
-    scheduler.kv_cache_manager = Mock()
-    scheduler._joint_draft_manager = Mock()
-    rows = [SimpleNamespace(py_batch_idx=0), SimpleNamespace(py_batch_idx=1)]
-
-    assert scheduler._no_mix_split(rows) == []
-    for manager in (scheduler.kv_cache_manager, scheduler._joint_draft_manager):
-        assert [call.args[0] for call in manager.revert_allocate_generation.call_args_list] == rows
-    # The batch indices stay until the executor harvests the previous step's samples, so a vetoed
-    # context step leaves the rows reading their pending samples.
-    assert [row.py_batch_idx for row in rows] == [0, 1]
-
-
-@pytest.mark.parametrize(
-    "no_mix, attention_dp, connector, refused",
-    [
-        (True, True, SimpleNamespace(capacity_only=False), True),
-        (True, True, SimpleNamespace(capacity_only=True), False),
-        (True, True, None, False),
-        (True, False, SimpleNamespace(capacity_only=False), False),
-        (False, True, SimpleNamespace(capacity_only=False), False),
-    ],
-    ids=["kv_moving_connector_adp", "capacity_only", "no_connector", "no_adp", "no_mix_off"],
-)
-def test_no_mix_steps_are_refused_with_a_kv_moving_connector_under_attention_dp(
-    no_mix, attention_dp, connector, refused
-):
-    mapping = SimpleNamespace(enable_attention_dp=attention_dp)
-    if refused:
-        with pytest.raises(ValueError, match="no_mix_steps"):
-            validate_no_mix_steps(no_mix, mapping, connector)
-    else:
-        validate_no_mix_steps(no_mix, mapping, connector)
 
 
 # ---- compute-probs override ----------------------------------------------------------------------

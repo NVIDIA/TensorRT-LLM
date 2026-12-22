@@ -6183,27 +6183,6 @@ def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
         role) == "context" else "generation"
 
 
-def validate_no_mix_steps(
-        no_mix_steps: bool, mapping,
-        kv_connector_manager: Optional[KvCacheConnectorManager]) -> None:
-    """Refuse RuntimeHooks.no_mix_steps with a KV-moving connector under attention DP.
-
-    A no-mix split gives back the KV growth of the generation rows it defers.
-    After a step the attention-DP fleet vetoed, the executor keeps that growth
-    for a KV-moving connector, which may already index its pages.
-    """
-    if (no_mix_steps and mapping.enable_attention_dp
-            and kv_connector_manager is not None
-            and not kv_connector_manager.capacity_only):
-        raise ValueError(
-            "RuntimeHooks.no_mix_steps is not supported with a KV cache "
-            "connector that moves KV under attention DP: a deferred "
-            "generation row would give back pages the connector indexes "
-            f"(connector {type(kv_connector_manager).__name__}). "
-            "Remove kv_connector_config, use a capacity_only connector role, "
-            "or set enable_attention_dp=False.")
-
-
 def create_py_executor_resources(
     *,
     dist,
@@ -6495,8 +6474,6 @@ def create_py_executor_resources(
         draft_kv_cache_manager = resources.get(
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         model_hooks = runtime_hooks_of(model_engine.model)
-        validate_no_mix_steps(model_hooks.no_mix_steps, mapping,
-                              kv_connector_manager)
         scheduler_policy = (scheduler_config.capacity_scheduler_policy
                             if scheduler_config is not None else
                             CapacitySchedulerPolicy.MAX_UTILIZATION)
@@ -6548,8 +6525,6 @@ def create_py_executor_resources(
             srpt_max_wait_passes=model_hooks.ctx_srpt_max_wait_passes,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
             native_generation_admission=model_hooks.native_generation_admission,
-            no_mix=model_hooks.no_mix_steps,
-            no_mix_decode_interval=model_hooks.no_mix_decode_interval,
             context_chunk_cap=(scheduler_config.context_chunk_cap
                                if scheduler_config is not None else None),
             # Non-ADP disaggregated context servers probe prefix reuse directly.
