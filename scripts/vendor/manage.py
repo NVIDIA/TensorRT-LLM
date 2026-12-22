@@ -887,10 +887,17 @@ def _atomic_file_replacement(path: Path, content: bytes) -> Iterator[None]:
         raise
 
 
+def _subprocess_environment() -> dict[str, str]:
+    """Keep the monitor's review credential out of external commands and Git hooks."""
+    environment = os.environ.copy()
+    environment.pop("INFERENCE_API_KEY", None)
+    return environment
+
+
 def _git_environment(
     *, isolated: bool, repository_ceiling: Path | None = None, index_file: str | None = None
 ) -> dict[str, str]:
-    environment = os.environ.copy()
+    environment = _subprocess_environment()
     for variable in _GIT_LOCAL_ENVIRONMENT_VARIABLES | _GIT_PATHSPEC_ENVIRONMENT_VARIABLES:
         environment.pop(variable, None)
     if index_file is not None:

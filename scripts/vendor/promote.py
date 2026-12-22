@@ -14,7 +14,6 @@ import argparse
 import base64
 import contextlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -55,7 +54,7 @@ def _run(
 ) -> str:
     # Do not use manage._run_git here: its synthetic identity is for
     # patch generation. Real promotion commits must use the maintainer's identity.
-    env = os.environ.copy()
+    env = vendor._subprocess_environment()
     for key in vendor._GIT_LOCAL_ENVIRONMENT_VARIABLES | vendor._GIT_PATHSPEC_ENVIRONMENT_VARIABLES:
         env.pop(key, None)
     env.setdefault("GH_CONFIG_DIR", str(Path.home() / ".config/gh"))
@@ -1499,6 +1498,11 @@ def _publish(
     *,
     on_created: Callable[[int], None] | None = None,
 ) -> dict:
+    """Create or resume a lock-only promotion.
+
+    Call on_created with the new follow-up PR number before requesting CI skip.
+    Never call it when reusing an existing PR.
+    """
     if plan.completed_pr is not None:
         _report_merged(plan.completed_pr)
         return plan.completed_pr

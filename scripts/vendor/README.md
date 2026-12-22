@@ -115,11 +115,21 @@ repository authorization. No GitHub App, repository-admin access, webhook
 server, or systemd unit is required merely to run the monitor. Repository rules,
 SSO/token policies, CI-bot authorization, and required owner reviews still apply.
 
-For `NVIDIA/TensorRT-LLM`, export `INFERENCE_API_KEY` before starting the monitor
-to request an agent review for each new promotion PR. The monitor sends the
-follow-up PR number, not the source PR number. It makes one attempt at creation
-and logs a warning if the request fails. CI and auto-merge continue as usual.
-Dry runs, resumed PRs, manual promotions, and runs without a key do not request reviews.
+For `NVIDIA/TensorRT-LLM`, the publishing monitor uses `curl` to request an initial
+review of each new promotion PR. It sends the follow-up PR number and uses
+`INFERENCE_API_KEY` as the bearer token for the
+[TensorRT-LLM review agent](https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/).
+Export only an NVIDIA inference hub token authorized for this service.
+Unset `INFERENCE_API_KEY` before launch if it contains another provider's key
+or you do not want automatic reviews.
+
+The monitor makes **at most one attempt** when it creates the PR. It logs a
+warning if curl is unavailable, the request fails, or the ten-second deadline
+expires. CI skip and auto-merge continue. Dry runs, manual promotions, and
+resumed PRs do not request reviews. If the monitor stops after PR creation but
+before the request, recovery does not submit it. Check for an existing review
+before requesting a missed one. Comment `@trtllm-review-agent please help review it`
+on the promotion PR to request one manually.
 
 Run only one **publishing** monitor per consumer repository/base/vendor. If
 multiple monitors share a canonical source branch, serialize their publications

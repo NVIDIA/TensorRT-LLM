@@ -20,7 +20,6 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 
 if __package__:
@@ -36,7 +35,8 @@ _LOG = logging.getLogger("vendor-bot")
 _STATE_FILE = "state.sqlite"
 _STOP = threading.Event()
 _HEARTBEAT_SECONDS = 30
-_REVIEW_HOST = "tensorrt-llm-review-bot.sc2-paas.nvidia.com"
+_REVIEW_URL = "https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/api/review"
+_REVIEW_TIMEOUT = 10
 _FEEDBACK_KEY = re.compile(r"<!-- vendor-bot-feedback:v1 ([0-9a-f]{64}) -->")
 _FEEDBACK_BASE = re.compile(r"<!-- vendor-bot-base:v1 ([^\s<>]+) -->")
 
@@ -67,8 +67,9 @@ def _summary(error: object) -> str:
         "GITHUB_ENTERPRISE_TOKEN",
         "INFERENCE_API_KEY",
     ):
-        if os.environ.get(name):
-            text = text.replace(os.environ[name], "[REDACTED]")
+        secret = os.environ.get(name, "").strip()
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
     text = re.sub(r"https?://[^\s/]+@", "https://[REDACTED]@", text)
     text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)", "[REDACTED]", text)
     text = re.sub(r"(?i)(authorization\s*[:=]\s*).+", r"\1[REDACTED]", text)
@@ -919,29 +920,52 @@ class Monitor:
         )
 
     def _request_agent_review(self, number: int) -> None:
-        """Request an advisory review once, without blocking promotion on service errors."""
+        """Make at most one advisory review request for a new promotion PR."""
         # The review API accepts only PR numbers in NVIDIA/TensorRT-LLM.
         key = os.environ.get("INFERENCE_API_KEY", "").strip()
         if not key or self.gh.consumer_repo.lower() != "nvidia/tensorrt-llm":
             return
+        if "\n" in key or "\r" in key:
+            _LOG.warning("PR #%d: review request skipped (invalid credential)", number)
+            return
+        # Disable curl configuration and pass the bearer header only through stdin.
         try:
-            with contextlib.closing(HTTPSConnection(_REVIEW_HOST, timeout=10)) as connection:
-                connection.request(
-                    "POST",
-                    "/api/review",
-                    body=json.dumps({"prs": [number]}),
-                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-                )
-                with connection.getresponse() as response:
-                    status = response.status
-        except (HTTPException, OSError, ValueError) as error:
-            # Do not log headers, response bodies, or exceptions that can contain credentials.
+            result = subprocess.run(
+                [
+                    "curl",
+                    "-q",
+                    "--silent",
+                    "--max-time",
+                    str(_REVIEW_TIMEOUT),
+                    "--output",
+                    os.devnull,
+                    "--write-out",
+                    "%{http_code}",
+                    "--header",
+                    "Content-Type: application/json",
+                    "--header",
+                    "@-",
+                    "--data",
+                    json.dumps({"prs": [number]}),
+                    _REVIEW_URL,
+                ],
+                input=f"Authorization: Bearer {key}\n",
+                env=manage._subprocess_environment(),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=_REVIEW_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
             _LOG.warning("PR #%d: review request failed (%s)", number, type(error).__name__)
             return
-        if 200 <= status < 300:
+        if result.returncode:
+            _LOG.warning("PR #%d: review request failed (curl exit %d)", number, result.returncode)
+        elif re.fullmatch(r"2[0-9]{2}", result.stdout):
             _LOG.info("PR #%d: requested agent review", number)
         else:
-            _LOG.warning("PR #%d: review request failed (HTTP %d)", number, status)
+            status = result.stdout if re.fullmatch(r"[0-9]{3}", result.stdout) else "unknown"
+            _LOG.warning("PR #%d: review request failed (HTTP %s)", number, status)
 
     def _publish(self, arguments: argparse.Namespace, plan: promote.Promotion) -> None:
         number = plan.number
@@ -1154,6 +1178,7 @@ def _initialize_workdir(path: Path) -> None:
         raise ValueError("Workdir must be owned by the current user.")
     result = subprocess.run(
         ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+        env=manage._subprocess_environment(),
         capture_output=True,
         text=True,
     )

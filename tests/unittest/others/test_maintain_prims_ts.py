@@ -16,7 +16,7 @@ import runpy
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock
 from urllib.parse import unquote
 
 import pytest
@@ -1401,9 +1401,25 @@ def test_upstream_main_rechecks_dev_before_valid_feedback(
     assert not world.prs
 
 
+@pytest.fixture
+def review_curl(world: World, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Intercept the review transport while keeping local Git operations real."""
+    monkeypatch.setenv("INFERENCE_API_KEY", " test-key ")
+    curl = Mock(return_value=subprocess.CompletedProcess(["curl"], 0, "202"))
+    run = subprocess.run
+
+    def dispatch(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        if command[0] == "curl":
+            return curl(command, **kwargs)
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    return curl
+
+
 @pytest.mark.parametrize("completed", [False, True])
 def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
-    world: World, completed: bool
+    world: World, completed: bool, review_curl: Mock
 ) -> None:
     _pin_upstream(world)
     args = world.args(upstream_pr=[], publish=True, auto_merge=True)
@@ -1422,6 +1438,7 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
             assert store.get("complete:17")
     resumed = m._make_plan(args, world)
     m._publish(args, world, resumed)
+    review_curl.assert_not_called()
     assert resumed.record == original_record
     assert len(world.prs) == len(world.comments) == 1
     assert not world.source_comments
@@ -1429,26 +1446,23 @@ def test_upstream_main_recovers_without_sqlite_and_preserves_proof(
 
 
 def test_bot_promotes_merged_upstream_pin_without_metadata(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, review_curl: Mock, caplog: pytest.LogCaptureFixture
 ) -> None:
     _pin_upstream(world)
-    monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
-    with patch.object(b, "HTTPSConnection", autospec=True) as connect:
-        connection = connect.return_value
-        connection.getresponse.return_value.__enter__.return_value.status = 202
-        with contextlib.closing(b.Store(":memory:")) as store:
-            b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
-        # A new monitor without the SQLite cache must not request a second review.
-        with contextlib.closing(b.Store(":memory:")) as store:
-            b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
-        connection.request.assert_called_once()
-        request = connection.request.call_args
-        assert request.args == ("POST", "/api/review")
-        assert json.loads(request.kwargs["body"]) == {"prs": [99]}
-        assert request.kwargs["headers"] == {
-            "Content-Type": "application/json",
-            "Authorization": "Bearer test-key",
-        }
+    review_curl.side_effect = subprocess.TimeoutExpired("curl", 10)
+    with contextlib.closing(b.Store(":memory:")) as store:
+        b.Monitor(_bot_args(world, publish=True), world, store).inspect(17)
+    review_curl.assert_called_once()
+    request = review_curl.call_args
+    command = request.args[0]
+    assert command[-1] == "https://tensorrt-llm-review-bot.sc2-paas.nvidia.com/api/review"
+    assert json.loads(command[command.index("--data") + 1]) == {"prs": [99]}
+    assert "Content-Type: application/json" in command and "@-" in command
+    assert "test-key" not in " ".join(command)
+    assert "INFERENCE_API_KEY" not in request.kwargs["env"]
+    assert request.kwargs["input"] == "Authorization: Bearer test-key\n"
+    assert request.kwargs["timeout"] == 10
+    assert "PR #99: review request failed (TimeoutExpired)" in caplog.text
     pr = world.prs[99]
     record = m._record_from_message(pr["auto_merge"]["commit_message"])
     assert record["version"] == 2
@@ -1752,6 +1766,8 @@ def test_cli_invalid_flags(flags: list[str], message: str, capfd: pytest.Capture
 
 
 def test_command_preserves_identity_and_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
+    assert "INFERENCE_API_KEY" not in m.vendor._git_environment(isolated=False)
     monkeypatch.setenv("GH_CONFIG_DIR", "/tmp/test-gh-config")
     monkeypatch.setenv("GIT_AUTHOR_NAME", "Real Maintainer")
     monkeypatch.setenv("GIT_DIR", "/unrelated/git")
@@ -1761,7 +1777,9 @@ def test_command_preserves_identity_and_config(monkeypatch: pytest.MonkeyPatch) 
         env = kwargs["env"]
         assert env["GH_CONFIG_DIR"] == "/tmp/test-gh-config"
         assert env["GIT_AUTHOR_NAME"] == "Real Maintainer"
-        assert env["GIT_LFS_SKIP_SMUDGE"] == "1"
+        assert "INFERENCE_API_KEY" not in env
+        if command[0] == "git":
+            assert env["GIT_LFS_SKIP_SMUDGE"] == "1"
         assert "GIT_DIR" not in env
         assert "GIT_LITERAL_PATHSPECS" not in env
         assert "shell" not in kwargs
@@ -1769,6 +1787,7 @@ def test_command_preserves_identity_and_config(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(m.subprocess, "run", run)
     assert m._run(["git", "status"]) == "ok"
+    assert m._run(["gh", "api", "user"]) == "ok"
 
 
 def test_metadata_missing_and_duplicate_rejected() -> None:
@@ -2424,7 +2443,7 @@ def test_recovery_rejects_changed_artifacts_without_writes(world: World, tamper:
     assert not any(call[0] in ("push", "commit", "worktree") for call in world.git_calls)
 
 
-def test_bot_cold_recovery_dry_run_and_superseded_history(world: World) -> None:
+def test_bot_cold_recovery_dry_run_and_superseded_history(world: World, review_curl: Mock) -> None:
     args = argparse.Namespace(
         migrate_canonical_branch_from=None,
         refresh_branch=[],
@@ -2453,3 +2472,4 @@ def test_bot_cold_recovery_dry_run_and_superseded_history(world: World) -> None:
     assert all(method == "GET" for method, _, _ in world.calls)
     assert not world.git_calls
     assert world.prs[99]["auto_merge"] is None
+    review_curl.assert_not_called()

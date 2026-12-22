@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -2595,10 +2596,15 @@ def test_monitor_revalidates_matching_until_committed_and_publishes_once_after_m
     monkeypatch.setattr(p, "_lock_at", lambda *args: reviewed)
     monkeypatch.setattr(p, "_check_current", lambda *args: None)
 
-    def publish(args, github, plan, *, on_created):
+    def publish(
+        args: argparse.Namespace,
+        github: p.GitHub,
+        plan: p.Promotion,
+        *,
+        on_created: Callable[[int], None] | None = None,
+    ) -> dict:
         publications.append(plan)
         assert plan.record["attribution"][reviewed.commit]["method"] == "same-edits"
-        on_created(8)
         return {"number": 8}
 
     original = gh.get
@@ -2632,24 +2638,33 @@ def test_monitor_revalidates_matching_until_committed_and_publishes_once_after_m
 def test_agent_review_requires_trtllm_and_a_key(
     monitor: b.Monitor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with patch.object(b, "HTTPSConnection") as connect:
+    with patch.object(b.subprocess, "run") as run:
         monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
         monitor._request_agent_review(8)  # The fixture targets another consumer repository.
         monitor.gh.consumer_repo = "NVIDIA/TensorRT-LLM"
         monkeypatch.delenv("INFERENCE_API_KEY")
         monitor._request_agent_review(8)
-        connect.assert_not_called()
+        run.assert_not_called()
 
 
-def test_agent_review_failure_is_nonfatal_and_redacts_credentials(
-    monitor: b.Monitor, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("status", ["202", "503"])
+def test_agent_review_logs_only_safe_status(
+    monitor: b.Monitor,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status: str,
 ) -> None:
     monitor.gh.consumer_repo = "NVIDIA/TensorRT-LLM"
     monkeypatch.setenv("INFERENCE_API_KEY", "private-review-token")
-    with patch.object(b, "HTTPSConnection") as connect:
-        connect.return_value.request.side_effect = TimeoutError("private-review-token")
+    caplog.set_level(logging.DEBUG, logger="vendor-bot")
+    with patch.object(b.subprocess, "run") as run:
+        run.return_value = subprocess.CompletedProcess(["curl"], 0, status, "private-review-token")
         monitor._request_agent_review(8)
-    assert "PR #8: review request failed" in caplog.text
+        run.assert_called_once()
+    if status == "202":
+        assert "PR #8: requested agent review" in caplog.text
+    else:
+        assert "PR #8: review request failed (HTTP 503)" in caplog.text
     assert "private-review-token" not in caplog.text
 
 
@@ -2723,9 +2738,14 @@ def test_old_promotion_messages_remain_readable() -> None:
     assert normalized["upstream_repository"] == "flashinfer-ai/flashinfer"
 
 
-def test_workdir_locks_and_refuses_unrelated_data(tmp_path: Path) -> None:
+def test_workdir_locks_and_refuses_unrelated_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workdir = tmp_path / "state"
-    b._initialize_workdir(workdir)
+    monkeypatch.setenv("INFERENCE_API_KEY", "test-key")
+    with patch.object(b.subprocess, "run", wraps=subprocess.run) as run:
+        b._initialize_workdir(workdir)
+        assert "INFERENCE_API_KEY" not in run.call_args.kwargs["env"]
     with b._locked(workdir):
         assert b._running(workdir)
         with pytest.raises(ValueError, match="already owns"):
@@ -3221,7 +3241,7 @@ def test_log_and_status_errors_redact_secrets_and_yaml_excerpts(
 ) -> None:
     caplog.set_level(logging.INFO, logger="vendor-bot")
     monkeypatch.setenv("GH_TOKEN", "private-environment-token")
-    monkeypatch.setenv("INFERENCE_API_KEY", "private-review-token")
+    monkeypatch.setenv("INFERENCE_API_KEY", " private-review-token ")
     detail = (
         "fetch failed https://user:password@example.invalid/repo "
         "private-environment-token private-review-token ghp_123456789 github_pat_abcdef\n"
