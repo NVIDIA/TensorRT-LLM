@@ -6099,6 +6099,16 @@
     "MoeWarmupPlacementConfig": {
       "additionalProperties": false,
       "description": "Expert placement learned online from a server's own traffic, in bounded swap rounds.\n\nThe MoE layers stay static load-balancer layers: with ``num_slots`` equal to the expert count\neach expert keeps one slot, and extra slots per rank get copies of the hottest experts (no\n``initial_global_assignments``). From ``start_step`` on, per-layer expert\ncounters run on the GPU over the live rows of real requests; at ``start_step + k *\ninterval_steps`` a round swaps slots between heavy and light ranks, at most\n``max_moved_fraction`` of a layer's slots (moved GPU to GPU, in place); after\n``max_migrations`` rounds the placement is frozen. Steps are the executor's forward steps.\nWith ``decay < 1``, a large ``max_migrations`` and ``min_pos >= 2`` the placement keeps\nfollowing the served decode traffic. Outputs equal those of any other placement except for\nthe order of sums across EP ranks.",
+      "if": {
+        "properties": {
+          "cost_target_batch_size": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cost_target_batch_size"
+        ]
+      },
       "properties": {
         "cost_target_batch_size": {
           "anyOf": [
@@ -6112,7 +6122,7 @@
             }
           ],
           "default": null,
-          "description": "Steady-state requests per EP rank for the last initial cost planning round. Each pass uses at least this many requests times its rows per request. None uses measured rows only. This setting does not affect sampling or migration thresholds.",
+          "description": "Requires planner='cost'. Set a lower bound in requests per EP rank only for round max_migrations of the initial adaptation. None uses measured rows. An earlier deadline can freeze placement before this round. A deadline without fresh rows skips planning. The target never applies during re-adaptation. Main uses one plus the draft length of rank zero's last counted forward. Other passes use their registered rows per request. Leave unset if draft length varies or steady load is unknown. An excessive target can increase migration work. Route counters and migration thresholds stay unchanged.",
           "status": "prototype",
           "title": "Cost Target Batch Size"
         },
@@ -6214,7 +6224,7 @@
         },
         "planner": {
           "default": "lpt",
-          "description": "Weigh each expert by its counted routes (lpt), or by its modelled MegaMoE cost (active experts and routed rows per rank; better at EP16 / EP32).",
+          "description": "LPT uses route counts. Cost estimates MegaMoE work from active experts and routed picks. On SM103, cost automatically uses a 256-row model tile from 512 planning rows per rank in each pass, even without a target.",
           "enum": [
             "lpt",
             "cost"
@@ -6244,6 +6254,16 @@
         "start_step",
         "interval_steps"
       ],
+      "then": {
+        "properties": {
+          "planner": {
+            "const": "cost"
+          }
+        },
+        "required": [
+          "planner"
+        ]
+      },
       "title": "MoeWarmupPlacementConfig",
       "type": "object"
     },

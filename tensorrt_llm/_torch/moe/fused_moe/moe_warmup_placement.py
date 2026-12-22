@@ -46,13 +46,11 @@ decode step never counts) the placement follows the served decode traffic for th
 ``count_every_steps`` then counts one forward in that many, to keep the per-step host work of the
 row masks small.
 
-Hot-expert copies: a layer with extra slots (``num_slots = experts + ep_size * x``, no assignments)
-keeps copies of experts, never two copies of an expert on one rank. A round first moves its copies
-towards ``target_copies`` (``plan_layer_copy_moves``, one slot of the budget each, a swap two): hot
-experts get copies while that lowers the slowest rank, the other extra slots hold copies of the
-coldest experts, so the copies follow the hot experts and cost little elsewhere. A copy carries all
-of its expert's bytes, so any copy gives the same bits; the backend spreads an expert's picks over
-its copies.
+Hot-expert copies: a layer with extra slots keeps at most one copy of each expert per rank.
+A copy move consumes one slot of the budget. A swap consumes two.
+Hot experts get copies while that lowers the predicted peak load.
+The tile model assigns spare slots by marginal cost. Other planners give them to the coldest experts.
+Each copy carries the same expert weights. The backend spreads each expert's picks over its copies.
 
 Row passes: a layer registers under the row space of its MoE input (``"main"``: the step's tokens).
 A drafter whose MoE routes its own rows registers under its pass with ``rows_per_request`` (a DSpark
@@ -103,8 +101,17 @@ _COUNTER_HALVING_AT = 1 << 30
 
 # A copy's weight from its expected load (``_replica_inputs``).
 _Weight = Callable[[np.ndarray], np.ndarray]
-# planner="cost": (us per active expert, us per routed pick, rows per forward of each row pass).
-_CostInputs = Tuple[float, float, Dict[int, float]]
+
+
+class _PassCost(NamedTuple):
+    """EP-wide planning rows and the cost model shared by all layers of one pass."""
+
+    rows: float
+    weight: _Weight
+    tile_n: int
+
+
+_CostInputs = dict[int, _PassCost]
 
 # Per-slot parameters (leading dim = local slots) a migration moves: what the NVFP4 quantization
 # methods register per expert, the per-expert activation constants, plus MegaMoE's packed weights.
@@ -342,6 +349,12 @@ def rank_loads(load: np.ndarray, slot_expert: Sequence[int], slots_per_rank: int
 # tail arrival over (active experts, routed picks) per rank, in us, fitted on DEP16 / DEP32 GB300.
 _COST_COEFFS = {16: (1.95, 0.0139), 32: (1.15, 0.0166)}
 
+# DeepSeek-V4.1 Flash on GB300, EP16. These planning parameters form one heuristic.
+# The 256-row cost unit can span two 128-row token blocks of the static MegaMoE tactic.
+# It does not specify the kernel tile shape or use the EP-specific slopes above.
+_SM103_MIN_ROWS_PER_RANK = 512.0
+_SM103_TILE_COST = (256, 5.0, 0.014, 0.15)  # rows, us per tile, us per pick, relative deviation
+
 
 def cost_coeffs(ep_size: int) -> Tuple[float, float]:
     """(us per active expert, us per routed pick) of the nearest fitted EP width (log scale)."""
@@ -349,11 +362,11 @@ def cost_coeffs(ep_size: int) -> Tuple[float, float]:
     return _COST_COEFFS[near]
 
 
-def _tile_cost_params(rows_per_step: float = 0.0) -> Tuple[int, float, float, float]:
-    """Return tile width, microseconds per tile and per pick, and relative load deviation."""
-    if rows_per_step >= 512.0 and get_sm_version() == 103:
-        return 256, 5.0, 0.014, 0.15
-    return 0, 0.0, 0.0, 0.15
+def _tile_cost_params(sm: int, rows_per_rank: float) -> tuple[int, float, float, float]:
+    """Select the high-load model for one pass. Zero width selects the active-expert model."""
+    if sm == 103 and rows_per_rank >= _SM103_MIN_ROWS_PER_RANK:
+        return _SM103_TILE_COST
+    return 0, 0.0, 0.0, 0.0
 
 
 def _expected_tiles(lam: np.ndarray, tile_n: int, cv: float) -> np.ndarray:
@@ -401,24 +414,18 @@ def _expected_tiles(lam: np.ndarray, tile_n: int, cv: float) -> np.ndarray:
     return result
 
 
-def _tile_weight_fn(a: float, b: float, rows_per_step: float = 0.0) -> _Weight:
-    """Select the weight for one copy from the rows per rank of its pass."""
-    tile_n, per_tile, per_pick, cv = _tile_cost_params(rows_per_step)
+def _tile_weight_fn(a: float, b: float, params: tuple[int, float, float, float]) -> _Weight:
+    """Select the weight for one copy from the cost parameters of its pass."""
+    tile_n, per_tile, per_pick, cv = params
     if tile_n:
         return lambda x: per_tile * _expected_tiles(x, tile_n, cv) + per_pick * x
     return lambda x: a * -np.expm1(-x) + b * x
 
 
-def expert_cost(
-    load: np.ndarray, top_k: int, rows: float, a: float, b: float, ep_size: int = 1
-) -> np.ndarray:
+def expert_cost(load: np.ndarray, top_k: int, cost: _PassCost) -> np.ndarray:
     """Estimate expert costs from EP-wide rows and each expert's share of the picks."""
-    load = np.asarray(load, dtype=np.float64)
-    total = load.sum()
-    if total <= 0 or rows <= 0:
-        return np.zeros_like(load)
-    lam = load / total * (top_k * rows)
-    return _tile_weight_fn(a, b, rows / ep_size)(lam)
+    lam, weight, _ = _replica_inputs(load, top_k, cost)
+    return weight(lam)
 
 
 # ----------------------------------------------------------------------------------- transfers
@@ -520,17 +527,15 @@ def copy_transfers(
 
 
 def _replica_inputs(
-    load: np.ndarray, top_k: int, cost: Optional[_CostInputs], row_space: int, ep_size: int = 1
-) -> Tuple[np.ndarray, _Weight]:
-    """(per-expert expected load, weight of a copy's share) of a layer with copies: with the cost
-    planner the expected picks per forward and the modelled cost, else the counted picks."""
+    load: np.ndarray, top_k: int, cost: Optional[_PassCost]
+) -> tuple[np.ndarray, _Weight, bool]:
+    """Return the expected picks, copy weight and spare-slot policy for this pass."""
     load = np.asarray(load, dtype=np.float64)
     if cost is None:
-        return load, (lambda lam: np.asarray(lam, dtype=np.float64))
-    a, b, fwd_rows = cost
-    total, rows = load.sum(), fwd_rows[row_space]
-    lam = load / total * (top_k * rows) if total > 0 and rows > 0 else np.zeros_like(load)
-    return lam, _tile_weight_fn(a, b, rows / ep_size)
+        return load, (lambda lam: np.asarray(lam, dtype=np.float64)), False
+    total = load.sum()
+    lam = load / total * (top_k * cost.rows) if total > 0 and cost.rows > 0 else np.zeros_like(load)
+    return lam, cost.weight, cost.tile_n > 0
 
 
 def _replica_excess(
@@ -547,11 +552,12 @@ def _replica_excess(
 
 
 def target_copies(
-    lam: np.ndarray, weight: _Weight, ep_size: int, total_slots: int, rows_per_step: float = 0.0
+    lam: np.ndarray, weight: _Weight, ep_size: int, total_slots: int, *, tile_aware: bool
 ) -> np.ndarray:
-    """Copies per expert of a layer with extra slots: the expert with the heaviest copy gets one more
-    while that lowers max(mean rank load, heaviest copy); the slots left over hold second copies of
-    the coldest experts. The tile model assigns spare slots by marginal cost instead."""
+    """Split the heaviest copy while this lowers the larger of mean rank load and peak copy cost.
+
+    The tile model assigns spare slots by marginal cost. Otherwise, the coldest experts get extra copies.
+    """
     lam = np.asarray(lam, dtype=np.float64)
     copies = np.ones(lam.size, dtype=np.int64)
     per_copy = np.array(weight(lam), dtype=np.float64, copy=True)
@@ -570,7 +576,7 @@ def target_copies(
         copies[h] += 1
         total, bound = new_total, new_bound
     left = total_slots - int(copies.sum())
-    if left and _tile_cost_params(rows_per_step)[0]:
+    if left and tile_aware:
         # Splitting a light expert can waste a tile. Prefer heavier copies at similar cost.
         next_weight = weight(lam / (copies + 1))
         for _ in range(left):
@@ -596,7 +602,8 @@ def plan_layer_copy_moves(
     slots_per_rank: int,
     weight: _Weight,
     max_moves: int,
-    rows_per_step: float = 0.0,
+    *,
+    tile_aware: bool,
 ) -> Tuple[List[int], int]:
     """Churn-bounded re-choice of the copies of a layer with extra slots -> (slot -> expert list,
     moves). A move turns a slot of an expert with more copies than ``target_copies`` gives it into a
@@ -607,7 +614,7 @@ def plan_layer_copy_moves(
     lam = np.asarray(lam, dtype=np.float64)
     ranks = se.size // slots_per_rank
     rank_of = np.arange(se.size) // slots_per_rank
-    target = target_copies(lam, weight, ranks, se.size, rows_per_step)
+    target = target_copies(lam, weight, ranks, se.size, tile_aware=tile_aware)
     copies = np.bincount(se, minlength=lam.size)
     holds = np.zeros((ranks, lam.size), dtype=bool)
     holds[rank_of, se] = True
@@ -1108,12 +1115,12 @@ class WarmupPlacementController:
             ):
                 self._post_freeze_rows.append(real_rows_of(requests, draft_len))
             return
-        # on_step plans before the next forward, using the last observed draft length.
-        self._draft_len = int(draft_len or 0)
         if self._step % self.settings.count_every_steps:
             for bound in self._bounds:
                 bound.fill_(0)
             return
+        # The next round uses the draft length of the last counted forward.
+        self._draft_len = int(draft_len or 0)
         gens = [req for req in requests.generation_requests if not req.is_dummy]
         has_ctx = any(not req.is_dummy for req in requests.context_requests)
         live = {0: real_rows_of(requests, draft_len)}
@@ -1328,15 +1335,13 @@ class WarmupPlacementController:
                     continue
                 next_prob[layer.index] = cur_prob
                 spr = layer.slots_per_rank
+                pass_cost = cost[layer.row_space] if cost is not None else None
                 if layer.replicated:
-                    lam, weight = _replica_inputs(
-                        load, layer.top_k, cost, layer.row_space, self.ep_size
-                    )
-                    rows_per_step = cost[2][layer.row_space] / self.ep_size if cost else 0.0
+                    lam, weight, tile_aware = _replica_inputs(load, layer.top_k, pass_cost)
                     # Copy moves take one slot of the round's budget each, swaps two.
                     budget = 2 * self._max_swaps(layer)
                     chosen, moves = plan_layer_copy_moves(
-                        lam, layer.assign, spr, weight, budget, rows_per_step
+                        lam, layer.assign, spr, weight, budget, tile_aware=tile_aware
                     )
                     copies = np.bincount(chosen, minlength=layer.num_experts)
                     slot_weight = weight(lam[chosen] / copies[chosen])
@@ -1351,11 +1356,8 @@ class WarmupPlacementController:
                     before += _replica_excess(lam, layer.assign, spr, weight)
                     after += _replica_excess(lam, new, spr, weight)
                     continue
-                if cost is not None:
-                    a, b, fwd_rows = cost
-                    load = expert_cost(
-                        load, layer.top_k, fwd_rows[layer.row_space], a, b, self.ep_size
-                    )
+                if pass_cost is not None:
+                    load = expert_cost(load, layer.top_k, pass_cost)
                 new, _ = plan_layer_swaps(
                     load[layer.assign],
                     layer.assign,
@@ -1443,9 +1445,11 @@ class WarmupPlacementController:
         return int(self.settings.max_moved_fraction * len(layer.assign)) // 2
 
     def _cost_inputs(self, step: int, glob: np.ndarray) -> _CostInputs:
-        """planner="cost": (a, b, rows per forward over the EP group for each row pass): the mean
-        live rows of each rank's last counted forwards, summed over the ranks; without any, the
-        counted rows per counted step. Collective on the EP group."""
+        """Reduce mean live rows over EP ranks and select one cost model per pass.
+
+        Without live rows, use counted rows per step. Only initial round max_migrations
+        can raise the estimate to the configured target. The measured counters stay unchanged.
+        """
         from mpi4py import MPI
 
         a, b = cost_coeffs(self.ep_size)
@@ -1460,7 +1464,8 @@ class WarmupPlacementController:
         final_initial_round = (
             self.migrations_done == self.settings.max_migrations - 1 and self._readapt_count == 0
         )
-        rows = {}
+        sm = get_sm_version()
+        costs = {}
         for i, pid in enumerate(pids):
             fwd = float(total[i])
             if fwd <= 0:
@@ -1473,14 +1478,16 @@ class WarmupPlacementController:
                 rpr = 1 + self._draft_len if pid == 0 else self._rows_per_request[pid]
                 assert rpr is not None
                 fwd = max(fwd, float(target * rpr * self.ep_size))
-            rows[pid] = fwd
+            params = _tile_cost_params(sm, fwd / self.ep_size)
+            costs[pid] = _PassCost(fwd, _tile_weight_fn(a, b, params), params[0])
         if self.ep_rank == 0:
-            tile_widths = {p: _tile_cost_params(r / self.ep_size)[0] for p, r in rows.items()}
+            rows = {p: c.rows for p, c in costs.items()}
+            tile_widths = {p: c.tile_n for p, c in costs.items()}
             logger.info(
                 f"{_LOG} step {step}: cost planner a {a:g} us/expert, b {b:g} us/pick, rows per "
                 f"forward over EP{self.ep_size}: {rows}, tile_n by pass: {tile_widths}"
             )
-        return a, b, rows
+        return costs
 
     def _check_movable(self, step: int) -> None:
         """Once, collectively: a layer whose per-slot state some EP rank cannot move keeps its

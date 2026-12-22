@@ -1571,11 +1571,19 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
             (
                 {
                     "num_slots": 288,
-                    "warmup_placement": {**_WARMUP_PLACEMENT, "cost_target_batch_size": target},
+                    "warmup_placement": {**_WARMUP_PLACEMENT, **options},
                 },
                 valid,
             )
-            for target, valid in [(0, False), (2**31 - 1, True), (2**31, False), (10**400, False)]
+            for options, valid in [
+                ({"cost_target_batch_size": None}, True),
+                ({"cost_target_batch_size": 512}, False),
+                ({"planner": "lpt", "cost_target_batch_size": 512}, False),
+                ({"planner": "cost", "cost_target_batch_size": 0}, False),
+                ({"planner": "cost", "cost_target_batch_size": 2**31 - 1}, True),
+                ({"planner": "cost", "cost_target_batch_size": 2**31}, False),
+                ({"planner": "cost", "cost_target_batch_size": 10**400}, False),
+            ]
         ],
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "decay": 0}}, False),
         ({"num_slots": 288, "warmup_placement": {**_WARMUP_PLACEMENT, "step_ema": 1.0}}, False),
