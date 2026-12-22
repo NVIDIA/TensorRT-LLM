@@ -430,6 +430,20 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
                 "ranks_per_cfg_group or derive _vae_ranks from the mesh."
             )
 
+    @staticmethod
+    def create_process_group(ranks: list[int]) -> ProcessGroup | int:
+        """Create a world-collective subgroup with the default group's CUDA policy.
+
+        All WORLD ranks call this, including ranks outside the subgroup.
+
+        Args:
+            ranks: Global ranks in the subgroup, in group-rank order.
+
+        Returns:
+            The process group, or PyTorch's nonmember sentinel on excluded ranks.
+        """
+        return new_process_group(ranks=ranks, use_local_synchronization=False)
+
     def _build_vae_group(self) -> None:
         """Create the process group used by parallel VAE."""
         if self.parallel_vae_size <= 1:
@@ -440,14 +454,14 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
         # use_local_synchronization=False since new_group is world-collective, so every
         # rank (including non-VAE ranks) must participate or the next world-wide
         # collective deadlocks.
-        pg = new_process_group(self._vae_ranks, use_local_synchronization=False)
+        pg = self.create_process_group(self._vae_ranks)
         if self._rank in self._vae_ranks:
             self._vae_group = pg
 
         adj_groups: list[Optional[ProcessGroup]] = [None] * (self.parallel_vae_size - 1)
         for i in range(self.parallel_vae_size - 1):
             ranks = [self._vae_ranks[i], self._vae_ranks[i + 1]]
-            pg = new_process_group(ranks, use_local_synchronization=False)
+            pg = self.create_process_group(ranks)
             if self._rank in ranks:
                 adj_groups[i] = pg
         if self._rank in self._vae_ranks:
