@@ -30,6 +30,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancerIterContext,
 )
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     _ENCODER_SOURCE_SEQ_LENS,
     EncoderCUDAGraphRunner,
@@ -38,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     MultiItemCaptureSkip,
     MultiItemEncoderKey,
 )
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
 from tensorrt_llm._torch.utils import torch_multi_arange, with_model_extra_attrs
 from tensorrt_llm._utils import maybe_pin_memory, nvtx_range, prefer_pinned
@@ -762,12 +764,16 @@ class EncoderRunner(EncoderMixin, ScheduledModelRunner):
             dtype=torch.int,
             pin_memory=prefer_pinned(),
         )
-        self._buffers.input_ids_cuda[:actual_num_tokens].copy_(input_ids_cpu, non_blocking=True)
-        self._buffers.position_ids_cuda[:actual_num_tokens].copy_(position_ids, non_blocking=True)
-        return {
-            "input_ids": self._buffers.input_ids_cuda[:actual_num_tokens],
-            "position_ids": self._buffers.position_ids_cuda[:actual_num_tokens].unsqueeze(0),
-        }
+        input_ids_cuda = self._buffers.input_ids_cuda[:actual_num_tokens]
+        position_ids_cuda = self._buffers.position_ids_cuda[:actual_num_tokens]
+        device_copy.copy(CopySite.ENCODER_INPUT_IDS, input_ids_cuda, input_ids_cpu)
+        position_site = (
+            CopySite.ENCODER_POSITION_IDS_D2D
+            if position_ids.is_cuda
+            else CopySite.ENCODER_POSITION_IDS
+        )
+        device_copy.copy(position_site, position_ids_cuda, position_ids)
+        return {"input_ids": input_ids_cuda, "position_ids": position_ids_cuda.unsqueeze(0)}
 
     def _reject_unsupported_model_inputs(self, model_inputs: dict[str, Any]) -> None:
         reserved_inputs = model_inputs.keys() & ENCODER_RUNNER_MANAGED_INPUTS
