@@ -479,14 +479,15 @@ allowed, but the options below that involve the host tier then have no effect.
 `disk_prefetch_num_reqs` starts copying the disk-resident prefix blocks of that many queued context
 requests to host memory ahead of time (0 disables it; it requires block reuse).
 
-Four prototype options reduce the cost of disk I/O. The first three are off by default:
+Five prototype options reduce the cost of disk I/O. Four of them are off by default:
 
 | Option | Effect |
 |---|---|
-| `disk_io_threads` | Runs disk reads and writes on this many worker threads instead of in a CUDA host callback, so several transfers proceed at once and a restore does not wait behind an eviction write. Reads are served first, then eviction writes, then background (write-through) writes; a write that has waited too long is served ahead of that order. Range 0-256. |
+| `disk_io_threads` | Runs disk reads and writes on this many worker threads instead of in a CUDA host callback, so several transfers proceed at once and a restore does not wait behind an eviction write. Reads are served first, then eviction writes, then background (write-through) writes; a write that has waited too long is served ahead of that order. Range 0-256. The optional environment variable `TLLM_KV_DISK_IO_MAX_WRITE_THREADS` (non-negative integer, default `0` = unlimited) caps concurrent disk writers so reads keep dedicated workers. |
 | `disk_keep_copy_after_restore` | When a block is restored from disk, its disk copy is kept. If the block is evicted to disk again, it takes that copy back instead of being written again. |
 | `disk_write_through` | When a block is evicted from GPU to host memory, it is also copied to disk in the background, so its later host-to-disk eviction writes nothing. These copies use free disk space only: on a full disk the copy is skipped and the block is written when it is evicted, as without this option. If the block is evicted to disk while its copy is still being written, the eviction takes the copy and waits for that write, which then runs ahead of other background writes, instead of writing the block again. Requires `disk_io_threads` > 0 and a host tier (`host_cache_size` > 0); without a host tier it is turned off with a warning. |
 | `disk_protected_copy_fraction` | Share of the disk tier, 0.0-1.0 (default 1.0), that the copies kept by the two options above may hold ahead of blocks whose only copy is on disk. See below. |
+| `disk_write_behind_mib` | Process-wide host memory budget, in MiB (0 to 1,048,576; default 0 = disabled), for asynchronous disk write-behind staging. Evictions from host memory to disk copy pages into staged host buffers so host slots can be reused without waiting for disk writes to finish. The first positive value sets the process cap; later positive instances share it up to `min(declared, cap)`, while instances with `0` bypass write-behind. Requires `disk_cache_size` > 0, `disk_io_threads` > 0, and an explicit non-negative `host_cache_size`. |
 
 `disk_keep_copy_after_restore` and `disk_write_through` are independent; either can be used alone. They act
 only on blocks that are fully computed and reusable, so they have no effect when block reuse is disabled.

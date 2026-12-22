@@ -72,7 +72,9 @@ from tensorrt_llm.llmapi.utils import \
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
-from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (CorruptedError,
+                                                      OutOfPagesError,
+                                                      poison_reason)
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import \
     host_profiler_context
 
@@ -1643,6 +1645,13 @@ class PyExecutor:
             and self.kv_cache_manager.inforward_snapshot_rows > 0)
         cross_kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        self._check_kv_cache_disk_poison = any(
+            isinstance(manager, KVCacheManagerV2)
+            and getattr(manager, "has_disk_tier", False) for manager in (
+                self.kv_cache_manager,
+                self.draft_kv_cache_manager,
+                cross_kv_cache_manager,
+            ))
         self.track_unique_tokens = self._should_track_unique_tokens(
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
@@ -15293,12 +15302,24 @@ class PyExecutor:
         """Apply sampled results and route sampling errors to the executor."""
         try:
             self.sampler.update_requests(sample_state, resource_manager)
+            if getattr(self, "_check_kv_cache_disk_poison", False):
+                reason = poison_reason()
+                if reason is not None:
+                    raise CorruptedError(
+                        f"KV cache manager is poisoned: {reason}")
             failing = self._nonfinite_failing_ids(sample_state)
             for request in sample_state.requests if failing else ():
                 if request.py_request_id in failing:
                     request.py_nonfinite_logits = True
             self._accumulate_spec_dec_stats(sample_state)
+        except CorruptedError:
+            raise
         except Exception as e:
+            if getattr(self, "_check_kv_cache_disk_poison", False):
+                reason = poison_reason()
+                if reason is not None:
+                    raise CorruptedError(
+                        f"KV cache manager is poisoned: {reason}") from e
             traceback.print_exc()
             error_msg = str(e)
             logger.error(f"Encountered an error in sampling: {error_msg}")
