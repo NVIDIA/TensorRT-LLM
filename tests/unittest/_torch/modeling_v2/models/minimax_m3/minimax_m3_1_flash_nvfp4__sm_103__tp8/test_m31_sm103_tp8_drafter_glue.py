@@ -85,6 +85,15 @@ def _advance_case(n, width, page, block, seed):
     )
 
 
+def _v2_pool(page, layers=2, pages=4):
+    """A bound draft pool as KVCacheManagerV2 hands it out: one contiguous view per layer, from that layer's own base
+    to the pool's end, so the layers' page counts differ (the page ids in use are below every layer's count)."""
+    return [
+        torch.zeros(pages + layers - 1 - i, 2, 1, page, 128, dtype=torch.bfloat16, device="cuda")
+        for i in range(layers)
+    ]
+
+
 class _StoreDrafter:
     """The drafter attributes the fused context store's support check reads (one KV head, head_dim 128, NeoX RoPE over
     the whole head)."""
@@ -142,9 +151,7 @@ def test_prep_fold_matches_the_stock_advance(n):
     adv.enable_wide_advance(True)
     width, page, block = 4096, 32, 7
     dm = _StoreDrafter()
-    kv_buf = [
-        torch.zeros(4, 2, 1, page, 128, dtype=torch.bfloat16, device="cuda") for _ in range(2)
-    ]
+    kv_buf = _v2_pool(page)
     kw = dict(seq_len_value=block + 1)
 
     a = _advance_case(n, width, page, block, seed=10 + n)
@@ -205,18 +212,28 @@ def test_early_prep_fold_declines_where_the_store_would():
     prep = glue.DrafterPrep(embed_type=type(None))
     prep._side = torch.cuda.Stream()
     good = [torch.zeros(4, 2, 1, page, 128, dtype=torch.bfloat16, device="cuda")]
+    assert store.ctx_store_decline(_StoreDrafter(), _v2_pool(page)) is None
     unsupported = _StoreDrafter()
     unsupported._is_neox = False
-    cases = [
-        (_StoreDrafter(), None),  # no draft pool
-        (unsupported, good),  # a drafter the store kernel does not reproduce
-        (_StoreDrafter(), [good[0].float()]),  # a pool dtype the store does not write
+    other_page = [
+        good[0],
+        torch.zeros(8, 2, 1, page // 2, 128, dtype=torch.bfloat16, device="cuda"),
     ]
-    for dm, kv_buf in cases:
+    cases = [
+        (_StoreDrafter(), None, None),  # no draft pool
+        (unsupported, good, "NeoX"),  # a drafter the store kernel does not reproduce
+        (
+            _StoreDrafter(),
+            [good[0].float()],
+            "torch.float32 cache",
+        ),  # a pool dtype the store does not write
+        (_StoreDrafter(), other_page, "page layout"),  # layers that differ in page layout
+    ]
+    for dm, kv_buf, why in cases:
         c = _advance_case(1, width, page, block, seed=5)
         before = (c.ctx_len.clone(), c.read.clone(), c.seq_lens.clone())
         if kv_buf is not None:
-            assert not store.ctx_store_supported(dm, kv_buf)
+            assert why in store.ctx_store_decline(dm, kv_buf)
         got = prep.fold(
             *_fold_args(c),
             seq_lens=c.seq_lens,
@@ -251,6 +268,54 @@ def test_early_prep_fold_declines_where_the_store_would():
                 early=(_StoreDrafter(), fresh),
             )  # fmt: skip
     assert got is None
+
+
+@pytest.mark.parametrize("columns", ["given", "from_counts"])
+def test_fused_ctx_store_on_a_v2_pool_is_the_stock_store(columns):
+    """The fused context store on a bound pool whose per-layer views differ in page count (KVCacheManagerV2's) writes
+    what the stock store writes, bit for bit, in every layer, and nothing past the pages in use; the stock path is
+    precompute_context_kv + the accept mask + DFlashWorker._store_context_kv_paged on the family test's tiny drafter
+    (MiniMax's partial RoPE)."""
+    from _torch.modeling_v2.models.minimax_m3.ops.dspark import (
+        test_modeling_v2_dspark_ctx_store as fam,
+    )
+
+    store = _mod("ops.spec_decode.dspark_ctx_store")
+    model = fam._drafter(0.5)
+    for seed in range(2):
+        c = fam._case(3, 8, seed, placeholder=True)
+
+        def pool():
+            return [
+                torch.full(
+                    (c["pages"] + fam.LAYERS - 1 - i, 2, fam.KV_HEADS, fam.PAGE, fam.HEAD_DIM),
+                    7.0,
+                    device="cuda",
+                ).bfloat16()
+                for i in range(fam.LAYERS)
+            ]
+
+        ref, got = pool(), pool()
+        assert store.ctx_store_decline(model, got) is None
+        fam._stock(model, c, ref)
+        kwargs = {}
+        if columns == "from_counts":
+            kwargs["capacity_counts"] = torch.full(
+                (c["rows_total"],), c["ppr"], dtype=torch.int64, device="cuda"
+            )
+        cols = c["cols"] if columns == "given" else None
+        assert store.fused_ctx_store(
+            model, c["proj"], c["pos"], c["nacc"], c["rows"], cols, c["table"], got, c["kp1"], **kwargs
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        keep = fam._single_writer(c)
+        for layer in range(fam.LAYERS):
+            used = slice(0, c["pages"])
+            a, b = ref[layer].view(torch.int16), got[layer].view(torch.int16)
+            assert torch.equal(a[used][keep[layer]], b[used][keep[layer]]), (
+                f"seed {seed} layer {layer}"
+            )
+            assert torch.equal(a[c["pages"] :], b[c["pages"] :])
 
 
 def test_step_inputs_residual_copy():

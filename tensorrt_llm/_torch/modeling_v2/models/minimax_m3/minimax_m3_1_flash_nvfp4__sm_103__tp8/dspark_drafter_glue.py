@@ -217,13 +217,19 @@ class DrafterPrep:
         state); (context lengths, True, join), or None (nothing launched)."""
         self._idx = None
         draft_model, kv_buf = early
-        if (
-            self._side is None
-            or kv_buf is None
-            or block_counts.dtype != torch.int64
-            or not _ctx_store.ctx_store_supported(draft_model, kv_buf)
-            or _ctx_store._cache_arg(kv_buf) is None
-        ):
+        if self._side is None:
+            return None
+        why = (
+            "no draft pool"
+            if kv_buf is None
+            else "the block-table capacities are not int64"
+            if block_counts.dtype != torch.int64
+            else _ctx_store.ctx_store_decline(draft_model, kv_buf)
+        )
+        if why is None and _ctx_store._cache_arg(kv_buf) is None:
+            why = "the draft pool's layer address array is first seen inside a CUDA graph capture"
+        if why is not None:
+            _ctx_store.log_decline("drafter context advance on a side stream", why)
             return None
         side = self._side
         main = torch.cuda.current_stream()
@@ -469,13 +475,21 @@ class PrepOverlap:
             return
         buf = getattr(worker, "_ctx_kv_buf", None)
         kv = (
-            self._kv
-            and bool(getattr(worker, "_ctx_paged", False))
-            and buf is not None
-            and buf[0].dtype == fc.weight.dtype
-            and getattr(draft_model, "_fused_kv_weight", None) is not None
-            and _ctx_store.ctx_store_supported(draft_model, buf)
-        )
+            self._kv and buf is not None
+        )  # the draft pool binds at the drafter's first forward, after this
+        if kv:
+            why = (
+                "the drafter context cache is not paged"
+                if not getattr(worker, "_ctx_paged", False)
+                else f"a {buf[0].dtype} draft pool under a {fc.weight.dtype} fc"
+                if buf[0].dtype != fc.weight.dtype
+                else "the drafter's fused K / V weight is not built"
+                if getattr(draft_model, "_fused_kv_weight", None) is None
+                else _ctx_store.ctx_store_decline(draft_model, buf)
+            )
+            if why is not None:
+                _ctx_store.log_decline("context K / V GEMM + k_norm on the side stream", why)
+                kv = False
         self._step = _StepOverlap(self._side, draft_model, shard, rows, kv, self._split).start()
         _log_once("overlap", "drafter prep on a side stream beside the verify")
 

@@ -308,34 +308,63 @@ def _rotary_dim(draft_model, hd: int) -> int:
     return rot
 
 
-def ctx_store_supported(draft_model, kv_buf) -> bool:
-    """Whether this drafter's context store is one the kernel reproduces: GQA K and V into a bf16 or FP8 E4M3
-    (KV_POOL_DTYPES; every layer the same) HND paged cache, stacked per-layer k_norm, NeoX RoPE over the leading
-    rotary dims (whole or partial head) from the fp32 cos/sin cache, head_dim a power of two."""
-    first = kv_buf if isinstance(kv_buf, torch.Tensor) else kv_buf[0]
+def ctx_store_decline(draft_model, kv_buf) -> Optional[str]:
+    """Why the kernel does not reproduce this drafter's context store, or None when it does: GQA K and V into a bf16 or
+    FP8 E4M3 (KV_POOL_DTYPES) HND paged cache whose layers share dtype, device and page layout, stacked per-layer
+    k_norm, NeoX RoPE over the leading rotary dims (whole or partial head) from the fp32 cos/sin cache, head_dim a
+    power of two."""
+    layers = [kv_buf] if isinstance(kv_buf, torch.Tensor) else list(kv_buf)
+    first = layers[0]
     layer_shape = first.shape[1:] if isinstance(kv_buf, torch.Tensor) else first.shape
     hd = getattr(draft_model, "_head_dim", 0)
-    return (
-        getattr(draft_model, "_k_norm_stacked", None) is not None
-        and getattr(draft_model, "_k_norm_eps", None) is not None
-        and getattr(draft_model, "_is_neox", False)
-        and getattr(draft_model, "_num_kv_heads", 0) >= 1
-        and hd >= 16
-        and hd & (hd - 1) == 0
-        and first.dtype in KV_POOL_DTYPES
-        and all(
-            t.dtype == first.dtype and t.shape == first.shape and t.device == first.device
-            for t in ([] if isinstance(kv_buf, torch.Tensor) else kv_buf)
+    nkv = getattr(draft_model, "_num_kv_heads", 0)
+    if (
+        getattr(draft_model, "_k_norm_stacked", None) is None
+        or getattr(draft_model, "_k_norm_eps", None) is None
+    ):
+        return "the drafter has no stacked k_norm"
+    if not getattr(draft_model, "_is_neox", False):
+        return "the drafter's RoPE is not NeoX"
+    if nkv < 1 or hd < 16 or hd & (hd - 1):
+        return f"{nkv} KV heads of head_dim {hd} (needs one or more heads, head_dim a power of two >= 16)"
+    if first.dtype not in KV_POOL_DTYPES:
+        return (
+            f"a {first.dtype} cache (the store writes {', '.join(str(d) for d in KV_POOL_DTYPES)})"
         )
-        and len(layer_shape) == 5
+    # Only the page layout must match: a KV cache manager V2 hands each layer a view from that layer's own base to the
+    # pool's end, so the layers' page counts differ. The kernel, like the stock per-layer append, indexes every layer
+    # from its own base with the same page ids.
+    if not all(
+        t.dtype == first.dtype and t.device == first.device and t.shape[1:] == first.shape[1:]
+        for t in layers
+    ):
+        return "the cache layers differ in dtype, device or page layout"
+    if not (
+        len(layer_shape) == 5
         and layer_shape[1] == 2
-        and layer_shape[2] == draft_model._num_kv_heads
+        and layer_shape[2] == nkv
         and layer_shape[4] == hd
-        and all(
-            t.is_contiguous() for t in ([kv_buf] if isinstance(kv_buf, torch.Tensor) else kv_buf)
+    ):
+        return (
+            f"a cache layer of shape {tuple(layer_shape)} (needs HND [pages, 2, {nkv}, page, {hd}])"
         )
-        and _rotary_dim(draft_model, hd) > 0
-    )
+    if not all(t.is_contiguous() for t in layers):
+        return "a cache layer is not contiguous"
+    if _rotary_dim(draft_model, hd) == 0:
+        return "the drafter's cos/sin cache is not a rotary dim the kernel takes"
+    return None
+
+
+_DECLINES_LOGGED: set = set()
+
+
+def log_decline(path: str, why: str) -> None:
+    """Log, once per path and reason, that a fused path installed at load declined a call (the stock path ran)."""
+    if (path, why) not in _DECLINES_LOGGED:
+        _DECLINES_LOGGED.add((path, why))
+        from tensorrt_llm.logger import logger
+
+        logger.info(f"[M3 dispatch] {path} not taken: {why}; the stock path runs (logged once)")
 
 
 def _folds_k_norm_weight(k: torch.Tensor, w: torch.Tensor, num_layers: int, hd: int) -> bool:
@@ -420,15 +449,21 @@ def fused_ctx_store(
     (`capacity_counts`: pages per block-table row, int64) or to `max_col` on the private arena. `kv`: what
     `ctx_kv_project(draft_model, projected)` returned for this very `projected` (computed earlier, e.g. on another
     stream already joined); the GEMM and k_norm are then not run again."""
-    if not ctx_store_supported(draft_model, kv_buf):
-        return False
-    if cols is None and (
-        (capacity_counts is None) == (max_col is None)
-        or (capacity_counts is not None and capacity_counts.dtype != torch.int64)
+    why = ctx_store_decline(draft_model, kv_buf)
+    if (
+        why is None
+        and cols is None
+        and (
+            (capacity_counts is None) == (max_col is None)
+            or (capacity_counts is not None and capacity_counts.dtype != torch.int64)
+        )
     ):
-        return False
-    cache = _cache_arg(kv_buf)
-    if cache is None:
+        why = "no columns, and not exactly one of int64 capacity counts and a max column"
+    cache = _cache_arg(kv_buf) if why is None else None
+    if why is None and cache is None:
+        why = "the draft pool's layer address array is first seen inside a CUDA graph capture"
+    if why is not None:
+        log_decline("fused drafter ctx store", why)
         return False
     cache_arg, ptr_list, cache_stride_layer = cache
     kv_flat, k = ctx_kv_project(draft_model, projected) if kv is None else kv
