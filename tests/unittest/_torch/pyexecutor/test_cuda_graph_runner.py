@@ -620,7 +620,7 @@ def test_multi_item_capture_rejects_unsupported_warmup_outputs() -> None:
 
 
 @pytest.mark.parametrize(
-    "case", ["no_logits", "aux", "nested_aux", "capture_aux", "host", "other_gpu", "mixed"]
+    "case", ["no_logits", "aux", "nested_aux", "capture_aux", "host", "other_gpu", "mixed", "mask"]
 )
 def test_multi_item_startup_skips_incompatible_layout(
     case: str, monkeypatch: pytest.MonkeyPatch
@@ -633,6 +633,7 @@ def test_multi_item_startup_skips_incompatible_layout(
     def make_metadata(**kwargs) -> FlashInferAttentionMetadata:
         metadata = object.__new__(FlashInferAttentionMetadata)
         metadata.prepare_multi_item_cuda_graph = Mock()
+        metadata._plan_params_to_wrappers = {Mock(attention_mask_data=None): Mock()}
         return metadata
 
     encoder._create_attention_metadata = make_metadata
@@ -641,7 +642,7 @@ def test_multi_item_startup_skips_incompatible_layout(
     }
     calls = []
 
-    def score(input_ids, **kwargs):
+    def score(input_ids, attn_metadata, **kwargs):
         rows = input_ids.shape[0]
         calls.append(rows)
         logits = Mock(
@@ -663,6 +664,9 @@ def test_multi_item_startup_skips_incompatible_layout(
                 logits.device = torch.device("cuda:1")
             if case == "mixed":
                 output["aux"] = torch.ones(1)
+            if case == "mask":
+                plan = Mock(attention_mask_data=torch.ones(rows, rows, dtype=torch.bool))
+                attn_metadata._plan_params_to_wrappers[plan] = Mock()
             if case == "aux" or (case == "capture_aux" and len(calls) > runner.WARMUP_STEPS):
                 output["aux"] = MultiItemEncoderKey((rows,))  # A dataclass cannot be retained.
             if case == "nested_aux":

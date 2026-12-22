@@ -1712,6 +1712,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._multi_item_cuda_graph_stride = max(seq_lens)
         self.prepare_encoder_only()
 
+    def can_capture_multi_item_cuda_graph(self) -> bool:
+        """A fresh custom mask changes the plan key during capture."""
+        return all(plan.attention_mask_data is None
+                   for plan in self._plan_params_to_wrappers)
+
     def update_multi_item_cuda_graph(
         self,
         multi_item_part_lens: list[list[int]],

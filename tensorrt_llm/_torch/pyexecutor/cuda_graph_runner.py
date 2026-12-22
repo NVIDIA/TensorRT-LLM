@@ -3850,6 +3850,9 @@ class EncoderCUDAGraphRunner:
                                                        capture_inputs)
                 if fallback is not None:
                     return fallback
+                attn_metadata = capture_inputs["attn_metadata"]
+                if not attn_metadata.can_capture_multi_item_cuda_graph():
+                    return MultiItemCaptureSkip.LAYOUT
 
             metadata = {"attn_metadata": capture_inputs["attn_metadata"]}
             if self.is_warmup_only:
