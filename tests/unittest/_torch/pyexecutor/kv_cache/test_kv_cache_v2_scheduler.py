@@ -7542,6 +7542,27 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
+    def test_expired_prefill_precedes_next_short_first_chunk(self):
+        sched, _ = self._make(
+            exact=False, context_demote_uncached_tokens=2048, context_demote_max_iters=2
+        )
+        long = self._req(0, 8192, 8192)
+        short = self._req(1, 1152, 1152)
+        following = self._req(2, 1152, 1152)
+        assert ids(sched.schedule_request([long, short], set()).context_requests) == [1]
+        short.is_first_context_chunk = False
+        short.context_current_position, short.context_remaining_length = 1024, 128
+        assert ids(sched.schedule_request([long, short, following], set()).context_requests) == [
+            1,
+            2,
+        ]
+        following.is_first_context_chunk = False
+        following.context_current_position, following.context_remaining_length = 896, 256
+        newest = self._req(3, 1152, 1152)
+        out = sched.schedule_request([long, following, newest], set())
+        assert ids(out.context_requests) == [2, 0]
+        assert long.context_chunk_size == 768
+
     @pytest.mark.parametrize("remaining", [256, 2048])
     def test_cap_limits_new_long_prefills_until_holder_finishes(self, remaining):
         cap = ContextChunkCapConfig(max_tokens_per_request=512, min_waiting_requests=2)

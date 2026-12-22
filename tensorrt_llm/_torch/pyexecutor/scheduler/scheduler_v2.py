@@ -273,6 +273,7 @@ class _ContextDemotionPass:
         self.holders: dict[int, int | None] = {}
         self.busy: Counter[int | None] = Counter()
         self.starters: set[int] = set()
+        self.expired: set[int] = set()
 
     @staticmethod
     def domain(req: LlmRequest) -> int | None:
@@ -2315,6 +2316,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             else:
                 # Iterations spent demoted. Rebuilt every iteration from the
                 # requests demoted in it, so it cannot leak.
+                # The holder can consume the entire budget before an expired
+                # starter is visited. Preserve that starter's place for next time.
+                demoted_ids.update(self._ctx_demote_pass.expired - self._ctx_demote_released)
                 self._ctx_demote_skips = {
                     rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
                 }
@@ -2452,6 +2456,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         deferred: RequestList = []
         self._ctx_unverified_short = set()
         demotion = self._ctx_demote_pass = _ContextDemotionPass()
+        waiting_domains: set[int | None] = set()
+        continuations: list[LlmRequest] = []
+        first_waiter = 0
         for req in pending_ctx:
             rid = req.py_request_id
             if (
@@ -2478,6 +2485,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 if started:
                     self._ctx_demote_released.add(rid)
+                else:
+                    if not waiting_domains:
+                        first_waiter = len(keep)
+                    demotion.expired.add(rid)
+                    waiting_domains.add(demotion.domain(req))
             elif (
                 rid not in self._ctx_demote_released
                 and req.py_uncached_prefill_tokens is not None
@@ -2489,7 +2501,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
             ):
                 self._ctx_unverified_short.add(req.py_request_id)
-            keep.append(req)
+            # A stream of short, two-chunk requests can otherwise replace the
+            # holder every pass. Finish its continuation before the expired
+            # waiter so that the waiter can use the budget it leaves.
+            if rid in demotion.holders and demotion.holders[rid] in waiting_domains:
+                continuations.append(req)
+            else:
+                keep.append(req)
+        if continuations:
+            keep[first_waiter:first_waiter] = continuations
         demoted = {req.py_request_id for req in deferred}
         # A request without an estimate is of unknown length. Ahead of a
         # demoted prefill that has started, it could start a prefill of any
