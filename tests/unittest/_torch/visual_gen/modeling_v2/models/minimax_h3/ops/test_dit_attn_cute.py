@@ -450,7 +450,7 @@ def test_h3_cute_adapter_dispatch_and_fallback_gates(monkeypatch):
 
     monkeypatch.setattr(
         cute_adapter_mod,
-        "_cute_output",
+        "run_cute_fmha",
         lambda q_, k_, v_, *_a, **_kw: (cute_calls.append((q_.shape[1], k_.shape[1])), q_)[1],
     )
     monkeypatch.setattr(
