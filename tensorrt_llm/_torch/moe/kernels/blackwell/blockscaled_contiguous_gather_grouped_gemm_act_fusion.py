@@ -35,8 +35,9 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass._mlir.dialects import math
+from cutlass._mlir.dialects import llvm, math
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineCpAsyncUmma
 from tensorrt_llm._torch.kernels.blackwell.utils import (
@@ -73,6 +74,81 @@ def validate_activation_type(activation_type) -> ActivationType:
         f"got {activation_type.name}"
     )
     return activation_type
+
+
+@dsl_user_op
+def _tanh_approx_f32(a, *, loc=None, ip=None) -> cutlass.Float32:
+    """Compute single-instruction Blackwell MUFU ``tanh.approx.f32``."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
+            "tanh.approx.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _round_bf16(a, *, loc=None, ip=None) -> cutlass.Float32:
+    """Round ``a`` to nearest-even bfloat16 and widen the result to float32."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b16 h;\ncvt.rn.bf16.f32 h, $1;\ncvt.f32.bf16 $0, h;\n}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _clamped_relu2_bf16x2(
+    s0, s1, inv_clamp, clamp, *, loc=None, ip=None
+) -> Tuple[cutlass.Float32, cutlass.Float32]:
+    """Compute packed BF16x2 clamped-ReLU2 outputs for two pre-scaled float32 lanes."""
+    h0 = _round_bf16(s0, loc=loc, ip=ip)
+    h1 = _round_bf16(s1, loc=loc, ip=ip)
+    t0 = _tanh_approx_f32(h0 * cutlass.Float32(inv_clamp), loc=loc, ip=ip) * cutlass.Float32(clamp)
+    t1 = _tanh_approx_f32(h1 * cutlass.Float32(inv_clamp), loc=loc, ip=ip) * cutlass.Float32(clamp)
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [
+            t0.ir_value(loc=loc, ip=ip),
+            t1.ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        ".reg .b32 p, z;\n"
+        ".reg .b16 lo, hi;\n"
+        "mov.b32 z, 0;\n"
+        "cvt.rn.bf16x2.f32 p, $3, $2;\n"
+        "max.bf16x2 p, p, z;\n"
+        "mul.rn.bf16x2 p, p, p;\n"
+        "mov.b32 {lo, hi}, p;\n"
+        "cvt.f32.bf16 $0, lo;\n"
+        "cvt.f32.bf16 $1, hi;\n"
+        "}",
+        "=f,=f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), out, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), out, [1], loc=loc, ip=ip)),
+    )
 
 
 """
@@ -3031,15 +3107,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self, scaled: cutlass.Float32, row_scale: cutlass.Float32
     ) -> cutlass.Float32:
         if cutlass.const_expr(self.has_relu2_clamp):
-            value = scaled.to(cutlass.BFloat16).to(cutlass.Float32)
+            value = _round_bf16(scaled)
             value = cute.arch.fmax(value, 0.0)
             inv_c = cutlass.Float32(1.0 / self.relu2_clamp)
             c_f32 = cutlass.Float32(self.relu2_clamp)
-            value = cute.arch.fmax(c_f32 * cute.math.tanh(value * inv_c), 0.0)
-            value = value.to(cutlass.BFloat16).to(cutlass.Float32)
-            value = (value * value).to(cutlass.BFloat16).to(cutlass.Float32)
+            value = cute.arch.fmax(c_f32 * _tanh_approx_f32(value * inv_c), 0.0)
+            value = _round_bf16(value)
+            value = _round_bf16(value * value)
             if cutlass.const_expr(self.has_row_scales):
-                value = (value * row_scale).to(cutlass.BFloat16).to(cutlass.Float32)
+                value = _round_bf16(value * row_scale)
         else:
             value = cute.arch.fmax(scaled, 0.0)
             value = (value * value) * row_scale
@@ -3075,6 +3151,24 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     scaled = acc_vec_up[i] * cutlass.Float32(alpha_val)
                     relu_val = cute.arch.fmax(scaled, 0.0)
                     tCompute[i] = relu_val * relu_val
+        elif cutlass.const_expr(self.vectorized_f32 and self.has_relu2_clamp):
+            inv_c = cutlass.Float32(1.0 / self.relu2_clamp)
+            c_f32 = cutlass.Float32(self.relu2_clamp)
+            alpha_pair = (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val))
+            row_scale_pair = (row_scale, row_scale)
+            for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
+                scaled = cute.arch.mul_packed_f32x2(
+                    (acc_vec_up[i], acc_vec_up[i + 1]),
+                    alpha_pair,
+                )
+                act0, act1 = _clamped_relu2_bf16x2(scaled[0], scaled[1], inv_c, c_f32)
+                if cutlass.const_expr(self.has_row_scales):
+                    weighted = cute.arch.mul_packed_f32x2((act0, act1), row_scale_pair)
+                    tCompute[i] = _round_bf16(weighted[0])
+                    tCompute[i + 1] = _round_bf16(weighted[1])
+                else:
+                    tCompute[i] = act0
+                    tCompute[i + 1] = act1
         elif cutlass.const_expr(self.vectorized_f32):
             for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
                 scaled = cute.arch.mul_packed_f32x2(

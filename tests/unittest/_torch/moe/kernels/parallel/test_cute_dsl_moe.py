@@ -1631,6 +1631,180 @@ def test_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
         )
 
 
+@pytest.mark.skipif(
+    get_sm_version() not in (100, 103),
+    reason="This test is only supported on SM 100 and SM 103 GPUs",
+)
+@pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="cutlass-dsl is not available")
+@pytest.mark.parametrize(
+    ("num_tokens", "interm_size", "use_row_scales", "expected_default_n"),
+    [
+        (128, 256, False, 128),
+        (1024, 256, True, 256),
+        (1024, 384, False, 128),
+    ],
+    ids=["m128_unscaled_n128", "m1024_scaled_n256", "m1024_n384_fallback_n128"],
+)
+def test_nvfp4_gather_grouped_gemm_clamped_relu2_and_default_tiler_blackwell(
+    num_tokens: int,
+    interm_size: int,
+    use_row_scales: bool,
+    expected_default_n: int,
+) -> None:
+    """Validate packed BF16x2 clamped-ReLU2 epilogue and untuned large-M MMA N tile selection."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner,
+    )
+
+    torch.manual_seed(2026)
+    sf_vec_size = 16
+    hidden_size = 256
+    num_experts = 4
+    num_local_experts = 4
+    top_k = 2
+    tile_size = 128
+    relu2_clamp = 7.0
+
+    routing_logits = torch.randn(num_tokens, num_experts, device="cuda")
+    token_final_scales, token_selected_experts = routing_logits.topk(top_k, dim=-1)
+    token_selected_experts = token_selected_experts.to(torch.int32).contiguous()
+    token_final_scales = token_final_scales.softmax(dim=-1).to(torch.float32).contiguous()
+
+    (
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        _,
+        permuted_idx_to_expanded_idx,
+        total_num_padded_tokens,
+        num_non_exiting_tiles,
+    ) = torch.ops.trtllm.moe_sort(
+        token_selected_experts=token_selected_experts,
+        token_final_scales=token_final_scales,
+        num_experts=num_experts,
+        top_k=top_k,
+        local_expert_offset=0,
+        local_num_experts=num_local_experts,
+        tile_tokens_dim=tile_size,
+    )
+
+    max_num_permuted_tokens = permuted_idx_to_expanded_idx.size(0)
+    num_valid_permuted_tokens = int(total_num_padded_tokens.item())
+
+    # Span negative, mid-range, and above-clamp magnitudes to exercise tanh clamp saturation.
+    a_bf16 = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="cuda") * 2.5
+    b_bf16 = (
+        torch.randn(
+            num_local_experts, interm_size, hidden_size, dtype=torch.bfloat16, device="cuda"
+        )
+        * 0.5
+    )
+
+    a_global_sf = a_bf16.abs().max().float() / (448 * 6)
+    b_global_sf = b_bf16.abs().amax(dim=(1, 2)).float() / (448 * 6)
+    a, a_sf = torch.ops.trtllm.fp4_quantize(a_bf16, 1 / a_global_sf, sf_vec_size, False)
+    a = a.view(torch.float4_e2m1fn_x2)
+    a_sf_unswizzled = unswizzle_sf(a_sf, (num_tokens + 127) // 128 * 128, hidden_size)[:num_tokens]
+    b, b_sf = torch.ops.trtllm.fp4_quantize(b_bf16, 1 / b_global_sf, sf_vec_size, False)
+    b = b.view(torch.float4_e2m1fn_x2)
+    b_sf = b_sf.view(num_local_experts, interm_size, hidden_size // sf_vec_size)
+    alpha = a_global_sf * b_global_sf
+
+    permuted_list = permuted_idx_to_expanded_idx.cpu().tolist()
+    limit_list = tile_idx_to_mn_limit.cpu().tolist()
+    a_gathered = torch.zeros(
+        max_num_permuted_tokens, hidden_size // 2, dtype=torch.uint8, device="cuda"
+    ).view(a.dtype)
+    a_sf_gathered = torch.zeros(
+        max_num_permuted_tokens, hidden_size // sf_vec_size, dtype=a_sf.dtype, device="cuda"
+    )
+    row_scales_gathered = torch.ones(max_num_permuted_tokens, 1, dtype=torch.float32, device="cuda")
+    valid_mask = torch.zeros(num_valid_permuted_tokens, dtype=torch.bool, device="cuda")
+    for i in range(num_valid_permuted_tokens):
+        if i >= limit_list[i // tile_size]:
+            continue
+        valid_mask[i] = True
+        expanded_idx = permuted_list[i]
+        tok_id, slot = expanded_idx // top_k, expanded_idx % top_k
+        a_gathered[i] = a[tok_id]
+        a_sf_gathered[i] = a_sf_unswizzled[tok_id]
+        if use_row_scales:
+            row_scales_gathered[i, 0] = token_final_scales[tok_id, slot]
+
+    a_sf_gathered_swizzled = swizzle_sf(a_sf_gathered, max_num_permuted_tokens, hidden_size)
+    c_gemm = cute_dsl_nvfp4_grouped_gemm_ref(
+        a_gathered,
+        b,
+        a_sf_gathered_swizzled,
+        b_sf,
+        alpha,
+        tile_idx_to_group_idx,
+        num_non_exiting_tiles,
+        tile_size=tile_size,
+        output_dtype=torch.float32,
+        scaling_vector_size=sf_vec_size,
+    )
+    val = c_gemm.to(torch.bfloat16).float().clamp_min(0.0)
+    val = (relu2_clamp * torch.tanh(val / relu2_clamp)).clamp_min(0.0).to(torch.bfloat16)
+    val = (val * val).to(torch.bfloat16)
+    if use_row_scales:
+        val = (val.float() * row_scales_gathered).to(torch.bfloat16)
+    global_sf = val[:num_valid_permuted_tokens][valid_mask].abs().max().float() / (448 * 6)
+    c_ref, c_sf_ref = torch.ops.trtllm.fp4_quantize(val, 1 / global_sf, sf_vec_size, False)
+
+    runner = Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner(
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_local_experts,
+        local_expert_offset=0,
+        tile_size=tile_size,
+        scaling_vector_size=sf_vec_size,
+        activation_type=ActivationType.Relu2,
+        relu2_clamp=relu2_clamp,
+        has_row_scales=use_row_scales,
+    )
+    before_keys = set(runner.__class__.kernel_cache.keys())
+    inputs = [
+        a,
+        b,
+        a_sf_unswizzled.contiguous(),
+        b_sf,
+        alpha,
+        tile_idx_to_group_idx,
+        tile_idx_to_mn_limit,
+        permuted_idx_to_expanded_idx,
+        num_non_exiting_tiles,
+        torch.tensor([1 / global_sf], dtype=torch.float32, device="cuda"),
+    ]
+    if use_row_scales:
+        inputs.append(token_final_scales)
+    c, c_sf = runner.forward(inputs, tactic=-1)
+    new_keys = set(runner.__class__.kernel_cache.keys()) - before_keys
+    if new_keys:
+        assert any(k[3] == (tile_size, expected_default_n) for k in new_keys)
+    else:
+        assert any(
+            k[3] == (tile_size, expected_default_n)
+            and k[6] == ActivationType.Relu2
+            and k[13] == relu2_clamp
+            and k[14] == use_row_scales
+            for k in runner.__class__.kernel_cache
+        )
+
+    c_valid = c[:num_valid_permuted_tokens].view(torch.uint8)[valid_mask]
+    c_ref_valid = c_ref[:num_valid_permuted_tokens][valid_mask]
+    check_accuracy(c_valid, c_ref_valid, atol=1e-4, rtol=1e-4, percent=0.99)
+
+    c_sf_unswizzled = unswizzle_sf(c_sf, max_num_permuted_tokens, interm_size, sf_vec_size)
+    c_sf_ref_unswizzled = unswizzle_sf(c_sf_ref, max_num_permuted_tokens, interm_size, sf_vec_size)
+    check_accuracy(
+        c_sf_unswizzled[:num_valid_permuted_tokens][valid_mask],
+        c_sf_ref_unswizzled[:num_valid_permuted_tokens][valid_mask],
+        atol=1e-4,
+        rtol=1e-4,
+        percent=0.99,
+    )
+
+
 # ============================================================================
 # Rubin (SM107) Tests
 # ============================================================================
