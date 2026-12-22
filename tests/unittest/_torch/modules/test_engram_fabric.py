@@ -14,15 +14,16 @@
 # limitations under the License.
 """Host Engram handle exchange and read-only GPU mappings."""
 
-import fcntl
 import gc
+import json
 import os
 import stat
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -31,7 +32,7 @@ from utils.util import skip_single_gpu
 
 from tensorrt_llm._torch.modules.engram import _fabric, _host_memory
 from tensorrt_llm._torch.modules.engram import engram as module
-from tensorrt_llm.llmapi.llm_args import EngramFabricConfig
+from tensorrt_llm.llmapi.llm_args import EngramFabricConfig, EngramRuntimeConfig
 
 
 @pytest.mark.cpu_only
@@ -45,8 +46,7 @@ def test_handle_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     (path,) = tmp_path.iterdir()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert next(shard.candidates(4095, 1, 0)) == (bytes(range(64)), 4096, 4096)
-    with pytest.raises(ValueError):
-        next(shard.candidates(4097, 1, 0))
+    assert not list(shard.candidates(4097, 1, 0))
     original = path.read_bytes()
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", Mock(side_effect=OSError("disk error")))
@@ -55,53 +55,20 @@ def test_handle_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert list(tmp_path.iterdir()) == [path]
     assert path.read_bytes() == original
     path.write_bytes(original[:-1])
-    with pytest.raises(ValueError):
-        next(shard.candidates(4095, 1, 0))
+    assert not list(shard.candidates(4095, 1, 0))
     path.write_bytes(bytes(32) + original[32:])
-    with pytest.raises(ValueError):
-        next(shard.candidates(4095, 1, 0))
+    assert not list(shard.candidates(4095, 1, 0))
+    path.write_bytes(original)
     replacement = Mock(size=4096, granularity=4096)
     replacement.export_fabric.return_value = bytes(64)
     shard.publish(replacement, 0)
+    assert {entry[0] for entry in shard.candidates(4095, 1, 0)} == {bytes(64), bytes(range(64))}
     del host
     gc.collect()
     assert next(shard.candidates(4095, 1, 0))[0] == bytes(64)
     del replacement
     gc.collect()
-    assert not path.exists()
-
-
-@pytest.mark.cpu_only
-def test_publisher_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A concurrent publisher cannot replace a file between the inode check and unlink."""
-    shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
-    host = Mock(size=4096, granularity=4096)
-    host.export_fabric.return_value = bytes(64)
-    operations = []
-    replace, unlink = os.replace, os.unlink
-
-    def check_lock(operation: str) -> None:
-        with _fabric._open_directory(str(tmp_path)) as other:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        operations.append(operation)
-
-    def publish(*args, **kwargs):
-        check_lock("replace")
-        return replace(*args, **kwargs)
-
-    def remove(name, **kwargs):
-        if name.endswith(".fabric"):
-            check_lock("unlink")
-        return unlink(name, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "replace", publish)
-        patch.setattr(os, "unlink", remove)
-        shard.publish(host, 0)
-        del host
-        gc.collect()
-    assert operations == ["replace", "unlink"]
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.cpu_only
@@ -114,11 +81,11 @@ def test_damaged_replica(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     read = shard._read
     attempted = []
 
-    def damaged_first(fd: int, key: bytes, nbytes: int):
+    def damaged_first(fd: int, name: str, key: bytes, nbytes: int) -> tuple[bytes, int, int]:
         attempted.append(key)
         if len(attempted) == 1:
             raise ValueError("truncated record")
-        return read(fd, key, nbytes)
+        return read(fd, name, key, nbytes)
 
     monkeypatch.setattr(_fabric.FabricShard, "_read", staticmethod(damaged_first))
     assert next(shard.candidates(4095, 2, 0)) == (bytes(64), 4096, 4096)
@@ -140,23 +107,129 @@ def test_refuse_unsafe_handles(tmp_path: Path) -> None:
     shard.publish(host, 0)
     (path,) = folder.iterdir()
     path.chmod(0o644)
-    with pytest.raises(PermissionError):
-        next(shard.candidates(1, 1, 0))
-    path.unlink()
-    path.symlink_to(tmp_path / "outside")
-    for target in (shard, _fabric.FabricShard(str(link / "private"), "checkpoint", 0, 0, 100, 1)):
-        with pytest.raises(OSError):
-            target.publish(host, 0)
-        with pytest.raises(OSError):
-            next(target.candidates(1, 1, 0))
+    assert not list(shard.candidates(1, 1, 0))
+    path.chmod(0o600)
+    outside = tmp_path / "outside"
+    path.rename(outside)
+    path.symlink_to(outside)
+    assert not list(shard.candidates(1, 1, 0))
+    unsafe = _fabric.FabricShard(str(link / "private"), "checkpoint", 0, 0, 100, 1)
+    with pytest.raises(OSError):
+        unsafe.publish(host, 0)
+    with pytest.raises(OSError):
+        next(unsafe.candidates(1, 1, 0))
     assert path.is_symlink()
     path.unlink()
     os.mkfifo(path, 0o600)
-    with pytest.raises(PermissionError):
-        next(shard.candidates(1, 1, 0))
+    assert not list(shard.candidates(1, 1, 0))
     folder.chmod(0o755)
     with pytest.raises(PermissionError):
         shard.publish(host, 0)
+
+
+@pytest.mark.cpu_only
+def test_search_only_parent(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    folder = parent / "private"
+    folder.mkdir(parents=True, mode=0o700)
+    parent.chmod(0o311)
+    try:
+        with _fabric._open_directory(str(folder)) as fd:
+            assert os.listdir(fd) == []
+    finally:
+        parent.chmod(0o700)
+
+
+@pytest.mark.cpu_only
+def test_staged_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models import modeling_deepseekv41 as model
+
+    monkeypatch.setattr(module, "prefer_pinned", lambda: True)
+    monkeypatch.delenv("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", raising=False)
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"table")
+    keys = []
+    for staging in ("hub", "local:copy"):
+        root = tmp_path / staging
+        root.mkdir()
+        name = "model-01.safetensors"
+        index = {"weight_map": {"layers.1.engram.embed.weight": name}}
+        (root / "model.safetensors.index.json").write_text(json.dumps(index))
+        if staging == "hub":
+            (root / name).symlink_to(blob)
+        else:
+            (root / name).write_bytes(blob.read_bytes())
+        keys.append(model._engram_table_share_key(str(root), 1))
+    assert all(keys) and keys[0] != keys[1]
+
+    def shard(
+        role: str, tp: int, rank: int, key: str | None, heads: int = 4
+    ) -> _fabric.FabricShard | None:
+        config = EngramFabricConfig.model_validate(dict(directory=str(tmp_path), role=role))
+        return module.ShardedFp8MultiHeadEmbedding(
+            [131] * heads, 128, tp_size=tp, tp_rank=rank, share_key=key, fabric_config=config
+        )._fabric
+
+    owner = shard("gen_export", 4, 2, keys[0])
+    assert owner is not None and owner == shard("ctx_import", 2, 1, keys[1])
+    assert owner != shard("ctx_import", 2, 0, keys[1])
+    assert shard("gen_export", 4, 0, keys[0], 5) is None
+    assert shard("gen_export", 3, 0, keys[0], 6) is None
+    assert shard("ctx_import", 4, 0, keys[1]) is None
+    assert shard("ctx_import", 2, 0, "invalid") is None
+
+
+@pytest.mark.cpu_only
+def test_fabric_model_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models import modeling_deepseekv41 as model
+    from tensorrt_llm._torch.pyexecutor.model_loader import _reject_unsupported_model_llm_args
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    runtime = EngramRuntimeConfig.model_validate(
+        {"fabric_sharing": {"directory": str(tmp_path), "role": "gen_export"}}
+    )
+    args = TorchLlmArgs.model_construct(engram_config=EngramRuntimeConfig())
+    _reject_unsupported_model_llm_args(args, object)
+    args.engram_config = runtime
+    with pytest.raises(ValueError, match="engram_config"):
+        _reject_unsupported_model_llm_args(args, object)
+    _reject_unsupported_model_llm_args(args, model.DeepseekV41ForCausalLM)
+    cfg = SimpleNamespace(
+        pretrained_config=SimpleNamespace(name_or_path=""),
+        extra_attrs={"engram_config": runtime},
+        allreduce_strategy=None,
+    )
+    decoder = SimpleNamespace(model_config=cfg, mapping=None)
+    make = model.DeepseekV41DecoderLayer._make_engram
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    with pytest.raises(ValueError, match="server_role"):
+        make(decoder, 1, None, None, None)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with patch.object(model, "DeepseekV41Engram") as constructor:
+        make(decoder, 1, None, None, None)
+    fabric = constructor.call_args.kwargs["fabric_config"]
+    assert fabric is runtime.fabric_sharing
+    monkeypatch.setattr(module, "prefer_pinned", lambda: True)
+    monkeypatch.delenv("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", raising=False)
+    monkeypatch.setattr(model, "mpi_disabled", lambda: False)
+    group = SimpleNamespace(
+        enable_attention_dp=True,
+        tp_size=16,
+        tp_rank=10,
+        mapping=SimpleNamespace(gpus_per_node=4),
+        config=SimpleNamespace(dtype=torch.bfloat16),
+        fp8_block_size=32,
+        table_share_key="model:1:2:3:4:layer1",
+        table_mxfp4=True,
+        fabric_config=fabric,
+    )
+    table = model.DeepseekV41Engram._make_multi_head_embedding(group, [131] * 24, 128)
+    assert table._fabric_config is fabric and table._replica == 1
+    assert table._fabric is not None and table.tp_size == 8 and table.tp_rank == 2
+    group.mapping.gpus_per_node = 2
+    assert (
+        model.DeepseekV41Engram._make_multi_head_embedding(group, [131] * 24, 128)._fabric is None
+    )
 
 
 @pytest.mark.cpu_only
@@ -223,10 +296,15 @@ def test_fabric_cleanup(monkeypatch: pytest.MonkeyPatch, failure: str | None) ->
         mapping = _host_memory.ImportedFabricMem(bytes(64), 4096, 4096, 0)
         del mapping
         gc.collect()
-    expected = ["reserve", "import", "map", "access", "sync", "unmap", "release", "free"]
-    if failure in ("import", "map", "access"):
-        expected = expected[: expected.index(failure) + 1] + expected[-expected.index(failure) :]
-    assert events == expected
+    assert (
+        events
+        == {
+            "import": ["reserve", "import", "free"],
+            "map": ["reserve", "import", "map", "release", "free"],
+            "access": ["reserve", "import", "map", "access", "unmap", "release", "free"],
+            None: ["reserve", "import", "map", "access", "sync", "unmap", "release", "free"],
+        }[failure]
+    )
 
 
 @pytest.mark.cpu_only
@@ -265,6 +343,18 @@ def _table(directory: Path, role: str | None, rank: int = 0) -> module.ShardedFp
 @skip_single_gpu
 def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A two-rank generation group shares one POSIX allocation and one context GPU reads it."""
+    torch.cuda.set_device(0)
+    numa = _host_memory.host_numa_node(0)
+    if numa is None:
+        pytest.skip("host NUMA VMM is unavailable")
+    try:
+        probe = _host_memory.HostNumaMem(4096, 0, numa, fabric=True)
+        probe.export_fabric()
+        del probe
+    except RuntimeError as error:
+        if "NOT_PERMITTED" in str(error) or "NOT_SUPPORTED" in str(error):
+            pytest.skip(f"CUDA fabric export unavailable: {error}")
+        raise
     monkeypatch.setattr(module, "_OFF_HOME_CLAIM_WAIT_S", 0)
     # Four weight rows or 64 scale rows per chunk. The last scale chunk is short.
     monkeypatch.setattr(module, "_FABRIC_VERIFY_CHUNK_BYTES", 256)
@@ -291,20 +381,42 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
         with torch.cuda.device(0):
             owner = table("gen_export")
+            allocate = module.host_numa_mem
+
+            def reject_group(
+                size: int, device: int, node: int, *, shareable: bool = False, fabric: bool = False
+            ) -> _host_memory.HostNumaMem:
+                if fabric:
+                    raise _host_memory.HostNumaOutOfMemoryError("group too large")
+                return allocate(size, device, node, shareable=shareable)
+
+            fallback = table("gen_export")
+            with monkeypatch.context() as patch:
+                patch.setattr(module, "host_numa_mem", reject_group)
+                fallback.load_weights([weights])
+                fallback.post_load_weights()
+            assert not list(tmp_path.glob("*.fabric"))
+            for name in ("weight", "scale"):
+                assert torch.equal(
+                    getattr(fallback, name).view(torch.uint8), weights[name][:131].view(torch.uint8)
+                )
+
             departing = table("gen_export", 1)
 
-            def fail_after_join(*args):
+            def fail_after_join(*args: object) -> None:
                 # The POSIX descriptor is live, but the group has no fabric handle yet.
                 owner.load_weights([weights])
                 assert owner._share_source is not None
                 raise RuntimeError("owner stopped")
 
             with monkeypatch.context() as patch:
-                patch.setattr(departing, "_load_rows", fail_after_join)
+                patch.setattr(departing, "_fill_rows", fail_after_join)
                 with pytest.raises(RuntimeError, match="owner stopped"):
                     departing.load_weights([weights])
             owner.post_load_weights()
             assert len(list(tmp_path.glob("*.fabric"))) == 1
+            ids = torch.zeros((16, 4), dtype=torch.long, device="cuda")
+            assert torch.equal(fallback(ids).view(torch.uint8), owner(ids).view(torch.uint8))
             peer = table("gen_export", 1)
             source = MagicMock()
             source.__getitem__.side_effect = weights["weight"].__getitem__
@@ -346,7 +458,7 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 original = cuda.cuMemImportFromShareableHandle
                 attempts = []
 
-                def deny_first(*args):
+                def deny_first(*args: object) -> tuple:
                     attempts.append(1)
                     if len(attempts) == 1:
                         return (cuda.CUresult.CUDA_ERROR_NOT_PERMITTED,)

@@ -87,13 +87,13 @@ def node_gpu_numa_nodes() -> list[int]:
             pynvml.nvmlShutdown()
 
 
-def _set_access(address: int, size: int, device: int, flags) -> tuple:
-    """Give ``device`` and the host ``flags`` access to a mapped range; returns the CUDA result."""
+def _set_access(address: int, size: int, device: int, flags, *, host: bool = True) -> tuple:
+    """Set GPU access. Only local mappings also grant access to the host."""
     access = []
-    for location_type, location_id in (
-        (cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, device),
-        (cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0),
-    ):
+    locations = [(cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, device)]
+    if host:
+        locations.append((cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0))
+    for location_type, location_id in locations:
         descriptor = cuda.CUmemAccessDesc()
         descriptor.location.type = location_type
         descriptor.location.id = location_id
@@ -315,14 +315,9 @@ class _ImportedMem:
             _check(cuda.cuMemMap(self.address, size, 0, handle, 0), "cuMemMap")
             cleanup.callback(lambda: _check(cuda.cuMemUnmap(self.address, size), "cuMemUnmap"))
             flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
-            if fabric:
-                access = cuda.CUmemAccessDesc()
-                access.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-                access.location.id = device
-                access.flags = flags
-                _check(cuda.cuMemSetAccess(self.address, size, [access], 1), "cuMemSetAccess")
-            else:
-                _check(_set_access(self.address, size, device, flags), "cuMemSetAccess")
+            _check(
+                _set_access(self.address, size, device, flags, host=not fabric), "cuMemSetAccess"
+            )
             finalizer = weakref.finalize(self, _release, device, self.address, size, handle)
             setattr(finalizer, "atexit", False)
             cleanup.pop_all()

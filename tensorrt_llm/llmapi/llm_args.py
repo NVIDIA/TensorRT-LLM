@@ -9738,8 +9738,9 @@ class EngramFabricConfig(StrictBaseModel):
 
     role: Literal["gen_export", "ctx_import"] = Field(
         description="Publish generation tables or import them for context.")
+    # Require literal, nonempty components other than "." and "..".
     directory: str = Field(
-        pattern=r"^/[^\x00]+$",
+        pattern=r"^(?:/(?:\.{0,2}[^./$\x00]|\.\.\.)[^/$\x00]*)+/?$",
         description=
         "Absolute path to a private shared directory for this launch.")
     export_tp: int = Field(

@@ -101,14 +101,17 @@ _WEIGHT_LOAD_THREADS_ENV = "TLLM_WEIGHT_LOAD_THREADS"
 # TorchLlmArgs fields that only the model classes listing them in
 # `model_specific_llm_args` implement.
 _MODEL_SPECIFIC_LLM_ARGS = ("replicate_embedding",
-                            "mnnvl_allreduce_fp8_payload")
+                            "mnnvl_allreduce_fp8_payload", "engram_config")
 
 
 def _reject_unsupported_model_llm_args(llm_args: TorchLlmArgs,
                                        model_cls: type) -> None:
     supported = getattr(model_cls, "model_specific_llm_args", frozenset())
     for name in _MODEL_SPECIFIC_LLM_ARGS:
-        if getattr(llm_args, name) and name not in supported:
+        value = getattr(llm_args, name, None)
+        if name == "engram_config":
+            value = value.fabric_sharing if value is not None else None
+        if value and name not in supported:
             raise ValueError(f"{name} is not supported by {model_cls.__name__}")
 
 
@@ -980,7 +983,8 @@ def _reject_node_shared_engram_update(model: torch.nn.Module,
                 "refit in place because importers map the host-NUMA table "
                 "read-only and every process on the node shares it (reloading "
                 "would remap its UVA pointer under captured CUDA graphs). "
-                "Launch with TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
+                "Remove engram_config.fabric_sharing and launch with "
+                "TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
                 "private refittable tables (adds one pinned host copy per "
                 "process, ~98 GB per FP8 table).")
 

@@ -26,7 +26,12 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, mpi_disabled
+from tensorrt_llm._utils import (
+    get_sm_version,
+    is_blackwell_datacenter,
+    mpi_disabled,
+    normalize_disagg_role,
+)
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
@@ -67,6 +72,7 @@ from ..modules.engram import (
     engram_gate,
 )
 from ..modules.engram import functional as engram_functional
+from ..modules.engram._fabric import table_share_key
 from ..modules.engram.projection import EngramFp8Projection
 from ..modules.mhc.hyper_connection import HCState, mHC
 from ..modules.mhc.mhc_lowm import (
@@ -666,12 +672,10 @@ def _engram_table_share_key(checkpoint_dir: Optional[str], layer_id: int) -> Opt
         if shard is None:
             return None
         path = (root / shard).resolve(strict=True)
-        stat = path.stat()
+        return table_share_key(path, layer_id)
     except (OSError, ValueError) as error:
         logger.debug(f"Engram layer {layer_id} keeps a private table: {error}")
         return None
-    # Device and inode tell apart different files mounted at one path.
-    return f"{path}:{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}:layer{layer_id}"
 
 
 class DeepseekV41Engram(Engram):
@@ -806,6 +810,19 @@ class DeepseekV41Engram(Engram):
                 (d for d in divisors if num_heads % d == 0), default=self.tp_size
             )
             self.exchange_start = self.tp_rank - self.tp_rank % self.exchange_size
+        fabric = self.fabric_config
+        if (
+            fabric is not None
+            and self.mapping is not None
+            and self.exchange_size % fabric.export_tp == 0
+        ):
+            group_size = self.exchange_size // fabric.export_tp
+            if self.mapping.gpus_per_node % group_size:
+                logger.warning(
+                    f"Engram: export group size {group_size} does not divide "
+                    f"gpus_per_node={self.mapping.gpus_per_node}. Loading locally."
+                )
+                fabric = None
         return ShardedFp8MultiHeadEmbedding(
             list_of_N=list_of_N,
             D=D,
@@ -815,7 +832,7 @@ class DeepseekV41Engram(Engram):
             tp_rank=self.tp_rank - self.exchange_start,
             share_key=self.table_share_key,
             mxfp4=self.table_mxfp4,
-            fabric_config=self.fabric_config,
+            fabric_config=fabric,
             replica=self.exchange_start // self.exchange_size,
         )
 
@@ -1342,6 +1359,15 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         text = getattr(pretrained, "text_config", pretrained)
         quantization_config = getattr(text, "quantization_config", None)
         runtime = self.model_config.extra_attrs.get("engram_config")
+        fabric = runtime.fabric_sharing if runtime is not None else None
+        if fabric is not None:
+            role = normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE"))
+            expected = "generation" if fabric.role == "gen_export" else "context"
+            if role is not None and role != expected:
+                raise ValueError(
+                    f"engram_config.fabric_sharing.role={fabric.role} requires "
+                    f"--server_role {expected}, got {role}"
+                )
         return DeepseekV41Engram(
             layer_id=layer_idx,
             config=engram_config,
@@ -1350,7 +1376,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             mapping=self.mapping,
             allreduce_strategy=self.model_config.allreduce_strategy,
             table_share_key=share_key,
-            fabric_config=runtime.fabric_sharing if runtime is not None else None,
+            fabric_config=fabric,
             table_mxfp4=engram_table_is_mxfp4(quantization_config, layer_idx),
         )
 
@@ -4650,6 +4676,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
       and shared experts always use FP8.
     """
 
+    model_specific_llm_args = frozenset({"engram_config"})
     model: DeepseekV41Model
     model_cls = DeepseekV41Model
     weight_loader_cls = DeepseekV41WeightLoader

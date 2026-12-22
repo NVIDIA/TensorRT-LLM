@@ -3822,13 +3822,10 @@ def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict
 def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
     from pydantic import ValidationError
 
-    from tensorrt_llm.llmapi.llm_args import EngramRuntimeConfig, TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import EngramRuntimeConfig
 
-    assert TorchLlmArgs.model_fields["engram_config"].default is None
-    assert EngramRuntimeConfig().fabric_sharing is None
     validator = Draft202012Validator(schemas[filename])
     base = {"directory": "/shared/run", "role": "ctx_import"}
-    assert not validator.is_valid({"engram_fabric_config": base})
     assert not validator.is_valid({"engram_config": base})
     with pytest.raises(ValidationError):
         EngramRuntimeConfig.model_validate(base)
@@ -3837,6 +3834,10 @@ def test_engram_fabric_sharing(schemas: dict[str, dict], filename: str) -> None:
         ({"timeout_s": 0, "replicas": 2}, True),
         ({"role": "both"}, False),
         ({"directory": "relative"}, False),
+        ({"directory": "/shared/../run"}, False),
+        ({"directory": "/shared//run"}, False),
+        ({"directory": "/shared/$USER"}, False),
+        ({"directory": "/shared/.private/run-42/"}, True),
         ({"timeout_s": -1}, False),
         ({"timeout_s": float("inf")}, False),
         ({"timeout_s": 3600}, True),

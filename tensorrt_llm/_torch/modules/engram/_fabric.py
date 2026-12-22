@@ -15,7 +15,6 @@
 """Exchange CUDA fabric handles in a private, per-launch directory."""
 
 import contextlib
-import fcntl
 import hashlib
 import os
 import secrets
@@ -42,12 +41,13 @@ def _open_directory(directory: str) -> Iterator[int]:
     path = Path(directory)
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("Engram requires an absolute directory without '..'")
-    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
     with contextlib.ExitStack() as stack:
-        fd = os.open("/", flags)
+        fd = os.open("/", flags | os.O_PATH)
         stack.callback(os.close, fd)
-        for part in path.parts[1:]:
-            fd = os.open(part, flags, dir_fd=fd)
+        for i, part in enumerate(path.parts[1:], 1):
+            mode = os.O_RDONLY if i == len(path.parts) - 1 else os.O_PATH
+            fd = os.open(part, flags | mode, dir_fd=fd)
             stack.callback(os.close, fd)
         info = os.fstat(fd)
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -65,25 +65,27 @@ def _check_file(info: os.stat_result) -> None:
         raise PermissionError("Unsafe Engram handle file")
 
 
-def _lock_directory(fd: int) -> None:
-    """Serialize replacement and conditional removal until the caller closes fd."""
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Engram handle directory is busy") from None
-            time.sleep(0.01)
-
-
-def _remove(directory: str, name: str, published: os.stat_result) -> None:
-    # A restarted worker can replace the file before this mapping goes away.
+def _remove(directory: str, name: str) -> None:
+    # Publishers never reuse names, even on the same node after a restart.
     with contextlib.suppress(OSError), _open_directory(directory) as fd:
-        _lock_directory(fd)
-        if os.path.samestat(published, os.stat(name, dir_fd=fd, follow_symlinks=False)):
-            os.unlink(name, dir_fd=fd)
+        os.unlink(name, dir_fd=fd)
+
+
+def table_share_key(path: Path, layer: int) -> str:
+    """Include local file identity in POSIX names, even for paths containing colons."""
+    info = path.stat()
+    return f"{path}:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:layer{layer}"
+
+
+def _portable_identity(share_key: str) -> tuple[int, int] | None:
+    # Staging can change even the basename (a Hugging Face blob vs a named shard).
+    parts = share_key.rsplit(":", 5)
+    if len(parts) != 6 or not parts[-1].startswith("layer"):
+        return None
+    try:
+        return int(parts[3]), int(parts[-1].removeprefix("layer"))
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -97,9 +99,20 @@ class FabricShard:
     end: int
     layer: int
 
-    def node_share_name(self, checkpoint: str, replica: int) -> str:
+    @classmethod
+    def from_share_key(
+        cls, directory: str, share_key: str, layout: str, rank: int, start: int, end: int
+    ) -> "FabricShard | None":
+        """Find candidates by geometry. Only a full byte comparison authorizes use."""
+        identity = _portable_identity(share_key)
+        if identity is None:
+            return None
+        size, layer = identity
+        return cls(directory, f"{size} {layout}", rank, start, end, layer)
+
+    def node_share_name(self, share_key: str, replica: int) -> str:
         """Keep the full local checkpoint identity for same-node POSIX sharing."""
-        prefix = f"{os.getuid()} {checkpoint} {self.directory}".encode()
+        prefix = f"{os.getuid()} {share_key} {self.directory}".encode()
         return "trtllm-engram-" + hashlib.sha256(prefix + self._key(replica)).hexdigest()
 
     def _key(self, replica: int) -> bytes:
@@ -109,10 +122,10 @@ class FabricShard:
     def publish(self, host: HostNumaMem, replica: int) -> None:
         """Publish only a complete table. The allocation owns the descriptor file."""
         key = self._key(replica)
-        name = key.hex() + ".fabric"
+        name = f"{key.hex()}.{secrets.token_hex(16)}.fabric"
         record = _RECORD.pack(key, host.size, host.granularity, host.export_fabric())
         with _open_directory(self.directory) as fd:
-            tmp = f".{name}.{secrets.token_hex(16)}"
+            tmp = f".{name}"
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             out = os.open(tmp, flags, 0o600, dir_fd=fd)
             try:
@@ -120,24 +133,18 @@ class FabricShard:
                     if os.write(out, record) != len(record):
                         raise OSError("Incomplete Engram handle write")
                     os.fsync(out)
-                    info = os.fstat(out)
-                    _check_file(info)
+                    _check_file(os.fstat(out))
                 finally:
                     os.close(out)
-                _lock_directory(fd)
-                with contextlib.suppress(FileNotFoundError):
-                    _check_file(os.stat(name, dir_fd=fd, follow_symlinks=False))
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
             finally:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(tmp, dir_fd=fd)
-        weakref.finalize(host, _remove, self.directory, name, info)
+        weakref.finalize(host, _remove, self.directory, name)
 
     @staticmethod
-    def _read(fd: int, key: bytes, nbytes: int) -> tuple[bytes, int, int]:
-        source = os.open(
-            key.hex() + ".fabric", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
-        )
+    def _read(fd: int, name: str, key: bytes, nbytes: int) -> tuple[bytes, int, int]:
+        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
             _check_file(os.fstat(source))
             data = os.read(source, _RECORD.size + 1)
@@ -158,27 +165,41 @@ class FabricShard:
     def candidates(
         self, nbytes: int, replicas: int, timeout_s: float
     ) -> Iterator[tuple[bytes, int, int]]:
-        """Try each published replica once. Only missing replicas need more polling."""
-        first = int.from_bytes(hashlib.sha256(socket.gethostname().encode()).digest()[:4], "big")
-        pending = [self._key((first + i) % replicas) for i in range(replicas)]
+        """Try all publishers of a replica before dropping it from the polling set."""
+        reader = socket.gethostname().encode()
+        pending = {self._key(i).hex(): i for i in range(replicas)}
         deadline = time.monotonic() + timeout_s
         with _open_directory(self.directory) as fd:
             while pending:
-                missing = []
-                for key in pending:
+                # A new directory listing also avoids cached negative lookups on NFS.
+                names = [
+                    name
+                    for name in os.listdir(fd)
+                    if name.endswith(".fabric") and name.partition(".")[0] in pending
+                ]
+                names.sort(key=lambda name: hashlib.sha256(reader + os.fsencode(name)).digest())
+                seen = set()
+                for name in names:
+                    key = name.partition(".")[0]
                     try:
-                        descriptor = self._read(fd, key, nbytes)
+                        descriptor = self._read(fd, name, bytes.fromhex(key), nbytes)
                     except FileNotFoundError:
-                        missing.append(key)
+                        continue
                     except (OSError, ValueError) as error:
-                        if replicas == 1:
-                            raise
-                        logger.warning(f"Engram: skipping invalid fabric replica ({error})")
+                        logger.warning(
+                            f"Engram layer {self.layer} shard {self.rank}: invalid replica "
+                            f"{pending[key]} in {self.directory} ({error})"
+                        )
                     else:
                         yield descriptor
-                pending = missing
+                    seen.add(key)
+                for key in seen:
+                    del pending[key]
                 if pending:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError("No usable Engram fabric handle before the deadline")
+                        raise TimeoutError(
+                            f"Missing Engram replicas {sorted(pending.values())} in "
+                            f"{self.directory} after {timeout_s}s"
+                        )
                     time.sleep(min(0.25, remaining))
